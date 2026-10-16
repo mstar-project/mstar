@@ -1418,6 +1418,9 @@ class Engine:
 
         self._plan_verify_ahead()
 
+        for resource in self._resources.values():
+            resource.after_capture()
+
         # torch.compile applied after CUDA graph capture because the cuda
         # graph runner compiles internally
         self._compile_submodules({node: runner.recompile_limit for node, runner in ag_runners.items()})
