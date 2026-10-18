@@ -351,9 +351,9 @@ def test_sound_cache_once_matches_fused() -> None:
 
 
 def _bars() -> tuple[float, float]:
-    """The video PSNR and sound latent SNR bars against the fused walk. ROCm: when only its SDPA kernel changes,
-    the fused sound walk moves 21.3 dB (video) and 19.5 dB (sound latents) on MI300X, so the floors sit 3 dB under."""
-    return (18, 16) if current_platform.is_rocm() else (30, 30)
+    """The video PSNR and sound latent SNR bars against the fused walk. ROCm: 3 dB under the fused walk's own
+    SDPA-swap minimum over seeds 7/11/23/42 on MI300X (18.1 dB video, 9.1 dB sound latents)."""
+    return (15, 6) if current_platform.is_rocm() else (30, 30)
 
 
 def test_sound_engine_path_flashinfer() -> None:
