@@ -4,7 +4,7 @@ import socket
 from collections.abc import Sequence
 from dataclasses import dataclass, field
 from datetime import timedelta
-from typing import Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple
 from urllib.parse import urlparse
 
 import torch
@@ -15,6 +15,9 @@ from torch.distributed.distributed_c10d import _set_pg_timeout
 from mstar.distributed.all_reduce import AllReduce
 from mstar.distributed.base import PARALLEL_AXES
 from mstar.distributed.utils import resolve_dist_timeout
+
+if TYPE_CHECKING:
+    from mstar.distributed.ar_fusion import ARFusion
 
 
 def default_group_timeout(backend: str) -> timedelta:
@@ -85,11 +88,11 @@ def _rms_norm(r: torch.Tensor, weight: torch.Tensor, eps: float, weight_bias: fl
 
 
 class ArFusionWorkspace(NamedTuple):
-    """A fused all-reduce workspace of a ``CommGroup``: its id in
-    ``ar_fusion``'s registry, for inputs of up to ``max_tokens`` rows, and
-    ``allreduce_rmsnorm``'s ``[max_tokens, hidden]`` zero residual (shared,
-    which is safe only because the fused op never writes its residual)."""
-    ws_id: int
+    """A fused all-reduce strategy of a ``CommGroup`` (an ``ar_fusion.ARFusion``),
+    set up for inputs of up to ``max_tokens`` rows, and ``allreduce_rmsnorm``'s
+    ``[max_tokens, hidden]`` zero residual (shared, which is safe only because
+    the fused op never writes its residual)."""
+    fusion: "ARFusion"
     max_tokens: int
     zeros: torch.Tensor
 
@@ -124,7 +127,7 @@ class CommGroup:
         # side; a lockstep instance's only group
         self.cpu_group = None
         self.initialized = False
-        # (dtype, hidden) -> its fused all-reduce workspace; see ``init_allreduce_fusion``
+        # (dtype, hidden) -> its fused all-reduce strategy; see ``init_allreduce_fusion``
         self._ar_fusion: dict[tuple[torch.dtype, int], ArFusionWorkspace] = {}
         # NCCL until ``init_all_reduce`` sets up the deployment's backend
         self._all_reduce = AllReduce()
@@ -222,11 +225,12 @@ class CommGroup:
         """Set up the fused kernel of ``allreduce_add_rmsnorm`` and
         ``allreduce_rmsnorm`` for ``[<=max_tokens, hidden]`` inputs of ``dtype``,
         with ``allreduce_rmsnorm``'s zero residual (16 MiB per rank at 2048 x
-        4096, bf16). Returns whether it is available for them.
+        4096, bf16); the platform's kernel may take fewer rows. Returns whether
+        it is available for them.
 
         Collective: every member calls it at load, in the same order with the
         same arguments. The lockstep nodes of an instance share its group, so
-        it uses one workspace per ``(dtype, hidden)``. A larger ``max_tokens``
+        it uses one strategy per ``(dtype, hidden)``. A larger ``max_tokens``
         builds another if it can and leaves the old one allocated, outside torch's
         allocator: 512 MiB per rank in each shape measured at TP2 on H200, with
         the MNNVL backend FlashInfer 0.7.2's "auto" chose. Other inputs take the
@@ -237,15 +241,29 @@ class CommGroup:
         have = self._ar_fusion.get((dtype, hidden))
         if have is not None and have.max_tokens >= max_tokens:
             return True
-        from mstar.distributed.ar_fusion import create_workspace
+        from mstar.distributed.ar_fusion import create_fusion
 
-        ws_id = create_workspace(self, max_tokens, hidden, dtype)
-        if ws_id is None:
+        fusion = create_fusion(
+            self.rank, self.world_size, self.cpu_group, max_tokens, hidden, dtype,
+        )
+        if fusion is None:
             return False
-        # on the device the workspace was just built on
+        # on the device the strategy was just built on
         zeros = torch.zeros(max_tokens, hidden, dtype=dtype, device=torch.accelerator.current_accelerator())
-        self._ar_fusion[(dtype, hidden)] = ArFusionWorkspace(ws_id, max_tokens, zeros)
+        self._ar_fusion[(dtype, hidden)] = ArFusionWorkspace(fusion, max_tokens, zeros)
         return True
+
+    def graph_capture(self):
+        """Scope for one graph capture of a forward that may hold
+        ``allreduce_add_rmsnorm``: see ``ar_fusion.GraphCaptureScope``. Every
+        member enters it for every capture, pass or fail."""
+        from mstar.distributed.ar_fusion import GraphCaptureScope, JointCaptureScope
+
+        scopes = [ws.fusion.graph_capture() for ws in self._ar_fusion.values()]
+        if not scopes:
+            return GraphCaptureScope()
+        # the strategies were built in one order on every rank, so their scopes finish in it
+        return scopes[0] if len(scopes) == 1 else JointCaptureScope(scopes)
 
     def allreduce_add_rmsnorm(
         self, x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor,
@@ -255,11 +273,12 @@ class CommGroup:
         scaling by ``weight + weight_bias``. ``x`` is a row-parallel
         projection's partial sum (its linear skipped ``reduce_results``)."""
         ws = self._ar_fusion.get((x.dtype, x.shape[-1]))
-        if (ws is not None and x.shape[0] <= ws.max_tokens
-                and x.is_contiguous() and residual.is_contiguous()):
+        if ws is not None and ws.fusion.accepts(x, residual, weight_bias):
             from mstar.distributed.ar_fusion import allreduce_add_rmsnorm
 
-            return allreduce_add_rmsnorm(x, residual, weight, eps, weight_bias, ws.ws_id)
+            return allreduce_add_rmsnorm(
+                x, residual, weight, eps, weight_bias, ws.fusion.ws_id,
+            )
         r = self.all_reduce(x) + residual
         return _rms_norm(r, weight, eps, weight_bias), r
 
@@ -273,7 +292,7 @@ class CommGroup:
             from mstar.distributed.ar_fusion import allreduce_add_rmsnorm
 
             return allreduce_add_rmsnorm(
-                x, ws.zeros[: x.shape[0]], weight, eps, weight_bias, ws.ws_id,
+                x, ws.zeros[: x.shape[0]], weight, eps, weight_bias, ws.fusion.ws_id,
             )[0]
         return _rms_norm(self.all_reduce(x), weight, eps, weight_bias)
 
