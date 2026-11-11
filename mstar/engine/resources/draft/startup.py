@@ -325,7 +325,7 @@ def chunking_problem(decl: VerifyNode, chunks_prompts: bool) -> str | None:
     return None
 
 
-def unsettled_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+def uncorrected_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Each recurrent pool of the node that no linear-attention resource reruns
     after a verify step (a `LinearAttnSpec` naming it as its ``recurrent_state``):
     it would keep the rejected tokens in its state. `LinearAttnSpec` refuses the
@@ -350,7 +350,7 @@ def node_problems(
     `check_deployment` (before workers spawn, ``max_seq_len`` the serving config's) and the engine at load (with
     the built submodule's ``token_stop``) run, so the two can't disagree."""
     problems = shape_problems(decl, token_stop, specs) + geometry_problems(decl, specs)
-    problems += resource_problems(decl, specs) + unsettled_problems(decl, specs)
+    problems += resource_problems(decl, specs) + uncorrected_problems(decl, specs)
     for problem in (chunking_problem(decl, chunks_prompts), combined_problem(decl, combined_walk_of or {})):
         if problem is not None:
             problems.append(problem)
@@ -437,7 +437,7 @@ def set_up_draft(
     # the resources whose state a verify step's block wrote in place (GDN's), in dependency order
     from mstar.engine.resources.base import Resource
 
-    settle_keys = tuple(
+    correcting_keys = tuple(
         key for key in runner_order
         if key in mgmt.resources
         and type(mgmt.resources[key]).correct_verify_state is not Resource.correct_verify_state
@@ -446,7 +446,7 @@ def set_up_draft(
     submodule.bind_draft(DrafterShare(
         decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
         carry_writes(decl.needs), decl.prefill_steps, decl.verify_steps,
-        settle_keys,
+        correcting_keys,
     ))
     return draft
 
