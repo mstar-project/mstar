@@ -649,7 +649,8 @@ checkpoint's ``generation_config.json``. A request is bounded by the checkpoint'
 context: one that asks no length decodes at most 2048 tokens (the server's default output
 cap), fewer where its prompt leaves less room, and a prompt past the context is a 400.
 Rope scaling, sliding windows and attention biases are refused at startup rather than
-ignored.
+ignored. ``model_kwargs.accelerator_graph: false`` (default ``true``) runs the LLM node
+uncaptured, so it has no resident steps and a ``draft`` block verifies synchronously.
 
 Install with ``pip install -e '.[qwen3]'`` and serve with ``mstar serve qwen3_8b --gpus 0``.
 
