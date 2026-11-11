@@ -106,12 +106,22 @@ def sp_split_ranks(spec, info: EngineResourceInfo) -> int:
     return 1 if joint is None else joint.sp_group.world_size
 
 
+def verifies_over(spec: AttentionSpec, info: EngineResourceInfo) -> bool:
+    """Whether ``spec``, a self-attention, attends a pool a verifying node drafts over (speculative
+    decoding): the target's attention or a drafter's. `drafter_resources` gives each such pool its
+    draft slack (`KVSpec.bind_draft_slack`) before anything is built. Cross-attention resolves its
+    backend on its own (`CrossAttentionManager.build`) and runs no verify step."""
+    return bool(getattr(info.dependency(spec.config.kv_cache), "draft_slack", 0))
+
+
 def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineResourceInfo) -> str | None:
     """What of this attention AITER's paged manager can't serve and FlashInfer's can, or None: a
     sliding window (declared, or kept by the pool; AITER reads no windowed pool), a pool placed
     over ranks (``supports_context_parallel``), a node whose steps split over its SP ranks
-    (``supports_split_steps``, ``sp_split_ranks``), or an ``sm_scale``. ``AUTO`` on ROCm is
-    FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
+    (``supports_split_steps``, ``sp_split_ranks``), an ``sm_scale``, or a pool a verifying node
+    drafts over (``verifies_over``; AITER has no verify kernel). ``AUTO`` on ROCm is FlashInfer for
+    these, so only a config naming ``aiter`` meets the engine's refusal (for the last, at startup in
+    `AttentionSpec.resource_capabilities`, and at build)."""
     paged = isinstance(kv_config, PagedKVConfig)
     if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
         return "a sliding window"
@@ -122,6 +132,8 @@ def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineRe
         return f"steps split over {ranks} SP ranks"
     if spec.config.sm_scale is not None:
         return "an sm_scale"
+    if verifies_over(spec, info):
+        return "a pool a verifying node drafts over"
     return None
 
 
@@ -375,6 +387,12 @@ class AttentionManager(AttentionResource):
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
+        if backend is AttnBackend.AITER and verifies_over(spec, info):
+            raise ValueError(
+                f"attention {spec.resource_key!r} reads KV {spec.config.kv_cache!r}, which a verifying node "
+                "drafts over, and the aiter backend has no verify kernel: name backend 'flashinfer' or 'auto' "
+                "(on ROCm both run AMD's FlashInfer build: install amd-flashinfer)"
+            )
         keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
@@ -495,6 +513,7 @@ class AttentionManager(AttentionResource):
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                verify_backend=spec.config.verify_backend,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),
