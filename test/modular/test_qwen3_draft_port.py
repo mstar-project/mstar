@@ -3,6 +3,7 @@ from a drafting deployment's declarations (its serving specs, a node's handles, 
 """
 from __future__ import annotations
 
+import json
 import sys
 from pathlib import Path
 
@@ -16,6 +17,7 @@ import yaml
 pytest.importorskip("triton")
 
 from qwen3_cpu import draft_block, make_model, write_checkpoints  # noqa: E402
+from test_drafter_share import DRAFT_MODEL, EAGLE3  # noqa: E402
 
 from mstar.engine.resources.kv.config import LayerSetSlot  # noqa: E402
 from mstar.engine.state.adapters import node_handles  # noqa: E402
@@ -28,10 +30,16 @@ K = 3
 DSPARK_CONFIG = Path(__file__).parents[2] / "configs" / "qwen3_8b_dspark.yaml"
 
 
-@pytest.fixture
-def model(tmp_path):
+@pytest.fixture(params=["dspark", "eagle3", "draft_model"])
+def model(tmp_path, request):
+    """A drafting Qwen3 of each method, its drafter's checkpoint config-only."""
     target, dspark = write_checkpoints(tmp_path)
-    return make_model(target, draft_block(dspark, K))
+    if request.param == "dspark":
+        return make_model(target, draft_block(dspark, K))
+    draft = tmp_path / request.param
+    draft.mkdir()
+    (draft / "config.json").write_text(json.dumps({"draft_model": DRAFT_MODEL, "eagle3": EAGLE3}[request.param]))
+    return make_model(target, {"method": request.param, "model": str(draft), "num_draft_tokens": K})
 
 
 class _Stub:
