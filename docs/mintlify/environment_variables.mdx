@@ -134,7 +134,7 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_RESIDENT_PLANNING` | config's `knobs: resident_planning`, else `auto` | `auto` runs a node's captured decode steps off per-request tables on the device where the model and every resource of the node support it; the worker log says why a node stays on the host. `off` plans every step on the host. The tables are sized at startup from the largest capture batch and the KV pool's `max_seq_len`. |
 | `MSTAR_DEVICE_LOOPBACK` | config's `knobs: device_loopback`, else `1` | Keep the sampled loop-back token on device for supported decode walks with sampler graph buffers. `0` restores per-request tensor routing. |
 | `MSTAR_INGRAPH_DECODE_ROPE` | config's `knobs: ingraph_decode_rope`, else `0` | Build rotary tables inside captured Qwen3.5 text prefill and mixed steps. Captured decode already does this. |
-| `MSTAR_SAMPLER_INGRAPH_SCATTER` | config's `knobs: sampler_ingraph_scatter`, else `1` | Update offsets and sampled tokens inside compatible single-rank decode graphs. Capacity is set by `MSTAR_SAMPLER_SLOTS`. The drafter's carry, the one loop-back state (`LoopbackState`), is allocated once too. A drafter with a carry is refused at startup where the masters grow. |
+| `MSTAR_SAMPLER_INGRAPH_SCATTER` | config's `knobs: sampler_ingraph_scatter`, else `1` | Update offsets and sampled tokens inside compatible single-rank decode graphs. Capacity is set by `MSTAR_SAMPLER_SLOTS`. The drafter's carry, the one loop-back state (`LoopbackState`), is allocated once too. |
 | `MSTAR_SAMPLER_SLOTS` | config's `knobs: sampler_slots`, else `4096` | Request slots for the captured sampler, with a floor at the node’s largest capture batch size. |
 | `MSTAR_PY_SWITCH_INTERVAL_SEC` | unset (Python's default) | Python thread switch interval in worker processes, in seconds. |
 | `MSTAR_DRAIN_TTL_S` | `120` | Maximum time to await worker release of a finished request before reclaiming its conductor slot. |
@@ -163,7 +163,7 @@ These values describe one launch. The launcher supplies them to its child proces
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_KV_DEBUG_ASSERTS` | `0` | Check KV page ownership, reservations and commits on lifecycle changes, each verify step's settled counts against its blocks and across the TP ranks, and that a selected read picks no entry twice. On a node that verifies drafts, check that each row's position minus its KV length stays fixed and that preemption moves no row with an unrecorded verify result. Use this in a diagnostic run. |
+| `MSTAR_KV_DEBUG_ASSERTS` | `0` | Check KV page ownership, reservations and commits on lifecycle changes, each verify step's settled counts against its blocks and across the TP ranks, and that a selected read picks no entry twice. On a node that verifies drafts, check that each row's position minus its KV length stays fixed and that preemption moves no row with an unrecorded verify result. Above one rank, each step that stores a drafter's carry compares its digest with rank 0's (`SamplerResource._compare_carry_with_rank_0`). Use this in a diagnostic run. |
 | `MSTAR_ASR_DATA` | `data/asr` | `test/asr` GPU parity tests: the set `benchmark.asr_data` built. |
 | `MSTAR_WHISPER_REPO` | `openai/whisper-large-v3-turbo` | `test/asr/test_whisper_parity.py`: the Whisper checkpoint to compare. |
 | `MSTAR_QWEN_ASR_REPO` | `Qwen/Qwen3-ASR-1.7B` | `test/asr/test_qwen3_asr_parity.py`: the Qwen3-ASR checkpoint to compare. |
