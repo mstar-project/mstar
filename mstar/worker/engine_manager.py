@@ -488,7 +488,10 @@ class EngineManager:
                 extra["cfg_group"] = joint.cfg_group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
-            submodule = model.get_submodule(name, device, tp_group=joint.tp_group, precision=precision, **extra)
+            submodule = model.get_submodule(
+                name, device, tp_group=model.submodule_comm_group(name, joint),
+                precision=precision, **extra,
+            )
             if submodule is None:
                 continue
             submodule = submodule.to(device=device)
@@ -522,6 +525,7 @@ class EngineManager:
             device=device,
             transfer_engine_info=transfer_engine_info,
             model=model,
+            sp_collective_nodes=model.get_default_sharding_config().sp_collective_nodes,
             moe_parallel=moe_parallel,
             token_ladders=walk_ladders,
             region_ladders=region_ladders,
