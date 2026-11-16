@@ -53,6 +53,10 @@ def test_the_speculators_and_llama_formats_parse_to_one_config():
     ({"norm_output": True}, "norm_output"),
     ({"parallel_drafting": True}, "parallel_drafting"),
     ({"attention_bias": True}, "biases"),
+    # the drafter rotates with plain RoPE
+    ({"rope_scaling": {"rope_type": "llama3", "factor": 8.0}}, "RoPE scaling"),
+    ({"rope_scaling": {"type": "yarn", "factor": 4.0}}, "RoPE scaling"),
+    ({"rope_parameters": {"rope_type": "dynamic", "factor": 2.0}}, "RoPE scaling"),
 ])
 def test_the_variants_no_reference_pair_uses_are_refused(change, why):
     hf = {**SPECULATORS, "transformer_layer_config": {**SPECULATORS["transformer_layer_config"], **change}}
@@ -70,15 +74,15 @@ def test_k_defaults_to_three_runs_to_seven_and_warns_past_the_trained_depth(capl
         DraftConfig.parse({"method": "eagle3", "model": "m", "num_draft_tokens": 8})
     config = Eagle3Config.from_hf(SPECULATORS)
     with caplog.at_level(logging.WARNING):
-        Eagle3(config, 3, "bfloat16", taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope", attn_key="attn")
+        Eagle3(config, 3, taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope", attn_key="attn")
     assert not caplog.records
     with caplog.at_level(logging.WARNING):
-        Eagle3(config, 7, "bfloat16", taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope", attn_key="attn")
+        Eagle3(config, 7, taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope", attn_key="attn")
     assert "past the 3 its checkpoint was trained" in caplog.text
 
 
 def test_its_declaration_reads_three_taps_carries_its_prenorm_and_joins_one_layer():
-    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, "bfloat16", taps=(2, 18, 33), kv_key="kv_cache",
+    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, taps=(2, 18, 33), kv_key="kv_cache",
                   pos_key="rope", attn_key="attn")
     needs = decl.needs
     assert needs.taps == (2, 18, 33) and needs.lag is None and not needs.target_hidden
@@ -131,7 +135,7 @@ def test_every_drafter_parameter_has_the_checkpoints_shape():
     from mstar.model.components.eagle3 import Eagle3Drafter
 
     shapes = _cached_header() or SPECULATOR_SHAPES
-    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, "bfloat16", taps=(2, 18, 33), kv_key="kv_cache",
+    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, taps=(2, 18, 33), kv_key="kv_cache",
                   pos_key="rope", attn_key="attn")
     with torch.device("meta"):
         drafter = Eagle3Drafter(decl)
@@ -147,18 +151,6 @@ def test_every_drafter_parameter_has_the_checkpoints_shape():
         [k for k in layer if k not in ("d2t", "t2d") and not k.startswith(("self_attn.q_", "self_attn.k_",
                                                                           "self_attn.v_", "mlp.gate_", "mlp.up_"))]
         + list(stacked))
-
-
-def test_a_speculators_checkpoints_top_level_dtype_is_the_drafters(tmp_path):
-    """The format names it at the top, not in its layer config; the startup check compares this to the target's."""
-    from qwen3_cpu import make_model, write_checkpoints
-
-    target, _ = write_checkpoints(tmp_path)
-    draft = tmp_path / "eagle3"
-    draft.mkdir()
-    (draft / "config.json").write_text(json.dumps({**SPECULATORS, "torch_dtype": "float32"}))
-    model = make_model(target, {"method": "eagle3", "model": str(draft), "num_draft_tokens": 3})
-    assert model.drafter_decl.dtype == "float32"
 
 
 def test_norm_before_residual_defaults_to_each_formats_reference():
@@ -355,3 +347,46 @@ def test_a_carrying_drafter_whose_prefill_returns_none_is_refused(tmp_path, monk
     driver.add(1, [5, 9, 2, 7], 8)
     with pytest.raises(RuntimeError, match="returned none from prefill"):
         driver.prefill([1], {1: [5, 9, 2, 7]})
+
+
+def test_a_default_rope_parses_and_the_drafter_declares_plain_rope():
+    for scaling in (None, {"rope_type": "default"}, {"type": "default"}):
+        layer = {**SPECULATORS["transformer_layer_config"], "rope_scaling": scaling}
+        config = Eagle3Config.from_hf({**SPECULATORS, "transformer_layer_config": layer})
+        assert config.rope_theta == 1e6
+    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope",
+                  attn_key="attn")
+    assert decl.needs.geometry.plain_rope
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
+@pytest.mark.parametrize("tokens", [64, 256, 384, 640, 8192])
+def test_plain_rope_rotates_as_the_neutral_llama31_kernel_did(tokens):
+    """The drafter's RoPE on FlashInfer's plain launcher (with its head-parallel grid for few tokens) against the
+    Llama 3.1 launcher at the neutral factors it took before: the same q and k, bit for bit, eager and in a graph."""
+    pytest.importorskip("flashinfer")
+    from mstar.engine.resources.position.rope import rope_apply_qk_inplace
+
+    torch.manual_seed(tokens)
+    q = torch.randn(tokens, 32, 128, device="cuda", dtype=torch.bfloat16)
+    k = torch.randn(tokens, 8, 128, device="cuda", dtype=torch.bfloat16)
+    pos = torch.randint(0, 40960, (tokens,), device="cuda", dtype=torch.int32)
+    neutral = dict(low_freq_factor=1.0, high_freq_factor=1.0, old_context_len=8192)
+
+    def rotate(q, k, **llama31):
+        rope_apply_qk_inplace(q, k, pos, None, None, False, 1.0, 1e6, **llama31)
+        return q, k
+
+    want = rotate(q.clone(), k.clone(), **neutral)
+    got = rotate(q.clone(), k.clone())
+    assert torch.equal(got[0], want[0]) and torch.equal(got[1], want[1])
+    qs, ks = q.clone(), k.clone()
+    rotate(qs, ks)  # warm-up
+    qs.copy_(q), ks.copy_(k)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        rotate(qs, ks)
+    qs.copy_(q), ks.copy_(k)
+    graph.replay()
+    torch.cuda.synchronize()
+    assert torch.equal(qs, want[0]) and torch.equal(ks, want[1])
