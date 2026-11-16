@@ -1726,6 +1726,7 @@ class ARNodeSubmodule(NodeSubmodule):
         result = draft_verify_step(
             engine_inputs.resources[share.sampler_key], engine_inputs.request_ids, input_ids, target,
             self.drafter, engine_inputs.resources, engine_inputs.resident, getattr(self, "_settle_values", None),
+            share.lag,
         )
         # on a node on the state contract, the verify is the step's draw on its sampler's handle
         handle = getattr(self, "state_handles", {}).get(share.sampler_key)
