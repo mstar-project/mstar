@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from mstar.engine.resources.draft.config import DraftMode
-from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode, carry_writes, verify_writes
+from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode, carry_writes, pass_selector, verify_writes
 from mstar.engine.resources.draft.node import DrafterShare, DraftLag, NodeDraft
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
@@ -536,6 +536,7 @@ def set_up_draft(
         decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
         carry_writes(decl.needs), verify_writes(decl.needs), decl.prefill_steps, decl.verify_steps,
         settling_values(getattr(submodule, "state_handles", {})), lag,
+        None if lag is None else pass_selector(mgmt.resources, lag),
     ))
     return draft
 

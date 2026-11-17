@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import replace
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -60,6 +60,9 @@ class DrafterShare(NamedTuple):
     # settles them (`ARNodeSubmodule.draft_verify_step`)
     settling_values: frozenset[str] = frozenset()
     lag: DraftLag | None = None
+    # a lagged drafter's pass selector over the resources ``lag`` names (`pass_selector`), built once at load:
+    # every verify step passes the same one
+    select_pass: Callable[[int | None], None] | None = None
 
     @property
     def block(self) -> int:
