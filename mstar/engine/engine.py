@@ -303,6 +303,7 @@ def rebuild_policies_of(model) -> "dict[str, RebuildPolicy]":
     verifying = {decl.node for decl in _verify_nodes(model)}
     return {node: policy for node, policy in model.rebuild_policies().items() if node not in verifying}
 
+
 @dataclass
 class SubmoduleManagement:
     submodule: NodeSubmodule
@@ -1110,6 +1111,7 @@ class Engine:
     def node_dtype(self, node_name: str) -> torch.dtype | None:
         """The dtype ``node_name`` computes in (``NodePrecision.compute_dtype``), or None."""
         return self._submodules[node_name].precision.compute_dtype
+
     def _set_up_draft(
         self, decl: "VerifyNode", specs_by_key: Mapping[str, NodeResourceSpec], async_scheduling: tuple[bool, str],
         chunks: bool = False, combined: Mapping[tuple[str, str], str] | None = None,
