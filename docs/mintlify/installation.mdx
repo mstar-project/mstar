@@ -46,6 +46,7 @@ The first command checks that the Rust extension imports and prints its crate ve
 Each model has an extra that installs what it needs. You'll find it in the **Extra** column of the [model matrix](/models#matrix), and you can combine several in one install, such as `'mstar-ai[qwen3_omni,audio]'`. Some extras add features rather than models, such as:
 
 - `metrics`: Prometheus metrics
+- `tracing`: OpenTelemetry request traces ([Request tracing](/serving#serving-tracing))
 - `vad`: server-side turn detection for live audio
 - `audio`: compressed audio formats
 
