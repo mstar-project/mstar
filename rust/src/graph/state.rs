@@ -1991,11 +1991,11 @@ mod tests {
         let mut st = RequestState::new(g.clone());
 
         // Pass 0: Loop runs 2 chunks -> finishes -> emits wave_0 to post, does NOT reseed inside Pass 0!
-        assert!(st.ingest(&g, vocoder, 0, &[t(1)], false, false));
+        assert!(st.ingest(&g, vocoder, 0, &[t(1)], false, false).is_some());
         st.clear_consumed_inputs(&g, vocoder);
         st.complete(&g, vocoder, &[vec![t(10)]]);
         assert!(st.is_ready_for_streaming(vocoder), "iter 1 in Pass 0");
-        assert!(st.ingest(&g, vocoder, 0, &[t(2)], false, false));
+        assert!(st.ingest(&g, vocoder, 0, &[t(2)], false, false).is_some());
         st.clear_consumed_inputs(&g, vocoder);
         let loop_done = st.complete(&g, vocoder, &[vec![t(11)]]);
         assert!(!st.is_done, "post hasn't run Pass 0");
@@ -2003,11 +2003,11 @@ mod tests {
         assert!(st.ingest_in_pass(
             &g, loop_done.pass_walk, loop_done.walk_pass_id, post, 0,
             &loop_done.edges[0].tensors, true, false
-        ));
+        ).is_some());
 
         // Pass 1: chunk 3 starts a fresh Loop pass BEFORE post runs Pass 0!
         assert!(st.is_ready_for_streaming(vocoder), "Pass 1 starts cleanly");
-        assert!(st.ingest(&g, vocoder, 0, &[t(3)], false, false));
+        assert!(st.ingest(&g, vocoder, 0, &[t(3)], false, false).is_some());
         assert_eq!(st.passes.len(), 2);
         assert!(st.passes[0].loops[0].done);
         assert!(!st.passes[1].loops[0].done);
@@ -2041,19 +2041,19 @@ mod tests {
         // Pass 0 vocoder feeds wave_0 into post_loop Pass 0.
         st.ingest(&g, vocoder, 0, &[t(1)], false, false);
         let c0 = st.complete(&g, vocoder, &[vec![t(10)]]);
-        assert!(st.ingest_in_pass(&g, c0.pass_walk, c0.walk_pass_id, post, 0, &c0.edges[0].tensors, true, false));
+        assert!(st.ingest_in_pass(&g, c0.pass_walk, c0.walk_pass_id, post, 0, &c0.edges[0].tensors, true, false).is_some());
 
         // Pass 1 vocoder feeds wave_1 into post_loop Pass 1 while Pass 0 is at iter 0!
         st.ingest(&g, vocoder, 0, &[t(2)], false, false);
         let c1 = st.complete(&g, vocoder, &[vec![t(20)]]);
-        assert!(st.ingest_in_pass(&g, c1.pass_walk, c1.walk_pass_id, post, 0, &c1.edges[0].tensors, true, false));
+        assert!(st.ingest_in_pass(&g, c1.pass_walk, c1.walk_pass_id, post, 0, &c1.edges[0].tensors, true, false).is_some());
 
         // Pass 0 post_loop advances iter 0 -> iter 1: Pass 1's wave_1 stays untouched!
         st.clear_consumed_inputs(&g, post);
         let p0_i0 = st.complete(&g, post, &[vec![t(100)]]);
         assert_eq!(st.loop_iter_for_node(post, 0), 1);
         let reinjected = p0_i0.edges.iter().find(|e| e.persist_for_loop).unwrap();
-        assert!(st.ingest_in_pass(&g, p0_i0.pass_walk, p0_i0.walk_pass_id, post, 0, &reinjected.tensors, true, false));
+        assert!(st.ingest_in_pass(&g, p0_i0.pass_walk, p0_i0.walk_pass_id, post, 0, &reinjected.tensors, true, false).is_some());
         assert_eq!(st.input_tensors(post, false)[0].1[0].uuid, 10);
 
         // Pass 0 post_loop finishes iter 1 and retires -> Pass 1 post_loop runs with wave_1 = 20!
@@ -2173,8 +2173,8 @@ mod tests {
         st.ingest(&g, a, 0, &[t(1)], true, false);
         st.clear_consumed_inputs(&g, a);
         let done_a = st.complete(&g, a, &[vec![t(10)], vec![t(20)]]);
-        assert!(st.ingest_in_pass(&g, done_a.pass_walk, done_a.walk_pass_id, a, 0, &[t(10)], true, false));
-        assert!(st.ingest_in_pass(&g, done_a.pass_walk, done_a.walk_pass_id, b, 0, &[t(20)], true, false));
+        assert!(st.ingest_in_pass(&g, done_a.pass_walk, done_a.walk_pass_id, a, 0, &[t(10)], true, false).is_some());
+        assert!(st.ingest_in_pass(&g, done_a.pass_walk, done_a.walk_pass_id, b, 0, &[t(20)], true, false).is_some());
 
         // While `a` is completed in iter 0, `b` completing iter 0 advances the loop cleanly.
         assert!(!st.passes[0].loops[0].done);
@@ -2348,7 +2348,7 @@ mod tests {
         let walk_b = it.intern("walk_b");
         let mut st = RequestState::new(g.clone());
 
-        assert!(st.ingest_for_walk(&g, top, 0, &[t(1)], false, false, walk_a));
+        assert!(st.ingest_for_walk(&g, top, 0, &[t(1)], false, false, walk_a).is_some());
         let idx = st.alloc_pass_idx(walk_a);
         assert_eq!(st.pass_walk_id(idx), Some((walk_a, 1)));
         assert!(st.ingest_into_pass(&g, idx, top, 0, &[t(2)], false, false));
@@ -2374,7 +2374,7 @@ mod tests {
         assert!(st.is_idle());
 
         // Switching to walk_b starts at (walk_b, 0), and re-entering walk_a would reuse id 1.
-        assert!(st.ingest_for_walk(&g, top, 0, &[t(3)], false, false, walk_b));
+        assert!(st.ingest_for_walk(&g, top, 0, &[t(3)], false, false, walk_b).is_some());
         assert_eq!(st.pass_walk_id(0), Some((walk_b, 0)));
     }
 
@@ -2391,7 +2391,7 @@ mod tests {
         let walk_b = it.intern("walk_b");
         let mut st = RequestState::new(g.clone());
 
-        assert!(st.ingest_for_walk(&g, a, 0, &[t(1)], false, false, walk_a));
+        assert!(st.ingest_for_walk(&g, a, 0, &[t(1)], false, false, walk_a).is_some());
         let p1 = st.alloc_pass_idx(walk_b);
         assert!(st.ingest_into_pass(&g, p1, b, 0, &[t(2)], false, false));
         assert!(st.ingest_into_pass(&g, p1, a, 0, &[t(99)], false, false));
