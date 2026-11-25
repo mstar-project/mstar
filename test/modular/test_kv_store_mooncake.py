@@ -81,14 +81,14 @@ def test_pages_round_trip_through_mooncake(master):
         local_hostname=f"127.0.0.1:{_free_port()}", segment_bytes=64 << 20,
     )
     store = MooncakeStore(config)
-    host = torch.zeros((LAYERS, PAGES, BLOCK // 4), dtype=torch.float32)
+    host = torch.zeros((PAGES, LAYERS, BLOCK // 4), dtype=torch.float32)
     store.bind(host)
     try:
         layout = page_layout(host, "kv")
         keys = [store_key(layout, bytes([i]) * 32) for i in range(3)]
         for i, page in enumerate((1, 4, 6)):
-            host[:, page] = torch.arange(LAYERS).view(-1, 1) * 10 + i
-        sent = host[:, [1, 4, 6]].clone()
+            host[page] = torch.arange(LAYERS).view(-1, 1) * 10 + i
+        sent = host[[1, 4, 6]].clone()
 
         assert store.exists(keys) == [False, False, False]
         assert store.put(keys, [1, 4, 6]) == [True, True, True]
@@ -97,7 +97,7 @@ def test_pages_round_trip_through_mooncake(master):
 
         host.zero_()
         assert store.get(keys, [2, 3, 7]) == [GetResult.ARRIVED] * 3
-        assert torch.equal(host[:, [2, 3, 7]], sent), "pages came back from Mooncake with different bytes"
+        assert torch.equal(host[[2, 3, 7]], sent), "pages came back from Mooncake with different bytes"
         assert store.get([store_key(layout, b"\xee" * 32)], [0]) == [GetResult.MISSING], "a missing key read as found"
     finally:
         store.close()
@@ -109,41 +109,73 @@ def test_two_clients_on_one_machine_share_pages(master):
     address, metadata = master
     holder = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata, segment_bytes=64 << 20))
     reader = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata))
-    a = torch.zeros((LAYERS, PAGES, BLOCK // 4))
-    b = torch.zeros((LAYERS, PAGES, BLOCK // 4))
+    a = torch.zeros((PAGES, LAYERS, BLOCK // 4))
+    b = torch.zeros((PAGES, LAYERS, BLOCK // 4))
     holder.bind(a)
     reader.bind(b)
     try:
         layout = page_layout(a, "kv")
         mine, theirs = store_key(layout, b"\x01" * 32), store_key(layout, b"\x02" * 32)
-        a[:, 0] = 7.0
-        b[:, 5] = 3.0
+        a[0] = 7.0
+        b[5] = 3.0
         assert holder.put([mine], [0]) == [True]
         assert reader.put([theirs], [5]) == [True], "a client that gives no memory couldn't write"
 
-        assert reader.get([mine], [2]) == [GetResult.ARRIVED] and torch.equal(b[:, 2], a[:, 0])
-        assert holder.get([theirs], [6]) == [GetResult.ARRIVED] and torch.equal(a[:, 6], b[:, 5])
+        assert reader.get([mine], [2]) == [GetResult.ARRIVED] and torch.equal(b[2], a[0])
+        assert holder.get([theirs], [6]) == [GetResult.ARRIVED] and torch.equal(a[6], b[5])
     finally:
         reader.close()
         holder.close()
 
 
-def test_a_read_past_mooncakes_tcp_queue_arrives(master):
-    """A page is a transfer per layer, and Mooncake's TCP transport queues 2048 transfers a peer: one call for
-    this read (32 layers of 80 pages) failed after a 60 s stall, so the backend splits it."""
+def test_a_read_past_mooncakes_tcp_queue_arrives(master, monkeypatch):
+    """A page is one transfer, and Mooncake's TCP transport queues a fixed number of transfers a peer (2048 on
+    0.3.13, where a call past it failed after a 60 s stall), so the backend splits a call to a quarter of it.
+    Here the queue is 64 transfers and the read 80 pages."""
+    monkeypatch.setenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "64")
     address, metadata = master
     holder = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata, segment_bytes=64 << 20))
     reader = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata))
-    a = torch.randn((32, 80, 256))
+    a = torch.randn((80, 32, 256))
     b = torch.zeros_like(a)
     holder.bind(a)
     reader.bind(b)
     try:
+        assert reader._pages_per_call == 16
         keys = [store_key(page_layout(a, "kv"), page.to_bytes(32, "big")) for page in range(80)]
         assert all(holder.put(keys, list(range(80))))
         assert reader.get(keys, list(range(80))) == [GetResult.ARRIVED] * 80
         assert torch.equal(b, a), "pages came back from Mooncake with different bytes"
     finally:
+        reader.close()
+        holder.close()
+
+
+def test_a_page_stored_by_a_layer_major_pool_reads_back_whole(master):
+    """The host pool kept a layer's pages back to back before it kept a page's, and stored each page as one
+    object made of its layers in order, under the same name. A page read as one piece gets those bytes."""
+    address, metadata = master
+    holder = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata, segment_bytes=64 << 20))
+    reader = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata))
+    old = torch.randn((LAYERS, PAGES, BLOCK // 4))  # the old pool: [layers, pages, ...]
+    new = torch.zeros((PAGES, LAYERS, BLOCK // 4))
+    holder.bind(torch.zeros((PAGES, LAYERS, BLOCK // 4)))
+    reader.bind(new)
+    client = holder._store
+    assert client.register_buffer(old.data_ptr(), old.numel() * old.element_size()) == 0
+    try:
+        assert page_layout(new, "kv") == page_layout(old.transpose(0, 1), "kv")
+        keys = [store_key(page_layout(new, "kv"), bytes([0x50 + page]) * 32) for page in (1, 6)]
+        block = BLOCK
+        codes = client.batch_put_from_multi_buffers(
+            keys, [[old.data_ptr() + (layer * PAGES + page) * block for layer in range(LAYERS)] for page in (1, 6)],
+            [[block] * LAYERS] * 2,
+        )
+        assert codes == [0, 0]
+        assert reader.get(keys, [3, 4]) == [GetResult.ARRIVED] * 2
+        assert torch.equal(new[3], old[:, 1]) and torch.equal(new[4], old[:, 6]), "a layer-major page read back changed"
+    finally:
+        client.unregister_buffer(old.data_ptr())
         reader.close()
         holder.close()
 
@@ -154,10 +186,10 @@ def test_two_clients_putting_the_same_pages_at_once_both_succeed(master):
     address, metadata = master
     holder = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata, segment_bytes=64 << 20))
     writers = [MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata)) for _ in range(2)]
-    pools = [torch.full((LAYERS, PAGES, BLOCK // 4), float(i + 1)) for i in range(2)]
+    pools = [torch.full((PAGES, LAYERS, BLOCK // 4), float(i + 1)) for i in range(2)]
     for writer, pool in zip(writers, pools, strict=True):
         writer.bind(pool)
-    holder.bind(torch.zeros((LAYERS, PAGES, BLOCK // 4)))
+    holder.bind(torch.zeros((PAGES, LAYERS, BLOCK // 4)))
     try:
         keys = [store_key(page_layout(pools[0], "kv"), bytes([0xA0 + page]) * 32) for page in range(PAGES)]
         start = threading.Barrier(2)
@@ -206,7 +238,7 @@ def _read_through_a_frozen_holder(address: str) -> None:
     try:
         assert holder.stdout.readline().strip() == "up"
         reader = MooncakeStore(MooncakeStoreConfig(master=address))
-        host = torch.randn((LAYERS, PAGES, 16384))
+        host = torch.randn((PAGES, LAYERS, 16384))
         reader.bind(host)
         keys = [store_key(page_layout(host, "kv"), bytes([0xC0 + page]) * 32) for page in range(PAGES)]
         assert all(reader.put(keys, list(range(PAGES))))
@@ -234,11 +266,11 @@ def test_one_client_serves_three_threads_at_once(master):
     """The KV store calls one client from its lookup, read and put threads at the same time."""
     address, metadata = master
     store = MooncakeStore(MooncakeStoreConfig(master=address, metadata=metadata, segment_bytes=64 << 20))
-    host = torch.zeros((LAYERS, PAGES, BLOCK // 4))
+    host = torch.zeros((PAGES, LAYERS, BLOCK // 4))
     store.bind(host)
     layout = page_layout(host, "kv")
     base = [store_key(layout, bytes([200 + i]) * 32) for i in range(2)]
-    host[:, 0], host[:, 1] = 1.0, 2.0
+    host[0], host[1] = 1.0, 2.0
     assert store.put(base, [0, 1]) == [True, True]
     errors: list[str] = []
 
@@ -264,7 +296,7 @@ def test_one_client_serves_three_threads_at_once(master):
         for thread in threads:
             thread.join(60)
         assert errors == [], f"calls from three threads at once failed: {sorted(set(errors))}"
-        assert torch.equal(host[:, 2], host[:, 0]) and torch.equal(host[:, 3], host[:, 1])
+        assert torch.equal(host[2], host[0]) and torch.equal(host[3], host[1])
     finally:
         store.close()
 
@@ -274,16 +306,16 @@ def test_the_default_p2p_handshake_needs_only_the_master(master):
     address, _ = master
     holder = MooncakeStore(MooncakeStoreConfig(master=address, segment_bytes=64 << 20))
     reader = MooncakeStore(MooncakeStoreConfig(master=address))
-    a = torch.zeros((LAYERS, PAGES, BLOCK // 4))
-    b = torch.zeros((LAYERS, PAGES, BLOCK // 4))
+    a = torch.zeros((PAGES, LAYERS, BLOCK // 4))
+    b = torch.zeros((PAGES, LAYERS, BLOCK // 4))
     holder.bind(a)
     reader.bind(b)
     try:
         key = store_key(page_layout(a, "kv"), b"\x06" * 32)
-        a[:, 0] = 4.0
+        a[0] = 4.0
         assert holder.put([key], [0]) == [True]
         assert reader.exists([key]) == [True]
-        assert reader.get([key], [1]) == [GetResult.ARRIVED] and torch.equal(b[:, 1], a[:, 0])
+        assert reader.get([key], [1]) == [GetResult.ARRIVED] and torch.equal(b[1], a[0])
     finally:
         reader.close()
         holder.close()

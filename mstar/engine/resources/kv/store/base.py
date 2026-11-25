@@ -38,8 +38,8 @@ class KVStoreBackend(ABC):
 
     @abstractmethod
     def bind(self, host_pages: torch.Tensor) -> None:
-        """Register the host pool's tensor, laid out ``[layers, pages, ...]``. Every put and get names
-        pages of it."""
+        """Register the host pool's pages, laid out ``[pages, layers, ...]``: each page is one contiguous
+        piece, its layers in order, and is one store object. Every put and get names pages of it."""
 
     @abstractmethod
     def exists(self, keys: list[str]) -> list[bool]:
@@ -62,10 +62,12 @@ class KVStoreBackend(ABC):
 def page_layout(host_pages: torch.Tensor, resource_key: str) -> str:
     """A short name for which KV cache a page belongs to and its byte layout, so a page another cache of the
     model stored, or one stored under another layout, never matches. Within a process each cache has an index
-    of its own; in the store they share one namespace. It names the stored object (its layers in order, each a
-    block of this shape and dtype), not the host tensor's order, so a host pool laid out another way that stores
-    the same bytes must give the same name, or every stored page becomes a miss."""
-    shape = (tuple(host_pages.shape[:1]), tuple(host_pages.shape[2:]), str(host_pages.dtype))
+    of its own; in the store they share one namespace. ``host_pages`` is laid out as `KVStoreBackend.bind`
+    takes it. The name covers the stored object (its layers in order, each a block of this shape and dtype),
+    not the host tensor's order: the layer-major host pool before this one stored the same bytes for a page
+    under the same name, so its pages still match, and a later layout that stores the same bytes must keep it
+    too, or every stored page becomes a miss."""
+    shape = (tuple(host_pages.shape[1:2]), tuple(host_pages.shape[2:]), str(host_pages.dtype))
     return fingerprint(resource_key, *shape).hex()[:16]
 
 

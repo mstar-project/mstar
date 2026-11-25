@@ -1,8 +1,8 @@
 """Mooncake Store as a KV store backend.
 
 One client per KV cache with a store. The host pool's tensor is registered once, and each page is one store
-object made of its per-layer blocks: a page is one block per layer, a layer's stride apart, which
-Mooncake's multi-buffer calls read and write without a staging copy.
+object: the host pool keeps a page's layers back to back, so a page is one buffer, which Mooncake reads in one
+transfer (and writes in slices of about 4 MiB) without a staging copy.
 """
 
 from __future__ import annotations
@@ -26,10 +26,11 @@ _LOCAL_BUFFER_BYTES = 64 << 20
 # Get codes Mooncake returns before any transfer starts: INVALID_PARAMS (a buffer of the wrong size, say),
 # REPLICA_IS_NOT_READY, OBJECT_NOT_FOUND, REPLICA_NOT_FOUND. Every other error may follow a transfer.
 _NOT_THERE = frozenset({-600, -703, -704, -710})
-# Mooncake's TCP transport queues at most this many transfers per peer (a page is one transfer per layer). A
+# Mooncake's TCP transport queues at most this many transfers per peer (a page is one on a get; a put cuts it
+# into slices of about 4 MiB, and the store tier caps a put at 32 MiB). On 0.3.13 a
 # call past it fails after a 60 s stall and leaves the client failing later transfers, so TCP calls are split
 # to a quarter of it: room for a put beside a get.
-_TCP_QUEUE_DEFAULT = 2048  # 0.3.13's: a call of 2,072 transfers failed there, one of 2,044 didn't
+_TCP_QUEUE_DEFAULT = 2048  # 0.3.13's: a call of 2,072 transfers failed there, one of 2,044 didn't; 0.3.14's is 65,535
 
 
 def _tcp_queue() -> int:
@@ -79,14 +80,11 @@ class MooncakeStore(KVStoreBackend):
         rc = self._store.register_buffer(self._base, self._registered)
         if rc != 0:
             raise RuntimeError(f"Mooncake Store couldn't register the host pool ({self._registered} bytes): {rc}")
-        self._layers = host_pages.shape[0]
-        self._num_pages = host_pages.shape[1]
-        self._block = host_pages[0, 0].numel() * host_pages.element_size()
-        self._sizes = [self._block] * self._layers
-        self._pages_per_call = max(1, _tcp_queue() // 4 // self._layers) if self._tcp else self._num_pages
+        self._page = host_pages[0].numel() * host_pages.element_size()
+        self._pages_per_call = max(1, _tcp_queue() // 4) if self._tcp else host_pages.shape[0]
 
-    def _blocks(self, page: int) -> list[int]:
-        return [self._base + (layer * self._num_pages + page) * self._block for layer in range(self._layers)]
+    def _buffers(self, pages: list[int]) -> list[int]:
+        return [self._base + page * self._page for page in pages]
 
     def exists(self, keys: list[str]) -> list[bool]:
         self._reopen_if_closed()
@@ -103,9 +101,8 @@ class MooncakeStore(KVStoreBackend):
         with self._lock.shared():
             for at in range(0, len(keys), self._pages_per_call):
                 part = pages[at:at + self._pages_per_call]
-                codes += self._store.batch_put_from_multi_buffers(
-                    keys[at:at + self._pages_per_call], [self._blocks(page) for page in part],
-                    [self._sizes] * len(part),
+                codes += self._store.batch_put_from(
+                    keys[at:at + self._pages_per_call], self._buffers(part), [self._page] * len(part),
                 )
         return [code == 0 for code in codes]
 
@@ -151,15 +148,15 @@ class MooncakeStore(KVStoreBackend):
         return client
 
     def _get(self, keys: list[str], pages: list[int]) -> list[GetResult]:
-        whole = self._block * self._layers
         results: list[GetResult] = []
         for at in range(0, len(keys), self._pages_per_call):
             part = pages[at:at + self._pages_per_call]
-            codes = self._store.batch_get_into_multi_buffers(
-                keys[at:at + self._pages_per_call], [self._blocks(page) for page in part], [self._sizes] * len(part),
+            codes = self._store.batch_get_into(
+                keys[at:at + self._pages_per_call], self._buffers(part), [self._page] * len(part),
             )
             chunk = [
-                GetResult.ARRIVED if code == whole else GetResult.MISSING if code in _NOT_THERE else GetResult.FAILED
+                GetResult.ARRIVED if code == self._page else GetResult.MISSING if code in _NOT_THERE
+                else GetResult.FAILED
                 for code in codes
             ]
             results += chunk

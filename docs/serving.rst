@@ -627,7 +627,10 @@ transfer going after reporting it, and closing the client is what stops it from 
 pages that are reused next. Pages of a request moved to the host when the GPU pool runs short aren't
 written to the store yet. A hit longer than ``read_share`` of ``cpu_offload_pages`` is cut (logged
 once) and its rest recomputed, so for whole hits size the two together: at the default of an eighth,
-the host pool needs about eight times the pages of the longest prompt the store should serve. A
+the host pool needs about eight times the pages of the longest prompt the store should serve. Under a
+store the host pool keeps each page's layers together, so Mooncake reads a page in one transfer; copies of
+adjacent pages between the GPU and the host pool then run up to about a quarter slower where one layer of a
+page is 16 KiB, 5% at 64 KiB and 2% at 256 KiB, so a host pool without a store keeps the GPU's layout. A
 store read pays off only where copying the pages beats recomputing
 them. Over Mooncake's TCP transport on one H100, with ``MC_TCP_LANES_PER_PEER`` (Mooncake's TCP
 connections to each peer, 1 by default) at 4, a store hit reached the first token of Bagel's

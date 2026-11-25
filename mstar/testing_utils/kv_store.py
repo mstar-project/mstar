@@ -29,7 +29,7 @@ class MemoryStore(KVStoreBackend):
     def put(self, keys: list[str], pages: list[int]) -> list[bool]:
         self.calls.append("put")
         for key, page in zip(keys, pages, strict=True):
-            self.pages.setdefault(key, self._host[:, page].clone())
+            self.pages.setdefault(key, self._host[page].clone())
         return [True] * len(keys)
 
     def get(self, keys: list[str], pages: list[int]) -> list[GetResult]:
@@ -38,9 +38,9 @@ class MemoryStore(KVStoreBackend):
         found = []
         for key, page in zip(keys, pages, strict=True):
             stored = self.pages.get(key)
-            ok = stored is not None and stored.shape == self._host[:, page].shape
+            ok = stored is not None and stored.shape == self._host[page].shape
             if ok:
-                self._host[:, page].copy_(stored)
+                self._host[page].copy_(stored)
             found.append(GetResult.ARRIVED if ok else GetResult.MISSING)
         return found
 
@@ -66,7 +66,9 @@ class CpuHostPool(CPUPagePool):
         self._refused_unlogged = 0
         self.dropped = self.written = self.cancelled = self.guaranteed = 0
         self._dropped_logged_at = self._guaranteed_logged_at = None
-        self.cpu_kv_cache = torch.zeros((layers, max_cpu_pages, *page_shape))
+        # laid out as the real pool's under a store
+        self.store_pages = torch.zeros((max_cpu_pages, layers, *page_shape))
+        self.cpu_kv_cache = self.store_pages.transpose(0, 1)
 
     def copy_out(self, gpu_kv_cache, copies):
         self.cpu_kv_cache[:, copies.cpu] = gpu_kv_cache[:, copies.gpu]

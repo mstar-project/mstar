@@ -670,6 +670,7 @@ class KVManager(AttentionResource):
             self._cpu_pool = CPUPagePool(
                 config=cfg, kv_cache=self.kv_cache,
                 arena=new_page_arena(cfg.units(cfg.cpu_offload_pages)),
+                whole_pages=cfg.store is not None,
             )
         # a store shared by processes, under the host pool (`PagedKVConfig.store`)
         self._store: StoreTier | None = None
@@ -990,9 +991,10 @@ class KVManager(AttentionResource):
             raise ValueError(f"KV {name}: can't use the store: " + "; ".join(problems))
 
     def _open_store(self, backend: KVStoreBackend, config: KVStoreConfig) -> None:
-        host = self._cpu_pool.cpu_kv_cache
-        backend.bind(host)
-        io = StoreIO(backend, config, page_layout(host, self.name), host[:, 0].numel() * host.element_size())
+        pages = self._cpu_pool.store_pages
+        assert pages is not None, f"KV {self.name}: a host pool under a store keeps whole pages"
+        backend.bind(pages)
+        io = StoreIO(backend, config, page_layout(pages, self.name), pages[0].nbytes)
         self._store = StoreTier(io, self._cpu_pool, self.config.tokens_per_page)
 
     def close_prefix_cache(self) -> None:

@@ -71,6 +71,7 @@ class CPUPagePool:
         config: PagedKVConfig,
         kv_cache: KVCache,
         arena: "PageArena",
+        whole_pages: bool = False,
     ):
         self.config = config
         self.arena = arena
@@ -78,16 +79,23 @@ class CPUPagePool:
         # the arena reports owner changes to the index, so `room` reads the evictable set
         arena.index = self.index
 
-        # same layout as the device cache, on pinned memory so the copies can
-        # be async
-        self.cpu_kv_cache = torch.empty(
-            kv_cache.tensor.shape[0],
-            arena.max_num_pages,
-            *kv_cache.tensor.shape[2:],  # one page: K/V axis under NHD, latent under MLA
-            dtype=kv_cache.dtype,
-            device="cpu",
-            pin_memory=True,
-        )
+        # On pinned memory so the copies can be async, seen by every copy as the device cache's
+        # ``[layers, pages, ...]``. With ``whole_pages`` (a pool under a KV store) each page is one piece, its
+        # layers in order (``store_pages``, ``[pages, layers, ...]``), so the store reads a page in one transfer, and
+        # `cpu_kv_cache` sees a layer's pages a whole page apart. Copies of adjacent pages to and from the device
+        # then go in smaller rows: up to about a quarter slower at 16 KiB a layer of a page, 5% at 64 KiB and 2% at
+        # 256 KiB. So a pool with no store keeps the device cache's layout.
+        layers, page = kv_cache.tensor.shape[0], kv_cache.tensor.shape[2:]  # K/V axis under NHD, latent under MLA
+        self.store_pages: torch.Tensor | None = None
+        if whole_pages:
+            self.store_pages = torch.empty(
+                arena.max_num_pages, layers, *page, dtype=kv_cache.dtype, device="cpu", pin_memory=True,
+            )
+            self.cpu_kv_cache = self.store_pages.transpose(0, 1)
+        else:
+            self.cpu_kv_cache = torch.empty(
+                layers, arena.max_num_pages, *page, dtype=kv_cache.dtype, device="cpu", pin_memory=True,
+            )
 
         # {request_id: {label: OffloadedStream}}
         self.offloaded: dict[str, dict[str, OffloadedStream]] = {}

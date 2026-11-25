@@ -402,7 +402,7 @@ def test_a_call_waiting_behind_another_isnt_charged_for_the_wait():
     gate = _Gate()
     clock = _Clock()
     io = StoreIO(gate, _config(timeout_ms=1000, floor_gbps=1e-9), "layout", page_bytes=1, clock=clock)
-    gate.bind(torch.zeros(1, 8, 1))
+    gate.bind(torch.zeros(8, 1, 1))
     first = io.get([b"a"] * 4, [0, 1, 2, 3])     # 4 bytes at the floor: a 4 s deadline
     assert gate.started.wait(10)
     second = io.get([b"b"], [4])                 # 1 s and 1 byte: queued behind the first
@@ -630,6 +630,10 @@ def _booted(monkeypatch, shared: dict) -> KVManager:
 def test_a_prompt_round_trips_through_a_real_host_pool(monkeypatch):
     shared: dict = {}
     writer = _booted(monkeypatch, shared)
+    host = writer._cpu_pool
+    assert host.store_pages is not None and host.cpu_kv_cache[:, 0].is_contiguous(), (
+        "a host pool under a store doesn't keep each page in one piece"
+    )
     _ingest(writer, "a", PROMPT)
     step = _run(writer, "a", len(PROMPT))
     pages = list(writer._streams["a"]["main"].page_indices)
@@ -741,7 +745,7 @@ def test_a_hung_read_holds_only_its_own_host_pages():
 
 def test_refused_puts_stop_writes_not_reads():
     io = StoreIO(_NoRoom(), CONFIG, "layout", page_bytes=1, clock=_Clock())
-    io.backend.bind(torch.zeros(1, 8, 1))
+    io.backend.bind(torch.zeros(8, 1, 1))
     for i in range(5):
         future = io.put([bytes([i])], [i])
         wait([future])
@@ -952,20 +956,23 @@ class _FakeMooncake:
         self.calls.append(("exists", len(keys)))
         return [1] * len(keys)
 
-    def batch_put_from_multi_buffers(self, keys, blocks, sizes) -> list[int]:
+    def batch_put_from(self, keys, buffers, sizes) -> list[int]:
+        assert sizes == [self.page_bytes] * len(keys), "a page wasn't put as one buffer"
         self.calls.append(("put", len(keys)))
         return [0] * len(keys)
 
-    def batch_get_into_multi_buffers(self, keys, blocks, sizes) -> list[int]:
+    def batch_get_into(self, keys, buffers, sizes) -> list[int]:
+        assert sizes == [self.page_bytes] * len(keys), "a page wasn't read as one buffer"
         self.calls.append(("get", len(keys)))
         return [-800 if key in self.fail else self.page_bytes for key in keys]
 
 
 def _mooncake_over_tcp(fail: frozenset[str] = frozenset(), client=_FakeMooncake) -> tuple[MooncakeStore, list]:
-    """A Mooncake backend over TCP on a host pool of 32 layers, so a call takes 2048 // 4 // 32 = 16 pages, with
-    the clients it opens, first to last; only the first fails ``fail``."""
-    host = torch.zeros((32, 64, 16))
-    page_bytes = host[:, 0].numel() * host.element_size()
+    """A Mooncake backend over TCP on a host pool of 64 pages of 32 layers, with the clients it opens, first to
+    last; only the first fails ``fail``. A page is one transfer, so under a TCP queue of 64 transfers a call
+    takes 64 // 4 = 16 pages."""
+    host = torch.zeros((64, 32, 16))
+    page_bytes = host[0].numel() * host.element_size()
     clients: list = []
 
     def open_client():
@@ -982,9 +989,9 @@ def _mooncake_over_tcp(fail: frozenset[str] = frozenset(), client=_FakeMooncake)
 
 
 def test_mooncake_calls_over_tcp_stay_under_its_queue(monkeypatch):
-    """A page is a transfer per layer, and a call past Mooncake's TCP queue (2048 transfers a peer) fails and
-    leaves the client failing later transfers."""
-    monkeypatch.delenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", raising=False)
+    """A page is one transfer, and on Mooncake 0.3.13 a call past its TCP queue fails and leaves the client
+    failing later transfers, so a call takes at most a quarter of the queue."""
+    monkeypatch.setenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "64")
     store, (fake,) = _mooncake_over_tcp()
     keys, pages = [f"k{i}" for i in range(40)], list(range(40))
 
@@ -992,17 +999,17 @@ def test_mooncake_calls_over_tcp_stay_under_its_queue(monkeypatch):
     assert store.get(keys, pages) == [GetResult.ARRIVED] * 40
     assert fake.calls == [("put", 16), ("put", 16), ("put", 8), ("get", 16), ("get", 16), ("get", 8)]
 
-    monkeypatch.setenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "8192")
+    monkeypatch.delenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER")
     store, (fake,) = _mooncake_over_tcp()
     store.get(keys, pages)
-    assert fake.calls == [("get", 40)], "a deployment's larger queue wasn't used"
+    assert fake.calls == [("get", 40)], "the default queue (2048 transfers) didn't take the read in one call"
 
 
 def test_a_failed_mooncake_get_ends_the_read_and_restarts_the_client(monkeypatch):
     """Pages after a failed one aren't read, since nothing after it is filed. Mooncake keeps writing a failed
     transfer's bytes after it reports the failure, and closing the client is what stops it, so a get that
     returns has closed the client and opened another."""
-    monkeypatch.delenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", raising=False)
+    monkeypatch.setenv("MC_TCP_MAX_QUEUED_TRANSFERS_PER_PEER", "64")
     store, clients = _mooncake_over_tcp(fail=frozenset({"k20"}))
     keys, pages = [f"k{i}" for i in range(40)], list(range(40))
     results = store.get(keys, pages)
@@ -1247,3 +1254,15 @@ def test_removing_one_of_two_requests_on_a_shared_read_leaves_the_other_waiting(
     _ready_after(kv, "b")
     assert _probe(kv, "b", PROMPT) == 5 * PAGE_SIZE
     kv._assert_host_pages_conserved()
+
+
+def test_the_store_names_pages_as_the_layer_major_pool_did():
+    """The host pool kept a layer's pages back to back before it kept a page's; it stored the same bytes for a
+    page, so the store's name for a page must not change with it, or every page stored before reads as a miss.
+    The values are what the layer-major pool named a Bagel page and an MLA page."""
+    from mstar.engine.resources.kv.store.base import page_layout
+
+    nhd = torch.empty(64, 28, 2, 128, 4, 128, dtype=torch.bfloat16, device="meta")
+    mla = torch.empty(64, 61, 128, 576, dtype=torch.bfloat16, device="meta")
+    assert page_layout(nhd, "kv") == "64624dd56e307969"
+    assert page_layout(mla, "kv_cache") == "3ee94924f5b78de3"
