@@ -572,7 +572,10 @@ def _sp_decode(rank: int, world: int, store: str, out: str) -> None:
         vae.decoder.forward = lambda *args, **kwargs: calls.append(1) or decode(*args, **kwargs)
         with torch.no_grad():
             split = H3VideoDecoderSubmodule(vae, config)
-            _plan(split, _sp_resources(_model(), [VAE_SHARD], group), ["r0", "r1"], layout)
+            model = _model()
+            res = _sp_resources(model, [VAE_SHARD], group)
+            split.bind_node_state(node_handles(model, "vae_decoder", res))
+            _plan(split, res, ["r0", "r1"], layout).begin_calls()
             frames = split.run_batch(rows, layout)["video_output"]
             torch.save(len(calls), f"{out}.{rank}.calls")
             if rank == 0:  # at the same thread count: CPU reductions round by it
