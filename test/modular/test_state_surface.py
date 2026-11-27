@@ -173,6 +173,7 @@ SNAPSHOT = {
         ["labels", "KEYWORD_ONLY", "frozenset({'main'})"],
         ["walks", "KEYWORD_ONLY", 'None'],
         ["exchange", "KEYWORD_ONLY", "'auto'"],
+        ["independent", "KEYWORD_ONLY", 'False'],
     ],
     "SlotLease": [
         ["slot", "POSITIONAL_OR_KEYWORD", None],

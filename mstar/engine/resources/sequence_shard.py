@@ -91,9 +91,9 @@ class SeqShardSpec(NodeResourceSpec):
     label this shard lists (``RaggedAttentionSpec.labels``); a shard that never splits stops them
     all splitting.
 
-    ``exchanges=False`` declares that no op on the node mixes a listed label's units (a video
-    decoder's independent clips): nothing exchanges them, so the node needs no attention, and a
-    rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).
+    ``exchanges=False`` (an independent `SeqShard`) declares that no op on the node mixes a listed
+    label's units (a video decoder's clips): nothing exchanges them, so the node needs no attention,
+    and a rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).
 
     The attention and position resources on the node take this as a dependency in their own
     ``derive``. A model declares no step for it: its step is the node's segments and
@@ -909,8 +909,8 @@ def sequence_parallel_refusals(
     if not shard.exchanges:
         if any(spec.resolve_exchange(by_key) != "none" for spec in specs):
             refusals.append(
-                f"node {node!r} declares SeqShardSpec {shard.resource_key!r} with exchanges=False, which can hand "
-                "a rank no tokens, beside an attention that exchanges split tokens"
+                f"node {node!r}'s sequence shard {shard.resource_key!r} is independent (exchanges=False), which can "
+                "hand a rank no tokens, beside an attention that exchanges split tokens"
             )
     for spec in specs:
         refusals += spec.split_step_refusals(node, shard, tp, sp, by_key)

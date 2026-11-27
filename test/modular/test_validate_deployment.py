@@ -516,8 +516,8 @@ def test_a_node_storing_kv_by_position_keeps_its_window_layers_whole(resources, 
 
 
 @pytest.mark.parametrize("attention, pattern", [
-    (_attention, r"exchanges=False, which can hand a rank no tokens, beside an attention that exchanges"),
-    (_cross, r"ragged cross-attention 'xattn' .* declares exchanges=False, which can leave a rank no tokens"),
+    (_attention, r"is independent \(exchanges=False\), which can hand a rank no tokens, beside an attention that"),
+    (_cross, r"ragged cross-attention 'xattn' .* is independent \(exchanges=False\), which can leave a rank no tokens"),
 ], ids=["attention", "cross_attention"])
 def test_a_split_without_exchanges_beside_an_attention_is_refused(attention, pattern):
     """A split nothing exchanges can give a rank no tokens, which no attention over them can take."""
