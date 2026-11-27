@@ -284,17 +284,23 @@ def test_a_moe_gemm_row_launches_the_tiles_it_was_written_from():
 
 
 @pytest.mark.parametrize("m", [1, 64, 512, 4096])
-def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m):
+def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m, monkeypatch):
     """On AMD GPUs the tiles run at two stages on one to eight warps, and each tile's HIP variants
-    keep matrix_instr_nonkdim within its row and column blocks. The NVIDIA space is the default."""
+    keep matrix_instr_nonkdim within its row and column blocks. Left to itself, the sweep searches
+    the space of the platform it runs on."""
     pytest.importorskip("triton")
     from benchmark.kernels.moe_gemm import AMD_OPTIONS, amd_variants, candidates
+    from mstar import platforms
 
     amd = list(candidates(m, 8, amd=True))
+    nvidia = list(candidates(m, 8, amd=False))
     assert amd and {c["num_stages"] for c in amd} == {2}
     assert {c["num_warps"] for c in amd} == {1, 2, 4, 8}
-    assert list(candidates(m, 8)) == list(candidates(m, 8, amd=False))  # off ROCm
-    assert {c["num_warps"] for c in candidates(m, 8, amd=False)} == {4, 8}
+    assert {c["num_warps"] for c in nvidia} == {4, 8}
+    # the platform is set here, so the test reads the same on an AMD GPU as on NVIDIA or CPU
+    for platform, space in ((platforms.RocmPlatform(), amd), (platforms.CudaPlatform(), nvidia)):
+        monkeypatch.setattr(platforms, "resolve_platform", lambda platform=platform: platform)
+        assert list(candidates(m, 8)) == space
     for cfg in amd[:: max(1, len(amd) // 20)]:
         variants = list(amd_variants(cfg))
         assert variants and all(set(AMD_OPTIONS) <= set(v) and v.items() >= cfg.items() for v in variants)
