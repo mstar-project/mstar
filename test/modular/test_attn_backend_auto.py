@@ -550,6 +550,45 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
     assert public_surface(rocm_default) == expected
 
 
+def capability_flags(manager) -> dict[str, bool]:
+    """Every bool a resource declares about what it can do (``supports_*``,
+    ``prefix_skip_safe``), which the engine reads at load to refuse a node."""
+    names = [n for n in dir(type(manager)) if n.startswith("supports_") or n == "prefix_skip_safe"]
+    return {n: getattr(manager, n) for n in names if isinstance(getattr(manager, n), bool)}
+
+
+# What AITER's paged manager can't do that FlashInfer's can. Each is a pool or a node
+# AUTO keeps on FlashInfer on ROCm, so only a config naming ``aiter`` meets the refusal.
+AITER_PAGED_LACKS = {"supports_split_steps", "supports_context_parallel"}
+
+
+@pytest.mark.parametrize("kind", ["paged", "cross"])
+def test_rocm_paged_and_cross_managers_declare_what_flashinfers_do(rocm, kind):
+    """The engine refuses at load a node whose resources lack a flag it needs
+    (``supports_drop`` under a rebuild policy: Qwen3.5, Orpheus, Omni's Thinker),
+    and what AUTO builds on ROCm merges without a conflict, so a flag main adds
+    later fails here instead of at load on an AMD GPU."""
+    rocm()
+    build = AttentionManager.build if kind == "paged" else CrossAttentionManager.build
+    spec = attention_spec if kind == "paged" else cross_spec
+    aiter, flashinfer = (
+        build(spec(backend=b), kv_info(paged(128))) for b in (AttnBackend.AUTO, AttnBackend.FLASHINFER)
+    )
+    assert type(aiter) is (AiterPagedAttentionManager if kind == "paged" else AiterCrossManager)
+    expected, got = capability_flags(flashinfer), capability_flags(aiter)
+    lacks = AITER_PAGED_LACKS if kind == "paged" else set()
+    assert {n: v for n, v in got.items() if n not in lacks} == {n: v for n, v in expected.items() if n not in lacks}
+    assert all(expected[n] and not got[n] for n in lacks), "a difference listed here that is gone"
+    if kind == "paged":
+        assert aiter.supports_drop is True
+        # the node's sequence shard is a dependency, as for FlashInfer's (`AttentionManager.depends_on`)
+        aiter._shard_key = flashinfer._shard_key = "seq"
+        assert aiter.depends_on() == flashinfer.depends_on() == {"kv", "seq"}
+    # it keeps no resident table, so a resident node runs its steps without one, and the
+    # base class's resident query packing (FlashInfer's `_resident_qo_indptr`) is never reached
+    assert aiter.resident_refusal() is not None
+
+
 def test_yaml_names_the_aiter_backends():
     spec = attention_spec()
     spec.apply_yaml_overrides(backend="aiter")

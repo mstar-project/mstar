@@ -391,6 +391,10 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
     own maxima.
     """
 
+    # it keeps nothing per request (the pages are the KV resource's), so a rebuild
+    # never runs over stale state here, as for `FlashInferManager`
+    supports_drop = True
+
     def __init__(
         self,
         kv_cache: str,
@@ -419,9 +423,6 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._preplan_delegated = False
         # FlashInfer manager for non-causal steps with multi-query rows
         self._fallback: AttentionManager | None = None
-
-    def depends_on(self):
-        return {self._kv_cache_name}
 
     @property
     def supports_preplan(self):
