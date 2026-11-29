@@ -200,7 +200,7 @@ def test_amd_rope_reads_the_cos_sin_cache(stack, interleave):
 
 def test_amd_without_the_fork_names_it(stack):
     stack(RocmPlatform(), rocm_fork=False)
-    with pytest.raises(RuntimeError, match="amd-flashinfer"):
+    with pytest.raises(RuntimeError, match="needs amd-flashinfer.*in place of flashinfer-python"):
         norm_ops._rmsnorm(torch.ones(1, 8), torch.ones(8), eps=1e-5)
 
 
