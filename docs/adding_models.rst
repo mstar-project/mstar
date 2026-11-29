@@ -1398,7 +1398,9 @@ fails at build where cuDNN can't run it: on a cross-attention or block-causal re
 GQA, in a dtype other than bf16 / fp16, or at a head dim FlashInfer pads. Where no table has the
 geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. On ROCm ``AUTO`` is ``AITER``
 instead (AITER's varlen flash attention, or FlashInfer if AITER is missing, and always FlashInfer
-for block-causal attention), and reads no table. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
+for block-causal attention), and reads no table. Key-prefix attention, and a node whose steps
+split over SP ranks, which the AITER managers don't take, get ``DENSE`` there: the same AITER
+kernel through the dense managers. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
 ``cu_seqlens`` buffers and runs FA3 ``flash_attn_varlen`` (AITER on ROCm) instead, with
 no page scatter. If that kernel is not importable, or the spec is a
 ``RaggedBlockCausalAttentionSpec`` (whose overlapping prefixes varlen cannot express),
