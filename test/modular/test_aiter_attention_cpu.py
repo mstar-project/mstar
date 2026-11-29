@@ -321,15 +321,54 @@ def test_a_captured_ragged_run_keeps_every_layers_output(monkeypatch):
         return q * 2
 
     monkeypatch.setattr(rocm_ragged, "_varlen", lambda: fake_varlen)
+    monkeypatch.setattr(rocm_ragged, "zero_unplanned_rows", _zero_rows_from_total)
     m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
     step = AttentionStep(segments=(Segment("a", "img", 30),), causal=False)
     m.plan(step, StepContext(request_ids=["a"], graph_walk="w", slot=0, capture=False, slot_lease=lease(1, 64)))
     q1, q2 = torch.randn(64, 4, 72, dtype=torch.bfloat16), torch.randn(64, 4, 72, dtype=torch.bfloat16)
     first = m.run(q1, q1, q1, "img")
     second = m.run(q2, q2, q2, "img")
-    assert torch.equal(first, q1 * 2) and torch.equal(second, q2 * 2)
+    assert torch.equal(first[:30], q1[:30] * 2) and torch.equal(second[:30], q2[:30] * 2)
+    assert first.data_ptr() != second.data_ptr()
     assert all("out" not in kw for kw in calls), "the manager hands the kernel no output buffer"
     assert calls[0]["causal"] is False and calls[0]["softmax_scale"] == 72 ** -0.5
+
+
+def _zero_rows_from_total(out, qo_indptr):
+    """`zero_unplanned_rows` in torch: the Triton one needs a GPU."""
+    out[int(qo_indptr[-1]):] = 0
+    return out
+
+
+@pytest.mark.parametrize("leased", [True, False])
+def test_a_captured_ragged_runs_rows_past_its_plan_read_back_zero(monkeypatch, leased):
+    """Under capture the kernel writes only the planned rows, so the rest would hold
+    what the graph pool had (an earlier replay's, maybe NaN), which a token-bucketed
+    model reads as the next layer's K/V. The manager zeroes them from the plan's
+    total on the device, as main's dense wrapper does; an eager step has no tail."""
+    monkeypatch.setattr(rocm_ragged, "_varlen", lambda: lambda q, *args, **kwargs: torch.full_like(q, float("nan")))
+    zeroed = []
+
+    def record(out, qo_indptr):
+        zeroed.append(qo_indptr.tolist())
+        return _zero_rows_from_total(out, qo_indptr)
+
+    monkeypatch.setattr(rocm_ragged, "zero_unplanned_rows", record)
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
+    step = AttentionStep(segments=(Segment("a", "img", 30), Segment("b", "img", 10)), causal=False)
+    m.plan(step, StepContext(
+        request_ids=["a", "b"], graph_walk="w", slot=0, capture=False,
+        slot_lease=lease(2, 64) if leased else None,
+    ))
+    rows = 64 if leased else 40
+    q = torch.randn(rows, 4, 72, dtype=torch.bfloat16)
+    out = m.run(q, q, q, "img")
+    if leased:
+        # the padding segments carry the planned total, which the zeroing reads
+        assert zeroed == [[0, 30, 40, 40, 40]]
+        assert not out[40:].any() and out[:40].isnan().all()
+    else:
+        assert zeroed == []
 
 
 def test_ragged_cross_pairs_plan_their_own_key_layout():

@@ -37,6 +37,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
+from mstar.engine.resources.attn.ragged.wrappers import zero_unplanned_rows
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.step import Segment, SlotLease, StepContext
 
@@ -71,6 +72,8 @@ class _RaggedPlan(NamedTuple):
     num_segments: int  # real, before padding to a bucket
     num_tokens: int  # real query tokens
     causal: bool
+    # leased (a captured bucket), whose rows past ``cu_seqlens_q[-1]`` are zeroed after the kernel
+    captured: bool
 
 
 def _cu(segments: list[Segment]) -> np.ndarray:
@@ -223,6 +226,7 @@ class _AiterRaggedBase:
             num_segments=n_seg,
             num_tokens=q_tokens,
             causal=causal,
+            captured=lease is not None,
         )
 
     ### Submodule-level functionality
@@ -256,8 +260,12 @@ class _AiterRaggedBase:
         self-attention). The output is in the resource's dtype, like
         FlashInfer's, and is the kernel's own allocation: a fresh tensor per
         call, which under capture is a block of the graph pool that a replay
-        writes at the same address. Rows past the planned tokens (a padded
-        bucket's empty segments) are not written and are not a result.
+        writes at the same address. In a captured step the kernel writes only
+        the planned rows, so the rest (a padded bucket's empty segments) would
+        hold whatever the graph pool had, possibly NaN from an earlier replay,
+        and a token-bucketed model reads them as the next layer's K/V. They are
+        zeroed in the graph after the kernel, as main's dense wrapper does for
+        the same AITER function, and read back zero like FlashInfer's.
         """
         if return_lse:
             raise NotImplementedError(
@@ -277,7 +285,12 @@ class _AiterRaggedBase:
             softmax_scale=self._config.sm_scale, causal=plan.causal,
         )
         # the kernel returns (out, lse) when asked for the log-sum-exp; plain out otherwise
-        return out[0] if isinstance(out, tuple) else out
+        out = out[0] if isinstance(out, tuple) else out
+        if plan.captured:
+            # the padding entries of cu_seqlens_q hold the planned total, so this
+            # reads it on the device, on every replay
+            out = zero_unplanned_rows(out, plan.cu_seqlens_q)
+        return out
 
 
 def _round(n: int) -> int:
