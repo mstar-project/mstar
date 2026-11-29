@@ -170,8 +170,11 @@ def test_compiled_fused_experts_takes_the_per_pair_crossover_of_its_gpus_entry(t
             logits = torch.rand(tokens, experts, device="cuda")
             pairs.clear()
             torch.testing.assert_close(compiled(x, logits), run(x, logits), atol=1e-2, rtol=1e-2)
-            # the compiled call and the eager one each take the per-pair path, up to the crossover
-            assert len(pairs) == (2 if tokens <= crossover else 0), (tokens, pairs)
+            # the compiled call and the eager one each take the per-pair path, up to the crossover;
+            # on ROCm `runs_per_pair` keeps every count on the grouped path (its per-pair tiles
+            # target NVIDIA GPUs), whatever the entry says
+            per_pair = tokens <= crossover and not current_platform.is_rocm()
+            assert len(pairs) == (2 if per_pair else 0), (tokens, pairs)
 
 
 @CUDA
