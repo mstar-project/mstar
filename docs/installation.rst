@@ -114,9 +114,14 @@ Attention on AMD GPUs (ROCm)
 On a ROCm build of PyTorch, attention runs on AMD's libraries, which are not mstar
 dependencies. Install ``amd-aiter`` (AITER) for the default paged, cross and ragged
 attention, and ``amd-flashinfer`` (AMD's FlashInfer build) for what AITER's kernels do
-not cover: a cache that keeps a sliding window, power-of-two page sizes up to 64, and
-non-causal steps with several queries per row. The server stops at startup with an error
-naming the missing package when the model needs it.
+not cover. ``AUTO`` builds AMD's FlashInfer at a power-of-two page size up to 64, and for an
+attention with a sliding window (declared, or kept by its cache), an ``sm_scale``, a
+``context_parallel`` cache or a node whose steps split over SP ranks; for these the server
+stops at startup with an error naming ``amd-flashinfer`` when it is missing. Two cases need
+it only once they run, so a missing build stops them at capture warmup if their walk is
+captured, and otherwise at the first request that reaches them: a non-causal step with
+several queries per row (a DiT denoise, a prefix-LM prompt), which AITER's paged attention
+hands to AMD's FlashInfer build, and block-causal ragged attention.
 
 Optional dependencies
 ---------------------

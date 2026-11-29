@@ -1001,7 +1001,8 @@ The spec types are:
        pool and a node whose steps split over SP ranks, which AITER's manager doesn't take.
        FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
        a non-causal step with more than one query per row runs on AMD's FlashInfer
-       build, which then has to be installed. FlashInfer, AITER, dense and MLA attention
+       build, which then has to be installed (checked when the first such step is planned,
+       not at startup). FlashInfer, AITER, dense and MLA attention
        require a ``PagedKVConfig``, and FlexAttention requires a ``RingKVConfig``.
        ``DENSE`` runs one varlen pass over each stream's frozen prefix (gathered from the
        pages once) and the step's fresh K/V, eager only: FA3 (AITER on ROCm), or
