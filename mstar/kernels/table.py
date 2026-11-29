@@ -88,6 +88,40 @@ class DeviceKey:
         return tuple(dict.fromkeys(stems))
 
 
+# What libdrm calls an AMD GPU whose PCI id its amdgpu.ids file doesn't list. The copies that
+# ROCm 7.2 and torch's ROCm wheels ship list the MI325X's virtual function (0x74b9) under no
+# name, so on a DigitalOcean MI325X torch reports this for it.
+_AMD_UNNAMED = "AMD Radeon Graphics"
+# PCI device ids of the AMD GPUs a table is tuned for, by the name a complete amdgpu.ids gives.
+_AMD_PCI_NAMES = {
+    0x74A1: "AMD Instinct MI300X",
+    0x74B5: "AMD Instinct MI300X VF",
+    0x74A5: "AMD Instinct MI325X",
+    0x74B9: "AMD Instinct MI325X VF",
+}
+
+
+def _amd_pci_device_id(device: int | None) -> int | None:
+    """The PCI device id of ROCm device ``device`` from sysfs, or None if it can't be read."""
+    props = torch.cuda.get_device_properties(torch.cuda.current_device() if device is None else device)
+    bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+    try:
+        return int(Path(f"/sys/bus/pci/devices/{bdf}/device").read_text().strip(), 16)
+    except (OSError, ValueError):
+        return None
+
+
+def _amd_device_name(name: str, device: int | None) -> str:
+    """The name an AMD GPU's tables are filed under: an SR-IOV virtual function ("AMD Instinct
+    MI325X VF") reads the bare GPU's table, since it is the same silicon; libdrm's fallback name
+    is replaced by the GPU's own, found from its PCI id; and newer amdgpu.ids files' "Mi325X" is
+    spelled "MI325X", as the tables are."""
+    if name == _AMD_UNNAMED:
+        name = _AMD_PCI_NAMES.get(_amd_pci_device_id(device), name)
+    name = re.sub(r"^AMD Instinct Mi(?=\d)", "AMD Instinct MI", name)
+    return name.removesuffix(" VF")
+
+
 def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
     """The table key of a CUDA or ROCm device (the current one by default); None elsewhere,
     where no table applies."""
@@ -101,10 +135,7 @@ def device_key(device: torch.device | int | None = None) -> DeviceKey | None:
         return None
     name = torch.cuda.get_device_name(device)
     if current_platform.is_rocm():
-        # An AMD GPU passed to a VM through SR-IOV reports its name with " VF"
-        # appended ("AMD Instinct MI325X VF"). It is the same silicon, so it
-        # reads the table tuned for the bare GPU's name.
-        name = name.removesuffix(" VF")
+        name = _amd_device_name(name, device)
     return DeviceKey(name, current_platform.arch(device))
 
 
