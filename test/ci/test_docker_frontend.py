@@ -52,6 +52,14 @@ class DockerServerTests(unittest.TestCase):
                 stages = [m.start() for m in re.finditer(r"^FROM ", text, re.MULTILINE)]
                 self.assertTrue(len(stages) == 1 or match.start() < stages[1], stages)
 
+    def test_cuda_images_leave_the_hosts_rust_builds_out_of_the_context(self):
+        # COPY . would put a checkout's build trees into a layer the later rm can't shrink
+        for path in CUDA_DOCKERFILES:
+            with self.subTest(path.name):
+                lines = Path(f"{path}.dockerignore").read_text().splitlines()
+                ignored = {line.strip() for line in lines if not line.lstrip().startswith("#")}
+                self.assertLessEqual({"rust/target", "rust/server/target"}, ignored)
+
 
 if __name__ == "__main__":
     unittest.main()

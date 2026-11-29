@@ -97,7 +97,7 @@ RUN export RUSTUP_HOME=/tmp/rustup CARGO_HOME=/tmp/cargo PATH=/tmp/cargo/bin:$PA
     && cargo build --release --locked --manifest-path rust/server/Cargo.toml \
     && install -m 755 rust/server/target/release/mstar-server /usr/local/bin/mstar-server \
     && rm -rf /tmp/rustup /tmp/cargo rust/target rust/server/target \
-    && /opt/mstar/venv/bin/python -c "from mstar.api_server.rust_frontend import find_server_binary; \
+    && /opt/mstar/venv/bin/python -B -c "from mstar.api_server.rust_frontend import find_server_binary; \
         found = find_server_binary(); assert found == '/usr/local/bin/mstar-server', found"
 
 # Mooncake's default wheel is built for CUDA 12 (it links libcudart.so.12), so
