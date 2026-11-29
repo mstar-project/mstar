@@ -18,8 +18,9 @@ Install from PyPI
 -----------------
 
 Released versions are on PyPI as ``mstar-ai`` (``mstar-project`` and ``mstar-serve`` are
-alias packages that install the same thing). The import package and the console scripts
-are still ``mstar``. We recommend `uv <https://docs.astral.sh/uv/>`_ to create the
+alias packages that install the same thing). 0.3.0 has Linux wheels for CPython 3.12 to
+3.14 (x86_64 and aarch64), which carry the Rust extension and ``mstar-server``. The import
+package and the console scripts are still ``mstar``. We recommend `uv <https://docs.astral.sh/uv/>`_ to create the
 Python 3.12 environment:
 
 .. code-block:: bash
@@ -149,6 +150,11 @@ Model families and some output formats need extra packages, exposed as pip *extr
    * - ``.[fish_s2_pro]``
      - Fish Audio S2-Pro runtime: ``transformers``, ``flashinfer-python``, ``safetensors``,
        ``soundfile`` (reference-clip decoding), ``huggingface-hub``, ``mooncake-transfer-engine``.
+   * - ``.[kokoro]``
+     - Kokoro runtime: ``misaki`` (the G2P), ``spacy``, ``num2words``, ``huggingface-hub``,
+       ``transformers``. Kokoro needs Python 3.12: misaki declares support only below 3.13,
+       so on 3.13 and 3.14 the extra leaves it out, and Kokoro serves only requests that pass
+       ``phonemes``.
    * - ``.[omnivoice]``
      - OmniVoice TTS. The extra is empty on purpose: the runtime is the
        ``omnivoice`` package, installed separately from git —
@@ -167,7 +173,8 @@ Model families and some output formats need extra packages, exposed as pip *extr
        (speeds up the JIT build of the vendored MoE align kernel).
    * - ``.[waypoint]``
      - Index-hosted Waypoint dependencies: ``huggingface-hub``, ``safetensors``,
-       and ``tensordict`` for reference validation. The pinned TAEHV implementation
+       and ``tensordict`` for reference validation (left out on Python 3.14, where its
+       pinned 0.10.0 has no wheel; serving doesn't use it). The pinned TAEHV implementation
        must be installed separately as shown below; keeping its direct URL out of
        package metadata allows ``m-star`` to be published on PyPI. **Also needs**
        ``flash-attn-4``, which is installed separately —
@@ -198,7 +205,9 @@ Model families and some output formats need extra packages, exposed as pip *extr
        Convenient for a machine that serves multiple models; heavier and slower to
        install than a single family's extra. It excludes the separately installed
        TAEHV, ``flash-attn`` and ``qwen-tts`` packages; see below,
-       `flash-attn (LingBot-World)`_ and `qwen-tts (Qwen3-TTS)`_.
+       `flash-attn (LingBot-World)`_ and `qwen-tts (Qwen3-TTS)`_. On Python 3.13 and
+       3.14 it also leaves out misaki, so Kokoro needs Python 3.12, and on 3.14
+       ``tensordict``.
 
 Combine extras as needed (keep ``--torch-backend=auto`` on every install):
 

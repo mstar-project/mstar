@@ -1225,7 +1225,8 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../_autosummary/mstar.model.kokoro.g2p.html#mstar.model.kokoro.g2p.install_hint">[docs]</a>
 <span class="k">def</span><span class="w"> </span><span class="nf">install_hint</span><span class="p">(</span><span class="n">lang</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">str</span><span class="p">:</span>
     <span class="n">extra</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"j"</span><span class="p">:</span> <span class="s2">"misaki[ja]"</span><span class="p">,</span> <span class="s2">"z"</span><span class="p">:</span> <span class="s2">"misaki[zh]"</span><span class="p">}</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">lang</span><span class="p">,</span> <span class="s2">"misaki[en]"</span><span class="p">)</span>
-    <span class="k">return</span> <span class="sa">f</span><span class="s2">"pip install '</span><span class="si">{</span><span class="n">extra</span><span class="si">}</span><span class="s2">'"</span></div>
+    <span class="c1"># the [kokoro] extra's floor. Without it, pip on Python 3.13+ installs misaki 0.7.4.</span>
+    <span class="k">return</span> <span class="sa">f</span><span class="s2">"pip install '</span><span class="si">{</span><span class="n">extra</span><span class="si">}</span><span class="s2">&gt;=0.9.4'"</span></div>
 
 
 

@@ -785,8 +785,9 @@ BAGEL-7B, Qwen3-Omni-30B) are multi-GPU-class models.</p></li>
 <section id="install-from-pypi">
 <h2>Install from PyPI<a class="headerlink" href="#install-from-pypi" title="Link to this heading">#</a></h2>
 <p>Released versions are on PyPI as <code class="docutils literal notranslate"><span class="pre">mstar-ai</span></code> (<code class="docutils literal notranslate"><span class="pre">mstar-project</span></code> and <code class="docutils literal notranslate"><span class="pre">mstar-serve</span></code> are
-alias packages that install the same thing). The import package and the console scripts
-are still <code class="docutils literal notranslate"><span class="pre">mstar</span></code>. We recommend <a class="reference external" href="https://docs.astral.sh/uv/">uv</a> to create the
+alias packages that install the same thing). 0.3.0 has Linux wheels for CPython 3.12 to
+3.14 (x86_64 and aarch64), which carry the Rust extension and <code class="docutils literal notranslate"><span class="pre">mstar-server</span></code>. The import
+package and the console scripts are still <code class="docutils literal notranslate"><span class="pre">mstar</span></code>. We recommend <a class="reference external" href="https://docs.astral.sh/uv/">uv</a> to create the
 Python 3.12 environment:</p>
 <div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="c1"># Create and activate a Python 3.12 virtualenv (--seed adds pip to it)</span>
 uv<span class="w"> </span>venv<span class="w"> </span>--python<span class="w"> </span><span class="m">3</span>.12<span class="w"> </span>--seed
@@ -913,66 +914,75 @@ when installing both.</p></td>
 <td><p>Fish Audio S2-Pro runtime: <code class="docutils literal notranslate"><span class="pre">transformers</span></code>, <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>, <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>,
 <code class="docutils literal notranslate"><span class="pre">soundfile</span></code> (reference-clip decoding), <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>, <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[omnivoice]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[kokoro]</span></code></p></td>
+<td><p>Kokoro runtime: <code class="docutils literal notranslate"><span class="pre">misaki</span></code> (the G2P), <code class="docutils literal notranslate"><span class="pre">spacy</span></code>, <code class="docutils literal notranslate"><span class="pre">num2words</span></code>, <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>,
+<code class="docutils literal notranslate"><span class="pre">transformers</span></code>. Kokoro needs Python 3.12: misaki declares support only below 3.13,
+so on 3.13 and 3.14 the extra leaves it out, and Kokoro serves only requests that pass
+<code class="docutils literal notranslate"><span class="pre">phonemes</span></code>.</p></td>
+</tr>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[omnivoice]</span></code></p></td>
 <td><p>OmniVoice TTS. The extra is empty on purpose: the runtime is the
 <code class="docutils literal notranslate"><span class="pre">omnivoice</span></code> package, installed separately from git —
 see <a class="reference internal" href="#omnivoice-omnivoice">omnivoice (OmniVoice)</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[pi05]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[pi05]</span></code></p></td>
 <td><p>Pi0.5 runtime: <code class="docutils literal notranslate"><span class="pre">transformers</span></code>, <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>, <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>,
 <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>, <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine</span></code>. Its tokenizer
 comes from the gated <code class="docutils literal notranslate"><span class="pre">google/paligemma-3b-pt-224</span></code>: accept its license on
 Hugging Face and set <code class="docutils literal notranslate"><span class="pre">HF_TOKEN</span></code>, or the server refuses to start.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[vjepa2]</span></code> / <code class="docutils literal notranslate"><span class="pre">.[vjepa2_ac]</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[vjepa2]</span></code> / <code class="docutils literal notranslate"><span class="pre">.[vjepa2_ac]</span></code></p></td>
 <td><p>V-JEPA 2 runtime: <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>, <code class="docutils literal notranslate"><span class="pre">torchcodec</span></code>, <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>,
 <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine</span></code> (<code class="docutils literal notranslate"><span class="pre">vjepa2_ac</span></code> also adds <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>).</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[glm]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[glm]</span></code></p></td>
 <td><p>GLM runtime: <code class="docutils literal notranslate"><span class="pre">transformers</span></code>, <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>, <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>,
 <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>, <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine</span></code>, and <code class="docutils literal notranslate"><span class="pre">ninja</span></code>
 (speeds up the JIT build of the vendored MoE align kernel).</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[waypoint]</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[waypoint]</span></code></p></td>
 <td><p>Index-hosted Waypoint dependencies: <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>, <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>,
-and <code class="docutils literal notranslate"><span class="pre">tensordict</span></code> for reference validation. The pinned TAEHV implementation
+and <code class="docutils literal notranslate"><span class="pre">tensordict</span></code> for reference validation (left out on Python 3.14, where its
+pinned 0.10.0 has no wheel; serving doesn’t use it). The pinned TAEHV implementation
 must be installed separately as shown below; keeping its direct URL out of
 package metadata allows <code class="docutils literal notranslate"><span class="pre">m-star</span></code> to be published on PyPI. <strong>Also needs</strong>
 <code class="docutils literal notranslate"><span class="pre">flash-attn-4</span></code>, which is installed separately —
 see <a class="reference internal" href="#flash-attn-4-waypoint-fa3-sm90-kernel">flash-attn-4 (Waypoint, FA3 sm90 kernel)</a>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[asr]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[asr]</span></code></p></td>
 <td><p>Speech recognition models: <code class="docutils literal notranslate"><span class="pre">transformers</span></code>, <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>, <code class="docutils literal notranslate"><span class="pre">safetensors</span></code>,
 <code class="docutils literal notranslate"><span class="pre">einops</span></code>, <code class="docutils literal notranslate"><span class="pre">soundfile</span></code> (WAV / FLAC / OGG / MP3 uploads), <code class="docutils literal notranslate"><span class="pre">torchcodec</span></code>
 (FFmpeg-backed decoding of the other formats), <code class="docutils literal notranslate"><span class="pre">huggingface-hub</span></code>,
 <code class="docutils literal notranslate"><span class="pre">mooncake-transfer-engine</span></code>, and <code class="docutils literal notranslate"><span class="pre">datasets</span></code> / <code class="docutils literal notranslate"><span class="pre">jiwer</span></code> for
 <code class="docutils literal notranslate"><span class="pre">benchmark/asr_eval.py</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[audio]</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[audio]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">soundfile</span></code> — only needed to return <strong>non-WAV</strong> audio containers (mp3/flac/…)
 from the OpenAI/SDK audio surfaces. WAV/PCM output works without it.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[audioseal]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[audioseal]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">audioseal</span></code> (<code class="docutils literal notranslate"><span class="pre">&gt;=0.2,&lt;0.3</span></code>, MIT code and weights) for the opt-in AudioSeal
 watermark on generated speech (Qwen3-TTS <code class="docutils literal notranslate"><span class="pre">audio_watermark</span></code>, see the
 Qwen3-TTS notes in <a class="reference internal" href="models.html"><span class="doc">Supported Models</span></a>). Not part of <code class="docutils literal notranslate"><span class="pre">.[all]</span></code>; a deployment that
 enables the watermark without it fails at startup with this install hint.
 The <code class="docutils literal notranslate"><span class="pre">python</span> <span class="pre">-m</span> <span class="pre">mstar.model.audio_watermark</span> <span class="pre">detect</span></code> CLI also needs <code class="docutils literal notranslate"><span class="pre">.[audio]</span></code>.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[metrics]</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[metrics]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">prometheus-client</span></code> for <code class="docutils literal notranslate"><span class="pre">--enable-metrics</span></code> (Prometheus metrics at
 <code class="docutils literal notranslate"><span class="pre">/metrics</span></code>, see <a class="reference internal" href="serving.html#serving-metrics"><span class="std std-ref">Metrics</span></a>). A serving feature rather than a
 model’s runtime, so not part of <code class="docutils literal notranslate"><span class="pre">.[all]</span></code>.</p></td>
 </tr>
-<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[dev]</span></code></p></td>
+<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[dev]</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">ruff</span></code> + <code class="docutils literal notranslate"><span class="pre">pytest</span></code> for linting and the test suite.</p></td>
 </tr>
-<tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">.[all]</span></code></p></td>
+<tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">.[all]</span></code></p></td>
 <td><p>The union of the index-hosted dependencies from every model extra above.
 Convenient for a machine that serves multiple models; heavier and slower to
 install than a single family’s extra. It excludes the separately installed
 TAEHV, <code class="docutils literal notranslate"><span class="pre">flash-attn</span></code> and <code class="docutils literal notranslate"><span class="pre">qwen-tts</span></code> packages; see below,
-<a class="reference internal" href="#flash-attn-lingbot-world">flash-attn (LingBot-World)</a> and <a class="reference internal" href="#qwen-tts-qwen3-tts">qwen-tts (Qwen3-TTS)</a>.</p></td>
+<a class="reference internal" href="#flash-attn-lingbot-world">flash-attn (LingBot-World)</a> and <a class="reference internal" href="#qwen-tts-qwen3-tts">qwen-tts (Qwen3-TTS)</a>. On Python 3.13 and
+3.14 it also leaves out misaki, so Kokoro needs Python 3.12, and on 3.14
+<code class="docutils literal notranslate"><span class="pre">tensordict</span></code>.</p></td>
 </tr>
 </tbody>
 </table>
