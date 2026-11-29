@@ -17,7 +17,6 @@ from __future__ import annotations
 import importlib.util
 import logging
 import re
-import sys
 from dataclasses import dataclass
 
 logger = logging.getLogger(__name__)
@@ -177,28 +176,8 @@ def chunk_phoneme_strings(
 
 def install_hint(lang: str) -> str:
     extra = {"j": "misaki[ja]", "z": "misaki[zh]"}.get(lang, "misaki[en]")
-    return f"pip install '{extra}'"
-
-
-def misaki_problem() -> str | None:
-    """Why this environment can't run Kokoro's G2P, with the fix; None when it can.
-
-    Every language goes through misaki. Each misaki release declares Requires-Python
-    <3.13, so on 3.13+ the [kokoro] extra leaves it out (an environment marker; without
-    one pip backtracks to an older mstar-ai). Installed past that cap (uv doesn't
-    enforce it), its English G2P runs on 3.13 and 3.14, so one that is there is used.
-    """
-    if importlib.util.find_spec("misaki") is not None:
-        return None
-    if sys.version_info >= (3, 13):
-        return (
-            "Kokoro needs misaki for its G2P, and every misaki release declares Requires-Python <3.13, "
-            f"so mstar-ai[kokoro] leaves it out on Python {sys.version_info.major}.{sys.version_info.minor}. "
-            "Serve Kokoro from a Python 3.12 environment (uv venv --python 3.12, then install "
-            "mstar-ai[kokoro] there), or install misaki here past its cap: uv pip install 'misaki>=0.9.4' "
-            "(pip needs --ignore-requires-python)"
-        )
-    return "Kokoro needs misaki for its G2P: pip install 'mstar-ai[kokoro]' (from a checkout, '.[kokoro]')"
+    # the [kokoro] extra's floor. Without it, pip on Python 3.13+ installs misaki 0.7.4.
+    return f"pip install '{extra}>=0.9.4'"
 
 
 class G2PFrontend:

@@ -42,7 +42,7 @@ from mstar.model.kokoro.config import (
     SYNTH_WALK,
     KokoroModelConfig,
 )
-from mstar.model.kokoro.g2p import LANG_NAMES, G2PFrontend, misaki_problem, normalize_lang_code
+from mstar.model.kokoro.g2p import LANG_NAMES, G2PFrontend, normalize_lang_code
 from mstar.model.kokoro.voices import VoiceRegistry
 from mstar.model.submodule_base import NodeSubmodule
 
@@ -113,12 +113,6 @@ class KokoroModel(Model):
             first_chunk_target=self.config.first_chunk_target_phonemes,
         )
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
-
-    def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse to start without misaki, before the worker spends its startup on
-        CUDA graphs: the server would come up and then turn away every text request."""
-        if (problem := misaki_problem()) is not None:
-            raise ValueError(problem)
 
     # -- graph -------------------------------------------------------------
 

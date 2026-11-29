@@ -9,12 +9,10 @@ loop iteration.
 
 from __future__ import annotations
 
-import collections
-import importlib.machinery
 import importlib.util
 import sys
 from pathlib import Path
-from types import ModuleType, SimpleNamespace
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -538,64 +536,6 @@ def test_missing_language_backend_is_reported_once(monkeypatch):
         frontend.backend("j")
     has_misaki_en = importlib.util.find_spec("misaki") is not None and importlib.util.find_spec("misaki.en") is not None
     assert frontend.available("a") is has_misaki_en
-
-
-_VersionInfo = collections.namedtuple("_VersionInfo", "major minor micro releaselevel serial")
-
-
-def _on_python(monkeypatch, minor):
-    """What ``g2p`` reads as ``sys.version_info``: 3.<minor>, for g2p only."""
-    monkeypatch.setattr(g2p, "sys", SimpleNamespace(version_info=_VersionInfo(3, minor, 0, "final", 0)))
-
-
-def _validate(model):
-    from mstar.validation import validate_deployment
-
-    return validate_deployment(model, yaml.safe_load(CONFIG_PATH.read_text()), str(CONFIG_PATH))
-
-
-@pytest.fixture
-def no_misaki(monkeypatch):
-    monkeypatch.setitem(sys.modules, "misaki", None)  # find_spec("misaki") -> None
-
-
-@pytest.mark.parametrize("minor", [13, 14])
-def test_kokoro_on_python_3_13_up_without_misaki_is_refused_before_any_worker_starts(
-    minor, voices_dir, no_misaki, monkeypatch
-):
-    """misaki declares Requires-Python <3.13, so [kokoro] leaves it out there. The conductor
-    refuses with that reason and the fixes, instead of starting a server that turns away every
-    text request."""
-    from mstar.validation import DeploymentError
-
-    _on_python(monkeypatch, minor)
-    with pytest.raises(DeploymentError, match="no worker was started") as refused:
-        _validate(make_model(voices_dir))
-    [problem] = [p for p in refused.value.problems if "misaki" in p]
-    assert "declares Requires-Python <3.13" in problem and f"leaves it out on Python 3.{minor}." in problem
-    assert "Serve Kokoro from a Python 3.12 environment" in problem
-    assert "uv pip install 'misaki>=0.9.4'" in problem
-
-
-def test_kokoro_on_python_3_12_without_misaki_is_refused_with_the_extra(voices_dir, no_misaki, monkeypatch):
-    from mstar.validation import DeploymentError
-
-    _on_python(monkeypatch, 12)
-    with pytest.raises(DeploymentError, match="no worker was started") as refused:
-        _validate(make_model(voices_dir))
-    [problem] = [p for p in refused.value.problems if "misaki" in p]
-    assert "pip install 'mstar-ai[kokoro]'" in problem and "Python 3.12 environment" not in problem
-
-
-@pytest.mark.parametrize("minor", [12, 13, 14])
-def test_kokoro_with_misaki_passes_the_check(minor, voices_dir, monkeypatch):
-    """Whatever the Python, a misaki that is there is used (on 3.13+, one installed past its cap)."""
-    found = ModuleType("misaki")
-    found.__spec__ = importlib.machinery.ModuleSpec("misaki", None)
-    monkeypatch.setitem(sys.modules, "misaki", found)
-    _on_python(monkeypatch, minor)
-    assert g2p.misaki_problem() is None
-    make_model(voices_dir).validate_config_yaml(yaml.safe_load(CONFIG_PATH.read_text()), str(CONFIG_PATH))
 
 
 def test_warmup_builds_the_default_language_backend(voices_dir):

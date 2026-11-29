@@ -707,11 +707,7 @@ def _higgs(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _kokoro(name, model_kwargs, tmp_path, monkeypatch):
-    from mstar.model.kokoro import kokoro_model
     from mstar.model.kokoro.kokoro_model import KokoroModel, KokoroModelConfig
-    if monkeypatch is not None:
-        # the config is checked here, not whether this environment has misaki (test_kokoro_model.py)
-        monkeypatch.setattr(kokoro_model, "misaki_problem", lambda: None)
     return _bare(KokoroModel, config=KokoroModelConfig())
 
 
