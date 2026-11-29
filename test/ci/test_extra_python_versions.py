@@ -8,13 +8,7 @@ import tomllib
 import unittest
 from pathlib import Path
 
-try:
-    from packaging.requirements import Requirement
-except ImportError:
-    try:  # the build job installs only ruff, and pip vendors packaging
-        from pip._vendor.packaging.requirements import Requirement
-    except ImportError as exc:
-        raise unittest.SkipTest("needs packaging, or pip, which vendors it") from exc
+from packaging.requirements import Requirement
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # the newest Python each of these packages installs on, and why
