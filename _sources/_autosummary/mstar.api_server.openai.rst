@@ -38,4 +38,5 @@ mstar.api\_server.openai
    serving_transcriptions
    serving_videos
    speech_chunking
+   unicode_marks
 

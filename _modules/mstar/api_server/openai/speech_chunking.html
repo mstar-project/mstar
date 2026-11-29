@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Nov 28, 2026"/>
+    <meta name="docbuild:last-update" content="Nov 29, 2026"/>
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -575,6 +575,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.api_server.openai.serving_speech.html">mstar.api_server.openai.serving_speech</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.api_server.openai.serving_videos.html">mstar.api_server.openai.serving_videos</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.api_server.openai.speech_chunking.html">mstar.api_server.openai.speech_chunking</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.api_server.openai.unicode_marks.html">mstar.api_server.openai.unicode_marks</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.api_server.request_types.html">mstar.api_server.request_types</a></li>
@@ -1036,7 +1037,11 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">re</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">unicodedata</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">bisect</span><span class="w"> </span><span class="kn">import</span> <span class="n">bisect_right</span>
+
+<span class="kn">from</span><span class="w"> </span><span class="nn">.unicode_marks</span><span class="w"> </span><span class="kn">import</span> <span class="n">MARK_RANGES</span>
+
+<span class="n">_MARK_STARTS</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">low</span> <span class="k">for</span> <span class="n">low</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">MARK_RANGES</span><span class="p">)</span>
 
 <span class="c1"># One sentence: a lazy body up to a Latin terminator (with any closing quotes</span>
 <span class="c1"># or brackets) that precedes whitespace or the end, a CJK terminator, a</span>
@@ -1057,6 +1062,12 @@ window.runMermaid = runMermaid;</script>
 <span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_is_mark</span><span class="p">(</span><span class="n">c</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+    <span class="n">code</span> <span class="o">=</span> <span class="nb">ord</span><span class="p">(</span><span class="n">c</span><span class="p">)</span>
+    <span class="n">after</span> <span class="o">=</span> <span class="n">bisect_right</span><span class="p">(</span><span class="n">_MARK_STARTS</span><span class="p">,</span> <span class="n">code</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">after</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="ow">and</span> <span class="n">code</span> <span class="o">&lt;=</span> <span class="n">MARK_RANGES</span><span class="p">[</span><span class="n">after</span> <span class="o">-</span> <span class="mi">1</span><span class="p">][</span><span class="mi">1</span><span class="p">]</span>
+
+
 <span class="k">def</span><span class="w"> </span><span class="nf">_cut_evenly</span><span class="p">(</span><span class="n">text</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">max_chars</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
 <span class="w">    </span><span class="sd">"""Near-equal pieces of at most ``max_chars``, none starting on a combining mark."""</span>
     <span class="n">pieces</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">[]</span>
@@ -1065,7 +1076,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">left</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">text</span><span class="p">)</span> <span class="o">-</span> <span class="n">start</span>
         <span class="n">n</span> <span class="o">=</span> <span class="o">-</span><span class="p">(</span><span class="o">-</span><span class="n">left</span> <span class="o">//</span> <span class="n">max_chars</span><span class="p">)</span>  <span class="c1"># pieces still needed</span>
         <span class="n">end</span> <span class="o">=</span> <span class="n">cut</span> <span class="o">=</span> <span class="n">start</span> <span class="o">+</span> <span class="o">-</span><span class="p">(</span><span class="o">-</span><span class="n">left</span> <span class="o">//</span> <span class="n">n</span><span class="p">)</span>
-        <span class="k">while</span> <span class="n">cut</span> <span class="o">&gt;</span> <span class="n">start</span> <span class="ow">and</span> <span class="n">unicodedata</span><span class="o">.</span><span class="n">category</span><span class="p">(</span><span class="n">text</span><span class="p">[</span><span class="n">cut</span><span class="p">])</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="s2">"M"</span><span class="p">):</span>
+        <span class="k">while</span> <span class="n">cut</span> <span class="o">&gt;</span> <span class="n">start</span> <span class="ow">and</span> <span class="n">_is_mark</span><span class="p">(</span><span class="n">text</span><span class="p">[</span><span class="n">cut</span><span class="p">]):</span>
             <span class="n">cut</span> <span class="o">-=</span> <span class="mi">1</span>
         <span class="k">if</span> <span class="n">cut</span> <span class="o">==</span> <span class="n">start</span><span class="p">:</span>  <span class="c1"># nothing but marks: cut anyway</span>
             <span class="n">cut</span> <span class="o">=</span> <span class="n">end</span>
@@ -1199,7 +1210,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Nov 28, 2026.
+  Last updated on Nov 29, 2026.
   <br/>
 </p>
   </div>
