@@ -102,16 +102,27 @@ def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineRe
 
 def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
     """AITER's unified attention, unless AITER reads page tails unmasked at this
-    page size and AMD's FlashInfer build (which masks them) is installed."""
+    page size, where AMD's FlashInfer build (which masks them) runs instead and
+    has to be installed."""
     from mstar.engine.resources.attn import aiter as rocm
 
     aiter_reason = rocm.aiter_paged_unavailable_reason()
     flashinfer_reason = rocm.flashinfer_rocm_unavailable_reason()
     tails_safe = page_size is None or rocm.nan_safe_page_size(page_size)
-    if aiter_reason is None and (tails_safe or flashinfer_reason is not None):
+    if aiter_reason is None and tails_safe:
         return AttnBackend.AITER
     if flashinfer_reason is None:
         return AttnBackend.FLASHINFER
+    if aiter_reason is None:
+        # nothing zeroes a reused page's tail yet: capture's dummy rows leave non-finite
+        # K/V there, which AITER's paged decode read back as NaN on an MI300X
+        raise RuntimeError(
+            f"AITER's unified attention reads the tail of a row's last page unmasked at "
+            f"page_size {page_size}, where a non-finite K/V an earlier owner left there "
+            "reaches the output, and AMD's FlashInfer build, which masks it, is not "
+            f"importable ({flashinfer_reason}). Install amd-flashinfer, or set the KV "
+            "pool's page_size: 128."
+        )
     raise RuntimeError(
         "No paged attention backend on this ROCm install: AITER's unified "
         f"attention is not importable ({aiter_reason}), nor is AMD's FlashInfer "

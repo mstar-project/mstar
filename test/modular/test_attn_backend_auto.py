@@ -374,8 +374,24 @@ def test_rocm_auto_is_aiter_where_it_masks_page_tails(rocm, page_size):
 def test_rocm_auto_prefers_flashinfer_where_aiter_reads_page_tails_unmasked(rocm, page_size):
     rocm()
     assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.FLASHINFER
+    rocm(aiter=False)
+    assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.FLASHINFER
+
+
+@pytest.mark.parametrize("page_size", [16, 32, 64])
+def test_rocm_auto_at_a_page_aiter_reads_unmasked_needs_amds_flashinfer(rocm, page_size):
+    """Without AMD's FlashInfer build, AUTO at such a page is a startup error naming
+    both ways out, instead of AITER and a warning: nothing zeroes a reused page's
+    tail, and capture's dummy rows leave non-finite K/V there (chatterbox and
+    cosyvoice3 ship page_size 64). A config naming ``aiter`` still builds."""
     rocm(flashinfer=False)
-    assert resolve_attn_backend(AttnBackend.AUTO, CPU, page_size) is AttnBackend.AITER
+    with pytest.raises(RuntimeError, match=rf"page_size {page_size}.*amd-flashinfer.*page_size: 128"):
+        resolve_attn_backend(AttnBackend.AUTO, CPU, page_size)
+    with pytest.raises(RuntimeError, match="amd-flashinfer.*page_size: 128"):
+        AttentionManager.build(attention_spec(), kv_info(paged(page_size)))
+    assert resolve_attn_backend(AttnBackend.AITER, CPU, page_size) is AttnBackend.AITER
+    manager = AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(paged(page_size)))
+    assert type(manager) is AiterPagedAttentionManager
 
 
 def test_rocm_auto_without_aiter_is_flashinfer(rocm):

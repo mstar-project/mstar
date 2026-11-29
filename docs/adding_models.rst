@@ -994,9 +994,12 @@ The spec types are:
        Leave it at ``AUTO`` unless the model needs a specific kernel. ``AUTO`` is
        FlashInfer on NVIDIA. On AMD GPUs it is AITER's unified attention, except at
        power-of-two page sizes up to 64, where that kernel reads the tail of a page
-       unmasked and ``AUTO`` picks AMD's FlashInfer build if it is installed. A
+       unmasked and ``AUTO`` picks AMD's FlashInfer build, which then has to be
+       installed (startup names it, or ``page_size: 128``). A
        ``sliding_window``, or a cache that keeps one, makes ``AUTO`` FlashInfer there too,
-       since AITER reads no windowed pool. FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
+       since AITER reads no windowed pool, and so do an ``sm_scale``, a ``context_parallel``
+       pool and a node whose steps split over SP ranks, which AITER's manager doesn't take.
+       FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
        a non-causal step with more than one query per row runs on AMD's FlashInfer
        build, which then has to be installed. FlashInfer, AITER, dense and MLA attention
        require a ``PagedKVConfig``, and FlexAttention requires a ``RingKVConfig``.
