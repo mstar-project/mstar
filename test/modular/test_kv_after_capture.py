@@ -99,7 +99,8 @@ def test_a_capture_that_writes_nan_leaves_it_on_the_sink_page_until_after_captur
 
 def test_the_engine_clears_each_resource_once_after_every_node_has_captured(monkeypatch):
     """Two nodes share a pool: it is cleared once, after both captured and before the
-    warmup's checks, which read the pool as requests will find it."""
+    warmup's checks, which read the pool as requests will find it. A resource with
+    nothing to clear takes ``Resource``'s default."""
     events = []
 
     class _Runner:
@@ -130,7 +131,7 @@ def test_the_engine_clears_each_resource_once_after_every_node_has_captured(monk
     for node in ("thinker", "talker"):
         nodes[node] = make_mgmt(submodule, resources={"kv": pool})
         nodes[node]._slots.num_slots = 1
-    engine = make_engine(_resources={"kv": pool}, _submodules=nodes)
+    engine = make_engine(_resources={"kv": pool, "plain": StubResource()}, _submodules=nodes)
     monkeypatch.setattr(engine_mod, "AcceleratorGraphRunner", _Runner)
     monkeypatch.setattr(engine, "_compile_regions", lambda: None, raising=False)
     monkeypatch.setattr(engine, "_build_piecewise_runners", lambda *args: {}, raising=False)
