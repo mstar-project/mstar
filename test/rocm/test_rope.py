@@ -56,6 +56,10 @@ CASES = {
     "scaled": (16, 8, 64, dict(rope_scale=4.0)),
     "partial-0.25": (16, 4, 256, dict(rotary_dim=64, rope_theta=1e7)),
     "partial-0.5": (8, 2, 128, dict(rotary_dim=64)),
+    # widths FlashInfer's cos/sin-cache kernel gets wrong on NVIDIA: no cache, the
+    # on-the-fly kernel rotates
+    "partial-48-of-80": (8, 2, 80, dict(rotary_dim=48)),
+    "partial-16-of-64": (8, 2, 64, dict(rotary_dim=16)),
 }
 
 
@@ -65,7 +69,10 @@ def test_rope_matches_flashinfer_semantics(case, tokens):
     heads, kv_heads, head_dim, kwargs = CASES[case]
     config = PositionConfig(kv_cache="kv", **kwargs)
     manager = RopeManager(config, DEV, max_seq_len=32768, head_dim=head_dim)
-    assert manager._rope_cache.dtype == torch.float32
+    if (config.rotary_dim or head_dim) % (16 if config.interleave else 32):
+        assert manager._rope_cache is None
+    else:
+        assert manager._rope_cache.dtype == torch.float32
 
     torch.manual_seed(tokens)
     pos = torch.randint(0, 32768, (tokens,), device=DEV)
@@ -159,3 +166,38 @@ def test_rope_under_graph_capture():
         manager.apply_qk(eq, ek, LABEL)
         torch.cuda.synchronize()
         assert torch.equal(q_static, eq) and torch.equal(k_static, ek)
+
+
+def test_longrope_rotates_from_its_short_and_long_tables():
+    """Phi-4-multimodal's LongRoPE (rotary width 96 of 128): the kernel reads
+    LongRopeManager's own table by table id, and a long request's ids sit
+    ``max_seq_len`` past its positions, in the long half."""
+    from mstar.engine.resources.position.config import LongRoPE
+    from mstar.engine.resources.position.manager import LongRopeManager
+
+    rotary_dim, head_dim, max_seq_len = 96, 128, 1024
+    longrope = LongRoPE(
+        short_factor=tuple(1.0 + 0.05 * i for i in range(rotary_dim // 2)),
+        long_factor=tuple(1.0 + 0.5 * i for i in range(rotary_dim // 2)),
+        original_max_position_embeddings=256, max_position_embeddings=4096,
+    )
+    config = PositionConfig(kv_cache="kv", rotary_dim=rotary_dim, longrope=longrope)
+    manager = LongRopeManager(config, DEV, max_seq_len=max_seq_len, head_dim=head_dim)
+    assert manager._rope_cache is None
+    ids = torch.tensor([0, 5, 1000, max_seq_len + 3, 2 * max_seq_len - 1], device=DEV)
+    manager._current_table_ids[LABEL] = ids
+    torch.manual_seed(0)
+    q = torch.randn(5, 8, head_dim, device=DEV, dtype=torch.bfloat16)
+    k = torch.randn(5, 2, head_dim, device=DEV, dtype=torch.bfloat16)
+    table = manager._rope_table.double()
+    cos, sin = table[ids, : rotary_dim // 2][:, None, :], table[ids, rotary_dim // 2:][:, None, :]
+
+    def reference(x):
+        xf = x.double()
+        a, b = xf[..., : rotary_dim // 2], xf[..., rotary_dim // 2: rotary_dim]
+        return torch.cat((a * cos - b * sin, b * cos + a * sin, xf[..., rotary_dim:]), dim=-1).to(x.dtype)
+
+    ref_q, ref_k = reference(q), reference(k)
+    out_q, out_k = manager.apply_qk(q, k, LABEL)
+    for out, ref in ((out_q, ref_q), (out_k, ref_k)):
+        torch.testing.assert_close(out, ref, rtol=2 ** -7, atol=1e-2)
