@@ -40,6 +40,7 @@ from mstar.engine.resources.attn.ragged.config import (
 from mstar.engine.resources.attn.ragged.wrappers import zero_unplanned_rows
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.step import Segment, SlotLease, StepContext
+from mstar.utils.h2d import PinnedStager
 
 # in int32s, so the second length array starts 64-byte aligned
 _ALIGN = 16
@@ -111,6 +112,7 @@ class _AiterRaggedBase:
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
+        self._stager = PinnedStager(torch.int32)
 
         self._current_plans: dict[str, _RaggedPlan] = {}
         self._preplan_plans: dict[str, _RaggedPlan] = {}
@@ -190,9 +192,7 @@ class _AiterRaggedBase:
             image = self._eager_images.get(key)
             numel = 2 * _round(seg_cap + 1)
             if image is None or image.numel < numel:
-                if image is not None:
-                    image.wait()
-                image = self._eager_images[key] = _PlanImage(max(numel, 256), self._device)
+                image = self._eager_images[key] = _PlanImage(max(numel, 256), self._device, self._stager)
         else:
             bucket = lease.bucket
             seg_cap = self._config.max_segments_for(bucket.bs)
@@ -208,9 +208,8 @@ class _AiterRaggedBase:
             key = CGSlotKey(bucket=bucket, slot=lease.slot, label=label)
             image = self._cg_images.get(key)
             if image is None:
-                image = self._cg_images[key] = _PlanImage(2 * _round(seg_cap + 1), self._device)
+                image = self._cg_images[key] = _PlanImage(2 * _round(seg_cap + 1), self._device, self._stager)
         k_off = _round(seg_cap + 1)
-        image.wait()
         host = image.np
         # pad to the bucket's fixed segment count with empty segments
         host[:n_seg + 1] = q_cu

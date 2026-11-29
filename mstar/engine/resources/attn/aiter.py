@@ -3,7 +3,7 @@
 One launch per layer covers a mixed batch (prefill, extend, decode) and reads
 the paged cache in place. The kernel wants a dense block table instead of
 FlashInfer's CSR, so ``plan`` converts the KV plan's indptrs and stages them
-from pinned host memory in one copy per label.
+through one ``PinnedStager`` copy per label.
 
 The kernel is causal only. A single query sees its whole row under the causal
 mask, so non-causal steps with one query per row run here too, and so does
@@ -35,6 +35,7 @@ from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs, PagedIndptrs
 from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
 
@@ -182,36 +183,23 @@ class _Staged(NamedTuple):
 
 
 class _PlanImage:
-    """Pinned host buffer for one plan's int32 inputs, ``[cu_seqlens_q |
-    seqused_k | block_table]``, and the device buffer it is sent to in one copy.
+    """One plan's int32 inputs, ``[cu_seqlens_q | seqused_k | block_table]``: a host
+    image, and the device buffer it goes to in one ``PinnedStager`` copy (the stager
+    owns the pinned memory and fences its reuse).
 
-    Every plan for the same key rewrites it in place. Table entries past a row's
-    pages and tail tile keep stale values from earlier plans, which is fine
+    Every plan for the same key rewrites the host image in place. Table entries past
+    a row's pages and tail tile keep stale values from earlier plans, which is fine
     because the kernel never reads them.
     """
 
-    def __init__(self, numel: int, device: torch.device):
-        pinned = device.type == "cuda" and torch.cuda.is_available()
+    def __init__(self, numel: int, device: torch.device, stager: PinnedStager):
         self.numel = numel
-        self._host = torch.zeros(numel, dtype=torch.int32, pin_memory=pinned)
-        self.np = self._host.numpy()
+        self.np = np.zeros(numel, dtype=np.int32)
         self.dev = torch.zeros(numel, dtype=torch.int32, device=device)
-        self._copied = torch.cuda.Event() if pinned else None
-        self._pending = False
-
-    def wait(self) -> None:
-        """Block until the last copy out of the host buffer has finished."""
-        if self._pending:
-            self._copied.synchronize()
-            self._pending = False
+        self._stager = stager
 
     def send(self, n: int) -> None:
-        if self._copied is None:
-            self.dev[:n].copy_(self._host[:n])
-            return
-        self.dev[:n].copy_(self._host[:n], non_blocking=True)
-        self._copied.record(torch.cuda.current_stream(self.dev.device))
-        self._pending = True
+        self._stager.copy_(self.dev, self.np[:n])
 
 
 def _image_numel(rows: int, width: int) -> int:
@@ -295,7 +283,6 @@ def stage_plan(
         )
     k_off = _round(num_rows + 1)
     bt_off = k_off + _round(num_rows)
-    image.wait()
     host = image.np
     host[:num_rows + 1] = rows.qo_indptr
     host[k_off:k_off + num_rows] = rows.kv_lens
@@ -332,22 +319,20 @@ class _UnifiedPlans:
     _scale: float
     _cg_images: dict
     _eager_images: dict
+    _stager: PinnedStager
 
     def _eager_image(self, label: str, slot: int, numel: int) -> _PlanImage:
         key = EagerSlotKey(label=label, slot=slot)
         image = self._eager_images.get(key)
         if image is None or image.numel < numel:
-            if image is not None:
-                # its pinned memory goes with it, so no copy may still read it
-                image.wait()
-            image = self._eager_images[key] = _PlanImage(max(numel, 4096), self._device)
+            image = self._eager_images[key] = _PlanImage(max(numel, 4096), self._device, self._stager)
         return image
 
     def _cg_image(self, lease: SlotLease, label: str, numel: int) -> _PlanImage:
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
         image = self._cg_images.get(key)
         if image is None:
-            image = self._cg_images[key] = _PlanImage(numel, self._device)
+            image = self._cg_images[key] = _PlanImage(numel, self._device, self._stager)
         elif image.numel != numel:
             raise RuntimeError(
                 f"AITER attention: bucket {lease.bucket} label {label!r} now "
@@ -412,6 +397,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
+        self._stager = PinnedStager(torch.int32)
         # the (kernel rows, max_seqlen_q) or fallback each captured key was
         # first planned with, since a replay must run what its capture recorded
         self._cg_kinds: dict[CGSlotKey, object] = {}
@@ -619,6 +605,7 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
+        self._stager = PinnedStager(torch.int32)
         self._current_plans: dict[str, _Staged] = {}
         self._preplan_plans: dict[str, _Staged] = {}
         self._preplanned = False

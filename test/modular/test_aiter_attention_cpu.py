@@ -29,6 +29,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
+from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
@@ -39,6 +40,7 @@ from mstar.engine.resources.kv.plan import (
     build_paged_indptrs,
 )
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
+from mstar.utils.h2d import PinnedStager
 
 CPU = torch.device("cpu")
 PAGE = 16
@@ -144,6 +146,37 @@ def test_a_captured_table_is_as_wide_as_a_row_can_be(cross):
     image = m._cg_image(lease(1, 1), "main", rocm_attn._image_numel(1, m._cg_width))
     with pytest.raises(RuntimeError, match=f"{POOL + 1} pages does not fit"):
         stage_plan(image, rows, m._cg_width, PAD_COLS, 1, 512)
+
+
+def test_a_plan_goes_to_the_device_in_one_stager_copy_a_label(monkeypatch):
+    """The paged, cross and ragged managers send each label's image through their
+    ``PinnedStager``, which fences the pinned memory a copy in flight reads, as
+    ``XPUPagedAttentionManager``'s plans do; a captured image keeps its address."""
+    sent = []
+    copy = PinnedStager.copy_
+    monkeypatch.setattr(PinnedStager, "copy_", lambda self, dst, values, **kw: (
+        sent.append((dst.data_ptr(), len(values))), copy(self, dst, values, **kw)))
+    m = manager()
+    for length in (5, 6):
+        m.plan(AttentionStep(), context([view("a", [3], length, 1), view("b", [4], 3, 1)], lease(2, 2)))
+    image = m._cg_images[CGSlotKey(bucket=lease(2, 2).bucket, slot=0, label="main")]
+    assert [ptr for ptr, _ in sent] == [image.dev.data_ptr()] * 2
+    assert m._current_plans["main"].seqused_k.tolist() == [6, 3]
+
+    sent.clear()
+    cross = AiterCrossManager("ctx", "kv", "context", CPU, torch.bfloat16, kv_config())
+    ctx = context([view("a", [3], 4, 1)])
+    ctx_views = [SequenceView(request_id="a", label="context", page_idxs=[10], length=9, to_compute=0)]
+    ctx.plan_results["ctx"] = KVPlanOutputs({
+        "context": KVPlanOutput(cpu_indptrs=build_paged_indptrs(ctx_views, PAGE), views=ctx_views),
+    })
+    cross.plan(AttentionStep(causal=False), ctx)
+    ragged = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=ragged_config(), key="ragged")
+    ragged.plan(AttentionStep(segments=(Segment("a", "img", 3), Segment("a", "txt", 2)), causal=False),
+                StepContext(request_ids=["a"], graph_walk="w", slot=0, capture=False))
+    assert len(sent) == 3
+    assert cross._current_plans["main"].seqused_k.tolist() == [9]
+    assert ragged._current_plans["txt"].cu_seqlens_q.tolist() == [0, 2]
 
 
 def test_a_decode_bucket_refuses_a_row_with_several_queries():
