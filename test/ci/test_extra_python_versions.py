@@ -19,7 +19,7 @@ except ImportError:
 REPO_ROOT = Path(__file__).resolve().parents[2]
 # the newest Python each of these packages installs on, and why
 NEWEST_PYTHON = {
-    "misaki": ((3, 12), "every misaki release (0.8.3 to 0.9.4) requires Python <3.13"),
+    "misaki": ((3, 12), "every misaki release (0.8.3 to 0.9.4) declares Requires-Python <3.13"),
     "tensordict": ((3, 13), "tensordict 0.10.0, which world_engine pins, has wheels up to cp313 and no sdist"),
 }
 

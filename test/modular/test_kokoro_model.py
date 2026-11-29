@@ -563,16 +563,18 @@ def no_misaki(monkeypatch):
 def test_kokoro_on_python_3_13_up_without_misaki_is_refused_before_any_worker_starts(
     minor, voices_dir, no_misaki, monkeypatch
 ):
-    """No misaki installs on 3.13+, so [kokoro] leaves it out there. The conductor refuses with
-    that reason and the fix, instead of starting a server that turns away every text request."""
+    """misaki declares Requires-Python <3.13, so [kokoro] leaves it out there. The conductor
+    refuses with that reason and the fixes, instead of starting a server that turns away every
+    text request."""
     from mstar.validation import DeploymentError
 
     _on_python(monkeypatch, minor)
     with pytest.raises(DeploymentError, match="no worker was started") as refused:
         _validate(make_model(voices_dir))
     [problem] = [p for p in refused.value.problems if "misaki" in p]
-    assert f"Python 3.{minor} (every release requires Python <3.13)" in problem
+    assert "declares Requires-Python <3.13" in problem and f"leaves it out on Python 3.{minor}." in problem
     assert "Serve Kokoro from a Python 3.12 environment" in problem
+    assert "uv pip install 'misaki>=0.9.4'" in problem
 
 
 def test_kokoro_on_python_3_12_without_misaki_is_refused_with_the_extra(voices_dir, no_misaki, monkeypatch):
@@ -587,7 +589,7 @@ def test_kokoro_on_python_3_12_without_misaki_is_refused_with_the_extra(voices_d
 
 @pytest.mark.parametrize("minor", [12, 13, 14])
 def test_kokoro_with_misaki_passes_the_check(minor, voices_dir, monkeypatch):
-    """Whatever the Python, a misaki that is there is used (on 3.13+, one installed by hand)."""
+    """Whatever the Python, a misaki that is there is used (on 3.13+, one installed past its cap)."""
     found = ModuleType("misaki")
     found.__spec__ = importlib.machinery.ModuleSpec("misaki", None)
     monkeypatch.setitem(sys.modules, "misaki", found)

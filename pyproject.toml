@@ -255,9 +255,9 @@ kokoro = [
     # misaki is the G2P (lexicon + spaCy tagger); `misaki[en]` additionally
     # bundles espeak-ng (GPL) for out-of-dictionary words and is optional.
     # The spaCy model is fetched on first use: `python -m spacy download en_core_web_sm`.
-    # Every misaki release requires Python <3.13. Without the marker, pip on 3.13+ backtracks
-    # to an mstar-ai whose extra it can satisfy (0.2.1); with it, the engine installs and
-    # Kokoro refuses to start, naming Python 3.12 (validate_config_yaml).
+    # Every misaki release declares Requires-Python <3.13. Without the marker, pip on 3.13+
+    # backtracks to an mstar-ai whose extra it can satisfy (0.2.1); with it, the engine
+    # installs and Kokoro refuses to start, naming Python 3.12 (validate_config_yaml).
     "misaki>=0.9.4; python_version < '3.13'",
     "spacy>=3.8",
     "num2words",
