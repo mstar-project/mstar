@@ -153,7 +153,8 @@ Model families and some output formats need extra packages, exposed as pip *extr
    * - ``.[kokoro]``
      - Kokoro runtime: ``misaki`` (the G2P), ``spacy``, ``num2words``, ``huggingface-hub``,
        ``transformers``. Kokoro needs Python 3.12: misaki declares support only below 3.13,
-       so on 3.13 and 3.14 the extra leaves it out and ``mstar serve kokoro`` refuses to start.
+       so on 3.13 and 3.14 the extra leaves it out, and Kokoro serves only requests that pass
+       ``phonemes``.
    * - ``.[omnivoice]``
      - OmniVoice TTS. The extra is empty on purpose: the runtime is the
        ``omnivoice`` package, installed separately from git —
