@@ -57,8 +57,10 @@ CASES = {
     "partial-0.25": (16, 4, 256, dict(rotary_dim=64, rope_theta=1e7)),
     "partial-0.5": (8, 2, 128, dict(rotary_dim=64)),
     # widths FlashInfer's cos/sin-cache kernel gets wrong on NVIDIA: no cache, the
-    # on-the-fly kernel rotates
-    "partial-48-of-80": (8, 2, 80, dict(rotary_dim=48)),
+    # on-the-fly kernel rotates. The fork's RoPE kernels take head_dim 64, 128, 256
+    # or 512 only (`DISPATCH_HEAD_DIM`, rocm/dispatch.cuh), so a width of 48 sits in
+    # a 128-wide head here.
+    "partial-48-of-128": (8, 2, 128, dict(rotary_dim=48)),
     "partial-16-of-64": (8, 2, 64, dict(rotary_dim=16)),
 }
 
@@ -89,13 +91,18 @@ def test_rope_matches_flashinfer_semantics(case, tokens):
     ref_k = _reference(k, pos, rotary_dim, config.interleave, inv)
 
     out_q, out_k = manager.apply_qk(q, k, LABEL, **config.llama31_params)
+    # The cache's angles are exact in fp32. The on-the-fly kernel computes them with
+    # __powf and __sincosf at positions up to 32768, where the angle is off by up to
+    # a few 1e-3 rad, so an entry of magnitude 4 can move by about 0.02 (measured on
+    # MI300X: 0.0127 at partial-16-of-64, 1024 positions).
+    atol = 1e-2 if manager._rope_cache is not None else 3e-2
     for out, ref in ((out_q, ref_q), (out_k, ref_k)):
-        # against the exact result rounded once: what is left is the kernel's own
-        # fp32 arithmetic, an occasional one-ulp difference
+        # against the exact result rounded once: with the cache, what is left is the
+        # kernel's own fp32 arithmetic, an occasional one-ulp difference
         ref = ref.to(out.dtype)
         rel = ((out.double() - ref.double()).norm() / ref.double().norm()).item()
         assert rel < 6e-4, f"{case}: relative error {rel:.2e}"
-        torch.testing.assert_close(out, ref, rtol=2 ** -7, atol=1e-2)
+        torch.testing.assert_close(out, ref, rtol=2 ** -7, atol=atol)
     assert out_q.data_ptr() == q.data_ptr(), "rotated in place"
     assert torch.equal(qkv[:, (heads + kv_heads) * head_dim:], v_before), "v untouched"
     if rotary_dim < head_dim:
