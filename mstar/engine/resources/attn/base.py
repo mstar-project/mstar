@@ -272,6 +272,10 @@ class AttentionManager(AttentionResource):
     @classmethod
     def _build_backend(cls, spec: AttentionSpec, info: EngineResourceInfo):
         window = spec.config.sliding_window
+        if spec.config.backend is not AttnBackend.AUTO:
+            # a named backend that would ignore the window or the scale is refused before
+            # the pool is read, as before AUTO read it
+            cls._refuse_unread(spec, spec.config.backend)
         # the KV resource's own config, not a copy; per-rank head counts, and
         # `shard` is idempotent so both builders can call it
         kv_config = info.dependency(spec.config.kv_cache).config
@@ -282,7 +286,8 @@ class AttentionManager(AttentionResource):
             spec.config.backend, info.device, getattr(kv_config, "tokens_per_page", None),
             windowed=windowed or window is not None,
         )
-        cls._refuse_unread(spec, backend)
+        if spec.config.backend is AttnBackend.AUTO:
+            cls._refuse_unread(spec, backend)
         keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
