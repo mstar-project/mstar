@@ -65,21 +65,39 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
 
 def resolve_attn_backend(
     backend: AttnBackend, device: torch.device, page_size: int | None = None,
-    windowed: bool = False,
+    flashinfer_for: str | None = None,
 ) -> AttnBackend:
     """The concrete backend for ``backend`` on ``device``.
 
     ``AUTO`` becomes the platform's default. A backend named in the spec or
     YAML is returned as is. On ROCm, ``page_size`` (the paged cache's, if there
     is one) decides between AITER and FlashInfer (see ``_rocm_paged_backend``),
-    and ``windowed`` (the attention declares a sliding window, or its pool keeps
-    one) picks FlashInfer, the only backend that reads a windowed pool.
+    and ``flashinfer_for`` names what of the attention AITER's manager can't
+    serve (``aiter_paged_refusal``), which picks FlashInfer.
     """
     if backend is not AttnBackend.AUTO:
         return backend
     if current_platform.is_rocm():
-        return AttnBackend.FLASHINFER if windowed else _rocm_paged_backend(page_size)
+        return AttnBackend.FLASHINFER if flashinfer_for is not None else _rocm_paged_backend(page_size)
     return AttnBackend.FLASHINFER
+
+
+def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineResourceInfo) -> str | None:
+    """What of this attention AITER's paged manager can't serve and FlashInfer's can, or None: a
+    sliding window (declared, or kept by the pool; AITER reads no windowed pool), a pool placed
+    over ranks (``supports_context_parallel``), a node whose steps split over SP ranks
+    (``supports_split_steps``), or an ``sm_scale``. ``AUTO`` on ROCm is FlashInfer for these, so
+    only a config naming ``aiter`` meets the engine's refusal."""
+    paged = isinstance(kv_config, PagedKVConfig)
+    if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
+        return "a sliding window"
+    if paged and kv_config.context_parallel:
+        return "a context-parallel pool"
+    if spec.shard_key is not None and info.dependency(spec.shard_key).splits:
+        return "steps split over SP ranks"
+    if spec.config.sm_scale is not None:
+        return "an sm_scale"
+    return None
 
 
 def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
@@ -280,11 +298,19 @@ class AttentionManager(AttentionResource):
         # `shard` is idempotent so both builders can call it
         kv_config = info.dependency(spec.config.kv_cache).config
         windowed = isinstance(kv_config, PagedKVConfig) and len(kv_config.groups) > 1
-        # AUTO on ROCm picks by the cache's page size and by the window, once, so a
-        # declared window resolves to FlashInfer before `_refuse_unread` reads it
+        # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so a
+        # declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
+        flashinfer_for = None
+        if spec.config.backend is AttnBackend.AUTO and current_platform.is_rocm():
+            flashinfer_for = aiter_paged_refusal(spec, kv_config, info)
+            if flashinfer_for is not None:
+                logger.info(
+                    "attention %r: AUTO is FlashInfer on ROCm for %s, which AITER's manager can't serve",
+                    spec.resource_key, flashinfer_for,
+                )
         backend = resolve_attn_backend(
             spec.config.backend, info.device, getattr(kv_config, "tokens_per_page", None),
-            windowed=windowed or window is not None,
+            flashinfer_for=flashinfer_for,
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)

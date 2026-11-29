@@ -36,6 +36,7 @@ from mstar.engine.resources.attn import flashinfer as flashinfer_module
 from mstar.engine.resources.attn.aiter import AiterCrossManager, AiterPagedAttentionManager
 from mstar.engine.resources.attn.base import (
     AttentionManager,
+    aiter_paged_refusal,
     flashinfer_kwargs,
     resolve_attn_backend,
 )
@@ -47,8 +48,10 @@ from mstar.engine.resources.attn.ragged.aiter import (
     AiterRaggedManager,
 )
 from mstar.engine.resources.attn.ragged.base import resolve_ragged_attn_backend
+from mstar.engine.resources.attn.ragged.config import RaggedKeyPrefixAttentionSpec
 from mstar.engine.resources.attn.ragged.dense import (
     DenseRaggedCrossManager,
+    DenseRaggedKeyPrefixManager,
     DenseRaggedManager,
 )
 from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -58,6 +61,7 @@ from mstar.engine.resources.attn.ragged.flashinfer import (
 )
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.kv.config import PagedKVConfig, RingKVConfig, RingKVLayerConfig
+from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import BucketKey, SlotLease
 from mstar.platforms import CpuPlatform, CudaPlatform, RocmPlatform
@@ -543,11 +547,92 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
 
     flashinfer, rocm_default = build(RaggedAttnBackend.FLASHINFER), build(RaggedAttnBackend.AUTO)
     assert type(rocm_default) is manager_class
-    expected = public_surface(flashinfer)
+    expected, got = public_surface(flashinfer), public_surface(rocm_default)
     # the FlashInfer wrapper type the manager builds, not something callers use
     del expected["wrapper_class"]
     assert expected["max_segments_per_request"] == 3
-    assert public_surface(rocm_default) == expected
+    # main's FlashInfer managers take split steps and the AITER ones don't; AUTO gives a
+    # node that splits DENSE instead (test_rocm_ragged_auto_is_dense_where_aiter_cant_serve)
+    assert (expected.pop("supports_split_steps"), got.pop("supports_split_steps")) == (True, False)
+    assert got == expected
+
+
+def shard_info(splits: bool, **dependencies) -> EngineResourceInfo:
+    """A node whose sequence shard ``seq`` splits its steps over SP ranks, or runs them copied."""
+    seq = SeqShardSpec("seq", {"node"}, ("main",), 0)
+    seq.splits = splits
+    return EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16, dependencies={"seq": seq, **dependencies})
+
+
+@pytest.mark.parametrize(
+    ("spec_class", "aiter_class", "dense_class"),
+    [
+        (RaggedAttentionSpec, AiterRaggedManager, DenseRaggedManager),
+        (RaggedCrossAttentionSpec, AiterRaggedCrossManager, DenseRaggedCrossManager),
+    ],
+)
+@pytest.mark.parametrize("splits", [True, False])
+def test_rocm_ragged_auto_is_dense_where_aiter_cant_serve(
+    rocm, monkeypatch, spec_class, aiter_class, dense_class, splits,
+):
+    """The AITER ragged managers take no split steps, so on a node that splits them AUTO
+    is DENSE: the same AITER varlen through main's dense managers, which do. A node that
+    runs its steps copied keeps AITER, and a config naming ``aiter`` is kept as is."""
+    rocm()
+    monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
+    _clear_fa3_caches()
+    try:
+        spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config())
+        spec.shard_key = "seq"
+        manager = build_resource(spec, shard_info(splits))
+        named = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config(backend=RaggedAttnBackend.AITER))
+        named.shard_key = "seq"
+        kept = build_resource(named, shard_info(splits))
+    finally:
+        _clear_fa3_caches()
+    assert type(manager) is (dense_class if splits else aiter_class)
+    if splits:
+        assert manager.supports_split_steps, "what AUTO built loads on the splitting node"
+    assert type(kept) is aiter_class
+
+
+def test_rocm_key_prefix_auto_is_dense(rocm, monkeypatch):
+    """There is no AITER key-prefix manager, so AUTO's AITER would end in "Unknown ragged
+    key-prefix attention backend"; DENSE runs AITER's varlen over the key prefix."""
+    rocm()
+    monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
+    _clear_fa3_caches()
+    try:
+        spec = RaggedKeyPrefixAttentionSpec(resource_key="ragged", nodes={"node"}, config=ragged_config())
+        manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+    finally:
+        _clear_fa3_caches()
+    assert type(manager) is DenseRaggedKeyPrefixManager
+
+
+def test_rocm_paged_auto_is_flashinfer_where_aiter_cant_serve(rocm):
+    """What of an attention AITER's paged manager can't serve, AUTO gives FlashInfer on
+    ROCm (`aiter_paged_refusal`), so only a config naming ``aiter`` meets the engine's
+    refusal at load (`supports_split_steps`, `supports_context_parallel`, `_refuse_unread`)."""
+    rocm()
+    plain = paged(128)
+    assert aiter_paged_refusal(attention_spec(), plain, kv_info(plain)) is None
+    assert aiter_paged_refusal(attention_spec(sliding_window=64), plain, kv_info(plain)) == "a sliding window"
+    assert aiter_paged_refusal(attention_spec(sm_scale=0.1), plain, kv_info(plain)) == "an sm_scale"
+    placed = dataclasses.replace(plain, context_parallel=True)
+    assert aiter_paged_refusal(attention_spec(), placed, kv_info(placed)) == "a context-parallel pool"
+    for splits, expected in ((True, "steps split over SP ranks"), (False, None)):
+        spec = attention_spec()
+        spec.shard_key = "seq"
+        assert aiter_paged_refusal(spec, plain, shard_info(splits, kv=kv_info(plain).dependencies["kv"])) == expected
+    # each reason picks FlashInfer, and none does off ROCm's AUTO
+    assert resolve_attn_backend(AttnBackend.AUTO, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.FLASHINFER
+    assert resolve_attn_backend(AttnBackend.AITER, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.AITER
+    # built: an sm_scale reaches FlashInfer, which reads it, instead of AITER's refusal
+    manager = AttentionManager.build(attention_spec(sm_scale=0.1), kv_info(plain))
+    assert type(manager) is FlashInferManager and manager._sm_scale == 0.1
+    with pytest.raises(ValueError, match="ignores sm_scale"):
+        AttentionManager.build(attention_spec(backend=AttnBackend.AITER, sm_scale=0.1), kv_info(plain))
 
 
 def capability_flags(manager) -> dict[str, bool]:

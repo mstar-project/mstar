@@ -154,6 +154,26 @@ def _build_dense_or_flashinfer(spec, info: EngineResourceInfo, dense_cls, flashi
     )
 
 
+def _auto_past_aiter(
+    spec, info: EngineResourceInfo, backend: RaggedAttnBackend, what: str | None = None,
+) -> RaggedAttnBackend:
+    """``backend`` as resolved, except where ``AUTO`` gave AITER on ROCm and the AITER managers
+    can't serve the resource: ``what`` it is (a spec kind they have no manager for), or a node
+    whose steps split over SP ranks (they take no split steps, ``supports_split_steps``). Those
+    get ``DENSE``, the same AITER varlen kernel through main's dense managers, which do both."""
+    if backend is not RaggedAttnBackend.AITER or spec.config.backend is not RaggedAttnBackend.AUTO:
+        return backend
+    if what is None and spec.shard_key is not None and info.dependency(spec.shard_key).splits:
+        what = "steps split over SP ranks"
+    if what is None:
+        return backend
+    logger.info(
+        "ragged attention %r: AUTO is DENSE on ROCm for %s, which the AITER managers can't serve",
+        spec.resource_key, what,
+    )
+    return RaggedAttnBackend.DENSE
+
+
 class RaggedAttnManager(AttentionResource):
     prefix_skip_safe = True
 
@@ -161,7 +181,7 @@ class RaggedAttnManager(AttentionResource):
 
     @classmethod
     def build(cls, spec: RaggedAttentionSpec, info: EngineResourceInfo):
-        backend = resolve_ragged_attn_backend(spec.config.backend, info.device)
+        backend = _auto_past_aiter(spec, info, resolve_ragged_attn_backend(spec.config.backend, info.device))
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -199,6 +219,7 @@ class RaggedCrossAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedCrossAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "cross-attention")
+        backend = _auto_past_aiter(spec, info, backend)
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedCrossManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -260,6 +281,8 @@ class RaggedKeyPrefixAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedKeyPrefixAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "key-prefix")
+        # no AITER key-prefix manager; DENSE runs AITER's varlen over the key prefix
+        backend = _auto_past_aiter(spec, info, backend, "a key-prefix attention")
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedKeyPrefixManager
             from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedKeyPrefixManager
