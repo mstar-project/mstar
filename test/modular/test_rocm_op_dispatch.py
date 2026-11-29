@@ -162,33 +162,8 @@ def test_fused_add_rms_norm_is_flashinfers_in_place_kernel(stack, platform, gemm
     assert args[0] is h and args[1] is r and args[2] is w and args[3] == 1e-5
 
 
-def test_fused_add_rms_norm_fallback_follows_flashinfer_numerics():
-    torch.manual_seed(0)
-    h0 = torch.randn(5, 64, dtype=torch.bfloat16)
-    r0 = torch.randn(5, 64, dtype=torch.bfloat16) * 3
-    w = torch.randn(64, dtype=torch.bfloat16)
-    for gemma in (False, True):
-        h, r = h0.clone(), r0.clone()
-        torch.ops.mstar.fused_add_rms_norm(h, r, w, 1e-6, gemma)
-        total = h0.float() + r0.float()
-        scale = w.float() + (1.0 if gemma else 0.0)
-        expected = total * torch.rsqrt(total.pow(2).mean(-1, keepdim=True) + 1e-6) * scale
-        assert torch.equal(r, total.bfloat16())
-        assert torch.equal(h, expected.bfloat16())
-
-
-def test_forward_residual_on_cpu_keeps_the_unfused_path(monkeypatch):
-    """Only GPU tensors take the fused op; elsewhere the add and norm run apart."""
-    from mstar.model.components.norm import RMSNorm
-
-    def fused(*args):
-        raise AssertionError("the fused op ran on CPU tensors")
-
-    monkeypatch.setattr(torch.ops.mstar, "fused_add_rms_norm", fused)
-    norm = RMSNorm(16)
-    h, r = torch.randn(3, 16), torch.randn(3, 16)
-    out, new_r = norm.forward_residual(h, r)
-    assert torch.equal(new_r, h + r)
+# The op's portable kernel (the unfused add, then mstar::rms_norm) and its use on
+# CPU tensors are main's, tested in test_rms_norm_op.py.
 
 
 # --- RoPE -------------------------------------------------------------------
@@ -290,12 +265,13 @@ def test_amd_rope_rotates_from_a_rope_table_dtype_table(monkeypatch):
     monkeypatch.setattr(
         torch.ops.mstar, "rope_apply_qk_inplace", lambda *args, **kwargs: calls.append(args),
     )
-    config = PositionConfig(kv_cache="kv", rope_theta=1e6, rotary_dim=16, rope_table_dtype=torch.bfloat16)
-    manager = RopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=16)
+    # 32: the table's widths are the ones check_table_rotary_dim allows with NeoX pairing
+    config = PositionConfig(kv_cache="kv", rope_theta=1e6, rotary_dim=32, rope_table_dtype=torch.bfloat16)
+    manager = RopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=32)
     assert manager._rope_cache is None
     assert [call[3] for call in build.calls] == [torch.bfloat16]
     manager._current_pos_ids["text"] = torch.arange(3)
-    q, k = torch.ones(3, 1, 16, dtype=torch.bfloat16), torch.ones(3, 1, 16, dtype=torch.bfloat16)
+    q, k = torch.ones(3, 1, 32, dtype=torch.bfloat16), torch.ones(3, 1, 32, dtype=torch.bfloat16)
     manager.apply_qk(q, k, "text")
     assert [args[3] is manager._rope_table for args in calls] == [True]
 

@@ -194,4 +194,3 @@ def _fused_add_rms_norm_fake(
     x: torch.Tensor, residual: torch.Tensor, weight: torch.Tensor, eps: float, gemma_mode: bool,
 ) -> None:
     return None
-
