@@ -260,6 +260,16 @@ const UNSERVED_CHAT_FIELDS: [&str; 5] =
 const CHAT_ENVELOPE_FIELDS: [&str; 6] =
     ["stream_options", "parallel_tool_calls", "user", "store", "metadata", "service_tier"];
 
+/// On a server ART started (`art`), a chat that says nothing about log-probs
+/// returns them, as ART's own runtime makes the default and ART's rollouts rely
+/// on (`mstar/integrations/art`; its sampling defaults are the model's, set in the
+/// config). `_art_defaults` in Python.
+pub(super) fn art_defaults(mk: &mut BTreeMap<String, Value>, art: bool) {
+    if art && !mk.contains_key("logprobs") && !mk.contains_key("return_logprobs") {
+        mk.insert("logprobs".to_string(), Value::Bool(true));
+    }
+}
+
 /// Refuse a chat that asks for more than one plain reply: more choices, stop
 /// sequences, top log-prob alternatives, sampling penalties, a response format,
 /// or a tool call; `logprobs` becomes `return_logprobs`. The rules are `_refuse_unserved_chat` in
@@ -275,6 +285,7 @@ pub(super) fn refuse_unserved_chat(req: &ChatCompletionRequest, mk: &mut BTreeMa
             "stop sequences are not supported; the reply ends at a stop token or max_tokens".to_string(),
         );
     }
+    art_defaults(mk, crate::art::art_runtime());
     if mk.remove("logprobs").is_some_and(|v| truthy(&v)) {
         // the sampled token's log-prob; its top alternatives (top_logprobs) are not served
         mk.insert("return_logprobs".to_string(), Value::Bool(true));

@@ -987,6 +987,12 @@ of an openpi ``norm_stats.json``. Without it, ``robot_state`` must already be no
 [-1, 1]. Either way it is a list of 1 to ``state_dim`` finite numbers (the checkpoint's
 ``max_state_dim``, 32 when it sets none); anything else is a 400.
 
+A Qwen3.5 deployment takes ``sampling_defaults``: the sampler defaults of every request that
+leaves them unset (``temperature``, ``top_p``, ``top_k``, ``min_p``, ``repetition_penalty``,
+``penalize_prompt``, ``ignore_eos``), in place of the checkpoint's ``generation_config.json``
+values and M*'s own (temperature 0.6). ``python -m mstar.integrations.art`` sets vLLM's
+(temperature 1, no top-k, top-p or penalty), as ART's runtime serves (see :ref:`rl-training-art`).
+
 Per-request knobs (``temperature``, ``voice``, ``max_output_tokens``, …) are sent by the
 client instead — see :doc:`clients`, and :ref:`generation-parameters` for what each
 sampling knob means.
@@ -1107,6 +1113,30 @@ at c=1 lost about 12% there (c=8 level). A low-duty model with eager host work c
 leave it ``off``.
 
 Details are in :doc:`environment_variables` under ``MSTAR_STEP_THREAD_CORE``.
+
+.. _rl-training-art:
+
+RL training with ART
+--------------------
+
+`ART <https://github.com/OpenPipe/ART>`_ (OpenPipe's Agent Reinforcement Trainer) trains a
+LoRA adapter on the same GPU as an inference server it starts itself. Point it at M*::
+
+    ART_VLLM_RUNTIME_BIN="<mstar venv>/bin/python -m mstar.integrations.art"
+
+ART then starts ``mstar serve`` (``mstar/integrations/art/runtime.py`` maps its flags onto
+the model's shipped config) and, every training step, calls ``/sleep`` before it trains,
+``/wake_up`` after, and loads the new adapter through ``/v1/load_lora_adapter``. Chats
+return their log-probs and sample as vLLM does for whatever they leave unset (the
+config's ``model_kwargs: sampling_defaults``), as ART's own runtime does. Without an API key (ART sets none by default) a sleep-mode server binds
+only a loopback address, as ART's does. Sleep gives
+the trainer the GPU memory of the KV cache, the recurrent state and the attention
+workspaces (about 12 GB of Qwen3.5-0.8B's 19.8 GB); the weights stay on the GPU. The
+model must support sleep (Qwen3.5 so far). The first start compiles FlashInfer's kernels
+into ART's own cache folder, which takes several minutes; later starts reuse it.
+
+The same routes serve any trainer that shares the GPU: turn on ``knobs: {sleep_mode: true}``
+(see :doc:`environment_variables`, ``MSTAR_SLEEP_MODE``).
 
 .. _tensor-transport:
 

@@ -330,6 +330,24 @@ frontend's (``--python-frontend``); ``mstar-server``'s rows are under
        an existing directory whose resolved path stays under one listed root;
        symlinks outside it are refused. Only the deployment operator should
        be able to change files in these directories.
+   * - ``MSTAR_ART_RUNTIME``
+     - unset
+     - Set to ``1`` by ``python -m mstar.integrations.art``, the program ART
+       starts as its inference server (``ART_VLLM_RUNTIME_BIN``): the server
+       then answers ``GET /art/capabilities`` (an OpenAI-compatible server),
+       and a chat that says nothing about log-probs returns them, as ART's own
+       runtime does. Read by ``mstar.integrations.art.art_runtime`` and, in
+       ``mstar-server``, ``art::art_runtime``. Not meant to be set by hand.
+   * - ``MSTAR_ART_MODEL``
+     - unset
+     - The M* model ``python -m mstar.integrations.art`` serves, by registry
+       name (``qwen3_5_0.8b``). Unset, it is the model whose checkpoint repo
+       is ART's ``--model``. Read by ``mstar.integrations.art.runtime.model_name``.
+   * - ``MSTAR_ART_CONFIG``
+     - unset
+     - A serving config ``python -m mstar.integrations.art`` starts from instead
+       of the model's shipped one; ART's flags still turn on ``sleep_mode``,
+       log-probs and LoRA in it. Read by ``mstar.integrations.art.runtime.main``.
    * - ``MSTAR_SILERO_VAD_PATH``
      - unset
      - Silero VAD ONNX file (``silero_vad.onnx``) for ``/v1/realtime``
@@ -782,7 +800,8 @@ Worker scheduling
        and serves again. Those buffers are then allocated through CUDA's
        virtual memory calls (``mstar.engine.resources.releasable``). Only a
        model that declares ``Model.SUPPORTS_SLEEP`` (Qwen3.5 so far) starts
-       with it on, and only on NVIDIA GPUs. Read by ``knobs.sleep_mode``.
+       with it on, and only on NVIDIA GPUs. With no API key the server must bind
+       a loopback address. Read by ``knobs.sleep_mode``.
    * - ``MSTAR_RESIDENT_PLANNING``
      - config's ``knobs: resident_planning``, else ``auto``
      - ``auto`` runs a node's captured decode steps off per-request tables on

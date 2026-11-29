@@ -26,6 +26,7 @@
 //! generator that proves the HTTP/adapter/media/streaming layer standalone).
 
 mod adapters;
+mod art;
 mod auth;
 mod bridge;
 mod client_errors;
@@ -244,6 +245,9 @@ async fn main() {
     // Sleep and wake take nothing from the client but a mode; they follow the knob.
     if generation_admin::sleep_enabled(std::env::var("MSTAR_SLEEP_MODE").ok().as_deref()) {
         app = app.merge(generation_admin::sleep_router());
+    }
+    if art::art_runtime() {
+        app = app.merge(art::router());
     }
     let app = app
         .layer(DefaultBodyLimit::max(body_limit_mb << 20))

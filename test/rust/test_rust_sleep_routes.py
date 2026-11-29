@@ -164,3 +164,31 @@ def test_sleep_routes_sit_behind_an_api_key(monkeypatch):
         auth = {"Authorization": "Bearer k"}
         assert _py_http(client, "POST", "/wake_up", None, auth) == _rust_http(port, "POST", "/wake_up", None, auth)
 
+
+def _art_app(monkeypatch, server, enabled):
+    app = _python_app(monkeypatch, server, enable_routes=False)
+    if enabled:
+        from mstar.integrations.art.routes import router
+
+        app.include_router(router)
+    return app
+
+
+@pytest.mark.parametrize("enabled", [True, False], ids=["art-runtime", "plain-server"])
+def test_art_capabilities_parity(monkeypatch, enabled):
+    from mstar.integrations.art import ART_RUNTIME_ENV, CAPABILITIES
+
+    if enabled:
+        monkeypatch.setenv(ART_RUNTIME_ENV, "1")
+    else:
+        monkeypatch.delenv(ART_RUNTIME_ENV, raising=False)
+    server = _Server(sleep_enabled=False)
+    app = _art_app(monkeypatch, server, enabled)
+    with _launch(server, api_key=None, roots_env=None) as port, TestClient(app) as client:
+        py = _py_http(client, "GET", "/art/capabilities")
+        rust = _rust_http(port, "GET", "/art/capabilities")
+    if enabled:
+        assert py == rust == (200, "application/json", CAPABILITIES)
+    else:
+        # an unknown route: both 404 (their bodies differ for every unknown route)
+        assert py[0] == rust[0] == 404

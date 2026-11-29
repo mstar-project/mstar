@@ -456,3 +456,21 @@ fn fish_forwards_a_sent_voice_to_be_logged_as_ignored() {
     assert_eq!(mk(r#"{"input":"x","voice":"ryan"}"#)["voice"], serde_json::json!("ryan"));
     assert!(!mk(r#"{"input":"x"}"#).contains_key("voice"));
 }
+
+#[test]
+fn art_runtime_defaults_chats_to_their_logprobs() {
+    // started by ART: a chat that says nothing about log-probs returns them
+    let mut mk = BTreeMap::new();
+    art_defaults(&mut mk, true);
+    assert_eq!(mk, BTreeMap::from([("logprobs".to_string(), Value::Bool(true))]));
+    // one that says no, or names M*'s own field, keeps what it said
+    for (key, value) in [("logprobs", Value::Bool(false)), ("return_logprobs", Value::Bool(false))] {
+        let mut mk = BTreeMap::from([(key.to_string(), value.clone())]);
+        art_defaults(&mut mk, true);
+        assert_eq!(mk, BTreeMap::from([(key.to_string(), value)]));
+    }
+    // any other server leaves it alone
+    let mut mk = BTreeMap::new();
+    art_defaults(&mut mk, false);
+    assert!(mk.is_empty());
+}

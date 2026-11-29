@@ -7,6 +7,7 @@ step without pulling them in behind it.
 
 import hashlib
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -53,6 +54,20 @@ def check_int_knob(key: str, value, rule: str, ok) -> None:
 def check_bool_knob(key: str, value) -> None:
     if not isinstance(value, bool):
         raise ValueError(f"{key} must be true or false; got {value!r}")
+
+
+def check_sampling_values(values: Mapping[str, object], where: str = "") -> None:
+    """Raise ``ValueError`` on a value these rules refuse; keys they don't name pass."""
+    for key, value in values.items():
+        try:
+            if key in REAL_KNOB_RULES:
+                check_real_knob(key, value, *REAL_KNOB_RULES[key])
+            elif key in INT_KNOB_RULES:
+                check_int_knob(key, value, *INT_KNOB_RULES[key])
+            elif key in BOOL_KNOBS:
+                check_bool_knob(key, value)
+        except ValueError as exc:
+            raise ValueError(f"{where}{exc}") from None
 
 
 @dataclass(frozen=True)

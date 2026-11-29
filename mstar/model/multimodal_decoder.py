@@ -29,7 +29,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig
+from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig, check_sampling_values
 from mstar.engine.resources.spec import CombinedSplit, ResourceReqConfig
 from mstar.engine.state import SampleSettings
 from mstar.graph.base import GraphSection, TensorPointerInfo
@@ -155,7 +155,13 @@ class MultimodalDecoderModel(Model):
     # by `__init__`; a model built without it reads none)
     sampling_defaults: Mapping[str, object] = MappingProxyType({})
 
-    def __init__(self, model_path_hf: str, cache_dir: str | None = None):
+    def __init__(
+        self, model_path_hf: str, cache_dir: str | None = None,
+        sampling_defaults: Mapping[str, object] | None = None,
+    ):
+        """``sampling_defaults`` (the serving config's ``model_kwargs:``) replaces the
+        checkpoint's generation_config.json value of each sampling key it names, as the
+        defaults of every request that leaves them unset."""
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
         self.local_dir = self._resolve_model_metadata()
@@ -164,6 +170,12 @@ class MultimodalDecoderModel(Model):
         self.sampling_defaults = {
             k: v for k, v in load_generation_defaults(self.local_dir).items() if k in SAMPLING_KEYS
         }
+        if sampling_defaults:
+            unknown = sorted(set(sampling_defaults) - set(SAMPLING_KEYS))
+            if unknown:
+                raise ValueError(f"model_kwargs: sampling_defaults names {unknown}; known: {list(SAMPLING_KEYS)}")
+            check_sampling_values(sampling_defaults, "model_kwargs: sampling_defaults: ")
+            self.sampling_defaults.update(sampling_defaults)
 
     def _resolve_model_metadata(self) -> str:
         local_path = Path(self.model_path_hf)

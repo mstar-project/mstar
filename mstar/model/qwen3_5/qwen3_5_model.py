@@ -91,7 +91,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         cache_dir: str | None = None,
         **kwargs: Any,
     ):
-        super().__init__(model_path_hf, cache_dir)
+        super().__init__(model_path_hf, cache_dir, sampling_defaults=kwargs.get("sampling_defaults"))
         self.config = Qwen3_5Config.from_hf(self.local_dir)
         # None on a text-only checkpoint (`_create_submodule` then refuses a
         # vision_encoder node)

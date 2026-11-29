@@ -4,6 +4,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import ipaddress
 import itertools
 import json
 import logging
@@ -3136,18 +3137,45 @@ def _set_preprocess_threads(model, config: dict) -> None:
     torch.set_num_threads(int(threads))
 
 
-def _include_sleep_routes(config: dict) -> None:
+def _include_sleep_routes(config: dict, host: str, api_key: str | None) -> None:
     """``/sleep``, ``/wake_up`` and ``/is_sleeping`` with the ``sleep_mode`` knob on. They
-    take no path from the client, so unlike reload they need no API key (an RL trainer
-    sharing the GPU drives them); with a key set they sit behind it like every route."""
+    take no path from the client, so unlike reload they need no checkpoint roots; but a
+    sleep in ``abort`` mode fails every request in flight, so with no API key the server
+    must bind a loopback address (as ART binds the server it starts), and refuses to start
+    otherwise. With a key they sit behind it like every route. Also
+    ``/art/capabilities`` for a server ART started (`mstar.integrations.art`)."""
     try:
         knobs.configure(config.get("knobs"))
     except ValueError:
         return  # the conductor's deployment check reports a bad knob
+    # the Rust frontend binds MSTAR_SERVER_HOST when it is already set (see `main`)
+    hosts = {host, os.environ.get("MSTAR_SERVER_HOST") or host}
+    exposed = sorted(h for h in hosts if not _is_loopback(h))
+    if knobs.sleep_mode() and not api_key and exposed:
+        raise SystemExit(
+            f"mstar: knobs: sleep_mode serves /sleep and /wake_up, which pause the server and can "
+            f"fail requests in flight; with no API key it binds only a loopback address, not "
+            f"{', '.join(exposed)}. Set --api-key (or MSTAR_API_KEY), or bind 127.0.0.1."
+        )
     if knobs.sleep_mode():
         from mstar.api_server.generation_routes import sleep_router
 
         app.include_router(sleep_router)
+    from mstar.integrations.art import art_runtime
+
+    if art_runtime():
+        from mstar.integrations.art.routes import router as art_router
+
+        app.include_router(art_router)
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
 
 
 def main(argv: list[str] | None = None):
@@ -3286,7 +3314,7 @@ def main(argv: list[str] | None = None):
     )
     install_deployment_cpus(config)
     _set_preprocess_threads(model, config)
-    _include_sleep_routes(config)
+    _include_sleep_routes(config, args.host, api_key)
 
     global api_server
     log_stats = args.log_stats or args.log_stats_file is not None
