@@ -276,6 +276,108 @@ def test_amd_rope_rotates_from_a_rope_table_dtype_table(monkeypatch):
     assert [args[3] is manager._rope_table for args in calls] == [True]
 
 
+def _record_rope_calls(monkeypatch) -> list:
+    calls = []
+    monkeypatch.setattr(
+        torch.ops.mstar, "rope_apply_qk_inplace", lambda *args, **kwargs: calls.append(args),
+    )
+    return calls
+
+
+def _on_amd(monkeypatch) -> _CacheRecorder:
+    rocm = RocmPlatform()
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: rocm)
+    build = _CacheRecorder()
+    monkeypatch.setattr(RopeManager, "_build_rope_cache", build)
+    return build
+
+
+def test_amd_longrope_rotates_from_its_own_tables(monkeypatch):
+    """Phi-4-multimodal's LongRoPE: the plain manager under LongRopeManager builds no
+    cache, so every call rotates from the short and long tables, whose rows past
+    max_seq_len are the long half's (a plain cache has max_seq_len rows only)."""
+    from mstar.engine.resources.position.config import LongRoPE
+    from mstar.engine.resources.position.manager import LongRopeManager
+
+    build = _on_amd(monkeypatch)
+    calls = _record_rope_calls(monkeypatch)
+    longrope = LongRoPE(
+        short_factor=(1.0,) * 16, long_factor=(4.0,) * 16,
+        original_max_position_embeddings=2, max_position_embeddings=8,
+    )
+    config = PositionConfig(kv_cache="kv", rotary_dim=32, longrope=longrope)
+    tensor = torch.tensor
+
+    def host_tensor(data, *args, device=None, **kwargs):
+        # the factors go to the GPU; this host has none
+        return tensor(data, *args, **kwargs)
+
+    with monkeypatch.context() as m:
+        m.setattr(torch, "tensor", host_tensor)
+        manager = LongRopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=32)
+    assert manager._rope_cache is None
+    assert [call[4].keys() for call in build.calls] == [{"ext_factors"}, {"ext_factors"}]
+    manager._current_table_ids["text"] = torch.tensor([0, 5, 6])  # a short row, then a long request's
+    q, k = torch.ones(3, 2, 32, dtype=torch.bfloat16), torch.ones(3, 1, 32, dtype=torch.bfloat16)
+    manager.apply_qk(q, k, "text")
+    [args] = calls
+    assert args[3] is manager._rope_table and args[3].shape[0] == 8
+    assert args[2].tolist() == [0, 5, 6]
+
+
+def test_amd_rope_cache_never_stands_in_for_a_table(monkeypatch):
+    """A manager that carries a table beside the cache (as a subclass setting its own
+    `_rope_table` would) rotates from the table even when the cache's key matches."""
+    _on_amd(monkeypatch)
+    calls = _record_rope_calls(monkeypatch)
+    manager = RopeManager(PositionConfig(kv_cache="kv", rotary_dim=32), torch.device("cuda"), max_seq_len=4)
+    assert manager._rope_cache is not None
+    manager._rope_table = torch.zeros(8, 32)
+    manager._rope_table_key = (32, 1.0, 10000.0)
+    manager._current_pos_ids["text"] = torch.arange(3)
+    q, k = torch.ones(3, 2, 32, dtype=torch.bfloat16), torch.ones(3, 1, 32, dtype=torch.bfloat16)
+    manager.apply_qk(q, k, "text")
+    assert [args[3] is manager._rope_table for args in calls] == [True]
+
+
+@pytest.mark.parametrize(
+    ("rotary_dim", "interleave", "cached"),
+    [(64, False, True), (96, False, True), (48, False, False), (16, False, False),
+     (16, True, True), (48, True, True), (8, True, False)],
+)
+def test_amd_rope_cache_only_at_widths_flashinfers_table_kernel_rotates(
+    monkeypatch, rotary_dim, interleave, cached,
+):
+    """At the widths `check_table_rotary_dim` refuses for a table on CUDA (16 more
+    than a multiple of 32 with NeoX pairing, not a multiple of 16 with GPT-J), the
+    fork's port of that kernel isn't used: the on-the-fly kernel rotates."""
+    build = _on_amd(monkeypatch)
+    calls = _record_rope_calls(monkeypatch)
+    config = PositionConfig(kv_cache="kv", rotary_dim=rotary_dim, interleave=interleave)
+    manager = RopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=128)
+    assert (manager._rope_cache is not None) == cached and len(build.calls) == int(cached)
+    manager._current_pos_ids["text"] = torch.arange(3)
+    q, k = torch.ones(3, 2, 128, dtype=torch.bfloat16), torch.ones(3, 1, 128, dtype=torch.bfloat16)
+    manager.apply_qk(q, k, "text")
+    [args] = calls
+    assert (args[3] is not None) == cached and args[4] == rotary_dim
+
+
+def test_amd_rope_cache_checks_the_calls_pairing(monkeypatch):
+    """A cache built for GPT-J pairing at width 16 serves GPT-J calls only: a NeoX
+    call at that width takes the on-the-fly kernel."""
+    _on_amd(monkeypatch)
+    calls = _record_rope_calls(monkeypatch)
+    config = PositionConfig(kv_cache="kv", rotary_dim=16, interleave=True)
+    manager = RopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=64)
+    manager._current_pos_ids["text"] = torch.arange(3)
+    q, k = torch.ones(3, 2, 64, dtype=torch.bfloat16), torch.ones(3, 1, 64, dtype=torch.bfloat16)
+    manager.apply_qk(q, k, "text")
+    manager.apply_qk(q, k, "text", interleave=False)
+    assert [args[3] is manager._rope_cache for args in calls] == [True, False]
+    assert calls[1][3] is None
+
+
 def test_amd_rope_off_the_cache_runs_flashinfers_on_the_fly_kernels(stack):
     rec = stack(RocmPlatform())
     q, k, pos = torch.ones(2, 4, 8), torch.ones(2, 2, 8), torch.arange(2)

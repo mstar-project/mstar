@@ -50,15 +50,20 @@ if TYPE_CHECKING:
     )
 
 
-def check_table_rotary_dim(device: torch.device, rotary_dim: int, interleave: bool, what: str) -> None:
-    """Widths FlashInfer's cos/sin-cache kernel rotates correctly. It moves 16 elements
-    a thread, so a width that isn't a multiple of 16 reads past each head. With NeoX
-    pairing it is also wrong, without an error, at widths of 16 more than a multiple of
-    32 for some head sizes (measured on H200: 16 of 32, 16 and 48 of 48 and 80, ...);
+def _table_align(interleave: bool) -> int:
+    """Widths FlashInfer's cos/sin-cache kernel rotates correctly are multiples of this. It
+    moves 16 elements a thread, so a width that isn't a multiple of 16 reads past each head.
+    With NeoX pairing it is also wrong, without an error, at widths of 16 more than a multiple
+    of 32 for some head sizes (measured on H200: 16 of 32, 16 and 48 of 48 and 80, ...);
     every multiple of 32 passed, and every multiple of 16 passed with GPT-J pairing."""
+    return 16 if interleave else 32
+
+
+def check_table_rotary_dim(device: torch.device, rotary_dim: int, interleave: bool, what: str) -> None:
+    """Refuse a table width FlashInfer's cos/sin-cache kernel gets wrong (`_table_align`)."""
     if device.type != "cuda":
         return
-    align = 16 if interleave else 32
+    align = _table_align(interleave)
     if rotary_dim % align:
         pairing = "GPT-J" if interleave else "NeoX"
         raise ValueError(f"{what} needs a rotary_dim that is a multiple of {align} on CUDA with "
@@ -184,28 +189,33 @@ class RopeManager(PositionManager):
                 cache_dtype,
             )
         elif (device.type == "cuda" and current_platform.is_rocm()
-              and config.rope_table_dtype is None):
+              and config.rope_table_dtype is None and config.longrope is None):
             # The ROCm kernel reads cos/sin from an fp32 cache with every
             # frequency rule (scale, Llama 3.1) already applied; see
-            # `position/rocm.py`. A rope_table_dtype table (below) replaces it.
+            # `position/rocm.py`. A rope_table_dtype table (below) or
+            # LongRopeManager's own tables replace it.
             rotary_dim = config.rotary_dim or head_dim
             if rotary_dim is None:
                 raise ValueError(
                     "RoPE on AMD GPUs needs PositionConfig.rotary_dim or the "
                     "dependent KV cache's head_dim"
                 )
-            self._rope_cache_key = _cos_sin_cache_key(
-                rotary_dim, config.rope_scale, config.rope_theta,
-                config.llama31_params,
-            )
-            self._rope_cache = self._build_rope_cache(
-                rotary_dim,
-                config.rope_scale,
-                config.rope_theta,
-                torch.float32,
-                llama31=self._rope_cache_key[3],
-                compute_dtype=torch.float64,
-            )
+            # The fork's cos/sin-cache kernel is a port of FlashInfer's, so at the
+            # widths that one gets wrong (`_table_align`) the on-the-fly kernel,
+            # which takes any width, rotates instead.
+            if rotary_dim % _table_align(config.interleave) == 0:
+                self._rope_cache_key = _cos_sin_cache_key(
+                    rotary_dim, config.rope_scale, config.rope_theta,
+                    config.llama31_params,
+                )
+                self._rope_cache = self._build_rope_cache(
+                    rotary_dim,
+                    config.rope_scale,
+                    config.rope_theta,
+                    torch.float32,
+                    llama31=self._rope_cache_key[3],
+                    compute_dtype=torch.float64,
+                )
         # CUDA and ROCm rotate from this table when set, instead of in-kernel
         # angles or the fp32 cache.
         self._rope_table: torch.Tensor | None = None
@@ -861,14 +871,16 @@ class RopeManager(PositionManager):
                 device=q.device,
                 dtype=torch.long,
             )
-        elif self._rope_cache is not None:
-            # The cache serves the arguments it was built from. A layer that
-            # passes others (its own theta, say) gets the kernel that computes
+        elif cos_sin_cache is None and self._rope_cache is not None:
+            # The cache serves the arguments it was built from, and never stands
+            # in for a table (rope_table_dtype's, LongRoPE's). A layer that
+            # passes others (its own theta, say, or the other pairing at a width
+            # the cache kernel gets wrong with it) gets the kernel that computes
             # the angles from them, as NVIDIA GPUs do for every call.
             cache_key = _cos_sin_cache_key(
                 rotary_dim or q.shape[-1], rope_scale, rope_theta, llama31_params,
             )
-            if cache_key == self._rope_cache_key:
+            if cache_key == self._rope_cache_key and cache_key[0] % _table_align(interleave) == 0:
                 cos_sin_cache = self._rope_cache
         torch.ops.mstar.rope_apply_qk_inplace(
             q,
