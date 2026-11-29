@@ -4,6 +4,11 @@ The draw must follow FlashInfer's truncation (top-k first, then top-p on the
 renormalized top-k mass), return the first argmax for greedy rows even on exact
 ties, repeat for a repeated (seed, offset), and replay identically from a
 captured graph whose seed/offset buffers change between replays.
+
+Every draw passes ``fused_draw=False``: at a vocabulary of at most
+``FUSED_SAMPLE_MAX_VOCAB`` (4096) both entry points otherwise take Triton's
+``fused_sample`` (``_fused_draw``), and these small vocabularies would never
+reach the fork's samplers.
 """
 
 import pytest
@@ -16,6 +21,8 @@ from mstar.platforms import current_platform
 pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="needs an AMD GPU")
 
 DEV = "cuda"
+# the fork's samplers at every vocabulary, not fused_sample's draw
+FORK = dict(fused_draw=False)
 
 
 def _expected(probs: torch.Tensor, k: int, p: float) -> torch.Tensor:
@@ -63,11 +70,11 @@ def test_distribution_matches_truncation(path):
     for call in range(calls):
         offset = torch.full((n,), call, device=DEV, dtype=torch.long)
         if path == "graphable":
-            tokens = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset)
+            tokens = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset, **FORK)
         else:
             tokens = sample_tokens(
                 logits, temperature, top_k, top_p, any_greedy=False,
-                top_k_zero_count=int((top_k == 0).sum()), seed=seed, rand_offset=offset,
+                top_k_zero_count=int((top_k == 0).sum()), seed=seed, rand_offset=offset, **FORK,
             )
         tokens = tokens.view(len(configs), reps).cpu()
         for i in range(len(configs)):
@@ -104,9 +111,9 @@ def test_greedy_rows_take_the_first_argmax_on_ties(vocab, dtype):
         seed = torch.randint(0, 2**31, (batch,), device=DEV)
         offset = torch.full((batch,), trial, device=DEV, dtype=torch.long)
         for tokens in (
-            sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset),
+            sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset, **FORK),
             sample_tokens(logits, temperature, top_k, top_p, any_greedy=True,
-                          top_k_zero_count=batch, seed=seed, rand_offset=offset),
+                          top_k_zero_count=batch, seed=seed, rand_offset=offset, **FORK),
         ):
             assert torch.equal(tokens[greedy].long(), expected[greedy])
 
@@ -121,7 +128,7 @@ def test_draws_repeat_per_seed_and_offset():
 
     def draw(offset, seed=seed):
         off = torch.full((batch,), offset, device=DEV, dtype=torch.long)
-        return sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, off)
+        return sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, off, **FORK)
 
     assert torch.equal(draw(3), draw(3))
     assert (draw(3) != draw(4)).float().mean() > 0.5
@@ -137,17 +144,17 @@ def test_captured_sampler_replays_the_eager_draw():
     seed = torch.arange(batch, device=DEV, dtype=torch.long) * 1000 + 1
     offset = torch.zeros(batch, device=DEV, dtype=torch.long)
     for _ in range(3):  # autotune and first-call work stay out of the capture
-        sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset)
+        sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset, **FORK)
     torch.cuda.synchronize()
     graph = torch.cuda.CUDAGraph()
     with torch.cuda.graph(graph):
-        captured = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset)
+        captured = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset, **FORK)
     seen = set()
     for step in range(16):
         offset.fill_(step)
         logits.normal_()
         graph.replay()
-        eager = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset)
+        eager = sample_accelerator_graphable_gpu(logits, temperature, top_k, top_p, seed, offset, **FORK)
         torch.cuda.synchronize()
         assert torch.equal(captured, eager), f"step {step}"
         seen.add(tuple(captured.tolist()))
@@ -179,7 +186,7 @@ def test_sampling_traced_by_dynamo_graph_breaks_instead_of_raising():
         torch.compile(raw, fullgraph=False)(torch.softmax(logits, -1))
 
     def step(logits):
-        return sample_accelerator_graphable_gpu(logits * 1.0, temperature, top_k, top_p, seed, offset)
+        return sample_accelerator_graphable_gpu(logits * 1.0, temperature, top_k, top_p, seed, offset, **FORK)
 
     torch._dynamo.reset()
     assert torch.equal(torch.compile(step)(logits), step(logits))
