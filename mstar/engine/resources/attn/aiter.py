@@ -28,7 +28,7 @@ from typing import NamedTuple
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey
+from mstar.engine.resources.attn.base import AttentionManager, EagerSlotKey, flashinfer_kwargs
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.cross import CrossAttentionManager
 from mstar.engine.resources.base import CGSlotKey
@@ -462,14 +462,10 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
                 )
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
-            cfg = self._kv_config
             self._fallback = FlashInferManager(
                 kv_cache=self._kv_cache_name, device=self._device,
-                dtype=self._dtype, kv_config=cfg, backend="fa2",
-                decode_tensor_cores=(
-                    cfg.num_qo_heads // cfg.num_kv_heads
-                    not in FLASHINFER_ROCM_DECODE_GROUPS
-                ),
+                dtype=self._dtype, kv_config=self._kv_config,
+                **flashinfer_kwargs(self._kv_config, "auto"),
             )
         return self._fallback
 

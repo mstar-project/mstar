@@ -461,6 +461,26 @@ def test_rocm_flashinfer_manager_is_pinned_to_fa2(rocm):
     assert manager._decode_tensor_cores is False
 
 
+@pytest.mark.parametrize(("heads", "tensor_cores"), [((4, 2), False), ((12, 2), True)])
+def test_aiters_non_causal_fallback_takes_flashinfers_rocm_arguments(rocm, monkeypatch, heads, tensor_cores):
+    """A non-causal step of several queries a row runs on AMD's FlashInfer build with what
+    `flashinfer_kwargs` gives every FlashInfer manager on ROCm, so the rule has one home."""
+    rocm()
+    asked = []
+
+    def recorded(kv_config, backend, *args):
+        asked.append(backend)
+        return flashinfer_kwargs(kv_config, backend, *args)
+
+    monkeypatch.setattr(rocm_attn, "flashinfer_kwargs", recorded)
+    manager = AttentionManager.build(attention_spec(), kv_info(paged(128, *heads)))
+    assert type(manager) is AiterPagedAttentionManager
+    fallback = manager._noncausal_fallback()
+    assert type(fallback) is FlashInferManager and asked == ["auto"]
+    assert fallback._wrapper_kv_kwargs["backend"] == "fa2"
+    assert fallback._decode_tensor_cores is tensor_cores
+
+
 def test_rocm_flashinfer_splits_a_combined_walk_with_its_decode_kernel_choice(rocm, monkeypatch):
     """A split walk on ROCm's FlashInfer gets the mixed wrapper, sized from the
     scheduler's caps, whose decode half takes the same tensor-core choice as a
