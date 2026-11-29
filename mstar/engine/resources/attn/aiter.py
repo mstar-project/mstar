@@ -183,6 +183,13 @@ def _round(n: int) -> int:
     return -(-n // _ALIGN) * _ALIGN
 
 
+def _row_pages(kv_config: PagedKVConfig) -> int:
+    """Pages one row of a captured block table can name: a request's stream holds at
+    most ``max_seq_len`` tokens, and none more than the pool. ``stage_plan`` refuses a
+    row that doesn't fit, so this is a width the copy can trust."""
+    return min(kv_config.max_num_pages, -(-kv_config.max_seq_len // kv_config.tokens_per_page))
+
+
 class _Staged(NamedTuple):
     """One plan label's kernel inputs, device views plus the host ints that
     pick the kernel variant. Built per label per step, hence a NamedTuple."""
@@ -395,7 +402,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
     """Paged attention on AITER's unified attention (see the module docstring).
 
     A captured step stages into static buffers per (bucket, slot, label). The
-    block table is as wide as the pool, and ``max_seqlen_q``/``max_seqlen_k``
+    block table is as wide as a row can be (``_row_pages``), and ``max_seqlen_q``/``max_seqlen_k``
     are pinned to the bucket's query length and the cache's max context, so
     every replay needs the kernel variant its capture recorded. An eager step
     stages into per-(label, slot) buffers sized to the step, with the batch's
@@ -420,7 +427,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._kv_config = kv_config
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
-        self._cg_width = kv_config.max_num_pages + self._pad_cols
+        self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
@@ -638,7 +645,7 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         self._kv_config = kv_config
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
-        self._cg_width = kv_config.max_num_pages + self._pad_cols
+        self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}

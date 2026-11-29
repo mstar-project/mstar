@@ -19,6 +19,7 @@ from mstar.engine.resources.attn.aiter import (
     AiterPagedAttentionManager,
     kernel_rows,
     per_query_rows,
+    stage_plan,
 )
 from mstar.engine.resources.attn.config import AttentionStep
 from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
@@ -33,6 +34,7 @@ from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
     KVPlanOutput,
     KVPlanOutputs,
+    PagedIndptrs,
     SequenceView,
     build_paged_indptrs,
 )
@@ -105,7 +107,8 @@ def test_a_captured_decode_step_pins_the_kernel_variant_and_keeps_its_buffers():
     plan = m._current_plans["main"]
     # one query per row, and the cache's max context instead of the batch's
     assert (plan.max_seqlen_q, plan.max_seqlen_k) == (1, 512)
-    # a row can hold every page of the pool
+    # a row can hold every page of a max_seq_len stream, here the whole pool
+    assert 512 // PAGE == POOL
     assert plan.block_table.shape == (2, POOL + PAD_COLS)
     assert plan.seqused_k.tolist() == [5, 1]
     address = plan.block_table.data_ptr()
@@ -116,6 +119,31 @@ def test_a_captured_decode_step_pins_the_kernel_variant_and_keeps_its_buffers():
     assert plan.block_table.data_ptr() == address, "a replay reads the captured address"
     assert plan.seqused_k.tolist() == [17, 9]
     assert plan.block_table[0, :2].tolist() == [3, 4]
+
+
+@pytest.mark.parametrize("cross", [False, True])
+def test_a_captured_table_is_as_wide_as_a_row_can_be(cross):
+    """A pool far larger than one stream (Qwen3.5-0.8B: 2048 pages, 256 a row) would
+    make every captured row as wide as the pool, which ``stage_plan`` copies nearly
+    whole each step. A row holds at most ``max_seq_len`` tokens' pages; a longer one
+    is refused rather than written past its row."""
+    pool = PagedKVConfig(
+        num_layers=1, num_kv_heads=2, head_dim=64, num_qo_heads=8,
+        max_seq_len=512, max_num_pages=8 * POOL, page_size=PAGE,
+    )
+    if cross:
+        m = AiterCrossManager("ctx", "q", "context", CPU, torch.bfloat16, pool)
+    else:
+        m = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, pool)
+    assert m._cg_width == 512 // PAGE + PAD_COLS
+    rows = kernel_rows(PagedIndptrs(
+        qo_indptr=torch.tensor([0, 1]), paged_kv_indptr=torch.tensor([0, POOL + 1]),
+        paged_kv_indices=torch.arange(POOL + 1, dtype=torch.int32),
+        paged_kv_last_page_len=torch.tensor([1]), kv_lens=torch.tensor([POOL * PAGE + 1]),
+    ), PAGE)
+    image = m._cg_image(lease(1, 1), "main", rocm_attn._image_numel(1, m._cg_width))
+    with pytest.raises(RuntimeError, match=f"{POOL + 1} pages does not fit"):
+        stage_plan(image, rows, m._cg_width, PAD_COLS, 1, 512)
 
 
 def test_a_decode_bucket_refuses_a_row_with_several_queries():
