@@ -736,8 +736,8 @@ class Resource(ResidentHooks, ABC):
         return
 
     def after_capture(self):
-        """Called once every runner has captured: undo what capture's dummy
-        rows left in storage that requests will be handed next."""
+        """Called once, by the engine, after every node has captured: undo
+        what the capture's rows left in storage that later steps read."""
         return
 
     def post_warmup_validate(self):

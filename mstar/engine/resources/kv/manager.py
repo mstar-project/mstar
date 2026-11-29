@@ -4545,11 +4545,12 @@ class KVManager(AttentionResource):
         assert pool._unmoved == unmoved, f"the host counts {pool._unmoved} pages set aside, but requests hold {unmoved}"
 
     def after_capture(self):
-        """Zero the pages. Capture ran its dummy rows on real pages and freed
-        them, so a request handed one later finds their K/V past its own
-        length. A kernel that loads a whole page and masks arithmetically
-        turns a non-finite value there into a NaN output: AITER's paged decode
-        on MI300X did, once pages were reused."""
+        """Zero the pages. A capture's rows run on SINK_PAGE (`_on_sink`) and
+        leave there whatever K/V their stand-in inputs made, and every replay's
+        padding rows read it. A kernel that loads a whole page and masks
+        arithmetically turns a non-finite value there into a NaN output:
+        AITER's paged decode on MI300X did, on reused pages, when capture still
+        ran on real ones."""
         self.kv_cache.tensor.zero_()
 
     def post_warmup_validate(self):
