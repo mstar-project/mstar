@@ -133,26 +133,6 @@ def _aiter_unified_attention(
     )
 
 
-# One op with a fake, so a traced caller sees one node. Defined with `Library`
-# instead of `torch.library.custom_op`, whose Python wrapper cost about 45 us
-# per eager call on an MI300X host (this one costs about 14).
-_LIB = torch.library.Library("mstar", "FRAGMENT")
-_LIB.define(
-    "aiter_unified_attention(Tensor q, Tensor k_cache, Tensor v_cache, Tensor(a!) out, "
-    "Tensor cu_seqlens_q, Tensor seqused_k, Tensor block_table, int max_seqlen_q, "
-    "int max_seqlen_k, float softmax_scale) -> ()"
-)
-_LIB.impl("aiter_unified_attention", _aiter_unified_attention, "CUDA")
-
-
-@torch.library.register_fake("mstar::aiter_unified_attention", lib=_LIB)
-def _aiter_unified_attention_fake(
-    q, k_cache, v_cache, out, cu_seqlens_q, seqused_k, block_table,
-    max_seqlen_q, max_seqlen_k, softmax_scale,
-) -> None:
-    return None
-
-
 def check_aiter_paged(kv_config: PagedKVConfig, dtype: torch.dtype) -> None:
     """Refuse at build time a cache the kernel wasn't checked for."""
     reason = aiter_paged_unavailable_reason()
@@ -386,7 +366,8 @@ class _UnifiedPlans:
         )
         qk = q if q.dtype == self._dtype else q.to(self._dtype)
         out = torch.empty(qk.shape, dtype=self._dtype, device=qk.device)
-        torch.ops.mstar.aiter_unified_attention(
+        # a plain call: both managers' `_attend` is compiler-disabled, so nothing traced reaches it
+        _aiter_unified_attention(
             qk, kv_cache_layer[:, 0], kv_cache_layer[:, 1], out,
             plan.cu_seqlens_q, plan.seqused_k, plan.block_table,
             plan.max_seqlen_q, plan.max_seqlen_k, self._scale,

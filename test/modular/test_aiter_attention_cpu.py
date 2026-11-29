@@ -310,6 +310,24 @@ def test_unified_attention_runs_the_triton_kernel_on_every_gpu(monkeypatch, take
         assert "backend" not in seen
 
 
+def test_a_run_calls_the_kernel_with_its_plan(monkeypatch):
+    """``_attend`` is compiler-disabled, so the kernel is a plain call with no op
+    registered for a tracer, and it reads the staged plan and the layer's K and V."""
+    seen = {}
+    monkeypatch.setattr(rocm_attn, "_unified_attention", lambda: lambda **kwargs: seen.update(kwargs))
+    m = manager()
+    m.plan(AttentionStep(), context([view("a", [3], 5, 1), view("b", [4], 3, 1)], lease(2, 2)))
+    layer = torch.randn(POOL, 2, PAGE, 2, 64, dtype=torch.bfloat16)
+    q = torch.randn(2, 8, 64)
+    out = m.run(q, kv_cache_layer=layer)
+    plan = m._current_plans["main"]
+    assert seen["cu_seqlens_q"] is plan.cu_seqlens_q and seen["block_table"] is plan.block_table
+    assert seen["seqused_k"] is plan.seqused_k and (seen["max_seqlen_q"], seen["max_seqlen_k"]) == (1, 512)
+    assert seen["k"].data_ptr() == layer[:, 0].data_ptr() and seen["v"].data_ptr() == layer[:, 1].data_ptr()
+    # the kernel runs in the cache's dtype, and the output comes back in q's
+    assert seen["q"].dtype == torch.bfloat16 and (out.dtype, out.shape) == (q.dtype, q.shape)
+
+
 def ragged_config() -> RaggedAttentionConfig:
     return RaggedAttentionConfig(num_qo_heads=4, num_kv_heads=4, head_dim=72, max_segments_per_request=2)
 
