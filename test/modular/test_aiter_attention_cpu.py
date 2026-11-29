@@ -6,6 +6,9 @@ rows and tail padding, per-row KV lengths, the row counts and host ints a
 captured bucket must keep, and preplan.
 """
 
+import sys
+import types
+
 import numpy as np
 import pytest
 import torch
@@ -243,6 +246,40 @@ def test_cross_attention_runs_one_kernel_row_per_query():
     assert plan.seqused_k.tolist() == [20, 20, 5]
     assert plan.max_seqlen_q == 1
     assert [row[:n] for row, n in zip(plan.block_table.tolist(), (2, 2, 1), strict=True)] == [[10, 11], [10, 11], [12]]
+
+
+@pytest.mark.parametrize("takes_backend", [True, False])
+def test_unified_attention_runs_the_triton_kernel_on_every_gpu(monkeypatch, takes_backend):
+    """AITER 0.1.25 defaults to its Gluon kernel on gfx950, which loads K/V tiles
+    unmasked at any page size, so the call pins the Triton kernel the page-tail
+    rule describes. An AITER without the ``backend`` argument (no Gluon path) is
+    called as before."""
+    seen = {}
+
+    if takes_backend:
+        def unified_attention(*, q, k, v, out, backend=None, **kwargs):
+            seen.update(kwargs, backend=backend)
+    else:
+        def unified_attention(*, q, k, v, out, **kwargs):
+            seen.update(kwargs)
+
+    names = ["aiter", "aiter.ops", "aiter.ops.triton", "aiter.ops.triton.attention"]
+    for name in names:
+        monkeypatch.setitem(sys.modules, name, types.ModuleType(name))
+    leaf = types.ModuleType("aiter.ops.triton.attention.unified_attention")
+    leaf.unified_attention = unified_attention
+    monkeypatch.setitem(sys.modules, leaf.__name__, leaf)
+    rocm_attn._unified_attention.cache_clear()
+    try:
+        t = torch.zeros(1)
+        rocm_attn._aiter_unified_attention(t, t, t, t, t, t, t, 1, 1, 0.5)
+    finally:
+        rocm_attn._unified_attention.cache_clear()
+    assert seen["causal"] is True and seen["softmax_scale"] == 0.5
+    if takes_backend:
+        assert seen["backend"] == "triton"
+    else:
+        assert "backend" not in seen
 
 
 def ragged_config() -> RaggedAttentionConfig:

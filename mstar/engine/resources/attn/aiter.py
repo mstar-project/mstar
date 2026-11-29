@@ -21,6 +21,7 @@ AITER and FlashInfer are imported on first use. Nothing here runs on NVIDIA.
 
 import functools
 import importlib
+import inspect
 import logging
 from typing import NamedTuple
 
@@ -89,8 +90,18 @@ def nan_safe_page_size(page_size: int) -> bool:
 
 @functools.cache
 def _unified_attention():
+    """AITER's unified attention, on its Triton kernel wherever it takes a ``backend``.
+
+    From AITER 0.1.25 the default is its Gluon kernel wherever that one builds (gfx950
+    and gfx1250, ``_GLUON_SUPPORTED_ARCHS``). On gfx950 that kernel copies whole K/V
+    tiles with no length mask and masks only the scores, so a non-finite V past a row's
+    length reaches the output at any page size. ``nan_safe_page_size`` and the ROCm
+    tests describe the Triton kernel, which gfx942 (MI300X, MI325X) runs by default
+    anyway. Until those tests pass on an MI355X, every GPU runs the Triton kernel."""
     from aiter.ops.triton.attention.unified_attention import unified_attention
 
+    if "backend" in inspect.signature(unified_attention).parameters:
+        return functools.partial(unified_attention, backend="triton")
     return unified_attention
 
 
