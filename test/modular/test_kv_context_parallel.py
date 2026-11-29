@@ -1781,7 +1781,8 @@ def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, ba
     """One SP-placed server hung in an fa2 prefill, cause unknown: a warning wherever an SP-placed
     pool prefills on fa2, and a TP-placed pool doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability)
+    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
+    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
     monkeypatch.setattr(attn_base, "current_platform", platform)
     if over_sp:
@@ -1805,7 +1806,7 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     node's lockstep steps: the same rule as the placed layers, naming the attention to change. A
     TP-placed pool's window doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability)
+    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
     monkeypatch.setattr(attn_base, "current_platform", platform)
     if over_sp:
