@@ -588,13 +588,6 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
             return self._fallback.qo_indptr_buf(label)
         return plan.cu_seqlens_q
 
-    def select_last_hidden(
-        self, hidden: torch.Tensor, label: str = "main"
-    ) -> torch.Tensor:
-        """Last token of each request's hidden states, for sampling a prefill."""
-        last_token_indices = (self.qo_indptr_buf(label)[1:] - 1).long()
-        return hidden.index_select(0, last_token_indices)
-
     def run(
         self, q: torch.Tensor, label: str | None = None,
         kv_cache_layer: torch.Tensor | None = None,
