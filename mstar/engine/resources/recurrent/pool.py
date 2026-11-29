@@ -17,6 +17,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import torch
 
 from mstar.distributed.communication import JointGroups
+from mstar.engine.resources import releasable
 from mstar.engine.resources.base import (
     CachedPrefix,
     CGSlotKey,
@@ -194,11 +195,11 @@ class RecurrentStatePool(Resource):
         # the slot-major view is K-contiguous (stride(-1) == 1). A block that
         # is not per layer is [max_slots + prefix_slots, *shape].
         self._blocks: dict[str, torch.Tensor] = {
-            name: torch.zeros(
+            name: releasable.zeros(
                 (*((config.num_layers,) if block.per_layer else ()),
                  config.max_slots + config.prefix_slots, *block.shape),
-                dtype=block.resolved_dtype(kv_dtype),
-                device=device,
+                block.resolved_dtype(kv_dtype),
+                device,
             )
             for name, block in config.blocks.items()
         }

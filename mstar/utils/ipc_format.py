@@ -346,6 +346,9 @@ class WeightOp(str, Enum):
     PREPARE = "prepare"
     APPLY = "apply"
     VERIFY = "verify"
+    # sleep and wake: give back the releasable GPU buffers, and map them again
+    RELEASE = "release"
+    RESTORE = "restore"
 
 
 @dataclass
@@ -354,6 +357,9 @@ class WeightControl(MessageBody):
     epoch: int
     model_path: str = ""
     weight_version: str | None = None
+    # sleep and wake: the sleep a release or restore belongs to. Each rank drops its
+    # prefix cache once per cycle, at whichever of the two it runs first.
+    sleep_cycle: int = 0
 
 @dataclass
 class WorkerMessage:
@@ -382,6 +388,8 @@ class ConductorMessageType(Enum):
     UPDATE_WEIGHTS_FROM_DISK = "update_weights_from_disk"
     GET_GENERATION_STATE = "get_generation_state"
     WEIGHT_CONTROL_ACK = "weight_control_ack"
+    SLEEP_ENGINE = "sleep_engine"
+    WAKE_ENGINE = "wake_engine"
 
 
 @dataclass
@@ -523,6 +531,19 @@ class UpdateWeightsFromDisk(MessageBody):
 
 @dataclass
 class GetGenerationState(MessageBody):
+    op_id: str
+
+
+@dataclass
+class SleepEngine(MessageBody):
+    """Pause (``mode`` as in `PauseGeneration`), then give back the releasable GPU memory."""
+    op_id: str
+    mode: str = "abort"
+
+
+@dataclass
+class WakeEngine(MessageBody):
+    """Map the released GPU memory again, then continue generation."""
     op_id: str
 
 

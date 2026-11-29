@@ -35,6 +35,8 @@ class WeightOps:
         self.weight_epoch = 0
         self.dirty = False
         self._logged_epoch = -1
+        # the sleep cycle this rank last dropped its prefix cache for
+        self._dropped_cycle = 0
 
     def enqueue(self, op: WeightControl) -> None:
         # One step at a time: the conductor waits for every rank's ack before
@@ -62,6 +64,12 @@ class WeightOps:
         if self._rebuilds.copies_queued:
             blockers.append("rebuild copy still in flight")
         return blockers
+
+    def _drop_for_sleep(self, op: WeightControl) -> None:
+        """Drop the prefix cache once per sleep cycle, under a salt every rank shares."""
+        if op.sleep_cycle != self._dropped_cycle:
+            self._engine.drop_cross_request_state(f"sleep:{op.sleep_cycle}")
+            self._dropped_cycle = op.sleep_cycle
 
     def process(self, in_flight_rids: set[int]) -> bool:
         """Run one step when no GPU/preplan step remains. True when acknowledged.
@@ -105,6 +113,26 @@ class WeightOps:
                     "Worker %s: weights reloaded from %s as version %r",
                     self.worker_id, op.model_path, op.weight_version,
                 )
+        elif op.op == WeightOp.RELEASE:
+            try:
+                self._drop_for_sleep(op)
+                released = self._engine.release_memory()
+            except Exception as exc:  # noqa: BLE001 - return a per-rank error to conductor
+                logger.exception("Worker %s: releasing GPU memory for sleep failed", self.worker_id)
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                logger.info("Worker %s: asleep, %d MiB of GPU memory given back", self.worker_id, released >> 20)
+        elif op.op == WeightOp.RESTORE:
+            try:
+                # first: a rank that refused or missed the release drops here, as the
+                # others did, whether or not its mapping then succeeds
+                self._drop_for_sleep(op)
+                restored = self._engine.restore_memory()
+            except Exception as exc:  # noqa: BLE001 - a rank that can't map back stays asleep
+                logger.exception("Worker %s: mapping GPU memory back on wake failed", self.worker_id)
+                error = f"{type(exc).__name__}: {exc}"
+            else:
+                logger.info("Worker %s: awake, %d MiB of GPU memory mapped back", self.worker_id, restored >> 20)
         else:
             error = f"unknown weight control step {op.op!r}"
         self._communicator.send("conductor", ConductorMessage(

@@ -1,10 +1,14 @@
-//! Optional generation-control HTTP routes. Registered only with an API key
-//! and trusted checkpoint roots; the Python bridge validates the canonical
-//! path again before sending the existing conductor control message.
+//! Optional generation-control HTTP routes. Pause, continue and reload are
+//! registered only with an API key and trusted checkpoint roots; the Python
+//! bridge validates the canonical path again before sending the existing
+//! conductor control message. `/sleep`, `/wake_up` and `/is_sleeping` are
+//! registered with the `sleep_mode` knob (`MSTAR_SLEEP_MODE`), in the shapes of
+//! ART's vLLM runtime; they answer like the Python frontend's
+//! (`mstar/api_server/generation_routes.py`).
 
 use axum::{
     body::Bytes,
-    extract::State,
+    extract::{Query, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -15,6 +19,23 @@ use serde_json::{Map, Value};
 use crate::serving::AppState;
 
 const BODY_LIMIT: usize = 4096;
+/// The generation states of a sleeping deployment (`GenerationState`).
+const SLEEP_STATES: [&str; 3] = ["releasing", "asleep", "restoring"];
+const SLEEP_LEVEL_ERROR: &str = "only level 1 is served: the weights stay on the GPU";
+const SLEEP_MODE_ERROR: &str = "mode must be 'wait' or 'abort'";
+
+/// Whether the `sleep_mode` knob is on: the Python launcher sets
+/// `MSTAR_SLEEP_MODE=1` when the config's `knobs:` block turns it on.
+pub fn sleep_enabled(value: Option<&str>) -> bool {
+    value == Some("1")
+}
+
+pub fn sleep_router() -> Router<AppState> {
+    Router::new()
+        .route("/sleep", post(sleep))
+        .route("/wake_up", post(wake_up))
+        .route("/is_sleeping", get(is_sleeping))
+}
 
 pub fn enabled(key_enabled: bool, roots: Option<&str>) -> bool {
     key_enabled
@@ -65,21 +86,18 @@ fn validate_pause(fields: &Map<String, Value>) -> Result<(), Response> {
     }
 }
 
-async fn call(st: AppState, op: &str, fields: Map<String, Value>) -> Response {
+/// The conductor's answer to `op` and its status, or the response for a bridge
+/// that isn't ready or failed.
+async fn answer(st: &AppState, op: &str, fields: &Map<String, Value>) -> Result<(StatusCode, Value), Response> {
     let Some(bridge) = &st.bridge else {
-        return (
+        return Err((
             StatusCode::SERVICE_UNAVAILABLE,
             Json(serde_json::json!({"detail": "Server not ready"})),
         )
-            .into_response();
+            .into_response());
     };
-    if op == "pause_generation" {
-        if let Err(error) = validate_pause(&fields) {
-            return error;
-        }
-    }
     let timeout = st.request_timeout + std::time::Duration::from_secs(30);
-    match bridge.generation_admin(op, &fields, timeout).await {
+    match bridge.generation_admin(op, fields, timeout).await {
         Ok(result) => {
             let status = result
                 .get("status")
@@ -87,14 +105,81 @@ async fn call(st: AppState, op: &str, fields: Map<String, Value>) -> Response {
                 .and_then(|n| u16::try_from(n).ok())
                 .and_then(|n| StatusCode::from_u16(n).ok());
             match status {
-                Some(status) => (status, Json(result)).into_response(),
-                None => crate::error(500, "generation admin returned no status", "server_error"),
+                Some(status) => Ok((status, result)),
+                None => Err(crate::error(500, "generation admin returned no status", "server_error")),
             }
         }
         Err((status, message)) => {
             let status = StatusCode::from_u16(status).unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-            (status, Json(serde_json::json!({"detail": message}))).into_response()
+            Err((status, Json(serde_json::json!({"detail": message}))).into_response())
         }
+    }
+}
+
+async fn call(st: AppState, op: &str, fields: Map<String, Value>) -> Response {
+    if op == "pause_generation" {
+        if let Err(error) = validate_pause(&fields) {
+            return error;
+        }
+    }
+    match answer(&st, op, &fields).await {
+        Ok((status, result)) => (status, Json(result)).into_response(),
+        Err(response) => response,
+    }
+}
+
+fn sleep_error(status: StatusCode, error: &str) -> Response {
+    (status, Json(serde_json::json!({"error": error}))).into_response()
+}
+
+/// A refused sleep, wake or state call: the conductor's status, error and state.
+fn refused(status: StatusCode, result: &Value) -> Response {
+    let error = result.get("error_message").cloned().unwrap_or(Value::Null);
+    let state = result.get("state").cloned().unwrap_or(Value::Null);
+    (status, Json(serde_json::json!({"error": error, "state": state}))).into_response()
+}
+
+#[derive(serde::Deserialize)]
+pub struct SleepQuery {
+    level: Option<String>,
+    mode: Option<String>,
+}
+
+async fn sleep(State(st): State<AppState>, Query(q): Query<SleepQuery>) -> Response {
+    if q.level.as_deref().unwrap_or("1") != "1" {
+        return sleep_error(StatusCode::BAD_REQUEST, SLEEP_LEVEL_ERROR);
+    }
+    let mode = q.mode.unwrap_or_else(|| "abort".to_string());
+    if mode != "abort" && mode != "wait" {
+        return sleep_error(StatusCode::BAD_REQUEST, SLEEP_MODE_ERROR);
+    }
+    let mut fields = Map::new();
+    fields.insert("mode".into(), Value::String(mode.clone()));
+    match answer(&st, "sleep", &fields).await {
+        Ok((StatusCode::OK, _)) => {
+            Json(serde_json::json!({"status": "sleeping", "level": 1, "mode": mode})).into_response()
+        }
+        Ok((status, result)) => refused(status, &result),
+        Err(response) => response,
+    }
+}
+
+async fn wake_up(State(st): State<AppState>) -> Response {
+    match answer(&st, "wake_up", &Map::new()).await {
+        Ok((StatusCode::OK, _)) => Json(serde_json::json!({"status": "awake"})).into_response(),
+        Ok((status, result)) => refused(status, &result),
+        Err(response) => response,
+    }
+}
+
+async fn is_sleeping(State(st): State<AppState>) -> Response {
+    match answer(&st, "is_sleeping", &Map::new()).await {
+        Ok((StatusCode::OK, result)) => {
+            let state = result.get("state").and_then(Value::as_str).unwrap_or("");
+            Json(serde_json::json!({"is_sleeping": SLEEP_STATES.contains(&state)})).into_response()
+        }
+        Ok((status, result)) => refused(status, &result),
+        Err(response) => response,
     }
 }
 
@@ -133,6 +218,14 @@ mod tests {
         assert!(body(&Bytes::from_static(b"[]")).is_err());
         assert!(body(&Bytes::from_static(b"{")).is_err());
         assert_eq!(body(&Bytes::from_static(b"{}")).unwrap(), Map::new());
+    }
+
+    #[test]
+    fn sleep_routes_follow_the_knob() {
+        assert!(sleep_enabled(Some("1")));
+        assert!(!sleep_enabled(Some("0")));
+        assert!(!sleep_enabled(Some("")));
+        assert!(!sleep_enabled(None));
     }
 
     #[test]

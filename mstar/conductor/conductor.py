@@ -135,6 +135,8 @@ _GENERATION_CONTROL_TYPES = frozenset({
     ConductorMessageType.UPDATE_WEIGHTS_FROM_DISK,
     ConductorMessageType.GET_GENERATION_STATE,
     ConductorMessageType.WEIGHT_CONTROL_ACK,
+    ConductorMessageType.SLEEP_ENGINE,
+    ConductorMessageType.WAKE_ENGINE,
 })
 
 
@@ -2475,6 +2477,10 @@ class Conductor:
             generation.update(message.body)
         elif t == ConductorMessageType.GET_GENERATION_STATE:
             generation.report(message.body)
+        elif t == ConductorMessageType.SLEEP_ENGINE:
+            generation.sleep(message.body)
+        elif t == ConductorMessageType.WAKE_ENGINE:
+            generation.wake(message.body)
         else:
             generation.ack(message.body)
 

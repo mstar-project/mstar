@@ -149,6 +149,7 @@ def _digest(data: bytes) -> str:
 PAUSE_TAGS = frozenset({
     "weight_control", "pause_generation", "continue_generation", "update_weights_from_disk",
     "get_generation_state", "weight_control_ack", "generation_control_result",
+    "sleep_engine", "wake_engine",
 })
 
 

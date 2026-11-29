@@ -241,6 +241,10 @@ async fn main() {
     if generation_admin::enabled(key_enabled, std::env::var("MSTAR_WEIGHT_RELOAD_ROOTS").ok().as_deref()) {
         app = app.merge(generation_admin::router());
     }
+    // Sleep and wake take nothing from the client but a mode; they follow the knob.
+    if generation_admin::sleep_enabled(std::env::var("MSTAR_SLEEP_MODE").ok().as_deref()) {
+        app = app.merge(generation_admin::sleep_router());
+    }
     let app = app
         .layer(DefaultBodyLimit::max(body_limit_mb << 20))
         .layer(axum::middleware::from_fn_with_state(

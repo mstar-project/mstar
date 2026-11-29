@@ -68,6 +68,9 @@ logger = logging.getLogger(__name__)
 
 # TODO: implement MoE variants
 class Qwen3_5DenseModel(DeclaredDecoderModel):
+    # its paged KV cache, GDN state pool and FlashInfer workspaces are releasable (`releasable`)
+    SUPPORTS_SLEEP = True
+
     NAME = "Qwen3.5"
     METADATA_FILES = (
         "config.json",

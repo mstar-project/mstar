@@ -2244,6 +2244,15 @@ and evict other requests. Without a declaration, the same situation raises a
 Returning ``None`` means that the submodule manages its own resources. This is the legacy
 path, kept for submodules that have not been migrated.
 
+Declare ``SUPPORTS_SLEEP = True`` on the model class to let a deployment turn on
+``knobs: sleep_mode`` (``/sleep`` and ``/wake_up``, for an RL trainer sharing the GPU;
+see :doc:`serving`). Do so only once every large buffer its resources keep beside the
+weights is allocated through ``mstar.engine.resources.releasable`` (the paged KV cache,
+the recurrent state pool and FlashInfer's workspaces already are), every such buffer may
+read as zeros after a wake (its contents are lost), and a served check showed the same
+tokens and log-probs before and after sleep/wake cycles. Any other model with the knob on
+refuses to start.
+
 A walk named in ``resident_walks()`` runs its captured steps off per-request tables on the
 device instead of a plan rebuilt per step (``mstar/engine/resources/resident.py``). The
 walk must declare, for each resource, one stream that takes one token per row, or one

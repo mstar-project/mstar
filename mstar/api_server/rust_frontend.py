@@ -107,6 +107,7 @@ from mstar.communication.rust_communicator import (
 )
 from mstar.graph.runtime.utils import CHECKOUT_RUST, is_mstar_rust_crate, require_rust_extension
 from mstar.model.multimodal import PromptPart
+from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text, exception_status_text, scrub_paths
 from mstar.utils.threads import ThreadPool
 
@@ -401,6 +402,9 @@ def launch_rust_server(binary: str, model_name: str, port: int,
     env = {k: v for k, v in os.environ.items() if k != API_KEY_ENV}
     if api_key:
         env[API_KEY_ENV] = api_key
+    if knobs.sleep_mode():
+        # the knob may come from the config's ``knobs:`` block, which mstar-server doesn't read
+        env[knobs.KNOBS["sleep_mode"]] = "1"
     if timeout_s is not None:
         # inf and nan never time out on the Python frontend, so they get a deadline past
         # any request (~31 years); a negative one times every request out there, as 0 does

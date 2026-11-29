@@ -642,6 +642,7 @@ class APIServer:
             key_enabled=api_key_guard.enabled,
             roots=reload_roots() if api_key_guard.enabled else (),
             timeout_s=timeout_seconds,
+            sleep_enabled=knobs.sleep_mode(),
         )
 
         self._init_request_state()
@@ -3135,6 +3136,20 @@ def _set_preprocess_threads(model, config: dict) -> None:
     torch.set_num_threads(int(threads))
 
 
+def _include_sleep_routes(config: dict) -> None:
+    """``/sleep``, ``/wake_up`` and ``/is_sleeping`` with the ``sleep_mode`` knob on. They
+    take no path from the client, so unlike reload they need no API key (an RL trainer
+    sharing the GPU drives them); with a key set they sit behind it like every route."""
+    try:
+        knobs.configure(config.get("knobs"))
+    except ValueError:
+        return  # the conductor's deployment check reports a bad knob
+    if knobs.sleep_mode():
+        from mstar.api_server.generation_routes import sleep_router
+
+        app.include_router(sleep_router)
+
+
 def main(argv: list[str] | None = None):
     import argparse
 
@@ -3271,6 +3286,7 @@ def main(argv: list[str] | None = None):
     )
     install_deployment_cpus(config)
     _set_preprocess_threads(model, config)
+    _include_sleep_routes(config)
 
     global api_server
     log_stats = args.log_stats or args.log_stats_file is not None

@@ -721,6 +721,13 @@ class Model(ABC):
     AUDIO_INPUT_RATE: int = 16_000
     MAX_AUDIO_SECONDS: float = media_io.MAX_AUDIO_SECONDS
 
+    # Whether the server may give this model's per-request GPU memory to another process
+    # while asleep (the ``sleep_mode`` knob, ``/sleep`` and ``/wake_up``). Declare it once
+    # every large buffer its resources keep beside the weights is allocated through
+    # `mstar.engine.resources.releasable` and is safe to read as zeros after a wake, and a
+    # served check showed the same outputs before and after sleep/wake cycles.
+    SUPPORTS_SLEEP: bool = False
+
     def _get_worker_graphs_for_graph_walk(
         self,
         graph_walk: str,

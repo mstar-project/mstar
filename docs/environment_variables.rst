@@ -771,6 +771,18 @@ Worker scheduling
        allocating. ``50000`` removed them on Qwen3.5 0.8B at c=128 (an 8%
        shorter decode step), at the cost of holding at most that many young
        objects between collections. Read by ``knobs.gc_gen0_threshold``.
+   * - ``MSTAR_SLEEP_MODE``
+     - config's ``knobs: sleep_mode``, else off
+     - ``1`` serves ``POST /sleep?level=1&mode=wait|abort``, ``POST /wake_up`` and
+       ``GET /is_sleeping`` on either frontend, for an RL trainer that shares the
+       GPU (`mstar.integrations.art`). Sleep pauses as ``/pause_generation``
+       does, then gives back the GPU memory of the paged KV cache, the
+       recurrent state pool and the FlashInfer workspaces; the weights stay.
+       Wake maps it back at the same addresses (captured graphs keep working)
+       and serves again. Those buffers are then allocated through CUDA's
+       virtual memory calls (``mstar.engine.resources.releasable``). Only a
+       model that declares ``Model.SUPPORTS_SLEEP`` (Qwen3.5 so far) starts
+       with it on, and only on NVIDIA GPUs. Read by ``knobs.sleep_mode``.
    * - ``MSTAR_RESIDENT_PLANNING``
      - config's ``knobs: resident_planning``, else ``auto``
      - ``auto`` runs a node's captured decode steps off per-request tables on

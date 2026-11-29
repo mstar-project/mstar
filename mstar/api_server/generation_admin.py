@@ -24,7 +24,9 @@ from mstar.utils.ipc_format import (
     ContinueGeneration,
     GetGenerationState,
     PauseGeneration,
+    SleepEngine,
     UpdateWeightsFromDisk,
+    WakeEngine,
 )
 
 RELOAD_ROOTS_ENV = "MSTAR_WEIGHT_RELOAD_ROOTS"
@@ -46,21 +48,27 @@ def reload_roots(value: str | None = None) -> tuple[Path, ...]:
 
 
 class GenerationAdmin:
-    """Request/answer bridge for #845's existing conductor control messages."""
+    """Request/answer bridge for #845's existing conductor control messages.
+
+    Pause, continue and reload are served with an API key and trusted checkpoint roots;
+    sleep and wake with the ``sleep_mode`` knob (``sleep_enabled``)."""
+
+    _SLEEP_OPS = frozenset({"sleep", "wake_up", "is_sleeping"})
 
     def __init__(
         self, send: Callable[[ConductorMessage], None], *, key_enabled: bool,
-        roots: tuple[Path, ...], timeout_s: float = 600.0,
+        roots: tuple[Path, ...], timeout_s: float = 600.0, sleep_enabled: bool = False,
     ):
         self._send = send
         self._enabled = key_enabled and bool(roots)
+        self._sleep_enabled = sleep_enabled
         self._roots = roots
         self._timeout_s = timeout_s
         self._pending: dict[str, concurrent.futures.Future[GenerationControlResult]] = {}
         self._lock = threading.Lock()
 
-    def _require_enabled(self) -> None:
-        if not self._enabled:
+    def _require_enabled(self, op: str) -> None:
+        if not (self._sleep_enabled if op in self._SLEEP_OPS else self._enabled):
             raise HTTPException(status_code=404, detail="Not Found")
 
     def _checkpoint(self, model_path: str) -> str:
@@ -75,7 +83,7 @@ class GenerationAdmin:
         return str(path)
 
     async def call(self, op: str, body: dict | None = None) -> dict:
-        self._require_enabled()
+        self._require_enabled(op)
         body = body or {}
         op_id = f"generation-{uuid.uuid4().hex}"
         if op == "pause_generation":
@@ -92,8 +100,15 @@ class GenerationAdmin:
             path = self._checkpoint(body.get("model_path"))
             message_type = ConductorMessageType.UPDATE_WEIGHTS_FROM_DISK
             payload = UpdateWeightsFromDisk(op_id, path, version)
-        elif op == "is_paused":
+        elif op in ("is_paused", "is_sleeping"):
             message_type, payload = ConductorMessageType.GET_GENERATION_STATE, GetGenerationState(op_id)
+        elif op == "sleep":
+            mode = body.get("mode")
+            if not isinstance(mode, str) or mode not in ("abort", "wait"):
+                raise ValueError("mode must be 'abort' or 'wait'")
+            message_type, payload = ConductorMessageType.SLEEP_ENGINE, SleepEngine(op_id, mode)
+        elif op == "wake_up":
+            message_type, payload = ConductorMessageType.WAKE_ENGINE, WakeEngine(op_id)
         else:
             raise ValueError("unknown generation operation")
 

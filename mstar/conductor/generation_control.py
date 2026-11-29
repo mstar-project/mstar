@@ -6,6 +6,14 @@ States, and what moves between them::
     paused --update--> preparing --every rank checked--> applying --every rank copied--> paused
     paused --continue--> verifying --every rank on the committed version--> serving
     draining --continue--> serving
+    paused --sleep--> releasing --every rank released--> asleep
+    asleep --wake--> restoring --every rank mapped back--> verifying --> serving
+
+``sleep`` from serving pauses first, as ``pause`` does, and releases once every rank
+is idle. A release gives back the GPU memory of the releasable buffers
+(`mstar.engine.resources.releasable`), so an RL trainer on the same GPU can use it;
+``wake`` maps it back and continues as ``continue`` does. A rank that fails to release
+or to map back leaves the deployment asleep, so ``wake`` can be sent again.
 
 Any state but ``serving`` refuses new requests (the conductor answers them with a
 503). ``pause`` with mode ``abort`` also fails the requests in flight; ``wait`` lets
@@ -45,7 +53,9 @@ from mstar.utils.ipc_format import (
     ContinueGeneration,
     GetGenerationState,
     PauseGeneration,
+    SleepEngine,
     UpdateWeightsFromDisk,
+    WakeEngine,
     WeightControl,
     WeightControlAck,
     WeightOp,
@@ -57,6 +67,9 @@ logger = logging.getLogger(__name__)
 
 PAUSE_MODES = ("abort", "wait")
 
+# the op id of the pause a sleep starts, which has no client of its own to answer
+_SLEEP_PAUSE = "<sleep>"
+
 
 class GenerationState(str, Enum):
     SERVING = "serving"
@@ -66,6 +79,12 @@ class GenerationState(str, Enum):
     PREPARING = "preparing"
     APPLYING = "applying"
     VERIFYING = "verifying"
+    RELEASING = "releasing"
+    ASLEEP = "asleep"
+    RESTORING = "restoring"
+
+
+SLEEP_STATES = (GenerationState.RELEASING, GenerationState.ASLEEP, GenerationState.RESTORING)
 
 
 @dataclass(slots=True)
@@ -123,6 +142,14 @@ class GenerationControl:
         self._pause_waiters: list[str] = []
         self._update: UpdateWeightsFromDisk | None = None
         self._continue_op: str | None = None
+        # op ids waiting on a sleep to finish, and the wake running
+        self._sleep_waiters: list[str] = []
+        self._wake_op: str | None = None
+        # some rank may hold its releasable memory (a release or a restore failed on
+        # one): a sleep releases again
+        self._needs_release = False
+        # the sleep the releases and restores belong to (`WeightControl.sleep_cycle`)
+        self._sleep_cycle = 0
 
     @property
     def paused(self) -> bool:
@@ -159,8 +186,9 @@ class GenerationControl:
             self._pause_waiters.append(body.op_id)
             self._start(WeightOp.QUIESCE, GenerationState.QUIESCING)
             return
-        if self.state is GenerationState.VERIFYING:
-            # answering 200 here reports paused, then a successful verify resumes
+        if self.state in (GenerationState.VERIFYING, GenerationState.RESTORING):
+            # answered once the verify ends: a pause that arrived while a wake was
+            # mapping memory back keeps the deployment paused
             self._pause_waiters.append(body.op_id)
             return
         self._answer(body.op_id, 200)
@@ -195,7 +223,11 @@ class GenerationControl:
             self.mode = None
             self._quiesced = False
             self._answer_pause(409, "pause cancelled by continue before generation paused")
+            self._answer_sleep(409, "sleep cancelled by continue before generation paused")
             self._answer(body.op_id, 200)
+            return
+        if self.state is GenerationState.ASLEEP:
+            self._answer(body.op_id, 409, "generation is asleep; wake it with wake_up")
             return
         if self.state is not GenerationState.PAUSED:
             self._answer(body.op_id, 409, f"generation is {self.state.value}; try again once it is paused")
@@ -205,6 +237,53 @@ class GenerationControl:
 
     def report(self, body: GetGenerationState) -> None:
         self._answer(body.op_id, 200)
+
+    def sleep(self, body: SleepEngine) -> None:
+        if body.mode not in PAUSE_MODES:
+            self._answer(body.op_id, 400, f"mode must be one of {list(PAUSE_MODES)}; got {body.mode!r}")
+            return
+        if self.state is GenerationState.ASLEEP and not self._needs_release:
+            self._answer(body.op_id, 200)
+            return
+        if self.state is GenerationState.ASLEEP:
+            # some rank holds memory a failed release or restore left mapped; regions
+            # already released are skipped, and the same cycle drops no cache twice
+            self._sleep_waiters.append(body.op_id)
+            self._start_sleep_step(WeightOp.RELEASE, GenerationState.RELEASING)
+            return
+        if self.state is GenerationState.RELEASING:
+            self._sleep_waiters.append(body.op_id)
+            return
+        if self.state in (
+            GenerationState.PREPARING, GenerationState.APPLYING,
+            GenerationState.VERIFYING, GenerationState.RESTORING,
+        ):
+            self._answer(body.op_id, 409, f"generation is {self.state.value}; try again once it is paused")
+            return
+        self._sleep_waiters.append(body.op_id)
+        if self.state is GenerationState.PAUSED and self._quiesced:
+            logger.info("Sleeping: asking every rank to release its GPU memory")
+            self._sleep_cycle += 1
+            self._start_sleep_step(WeightOp.RELEASE, GenerationState.RELEASING)
+            return
+        # serving, draining, quiescing, or paused without every rank idle: the pause's
+        # end starts the release (`_finish`)
+        self.pause(PauseGeneration(op_id=_SLEEP_PAUSE, mode=body.mode))
+
+    def wake(self, body: WakeEngine) -> None:
+        if self.state is GenerationState.SERVING:
+            self._answer(body.op_id, 200)
+            return
+        if self.state is GenerationState.ASLEEP:
+            logger.info("Waking: asking every rank to map its GPU memory back")
+            self._wake_op = body.op_id
+            self._start_sleep_step(WeightOp.RESTORE, GenerationState.RESTORING)
+            return
+        if self.state is GenerationState.PAUSED:
+            # paused, nothing released (a pause, or a sleep whose idle check failed)
+            self.resume(ContinueGeneration(op_id=body.op_id))
+            return
+        self._answer(body.op_id, 409, f"generation is {self.state.value}; try again once it is asleep")
 
     # ---- worker answers and the run loop ----------------------------------------
 
@@ -242,7 +321,7 @@ class GenerationControl:
 
     def _start(
         self, op: WeightOp, state: GenerationState,
-        model_path: str = "", weight_version: str | None = None,
+        model_path: str = "", weight_version: str | None = None, sleep_cycle: int = 0,
     ) -> None:
         self._epoch += 1
         self.state = state
@@ -255,13 +334,19 @@ class GenerationControl:
             message_type=WorkerMessageType.WEIGHT_CONTROL,
             body=WeightControl(
                 op=op.value, epoch=step.epoch,
-                model_path=model_path, weight_version=weight_version,
+                model_path=model_path, weight_version=weight_version, sleep_cycle=sleep_cycle,
             ),
         )
         for worker_id in self._workers:
             self._send(worker_id, message)
         if not step.waiting:
             self._finish(step)
+
+    def _start_sleep_step(self, op: WeightOp, state: GenerationState) -> None:
+        """A release or a restore, carrying the sleep cycle: each rank drops its prefix
+        cache at the first of the two it runs, so a rank that refused or missed the
+        release drops at the restore, before anything is served again."""
+        self._start(op, state, sleep_cycle=self._sleep_cycle)
 
     def _record(self, step: _Step) -> dict[str, str]:
         """Each worker's result for ``step``: ``"ok"`` or why not."""
@@ -285,10 +370,51 @@ class GenerationControl:
             self.state = GenerationState.PAUSED
             self._quiesced = not failed
             if failed:
-                self._answer_pause(timeout_status or 500, self._detail("not every rank confirmed idle", failed))
+                detail = self._detail("not every rank confirmed idle", failed)
+                self._answer_pause(timeout_status or 500, detail)
+                self._answer_sleep(timeout_status or 500, detail)
             else:
                 logger.info("Generation paused; every rank is idle")
                 self._answer_pause(200)
+                if self._sleep_waiters:
+                    logger.info("Sleeping: asking every rank to release its GPU memory")
+                    self._sleep_cycle += 1
+                    self._start_sleep_step(WeightOp.RELEASE, GenerationState.RELEASING)
+            return
+        if step.op is WeightOp.RELEASE:
+            self.state = GenerationState.ASLEEP
+            self._needs_release = bool(failed)
+            if failed:
+                logger.error("Sleep: not every rank released its GPU memory: %s", failed)
+                self._answer_sleep(timeout_status or 500, self._detail(
+                    "not every rank released its GPU memory; generation is asleep, and "
+                    "wake_up maps back what was released", failed,
+                ))
+            else:
+                logger.info("Asleep; every rank released its GPU memory")
+                self._answer_sleep(200)
+            return
+        if step.op is WeightOp.RESTORE:
+            if failed:
+                self.state = GenerationState.ASLEEP
+                # the ranks that mapped back, and any region mapped before one ran short,
+                # hold memory again
+                self._needs_release = True
+                logger.error("Wake: not every rank mapped its GPU memory back: %s", failed)
+                op_id, self._wake_op = self._wake_op, None
+                self._answer(op_id, timeout_status or 500, self._detail(
+                    "not every rank mapped its GPU memory back; generation stays asleep "
+                    "until wake_up succeeds", failed,
+                ))
+                # a pause that arrived meanwhile: asleep is paused
+                self._answer_pause(200)
+                return
+            # every rank has its memory back and has dropped its prefix cache for this
+            # cycle: continue as `resume` does from paused
+            self.state = GenerationState.PAUSED
+            self._needs_release = False
+            self._continue_op, self._wake_op = self._wake_op, None
+            self._start(WeightOp.VERIFY, GenerationState.VERIFYING)
             return
         if step.op is WeightOp.PREPARE:
             if failed:
@@ -368,11 +494,18 @@ class GenerationControl:
         for op_id in waiters:
             self._answer(op_id, status, error)
 
+    def _answer_sleep(self, status: int, error: str | None = None) -> None:
+        waiters, self._sleep_waiters = self._sleep_waiters, []
+        for op_id in waiters:
+            self._answer(op_id, status, error)
+
     def _answer_update(self, status: int, error: str | None = None) -> None:
         update, self._update = self._update, None
         self._answer(update.op_id, status, error)
 
     def _answer(self, op_id: str, status: int, error: str | None = None) -> None:
+        if op_id == _SLEEP_PAUSE:
+            return
         self._send("api_server", APIServerMessage(
             message_type="generation_control_result",
             body=GenerationControlResult(

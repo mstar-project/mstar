@@ -984,7 +984,7 @@ class KVManager(AttentionResource):
                 host = len(host_index.evict(host_index.num_pages()))
             self._prefix_root = fingerprint(self._prefix_root, "weights", salt)
         logger.info(
-            "KV %s: prefix cache dropped for reloaded weights (%d device and %d host pages freed)",
+            "KV %s: prefix cache dropped, for reloaded weights or a sleep (%d device and %d host pages freed)",
             self.name, device, host,
         )
         return device + host
