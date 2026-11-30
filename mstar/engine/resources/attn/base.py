@@ -73,12 +73,25 @@ def resolve_attn_backend(
     YAML is returned as is. On ROCm, ``page_size`` (the paged cache's, if there
     is one) decides between AITER and FlashInfer (see ``_rocm_paged_backend``),
     and ``flashinfer_for`` names what of the attention AITER's manager can't
-    serve (``aiter_paged_refusal``), which picks FlashInfer.
+    serve (``aiter_paged_refusal``), which picks FlashInfer: AMD's build, refused
+    here if it doesn't import.
     """
     if backend is not AttnBackend.AUTO:
         return backend
     if current_platform.is_rocm():
-        return AttnBackend.FLASHINFER if flashinfer_for is not None else _rocm_paged_backend(page_size)
+        if flashinfer_for is None:
+            return _rocm_paged_backend(page_size)
+        from mstar.engine.resources.attn import aiter as rocm
+
+        reason = rocm.flashinfer_rocm_unavailable_reason()
+        if reason is not None:
+            # here, not in `flashinfer_kwargs`, whose advice to name 'aiter' or 'auto' is for a
+            # config naming 'flashinfer'
+            raise RuntimeError(
+                f"attention backend 'auto' on ROCm runs AMD's FlashInfer build for {flashinfer_for}, "
+                f"which AITER's unified attention can't serve, and that build is not importable "
+                f"({reason}). Install amd-flashinfer."
+            )
     return AttnBackend.FLASHINFER
 
 
@@ -422,8 +435,11 @@ class AttentionManager(AttentionResource):
                     ),
                     flashinfer_backend=spec.config.flashinfer_backend,
                 )
+            # AUTO's pick for this spec, so a node that splits its steps over SP ranks (the one
+            # `aiter_paged_refusal` case a named 'dense' gets this far with) lands on FlashInfer
             backend = resolve_attn_backend(
                 AttnBackend.AUTO, info.device, kv_config.tokens_per_page,
+                flashinfer_for=aiter_paged_refusal(spec, kv_config, info) if current_platform.is_rocm() else None,
             )
             _warn_dense_fallback(reason, backend)
 

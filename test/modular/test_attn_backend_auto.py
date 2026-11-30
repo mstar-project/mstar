@@ -10,6 +10,7 @@ first plan.
 import dataclasses
 import inspect
 import logging
+import re
 import types
 
 import pytest
@@ -693,6 +694,50 @@ def test_rocm_paged_auto_leaves_aiter_only_over_several_sp_ranks(rocm, sp, manag
     spec.shard_key = "seq"
     manager = AttentionManager.build(spec, shard_info(True, sp, kv=kv_info(plain).dependencies["kv"]))
     assert type(manager) is manager_class
+
+
+@pytest.mark.parametrize(
+    "case", ["a sliding window", "a context-parallel pool", "steps split over 2 SP ranks", "an sm_scale"],
+)
+def test_rocm_auto_names_amds_flashinfer_where_it_needs_it(rocm, case):
+    """Each case AITER's manager can't serve makes AUTO FlashInfer on ROCm, which only AMD's
+    build runs. Without it, startup names the case and amd-flashinfer, not the advice to name
+    'aiter' or 'auto' that a config naming 'flashinfer' gets (`flashinfer_kwargs`)."""
+    rocm(flashinfer=False)
+    plain = paged(128)
+    spec, info = attention_spec(), kv_info(plain)
+    if case == "a sliding window":
+        # past max_seq_len, so the pool keeps no window and the build reaches the kernel's arguments
+        spec = attention_spec(sliding_window=2048)
+    elif case == "an sm_scale":
+        spec = attention_spec(sm_scale=0.1)
+    elif case == "a context-parallel pool":
+        info = kv_info(dataclasses.replace(plain, context_parallel=True))
+    else:
+        spec.shard_key = "seq"
+        info = shard_info(True, 2, kv=info.dependencies["kv"])
+    expected = rf"FlashInfer build for {re.escape(case)},.*Install amd-flashinfer"
+    with pytest.raises(RuntimeError, match=expected) as raised:
+        AttentionManager.build(spec, info)
+    assert "name backend" not in str(raised.value)
+
+
+def test_rocm_dense_fallback_takes_autos_pick_for_a_splitting_node(rocm, monkeypatch):
+    """A config naming 'dense' where no varlen kernel imports runs the paged backend AUTO picks
+    for it, and over two SP ranks a splitting node's pick is FlashInfer: AITER's manager takes
+    no split steps, which the engine refuses at load."""
+    rocm()
+    monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", "ImportError: not installed")
+    dense_module._fa3_unavailable_reason.cache_clear()
+    dense_module._warn_dense_fallback.cache_clear()
+    try:
+        spec = attention_spec(backend=AttnBackend.DENSE)
+        spec.shard_key = "seq"
+        manager = AttentionManager.build(spec, shard_info(True, 2, kv=kv_info(paged(128)).dependencies["kv"]))
+    finally:
+        dense_module._fa3_unavailable_reason.cache_clear()
+        dense_module._warn_dense_fallback.cache_clear()
+    assert type(manager) is FlashInferManager
 
 
 def capability_flags(manager) -> dict[str, bool]:
