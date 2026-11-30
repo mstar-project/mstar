@@ -192,7 +192,7 @@ class RopeManager(PositionManager):
               and config.rope_table_dtype is None and config.longrope is None):
             # The ROCm kernel reads cos/sin from an fp32 cache with every
             # frequency rule (scale, Llama 3.1) already applied; see
-            # `position/rocm.py`. A rope_table_dtype table (below) or
+            # `position/rope.py`'s `_rocm_rope`. A rope_table_dtype table (below) or
             # LongRopeManager's own tables replace it, and a manager nothing
             # rotates through (`PositionConfig.rotates`) builds none.
             rotary_dim = config.rotary_dim or head_dim

@@ -23,7 +23,6 @@ from mstar.platforms import CudaPlatform, RocmPlatform
 
 _ROCM_BACKENDS = (
     "mstar.engine.resources.rms_norm.rocm",
-    "mstar.engine.resources.position.rocm",
     "mstar.engine.resources.sampler.rocm",
 )
 _DISPATCHES = (
@@ -187,15 +186,21 @@ def test_nvidia_rope_is_flashinfers_kernel(stack, llama31):
     assert args == (q, k, pos)
 
 
+@pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
 @pytest.mark.parametrize("interleave", [False, True])
-def test_amd_rope_reads_the_cos_sin_cache(stack, interleave):
-    rec = stack(RocmPlatform())
+def test_amd_rope_reads_the_cos_sin_cache(stack, platform, interleave):
+    """AMD's fp32 cache and NVIDIA's rope_table_dtype table go to one body, which hands the
+    cos/sin kernel q and k as 2-D rows, upstream's documented shape."""
+    rec = stack(platform, rocm_fork=platform.is_rocm())
     q, k, pos = torch.ones(2, 4, 8), torch.ones(2, 2, 8), torch.arange(2)
     cache = torch.zeros(16, 8)
     rope_ops._rope(q, k, pos, cache, 8, interleave, 1.0, 1e4, None, None, None)
-    [(name, args, kwargs)] = rec.calls
+    [(name, (got_pos, got_q, got_k, head_dim, got_cache), kwargs)] = rec.calls
     assert name == "rope.apply_rope_with_cos_sin_cache_inplace"
-    assert args == (pos, q, k, 8, cache) and kwargs == {"is_neox": not interleave}
+    assert got_pos is pos and got_cache is cache and head_dim == 8 and kwargs == {"is_neox": not interleave}
+    # views of q and k, so the kernel still rotates them in place
+    assert (got_q.shape, got_k.shape) == ((2, 32), (2, 16))
+    assert got_q.data_ptr() == q.data_ptr() and got_k.data_ptr() == k.data_ptr()
 
 
 def test_amd_without_the_fork_names_it(stack):
@@ -385,17 +390,20 @@ def test_amd_rope_cache_checks_the_calls_pairing(monkeypatch):
     assert calls[1][3] is None
 
 
-def test_amd_rope_off_the_cache_runs_flashinfers_on_the_fly_kernels(stack):
-    rec = stack(RocmPlatform())
+@pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
+def test_amd_rope_off_the_cache_runs_flashinfers_on_the_fly_kernels(stack, platform):
+    """Only AMD GPUs send Llama 3.1 arguments at scale 1, where the blend is a no-op, to the plain
+    kernel: NVIDIA keeps main's calls."""
+    rec = stack(platform, rocm_fork=platform.is_rocm())
     q, k, pos = torch.ones(2, 4, 8), torch.ones(2, 2, 8), torch.arange(2)
     rope_ops._rope(q, k, pos, None, 8, False, 1.0, 1e6, 1.0, 1.0, 8192)
     rope_ops._rope(q, k, pos, None, 8, False, 32.0, 5e5, 1.0, 4.0, 8192)
     names = [name for name, _, _ in rec.calls]
-    assert names == [
-        "rope.apply_rope_pos_ids_inplace",  # the Llama 3.1 blend is a no-op at scale 1
-        "rope.apply_llama31_rope_pos_ids_inplace",
-    ]
+    at_scale_1 = "rope.apply_rope_pos_ids_inplace" if platform.is_rocm() else "rope.apply_llama31_rope_pos_ids_inplace"
+    assert names == [at_scale_1, "rope.apply_llama31_rope_pos_ids_inplace"]
     assert rec.calls[0][2]["rope_theta"] == 1e6
+    # on-the-fly kernels take q and k as the layer passes them
+    assert all(args[:3] == (q, k, pos) for _, args, _ in rec.calls)
 
 
 def test_llama31_cache_matches_flashinfers_frequencies():
