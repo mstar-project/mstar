@@ -1,9 +1,13 @@
-"""Tests run under the env defaults serving sets for its platform.
+"""Tests under ``test/`` run under the env defaults serving sets for its platform.
 
 The conductor applies ``process_env_defaults()`` before it spawns workers. On
 ROCm such a default can change which kernels a library picks (MIOpen's conv
 solvers, say), so a GPU test without them can run kernels serving never picks
 and report numbers that don't match serving.
+
+pytest reads this file only when a run collects tests under ``test/``. A run
+of only the model packages' own tests (``pytest mstar/model/<name>/tests``)
+gets no defaults from it; export them for such a run.
 """
 
 import os
