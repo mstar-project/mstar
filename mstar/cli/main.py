@@ -310,8 +310,18 @@ def _serve(args: argparse.Namespace) -> None:
     serve_main(argv)
 
 
+def _version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("mstar-ai")
+    except PackageNotFoundError:  # a checkout on sys.path, not installed
+        return "(not installed)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mstar", description="mstar multimodal inference CLI")
+    parser.add_argument("--version", action="version", version=f"mstar {_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     serve = sub.add_parser("serve", help="launch a server for a model (one command)")

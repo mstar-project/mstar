@@ -45,3 +45,23 @@ def test_serve_passes_its_flags_to_the_server(launched, flags):
 def test_serve_leaves_the_server_defaults_alone(launched):
     cli._serve(cli.build_parser().parse_args(["serve", "kokoro"]))
     assert not {"--enable-nvtx", "--timeout", "--tcp-transfer-device"} & set(launched[0])
+
+
+def _no_metadata(name):
+    import importlib.metadata
+
+    raise importlib.metadata.PackageNotFoundError(name)
+
+
+@pytest.mark.parametrize("version, printed", [
+    (lambda name: "0.3.1" if name == "mstar-ai" else None, "mstar 0.3.1"),
+    (_no_metadata, "mstar (not installed)"),  # a checkout on sys.path
+])
+def test_version_prints_the_installed_mstar_ai(monkeypatch, capsys, version, printed):
+    import importlib.metadata
+
+    monkeypatch.setattr(importlib.metadata, "version", version)
+    with pytest.raises(SystemExit) as exit_:
+        cli.main(["--version"])
+    assert exit_.value.code == 0
+    assert capsys.readouterr().out.strip() == printed
