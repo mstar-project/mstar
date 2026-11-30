@@ -735,8 +735,9 @@ def _check_dense_fa3(num_frames, tag):
     vs_paged = _psnr(img_dense, img_paged)
     vs_fused = _psnr(img_dense, img_fused)
     # The dense path must match the fused reference as well as the paged engine
-    # path does (>= 30, the same bar), and the two engine kernels must agree to
-    # within their bf16 rounding (a real ordering/gather bug tanks this < 15).
+    # path does (the same bar: 30 dB, or ROCM_T2V_FLOOR_DB for t2v on ROCm), and
+    # the two engine kernels must agree to within their bf16 rounding (a real
+    # ordering/gather bug tanks this < 15).
     bar = ROCM_T2V_FLOOR_DB if current_platform.is_rocm() and num_frames > 1 else 30
     assert vs_fused >= bar, f"{tag} dense-FA3 vs fused PSNR {vs_fused:.2f} < {bar}"
     assert vs_paged >= bar, f"{tag} dense-FA3 vs paged PSNR {vs_paged:.2f} < {bar}"
