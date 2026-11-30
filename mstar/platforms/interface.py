@@ -181,7 +181,10 @@ class RocmPlatform(Platform):
         # "gfx942:sramecc+:xnack-": what follows the colon are target features
         return torch.cuda.get_device_properties(device).gcnArchName.split(":")[0]
 
-    # captured buckets up to this many tokens autotune GEMMs over ATen (hipBLASLt) only
+    # captured buckets up to this many tokens autotune GEMMs over ATen (hipBLASLt) only.
+    # That acts only where a capture compiles under max-autotune: at -O2, and at every
+    # level for captures that pin max-autotune-no-cudagraphs (Orpheus and Higgs Audio,
+    # for example). At -O0 and -O1 Inductor runs no GEMM template search.
     ATEN_GEMM_MAX_TOKENS = 32
 
     def inductor_overrides(self, num_tokens: int | None = None) -> dict[str, object]:
