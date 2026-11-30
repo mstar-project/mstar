@@ -3,29 +3,126 @@ title: "Qwen3.5 and Qwen3.8"
 description: "Choose a dense Qwen3.5 or Qwen3.8 checkpoint and send an image question."
 ---
 
-The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video. For a first chat request on one GPU, start with `qwen3_5_0.8b`. For a larger model, the 27B defaults shard over four GPUs.
+The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video. For a first chat request on one GPU, use `qwen3_5_0.8b`. For a larger model, the 27B defaults shard over four GPUs.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default configs warm the vision path before accepting requests. If you send video, install FFmpeg’s shared libraries so TorchCodec can decode it.
 
+### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
+
+Text, image, video → text. The default `qwen3_5_0.8b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+Text chat ran on one H200 on November 27, 2026.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
+pip install "mstar-ai[bagel]"
 mstar serve qwen3_5_0.8b
 ```
 
-## Describe an image {#request}
+[Send the request](#describe-image).
+
+### `qwen3_5_2b` {#run-qwen3-5-2b}
+
+Text, image, video → text. The default `qwen3_5_2b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve qwen3_5_2b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_5_4b` {#run-qwen3-5-4b}
+
+Text, image, video → text. The default `qwen3_5_4b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised image chat on one H200.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve qwen3_5_4b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_5_9b` {#run-qwen3-5-9b}
+
+Text, image, video → text. The default `qwen3_5_9b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+Text chat ran on one H200 on November 27, 2026.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve qwen3_5_9b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_5_27b` {#run-qwen3-5-27b}
+
+Text, image, video → text. The default `qwen3_5_27b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve qwen3_5_27b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_8_27b` {#run-qwen3-8-27b}
+
+Text, image, video → text. The default `qwen3_8_27b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve qwen3_8_27b
+```
+
+[Send the request](#describe-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask about an image {#describe-image}
+
+Save an image as `scene.png`. The same request works with each checkpoint above.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-reply = client.chat("What is in this picture?", images="photo.jpg",
-                    max_output_tokens=256, enable_thinking=False)
-print(reply.text)
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+    enable_thinking=False,
+    max_output_tokens=128,
+).text)
 ```
 
-Qwen3.5 normally spends part of its output budget reasoning. Disabling thinking in this example leaves the budget for the answer.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"enable_thinking":false,"max_output_tokens":128}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -38,6 +135,8 @@ Qwen3.5 normally spends part of its output budget reasoning. Disabling thinking 
 | `configs/qwen3_8_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_8_27b`. |
 
 All of them set `max_seq_len: 32768`. Under DP2 the conductor sends each request to the cheaper replica, judged by live requests and the prompt's predicted prefix hit.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

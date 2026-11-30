@@ -5,9 +5,15 @@ description: "Prepare local BF16 weights and send an image question to a four- o
 
 Command A+ serves the Cohere BF16 mixture-of-experts checkpoint over the native API. Text and still images can share a request.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Point `CUDA_HOME` at a toolkit matching PyTorch. Download the checkpoint before starting workers. The launcher fetches the tokenizer, config and shard index. The workers also need about 437 GB of BF16 weight shards on local disk.
+
+### `command_a_plus` {#run-command-a-plus}
+
+Text, image → text. The default `command_a_plus_tp4.yaml` uses 4 GPUs. Experimental. The weights use Apache-2.0.
+
+Greedy decode ran on four GB200 GPUs at TP4. [PR #379](https://github.com/mstar-project/mstar/pull/379).
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[command_a_plus]"
@@ -35,16 +41,47 @@ Launch from the directory containing the checkpoint and YAML.
 mstar serve command_a_plus --config command-a-plus.yaml
 ```
 
-## Describe an image {#request}
+[Send the request](#describe-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model’s description.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-print(client.chat("What is in this image?", images="cat.jpg", max_output_tokens=1024).text)
+print(client.generate(
+    text='Describe this image.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
 ```
 
-The SDK uses `/generate`. The OpenAI chat route is unavailable for this checkpoint.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -54,6 +91,8 @@ The SDK uses `/generate`. The OpenAI chat route is unavailable for this checkpoi
 | `configs/command_a_plus_tp8.yaml` | 8 | TP8 | Eight 80 GB GPUs, 8192-token `max_seq_len`, NCCL all-reduce. |
 
 The image encoder runs once per image prompt beside the first LLM rank.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

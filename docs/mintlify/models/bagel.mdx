@@ -5,28 +5,62 @@ description: "Ask about an image, generate one from a prompt, or edit an existin
 
 BAGEL can answer questions about an image, generate an image from text, or edit an existing image. All three tasks use the same checkpoint.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Start with the single-GPU default. To place the three guidance branches on separate GPUs, use `bagel_cfg_parallel` with `--gpus 0,1,2`. The vision encoder falls back to PyTorch SDPA when FlashAttention is unavailable.
 
+### `bagel` {#run-bagel}
+
+Text, image → text, image. The default `bagel_single_gpu.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised image generation and editing on one H200.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
+pip install "mstar-ai[bagel]"
 mstar serve bagel
 ```
 
-## Generate an image {#request}
+[Send the request](#generate-image).
+
+### `bagel_cfg_parallel` {#run-bagel-cfg-parallel}
+
+Text, image → text, image. The default `bagel_cfg_parallel.yaml` uses 3 GPUs. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[bagel]"
+mstar serve bagel_cfg_parallel
+```
+
+[Send the request](#generate-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate an image {#generate-image}
+
+Save the returned PNG.
+
+**Python SDK**
 
 ```python
 from pathlib import Path
-
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-image = client.generate_image("A red fox on a snowy platform", seed=7)
-Path("fox.png").write_bytes(image)
+image = client.generate_image("An orange cat watching snow fall.")
+Path("image.png").write_bytes(image)
 ```
 
-For image understanding, call `client.chat("Describe this image.", images="fox.png")` and read `.text`.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"An orange cat watching snow fall."}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
+  | base64 --decode > image.png
+```
 
 ## Deployment configs {#configs}
 
@@ -41,6 +75,8 @@ For image understanding, call `client.chat("Describe this image.", images="fox.p
 | `configs/bagel_xpu_tp2.yaml`, `configs/bagel_xpu_cfg_tp2.yaml` | 3, 7 | LLM at TP2; CFG parallel at TP2 | Intel GPUs, one request at a time; see [Intel XPU](/hardware#intel-xpu). |
 
 A custom config that places the LLM per walk lists `image_gen_head`, `image_gen`, `image_gen_guided2` and `image_gen_guided3` on the GPU that generates images, as `configs/bagel_pd_disaggregated.yaml` does.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

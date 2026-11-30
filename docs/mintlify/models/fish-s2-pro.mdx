@@ -5,26 +5,62 @@ description: "Synthesize 44.1 kHz speech with a reference voice and inline proso
 
 Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to clone the voice, or send text alone to generate speech without a reference.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default runs on one GPU. The [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro) limits the weights to research and non-commercial use.
 
+### `fish_s2_pro` {#run-fish-s2-pro}
+
+Text, audio → audio. The default `fish_s2_pro.yaml` uses 1 GPU. The weights use Fish Audio Research License (non-commercial).
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[fish_s2_pro]"
+pip install "mstar-ai[fish_s2_pro]"
 mstar serve fish_s2_pro
 ```
 
-## Read a line in a reference voice {#request}
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Record “Welcome aboard.” in `speaker.wav`, or substitute a clip of a few seconds and its exact transcript. The SDK writes a WAV. curl saves the PCM samples.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("Tickets, please.", reference_audio="speaker.wav",
-           ref_text="Next stop, Central.").to_wav("tickets.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    reference_audio="speaker.wav",
+    ref_text='Welcome aboard.',
+)
+reply.to_wav("reply.wav")
 ```
 
-Match `ref_text` to the recording. Keep the reference between 0.5 and 30 seconds. Supply prosody tags in the text when you need an expressive delivery.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=The next stop is Central.' \
+  -F files=@speaker.wav \
+  --form-string input_modalities=audio,text \
+  --form-string output_modalities=audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"ref_text":"Welcome aboard."}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Deployment configs {#configs}
 

@@ -5,23 +5,83 @@ description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
 
 Choose `parakeet` for automatic transcription in 25 European languages, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` for a locale-prompted transcript.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B` tokenizer. Make it available before an offline launch.
 
+### `canary` {#run-canary}
+
+Audio → text. The default `canary.yaml` uses 1 GPU. The weights use CC-BY-4.0.
+
+The November 27, 2026 snippet run exercised transcription on one H200.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
+pip install "mstar-ai[asr]"
+mstar serve canary
+```
+
+[Send the request](#transcribe).
+
+### `canary_qwen` {#run-canary-qwen}
+
+Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The weights use CC-BY-4.0.
+
+```bash
+pip install "mstar-ai[asr]"
+mstar serve canary_qwen
+```
+
+[Send the request](#transcribe).
+
+### `parakeet` {#run-parakeet}
+
+Audio → text. The default `parakeet.yaml` uses 1 GPU. The weights use CC-BY-4.0.
+
+The November 27, 2026 snippet run exercised transcription on one H200.
+
+```bash
+pip install "mstar-ai[asr]"
 mstar serve parakeet
 ```
 
-## Transcribe a file {#request}
+[Send the request](#transcribe).
+
+### `nemotron_asr` {#run-nemotron-asr}
+
+Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
+
+File transcription ran on one H200 on November 27, 2026.
 
 ```bash
-curl --fail http://localhost:8000/v1/audio/transcriptions \
-  -F model=parakeet -F file=@speech.wav
+pip install "mstar-ai[asr]"
+mstar serve nemotron_asr
 ```
 
-Read the transcript from `text` in the response. For Canary translation into English, start `canary` and add `-F task=translate` and the input language to the upload.
+[Send the request](#transcribe).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Transcribe a recording {#transcribe}
+
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav", language="en"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text
+```
 
 ## Deployment configs {#configs}
 
@@ -35,6 +95,8 @@ Each key ships one config with both nodes on one worker.
 | `nemotron_asr.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
 
 Requests past the cap wait in the conductor. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

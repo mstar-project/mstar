@@ -5,27 +5,70 @@ description: "Choose the English, multilingual or Turbo checkpoint and clone a s
 
 Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Choose `chatterbox` for the English model, `chatterbox_multilingual` for a target language or `chatterbox_turbo` for the Turbo checkpoint.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatterbox,chatterbox_multilingual]` and start `chatterbox_multilingual`.
 
+### `chatterbox` {#run-chatterbox}
+
+Text, audio → audio. The default `chatterbox.yaml` uses 1 GPU. The weights use MIT.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
+pip install "mstar-ai[chatterbox]"
 mstar serve chatterbox
 ```
 
-## Clone a voice {#request}
+[Send the request](#synthesize).
+
+### `chatterbox_multilingual` {#run-chatterbox-multilingual}
+
+Text, audio → audio. The default `chatterbox_multilingual.yaml` uses 1 GPU. The weights use MIT.
+
+```bash
+pip install "mstar-ai[chatterbox,chatterbox_multilingual]"
+mstar serve chatterbox_multilingual
+```
+
+[Send the request](#synthesize).
+
+### `chatterbox_turbo` {#run-chatterbox-turbo}
+
+Text, audio → audio. The default `chatterbox_turbo.yaml` uses 1 GPU. The weights use MIT.
+
+```bash
+pip install "mstar-ai[chatterbox]"
+mstar serve chatterbox_turbo
+```
+
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("The train is arriving.", reference_audio="speaker.wav").to_wav("arrival.wav")
+reply = client.tts(
+    'The next stop is Central.',
+)
+reply.to_wav("reply.wav")
 ```
 
-Use a local recording at 8 kHz or higher. The server accepts at most 60 seconds and uses the first 30. Turbo needs at least five seconds.
+**curl**
 
-The multilingual checkpoint accepts `language_id` values ar, da, de, el, en, es, fi, fr, he, hi, it, ja, ko, ms, nl, no, pl, pt, ru, sv, sw, tr and zh. Install both `chatterbox` and `chatterbox_multilingual` for Japanese and Chinese. Hebrew diacritics and Russian stress marking use the separate packages `dicta_onnx` and `russian_text_stresser`. The output carries a PerTh watermark by default.
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
+```
 
 ## Deployment configs {#configs}
 
@@ -36,6 +79,8 @@ The multilingual checkpoint accepts `language_id` values ar, da, de, el, en, es,
 | `chatterbox_split.yaml`, `chatterbox_multilingual_split.yaml`, `chatterbox_turbo_split.yaml` | 1 | as above | S3Gen on a second worker on the same GPU, with `mps: true` |
 
 The split configs pay only under CUDA MPS, which lets the two workers' kernels overlap: more throughput at high concurrency, a later first chunk. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

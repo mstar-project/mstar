@@ -5,28 +5,54 @@ description: "Install the English pronunciation model, choose a voice and save a
 
 Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 For English text, use Python 3.12 and install the spaCy tagger before starting. The default `kokoro.yaml` uses float32. `kokoro_bf16.yaml` runs the vocoder trunk in bfloat16.
 
+### `kokoro` {#run-kokoro}
+
+Text → audio. The default `kokoro.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised speech synthesis on one H200.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[kokoro]"
+pip install "mstar-ai[kokoro]"
 python -m spacy download en_core_web_sm
 mstar serve kokoro
 ```
 
-## Save a sample in a preset voice {#request}
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("The next train leaves at noon.", voice="af_heart").to_wav("noon.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='af_heart',
+)
+reply.to_wav("reply.wav")
 ```
 
-Play `noon.wav`. Use `client.voices()` to list names, or mix two with `voice="af_bella+af_sky"`. For voice applications, the [LiveKit Agents example](https://github.com/mstar-project/mstar/blob/main/examples/livekit_kokoro.py) and [Pipecat example](https://github.com/mstar-project/mstar/blob/main/examples/pipecat_kokoro.py) stream PCM from the server through their OpenAI TTS plugins.
+Use `client.voices()` to list names, or mix two with `voice="af_bella+af_sky"`. For voice applications, the [LiveKit Agents example](https://github.com/mstar-project/mstar/blob/main/examples/livekit_kokoro.py) and [Pipecat example](https://github.com/mstar-project/mstar/blob/main/examples/pipecat_kokoro.py) stream PCM from the server through their OpenAI TTS plugins.
 
-On Python 3.12 the English frontend uses `misaki[en]` and the spaCy English tagger. Install espeak-ng for the fallback pronunciation of unknown words. Without it words can disappear from the audio. Install the `ja` or `zh` extra of misaki for Japanese or Mandarin. On Python 3.13 and later, supply phonemes directly.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "af_heart"}' -o reply.wav
+```
 
 ## Deployment configs {#configs}
 
@@ -34,6 +60,8 @@ On Python 3.12 the English frontend uses `misaki[en]` and the spaCy English tagg
 |---|---|---|
 | `kokoro.yaml` | 1 | Default; the model runs in float32 |
 | `kokoro_bf16.yaml` | 1 | The vocoder trunk in bfloat16 for more throughput; float32 is the parity-tested path |
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

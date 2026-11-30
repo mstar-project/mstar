@@ -25,13 +25,16 @@
           "index",
           "quickstart",
           "installation",
-          "hardware"
+          "hardware",
+          "models"
         ]
       },
       {
         "group": "Run a deployment",
         "pages": [
           "clients",
+          "asr",
+          "models/lora",
           "serving",
           "metrics",
           "cold-start",
@@ -47,9 +50,8 @@
         ]
       },
       {
-        "group": "Models",
+        "group": "Recipes",
         "pages": [
-          "models",
           {
             "group": "Text and multimodal chat",
             "pages": [
@@ -81,7 +83,6 @@
           {
             "group": "Speech recognition",
             "pages": [
-              "asr",
               "models/whisper-qwen-asr",
               "models/fastconformer-asr",
               "models/omnilingual-asr",
@@ -98,8 +99,7 @@
               "models/minimax-h3",
               "models/world-models"
             ]
-          },
-          "models/lora"
+          }
         ]
       },
       {

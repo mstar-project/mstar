@@ -5,28 +5,68 @@ description: "Generate a video with sound and optional first and last keyframes.
 
 MiniMax-H3 generates video with audio from a prompt and optional first and last keyframes. Its shipped sequence-parallel layouts need a 141 GB GPU on rank 0, where the conditioner and denoiser share about 117 GiB.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
-The default uses four GPUs. Check the [checkpoint terms](https://huggingface.co/MiniMaxAI/MiniMax-H3). Install `ffmpeg` on the server to mux the AAC track and install `ffprobe` to validate the encoded frame rate. The model accepts only 24 fps.
+The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` to check a requested frame rate. The model accepts only 24 fps.
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve minimax_h3 --gpus 0,1,2,3
-```
+### `minimax_h3` {#run-minimax-h3}
 
-## Generate a clip with sound {#request}
+Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The MiniMax H3 Community License excludes the EU, UK, South Korea and US. Commercial products and services with over US$20 million in annual revenue need prior written authorization. [License, sections I, II and IV](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
 
-This example decodes the API’s base64 MP4 using `jq` and `base64`.
+The SP2 video deployment ran on two H200 GPUs. [PR #1155](https://github.com/mstar-project/mstar/pull/1155).
 
 ```bash
-curl --fail --silent --show-error http://localhost:8000/v1/videos/generations -H 'Content-Type: application/json' \
-  -d '{"prompt": "a dog barking on a beach at sunset", "size": "1344x768", "seed": 0}' \
-  | jq -r '.data[0].b64_json' | base64 -d > out.mp4
+pip install "mstar-ai[all]"
+mstar serve minimax_h3
 ```
 
-Play `out.mp4`. Use `image` and `last_image` data URIs to set start and end frames. Omit sound with `"audio": false`.
+[Send the request](#generate-video).
 
-The weights use the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3). The conditioner shares rank 0 with the DiT in the SP configs. Allow about 117 GiB on that rank.
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate a clip {#generate-video}
+
+The native response carries separate MP4 and PCM tracks. The SDK wraps PCM in a WAV file.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    text='A train crosses a stone bridge in mountain fog.',
+    output_modalities=('video', 'audio'),
+    height=768,
+    width=1344,
+)
+reply.audio.to_wav("reply.wav")
+Path("clip.mp4").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "video"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=A train crosses a stone bridge in mountain fog.' \
+  --form-string output_modalities=video,audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"height":768,"width":1344}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+with open("clip.mp4", "wb") as file:
+    for chunk in outputs["video"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -40,6 +80,8 @@ The weights use the [MiniMax H3 Community License](https://huggingface.co/MiniMa
 In the SP configs the video decoder runs in the DiT's SP group, and each rank decodes a share of the clips between denoise steps.
 
 On the earlier sequence-parallel implementation, a 1344×768 clip took 76.8 s on four H200s and 39.4 s on eight. These are medians of three text-only requests after warmup, one at a time, with 124 frames, 49 DiT forwards and seed 0. The measurements predate moving the DiT and decoder onto the sequence shard. [Benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py)
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

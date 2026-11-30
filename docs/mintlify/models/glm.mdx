@@ -5,25 +5,67 @@ description: "Size an eight-GPU deployment and choose standard, long-context or 
 
 Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines MLA with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight 80 GB GPUs and roughly 306 GB of weights. For local weights set `model_kwargs.checkpoint_path`.
 
+### `glm52` {#run-glm52}
+
+Text → text. The default `glm52_tp8.yaml` uses 8 GPUs. The weights use MIT.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[glm]"
-mstar serve glm52 --gpus 0,1,2,3,4,5,6,7
+pip install "mstar-ai[glm]"
+mstar serve glm52
 ```
 
-## Check text generation {#request}
+[Send the request](#reply).
+
+### `glm5_next` {#run-glm5-next}
+
+Text → text. The default `glm5_next_tp8.yaml` uses 8 GPUs. The weights use MIT.
+
+```bash
+pip install "mstar-ai[glm]"
+mstar serve glm5_next
+```
+
+[Send the request](#reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-print(client.chat("Explain KV caching in two sentences.", max_output_tokens=512).text)
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
 ```
 
-Read the answer from `.text`. The default layouts serve a total of 2,048 prompt and output tokens. On GLM-5.3-Flash, an explicit `max_tokens` above 2,048 is refused. In an MTP layout, the requested output must also fit the space left by the prompt.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -34,6 +76,8 @@ Read the answer from `.text`. The default layouts serve a total of 2,048 prompt 
 | `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Eager DSA decode to 8192 tokens, with at most 24 concurrent requests. |
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

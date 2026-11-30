@@ -5,23 +5,77 @@ description: "Transcribe speech in more than 1,600 languages without a language 
 
 Use Omnilingual CTC when you need transcriptions across more than 1,600 languages without a language hint. Pick a 300M, 1B, 3B or 7B checkpoint for the same API.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default loads v2 weights from Meta’s CDN. All four keys use one GPU. Start with the smallest key for a smoke test.
 
+### `omnilingual_asr_ctc_300m` {#run-omnilingual-asr-ctc-300m}
+
+Audio → text. The default `omnilingual_asr_ctc_300m.yaml` uses 1 GPU. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[audio]"
+pip install "mstar-ai[audio]"
 mstar serve omnilingual_asr_ctc_300m
 ```
 
-## Transcribe a recording {#request}
+[Send the request](#transcribe).
+
+### `omnilingual_asr_ctc_1b` {#run-omnilingual-asr-ctc-1b}
+
+Audio → text. The default `omnilingual_asr_ctc_1b.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-curl --fail http://localhost:8000/v1/audio/transcriptions \
-  -F model=omnilingual_asr_ctc_300m -F file=@speech.wav
+pip install "mstar-ai[audio]"
+mstar serve omnilingual_asr_ctc_1b
 ```
 
-Read the transcript from `text`. Change both the serving key and the request model to use `omnilingual_asr_ctc_1b`, `omnilingual_asr_ctc_3b` or `omnilingual_asr_ctc_7b`.
+[Send the request](#transcribe).
+
+### `omnilingual_asr_ctc_3b` {#run-omnilingual-asr-ctc-3b}
+
+Audio → text. The default `omnilingual_asr_ctc_3b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[audio]"
+mstar serve omnilingual_asr_ctc_3b
+```
+
+[Send the request](#transcribe).
+
+### `omnilingual_asr_ctc_7b` {#run-omnilingual-asr-ctc-7b}
+
+Audio → text. The default `omnilingual_asr_ctc_7b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[audio]"
+mstar serve omnilingual_asr_ctc_7b
+```
+
+[Send the request](#transcribe).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Transcribe without a language code {#transcribe}
+
+Provide a recording as `speech.wav`. These CTC checkpoints do not need a language hint.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text
+```
 
 ## Deployment configs {#configs}
 

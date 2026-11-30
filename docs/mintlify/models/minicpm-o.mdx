@@ -5,28 +5,63 @@ description: "Get a spoken answer about a picture or recording on one NVIDIA GPU
 
 MiniCPM-o 4.5 generates a text or spoken response to text, an image or an audio clip. Use the native API or the Python SDK.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting.
 
+### `minicpm_o` {#run-minicpm-o}
+
+Text, image, audio → text, audio. The default `minicpm_o.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[minicpm_o]"
-mstar serve minicpm_o --gpus 0
+pip install "mstar-ai[minicpm_o]"
+mstar serve minicpm_o
 ```
 
-## Hear the answer to an image question {#request}
+[Send the request](#spoken-reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask for a spoken reply {#spoken-reply}
+
+Save a picture as `scene.png`. The SDK prints the transcript and writes a WAV. curl saves the accompanying PCM.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-result = client.chat("Describe this image in one sentence.", images="cat.jpg",
-                     output_modalities=("text", "audio"))
-print(result.text)
-result.save_audio("reply.wav")
+reply = client.generate(
+    text='Describe this picture in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text', 'audio'),
+)
+reply.audio.to_wav("reply.wav")
+print(reply.text)
 ```
 
-The example prints the transcript and writes the generated voice to `reply.wav`. Supply `audio="speech.wav"` for an audio question.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this picture in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text,audio \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Deployment configs {#configs}
 
