@@ -90,8 +90,9 @@ release:
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages
    and uploads them over Trusted Publishing (OIDC, no token stored in the
-   repo); the Linux Rust wheels above go up in a job of their own. The `pypi`
-   environment asks one of its reviewers to approve each publishing job first.
+   repo), in one `pypi` job that one reviewer of the `pypi` environment
+   approves: the Linux Rust wheels above first, then the sdist and the pure
+   wheel, then the aliases.
 
 One-time PyPI setup: each project needs a pending Trusted Publisher (owner
 `mstar-project`, repo `mstar`, workflow `release.yml`, environment `pypi`).
@@ -122,4 +123,4 @@ cibuildwheel (Docker) with the workflow's `CIBW_*` settings. The workflow
 builds and checks them without publishing, for CPython 3.12 only, on any pull
 request that touches `rust/`, the build files or the workflow, and from the
 Actions tab on any branch (`Run workflow`); only a published Release builds
-all three versions and runs the publishing jobs.
+all three versions and runs the publishing job.
