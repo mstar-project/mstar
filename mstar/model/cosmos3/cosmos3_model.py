@@ -93,7 +93,7 @@ from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import KVLabel, LabelLayout, Model, ProcessPromptOutput, Span, WalkStep
 from mstar.model.components.diffusion.unipc import SOLVER_STATE
 from mstar.model.components.mrope import layout_extent
-from mstar.model.components.video_encode import encode_mp4
+from mstar.model.components.video_encode import encode_mp4, encode_mp4_chunked
 from mstar.model.cosmos3 import constants
 from mstar.model.cosmos3.components.packing import (
     ACTION_MODE_FORWARD_DYNAMICS,
@@ -464,7 +464,7 @@ class Cosmos3Model(Model):
             # The reasoner's position counter. Its layers apply the 3D mRoPE
             # themselves, from these positions or a media prompt's own.
             specs.append(PositionSpec(
-                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE),
+                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False),
             ))
             specs.append(self._vision_attention_spec())
         if self.config.attention_backend == "dense_gen":
@@ -636,8 +636,9 @@ class Cosmos3Model(Model):
         # the MLP intermediate dim shard across ranks, the residual stream stays
         # full, and the row-parallel out/down projections all-reduce. Signals
         # between nodes stay replicated (empty shard_dim) — the sharding is
-        # in-module, Megatron-style. The VAE decoder runs un-sharded on one rank.
-        return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={})
+        # in-module, Megatron-style. The VAE decoder can split its decode by
+        # rows over a TP group too (``HeightShardedDecoder``).
+        return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE, VAE_DECODER_NODE}, shard_dim={})
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         # prefill: the understanding tower runs over the text prompt and writes
@@ -1306,10 +1307,9 @@ class Cosmos3Model(Model):
                 for i in ids
             )
         if modality == "image":
-            import io
             import os
 
-            from PIL import Image
+            from mstar.model.components.diffusion.image_io import uint8_to_png
 
             # The decoder emits 8-bit frames [B, C, T, H, W]; take the first one.
             x = output
@@ -1317,17 +1317,12 @@ class Cosmos3Model(Model):
                 x = x[0, :, 0]
             elif x.ndim == 4:
                 x = x[0]
-            arr = x.permute(1, 2, 0).cpu().numpy()  # H, W, C uint8
-            buf = io.BytesIO()
             # PNG is lossless at every compression level, so the level only trades
-            # encode time for file size. PIL defaults to 6, which spends ~0.75 s on a
-            # 720p frame and dominates the serving latency. Level 0 (no deflate) is
-            # the fastest and matches what the OpenAI image endpoint emits at full
-            # quality; the decoded pixels are identical regardless. Override with
-            # COSMOS3_PNG_COMPRESS for A/B.
+            # encode time for file size; level 0 (stored) is the fastest. The shared
+            # writer also skips PIL's adaptive scanline filters, which cost ~110 ms
+            # at 1024^2 even at level 0. Override with COSMOS3_PNG_COMPRESS for A/B.
             compress_level = int(os.environ.get("COSMOS3_PNG_COMPRESS", "0"))
-            Image.fromarray(arr).save(buf, format="PNG", compress_level=compress_level)
-            return buf.getvalue()
+            return uint8_to_png(x, compress_level=compress_level)
         if modality == "video":
             import os
 
@@ -1347,26 +1342,21 @@ class Cosmos3Model(Model):
             fps = float((request_kwargs or {}).get("fps", self.config.fps))
             preset = os.environ.get("COSMOS3_X264_PRESET", "ultrafast")
             try:
-                # Preferred: torchcodec (torchvision >= 0.27 removed write_video).
-                from torchcodec.encoders import VideoEncoder
-
-                encoded = VideoEncoder(frames, frame_rate=fps).to_tensor(
-                    "mp4",
-                    codec="libx264",
-                    crf=18,
-                    preset=preset,
-                    extra_options={"threads": "0"},
-                )
-                data = encoded.numpy().tobytes()
+                # Preferred: torchcodec (torchvision >= 0.27 removed write_video),
+                # the clip's frames in parallel pieces, a keyframe at each.
+                data = encode_mp4_chunked(frames, fps, crf=18, preset=preset)
             except Exception as exc:  # noqa: BLE001 — torchcodec raises RuntimeError/OSError without FFmpeg
                 # Fallback for environments without a loadable torchcodec (no
                 # FFmpeg shared libraries on the host, or the older
-                # decode-only build that lacks VideoEncoder): PyAV, whose
-                # wheel bundles FFmpeg with libx264, at the same CRF/preset.
-                if not isinstance(exc, ImportError):
+                # decode-only build that lacks VideoEncoder), or a failed
+                # chunked encode: PyAV, whose wheel bundles FFmpeg with
+                # libx264, at the same CRF/preset, in one piece.
+                # torchcodec simply not installed is the expected fallback; any
+                # other failure (PyAV missing for the chunked mux included) says so
+                if not (isinstance(exc, ImportError) and (exc.name or "").startswith("torchcodec")):
                     logger.warning(
-                        "Cosmos3 video encode: torchcodec unavailable (%s); encoding with PyAV",
-                        str(exc).splitlines()[0][:160],
+                        "Cosmos3 video encode: the torchcodec encode failed (%s: %s); encoding with PyAV",
+                        type(exc).__name__, str(exc).splitlines()[0][:160] if str(exc) else "",
                     )
                 # NTSC rates exactly (encode_mp4's denominator is 1001)
                 data = encode_mp4(
@@ -1958,13 +1948,21 @@ class Cosmos3Model(Model):
             )
         if node_name == VAE_DECODER_NODE:
             # The fast decode converts its VAE to channels-last in place, so it
-            # takes the decoder-only copy rather than the shared instance.
-            vae = (
-                self._build_decoder_only_vae(device)
-                if self.config.vae_decode_fast
-                else self._build_vae(device)
+            # takes the decoder-only copy rather than the shared instance. A
+            # decode split over several ranks also switches its layers to their
+            # row-band classes, which no other node on the device may see (a
+            # windowed decoder or the DiT's chained head would hand them whole
+            # frames), so it loads a copy of its own.
+            sharded = tp_group is not None and tp_group.world_size > 1
+            if sharded:
+                vae = self._load_decoder_only_vae(device)
+            elif self.config.vae_decode_fast:
+                vae = self._build_decoder_only_vae(device)
+            else:
+                vae = self._build_vae(device)
+            return Cosmos3VAEDecoderSubmodule(
+                vae=vae, config=self.config, fast=self.config.vae_decode_fast, tp_group=tp_group,
             )
-            return Cosmos3VAEDecoderSubmodule(vae=vae, config=self.config, fast=self.config.vae_decode_fast)
         if node_name == VAE_DECODER_AR_NODE:
             return Cosmos3VAEDecoderARSubmodule(vae=self._build_streaming_decode_vae(device), config=self.config)
         if node_name == AUDIO_DECODER_NODE:
@@ -2067,12 +2065,18 @@ class Cosmos3Model(Model):
         if self.skip_weight_loading:
             return None
         if device not in self._decoder_only_vaes:
-            from diffusers import AutoencoderKLWan
-
-            vae = AutoencoderKLWan.from_pretrained(str(self._ensure_repo() / "vae"))
-            vae.encoder = None
-            self._decoder_only_vaes[device] = vae.to(device).eval()
+            self._decoder_only_vaes[device] = self._load_decoder_only_vae(device)
         return self._decoder_only_vaes[device]
+
+    def _load_decoder_only_vae(self, device: str):
+        """A new decoder-only instance on ``device``, shared with nothing."""
+        if self.skip_weight_loading:
+            return None
+        from diffusers import AutoencoderKLWan
+
+        vae = AutoencoderKLWan.from_pretrained(str(self._ensure_repo() / "vae"))
+        vae.encoder = None
+        return vae.to(device).eval()
 
     def _build_encode_vae(self, device: str):
         # The encoder node keeps its own instance instead of sharing the

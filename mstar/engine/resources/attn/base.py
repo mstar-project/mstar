@@ -1,8 +1,8 @@
 """The attention resource's shared machinery: the spec-time factory and the
 custom op every backend attends through.
 
-The backends themselves live beside this — `flashinfer`, `cross`, `dense`,
-`flex` — and `AttentionManager.build` reaches them by deferred import, so
+The backends are sibling modules (`flashinfer`, `aiter`, `cross`, `dense`,
+`flex`), and `AttentionManager.build` reaches them by deferred import, so
 naming a backend in a spec does not load the others.
 """
 
@@ -59,18 +59,128 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.FLASHINFER_MLA: PagedKVConfig,
     AttnBackend.FLEX: RingKVConfig,
     AttnBackend.XPU_PAGED: PagedKVConfig,
+    AttnBackend.AITER: PagedKVConfig,
 }
 
 
-def resolve_attn_backend(backend: AttnBackend, device: torch.device) -> AttnBackend:
+def resolve_attn_backend(
+    backend: AttnBackend, device: torch.device, page_size: int | None = None,
+    flashinfer_for: str | None = None,
+) -> AttnBackend:
     """The concrete backend for ``backend`` on ``device``.
 
-    ``AUTO`` becomes the platform's default, FlashInfer on every platform for
-    now. A backend named in the spec or YAML is returned as is.
+    ``AUTO`` becomes the platform's default. A backend named in the spec or
+    YAML is returned as is. On ROCm, ``page_size`` (the paged cache's, if there
+    is one) decides between AITER and FlashInfer (see ``_rocm_paged_backend``),
+    and ``flashinfer_for`` names what of the attention AITER's manager can't
+    serve (``aiter_paged_refusal``), which picks FlashInfer: AMD's build, refused
+    here if it doesn't import.
     """
-    if backend is AttnBackend.AUTO:
+    if backend is not AttnBackend.AUTO:
+        return backend
+    if current_platform.is_rocm():
+        if flashinfer_for is None:
+            return _rocm_paged_backend(page_size)
+        from mstar.engine.resources.attn import aiter as rocm
+
+        reason = rocm.flashinfer_rocm_unavailable_reason()
+        if reason is not None:
+            # here, not in `flashinfer_kwargs`, whose advice to name 'aiter' or 'auto' is for a
+            # config naming 'flashinfer'
+            raise RuntimeError(
+                f"attention backend 'auto' on ROCm runs AMD's FlashInfer build for {flashinfer_for}, "
+                f"which AITER's unified attention can't serve, and that build is not importable "
+                f"({reason}). Install amd-flashinfer."
+            )
+    return AttnBackend.FLASHINFER
+
+
+def sp_split_ranks(spec, info: EngineResourceInfo) -> int:
+    """The SP ranks a step of ``spec``'s node may split over, 1 where every step runs copied. As the
+    engine decides which nodes split (``splitting`` in ``Engine.__init__``): the node's sequence
+    shard splits (``SeqShardSpec.splits``, which reads only how the pools store KV, so it is True on
+    a node storing by head at any SP size) and its joint group has more than one SP rank."""
+    if spec.shard_key is None or not info.dependency(spec.shard_key).splits:
+        return 1
+    joint = info.joint_comm_group
+    return 1 if joint is None else joint.sp_group.world_size
+
+
+def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineResourceInfo) -> str | None:
+    """What of this attention AITER's paged manager can't serve and FlashInfer's can, or None: a
+    sliding window (declared, or kept by the pool; AITER reads no windowed pool), a pool placed
+    over ranks (``supports_context_parallel``), a node whose steps split over its SP ranks
+    (``supports_split_steps``, ``sp_split_ranks``), or an ``sm_scale``. ``AUTO`` on ROCm is
+    FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
+    paged = isinstance(kv_config, PagedKVConfig)
+    if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
+        return "a sliding window"
+    if paged and kv_config.context_parallel:
+        return "a context-parallel pool"
+    ranks = sp_split_ranks(spec, info)
+    if ranks > 1:
+        return f"steps split over {ranks} SP ranks"
+    if spec.config.sm_scale is not None:
+        return "an sm_scale"
+    return None
+
+
+def _rocm_paged_backend(page_size: int | None) -> AttnBackend:
+    """AITER's unified attention, unless AITER reads page tails unmasked at this
+    page size, where AMD's FlashInfer build (which masks them) runs instead and
+    has to be installed."""
+    from mstar.engine.resources.attn import aiter as rocm
+
+    aiter_reason = rocm.aiter_paged_unavailable_reason()
+    flashinfer_reason = rocm.flashinfer_rocm_unavailable_reason()
+    tails_safe = page_size is None or rocm.nan_safe_page_size(page_size)
+    if aiter_reason is None and tails_safe:
+        return AttnBackend.AITER
+    if flashinfer_reason is None:
         return AttnBackend.FLASHINFER
-    return backend
+    if aiter_reason is None:
+        # nothing zeroes a reused page's tail yet: capture's dummy rows leave non-finite
+        # K/V there, which AITER's paged decode read back as NaN on an MI300X
+        raise RuntimeError(
+            f"AITER's unified attention reads the tail of a row's last page unmasked at "
+            f"page_size {page_size}, where a non-finite K/V an earlier owner left there "
+            "reaches the output, and AMD's FlashInfer build, which masks it, is not "
+            f"importable ({flashinfer_reason}). Install amd-flashinfer, or set the KV "
+            "pool's page_size: 128."
+        )
+    raise RuntimeError(
+        "No paged attention backend on this ROCm install: AITER's unified "
+        f"attention is not importable ({aiter_reason}), nor is AMD's FlashInfer "
+        f"build ({flashinfer_reason}). Install amd-aiter (AITER) or amd-flashinfer."
+    )
+
+
+def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bool = True) -> dict:
+    """The FlashInfer managers' platform arguments for a spec naming ``backend``
+    and ``decode_tensor_cores`` (``AttentionConfig``'s choice of decode kernel).
+
+    On ROCm only AMD's FlashInfer build runs. Its ``auto`` can't use an AITER
+    kernel at page 128 (it falls back to fa2 after a failed attempt, or gathers
+    per token for prefill), so ``auto`` is pinned to fa2 there. Decode skips
+    tensor cores, the faster path on ROCm, for the GQA groups that kernel
+    dispatches, whatever the spec asked for.
+    """
+    if not current_platform.is_rocm():
+        return {"backend": backend, "decode_tensor_cores": decode_tensor_cores}
+    from mstar.engine.resources.attn import aiter as rocm
+
+    reason = rocm.flashinfer_rocm_unavailable_reason()
+    if reason is not None:
+        raise RuntimeError(
+            "attention backend 'flashinfer' on ROCm needs AMD's FlashInfer build "
+            f"(amd-flashinfer), which is not importable ({reason}); name backend "
+            "'aiter' or 'auto' instead"
+        )
+    group = kv_config.num_qo_heads // kv_config.num_kv_heads
+    return {
+        "backend": "fa2" if backend == "auto" else backend,
+        "decode_tensor_cores": group not in rocm.FLASHINFER_ROCM_DECODE_GROUPS,
+    }
 
 
 class AttentionManager(AttentionResource):
@@ -215,13 +325,31 @@ class AttentionManager(AttentionResource):
 
     @classmethod
     def _build_backend(cls, spec: AttentionSpec, info: EngineResourceInfo):
-        backend = resolve_attn_backend(spec.config.backend, info.device)
-        cls._refuse_unread(spec, backend)
+        window = spec.config.sliding_window
+        if spec.config.backend is not AttnBackend.AUTO:
+            # a named backend that would ignore the window or the scale is refused before
+            # the pool is read, as before AUTO read it
+            cls._refuse_unread(spec, spec.config.backend)
         # the KV resource's own config, not a copy; per-rank head counts, and
         # `shard` is idempotent so both builders can call it
         kv_config = info.dependency(spec.config.kv_cache).config
         windowed = isinstance(kv_config, PagedKVConfig) and len(kv_config.groups) > 1
-        window = spec.config.sliding_window
+        # AUTO on ROCm picks by the cache's page size and by what AITER can't serve, once, so a
+        # declared window or scale resolves to FlashInfer before `_refuse_unread` reads it
+        flashinfer_for = None
+        if spec.config.backend is AttnBackend.AUTO and current_platform.is_rocm():
+            flashinfer_for = aiter_paged_refusal(spec, kv_config, info)
+            if flashinfer_for is not None:
+                logger.info(
+                    "attention %r: AUTO is FlashInfer on ROCm for %s, which AITER's manager can't serve",
+                    spec.resource_key, flashinfer_for,
+                )
+        backend = resolve_attn_backend(
+            spec.config.backend, info.device, getattr(kv_config, "tokens_per_page", None),
+            flashinfer_for=flashinfer_for,
+        )
+        if spec.config.backend is AttnBackend.AUTO:
+            cls._refuse_unread(spec, backend)
         keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
@@ -307,7 +435,12 @@ class AttentionManager(AttentionResource):
                     ),
                     flashinfer_backend=spec.config.flashinfer_backend,
                 )
-            backend = resolve_attn_backend(AttnBackend.AUTO, info.device)
+            # AUTO's pick for this spec, so a node that splits its steps over SP ranks (the one
+            # `aiter_paged_refusal` case a named 'dense' gets this far with) lands on FlashInfer
+            backend = resolve_attn_backend(
+                AttnBackend.AUTO, info.device, kv_config.tokens_per_page,
+                flashinfer_for=aiter_paged_refusal(spec, kv_config, info) if current_platform.is_rocm() else None,
+            )
             _warn_dense_fallback(reason, backend)
 
         if backend == AttnBackend.FLASHINFER_MLA:
@@ -329,14 +462,30 @@ class AttentionManager(AttentionResource):
                 device=info.device,
                 dtype=info.kv_dtype,
                 kv_config=kv_config,
-                backend=flashinfer_backend,
                 splits=spec.config.splits,
                 max_rows_in_combined=info.max_rows_in_combined,
-                decode_tensor_cores=spec.config.decode_tensor_cores,
                 sliding_window=spec.config.sliding_window,
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                **flashinfer_kwargs(
+                    kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
+                ),
+            )
+
+        if backend == AttnBackend.AITER:
+            if not current_platform.is_rocm():
+                raise RuntimeError(
+                    "attention backend 'aiter' runs on AMD GPUs (ROCm); this "
+                    f"process runs on {current_platform.name}"
+                )
+            from mstar.engine.resources.attn.aiter import AiterPagedAttentionManager
+
+            return AiterPagedAttentionManager(
+                kv_cache=spec.config.kv_cache,
+                device=info.device,
+                dtype=info.kv_dtype,
+                kv_config=kv_config,
             )
 
         if backend == AttnBackend.FLEX:

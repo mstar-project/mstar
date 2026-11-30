@@ -29,6 +29,8 @@ class RaggedAttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
     FLASHINFER = "flashinfer"
+    # ROCm: AITER's varlen flash attention
+    AITER = "aiter"
     # FA3 (AITER on ROCm) varlen; YAML name matches AttnBackend.DENSE
     DENSE = "dense"
     # torch's cuDNN SDPA over equal-length segments, FlashInfer for any other
