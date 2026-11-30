@@ -6,16 +6,18 @@ layer, so capacity is a slot count and a fork is a fixed-size copy.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.spec import Storage
 
 
 @dataclass
@@ -308,11 +310,18 @@ class RecurrentStateConfig:
             raise ValueError("a recurrent state pool must declare a block")
         if not self.labels:
             raise ValueError("a recurrent state pool must declare a label")
+        for name, block in self.blocks.items():
+            # Only a per-layer block of a pool with no layers is never read, so only it may hold an axis of 0.
+            smallest = 1 if self.num_layers or not block.per_layer else 0
+            if any(dim < smallest for dim in block.shape):
+                raise ValueError(f"blocks[{name!r}].shape={block.shape} must have no axis below {smallest}")
         self.check_slots()
 
     def check_slots(self) -> None:
         """A pool must hold at least one request's state, a slot per label, or
         every admit waits forever."""
+        check_sizes({"max_slots": self.max_slots})
+        check_sizes({"prefix_slots": self.prefix_slots}, smallest=0)
         if self.usable_slots < len(self.labels):
             raise ValueError(
                 f"max_slots={self.max_slots} cannot hold one request's {len(self.labels)} "
@@ -337,6 +346,12 @@ class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
 
     @property
+    def storage(self) -> "Storage":
+        # heads over TP, every SP rank the whole state: decode reads it with no collective, and a
+        # split step leaves every replica the same bytes (`linear_attn.base`)
+        return "copied"
+
+    @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.recurrent.pool import RecurrentStatePool
 
@@ -353,6 +368,20 @@ class RecurrentStateSpec(NodeResourceSpec):
     def restores_prefix(self) -> bool:
         return True
 
+    def capacity_problem(
+        self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
+        state = self.config
+        need = requests * len(state.labels)
+        if need <= state.usable_slots:
+            return None
+        return (
+            f"{requests} concurrent requests (max_concurrent_requests) need {need} slots of resources."
+            f"{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of its "
+            f"{state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
+        )
+
     def apply_yaml_overrides(
         self, max_slots: int | None = None, state_dtype: str | None = None,
         prefix_slots: int | None = None,
@@ -366,11 +395,9 @@ class RecurrentStateSpec(NodeResourceSpec):
         """
         if max_slots is not None:
             self.config.max_slots = max_slots
-            self.config.check_slots()
         if prefix_slots is not None:
-            if prefix_slots < 0:
-                raise ValueError(f"prefix_slots={prefix_slots} must be >= 0")
             self.config.prefix_slots = prefix_slots
+        self.config.check_slots()
         if state_dtype is not None:
             try:
                 dtype = getattr(torch, state_dtype)
