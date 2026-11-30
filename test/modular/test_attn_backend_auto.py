@@ -593,11 +593,18 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
     assert got == expected
 
 
-def shard_info(splits: bool, **dependencies) -> EngineResourceInfo:
-    """A node whose sequence shard ``seq`` splits its steps over SP ranks, or runs them copied."""
+def shard_info(splits: bool, sp: int = 1, **dependencies) -> EngineResourceInfo:
+    """A node at ``sp`` SP ranks whose sequence shard ``seq`` may split its steps over them, or runs
+    them copied. ``SeqShardSpec.splits`` is True on a node storing KV by head at any SP size, so the
+    node's steps split only at more than one rank, as the engine's ``splitting`` reads it."""
     seq = SeqShardSpec("seq", {"node"}, ("main",), 0)
     seq.splits = splits
-    return EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16, dependencies={"seq": seq, **dependencies})
+    joint = types.SimpleNamespace(
+        tp_group=types.SimpleNamespace(world_size=1), sp_group=types.SimpleNamespace(world_size=sp),
+    )
+    return EngineResourceInfo(
+        device=CPU, kv_dtype=torch.bfloat16, joint_comm_group=joint, dependencies={"seq": seq, **dependencies},
+    )
 
 
 @pytest.mark.parametrize(
@@ -607,27 +614,29 @@ def shard_info(splits: bool, **dependencies) -> EngineResourceInfo:
         (RaggedCrossAttentionSpec, AiterRaggedCrossManager, DenseRaggedCrossManager),
     ],
 )
-@pytest.mark.parametrize("splits", [True, False])
+@pytest.mark.parametrize(("splits", "sp"), [(True, 2), (True, 1), (False, 2)])
 def test_rocm_ragged_auto_is_dense_where_aiter_cant_serve(
-    rocm, monkeypatch, spec_class, aiter_class, dense_class, splits,
+    rocm, monkeypatch, spec_class, aiter_class, dense_class, splits, sp,
 ):
     """The AITER ragged managers take no split steps, so on a node that splits them AUTO
     is DENSE: the same AITER varlen through main's dense managers, which do. A node that
-    runs its steps copied keeps AITER, and a config naming ``aiter`` is kept as is."""
+    runs its steps copied keeps AITER, as does one at a single SP rank whose shard would
+    split (Wan2.2, LTX-2.5, MiniMax-H3 at SP 1), and a config naming ``aiter`` is kept as is."""
     rocm()
     monkeypatch.setattr(dense_module, "_VARLEN_IMPORT_ERROR", None)
     _clear_fa3_caches()
     try:
         spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config())
         spec.shard_key = "seq"
-        manager = build_resource(spec, shard_info(splits))
+        manager = build_resource(spec, shard_info(splits, sp))
         named = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config(backend=RaggedAttnBackend.AITER))
         named.shard_key = "seq"
-        kept = build_resource(named, shard_info(splits))
+        kept = build_resource(named, shard_info(splits, sp))
     finally:
         _clear_fa3_caches()
-    assert type(manager) is (dense_class if splits else aiter_class)
-    if splits:
+    splitting = splits and sp > 1
+    assert type(manager) is (dense_class if splitting else aiter_class)
+    if splitting:
         assert manager.supports_split_steps, "what AUTO built loads on the splitting node"
     assert type(kept) is aiter_class
 
@@ -657,10 +666,11 @@ def test_rocm_paged_auto_is_flashinfer_where_aiter_cant_serve(rocm):
     assert aiter_paged_refusal(attention_spec(sm_scale=0.1), plain, kv_info(plain)) == "an sm_scale"
     placed = dataclasses.replace(plain, context_parallel=True)
     assert aiter_paged_refusal(attention_spec(), placed, kv_info(placed)) == "a context-parallel pool"
-    for splits, expected in ((True, "steps split over SP ranks"), (False, None)):
+    for splits, sp, expected in ((True, 2, "steps split over 2 SP ranks"), (True, 1, None), (False, 2, None)):
         spec = attention_spec()
         spec.shard_key = "seq"
-        assert aiter_paged_refusal(spec, plain, shard_info(splits, kv=kv_info(plain).dependencies["kv"])) == expected
+        info = shard_info(splits, sp, kv=kv_info(plain).dependencies["kv"])
+        assert aiter_paged_refusal(spec, plain, info) == expected, (splits, sp)
     # each reason picks FlashInfer, and none does off ROCm's AUTO
     assert resolve_attn_backend(AttnBackend.AUTO, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.FLASHINFER
     assert resolve_attn_backend(AttnBackend.AITER, CPU, 128, flashinfer_for="an sm_scale") is AttnBackend.AITER
@@ -669,6 +679,20 @@ def test_rocm_paged_auto_is_flashinfer_where_aiter_cant_serve(rocm):
     assert type(manager) is FlashInferManager and manager._sm_scale == 0.1
     with pytest.raises(ValueError, match="ignores sm_scale"):
         AttentionManager.build(attention_spec(backend=AttnBackend.AITER, sm_scale=0.1), kv_info(plain))
+
+
+@pytest.mark.parametrize(("sp", "manager_class"), [(1, AiterPagedAttentionManager), (2, FlashInferManager)])
+def test_rocm_paged_auto_leaves_aiter_only_over_several_sp_ranks(rocm, sp, manager_class):
+    """Cosmos3 declares its sequence shard at every SP size, and ``SeqShardSpec.splits`` is True
+    for a node storing KV by head at any of them, but at one SP rank no step splits. AUTO keeps
+    AITER there, which needs no amd-flashinfer (FlashInfer failed at startup without it), and
+    gives FlashInfer over two ranks, which the AITER manager doesn't split over."""
+    rocm(flashinfer=sp > 1)
+    plain = paged(128)
+    spec = attention_spec()
+    spec.shard_key = "seq"
+    manager = AttentionManager.build(spec, shard_info(True, sp, kv=kv_info(plain).dependencies["kv"]))
+    assert type(manager) is manager_class
 
 
 def capability_flags(manager) -> dict[str, bool]:

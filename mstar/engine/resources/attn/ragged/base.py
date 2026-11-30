@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.attn.base import EagerSlotKey
+from mstar.engine.resources.attn.base import EagerSlotKey, sp_split_ranks
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.ragged.config import (
     KeyPrefixAttentionStep,
@@ -159,12 +159,14 @@ def _auto_past_aiter(
 ) -> RaggedAttnBackend:
     """``backend`` as resolved, except where ``AUTO`` gave AITER on ROCm and the AITER managers
     can't serve the resource: ``what`` it is (a spec kind they have no manager for), or a node
-    whose steps split over SP ranks (they take no split steps, ``supports_split_steps``). Those
-    get ``DENSE``, the same AITER varlen kernel through main's dense managers, which do both."""
+    whose steps split over its SP ranks (they take no split steps, ``supports_split_steps``;
+    ``sp_split_ranks``). Those get ``DENSE``, the same AITER varlen kernel through main's dense
+    managers, which do both."""
     if backend is not RaggedAttnBackend.AITER or spec.config.backend is not RaggedAttnBackend.AUTO:
         return backend
-    if what is None and spec.shard_key is not None and info.dependency(spec.shard_key).splits:
-        what = "steps split over SP ranks"
+    ranks = 1 if what is not None else sp_split_ranks(spec, info)
+    if ranks > 1:
+        what = f"steps split over {ranks} SP ranks"
     if what is None:
         return backend
     logger.info(

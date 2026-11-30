@@ -82,19 +82,31 @@ def resolve_attn_backend(
     return AttnBackend.FLASHINFER
 
 
+def sp_split_ranks(spec, info: EngineResourceInfo) -> int:
+    """The SP ranks a step of ``spec``'s node may split over, 1 where every step runs copied. As the
+    engine decides which nodes split (``splitting`` in ``Engine.__init__``): the node's sequence
+    shard splits (``SeqShardSpec.splits``, which reads only how the pools store KV, so it is True on
+    a node storing by head at any SP size) and its joint group has more than one SP rank."""
+    if spec.shard_key is None or not info.dependency(spec.shard_key).splits:
+        return 1
+    joint = info.joint_comm_group
+    return 1 if joint is None else joint.sp_group.world_size
+
+
 def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineResourceInfo) -> str | None:
     """What of this attention AITER's paged manager can't serve and FlashInfer's can, or None: a
     sliding window (declared, or kept by the pool; AITER reads no windowed pool), a pool placed
-    over ranks (``supports_context_parallel``), a node whose steps split over SP ranks
-    (``supports_split_steps``), or an ``sm_scale``. ``AUTO`` on ROCm is FlashInfer for these, so
-    only a config naming ``aiter`` meets the engine's refusal."""
+    over ranks (``supports_context_parallel``), a node whose steps split over its SP ranks
+    (``supports_split_steps``, ``sp_split_ranks``), or an ``sm_scale``. ``AUTO`` on ROCm is
+    FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
     paged = isinstance(kv_config, PagedKVConfig)
     if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
         return "a sliding window"
     if paged and kv_config.context_parallel:
         return "a context-parallel pool"
-    if spec.shard_key is not None and info.dependency(spec.shard_key).splits:
-        return "steps split over SP ranks"
+    ranks = sp_split_ranks(spec, info)
+    if ranks > 1:
+        return f"steps split over {ranks} SP ranks"
     if spec.config.sm_scale is not None:
         return "an sm_scale"
     return None
