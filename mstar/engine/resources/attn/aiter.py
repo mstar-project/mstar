@@ -164,11 +164,18 @@ def _round(n: int) -> int:
     return -(-n // _ALIGN) * _ALIGN
 
 
-def _row_pages(kv_config: PagedKVConfig) -> int:
-    """Pages one row of a captured block table can name: a request's stream holds at
-    most ``max_seq_len`` tokens, and none more than the pool. ``stage_plan`` refuses a
-    row that doesn't fit, so this is a width the copy can trust."""
-    return min(kv_config.max_num_pages, -(-kv_config.max_seq_len // kv_config.tokens_per_page))
+def _row_pages(kv_config: PagedKVConfig, num_tokens: int = 0) -> int:
+    """Pages one row of a captured block table can name, in a bucket of ``num_tokens``.
+
+    A request's stream holds at most ``max_seq_len`` tokens, and none more than the
+    pool. A capture's own rows are sink rows of their span, one ``SINK_PAGE`` entry a
+    page and none of them from the pool (``KVManager._plan_label``), and one row of a
+    packed bucket can hold all of its tokens. The token ladder is trimmed by the step's
+    token budget, not by ``max_seq_len`` or the pool, so that row can be the longer one.
+    ``stage_plan`` refuses a row that doesn't fit, so this is a width the copy can trust."""
+    page = kv_config.tokens_per_page
+    stream = min(kv_config.max_num_pages, -(-kv_config.max_seq_len // page))
+    return max(stream, -(-num_tokens // page))
 
 
 class _Staged(NamedTuple):
@@ -368,7 +375,7 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
     """Paged attention on AITER's unified attention (see the module docstring).
 
     A captured step stages into static buffers per (bucket, slot, label). The
-    block table is as wide as a row can be (``_row_pages``), and ``max_seqlen_q``/``max_seqlen_k``
+    block table is as wide as a row of the bucket can be (``_row_pages``), and ``max_seqlen_q``/``max_seqlen_k``
     are pinned to the bucket's query length and the cache's max context, so
     every replay needs the kernel variant its capture recorded. An eager step
     stages into per-(label, slot) buffers sized to the step, with the batch's
@@ -393,7 +400,6 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
         self._kv_config = kv_config
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
-        self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
         self._eager_images: dict[EagerSlotKey, _PlanImage] = {}
@@ -516,9 +522,11 @@ class AiterPagedAttentionManager(_UnifiedPlans, AttentionManager):
                 "with more than one query token"
             )
         self._check_kind(lease, label, (num_rows, max_q))
-        image = self._cg_image(lease, label, _image_numel(num_rows, self._cg_width))
+        # per bucket, so its image keeps one size (`_cg_image`)
+        width = _row_pages(self._kv_config, num_tokens) + self._pad_cols
+        image = self._cg_image(lease, label, _image_numel(num_rows, width))
         return stage_plan(
-            image, rows, self._cg_width, self._pad_cols,
+            image, rows, width, self._pad_cols,
             max_q, self._kv_config.max_seq_len,
         )
 
@@ -601,6 +609,8 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         self._kv_config = kv_config
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
+        # a row reads one request's context, never the bucket's tokens: a capture's
+        # context rows are empty and read SINK_PAGE (`_build_indptrs`)
         self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}

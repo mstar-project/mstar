@@ -135,17 +135,65 @@ def test_a_captured_table_is_as_wide_as_a_row_can_be(cross):
     )
     if cross:
         m = AiterCrossManager("ctx", "q", "context", CPU, torch.bfloat16, pool)
+        width = m._cg_width
     else:
         m = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, pool)
-    assert m._cg_width == 512 // PAGE + PAD_COLS
+        m.plan(AttentionStep(), context([view("a", [3], 5, 1)], lease(1, 1)))
+        width = m._current_plans["main"].block_table.shape[1]
+    assert width == 512 // PAGE + PAD_COLS
     rows = kernel_rows(PagedIndptrs(
         qo_indptr=torch.tensor([0, 1]), paged_kv_indptr=torch.tensor([0, POOL + 1]),
         paged_kv_indices=torch.arange(POOL + 1, dtype=torch.int32),
         paged_kv_last_page_len=torch.tensor([1]), kv_lens=torch.tensor([POOL * PAGE + 1]),
     ), PAGE)
-    image = m._cg_image(lease(1, 1), "main", rocm_attn._image_numel(1, m._cg_width))
+    image = m._cg_image(lease(1, 1), "main", rocm_attn._image_numel(1, width))
     with pytest.raises(RuntimeError, match=f"{POOL + 1} pages does not fit"):
-        stage_plan(image, rows, m._cg_width, PAD_COLS, 1, 512)
+        stage_plan(image, rows, width, PAD_COLS, 1, 512)
+
+
+@pytest.mark.parametrize(("max_seq_len", "pool", "page", "tokens"), [
+    # a 2,048-token bucket over 512-token streams
+    (512, 8 * POOL, PAGE, 2048),
+    # #728's shape: 64 sink pages a row over a 48-page pool
+    (8192, 48, 128, 8192),
+])
+def test_a_captured_packed_bucket_holds_its_capture_row(monkeypatch, max_seq_len, pool, page, tokens):
+    """A one-row packed bucket captures all of its tokens as one sink row
+    (`distribute_tokens`), a ``SINK_PAGE`` entry a page of span and none from the pool.
+    The ladder is trimmed by the step's token budget, not by ``max_seq_len`` or the pool,
+    so the captured table holds that row, as main's block-causal manager sizes its
+    wrappers for ``max(max_seq_len, bucket.num_tokens)``. A table a stream wide refused
+    the capture."""
+    from mstar.engine.resources.kv import manager as kv_manager
+    from mstar.engine.resources.kv.config import KVStep
+
+    monkeypatch.setattr(kv_manager, "KVTransferManager", lambda *a, **kw: types.SimpleNamespace(
+        get_kv_transfer_info=lambda **kw: None, cleanup=lambda: None))
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=2, head_dim=64, num_qo_heads=8,
+        max_seq_len=max_seq_len, max_num_pages=pool, page_size=page,
+    )
+    kv = kv_manager.KVManager(
+        cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None,
+        device=CPU, dtype=torch.bfloat16,
+    )
+    bucket = BucketKey(graph_walk="prefill", bs=1, num_tokens=tokens)
+    kv.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=tokens)
+    kv.ingest_capture_row(-1)
+    step = KVStep(segments=(Segment(-1, "main", tokens),))
+    ctx = StepContext(
+        request_ids=(-1,), graph_walk=bucket.graph_walk, slot=0, capture=True,
+        slot_lease=SlotLease(slot=0, bucket=bucket), force_prefill=True,
+    )
+    assert kv.admit(step, ctx).ok
+    ctx.plan_results = {"kv": kv.plan(step, ctx)}
+
+    m = AiterPagedAttentionManager("kv", CPU, torch.bfloat16, cfg)
+    m.plan(AttentionStep(), ctx)
+    plan = m._current_plans["main"]
+    assert plan.block_table.shape == (1, tokens // page + -(-128 // page))
+    assert set(plan.block_table[0].tolist()) == {SINK_PAGE}
+    assert plan.cu_seqlens_q.tolist() == [0, tokens]
 
 
 def test_a_plan_goes_to_the_device_in_one_stager_copy_a_label(monkeypatch):
