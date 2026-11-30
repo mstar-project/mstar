@@ -32,6 +32,7 @@ from mstar.engine.resources import (
 )
 from mstar.engine.resources.kv import cpu_page_pool, page_copier
 from mstar.engine.resources.kv import manager as manager_mod
+from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.cache import GroupPages
 from mstar.engine.resources.kv.config import KVLayout, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.cpu_page_pool import PageCopies
@@ -794,17 +795,24 @@ def _loadable(cls):
      page_copier.TorchCopier],
     ids=lambda cls: cls.name,
 )
-def test_pool_copies_keep_every_layer_and_element(copier_cls):
-    """A page is one strided block per layer, so a wrong pitch or page stride
-    mixes layers or pages; distinct values in every element catch either, and
-    pages nobody named must come through untouched."""
+@pytest.mark.parametrize(
+    "src,dst,host",
+    # into whole host pages, runs no longer than the pool's two layers go a call a page; the five-page run, a
+    # call a layer
+    [([5, 6, 9], [3, 4, 7], [0, 1, 2]), ([2, 3, 4, 5, 6], [8, 9, 10, 11, 12], [3, 4, 5, 6, 7])],
+    ids=["short-runs", "long-run"],
+)
+@pytest.mark.parametrize("whole_pages", [False, True], ids=["layer-major", "whole-pages"])
+def test_pool_copies_keep_every_layer_and_element(copier_cls, src, dst, host, whole_pages):
+    """A page is one strided block per layer on the device, and on the host too unless the pool keeps whole
+    pages, so a wrong pitch or page stride mixes layers or pages; distinct values in every element catch either,
+    and pages nobody named must come through untouched."""
     mgr = _make_manager()
-    pool = mgr._cpu_pool
+    pool = cpu_page_pool.CPUPagePool(mgr.config, mgr.kv_cache, new_page_arena(16), whole_pages=whole_pages)
     pool._copier = _loadable(copier_cls)
     device = mgr.kv_cache.tensor
     device.copy_(torch.randn_like(device))
     expected = device.clone()
-    src, dst, host = [5, 6, 9], [3, 4, 7], [0, 1, 2]
 
     pool.copy_out(device, PageCopies(gpu=src, cpu=host))
     pool.sync()
@@ -868,6 +876,57 @@ def test_pages_adjacent_in_both_caches_go_as_one_copy():
     h, d = host.data_ptr(), device.data_ptr()
     want = [(h + 48, 96, d + 12, 72, 24, 2), (h + 72, 96, d + 48, 72, 12, 2), (h, 96, d + 60, 72, 12, 2)]
     assert calls == want, "a copy didn't cover exactly a run of pages adjacent in both caches"
+
+
+def test_a_run_into_whole_host_pages_takes_the_fewer_calls():
+    """The host pool keeps a page's layers back to back, so a run of pages adjacent in both caches isn't one
+    block a layer there: it goes a call a page, its layers the rows, or a call a layer, its pages the rows,
+    whichever is fewer."""
+    calls = []
+
+    class _Recording(page_copier._Memcpy2DCopier):
+        _max_pitch = 1 << 62
+
+        def _memcpy_2d(self, dst, dpitch, src, spitch, width, height, stream):
+            calls.append((dst, dpitch, src, spitch, width, height))
+            return 0
+
+    # float32: a page of a layer is 12 bytes. The host, [pages, layers, 3] seen as [layers, pages, 3]: a layer
+    # 12 bytes apart, a page 24. The device, [layers, pages, 3]: a layer 72 bytes apart, a page 12.
+    host, device = torch.zeros(8, 2, 3).transpose(0, 1), torch.zeros(2, 6, 3)
+    h, d = host.data_ptr(), device.data_ptr()
+    stream = SimpleNamespace(cuda_stream=0)
+
+    _Recording().copy(host, [4, 5, 0], device, [1, 2, 5], stream)
+    assert calls == [(h + 96, 12, d + 12, 72, 12, 2), (h + 120, 12, d + 24, 72, 12, 2), (h, 12, d + 60, 72, 12, 2)], (
+        "a run no longer than the layers didn't go a call a page"
+    )
+    calls.clear()
+    _Recording().copy(device, [3, 4, 5], host, [0, 1, 2], stream)
+    assert calls == [(d + 36, 12, h, 24, 12, 3), (d + 108, 12, h + 12, 24, 12, 3)], (
+        "a run longer than the layers didn't go a call a layer"
+    )
+    # one layer (a pool of groups keeps whole pages on the device too): a run is one row, whose pitch the
+    # runtime refuses under the row's width
+    calls.clear()
+    host, device = torch.zeros(8, 1, 3).transpose(0, 1), torch.zeros(1, 6, 3)
+    _Recording().copy(host, [2, 3, 4], device, [0, 1, 2], stream)
+    assert calls == [(host.data_ptr() + 24, 36, device.data_ptr(), 36, 36, 1)]
+
+
+@requires_cuda
+def test_only_a_pool_under_a_store_keeps_each_page_whole():
+    """The KV store moves a host page in one transfer, so under a store a page's layers sit back to back. A pool
+    with no store keeps the device cache's layout, whose adjacent pages copy in fewer, larger rows. Either way
+    the copies see the device cache's ``[layers, pages, ...]``."""
+    mgr = _make_manager()
+    plain = mgr._cpu_pool
+    assert plain.store_pages is None and plain.cpu_kv_cache.is_contiguous() and plain.cpu_kv_cache.is_pinned()
+    whole = cpu_page_pool.CPUPagePool(mgr.config, mgr.kv_cache, new_page_arena(16), whole_pages=True)
+    assert whole.store_pages.is_contiguous() and whole.store_pages.is_pinned()
+    assert whole.cpu_kv_cache.shape == plain.cpu_kv_cache.shape == (2, 16, *whole.store_pages.shape[2:])
+    assert whole.cpu_kv_cache[:, 3].data_ptr() == whole.store_pages[3].data_ptr()
+    assert whole.cpu_kv_cache[:, 3].is_contiguous(), "a page's layers aren't back to back on the host"
 
 
 @requires_cuda

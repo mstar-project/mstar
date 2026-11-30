@@ -12,6 +12,9 @@ fallback and was the only path before), direction and page count:
   throughput that implies.
 
 The pages are adjacent in both caches, so a 2D copier copies them all in one call.
+With ``--whole-pages`` the host pool keeps each page in one piece, as it does under
+a KV store, and a 2D copier copies a run a page or a layer at a time, whichever is
+fewer.
 
 Defaults are one BAGEL-7B page per TP2 rank: 28 layers, 2 KV heads of 128,
 128 tokens a page, bf16 (3.7 MB). Median of ``--repeats``.
@@ -87,6 +90,8 @@ def main():
     ap.add_argument("--pages", default="1,4,16,48")
     ap.add_argument("--queued-ms", type=float, default=50.0)
     ap.add_argument("--repeats", type=int, default=5)
+    ap.add_argument("--whole-pages", action="store_true",
+                    help="the host pool's layout under a KV store: each page in one piece")
     args = ap.parse_args()
 
     counts = [int(n) for n in args.pages.split(",")]
@@ -98,13 +103,13 @@ def main():
     )
     kv = KVCache(cfg, torch.device("cuda"), getattr(torch, args.dtype))
     kv.tensor.normal_()
-    pool = cpu_page_pool.CPUPagePool(cfg, kv, new_page_arena(max(counts)))
+    pool = cpu_page_pool.CPUPagePool(cfg, kv, new_page_arena(max(counts)), whole_pages=args.whole_pages)
     page_bytes = kv.tensor[:, 0].numel() * kv.tensor.element_size()
     queued = int(args.queued_ms * sleep_cycles_per_ms())
 
     print(f"{torch.cuda.get_device_name()}, torch {torch.__version__}, "
           f"page {page_bytes / 1e6:.2f} MB ({args.layers} layers), "
-          f"{args.queued_ms:g} ms queued ahead")
+          f"{args.queued_ms:g} ms queued ahead{', whole host pages' if args.whole_pages else ''}")
     copiers = []
     for cls in (page_copier.CudaBindingsCopier, page_copier.CudartCopier,
                 page_copier.HipCopier, page_copier.TorchCopier):

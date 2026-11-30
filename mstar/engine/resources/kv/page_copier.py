@@ -1,12 +1,17 @@
 """Page copies between KV caches: the device cache and the host page pool, or
 two device caches (CUDA IPC KV transfer).
 
-Both caches are laid out ``[layers, pages, ...]``, so a page is one contiguous
-block per layer, a layer stride apart. ``copy_`` of that strided view between
-device and pinned host memory blocks the host until the copy stream drains and
-runs at a fraction of the link's bandwidth. On CUDA and ROCm each run of pages
-adjacent in both caches is instead one ``cudaMemcpy2DAsync`` / ``hipMemcpy2DAsync``
-with the layer stride as its pitch: async, and run on the copy engines.
+Both caches are seen as ``[layers, pages, ...]``, so a page is one contiguous
+block per layer, a layer stride apart. The device cache keeps a layer's pages
+back to back, and so does the host pool, except under a KV store: there it keeps
+a page's layers back to back, so a layer's pages are a whole page apart.
+``copy_`` of those strided views between device and pinned host memory blocks the
+host until the copy stream drains and runs at a fraction of the link's bandwidth.
+On CUDA and ROCm the copier queues ``cudaMemcpy2DAsync`` / ``hipMemcpy2DAsync``
+calls instead: async, and run on the copy engines. A run of pages adjacent in both
+caches is one call where both keep a layer's pages back to back, and otherwise a
+call per page (its layers as the rows) or a call per layer (the run's pages as the
+rows), whichever is fewer.
 
 `make_page_copier` picks the first copier that loads and passes a round trip,
 once per process: on CUDA `CudartCopier`, then `CudaBindingsCopier`, whose calls
@@ -101,6 +106,10 @@ class _Memcpy2DCopier(PageCopier):
         raise NotImplementedError
 
     def _copy_2d(self, dst, dpitch, src, spitch, width, height, stream):
+        if height == 1:
+            # one row reads no pitch, but the runtime still refuses one under the width: a one-layer pool that keeps
+            # whole pages has a layer stride of one page, narrower than a run of pages
+            dpitch = spitch = width
         if max(dpitch, spitch) <= self._max_pitch:
             err = self._memcpy_2d(dst, dpitch, src, spitch, width, height, stream)
         else:
@@ -117,9 +126,6 @@ class _Memcpy2DCopier(PageCopier):
         assert dst[0, 0].is_contiguous() and src[0, 0].is_contiguous()
         assert dst.dtype == src.dtype and dst.shape[0] == src.shape[0]
         assert dst.shape[2:] == src.shape[2:]
-        assert dst.stride(1) == dst[0, 0].numel() and src.stride(1) == src[0, 0].numel(), (
-            "pages must sit back to back in each layer for a run of adjacent pages to be one copy"
-        )
         elt = dst.element_size()
         return _Layout(
             weakref.ref(dst), weakref.ref(src), dst[0, 0].numel() * elt, dst.shape[0],
@@ -139,12 +145,25 @@ class _Memcpy2DCopier(PageCopier):
             else:
                 runs.append([dst_idx, src_idx, 1])
         handle = stream.cuda_stream
+        # both keep a layer's pages back to back, so a run is one block a layer
+        whole_runs = dst_page == width and src_page == width
         for dst_idx, src_idx, pages in runs:
-            self._copy_2d(
-                dst_ptr + dst_idx * dst_page, dst_pitch,
-                src_ptr + src_idx * src_page, src_pitch,
-                pages * width, height, handle,
-            )
+            dst_at, src_at = dst_ptr + dst_idx * dst_page, src_ptr + src_idx * src_page
+            if whole_runs:
+                self._copy_2d(dst_at, dst_pitch, src_at, src_pitch, pages * width, height, handle)
+            elif pages > height:
+                # a call per layer: the run's pages are its rows, a page stride apart on each side
+                for layer in range(height):
+                    self._copy_2d(
+                        dst_at + layer * dst_pitch, dst_page, src_at + layer * src_pitch, src_page,
+                        width, pages, handle,
+                    )
+            else:
+                for page in range(pages):
+                    self._copy_2d(
+                        dst_at + page * dst_page, dst_pitch, src_at + page * src_page, src_pitch,
+                        width, height, handle,
+                    )
 
     def copy_rows(self, dst, src, stream):
         assert dst.shape == src.shape and dst.dtype == src.dtype
@@ -241,16 +260,19 @@ class HipCopier(_MappedRuntimeCopier):
 
 
 def _round_trips(copier: PageCopier) -> bool:
-    """Three strided pages, two of them adjacent, to pinned host memory and back, bit for bit."""
-    device = torch.arange(3 * 4 * 6, dtype=torch.float32, device="cuda").view(3, 4, 6)
-    host = torch.zeros(3, 3, 6).pin_memory()
-    back = torch.zeros_like(device)
+    """Four pages of two layers, three of them adjacent, to pinned host memory in both host pool layouts and
+    back, bit for bit: one call a run where both sides keep a layer's pages together, else a call per layer
+    for the run of three and a call per page for the one."""
+    device = torch.arange(2 * 5 * 6, dtype=torch.float32, device="cuda").view(2, 5, 6)
+    hosts = (torch.zeros(2, 4, 6).pin_memory(), torch.zeros(4, 2, 6).pin_memory().transpose(0, 1))
+    backs = [torch.zeros_like(device) for _ in hosts]
     stream = torch.cuda.Stream()
     stream.wait_stream(torch.cuda.current_stream())
-    copier.copy(host, [0, 1, 2], device, [1, 2, 0], stream)
-    copier.copy(back, [2, 3, 1], host, [0, 1, 2], stream)
+    for host, back in zip(hosts, backs, strict=True):
+        copier.copy(host, [0, 1, 2, 3], device, [1, 2, 3, 0], stream)
+        copier.copy(back, [2, 3, 4, 1], host, [0, 1, 2, 3], stream)
     stream.synchronize()
-    return torch.equal(back[:, 1:], device[:, :3])
+    return all(torch.equal(back[:, 1:], device[:, :4]) for back in backs)
 
 
 @functools.cache
