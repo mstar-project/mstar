@@ -609,8 +609,10 @@ class AiterCrossManager(_UnifiedPlans, CrossAttentionManager):
         self._kv_config = kv_config
         self._scale = kv_config.head_dim ** -0.5
         self._pad_cols = -(-_TILE_TOKENS // kv_config.tokens_per_page)
-        # a row reads one request's context, never the bucket's tokens: a capture's
-        # context rows are empty and read SINK_PAGE (`_build_indptrs`)
+        # a row reads one request's context, never the bucket's tokens. A capture's
+        # context rows are sink rows of the template's context span, which models
+        # set to the context array's max_len (Whisper's max_source_positions,
+        # Canary's max_context), so a stream-wide table holds them
         self._cg_width = _row_pages(kv_config) + self._pad_cols
 
         self._cg_images: dict[CGSlotKey, _PlanImage] = {}
