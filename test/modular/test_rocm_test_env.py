@@ -85,3 +85,22 @@ def test_an_exported_value_is_kept(env, build, gpus):
     root_conftest.apply_rocm_env_defaults()
     assert os.environ[ROCM_DEFAULTS[0]] == "1"
     assert os.environ.get(ROCM_DEFAULTS[1]) == ("0" if gpus else None)
+
+
+@pytest.mark.parametrize("exported", ["mine", None], ids=["exported", "unset"])
+@pytest.mark.parametrize("gpus", [True, False], ids=["gpu", "gpus_hidden"])
+def test_a_default_that_adds_to_the_value_is_undone_with_gpus_hidden(env, build, gpus, exported):
+    """A callable default rewrites what is set, as serving applies it. With
+    the GPUs hidden the run keeps the env it started with."""
+    env.setattr(
+        RocmPlatform, "process_env_defaults",
+        lambda self: {ROCM_DEFAULTS[0]: lambda value: "added" if value is None else f"{value},added"},
+    )
+    if exported is not None:
+        env.setenv(ROCM_DEFAULTS[0], exported)
+    build(hip="7.0", gpus=gpus)
+    root_conftest.apply_rocm_env_defaults()
+    if gpus:
+        assert os.environ[ROCM_DEFAULTS[0]] == ("added" if exported is None else "mine,added")
+    else:
+        assert os.environ.get(ROCM_DEFAULTS[0]) == exported
