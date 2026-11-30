@@ -1128,7 +1128,10 @@ The spec types are:
        kernel that rotates inside a larger fusion, and ``interleave`` says which pairs that
        kernel must turn. A model with learned position
        embeddings also declares this spec, because it needs the position counter. Such a
-       model never applies RoPE.
+       model never applies RoPE. It sets ``rotates=False``, as does a model that applies its
+       own RoPE from the positions (an MRoPE), so on AMD GPUs the manager builds no cos/sin
+       cache it would never read; the State Contract sets it for ``Positions()`` without a
+       ``Rope``.
        ``longrope=LongRoPE.from_hf(config)`` (Phi-3, Phi-4-mini) builds a short and a long
        table, each with its per-dimension factors and attention scale (``LongRopeManager``).
        A request whose ``MAX_POSITION_KWARG`` (set by ``process_prompt``; the data worker

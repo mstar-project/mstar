@@ -213,18 +213,25 @@ class _CacheRecorder:
         return torch.zeros(4, rotary_dim)
 
 
+@pytest.mark.parametrize("rotates", [True, False], ids=["rotates", "positions-only"])
 @pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
-def test_only_amd_rope_builds_a_cache(monkeypatch, platform):
+def test_only_amd_rope_builds_a_cache(monkeypatch, platform, rotates):
     monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
     build = _CacheRecorder()
     monkeypatch.setattr(RopeManager, "_build_rope_cache", build)
     config = PositionConfig(
         kv_cache="kv", rope_theta=5e5, rope_scale=32.0,
-        low_freq_factor=1.0, high_freq_factor=4.0, old_context_len=8192,
+        low_freq_factor=1.0, high_freq_factor=4.0, old_context_len=8192, rotates=rotates,
     )
     manager = RopeManager(config, torch.device("cuda"), max_seq_len=4, head_dim=128)
-    if platform.is_cuda():
+    if platform.is_cuda() or not rotates:
+        # nor does a manager nothing rotates through (Qwen3.5, the Cosmos3 reasoner): a call that
+        # rotates anyway runs on the fly
         assert build.calls == [] and manager._rope_cache is None
+        calls = _record_rope_calls(monkeypatch)
+        manager._current_pos_ids["text"] = torch.arange(3)
+        manager.apply_qk(torch.ones(3, 2, 128), torch.ones(3, 1, 128), "text")
+        assert [args[3] for args in calls] == [None]
         return
     assert build.calls == [(128, 32.0, 5e5, torch.float32, {
         "llama31": (1.0, 4.0, 8192), "compute_dtype": torch.float64,

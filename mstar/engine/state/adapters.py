@@ -270,8 +270,9 @@ def _block(tensor: TensorType) -> RecurrentBlockConfig:
 
 
 def _position_spec(array: Array) -> PositionSpec:
-    config = PositionConfig(kv_cache=array.name)
     rope = array.positions.rope
+    # `rope()` rotates by the declared `Rope`; with none, the model reads only the positions
+    config = PositionConfig(kv_cache=array.name, rotates=rope is not None)
     if rope is not None:
         config = replace(
             config, rotary_dim=rope.rotary_dim, interleave=rope.interleave, rope_scale=rope.scale,
