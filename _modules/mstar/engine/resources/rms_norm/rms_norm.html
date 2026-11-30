@@ -827,6 +827,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.device.html">mstar.utils.device</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.exitcode.html">mstar.utils.exitcode</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.fast_tokenize.html">mstar.utils.fast_tokenize</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.flashinfer_rocm.html">mstar.utils.flashinfer_rocm</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.fp8_block.html">mstar.utils.fp8_block</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.gc_freeze.html">mstar.utils.gc_freeze</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.utils.generation_kwargs.html">mstar.utils.generation_kwargs</a></li>
@@ -1024,19 +1025,20 @@ window.runMermaid = runMermaid;</script>
                 <article class="bd-article">
                   
   <h1>Source code for mstar.engine.resources.rms_norm.rms_norm</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Backend-neutral RMSNorm custom operator.</span>
+<span></span><span class="sd">"""Backend-neutral RMSNorm custom operators.</span>
 
-<span class="sd">The operator keeps fused accelerator implementations behind one stable</span>
-<span class="sd">``mstar::rms_norm`` graph boundary. CUDA currently dispatches to FlashInfer,</span>
-<span class="sd">XPU dispatches to vllm-xpu-kernels, and other devices use the portable</span>
-<span class="sd">PyTorch implementation. ``mstar::fused_add_rms_norm`` does the same for the</span>
-<span class="sd">in-place residual add + RMSNorm: FlashInfer's fused kernel on CUDA in half</span>
-<span class="sd">precision, the unfused add and norm elsewhere.</span>
+<span class="sd">The operators keep fused accelerator implementations behind stable</span>
+<span class="sd">``mstar::rms_norm`` and ``mstar::fused_add_rms_norm`` graph boundaries. NVIDIA</span>
+<span class="sd">GPUs run FlashInfer, AMD GPUs FlashInfer's ROCm fork, XPU vllm-xpu-kernels, and</span>
+<span class="sd">other devices the portable PyTorch implementation. ``mstar::fused_add_rms_norm``</span>
+<span class="sd">is the in-place residual add + RMSNorm: the fused kernel in half precision, the</span>
+<span class="sd">unfused add and norm elsewhere.</span>
 <span class="sd">"""</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.node_dtype</span><span class="w"> </span><span class="kn">import</span> <span class="n">warn_implicit_downcast</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.platforms.dispatch</span><span class="w"> </span><span class="kn">import</span> <span class="n">PlatformDispatch</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_prepare_inputs</span><span class="p">(</span>
@@ -1073,6 +1075,22 @@ window.runMermaid = runMermaid;</script>
     <span class="k">return</span> <span class="p">(</span><span class="n">output</span> <span class="o">*</span> <span class="n">weight</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">orig_dtype</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_flashinfer_rmsnorm</span><span class="p">():</span>
+    <span class="kn">import</span><span class="w"> </span><span class="nn">flashinfer</span>
+
+    <span class="k">return</span> <span class="n">flashinfer</span><span class="o">.</span><span class="n">norm</span><span class="o">.</span><span class="n">rmsnorm</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_rocm_rmsnorm</span><span class="p">():</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.rms_norm.rocm</span><span class="w"> </span><span class="kn">import</span> <span class="n">rmsnorm</span>
+
+    <span class="k">return</span> <span class="n">rmsnorm</span>
+
+
+<span class="c1"># torch calls AMD GPUs "cuda" devices too, so the kernel picks by platform</span>
+<span class="n">_rmsnorm</span> <span class="o">=</span> <span class="n">PlatformDispatch</span><span class="p">(</span><span class="s2">"mstar::rms_norm"</span><span class="p">,</span> <span class="n">cuda</span><span class="o">=</span><span class="n">_flashinfer_rmsnorm</span><span class="p">,</span> <span class="n">rocm</span><span class="o">=</span><span class="n">_rocm_rmsnorm</span><span class="p">)</span>
+
+
 <span class="nd">@torch</span><span class="o">.</span><span class="n">library</span><span class="o">.</span><span class="n">register_kernel</span><span class="p">(</span><span class="n">rms_norm</span><span class="p">,</span> <span class="s2">"cuda"</span><span class="p">)</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">_rms_norm_cuda</span><span class="p">(</span>
     <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span>
@@ -1080,10 +1098,8 @@ window.runMermaid = runMermaid;</script>
     <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span>
     <span class="n">norm_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-    <span class="kn">import</span><span class="w"> </span><span class="nn">flashinfer</span>
-
     <span class="n">x</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">orig_dtype</span> <span class="o">=</span> <span class="n">_prepare_inputs</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">norm_dtype</span><span class="p">)</span>
-    <span class="k">return</span> <span class="n">flashinfer</span><span class="o">.</span><span class="n">norm</span><span class="o">.</span><span class="n">rmsnorm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="o">=</span><span class="n">eps</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">orig_dtype</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">_rmsnorm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="o">=</span><span class="n">eps</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">orig_dtype</span><span class="p">)</span>
 
 
 <span class="nd">@torch</span><span class="o">.</span><span class="n">library</span><span class="o">.</span><span class="n">register_kernel</span><span class="p">(</span><span class="n">rms_norm</span><span class="p">,</span> <span class="s2">"xpu"</span><span class="p">)</span>
@@ -1163,13 +1179,37 @@ window.runMermaid = runMermaid;</script>
     <span class="n">_unfused_add_rms_norm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">,</span> <span class="n">gemma_mode</span><span class="p">)</span>
 
 
+<span class="k">def</span><span class="w"> </span><span class="nf">_flashinfer_fused_add_rms_norm</span><span class="p">():</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">flashinfer.norm</span><span class="w"> </span><span class="kn">import</span> <span class="n">fused_add_rmsnorm</span><span class="p">,</span> <span class="n">gemma_fused_add_rmsnorm</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">run</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">,</span> <span class="n">gemma</span><span class="p">):</span>
+        <span class="n">fused</span> <span class="o">=</span> <span class="n">gemma_fused_add_rmsnorm</span> <span class="k">if</span> <span class="n">gemma</span> <span class="k">else</span> <span class="n">fused_add_rmsnorm</span>
+        <span class="n">fused</span><span class="p">(</span><span class="n">hidden_states</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">)</span>
+
+    <span class="k">return</span> <span class="n">run</span>
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_rocm_fused_add_rms_norm</span><span class="p">():</span>
+    <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.rms_norm.rocm</span><span class="w"> </span><span class="kn">import</span> <span class="n">fused_add_rmsnorm</span>
+
+    <span class="k">return</span> <span class="n">fused_add_rmsnorm</span>
+
+
+<span class="n">_fused_add_rmsnorm</span> <span class="o">=</span> <span class="n">PlatformDispatch</span><span class="p">(</span>
+    <span class="s2">"mstar::fused_add_rms_norm"</span><span class="p">,</span>
+    <span class="n">cuda</span><span class="o">=</span><span class="n">_flashinfer_fused_add_rms_norm</span><span class="p">,</span>
+    <span class="n">rocm</span><span class="o">=</span><span class="n">_rocm_fused_add_rms_norm</span><span class="p">,</span>
+<span class="p">)</span>
+
+
 <span class="nd">@torch</span><span class="o">.</span><span class="n">library</span><span class="o">.</span><span class="n">register_kernel</span><span class="p">(</span><span class="n">fused_add_rms_norm</span><span class="p">,</span> <span class="s2">"cuda"</span><span class="p">)</span>
 <span class="k">def</span><span class="w"> </span><span class="nf">_fused_add_rms_norm_cuda</span><span class="p">(</span>
     <span class="n">x</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">residual</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">weight</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">eps</span><span class="p">:</span> <span class="nb">float</span><span class="p">,</span> <span class="n">gemma_mode</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
 <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""FlashInfer's fused kernel, which takes half precision only, and reads</span>
-<span class="sd">    ``residual`` and ``weight`` in ``x``'s dtype: any other mix runs unfused. It</span>
-<span class="sd">    normalizes the sum before rounding it, where the unfused pair rounds first.</span>
+<span class="w">    </span><span class="sd">"""FlashInfer's fused kernel (its ROCm fork's on AMD GPUs), which takes half</span>
+<span class="sd">    precision only, and reads ``residual`` and ``weight`` in ``x``'s dtype: any</span>
+<span class="sd">    other mix runs unfused. It normalizes the sum before rounding it, where the</span>
+<span class="sd">    unfused pair rounds first.</span>
 
 <span class="sd">    The op, rather than calling FlashInfer's wrapper directly, keeps the kernel</span>
 <span class="sd">    behind a graph boundary: the wrapper is plain Python (its op registration is</span>
@@ -1179,9 +1219,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">if</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">x</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">residual</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">weight</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
         <span class="n">_unfused_add_rms_norm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">,</span> <span class="n">gemma_mode</span><span class="p">)</span>
         <span class="k">return</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">flashinfer.norm</span><span class="w"> </span><span class="kn">import</span> <span class="n">fused_add_rmsnorm</span><span class="p">,</span> <span class="n">gemma_fused_add_rmsnorm</span>
-
-    <span class="p">(</span><span class="n">gemma_fused_add_rmsnorm</span> <span class="k">if</span> <span class="n">gemma_mode</span> <span class="k">else</span> <span class="n">fused_add_rmsnorm</span><span class="p">)(</span><span class="n">x</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">)</span>
+    <span class="n">_fused_add_rmsnorm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">residual</span><span class="p">,</span> <span class="n">weight</span><span class="p">,</span> <span class="n">eps</span><span class="p">,</span> <span class="n">gemma_mode</span><span class="p">)</span>
 
 
 <span class="nd">@fused_add_rms_norm</span><span class="o">.</span><span class="n">register_fake</span>

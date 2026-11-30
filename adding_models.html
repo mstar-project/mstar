@@ -473,6 +473,7 @@
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.device.html">mstar.utils.device</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.exitcode.html">mstar.utils.exitcode</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.fast_tokenize.html">mstar.utils.fast_tokenize</a></li>
+<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.flashinfer_rocm.html">mstar.utils.flashinfer_rocm</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.fp8_block.html">mstar.utils.fp8_block</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.gc_freeze.html">mstar.utils.gc_freeze</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.generation_kwargs.html">mstar.utils.generation_kwargs</a></li>
@@ -1739,24 +1740,35 @@ causal video DiT). See <a class="reference internal" href="#rolling-compacted-ca
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AttentionSpec(config=AttentionConfig(kv_cache=...))</span></code></p></td>
 <td><p>Self-attention planned over the named cache. <code class="docutils literal notranslate"><span class="pre">backend</span></code> selects
 <code class="docutils literal notranslate"><span class="pre">AttnBackend.AUTO</span></code> (the default, which lets the engine pick the platform’s
-paged backend, FlashInfer for now), <code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER</span></code>,
+paged backend), <code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER</span></code>, <code class="docutils literal notranslate"><span class="pre">AttnBackend.AITER</span></code>,
 <code class="docutils literal notranslate"><span class="pre">AttnBackend.DENSE</span></code>, <code class="docutils literal notranslate"><span class="pre">AttnBackend.FLEX</span></code> or <code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER_MLA</span></code>.
-Leave it at <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> unless the model needs a specific kernel. FlashInfer, dense
-and MLA attention require a <code class="docutils literal notranslate"><span class="pre">PagedKVConfig</span></code>; FlexAttention requires a
-<code class="docutils literal notranslate"><span class="pre">RingKVConfig</span></code>. <code class="docutils literal notranslate"><span class="pre">DENSE</span></code> runs one varlen pass over each stream’s frozen
-prefix (gathered from the pages once) and the step’s fresh K/V, eager only:
-FA3 (AITER on ROCm), or FlashInfer’s ragged prefill where FA3 has no kernel for
-the GPU, the same choice the ragged resources make (<code class="docutils literal notranslate"><span class="pre">dense_or_flashinfer</span></code>), with
-<code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> picking its kernel. The engine plans and runs a tiny layout on
-that kernel when it builds the resource, so a backend the GPU or FlashInfer build
-cannot run stops the server with a <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> naming it. Its wrappers share one
-workspace, taken at build.
+Leave it at <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> unless the model needs a specific kernel. <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> is
+FlashInfer on NVIDIA. On AMD GPUs it is AITER’s unified attention, except at
+power-of-two page sizes up to 64, where that kernel reads the tail of a page
+unmasked and <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> picks AMD’s FlashInfer build, which then has to be
+installed (startup names it, or <code class="docutils literal notranslate"><span class="pre">page_size:</span> <span class="pre">128</span></code>). A
+<code class="docutils literal notranslate"><span class="pre">sliding_window</span></code>, or a cache that keeps one, makes <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> FlashInfer there too,
+since AITER reads no windowed pool, and so do an <code class="docutils literal notranslate"><span class="pre">sm_scale</span></code>, a <code class="docutils literal notranslate"><span class="pre">context_parallel</span></code>
+pool and a node whose steps split over SP ranks, which AITER’s manager doesn’t take.
+FlashInfer on ROCm runs its <code class="docutils literal notranslate"><span class="pre">fa2</span></code> kernels. The AITER kernel is causal only, so
+a non-causal step with more than one query per row runs on AMD’s FlashInfer
+build, which then has to be installed (checked when the first such step is planned,
+not at startup). FlashInfer, AITER, dense and MLA attention
+require a <code class="docutils literal notranslate"><span class="pre">PagedKVConfig</span></code>, and FlexAttention requires a <code class="docutils literal notranslate"><span class="pre">RingKVConfig</span></code>.
+<code class="docutils literal notranslate"><span class="pre">DENSE</span></code> runs one varlen pass over each stream’s frozen prefix (gathered from the
+pages once) and the step’s fresh K/V, eager only: FA3 (AITER on ROCm), or
+FlashInfer’s ragged prefill where FA3 has no kernel for the GPU, the same choice the
+ragged resources make (<code class="docutils literal notranslate"><span class="pre">dense_or_flashinfer</span></code>), with <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> picking
+its kernel. The engine plans and runs a tiny layout on that kernel when it builds the
+resource, so a backend the GPU or FlashInfer build cannot run stops the server with a
+<code class="docutils literal notranslate"><span class="pre">ValueError</span></code> naming it. Its wrappers share one workspace, taken at build.
 <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> selects a kernel generation: <code class="docutils literal notranslate"><span class="pre">&quot;auto&quot;</span></code>, <code class="docutils literal notranslate"><span class="pre">&quot;fa2&quot;</span></code> or
 <code class="docutils literal notranslate"><span class="pre">&quot;fa3&quot;</span></code> when the FlashInfer backend is selected. <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code>
 (default <code class="docutils literal notranslate"><span class="pre">True</span></code>) runs one-token decode rows on FlashInfer’s tensor-core
 kernel; <code class="docutils literal notranslate"><span class="pre">False</span></code> picks the CUDA-core decode kernel, which can be faster for
 MHA and narrow GQA (few query heads per KV head). Measure before changing it:
-Whisper, Qwen3-ASR and Qwen3-TTS set <code class="docutils literal notranslate"><span class="pre">False</span></code> in <code class="docutils literal notranslate"><span class="pre">kernel_settings</span></code>. <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (default <code class="docutils literal notranslate"><span class="pre">False</span></code>) runs
+Whisper, Qwen3-ASR and Qwen3-TTS set <code class="docutils literal notranslate"><span class="pre">False</span></code> in <code class="docutils literal notranslate"><span class="pre">kernel_settings</span></code>. On AMD GPUs the
+platform decides it from the GQA group instead (<code class="docutils literal notranslate"><span class="pre">flashinfer_kwargs</span></code>). <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (default <code class="docutils literal notranslate"><span class="pre">False</span></code>) runs
 captured one-token decode rows on FlashInfer’s trtllm-gen fmha kernel on Blackwell,
 with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
 the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
@@ -1819,8 +1831,9 @@ prefix caching cover them, and selection gets fixed-shape buffers so decode capt
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec(config=CrossAttentionConfig(...))</span></code></p></td>
 <td><p>Attention over a paged context that is written once and never extended.
-<code class="docutils literal notranslate"><span class="pre">backend</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">AttnBackend.AUTO</span></code>. Only FlashInfer is implemented.
-A step whose rows each query one token runs FlashInfer’s decode kernel, and
+<code class="docutils literal notranslate"><span class="pre">backend</span></code> defaults to <code class="docutils literal notranslate"><span class="pre">AttnBackend.AUTO</span></code>, resolved as for
+<code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code>. FlashInfer and AITER are implemented. On FlashInfer, a step
+whose rows each query one token runs the decode kernel, and
 <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> picks its variant as for <code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code>.
 See <a class="reference internal" href="#cross-attention-encoder-decoder-models">Cross-attention (encoder-decoder models)</a>.</p></td>
 </tr>
@@ -1829,9 +1842,9 @@ See <a class="reference internal" href="#cross-attention-encoder-decoder-models"
 forward. Nothing is paged, and nothing carries to the next step.
 <code class="docutils literal notranslate"><span class="pre">RaggedAttentionConfig</span></code> holds <code class="docutils literal notranslate"><span class="pre">num_qo_heads</span></code>, <code class="docutils literal notranslate"><span class="pre">num_kv_heads</span></code> and
 <code class="docutils literal notranslate"><span class="pre">head_dim</span></code> (all pre-sharding, as in <code class="docutils literal notranslate"><span class="pre">KVConfig</span></code>), an <code class="docutils literal notranslate"><span class="pre">sm_scale</span></code> that
-defaults to <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code>, <code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.AUTO</span></code>, the
-default, <code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.FLASHINFER</span></code>, <code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.DENSE</span></code>, or
-<code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.CUDNN</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>, the
+defaults to <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code>, <code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.AUTO</span></code> by
+default, which is FlashInfer on NVIDIA and AITER’s varlen flash attention on
+AMD GPUs, or <code class="docutils literal notranslate"><span class="pre">FLASHINFER</span></code> / <code class="docutils literal notranslate"><span class="pre">AITER</span></code> / <code class="docutils literal notranslate"><span class="pre">DENSE</span></code> / <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>, the
 two CUDA-graph ceilings <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code> (<code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>
 for a <code class="docutils literal notranslate"><span class="pre">one_row_per_step</span></code> region) and
 <code class="docutils literal notranslate"><span class="pre">max_tokens_per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">compile_op</span></code> and <code class="docutils literal notranslate"><span class="pre">workspace_mb</span></code>. <code class="docutils literal notranslate"><span class="pre">CUDNN</span></code> runs torch’s
@@ -1886,7 +1899,10 @@ a cos/sin table built once (GLM-5.2 uses float32); <code class="docutils literal
 kernel that rotates inside a larger fusion, and <code class="docutils literal notranslate"><span class="pre">interleave</span></code> says which pairs that
 kernel must turn. A model with learned position
 embeddings also declares this spec, because it needs the position counter. Such a
-model never applies RoPE.
+model never applies RoPE. It sets <code class="docutils literal notranslate"><span class="pre">rotates=False</span></code>, as does a model that applies its
+own RoPE from the positions (an MRoPE), so on AMD GPUs the manager builds no cos/sin
+cache it would never read; the State Contract sets it for <code class="docutils literal notranslate"><span class="pre">Positions()</span></code> without a
+<code class="docutils literal notranslate"><span class="pre">Rope</span></code>.
 <code class="docutils literal notranslate"><span class="pre">longrope=LongRoPE.from_hf(config)</span></code> (Phi-3, Phi-4-mini) builds a short and a long
 table, each with its per-dimension factors and attention scale (<code class="docutils literal notranslate"><span class="pre">LongRopeManager</span></code>).
 A request whose <code class="docutils literal notranslate"><span class="pre">MAX_POSITION_KWARG</span></code> (set by <code class="docutils literal notranslate"><span class="pre">process_prompt</span></code>; the data worker
@@ -2144,7 +2160,11 @@ An eager layout of unequal
 segments runs FlashInfer. It is self-attention only. A config that names <code class="docutils literal notranslate"><span class="pre">backend:</span> <span class="pre">cudnn</span></code>
 fails at build where cuDNN can’t run it: on a cross-attention or block-causal resource, under
 GQA, in a dtype other than bf16 / fp16, or at a head dim FlashInfer pads. Where no table has the
-geometry, <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> is FlashInfer with its own <code class="docutils literal notranslate"><span class="pre">auto</span></code> choice. <code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.DENSE</span></code> plans the same layouts into static
+geometry, <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> is FlashInfer with its own <code class="docutils literal notranslate"><span class="pre">auto</span></code> choice. On ROCm <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> is <code class="docutils literal notranslate"><span class="pre">AITER</span></code>
+instead (AITER’s varlen flash attention, or FlashInfer if AITER is missing, and always FlashInfer
+for block-causal attention), and reads no table. Key-prefix attention, and a node whose steps
+split over SP ranks, which the AITER managers don’t take, get <code class="docutils literal notranslate"><span class="pre">DENSE</span></code> there: the same AITER
+kernel through the dense managers. <code class="docutils literal notranslate"><span class="pre">RaggedAttnBackend.DENSE</span></code> plans the same layouts into static
 <code class="docutils literal notranslate"><span class="pre">cu_seqlens</span></code> buffers and runs FA3 <code class="docutils literal notranslate"><span class="pre">flash_attn_varlen</span></code> (AITER on ROCm) instead, with
 no page scatter. If that kernel is not importable, or the spec is a
 <code class="docutils literal notranslate"><span class="pre">RaggedBlockCausalAttentionSpec</span></code> (whose overlapping prefixes varlen cannot express),
@@ -3832,16 +3852,16 @@ each batched capture)</p></td>
 slot for a request is refused at startup.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">flex</span></code> / <code class="docutils literal notranslate"><span class="pre">xpu_paged</span></code>),
-<code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code>
-(<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">flex</span></code> /
+<code class="docutils literal notranslate"><span class="pre">xpu_paged</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>),
+<code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
+<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
 (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RaggedAttentionSpec</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">cudnn</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
+<td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">cudnn</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
 (unset by default: a self-attention reads the <code class="docutils literal notranslate"><span class="pre">ragged_attention</span></code> kernel table; any name,
 <code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code> / <code class="docutils literal notranslate"><span class="pre">cudnn</span></code> / <code class="docutils literal notranslate"><span class="pre">cutlass</span></code>, runs that FlashInfer backend and no
 table), <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>,

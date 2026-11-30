@@ -39,6 +39,7 @@
    device
    exitcode
    fast_tokenize
+   flashinfer_rocm
    fp8_block
    fused_moe
    gc_freeze

@@ -28,4 +28,5 @@ mstar.engine.resources.rms\_norm
    :recursive:
 
    rms_norm
+   rocm
 

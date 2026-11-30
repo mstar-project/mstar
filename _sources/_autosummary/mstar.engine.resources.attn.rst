@@ -27,6 +27,7 @@ mstar.engine.resources.attn
    :toctree:
    :recursive:
 
+   aiter
    base
    block_causal
    config

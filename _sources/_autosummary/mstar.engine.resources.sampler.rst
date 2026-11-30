@@ -31,5 +31,6 @@ mstar.engine.resources.sampler
    fused_draw
    resident
    resource
+   rocm
    utils
 

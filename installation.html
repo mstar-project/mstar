@@ -474,6 +474,7 @@
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.device.html">mstar.utils.device</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.exitcode.html">mstar.utils.exitcode</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.fast_tokenize.html">mstar.utils.fast_tokenize</a></li>
+<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.flashinfer_rocm.html">mstar.utils.flashinfer_rocm</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.fp8_block.html">mstar.utils.fp8_block</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.gc_freeze.html">mstar.utils.gc_freeze</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.utils.generation_kwargs.html">mstar.utils.generation_kwargs</a></li>
@@ -737,8 +738,10 @@
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#install-from-pypi">Install from PyPI</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#install-from-source">Install from source</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#using-docker-image-on-intel-gpu">Using Docker image on Intel GPU</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-on-amd-gpus-rocm">Attention on AMD GPUs (ROCm)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optional-dependencies">Optional dependencies</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gpu-libraries">GPU libraries</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#amd-gpus-rocm-amd-flashinfer">AMD GPUs (ROCm): amd-flashinfer</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#omnivoice-omnivoice">omnivoice (OmniVoice)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen-tts-qwen3-tts">qwen-tts (Qwen3-TTS)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flash-attn-lingbot-world">flash-attn (LingBot-World)</a><ul class="pst-show_toc_level nav section-nav flex-column">
@@ -862,6 +865,20 @@ one for the encoders and decoder, and two for the LLM.</p>
 mstar<span class="w"> </span>serve<span class="w"> </span>bagel<span class="w"> </span>--config<span class="w"> </span>configs/bagel_xpu_tp2.yaml
 </pre></div>
 </div>
+</section>
+<section id="attention-on-amd-gpus-rocm">
+<h2>Attention on AMD GPUs (ROCm)<a class="headerlink" href="#attention-on-amd-gpus-rocm" title="Link to this heading">#</a></h2>
+<p>On a ROCm build of PyTorch, attention runs on AMD’s libraries, which are not mstar
+dependencies. Install <code class="docutils literal notranslate"><span class="pre">amd-aiter</span></code> (AITER) for the default paged, cross and ragged
+attention, and <code class="docutils literal notranslate"><span class="pre">amd-flashinfer</span></code> (AMD’s FlashInfer build) for what AITER’s kernels do
+not cover. <code class="docutils literal notranslate"><span class="pre">AUTO</span></code> builds AMD’s FlashInfer at a power-of-two page size up to 64, and for an
+attention with a sliding window (declared, or kept by its cache), an <code class="docutils literal notranslate"><span class="pre">sm_scale</span></code>, a
+<code class="docutils literal notranslate"><span class="pre">context_parallel</span></code> cache or a node whose steps split over SP ranks; for these the server
+stops at startup with an error naming <code class="docutils literal notranslate"><span class="pre">amd-flashinfer</span></code> when it is missing. Two cases need
+it only once they run, so a missing build stops them at capture warmup if their walk is
+captured, and otherwise at the first request that reaches them: a non-causal step with
+several queries per row (a DiT denoise, a prefix-LM prompt), which AITER’s paged attention
+hands to AMD’s FlashInfer build, and block-causal ragged attention.</p>
 </section>
 <section id="optional-dependencies">
 <h2>Optional dependencies<a class="headerlink" href="#optional-dependencies" title="Link to this heading">#</a></h2>
@@ -1055,6 +1072,28 @@ it needs). The extras install Mooncake’s CUDA 12 wheel; next to a CUDA 13 torc
 <p>Apart from <code class="docutils literal notranslate"><span class="pre">flash-attn</span></code> and <code class="docutils literal notranslate"><span class="pre">flash-attn-4</span></code>, these are installed by the extras above. Your
 installed <code class="docutils literal notranslate"><span class="pre">torch</span></code> must match your system CUDA toolkit — <code class="docutils literal notranslate"><span class="pre">--torch-backend=auto</span></code> handles
 that for you (next section).</p>
+</section>
+<section id="amd-gpus-rocm-amd-flashinfer">
+<span id="rocm-flashinfer"></span><h2>AMD GPUs (ROCm): amd-flashinfer<a class="headerlink" href="#amd-gpus-rocm-amd-flashinfer" title="Link to this heading">#</a></h2>
+<p>On AMD GPUs M* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on
+<code class="docutils literal notranslate"><span class="pre">amd-flashinfer</span></code>, AMD’s FlashInfer fork, so every autoregressive model needs it there. It
+installs as the same <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> package as <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>, which several extras pin
+(<code class="docutils literal notranslate"><span class="pre">bagel</span></code> and others at 0.7.2), so it goes in place of <code class="docutils literal notranslate"><span class="pre">flashinfer-python</span></code>: install the
+extras with that one left out (a uv overrides file whose never-true marker drops it from the
+resolution), or the extras replace the fork. The fork is Python plus HIP sources and compiles
+nothing at install time:</p>
+<div class="highlight-bash notranslate"><div class="highlight"><pre><span></span><span class="nb">echo</span><span class="w"> </span><span class="s1">'flashinfer-python; sys_platform == "never"'</span><span class="w"> </span>&gt;<span class="w"> </span>rocm-overrides.txt
+<span class="c1"># &lt;extras&gt;: the extras of the models you serve</span>
+uv<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>--overrides<span class="w"> </span>rocm-overrides.txt<span class="w"> </span>-e<span class="w"> </span><span class="s2">".[&lt;extras&gt;]"</span>
+git<span class="w"> </span>clone<span class="w"> </span>--branch<span class="w"> </span><span class="s2">"v0.6.18+amd.2"</span><span class="w"> </span>https://github.com/ROCm/flashinfer.git<span class="w"> </span>amd-flashinfer
+<span class="c1"># the version override skips a slow walk over every git tag</span>
+<span class="nv">SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER</span><span class="o">=</span><span class="m">0</span>.6.18+amd.2<span class="w"> </span>uv<span class="w"> </span>pip<span class="w"> </span>install<span class="w"> </span>./amd-flashinfer
+python<span class="w"> </span>-c<span class="w"> </span><span class="s2">"import flashinfer.rocm"</span><span class="w">   </span><span class="c1"># only the fork has this module</span>
+</pre></div>
+</div>
+<p>Its kernels compile with <code class="docutils literal notranslate"><span class="pre">hipcc</span></code> on first use, into <code class="docutils literal notranslate"><span class="pre">~/.cache/flashinfer</span></code>
+(<code class="docutils literal notranslate"><span class="pre">FLASHINFER_WORKSPACE_BASE</span></code> moves it). The fork supports <code class="docutils literal notranslate"><span class="pre">gfx942</span></code> and <code class="docutils literal notranslate"><span class="pre">gfx950</span></code> GPUs
+only.</p>
 </section>
 <section id="omnivoice-omnivoice">
 <h2>omnivoice (OmniVoice)<a class="headerlink" href="#omnivoice-omnivoice" title="Link to this heading">#</a></h2>
@@ -1450,8 +1489,10 @@ Repeat the swap afterwards.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#install-from-pypi">Install from PyPI</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#install-from-source">Install from source</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#using-docker-image-on-intel-gpu">Using Docker image on Intel GPU</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#attention-on-amd-gpus-rocm">Attention on AMD GPUs (ROCm)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#optional-dependencies">Optional dependencies</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#gpu-libraries">GPU libraries</a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#amd-gpus-rocm-amd-flashinfer">AMD GPUs (ROCm): amd-flashinfer</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#omnivoice-omnivoice">omnivoice (OmniVoice)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#qwen-tts-qwen3-tts">qwen-tts (Qwen3-TTS)</a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#flash-attn-lingbot-world">flash-attn (LingBot-World)</a><ul class="pst-show_toc_level nav section-nav flex-column">

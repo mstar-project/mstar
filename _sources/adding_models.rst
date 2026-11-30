@@ -989,24 +989,35 @@ The spec types are:
    * - ``AttentionSpec(config=AttentionConfig(kv_cache=...))``
      - Self-attention planned over the named cache. ``backend`` selects
        ``AttnBackend.AUTO`` (the default, which lets the engine pick the platform's
-       paged backend, FlashInfer for now), ``AttnBackend.FLASHINFER``,
+       paged backend), ``AttnBackend.FLASHINFER``, ``AttnBackend.AITER``,
        ``AttnBackend.DENSE``, ``AttnBackend.FLEX`` or ``AttnBackend.FLASHINFER_MLA``.
-       Leave it at ``AUTO`` unless the model needs a specific kernel. FlashInfer, dense
-       and MLA attention require a ``PagedKVConfig``; FlexAttention requires a
-       ``RingKVConfig``. ``DENSE`` runs one varlen pass over each stream's frozen
-       prefix (gathered from the pages once) and the step's fresh K/V, eager only:
-       FA3 (AITER on ROCm), or FlashInfer's ragged prefill where FA3 has no kernel for
-       the GPU, the same choice the ragged resources make (``dense_or_flashinfer``), with
-       ``flashinfer_backend`` picking its kernel. The engine plans and runs a tiny layout on
-       that kernel when it builds the resource, so a backend the GPU or FlashInfer build
-       cannot run stops the server with a ``ValueError`` naming it. Its wrappers share one
-       workspace, taken at build.
+       Leave it at ``AUTO`` unless the model needs a specific kernel. ``AUTO`` is
+       FlashInfer on NVIDIA. On AMD GPUs it is AITER's unified attention, except at
+       power-of-two page sizes up to 64, where that kernel reads the tail of a page
+       unmasked and ``AUTO`` picks AMD's FlashInfer build, which then has to be
+       installed (startup names it, or ``page_size: 128``). A
+       ``sliding_window``, or a cache that keeps one, makes ``AUTO`` FlashInfer there too,
+       since AITER reads no windowed pool, and so do an ``sm_scale``, a ``context_parallel``
+       pool and a node whose steps split over SP ranks, which AITER's manager doesn't take.
+       FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
+       a non-causal step with more than one query per row runs on AMD's FlashInfer
+       build, which then has to be installed (checked when the first such step is planned,
+       not at startup). FlashInfer, AITER, dense and MLA attention
+       require a ``PagedKVConfig``, and FlexAttention requires a ``RingKVConfig``.
+       ``DENSE`` runs one varlen pass over each stream's frozen prefix (gathered from the
+       pages once) and the step's fresh K/V, eager only: FA3 (AITER on ROCm), or
+       FlashInfer's ragged prefill where FA3 has no kernel for the GPU, the same choice the
+       ragged resources make (``dense_or_flashinfer``), with ``flashinfer_backend`` picking
+       its kernel. The engine plans and runs a tiny layout on that kernel when it builds the
+       resource, so a backend the GPU or FlashInfer build cannot run stops the server with a
+       ``ValueError`` naming it. Its wrappers share one workspace, taken at build.
        ``flashinfer_backend`` selects a kernel generation: ``"auto"``, ``"fa2"`` or
        ``"fa3"`` when the FlashInfer backend is selected. ``decode_tensor_cores``
        (default ``True``) runs one-token decode rows on FlashInfer's tensor-core
        kernel; ``False`` picks the CUDA-core decode kernel, which can be faster for
        MHA and narrow GQA (few query heads per KV head). Measure before changing it:
-       Whisper, Qwen3-ASR and Qwen3-TTS set ``False`` in ``kernel_settings``. ``decode_fmha`` (default ``False``) runs
+       Whisper, Qwen3-ASR and Qwen3-TTS set ``False`` in ``kernel_settings``. On AMD GPUs the
+       platform decides it from the GQA group instead (``flashinfer_kwargs``). ``decode_fmha`` (default ``False``) runs
        captured one-token decode rows on FlashInfer's trtllm-gen fmha kernel on Blackwell,
        with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
        the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
@@ -1067,8 +1078,9 @@ The spec types are:
        prefix caching cover them, and selection gets fixed-shape buffers so decode captures.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
-       ``backend`` defaults to ``AttnBackend.AUTO``. Only FlashInfer is implemented.
-       A step whose rows each query one token runs FlashInfer's decode kernel, and
+       ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for
+       ``AttentionSpec``. FlashInfer and AITER are implemented. On FlashInfer, a step
+       whose rows each query one token runs the decode kernel, and
        ``decode_tensor_cores`` picks its variant as for ``AttentionConfig``.
        See `Cross-attention (encoder-decoder models)`_.
    * - ``RaggedAttentionSpec(config=RaggedAttentionConfig(...))``
@@ -1076,9 +1088,9 @@ The spec types are:
        forward. Nothing is paged, and nothing carries to the next step.
        ``RaggedAttentionConfig`` holds ``num_qo_heads``, ``num_kv_heads`` and
        ``head_dim`` (all pre-sharding, as in ``KVConfig``), an ``sm_scale`` that
-       defaults to ``head_dim ** -0.5``, ``backend`` (``RaggedAttnBackend.AUTO``, the
-       default, ``RaggedAttnBackend.FLASHINFER``, ``RaggedAttnBackend.DENSE``, or
-       ``RaggedAttnBackend.CUDNN``), ``flashinfer_backend``, the
+       defaults to ``head_dim ** -0.5``, ``backend`` (``RaggedAttnBackend.AUTO`` by
+       default, which is FlashInfer on NVIDIA and AITER's varlen flash attention on
+       AMD GPUs, or ``FLASHINFER`` / ``AITER`` / ``DENSE`` / ``CUDNN``), ``flashinfer_backend``, the
        two CUDA-graph ceilings ``max_segments_per_request`` (``max_segments_per_step``
        for a ``one_row_per_step`` region) and
        ``max_tokens_per_request``, ``compile_op`` and ``workspace_mb``. ``CUDNN`` runs torch's
@@ -1128,7 +1140,10 @@ The spec types are:
        kernel that rotates inside a larger fusion, and ``interleave`` says which pairs that
        kernel must turn. A model with learned position
        embeddings also declares this spec, because it needs the position counter. Such a
-       model never applies RoPE.
+       model never applies RoPE. It sets ``rotates=False``, as does a model that applies its
+       own RoPE from the positions (an MRoPE), so on AMD GPUs the manager builds no cos/sin
+       cache it would never read; the State Contract sets it for ``Positions()`` without a
+       ``Rope``.
        ``longrope=LongRoPE.from_hf(config)`` (Phi-3, Phi-4-mini) builds a short and a long
        table, each with its per-dimension factors and attention scale (``LongRopeManager``).
        A request whose ``MAX_POSITION_KWARG`` (set by ``process_prompt``; the data worker
@@ -1384,7 +1399,11 @@ An eager layout of unequal
 segments runs FlashInfer. It is self-attention only. A config that names ``backend: cudnn``
 fails at build where cuDNN can't run it: on a cross-attention or block-causal resource, under
 GQA, in a dtype other than bf16 / fp16, or at a head dim FlashInfer pads. Where no table has the
-geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
+geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. On ROCm ``AUTO`` is ``AITER``
+instead (AITER's varlen flash attention, or FlashInfer if AITER is missing, and always FlashInfer
+for block-causal attention), and reads no table. Key-prefix attention, and a node whose steps
+split over SP ranks, which the AITER managers don't take, get ``DENSE`` there: the same AITER
+kernel through the dense managers. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
 ``cu_seqlens`` buffers and runs FA3 ``flash_attn_varlen`` (AITER on ROCm) instead, with
 no page scatter. If that kernel is not importable, or the spec is a
 ``RaggedBlockCausalAttentionSpec`` (whose overlapping prefixes varlen cannot express),
@@ -3183,14 +3202,14 @@ that a misspelled setting is never silently ignored:
        ``max_slots`` counts the sink unless ``disable_sink_slot``; a value that leaves no
        slot for a request is refused at startup.
    * - ``AttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer`` / ``dense`` / ``flex`` / ``xpu_paged``),
-       ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores``
-       (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``)
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``flex`` /
+       ``xpu_paged``), ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``),
+       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``)
    * - ``CrossAttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer``), ``flashinfer_backend``
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``), ``flashinfer_backend``
        (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``)
    * - ``RaggedAttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer`` / ``dense`` / ``cudnn``), ``flashinfer_backend``
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``cudnn``), ``flashinfer_backend``
        (unset by default: a self-attention reads the ``ragged_attention`` kernel table; any name,
        ``auto`` / ``fa2`` / ``fa3`` / ``cudnn`` / ``cutlass``, runs that FlashInfer backend and no
        table), ``max_segments_per_request``,

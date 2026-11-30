@@ -474,6 +474,7 @@
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.device.html">mstar.utils.device</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.exitcode.html">mstar.utils.exitcode</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.fast_tokenize.html">mstar.utils.fast_tokenize</a></li>
+<li class="toctree-l3"><a class="reference internal" href="mstar.utils.flashinfer_rocm.html">mstar.utils.flashinfer_rocm</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.fp8_block.html">mstar.utils.fp8_block</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.gc_freeze.html">mstar.utils.gc_freeze</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.utils.generation_kwargs.html">mstar.utils.generation_kwargs</a></li>
@@ -766,6 +767,7 @@
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend"><code class="docutils literal notranslate"><span class="pre">AttnBackend</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.AITER"><code class="docutils literal notranslate"><span class="pre">AttnBackend.AITER</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.AUTO"><code class="docutils literal notranslate"><span class="pre">AttnBackend.AUTO</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.DENSE"><code class="docutils literal notranslate"><span class="pre">AttnBackend.DENSE</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.FLASHINFER"><code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER</span></code></a></li>
@@ -1116,6 +1118,11 @@ collective (<cite>PagedKVConfig.placed_groups</cite>). From raw fields.</p>
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.attn.config.</span></span><span class="sig-name descname"><span class="pre">AttnBackend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="o"><span class="pre">*</span></span><span class="n"><span class="pre">values</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/attn/config.html#AttnBackend"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.attn.config.AttnBackend" title="Link to this definition">#</a></dt>
 <dd><p>Bases: <a class="reference external" href="https://docs.python.org/3.12/library/enum.html#enum.Enum" title="(in Python v3.12)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Enum</span></code></a></p>
 <dl class="py attribute">
+<dt class="sig sig-object py" id="mstar.engine.resources.attn.config.AttnBackend.AITER">
+<span class="sig-name descname"><span class="pre">AITER</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">'aiter'</span></span><a class="headerlink" href="#mstar.engine.resources.attn.config.AttnBackend.AITER" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.engine.resources.attn.config.AttnBackend.AUTO">
 <span class="sig-name descname"><span class="pre">AUTO</span></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">'auto'</span></span><a class="headerlink" href="#mstar.engine.resources.attn.config.AttnBackend.AUTO" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
@@ -1422,6 +1429,7 @@ the step’s queries would attend to the tokens it appends as well.</p>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend"><code class="docutils literal notranslate"><span class="pre">AttnBackend</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.AITER"><code class="docutils literal notranslate"><span class="pre">AttnBackend.AITER</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.AUTO"><code class="docutils literal notranslate"><span class="pre">AttnBackend.AUTO</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.DENSE"><code class="docutils literal notranslate"><span class="pre">AttnBackend.DENSE</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.attn.config.AttnBackend.FLASHINFER"><code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER</span></code></a></li>
