@@ -130,7 +130,8 @@ def _reference_specs(model: NemotronDuplexModel) -> list:
             max_seq_len=eartts.sliding_window + 512, num_qo_heads=eartts.num_attention_heads, max_num_pages=1025)),
         AttentionSpec(resource_key=TALKER_ATTN, nodes={"eartts_talker"}, config=AttentionConfig(kv_cache=TALKER_KV)),
         PositionSpec(resource_key=TALKER_POS, nodes={"eartts_talker"}, config=PositionConfig(
-            kv_cache=TALKER_KV, rotary_dim=eartts.head_dim, interleave=False, rope_theta=eartts.rope_theta_local)),
+            kv_cache=TALKER_KV, rotary_dim=eartts.head_dim, interleave=False, rope_theta=eartts.rope_theta_local,
+            rotates=False)),
         slots(CODEC_STATE, "eartts_talker", 1, codec_blocks),
         # Named: the talker kept each call's previous codes in request state. They are a Value now.
         slots(TALKER_PREV, "eartts_talker", 1,

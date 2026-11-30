@@ -191,7 +191,8 @@ def _voxcpm2_reference(model) -> list:
     return [
         KVSpec(resource_key=BASE_KV, nodes=nodes, config=kv(model.config.lm)),
         AttentionSpec(resource_key=BASE_ATTN, nodes=nodes, config=AttentionConfig(kv_cache=BASE_KV)),
-        PositionSpec(resource_key=BASE_POS, nodes=nodes, config=PositionConfig(kv_cache=BASE_KV)),
+        # positions only: the layers apply LongRoPE from the model's own table
+        PositionSpec(resource_key=BASE_POS, nodes=nodes, config=PositionConfig(kv_cache=BASE_KV, rotates=False)),
         KVSpec(resource_key=RES_KV, nodes=nodes, config=kv(model.config.residual)),
         AttentionSpec(resource_key=RES_ATTN, nodes=nodes, config=AttentionConfig(kv_cache=RES_KV)),
     ]

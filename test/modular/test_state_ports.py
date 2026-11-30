@@ -165,7 +165,8 @@ def _qwen3_5_reference(config, encoders=()) -> list:
             resource_key=ATTN, nodes={"LLM"},
             config=AttentionConfig(kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,), decode_fmha=True),
         ),
-        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE)),
+        # The layers apply their own MRoPE, so nothing rotates through the position resource.
+        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),
         RecurrentStateSpec(
             resource_key=GDN_STATE, nodes={"LLM"},
             config=RecurrentStateConfig(
