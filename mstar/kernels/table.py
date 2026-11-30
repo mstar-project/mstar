@@ -22,10 +22,13 @@ One JSON file per (op, device) holds the tuned shapes of that op on that device:
       ]
     }
 
-A file is named for what it applies to: one GPU model (its ``torch.cuda.get_device_name``, see
+A file is named for what it applies to: one GPU model (the name :func:`device_key` gives it, see
 :func:`file_stem`), or one architecture (``sm_90``, ``gfx942``) for configs that hold on every
-GPU of it. A lookup searches each directory of :func:`table_dirs` in order, the GPU's file before
-its architecture's, and takes the first entry for its dtype and shape.
+GPU of it. On CUDA that name is ``torch.cuda.get_device_name``. On ROCm it can differ from it: a
+virtual function's " VF" is dropped, libdrm's fallback "AMD Radeon Graphics" becomes the GPU's own
+name (from its PCI id, for the GPUs a table is tuned for), and "Mi325X" is spelled "MI325X".
+A lookup searches each directory of :func:`table_dirs` in order, the GPU's file before its
+architecture's, and takes the first entry for its dtype and shape.
 
 Each row names an implementation of the op and, optionally, its config; what a config holds is the
 implementation's business. Rows are keyed by the op's bucket (a token count): a row takes the
