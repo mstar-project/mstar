@@ -31,6 +31,7 @@ def sampling_from_probs(name: str) -> Callable:
     if "seed" not in params or "offset" not in params:
         raise RuntimeError(
             f"flashinfer.sampling.{name} in this amd-flashinfer build takes no "
-            "seed/offset tensors, which captured sampling needs (0.6.18+amd.1 has them)"
+            "seed/offset tensors, which captured sampling needs (0.6.18+amd.1 and later have "
+            "them; the install guides pin 0.6.18+amd.2)"
         )
     return sampling_op(name)
