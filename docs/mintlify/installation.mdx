@@ -158,13 +158,15 @@ Apart from `flash-attn` and `flash-attn-4`, these are installed by the extras ab
 
 ## AMD GPUs (ROCm): amd-flashinfer {#rocm-flashinfer}
 
-On AMD GPUs M\* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on `amd-flashinfer`, AMD's FlashInfer fork, so every autoregressive model needs it there. It installs as the same `flashinfer` package as `flashinfer-python`, which several extras pin (`bagel` and others at 0.7.2), so it goes in place of `flashinfer-python`: leave that one out when installing the extras (a uv overrides file with `flashinfer-python; sys_platform == "never"`, passed as `--overrides`), or the extras replace the fork. It is Python plus HIP sources and compiles nothing at install time:
+On AMD GPUs M\* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on `amd-flashinfer`, AMD's FlashInfer fork, so every autoregressive model needs it there. It installs as the same `flashinfer` package as `flashinfer-python`, which several extras pin (`bagel` and others at 0.7.2), so it goes in place of `flashinfer-python`: install the extras with that one left out (a uv overrides file whose never-true marker drops it from the resolution), or the extras replace the fork. The fork is Python plus HIP sources and compiles nothing at install time:
 
 ```bash
+echo 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
+# <extras>: the extras of the models you serve
+uv pip install --overrides rocm-overrides.txt -e ".[<extras>]"
 git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
 # the version override skips a slow walk over every git tag
-SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 \
-    uv pip install --overrides rocm-overrides.txt ./amd-flashinfer
+SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
 python -c "import flashinfer.rocm"   # only the fork has this module
 ```
 
