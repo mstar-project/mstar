@@ -275,7 +275,10 @@ def _serve(args: argparse.Namespace) -> None:
     from mstar.platforms import apply_visible_devices
 
     config = _resolve_config(args.model, args.config)
-    apply_visible_devices(args.gpus)
+    try:
+        apply_visible_devices(args.gpus)
+    except ValueError as e:  # the env picks GPUs inconsistently (ROCm)
+        raise SystemExit(f"mstar: {e}") from None
     if args.compile_level is not None:
         os.environ["MSTAR_COMPILE_LEVEL"] = str(args.compile_level)
 
