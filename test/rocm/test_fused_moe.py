@@ -4,7 +4,8 @@ Covers the hipified align op (vs the torch version), and the Triton fused
 MoE with default tiles and with every tuned config shipped for this GPU,
 each vs an fp32 torch MoE at Qwen3-Omni's expert sizes (E=128, Thinker
 hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6). Eager and
-graph replay.
+graph replay. The table checks fail on an AMD GPU other than the MI300X
+and the MI325X, the two Qwen3-Omni's tables ship for.
 
     pytest test/rocm/test_fused_moe.py
 """
@@ -178,25 +179,44 @@ def _shipped_tables():
     return out
 
 
+TABLE_GPUS = ("AMD Instinct MI300X", "AMD Instinct MI325X")  # the AMD GPUs Qwen3-Omni's tables ship for
+
+
+def _this_gpu() -> str:
+    """This GPU as torch names it, and its PCI device id, which device_key falls back on."""
+    from mstar.kernels import table
+
+    pci = table._amd_pci_device_id(None)
+    pci_id = "unreadable" if pci is None else f"{pci:#06x}"
+    return f"torch calls it {torch.cuda.get_device_name()!r}, PCI device id {pci_id}"
+
+
 def test_qwen3_omni_tables_load_here():
-    """By the name the loader keys tables on, which drops a virtual function's " VF"."""
+    """By the name the loader keys tables on, which drops a virtual function's " VF" and names a
+    GPU that libdrm can't by its PCI id. The tables ship for the MI300X and the MI325X only, so on
+    another AMD GPU this fails rather than skips: a mis-named MI300X or MI325X looks the same."""
     from mstar.kernels import table
 
     name = table.device_key().name
-    if name not in ("AMD Instinct MI300X", "AMD Instinct MI325X"):
-        pytest.skip(f"no Qwen3-Omni tables ship for {torch.cuda.get_device_name()}")
+    assert name in TABLE_GPUS, (
+        f"device_key names this GPU {name!r} ({_this_gpu()}), and Qwen3-Omni's moe_gemm tables ship "
+        f"only for {' and '.join(TABLE_GPUS)}: either device_key mis-named one of them, or this GPU has none"
+    )
     for dims in (THINKER, TALKER):
-        assert _table_entry(dims) is not None, (name, dims)
+        assert _table_entry(dims) is not None, f"no {name} table entry at E, inter, hidden, top_k = {dims}"
 
 
 def test_every_shipped_config_matches_reference(monkeypatch):
     """A tuned entry with a bad compiler-option combination compiles and runs
-    but computes garbage (kpack=2 with 16-wide K tiles did on gfx942)."""
+    but computes garbage (kpack=2 with 16-wide K tiles did on gfx942). With no
+    table loaded there is nothing to check, so that fails too."""
     from mstar.utils.fused_moe import runner
 
     entries = _shipped_tables()
-    if not entries:
-        pytest.skip(f"no tuned table for {torch.cuda.get_device_name()}")
+    assert entries, (
+        f"no moe_gemm table entry at Qwen3-Omni's sizes loads for this GPU ({_this_gpu()}); "
+        f"they ship for {' and '.join(TABLE_GPUS)}"
+    )
     for dims, m, cfg in entries:
         x, w1, w2, weights, ids = _inputs(dims, m)
         monkeypatch.setattr(runner, "get_config", lambda *, cfg=cfg, **_: cfg)
