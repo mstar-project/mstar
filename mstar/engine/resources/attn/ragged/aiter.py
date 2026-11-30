@@ -4,7 +4,8 @@ The ROCm counterpart of ``ragged.flashinfer``. Each layer is one
 ``aiter.flash_attn_varlen_func`` over the packed q/k/v, with the segment layout
 as cumulative lengths (separate ones for the query and key sides of a cross
 pair). CK takes any head dim that is a multiple of 8 up to 256, so nothing is
-zero-padded to FlashInfer's 64/128/256.
+zero-padded to FlashInfer's 64/128/256. AITER pads another head dim up to one
+itself and returns a slice of its padded output.
 
 A captured step stages its lengths into static buffers per (bucket, slot,
 label), padded to the bucket's segment count with empty segments. The kernel
@@ -286,6 +287,11 @@ class _AiterRaggedBase:
         # the kernel returns (out, lse) when asked for the log-sum-exp; plain out otherwise
         out = out[0] if isinstance(out, tuple) else out
         if plan.captured:
+            # the zeroing goes by flat offset, and at a head dim that isn't a multiple of 8
+            # the kernel's output is a slice of its padded one: copied whole there, and at
+            # any other head dim, already contiguous, the graph records the zeroing alone
+            if not out.is_contiguous():
+                out = out.contiguous()
             # the padding entries of cu_seqlens_q hold the planned total, so this
             # reads it on the device, on every replay
             out = zero_unplanned_rows(out, plan.cu_seqlens_q)

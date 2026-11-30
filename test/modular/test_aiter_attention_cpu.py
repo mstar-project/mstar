@@ -499,7 +499,9 @@ def test_a_captured_ragged_run_keeps_every_layers_output(monkeypatch):
 
 
 def _zero_rows_from_total(out, qo_indptr):
-    """`zero_unplanned_rows` in torch: the Triton one needs a GPU."""
+    """`zero_unplanned_rows` in torch: the Triton one needs a GPU. It zeroes by flat
+    offset, so it takes a contiguous output only, as this one does."""
+    assert out.is_contiguous(), "the tail is zeroed by flat offset"
     out[int(qo_indptr[-1]):] = 0
     return out
 
@@ -533,6 +535,29 @@ def test_a_captured_ragged_runs_rows_past_its_plan_read_back_zero(monkeypatch, l
         assert not out[40:].any() and out[:40].isnan().all()
     else:
         assert zeroed == []
+
+
+def test_a_captured_ragged_run_at_a_head_dim_aiter_pads_zeroes_a_contiguous_output(monkeypatch):
+    """AITER's varlen pads a head dim that isn't a multiple of 8 and returns a slice of
+    its padded output, which the flat zeroing can't take; a captured step copies it whole
+    first, and keeps the kernel's values."""
+
+    def padding_varlen(q, k, v, *args, **kwargs):
+        # as `aiter.flash_attn_varlen_func`: up to a multiple of 8, then sliced back
+        d = q.shape[-1]
+        padded = torch.nn.functional.pad(q * 2, [0, -d % 8])
+        return padded[..., :d]
+
+    monkeypatch.setattr(rocm_ragged, "_varlen", lambda: padding_varlen)
+    monkeypatch.setattr(rocm_ragged, "zero_unplanned_rows", _zero_rows_from_total)
+    config = RaggedAttentionConfig(num_qo_heads=4, num_kv_heads=4, head_dim=36, max_segments_per_request=2)
+    m = AiterRaggedManager(device=CPU, dtype=torch.bfloat16, config=config, key="ragged")
+    step = AttentionStep(segments=(Segment("a", "img", 30),), causal=False)
+    m.plan(step, StepContext(request_ids=["a"], graph_walk="w", slot=0, capture=False, slot_lease=lease(1, 64)))
+    q = torch.randn(64, 4, 36, dtype=torch.bfloat16)
+    out = m.run(q, q, q, "img")
+    assert out.shape == q.shape and out.is_contiguous()
+    assert torch.equal(out[:30], q[:30] * 2) and not out[30:].any()
 
 
 def test_ragged_cross_pairs_plan_their_own_key_layout():

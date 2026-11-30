@@ -413,7 +413,8 @@ def test_ragged_parity(d, causal):
     assert nonfinite == 0 and err < 1, (err, nonfinite)
 
 
-@pytest.mark.parametrize("d", [72, 128])
+# 100 isn't a multiple of 8: AITER pads it and returns a slice, which the zeroing copies whole
+@pytest.mark.parametrize("d", [72, 100, 128])
 def test_ragged_captured_with_empty_padding_segments(d):
     from mstar.engine.resources.attn.ragged.aiter import AiterRaggedManager
 
