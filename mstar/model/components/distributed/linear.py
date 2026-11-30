@@ -6,6 +6,7 @@ from mstar.distributed.utils import divide, kv_head_replicas, split_tensor_along
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable, apply_lora
 from mstar.model.components.quant_linear import QuantCapability
+from mstar.model.components.skinny_linear import linear
 
 
 class _ColumnLora(LoraBound):
@@ -138,12 +139,10 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
         start = self._local_output_start
         if start:
             return torch.nn.functional.pad(
-                torch.nn.functional.linear(
-                    input_, self.weight[start:], None if bias is None else bias[start:],
-                ),
+                linear(input_, self.weight[start:], None if bias is None else bias[start:]),
                 (start, 0), value=float("-inf"),
             )
-        return torch.nn.functional.linear(input_, self.weight, bias)
+        return linear(input_, self.weight, bias)
 
     def _gather(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.gather_output and self.tp_size > 1:
@@ -509,7 +508,7 @@ class RowParallelLinear(nn.Module, LoraCapable):
         # Only fuse bias add into GEMM for rank 0 (this ensures that
         # bias will not get added more than once in TP>1 case)
         bias_ = None if (self.tp_rank > 0 or self.skip_bias_add) else self.bias
-        return input_parallel, torch.nn.functional.linear(input_parallel, self.weight, bias_)
+        return input_parallel, linear(input_parallel, self.weight, bias_)
 
     def _reduce(self, output_parallel: torch.Tensor) -> torch.Tensor:
         if self.reduce_results and self.tp_size > 1:
