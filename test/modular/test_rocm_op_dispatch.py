@@ -188,7 +188,7 @@ def test_nvidia_rope_is_flashinfers_kernel(stack, llama31):
 
 @pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
 @pytest.mark.parametrize("interleave", [False, True])
-def test_amd_rope_reads_the_cos_sin_cache(stack, platform, interleave):
+def test_rope_reads_the_cos_sin_cache(stack, platform, interleave):
     """AMD's fp32 cache and NVIDIA's rope_table_dtype table go to one body, which hands the
     cos/sin kernel q and k as 2-D rows, upstream's documented shape."""
     rec = stack(platform, rocm_fork=platform.is_rocm())
@@ -391,7 +391,7 @@ def test_amd_rope_cache_checks_the_calls_pairing(monkeypatch):
 
 
 @pytest.mark.parametrize("platform", [CudaPlatform(), RocmPlatform()], ids=repr)
-def test_amd_rope_off_the_cache_runs_flashinfers_on_the_fly_kernels(stack, platform):
+def test_rope_off_the_cache_runs_flashinfers_on_the_fly_kernels(stack, platform):
     """Only AMD GPUs send Llama 3.1 arguments at scale 1, where the blend is a no-op, to the plain
     kernel: NVIDIA keeps main's calls."""
     rec = stack(platform, rocm_fork=platform.is_rocm())
