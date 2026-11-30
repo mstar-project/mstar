@@ -307,6 +307,45 @@ def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_optio
         assert all(v["matrix_instr_nonkdim"] <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]) for v in variants)
 
 
+def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch):
+    """On AMD GPUs the plain tiles only seed the HIP-option sweep: a row's gate/up and its down
+    each carry options that were timed for that GEMM, even when a plain tile is the fastest
+    down. Otherwise the down would inherit the gate/up's options, which nobody timed for it.
+    The GPU work is faked on CPU: a plain tile times fastest, then the variant with each GEMM's
+    own waves_per_eu (2 for gate/up, 0 for down)."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from mstar import platforms
+
+    rocm = platforms.RocmPlatform()
+    monkeypatch.setattr(platforms, "resolve_platform", lambda *args, **kwargs: rocm)
+    launched, timed = [], {"up": [], "down": []}
+
+    def launch(*, C, config, mul_routed_weight, **kwargs):
+        C.zero_()
+        launched.append(("down" if mul_routed_weight else "up", dict(config)))
+
+    def time_graph(fn, replays=10):
+        fn()
+        gemm, cfg = launched[-1]
+        timed[gemm].append(cfg)
+        if "waves_per_eu" not in cfg:
+            return 1.0
+        return 2.0 if cfg["waves_per_eu"] == {"up": 2, "down": 0}[gemm] else 3.0
+
+    monkeypatch.setattr(moe_gemm, "invoke_fused_moe_kernel", launch)
+    monkeypatch.setattr(moe_gemm, "moe_align_block_size", lambda ids, bm, e: (ids, ids, ids))
+    monkeypatch.setattr(moe_gemm, "time_graph", time_graph)
+    sweep = moe_gemm.MoeGemmSweep({"E": 4, "N": 64, "K": 32, "top_k": 2}, torch.bfloat16, torch.device("cpu"),
+                                  quick=True)
+    result = sweep.run_bucket(512, None)
+
+    up, down = sweep.tiles(result.best)
+    assert set(moe_gemm.AMD_OPTIONS) <= set(up) and set(moe_gemm.AMD_OPTIONS) <= set(down)
+    assert (up["waves_per_eu"], down["waves_per_eu"]) == (2, 0)
+    assert up in timed["up"] and down in timed["down"]
+
+
 # --- the sweep end to end, its GPU work faked: what it writes, and what it refuses to ---------
 
 def _won(m, best):
