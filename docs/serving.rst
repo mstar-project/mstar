@@ -526,6 +526,12 @@ Node names are model-specific — they are the node names appearing in the model
 walks (e.g. BAGEL's ``vit_encoder`` / ``vae_encoder`` / ``LLM``, Orpheus's ``LLM`` /
 ``snac_decoder``).
 
+**Fused all-reduce on AMD GPUs.** On ROCm, a TP group can run an all-reduce together with the
+residual add and RMSNorm in one AITER kernel, once that kernel passes a startup check on every
+rank, and otherwise uses RCCL and a separate norm. Each rank's startup log says whether the kernel
+is available; with the AITER wheels we tested it takes a rebuild of one module (see
+:ref:`rocm-aiter-allreduce`).
+
 **Resource overrides.** A model declares the KV caches, attention backends, positions and
 samplers that its nodes need. Each declaration has a ``resource_key``. A deployment tunes
 them by that name:
