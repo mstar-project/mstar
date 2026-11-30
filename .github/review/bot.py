@@ -1387,32 +1387,29 @@ def approval_current(out, repo, head_ref):
 def hint_text(repo, can_write, trusted_head, assoc, skip_label):
     """The hint: the commands the PR's author may run, by preflight's rules, and those someone with write access may
     run on it. `skip-ai-review` changes only a contributor's own `/review light`."""
-    lead = "The review bot runs only when someone asks for it; opening or pushing to a PR starts no review."
+    lead = "Automated review runs only on request."
     if can_write and trusted_head:
-        ask = ("You, or anyone with write access, can comment `/review light` for a quick review, `/review nogpu` for "
-               "a deeper one with design questions, or `/review` for the same plus a GPU live test, which can approve "
-               "the PR. Comment it again after pushes to re-review.")
+        ask = ("Comment `/review light` for a quick review, `/review nogpu` for an in-depth review, or `/review` for "
+               "an in-depth review that can also run a GPU test and approve this pull request.")
     elif can_write:
-        ask = ("You, or anyone with write access, can comment `/review light` for a quick review or `/review nogpu` "
-               "for a deeper one with design questions; the GPU live test takes a branch on this repository or on a "
-               "fork with write access. Comment it again after pushes to re-review.")
+        ask = ("Comment `/review light` for a quick review or `/review nogpu` for an in-depth review. GPU testing "
+               "requires a branch in this repository or in a maintainer's fork.")
     elif assoc in CONTRIBUTORS and skip_label:
-        ask = ("This PR has the `skip-ai-review` label, which turns off the author's own `/review light`; a "
-               "maintainer can still comment `/review light` for a quick review.")
+        ask = ("While this pull request has the `skip-ai-review` label, only a maintainer can request a quick review "
+               "with `/review light`.")
     elif assoc in CONTRIBUTORS:
-        ask = ("You can comment `/review light` here for a quick review, and again after pushes to re-review; a "
-               "maintainer can run it too. It's advisory: a maintainer still reviews your PR.")
+        ask = "Comment `/review light` for a quick review."
     else:
-        lead = f"Thanks for the PR! {lead}"
-        ask = ("A maintainer can comment `/review light` here for a quick automated review. Once you've had a PR "
-               "merged here, you can run it on your own PRs too.")
-    return f"{HINT}\n{lead}\n{ask} [How it works](https://github.com/{repo}/blob/HEAD/.github/review/README.md)\n"
+        ask = "A maintainer can request a quick review with `/review light`."
+    docs = f"https://github.com/{repo}/blob/HEAD/.github/review/README.md"
+    return f"{HINT}\n{lead}\n{ask}\n\n[Review bot documentation]({docs})\n"
 
 
 def hint(out, repo, pr):
-    """Post the hint on a PR that opened ready for review or was marked ready (review-hint.yml), once: a later run
-    finds it by its marker and edits it only if the text changed. A draft waits to be marked ready. An author whose
-    access can't be read fails the step rather than get a wrong hint."""
+    """Post the hint on a PR that opened ready for review or was marked ready (review-hint.yml), once: a later run,
+    such as one for `skip-ai-review` being added or removed, finds it by its marker and edits it only if the text
+    changed. A draft waits to be marked ready. An author whose access can't be read fails the step rather than get a
+    wrong hint."""
     pull = api(f"repos/{repo}/pulls/{pr}")
     if pull.get("draft"):
         print("::notice::A draft gets the hint when it is marked ready for review.")

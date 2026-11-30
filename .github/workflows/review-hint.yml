@@ -1,9 +1,9 @@
 name: Review hint
 
 # One comment on each PR, when it opens ready for review or is marked ready, saying which `/review` commands its
-# author and maintainers can run there (bot.py, hint). Never on a push: a later run finds the comment by its marker
-# and edits it rather than post another. It reviews nothing and runs no model; reviews start only on request
-# (claude-review.yml).
+# author and maintainers can run there (bot.py, hint). Adding or removing `skip-ai-review` changes them, so it runs
+# again then. Never on a push: a later run finds the comment by its marker and edits it rather than post another. It
+# reviews nothing and runs no model; reviews start only on request (claude-review.yml).
 #
 # pull_request_target so fork PRs get it too. GitHub runs the default branch's copy of this file, and the job checks
 # out only main's .github/review: it runs no PR code and reads only the PR's metadata through the API, and the comment
@@ -12,15 +12,18 @@ name: Review hint
 
 on:
   pull_request_target:
-    types: [opened, ready_for_review]
+    types: [opened, ready_for_review, labeled, unlabeled]
 
 permissions: {}
 
 jobs:
   hint:
     name: Review hint
-    # A draft gets it when it is marked ready.
-    if: github.event.action == 'ready_for_review' || !github.event.pull_request.draft
+    # A draft gets it when it is marked ready; of the labels, only skip-ai-review changes it.
+    if: >-
+      (github.event.action == 'ready_for_review' || !github.event.pull_request.draft) &&
+      ((github.event.action != 'labeled' && github.event.action != 'unlabeled') ||
+       github.event.label.name == 'skip-ai-review')
     runs-on: ubuntu-latest
     timeout-minutes: 5
     # Queued, not cancelled: two runs at once would each find no hint and both post one.

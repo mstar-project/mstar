@@ -218,7 +218,7 @@ class TestHint(unittest.TestCase):
                 self.assertEqual(key, "pr comment")
                 self.assertEqual(set(re.findall(r"`(/review(?: \w+)?)`", body)), anyone,
                                  "the hint would name a command the preflight refuses on this PR, or leave one out")
-                self.assertEqual(body.splitlines()[2].startswith("You"), bool(own),
+                self.assertEqual(body.splitlines()[2].startswith("Comment "), bool(own),
                                  "the hint would offer the author a command they can't run, or hide one they can")
 
     def test_it_posts_once_and_edits_rather_than_repeats(self):
