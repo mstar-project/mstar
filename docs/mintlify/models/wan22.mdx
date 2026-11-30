@@ -1,0 +1,63 @@
+---
+title: "Wan2.2"
+description: "Turn a prompt or first image into a silent MP4."
+---
+
+Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5) or [MiniMax-H3](/models/minimax-h3).
+
+## Start the server {#serve}
+
+The default uses one GPU. `wan22_dp2.yaml` runs two replicas, while `wan22_cfg_parallel_2gpu.yaml` puts guidance branches on separate GPUs.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[wan22]"
+mstar serve wan22
+```
+
+## Render a short clip {#request}
+
+This example decodes the API’s base64 MP4 using `jq` and `base64`.
+
+```bash
+curl --fail --silent --show-error http://localhost:8000/v1/videos/generations -H 'Content-Type: application/json' \
+  -d '{"prompt": "a fluffy cat walking across a sunlit floor", "size": "1280x704", "num_frames": 81, "seed": 42}' \
+  | jq -r '.data[0].b64_json' | base64 -d > out.mp4
+```
+
+Play `out.mp4`. Supply an `image` data URI for image-to-video. A video file as input is refused.
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/wan22.yaml` | 1 | none | Default. |
+| `configs/wan22_cfg_parallel_2gpu.yaml` | 2 | `cfg_size: 2` on the DiT | Lower latency for guided requests: each rank runs one guidance branch. Without guidance both ranks compute the same step. |
+| `configs/wan22_dp2.yaml` | 2 | a replica per GPU | Throughput under concurrency; one request takes the one-GPU time. |
+| `configs/wan22_cfg2_sp2_4gpu.yaml` | 4 | `cfg_size: 2`, `sp_size: 2` | Lowest latency for one request. Split the guidance branches first, then add `sp_size`. |
+
+`sp_size` must divide the DiT's 24 attention heads.
+
+## Settings and defaults {#options}
+
+Requests default to 1280×704 pixels, 81 frames, 50 denoising steps and guidance scale 5. Override them with `width`, `height`, `num_frames`, `num_inference_steps` and `guidance_scale`.
+
+Set the following deployment options under `model_kwargs` in the config.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `compile_dit` | `true` | Compile the DiT. Only the shapes in `compile_dit_sizes` run compiled. |
+| `compile_dit_sizes` | `["1280x704x81"]` | `WxHxF` shapes that use the compiled DiT, each compiled on first use with and without guidance. Other shapes run eager. |
+| `dit_max_batch_size` | `1` | Requests at one latent grid and guidance scale that share a DiT forward. |
+| `vae_decode_fast` | `true` | Compiled, channels-last VAE decode for the sizes in `vae_decode_fast_sizes`. |
+| `vae_decode_fast_sizes` | `["1280x704"]` | `WxH` sizes the fast decode compiles for. The shipped configs add `832x480`. |
+| `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short; `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
+| `max_video_pixels` | `268435456` | Ceiling on `height x width x num_frames`. Larger requests are a 400. |
+
+`backend: sdpa` on the `dit_self_attn` resource runs torch's SDPA instead of the engine's ragged attention.
+
+## Limits {#limits}
+
+- No video conditioning; `video` in the request body is a 400.
+- Each axis must fit the DiT's 1,024 rotary positions (`num_frames` up to 4,093), and height and width are at most 16,384.
+- No accelerator-graph capture and no component offload.
+- `backend: sdpa` on `dit_self_attn` is refused on SP ranks.

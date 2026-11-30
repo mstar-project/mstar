@@ -1,0 +1,59 @@
+---
+title: "Nemotron VoiceChat"
+description: "Test a recorded turn and keep a full-duplex conversation running."
+---
+
+Nemotron VoiceChat listens and speaks simultaneously. Audio input advances the model’s clock, including while it replies. Use a user-only clip ending in a few seconds of silence for the first check.
+
+## Start the server {#serve}
+
+The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[all]"
+mstar serve nemotron_duplex
+```
+
+## Listen to a recorded turn {#request}
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+res = client.generate(
+    audio="user.wav",
+    input_modalities=("audio",),
+    output_modalities=("text", "audio"),
+)
+print(res.text)
+res.audio.to_wav("agent.wav")
+```
+
+The voice is fixed to Aria. For a system prompt, set `text` on the opening request or session `instructions` on the realtime route. For two-channel demo recordings, extract the user channel first.
+
+## Deployment configs {#configs}
+
+| File | GPUs | Layout | Use |
+|---|---|---|---|
+| `nemotron_duplex.yaml` | 1 | Encoder, LLM and talker on one GPU | Default |
+| `nemotron_duplex_disagg.yaml` | 2 | Encoder and LLM on rank 0, talker with its codec on rank 1 | Pipeline parallelism; same output |
+
+Both set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. To serve more, raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one, for the sink), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold. A live call that opens while the server is at the cap ends at once with a 503; one-shot requests queue.
+
+## Settings and defaults {#options}
+
+| Knob | Where | Default | Effect |
+|---|---|---|---|
+| `temperature`, `top_p` | request | 0.7, 0.9 | Agent-text sampling. `temperature: 0` is greedy. The talker's sampling is stochastic by design, and every session draws the same seeded noise. |
+| `max_session_s` | deployment `model_kwargs` | 160 | Longest call, in seconds of audio. The talker KV pool grows with it. |
+| `max_prompt_tokens` | deployment `model_kwargs` | 512 | Longest system prompt; a longer one is a 400. |
+| `max_call_input_mb` | deployment config | 32 in both configs | A live call's input files over its whole life; past it the call ends with a 400. |
+
+## Limits {#limits}
+
+- A call is capped at `max_session_s`. An upload past it gets a 400, as does a file with more than two channels, and so does a live call whose appends pass it. The server refuses to start with a `max_session_s` past 596 s, where a session's talker positions would pass the talker's 7500-position sliding window.
+- `/generate/ws` appends must be 16 kHz audio; they are not resampled one by one. `/v1/realtime` resamples for the client.
+- Live audio reaches the model in whole 80 ms frames (1280 samples at 16 kHz). The part of a frame that waits for the next append adds latency, so send 80 ms appends.
+- A call that ends with no more than 16 ms of audio fails with a 500.
+- `response.create`, `response.cancel` and the item-editing events get an `unsupported` error over `/v1/realtime`; the model decides when to speak. Input transcription and tools are not supported.
+- The checkpoint often answers speech not addressed to it, such as a side conversation or background speech. Its model card says it is not suited to noisy environments. Nothing in the serving path tells speakers apart.

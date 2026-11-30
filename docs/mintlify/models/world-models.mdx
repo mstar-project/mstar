@@ -1,0 +1,134 @@
+---
+title: "World models and robot policies"
+description: "Choose a video rollout, embedding model or robot policy by the output your application consumes."
+---
+
+Choose by what the next stage consumes. These keys use the native M* API and have single-GPU defaults.
+
+| Input and result | Key |
+| --- | --- |
+| First image and actions → video frames | `waypoint` |
+| Scene description, image and camera poses → video frames | `lingbot_world_1_3b` |
+| Camera images, task and robot state → action chunk | `pi05` |
+| Video → embeddings | `vjepa2` |
+| Video and actions → predicted embeddings | `vjepa2_ac` |
+
+## Start the robot policy {#serve}
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[pi05]"
+mstar serve pi05
+```
+
+The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
+
+### Waypoint: TAEHV and flash-attn-4 {#waypoint-install}
+
+TAEHV is installed from a pinned source archive, which needs uv 0.4.0 or newer, or pip 24.3 or newer (an older pip can report success and build an empty `UNKNOWN` wheel):
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[waypoint]"
+uv pip install --no-deps \
+  "taehv @ https://github.com/madebyollin/taehv/archive/7dc60ec6601af2e668e31bc70acc4cb3665e4c22.zip"
+```
+
+The DiT's attention runs torch flex-attention on the `FLASH` backend, which needs flash-attn-4 (`flash_attn.cute`) and torch 2.11 or newer. Install it after flash-attn, whose package ships an older `flash_attn/cute`:
+
+```bash
+git clone https://github.com/Dao-AILab/flash-attention
+git -C flash-attention checkout 1bda8f9290cd48d030f1516f0e680cd464ef3554
+uv pip install --torch-backend=auto ./flash-attention/flash_attn/cute
+```
+
+Its kernels compile on first use, which slows the first startup. If the FLASH backend is unavailable, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH. `MSTAR_FLEX_BACKEND=TRITON` picks Triton; `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+
+### LingBot-World: flash-attn {#lingbot-install}
+
+flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No extra installs it. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda)"
+uv pip install \
+  "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
+```
+
+On any other torch or CUDA build, build it against the installed torch, limited to your GPU's compute capability (`90` for H100):
+
+```bash
+uv pip install psutil
+FLASH_ATTN_CUDA_ARCHS="90" uv pip install flash-attn==2.8.3.post1 --no-build-isolation
+python -c "import flash_attn; print(flash_attn.__version__)"
+```
+
+## Read the policy output {#request}
+
+```python
+import numpy as np
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+res = client.generate(text="pick up the cup", images=["base.png", "wrist.png"],
+                      output_modalities=("action",), robot_state=[0.0] * 8)
+action = next(r for r in res.raw if r["modality"] == "action")
+actions = np.frombuffer(action["bytes"], dtype=np.float32).reshape(-1, 32)
+```
+
+`actions` has shape `[50, 32]` for the base policy and `[15, 32]` for the DROID fine-tune. Supply at most `num_cameras` images. The server masks missing cameras.
+
+| Key | `output_modalities` | Request |
+|---|---|---|
+| `waypoint` | `["video_frame"]`, streamed | One seed image and `model_kwargs.actions`: 1 to 512 dicts `{"mouse": [dx, dy], "buttons": [...], "scroll": s}`, one four-frame chunk per action. A live `/generate/ws` call, opened with a `request_id` and `"end_input": false`, appends more as `{"request_id": ..., "append": {"model_kwargs": {"actions": [...]}}}`. |
+| `lingbot_world_1_3b` | `["video_frame"]`, streamed | A prompt, one image, `camera_poses` (`[F, 4, 4]` or `[F, 3, 4]` OpenCV camera-to-world, F at least 13) and `intrinsics` (`[fx, fy, cx, cy]` at 480x832). The whole `model_kwargs` part is capped at 1 MiB. |
+| `vjepa2` | `["video"]` | One video. Returns predicted hidden states as float32; `skip_predictor: true` returns the encoder's. |
+| `vjepa2_ac` | `["video"]` | One video plus per-step `actions` and `states`. |
+
+LingBot-World weights use CC-BY-NC-SA-4.0.
+
+### Stream a Waypoint rollout {#waypoint-frames}
+
+After [installing the Waypoint dependencies](#waypoint-install), run `mstar serve waypoint`. In a second terminal, send a 16:9 seed image and one controller action. This example writes the four RGB24 frames in the returned chunk to `rollout.rgb`.
+
+```python
+from mstar import MStarClient, VideoFrameChunk
+
+client = MStarClient("http://localhost:8000")
+chunks = client.stream(
+    images="scene.png",
+    input_modalities=("image",),
+    output_modalities=("video_frame",),
+    actions=[{"mouse": [1, 0], "buttons": [], "scroll": 0}],
+)
+with open("rollout.rgb", "wb") as out:
+    for chunk in chunks:
+        if isinstance(chunk, VideoFrameChunk):
+            out.write(chunk.data)
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | When to use |
+|---|---|---|
+| `waypoint.yaml` | 1 | 720p, 2 worlds at once. |
+| `waypoint_360p.yaml` | 1 | 360p checkpoint, 8 worlds at once. |
+| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile. |
+| `lingbot_world_1_3b_fast.yaml` | 1 | Autotuned DiT kernels; a seed's rollout differs between server processes. |
+| `pi05.yaml` | 1 | `lerobot/pi05_base`. |
+| `pi05_droid.yaml` | 1 | `lerobot/pi05_droid`, two cameras, openpi's DROID normalization and socket. |
+| `vjepa2.yaml`, `vjepa2_ac.yaml` | 1 | Default. |
+
+## Settings and defaults {#options}
+
+| Key | Knob | Effect |
+|---|---|---|
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Worlds resident at once; raise both together. |
+| `waypoint` | `step_batch_size` | Rows per rollout step, at most `num_sessions`. |
+| `lingbot_world_1_3b` | `reference_numerics` | `true` runs the reference's numerics (needs flash-attn). |
+| `pi05` | `num_cameras` | Images per request. The class default is 3; `pi05.yaml` leaves it, `pi05_droid.yaml` sets 2. |
+| `pi05` | `norm_stats` | Normalize the raw `robot_state` as openpi does. |
+
+## Limits {#limits}
+
+- LingBot-World runs one rollout at a time and refuses any other `max_concurrent_requests`.
+- pi0.5 refuses more images than `num_cameras` with a 400; cameras left out are masked. `node_groups` must put `LLM` and `action_expert` in one entry.
+- Waypoint ignores the prompt.
+- The OpenAI generation routes return 404 for all five keys. Per-request LoRA is not served.
