@@ -5,29 +5,153 @@ description: "Choose a built-in voice, design a voice from a description, or clo
 
 Choose a checkpoint by how you specify the speaker. `qwen3_tts` and `qwen3_tts_1p7b` use built-in voices. `qwen3_tts_voicedesign` requires a description of a voice. `qwen3_tts_base` clones a speaker from a recording.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
-All four defaults use one GPU. Install the codec without its upstream dependency pins. Those pins otherwise downgrade packages used by other M* models.
+Install `qwen-tts` with `--no-deps` to keep the serving environment’s Transformers version.
+
+### `qwen3_tts` {#run-qwen3-tts}
+
+Text → audio. The default `qwen3tts.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
-uv pip install --no-deps "qwen-tts==0.1.1"
+pip install "mstar-ai[qwen3_tts]"
+pip install --no-deps "qwen-tts==0.1.1"
+mstar serve qwen3_tts
+```
+
+[Send the request](#custom-voice).
+
+### `qwen3_tts_1p7b` {#run-qwen3-tts-1p7b}
+
+Text → audio. The default `qwen3tts_1p7b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised CustomVoice synthesis on one H200.
+
+```bash
+pip install "mstar-ai[qwen3_tts]"
+pip install --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_1p7b
 ```
 
-## Read text with CustomVoice {#request}
+[Send the request](#custom-voice).
+
+### `qwen3_tts_voicedesign` {#run-qwen3-tts-voicedesign}
+
+Text → audio. The default `qwen3tts_voicedesign.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[qwen3_tts]"
+pip install --no-deps "qwen-tts==0.1.1"
+mstar serve qwen3_tts_voicedesign
+```
+
+[Send the request](#design-voice).
+
+### `qwen3_tts_base` {#run-qwen3-tts-base}
+
+Text, audio → audio. The default `qwen3tts_base.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+pip install "mstar-ai[qwen3_tts]"
+pip install --no-deps "qwen-tts==0.1.1"
+mstar serve qwen3_tts_base
+```
+
+[Send the request](#clone-voice).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Use a built-in speaker {#custom-voice}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("The platform is clear.", voice="vivian", language="English",
-           instruct="Speak quietly.").to_wav("announcement.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='vivian',
+    language='English',
+)
+reply.to_wav("reply.wav")
 ```
 
-The 1.7B CustomVoice accepts the style instruction. Omit it on the 0.6B checkpoint. For VoiceDesign, supply the voice description in `instruct` and leave out `voice`.
+**curl**
 
-The upstream `qwen-tts` dependencies pin Transformers 4.57.3. That pin conflicts with diffusers 0.40+, OmniVoice and Qwen3-Omni. M\* uses the speech tokenizer. Install it with `--no-deps` in the serving environment.
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "vivian", "language": "English"}' -o reply.wav
+```
+
+### Describe a voice {#design-voice}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    instruct='Speak in a low, warm voice.',
+    language='English',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "instructions": "Speak in a low, warm voice.", "language": "English"}' -o reply.wav
+```
+
+### Clone a reference voice {#clone-voice}
+
+Supply a clean reference in `speaker.wav`. The SDK writes a WAV file. The native HTTP example saves signed 16-bit PCM.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    reference_audio="speaker.wav",
+    x_vector_only_mode=True,
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=The next stop is Central.' \
+  -F files=@speaker.wav \
+  --form-string input_modalities=audio,text \
+  --form-string output_modalities=audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"x_vector_only_mode":true}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -38,10 +162,12 @@ The upstream `qwen-tts` dependencies pin Transformers 4.57.3. That pin conflicts
 | `qwen3tts_1p7b.yaml` | 1 | One worker, bf16 codec, first chunk of 4 frames, 511 codec streams | 1.7B default |
 | `qwen3tts_1p7b_split.yaml` | 1 | Codec on a second worker on GPU 0, no MPS | Lower first-audio latency at high concurrency |
 | `qwen3tts_voicedesign.yaml` | 1 | One worker | VoiceDesign default |
-| `qwen3tts_base.yaml` | 1 | RefEncoder, Talker and codec on one worker, 2304 KV pages for an 80 GB GPU | Base default, any GPU |
+| `qwen3tts_base.yaml` | 1 | RefEncoder, Talker and codec on one worker, 2304 KV pages for an 80 GB GPU | Base default, sized for an 80 GB GPU |
 | `qwen3tts_base_split.yaml` | 1 | Talker, codec and RefEncoder on three workers on GPU 0, `mps: true` | Base throughput from concurrency 8 up |
 
 Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

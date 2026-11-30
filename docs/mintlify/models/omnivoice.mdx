@@ -5,31 +5,51 @@ description: "Install the separate runtime and generate multilingual speech with
 
 OmniVoice supports speech synthesis in more than 600 languages. It can pick a voice, construct one from a description, or clone a speaker. Its output is 24 kHz.
 
-The pretrained weights use CC-BY-NC.
+## Install and start {#serve}
 
-## Start the server {#serve}
+The PyPI release lacks the required `omnivoice_flashinfer` module. Install the git package in a separate environment with transformers 5.3 or later. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
 
-The model runtime is a separate install from the upstream Git repository. The PyPI extra alone does not provide it.
+### `omnivoice` {#run-omnivoice}
+
+Text, audio → audio. The default `omnivoice.yaml` uses 1 GPU. The weights use CC-BY-NC.
 
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[omnivoice]"
-uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"
-python -c "from omnivoice.models import omnivoice_flashinfer"
+pip install "mstar-ai[omnivoice]"
+pip install "git+https://github.com/k2-fsa/OmniVoice.git"
 mstar serve omnivoice
 ```
 
-The PyPI release lacks the `omnivoice_flashinfer` module used by the forward. Install the git package in a separate environment with transformers 5.3 or later. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+[Send the request](#synthesize).
 
-## Generate a sample {#request}
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("Xin chào", language="Vietnamese").to_wav("greeting.wav")
+reply = client.tts(
+    'The next stop is Central.',
+)
+reply.to_wav("reply.wav")
 ```
 
 Supply `reference_audio` and `ref_text` to clone a voice.
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
+```
 
 ## Deployment configs {#configs}
 
@@ -39,6 +59,8 @@ Supply `reference_audio` and `ref_text` to clone a voice.
 | `omnivoice_split.yaml` | 1 | Codec decode on a second worker on GPU 0, `mps: true` | The unmask loop no longer stops for each finished request's decode |
 
 `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

@@ -5,30 +5,75 @@ description: "Generate images with klein or Z-Image, and edit a reference image 
 
 Use FLUX.2 klein for text-to-image or a reference-image edit. Choose `flux2_klein` (4B) or `flux2_klein_9b`. Z-Image-Turbo serves text-to-image only.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Every default fits its stages on one GPU. Access to the 9B weights is gated. Check the [9B checkpoint terms](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) and obtain download access before starting it.
 
+### `flux2_klein` {#run-flux2-klein}
+
+Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised image generation and editing on one H200.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
+pip install "mstar-ai[flux2_klein]"
 mstar serve flux2_klein
 ```
 
-## Save an image {#request}
+[Send the request](#generate-image).
+
+### `flux2_klein_9b` {#run-flux2-klein-9b}
+
+Text, image → image. The default `flux2_klein_9b.yaml` uses 1 GPU. The weights use FLUX Non-Commercial.
+
+```bash
+pip install "mstar-ai[flux2_klein]"
+mstar serve flux2_klein_9b
+```
+
+[Send the request](#generate-image).
+
+### `z_image_turbo` {#run-z-image-turbo}
+
+Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+A 256 × 256 image was generated on one H200 on November 27, 2026.
+
+```bash
+pip install "mstar-ai[flux2_klein]"
+mstar serve z_image_turbo
+```
+
+[Send the request](#generate-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate an image {#generate-image}
+
+Save the returned PNG.
+
+**Python SDK**
 
 ```python
 from pathlib import Path
-
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-image = client.generate_image("A lighthouse in the fog", width=512, height=512, seed=7)
-Path("lighthouse.png").write_bytes(image)
+image = client.generate_image("An orange cat watching snow fall.")
+Path("image.png").write_bytes(image)
 ```
 
-For an image edit, send a prompt and a reference image to `/v1/images/edits`. The route takes one image. The native klein API can condition on up to four.
+**curl**
 
-The 4B FLUX.2 klein weights use Apache-2.0. The gated 9B checkpoint uses the FLUX Non-Commercial License. Z-Image uses the `flux2_klein` dependencies. Its default `max_image_area` is 2,048 × 2,048 pixels, with an additional limit of 8,192 per side.
+```bash
+curl -fsS http://localhost:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"An orange cat watching snow fall."}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
+  | base64 --decode > image.png
+```
 
 ## Deployment configs {#configs}
 
@@ -39,6 +84,8 @@ The 4B FLUX.2 klein weights use Apache-2.0. The gated 9B checkpoint uses the FLU
 | `configs/z_image_turbo.yaml` | 1 | none | Default; up to 8 requests per step. |
 
 Each captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

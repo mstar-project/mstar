@@ -5,25 +5,60 @@ description: "Choose a one- or two-GPU layout and read the answer to an image qu
 
 Muse-Glimmer-30B accepts text and images. Its reply contains separate channels addressed to the model itself and to the user.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Use `muse_glimmer_tp2.yaml` on two 80 GB GPUs.
 
+### `muse_glimmer` {#run-muse-glimmer}
+
+Text, image → text. The default `muse_glimmer.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
+pip install "mstar-ai[bagel]"
 mstar serve muse_glimmer
 ```
 
-## Ask about a photo {#request}
+[Send the request](#describe-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model’s description.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-print(client.chat("What is in this image?", images="cat.jpg", max_output_tokens=1024).text)
+print(client.generate(
+    text='Describe this image.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
 ```
 
-Read the channel addressed `to=user` for the final answer. For the OpenAI API send the image as an `image_url` content part. A data URI works with remote fetching disabled.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -33,6 +68,8 @@ Read the channel addressed `to=user` for the final answer. For the OpenAI API se
 | `configs/muse_glimmer_tp2.yaml` | 2 | TP2 | Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory. |
 
 Both keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

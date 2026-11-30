@@ -5,28 +5,49 @@ description: "Design a voice, clone a speaker or continue a recording at 48 kHz.
 
 VoxCPM2 generates 48 kHz speech from text. Supply a voice description for voice design, a clip to clone the speaker, or a clip and transcript to continue the recording.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 A partial Hugging Face cache can contain the model weights but omit `audiovae.pth`. Download the full checkpoint before launching the server.
 
+### `voxcpm2` {#run-voxcpm2}
+
+Text, audio → audio. The default `voxcpm2.yaml` uses 1 GPU. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[voxcpm2]"
-hf download openbmb/VoxCPM2
+pip install "mstar-ai[voxcpm2]"
 mstar serve voxcpm2
 ```
 
-## Design a voice {#request}
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("Doors are closing.", instruct="A calm, low voice.").to_wav("doors.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    instruct='A calm, low voice.',
+)
+reply.to_wav("reply.wav")
 ```
 
-For cloning, replace `instruct` with `reference_audio="speaker.wav"`. For continuation, also pass `ref_text` with the transcript.
+**curl**
 
-Allow 10–30 minutes for the first cold start while the Talker compiles. Set `model_kwargs.compile_talker: false` for a faster development start.
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "instructions": "A calm, low voice."}' -o reply.wav
+```
 
 ## Deployment configs {#configs}
 

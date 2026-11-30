@@ -5,23 +5,83 @@ description: "Pick Whisper for word times or Qwen3-ASR for live captions."
 
 Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcription in 30 languages. The two Qwen keys load different checkpoints. `qwen3_asr` is 1.7B and `qwen3_asr_realtime` is 0.6B.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 `whisper_large_v3_turbo` and `whisper_large` have one-GPU defaults. Keep the decoder on one GPU when you need word timestamps. The TP2 Whisper layout refuses them.
 
+### `whisper_large` {#run-whisper-large}
+
+Audio → text. The default `whisper_large.yaml` uses 1 GPU. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
+pip install "mstar-ai[asr]"
+mstar serve whisper_large
+```
+
+[Send the request](#transcribe).
+
+### `whisper_large_v3_turbo` {#run-whisper-large-v3-turbo}
+
+Audio → text. The default `whisper_large_v3_turbo.yaml` uses 1 GPU. The weights use MIT.
+
+The November 27, 2026 snippet run exercised transcription on one H200.
+
+```bash
+pip install "mstar-ai[asr]"
 mstar serve whisper_large_v3_turbo
 ```
 
-## Ask for word times {#request}
+[Send the request](#transcribe).
+
+### `qwen3_asr` {#run-qwen3-asr}
+
+Audio → text. The default `qwen3_asr.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+File transcription ran on one H200 on November 27, 2026.
 
 ```bash
-curl --fail http://localhost:8000/v1/audio/transcriptions \
-  -F model=whisper_large_v3_turbo -F file=@speech.wav -F response_format=verbose_json -F 'timestamp_granularities[]=word'
+pip install "mstar-ai[asr]"
+mstar serve qwen3_asr
 ```
 
-The reply contains `text` and `words`, each with a start and end time. Use the upload endpoint for whole files. A direct Whisper generation request consumes only the first 30 seconds.
+[Send the request](#transcribe).
+
+### `qwen3_asr_realtime` {#run-qwen3-asr-realtime}
+
+Audio → text. The default `qwen3_asr_realtime.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+The November 27, 2026 snippet run exercised live transcription on one H200.
+
+```bash
+pip install "mstar-ai[asr]"
+mstar serve qwen3_asr_realtime
+```
+
+[Transcribe a recording](#transcribe) or [connect a live caption client](/asr#realtime).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Transcribe a recording {#transcribe}
+
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav", language="en"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F response_format=text
+```
 
 ## Deployment configs {#configs}
 
@@ -38,6 +98,8 @@ The reply contains `text` and `words`, each with a start and end time. Use the u
 | `qwen3_asr_realtime_split.yaml` | 1 | Two workers, MPS | As above |
 
 `mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`; it ships with the NVIDIA driver.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

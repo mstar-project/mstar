@@ -5,27 +5,62 @@ description: "Transcribe and summarize a recording or ask a question about a pic
 
 Phi-4-multimodal-instruct reads text, audio or still images and returns text. Use it when the question needs both recognition and an answer, such as a summary of a recording.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default uses one GPU. The checkpoint includes vision and speech adapters, selected automatically for the input modality.
 
+### `phi4mm` {#run-phi4mm}
+
+Text, image, audio → text. The default `phi4mm.yaml` uses 1 GPU. Beta. The weights use MIT.
+
+Text chat ran on one H200 on November 27, 2026.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
+pip install "mstar-ai[all]"
 mstar serve phi4mm
 ```
 
-## Summarize a recording {#request}
+[Send the request](#describe-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model’s description.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-reply = client.chat("Summarize this recording in one sentence.",
-                    audio="speech.wav", max_output_tokens=256)
-print(reply.text)
+print(client.generate(
+    text='Describe this image.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
 ```
 
-The OpenAI chat adapter accepts `image_url`, `audio_url` and `input_audio` parts. The reply is text.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
 
 ## Deployment configs {#configs}
 

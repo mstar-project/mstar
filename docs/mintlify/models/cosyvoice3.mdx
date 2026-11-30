@@ -5,26 +5,62 @@ description: "Clone a speaker from a clip and transcript or serve a directory of
 
 CosyVoice3 needs either a reference clip or a voice preset supplied by the deployment. Use a transcript of the clip for zero-shot prompting.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 The default runs the language model, flow model and vocoder on one GPU. The optional `cosyvoice3_split.yaml` layout runs the flow model and vocoder on a second worker on the same GPU under NVIDIA MPS and needs about 67 GB.
 
+### `cosyvoice3` {#run-cosyvoice3}
+
+Text, audio → audio. The default `cosyvoice3.yaml` uses 1 GPU. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[cosyvoice3]"
+pip install "mstar-ai[cosyvoice3]"
 mstar serve cosyvoice3
 ```
 
-## Speak in a reference voice {#request}
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Record “Welcome aboard.” in `speaker.wav`, or substitute a clip of a few seconds and its exact transcript. The SDK writes a WAV. curl saves the PCM samples.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("The station is on your left.", reference_audio="speaker.wav",
-           ref_text="Welcome aboard.").to_wav("directions.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    reference_audio="speaker.wav",
+    ref_text='Welcome aboard.',
+)
+reply.to_wav("reply.wav")
 ```
 
-Replace `speaker.wav` and `Welcome aboard.` with your actual clip and its transcript. Use a clean clip of a few seconds. In the reference-clip comparison, a 23-second prompt raised word error rate from 1.4% to 13.4%.
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=The next stop is Central.' \
+  -F files=@speaker.wav \
+  --form-string input_modalities=audio,text \
+  --form-string output_modalities=audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"ref_text":"Welcome aboard."}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
 
 ## Deployment configs {#configs}
 
@@ -32,6 +68,8 @@ Replace `speaker.wav` and `Welcome aboard.` with your actual clip and its transc
 |---|---|---|---|
 | `cosyvoice3.yaml` | 1 | LM, flow and vocoder on one worker, cap 32 | Default |
 | `cosyvoice3_split.yaml` | 1 | Flow and vocoder on a second worker on the same GPU, batches of 16, `mps: true` | Throughput; about 67 GB of GPU memory |
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

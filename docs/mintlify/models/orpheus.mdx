@@ -5,27 +5,49 @@ description: "Choose a preset speaker and size the one- or two-GPU deployment."
 
 Choose Orpheus for English speech in one of eight preset voices. The service streams audio as the language model produces codec tokens.
 
-## Start the server {#serve}
+## Install and start {#serve}
 
 Obtain access to both gated Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained). The default `orpheus_colocated.yaml` uses one GPU.
 
+### `orpheus` {#run-orpheus}
+
+Text → audio. The default `orpheus_colocated.yaml` uses 1 GPU. The weights use Apache-2.0.
+
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[orpheus]"
+pip install "mstar-ai[orpheus]"
 mstar serve orpheus
 ```
 
-## Audition a speaker {#request}
+[Send the request](#synthesize).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
 
 ```python
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-client.tts("Hello from M star!", voice="tara").to_wav("out.wav")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='tara',
+)
+reply.to_wav("reply.wav")
 ```
 
-The result is a WAV file. `GET /v1/audio/voices` lists the eight names. An unknown voice returns that list in the error.
+**curl**
 
-Accept the gated model and base-model terms on Hugging Face before the first launch.
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "tara"}' -o reply.wav
+```
 
 ## Deployment configs {#configs}
 
@@ -39,6 +61,8 @@ Accept the gated model and base-model terms on Hugging Face before the first lau
 | `orpheus_tp2.yaml` | 2 | LLM at TP2 | Tensor parallelism |
 
 Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
