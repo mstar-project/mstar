@@ -8,7 +8,8 @@ guidance branches as two segments of 3510 tokens, plus each branch's cross-atten
 over 512 text tokens). Every case plans its step through the manager, eagerly and
 leased like a captured bucket padded with empty segments, and scores the kernel's
 output per segment against fp64 SDPA, next to torch's own bf16 SDPA on the same
-inputs, which is what these models served before.
+inputs, which is what these models served before. One captures two layers in a CUDA
+graph and scores both on each replay.
 
     pytest test/rocm/test_ragged_dit_shapes.py
 """
@@ -133,20 +134,45 @@ def test_joint_attention_matches_sdpa(name, heads, rows, peak):
     assert _rel(leased[:n], eager.double()) <= 4e-3
 
 
-def test_each_layers_output_survives_the_next_layer():
-    """The output is the kernel's own allocation per call: under a captured bucket a
-    layer's result is not overwritten by the next layer's attention."""
-    m = AiterRaggedManager(device=DEV, dtype=torch.bfloat16, config=_config(24), key="layers")
+def _capture(fn):
+    """``fn`` captured in a CUDA graph after two warm-up calls on a side stream, and its result."""
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            fn()
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn()
+    return graph, out
+
+
+def test_each_layers_output_survives_the_next_layer_in_a_graph():
+    """Two layers' attention captured in one graph under a leased bucket. The kernel
+    allocates each call's output, so each layer's is its own block of the graph pool,
+    and a replay leaves the first layer's result in place while the second layer runs;
+    a buffer the layers shared without a copy would hold the second's. The shared buffer
+    and clone this manager had before kept that too: what the per-call output saves is
+    the copy, which this test does not measure."""
+    heads = 24
+    m = AiterRaggedManager(device=DEV, dtype=torch.bfloat16, config=_config(heads), key="layers")
     segments = (Segment("r0", "main", FLUX_TOKENS),)
     m.plan(AttentionStep(segments=segments, causal=False), _ctx(["r0"], _lease(1, FLUX_TOKENS)))
-    q1, k1, v1 = _inputs(FLUX_TOKENS, FLUX_TOKENS, 24, 1.0, seed=1)
-    q2, k2, v2 = _inputs(FLUX_TOKENS, FLUX_TOKENS, 24, 1.0, seed=2)
-    first = m.run(q1, k1, v1, "main")
-    kept = first.clone()
-    second = m.run(q2, k2, v2, "main")
+    layers = [
+        [torch.zeros(FLUX_TOKENS, heads, HEAD_DIM, dtype=torch.bfloat16, device=DEV) for _ in range(3)]
+        for _ in range(2)
+    ]
+    graph, (first, second) = _capture(lambda: tuple(m.run(*bufs, "main") for bufs in layers))
     assert first.data_ptr() != second.data_ptr()
-    assert torch.equal(first, kept)
-    assert not torch.equal(first, second)
+    for seed in (1, 3):
+        for i, bufs in enumerate(layers):
+            for buf, t in zip(bufs, _inputs(FLUX_TOKENS, FLUX_TOKENS, heads, 1.0, seed=seed + i), strict=True):
+                buf.copy_(t)
+        graph.replay()
+        torch.cuda.synchronize()
+        _check_segments(first, *layers[0], [FLUX_TOKENS], [FLUX_TOKENS])
+        _check_segments(second, *layers[1], [FLUX_TOKENS], [FLUX_TOKENS])
 
 
 def test_z_image_spans_plan_one_layout_per_label():
