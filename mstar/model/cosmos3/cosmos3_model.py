@@ -464,7 +464,7 @@ class Cosmos3Model(Model):
             # The reasoner's position counter. Its layers apply the 3D mRoPE
             # themselves, from these positions or a media prompt's own.
             specs.append(PositionSpec(
-                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE),
+                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False),
             ))
             specs.append(self._vision_attention_spec())
         if self.config.attention_backend == "dense_gen":

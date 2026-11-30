@@ -3,6 +3,7 @@
 has ownership of per-(request,label) position counter"""
 
 import dataclasses
+import math
 from collections.abc import Sequence
 from dataclasses import dataclass, field, fields
 from typing import TYPE_CHECKING
@@ -36,6 +37,7 @@ from mstar.engine.resources.resident import gather_column
 from mstar.engine.resources.resident_hooks import ANY_REPEATS
 from mstar.engine.resources.sequence_shard import check_shard_plan
 from mstar.engine.resources.step import ADMIT_OK, AdmitOutcome, StepContext
+from mstar.platforms import current_platform
 
 # a LongRoPE plan label's table ids, keyed beside its positions
 _TABLE_IDS = "#longrope"
@@ -48,19 +50,39 @@ if TYPE_CHECKING:
     )
 
 
-def check_table_rotary_dim(device: torch.device, rotary_dim: int, interleave: bool, what: str) -> None:
-    """Widths FlashInfer's cos/sin-cache kernel rotates correctly. It moves 16 elements
-    a thread, so a width that isn't a multiple of 16 reads past each head. With NeoX
-    pairing it is also wrong, without an error, at widths of 16 more than a multiple of
-    32 for some head sizes (measured on H200: 16 of 32, 16 and 48 of 48 and 80, ...);
+def _table_align(interleave: bool) -> int:
+    """Widths FlashInfer's cos/sin-cache kernel rotates correctly are multiples of this. It
+    moves 16 elements a thread, so a width that isn't a multiple of 16 reads past each head.
+    With NeoX pairing it is also wrong, without an error, at widths of 16 more than a multiple
+    of 32 for some head sizes (measured on H200: 16 of 32, 16 and 48 of 48 and 80, ...);
     every multiple of 32 passed, and every multiple of 16 passed with GPT-J pairing."""
+    return 16 if interleave else 32
+
+
+def check_table_rotary_dim(device: torch.device, rotary_dim: int, interleave: bool, what: str) -> None:
+    """Refuse a table width FlashInfer's cos/sin-cache kernel gets wrong (`_table_align`)."""
     if device.type != "cuda":
         return
-    align = 16 if interleave else 32
+    align = _table_align(interleave)
     if rotary_dim % align:
         pairing = "GPT-J" if interleave else "NeoX"
         raise ValueError(f"{what} needs a rotary_dim that is a multiple of {align} on CUDA with "
                          f"{pairing} pairing, not {rotary_dim}")
+
+
+def _cos_sin_cache_key(
+    rotary_dim: int, rope_scale: float, rope_theta: float, llama31_params: dict,
+) -> tuple:
+    """What determines a cos/sin cache's angles. Llama 3.1's blend of the scaled
+    and unscaled frequency changes nothing at ``rope_scale == 1``, so it drops
+    out there (attention layers pass default Llama 3.1 arguments)."""
+    llama31 = tuple(
+        llama31_params.get(name)
+        for name in ("low_freq_factor", "high_freq_factor", "old_context_len")
+    )
+    if None in llama31 or rope_scale == 1.0:
+        llama31 = None
+    return (rotary_dim, rope_scale, rope_theta, llama31)
 
 
 @dataclass
@@ -166,7 +188,37 @@ class RopeManager(PositionManager):
                 config.rope_theta,
                 cache_dtype,
             )
-        # CUDA rotates from this table instead of in-kernel angles when set.
+        elif (device.type == "cuda" and current_platform.is_rocm() and config.rotates
+              and config.rope_table_dtype is None and config.longrope is None):
+            # The ROCm kernel reads cos/sin from an fp32 cache with every
+            # frequency rule (scale, Llama 3.1) already applied; see
+            # `position/rope.py`'s `_rocm_rope`. A rope_table_dtype table (below) or
+            # LongRopeManager's own tables replace it, and a manager nothing
+            # rotates through (`PositionConfig.rotates`) builds none.
+            rotary_dim = config.rotary_dim or head_dim
+            if rotary_dim is None:
+                raise ValueError(
+                    "RoPE on AMD GPUs needs PositionConfig.rotary_dim or the "
+                    "dependent KV cache's head_dim"
+                )
+            # The fork's cos/sin-cache kernel is a port of FlashInfer's, so at the
+            # widths that one gets wrong (`_table_align`) the on-the-fly kernel,
+            # which takes any width, rotates instead.
+            if rotary_dim % _table_align(config.interleave) == 0:
+                self._rope_cache_key = _cos_sin_cache_key(
+                    rotary_dim, config.rope_scale, config.rope_theta,
+                    config.llama31_params,
+                )
+                self._rope_cache = self._build_rope_cache(
+                    rotary_dim,
+                    config.rope_scale,
+                    config.rope_theta,
+                    torch.float32,
+                    llama31=self._rope_cache_key[3],
+                    compute_dtype=torch.float64,
+                )
+        # CUDA and ROCm rotate from this table when set, instead of in-kernel
+        # angles or the fp32 cache.
         self._rope_table: torch.Tensor | None = None
         if config.rope_table_dtype is not None and device.type != "xpu":
             if config.llama31_params:
@@ -696,22 +748,39 @@ class RopeManager(PositionManager):
         rope_theta: float,
         dtype: torch.dtype,
         ext_factors: torch.Tensor | None = None,
+        llama31: tuple[float, float, float] | None = None,
+        compute_dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
-        positions = (
-            torch.arange(
-                self._max_seq_len,
-                device=self._device,
-                dtype=torch.float32,
-            )
-            / rope_scale
+        """``[max_seq_len, rotary_dim]``: cos of each position's angles, then sin.
+
+        The angles follow FlashInfer's kernels: frequency ``theta ** (-2i / d)``
+        divided by ``rope_scale``, or with ``llama31 = (low_freq_factor,
+        high_freq_factor, old_context_len)`` Llama 3.1's blend of the scaled
+        and unscaled frequency. LongRoPE's ``ext_factors`` stretch each
+        wavelength first. An fp32 angle is off by up to ``angle * 2**-24``
+        (2e-3 rad at position 32k); ``compute_dtype=torch.float64`` removes that.
+        """
+        positions = torch.arange(
+            self._max_seq_len,
+            device=self._device,
+            dtype=compute_dtype,
         )
         wavelengths = rope_theta ** (
-            torch.arange(0, rotary_dim, 2, device=self._device, dtype=torch.float32) / rotary_dim
+            torch.arange(0, rotary_dim, 2, device=self._device, dtype=compute_dtype) / rotary_dim
         )
         if ext_factors is not None:
             # LongRoPE stretches each wavelength by its factor
             wavelengths = ext_factors * wavelengths
         inv_freq = 1.0 / wavelengths
+        if llama31 is None:
+            positions = positions / rope_scale
+        else:
+            low, high, old_context_len = llama31
+            smooth = (
+                inv_freq * (old_context_len / (2 * math.pi * (high - low)))
+                - low / (high - low)
+            ).clamp(0.0, 1.0)
+            inv_freq = (1 - smooth) * inv_freq / rope_scale + smooth * inv_freq
         freqs = torch.outer(positions, inv_freq)
         return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
 
@@ -803,6 +872,17 @@ class RopeManager(PositionManager):
                 device=q.device,
                 dtype=torch.long,
             )
+        elif cos_sin_cache is None and self._rope_cache is not None:
+            # The cache serves the arguments it was built from, and never stands
+            # in for a table (rope_table_dtype's, LongRoPE's). A layer that
+            # passes others (its own theta, say, or the other pairing at a width
+            # the cache kernel gets wrong with it) gets the kernel that computes
+            # the angles from them, as NVIDIA GPUs do for every call.
+            cache_key = _cos_sin_cache_key(
+                rotary_dim or q.shape[-1], rope_scale, rope_theta, llama31_params,
+            )
+            if cache_key == self._rope_cache_key and cache_key[0] % _table_align(interleave) == 0:
+                cos_sin_cache = self._rope_cache
         torch.ops.mstar.rope_apply_qk_inplace(
             q,
             k,

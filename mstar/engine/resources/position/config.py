@@ -137,6 +137,12 @@ class PositionConfig:
     # the long one with ``MAX_POSITION_KWARG`` (`PositionSpec.request_config`).
     longrope: LongRoPE | None = None
 
+    # False when nothing rotates through `RopeManager.apply_qk`: the model applies
+    # its own RoPE (Qwen3.5's and the Cosmos3 reasoner's MRoPE), or none (learned
+    # positions), and reads only the positions. On AMD GPUs the manager then
+    # builds no cos/sin cache; a call that rotates anyway runs on the fly.
+    rotates: bool = True
+
     @property
     def llama31_params(self) -> dict[str, float]:
         params = dict(

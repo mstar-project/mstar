@@ -97,7 +97,8 @@ def _reference_specs(model: ChatterboxModel) -> list:
         num_qo_heads=bb.num_attention_heads,
     )
     if bb.is_gpt2:
-        position = PositionConfig(kv_cache=T3_KV)
+        # learned positions, added at the input: nothing rotates
+        position = PositionConfig(kv_cache=T3_KV, rotates=False)
     else:
         position = PositionConfig(
             kv_cache=T3_KV,

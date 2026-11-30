@@ -510,7 +510,11 @@ def test_a_piecewise_capture_opens_its_handles_for_each_forward():
 
 def test_positions_become_a_position_spec_under_rope_with_todays_defaults():
     specs = build_specs([_kv(positions=Positions())])
-    assert specs[-1] == PositionSpec(resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv"))
+    # no Rope declared: the model reads the positions and rotates nothing through the resource
+    assert specs[-1] == PositionSpec(
+        resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv", rotates=False),
+    )
+    assert build_specs([_kv(positions=Positions(rope=Rope()))])[-1].config.rotates
 
 
 @pytest.mark.parametrize("name, key", [("kv", "rope"), ("kv_cache", "rope"), ("thinker_kv", "thinker_pos")])
