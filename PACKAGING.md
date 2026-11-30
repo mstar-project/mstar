@@ -42,7 +42,8 @@ both with setuptools-rust only when `CIBUILDWHEEL=1`; every other build,
 including `pip install -e .`, is pure Python, and a checkout builds the Rust
 parts with maturin and cargo (docs/installation.rst). pip picks the matching
 manylinux wheel and falls back to the pure one elsewhere, which can import
-mstar but cannot serve until the extension is built (docs/installation.rst).
+mstar but cannot serve until the extension and `mstar-server` are built
+(docs/installation.rst).
 
 - **Compiler.** `rust-toolchain.toml` at the repo root pins the Rust version
   for CI, the release wheels and local builds. Bump it there.
@@ -85,7 +86,7 @@ packages carry the same version in `packaging/aliases/*/pyproject.toml`. To
 release:
 
 1. Bump the version in all three pyproject files and land it on `main`.
-2. Publish a GitHub Release with a matching tag (e.g. `v0.2.1`). The workflow
+2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages
    and uploads them over Trusted Publishing (OIDC, no token stored in the

@@ -7,6 +7,8 @@ engine.
 """
 
 import asyncio
+import re
+import runpy
 import sys
 import tempfile
 import types
@@ -25,7 +27,14 @@ from fastapi.testclient import TestClient  # noqa: E402
 
 from mstar.api_server.entrypoint import APIServer  # noqa: E402
 from mstar.api_server.openai import adapters  # noqa: E402
-from mstar.api_server.openai.speech_chunking import split_sentences  # noqa: E402
+from mstar.api_server.openai.speech_chunking import _is_mark, split_sentences  # noqa: E402
+from mstar.api_server.openai.unicode_marks import MARK_RANGES, UCD_VERSION  # noqa: E402
+from mstar.testing_utils.model import StubModel  # noqa: E402
+
+REPO_ROOT = Path(__file__).resolve().parents[2]
+MARK_TABLE = REPO_ROOT / "rust/server/src/unicode_marks.rs"
+PYTHON_MARK_TABLE = REPO_ROOT / "mstar/api_server/openai/unicode_marks.py"
+GENERATOR = REPO_ROOT / "scripts/gen_unicode_marks.py"
 
 LONG_TEXT = (
     "The train to the coast leaves at seven tomorrow morning, so please pack your bag tonight. "
@@ -101,6 +110,65 @@ def test_max_chars_must_be_positive():
         split_sentences("a. b.", max_chars=0)
 
 
+def test_an_even_cut_uses_the_checked_in_mark_set():
+    """U+0897 changes category in UCD 16, but the checked-in table keeps
+    the cut at the UCD 15 position on every supported interpreter."""
+    text = "a" * 267 + "\u0897" + "b" * 533
+    chunks = split_sentences(text, max_chars=400, min_chars=24)
+    assert UCD_VERSION == "15.0.0"
+    assert [len(c) for c in chunks] == [267, 267, 267]
+    assert "".join(chunks) == text
+
+
+def test_even_cut_uses_checked_in_marks_when_interpreter_categories_move(monkeypatch):
+    original_category = unicodedata.category
+    monkeypatch.setattr(
+        unicodedata,
+        "category",
+        lambda c: "Mn" if c == "\u0897" else original_category(c),
+    )
+    text = "a" * 267 + "\u0897" + "b" * 533
+    chunks = split_sentences(text, max_chars=400, min_chars=24)
+    assert [len(c) for c in chunks] == [267, 267, 267]
+
+
+def test_both_frontends_use_the_same_generated_mark_table():
+    source = MARK_TABLE.read_text()
+    ranges = [(int(low, 16), int(high, 16))
+              for low, high in re.findall(r"\(0x([0-9a-f]+), 0x([0-9a-f]+)\)", source)]
+    assert len(ranges) > 100, f"no table parsed out of {MARK_TABLE}"
+    assert ranges == list(MARK_RANGES)
+    assert all(high + 1 < next_low for (_, high), (next_low, _) in zip(ranges, ranges[1:], strict=False))
+    generator = runpy.run_path(str(GENERATOR))
+    assert source == generator["render"](ranges, UCD_VERSION)
+    assert PYTHON_MARK_TABLE.read_text() == generator["render_python"](ranges, UCD_VERSION)
+    if unicodedata.unidata_version == UCD_VERSION:
+        assert ranges == generator["mark_ranges"]()
+
+
+def test_generator_refuses_an_unintended_ucd_change(tmp_path, monkeypatch):
+    generator = runpy.run_path(str(GENERATOR))
+    globals_ = generator["main"].__globals__
+    python_table = tmp_path / "unicode_marks.py"
+    rust_table = tmp_path / "unicode_marks.rs"
+    python_table.write_text('UCD_VERSION = "15.0.0"\n')
+    rust_table.write_text("old Rust table\n")
+    monkeypatch.setitem(globals_, "PYTHON_TABLE", python_table)
+    monkeypatch.setitem(globals_, "RUST_TABLE", rust_table)
+    monkeypatch.setitem(globals_, "mark_ranges", lambda: [(0x300, 0x301)])
+    monkeypatch.setitem(globals_, "unicodedata", types.SimpleNamespace(unidata_version="14.0.0"))
+    monkeypatch.setattr(sys, "argv", ["gen_unicode_marks.py"])
+
+    with pytest.raises(SystemExit, match="--allow-version-change"):
+        generator["main"]()
+    assert python_table.read_text() == 'UCD_VERSION = "15.0.0"\n'
+    assert rust_table.read_text() == "old Rust table\n"
+
+    generator["main"](["--allow-version-change"])
+    assert 'UCD_VERSION = "14.0.0"' in python_table.read_text()
+    assert "Source UCD 14.0.0" in rust_table.read_text()
+
+
 # ---------------------------------------------------------------------------
 # handler
 # ---------------------------------------------------------------------------
@@ -113,7 +181,7 @@ class _Chunk:
         self.metadata = metadata or {}
 
 
-class _StubModel:
+class _StubModel(StubModel):
     def get_output_sample_rate(self, modality="audio"):
         return 24000
 
@@ -270,6 +338,19 @@ def _ids(stub):
     return [s["request_id"] for s in stub.submits]
 
 
+def test_a_zero_max_chars_is_refused_before_anything_is_submitted(client_and_stub, monkeypatch):
+    """``split_sentences``'s ``ValueError`` as the route answers it, which is
+    the refusal the Rust frontend's ``plan_chunks`` returns."""
+    client, stub = client_and_stub
+    monkeypatch.setattr(adapters.OrpheusAdapter, "speech_chunk_max_chars", 0)
+    r = client.post("/v1/audio/speech", json={"model": "orpheus", "input": LONG_TEXT, "sentence_chunking": True})
+    assert r.status_code == 400 and r.json()["error"]["message"] == "max_chars must be positive"
+    assert stub.submits == []
+    # and an input the route never splits is still synthesized whole
+    r = client.post("/v1/audio/speech", json={"model": "orpheus", "input": "Hi.", "sentence_chunking": False})
+    assert r.status_code == 200 and [s["text"] for s in stub.submits] == ["Hi."]
+
+
 def test_chunk_count_is_capped(client_and_stub, monkeypatch):
     client, stub = client_and_stub
     monkeypatch.setattr(adapters.OrpheusAdapter, "speech_chunk_max_pieces", 2)
@@ -288,18 +369,29 @@ def test_streaming_error_up_front_releases_only_the_pieces_ahead(client_and_stub
     assert ids[0] in stub.read_to_end and stub.released == ids[1:]
 
 
-def test_non_streaming_error_releases_only_the_pieces_ahead(client_and_stub):
+@pytest.mark.parametrize("cancelled", [False, True], ids=["http", "cancelled"])
+def test_non_streaming_error_releases_only_the_pieces_ahead(client_and_stub, cancelled):
     client, stub = client_and_stub
     from fastapi import HTTPException
 
     async def collect(request_id, raw_request=None):
         if request_id == _ids(stub)[1]:
+            if cancelled:
+                raise asyncio.CancelledError
             raise HTTPException(status_code=400, detail="piece failed")
         return stub._chunks[request_id]
 
     stub.collect_results = collect
-    r = client.post("/v1/audio/speech", json={"model": "orpheus", "input": LONG_TEXT})
-    assert r.status_code == 400
+    if cancelled:
+        from mstar.api_server.openai.protocol import SpeechRequest
+        from mstar.api_server.openai.serving_speech import create_speech
+
+        with pytest.raises(asyncio.CancelledError):
+            asyncio.run(create_speech(stub, "orpheus", adapters.OrpheusAdapter(),
+                                      SpeechRequest(model="orpheus", input=LONG_TEXT)))
+    else:
+        r = client.post("/v1/audio/speech", json={"model": "orpheus", "input": LONG_TEXT})
+        assert r.status_code == 400
     assert stub.released == _ids(stub)[2:] and len(stub.submits) == 3
 
 
@@ -440,8 +532,16 @@ def test_text_with_no_break_points_is_still_cut_to_max_chars(text):
     assert len(chunks) > 1
     assert max(len(c) for c in chunks) <= 400
     assert min(len(c) for c in chunks) >= 24
-    assert not any(unicodedata.category(c[0]).startswith("M") for c in chunks)
+    assert not any(_is_mark(c[0]) for c in chunks)
     assert "".join(chunks).replace(" ", "") == text.replace(" ", "")
+
+
+def test_orpheus_splits_an_input_longer_than_its_output_cap():
+    """2,048 output tokens are about 25 s of speech; a longer input came back cut short with a 200."""
+    from mstar.api_server.openai import serving_speech
+
+    text = "The quick brown fox jumps over the lazy dog. " * 22
+    assert len(serving_speech._plan_chunks(types.SimpleNamespace(), adapters.OrpheusAdapter(), text)) > 1
 
 
 def test_the_adapter_maps_the_request_off_the_event_loop():
