@@ -16,7 +16,7 @@ Text → audio. The default `kokoro.yaml` uses 1 GPU. The weights use Apache-2.0
 The November 27, 2026 snippet run exercised speech synthesis on one H200.
 
 ```bash
-pip install "mstar-ai[kokoro]"
+uv pip install --torch-backend=auto "mstar-ai[kokoro]"
 python -m spacy download en_core_web_sm
 mstar serve kokoro
 ```
@@ -73,6 +73,8 @@ Request fields (on `/v1/audio/speech` the non-OpenAI ones go in `extra_body`):
 | `speed` | 1.0 | 0.25 to 4.0. |
 | `lang_code` | the voice's prefix | G2P language: `a` American English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Portuguese, `j` Japanese, `z` Mandarin. |
 | `phonemes` | none | Skip G2P and synthesize this phoneme string. |
+
+On Python 3.12, install `misaki[ja]>=0.9.4` for Japanese or `misaki[zh]>=0.9.4` for Mandarin. Install `misaki[en]>=0.9.4` for the English espeak-ng fallback. Without that fallback, Kokoro can skip English words outside its pronunciation dictionary.
 
 Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
 

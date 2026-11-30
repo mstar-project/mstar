@@ -14,8 +14,8 @@ Install `qwen-tts` with `--no-deps` to keep the serving environment’s Transfor
 Text → audio. The default `qwen3tts.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[qwen3_tts]"
-pip install --no-deps "qwen-tts==0.1.1"
+uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
+uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts
 ```
 
@@ -28,8 +28,8 @@ Text → audio. The default `qwen3tts_1p7b.yaml` uses 1 GPU. The weights use Apa
 The November 27, 2026 snippet run exercised CustomVoice synthesis on one H200.
 
 ```bash
-pip install "mstar-ai[qwen3_tts]"
-pip install --no-deps "qwen-tts==0.1.1"
+uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
+uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_1p7b
 ```
 
@@ -40,8 +40,8 @@ mstar serve qwen3_tts_1p7b
 Text → audio. The default `qwen3tts_voicedesign.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[qwen3_tts]"
-pip install --no-deps "qwen-tts==0.1.1"
+uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
+uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_voicedesign
 ```
 
@@ -52,8 +52,8 @@ mstar serve qwen3_tts_voicedesign
 Text, audio → audio. The default `qwen3tts_base.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[qwen3_tts]"
-pip install --no-deps "qwen-tts==0.1.1"
+uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
+uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_base
 ```
 

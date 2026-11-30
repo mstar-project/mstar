@@ -14,7 +14,7 @@ Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatt
 Text, audio → audio. The default `chatterbox.yaml` uses 1 GPU. The weights use MIT.
 
 ```bash
-pip install "mstar-ai[chatterbox]"
+uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
 mstar serve chatterbox
 ```
 
@@ -25,7 +25,7 @@ mstar serve chatterbox
 Text, audio → audio. The default `chatterbox_multilingual.yaml` uses 1 GPU. The weights use MIT.
 
 ```bash
-pip install "mstar-ai[chatterbox,chatterbox_multilingual]"
+uv pip install --torch-backend=auto "mstar-ai[chatterbox,chatterbox_multilingual]"
 mstar serve chatterbox_multilingual
 ```
 
@@ -36,7 +36,7 @@ mstar serve chatterbox_multilingual
 Text, audio → audio. The default `chatterbox_turbo.yaml` uses 1 GPU. The weights use MIT.
 
 ```bash
-pip install "mstar-ai[chatterbox]"
+uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
 mstar serve chatterbox_turbo
 ```
 
@@ -96,8 +96,10 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` a
 | `n_cfm_timesteps` | 10 (Turbo 2) | S3Gen Euler steps. |
 | `max_output_tokens` | up to `max_new_tokens_limit` | Speech tokens, 25 a second. |
 | `watermark` | `true` | `false` turns the PerTh mark off. |
-| `language_id` | `default_language` (`en`) | Multilingual only. |
+| `language_id` | `default_language` (`en`) | Multilingual only. Accepts `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `ru`, `sv`, `sw`, `tr` and `zh`. |
 | `sentence_chunking` | off | `true` splits long text into sentence groups of up to 400 characters, at most 32. |
+
+The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
 Deployment `model_kwargs`: `max_new_tokens_limit` (1000 in the shipped configs, sized with `max_concurrent_requests` to fit the T3 KV pool; raise `resources.t3_kv.max_num_pages` with it), `voices_dir`, `watermark`, `default_language`, `stream_chunk_tokens` (`0` synthesizes whole utterances, the reference path) and `stream_context_tokens`.
 

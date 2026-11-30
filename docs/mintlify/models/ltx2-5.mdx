@@ -14,7 +14,7 @@ Accept the LTX-2.x Community License for the [gated checkpoint](https://huggingf
 Text → video, audio. The default `ltx2_5.yaml` uses 2 GPUs. Beta. The weights use LTX-2.x Community License.
 
 ```bash
-pip install "mstar-ai[all]"
+uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve ltx2_5
 ```
 

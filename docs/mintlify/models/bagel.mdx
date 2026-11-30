@@ -16,7 +16,7 @@ Text, image → text, image. The default `bagel_single_gpu.yaml` uses 1 GPU. The
 The November 27, 2026 snippet run exercised image generation and editing on one H200.
 
 ```bash
-pip install "mstar-ai[bagel]"
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve bagel
 ```
 
@@ -27,7 +27,7 @@ mstar serve bagel
 Text, image → text, image. The default `bagel_cfg_parallel.yaml` uses 3 GPUs. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[bagel]"
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve bagel_cfg_parallel
 ```
 

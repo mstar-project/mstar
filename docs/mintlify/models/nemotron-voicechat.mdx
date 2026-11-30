@@ -14,7 +14,7 @@ The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a token
 Audio → text, audio. The default `nemotron_duplex.yaml` uses 1 GPU. Beta. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[all]"
+uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve nemotron_duplex
 ```
 

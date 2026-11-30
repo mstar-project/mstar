@@ -14,7 +14,7 @@ The default runs three workers on one NVIDIA GPU with MPS. An offline cache must
 Text, image, audio → text, audio. The default `minicpm_o.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[minicpm_o]"
+uv pip install --torch-backend=auto "mstar-ai[minicpm_o]"
 mstar serve minicpm_o
 ```
 

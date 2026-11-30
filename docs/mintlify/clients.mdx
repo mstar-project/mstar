@@ -79,7 +79,11 @@ print(reply.choices[0].message.content)
 
 ### Transcription {#transcription}
 
-`POST /v1/audio/transcriptions` takes a multipart `file` and the fields `language`, `prompt` (it reaches the model as `initial_prompt`), `response_format` (`json`, `text`, `verbose_json`, `srt`, `vtt`), `temperature`, `timestamp_granularities[]` and `stream` (`transcript.text.delta` events). A timestamped format or a granularity asks the model for timestamps (`word` for word timestamps); `canary`, `canary_qwen`, `parakeet` and `nemotron_asr` refuse a granularity with a 400.
+`POST /v1/audio/transcriptions` takes a multipart `file` plus optional fields. Use `language` to specify the language, `temperature` to set the sampling temperature, and `stream` for `transcript.text.delta` events.
+
+Whisper uses `prompt` as decoder context and Qwen3-ASR uses it as system-turn context. Both receive it as `initial_prompt`. Higgs Audio receives the prompt as its text instruction. The Canary, Canary-Qwen, Parakeet and Nemotron ASR adapters drop the prompt. Omnilingual ASR ignores it.
+
+`response_format` defaults to `json`. Other formats are `text`, `verbose_json`, `srt` and `vtt`. Leave `timestamp_granularities[]` unset by default. On Whisper, a timed format requests segment timestamps and `word` requests word timestamps. Canary, Canary-Qwen, Parakeet and Nemotron ASR reject an explicit granularity with HTTP 400.
 
 An upload longer than the model's clip is cut into windows at quiet points, and the windows run as parallel requests. Upload audio that decodes past 30 minutes is refused.
 

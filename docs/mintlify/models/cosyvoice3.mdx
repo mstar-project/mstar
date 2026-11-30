@@ -14,7 +14,7 @@ The default runs the language model, flow model and vocoder on one GPU. The opti
 Text, audio → audio. The default `cosyvoice3.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[cosyvoice3]"
+uv pip install --torch-backend=auto "mstar-ai[cosyvoice3]"
 mstar serve cosyvoice3
 ```
 

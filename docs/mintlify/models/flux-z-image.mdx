@@ -16,7 +16,7 @@ Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The weights us
 The November 27, 2026 snippet run exercised image generation and editing on one H200.
 
 ```bash
-pip install "mstar-ai[flux2_klein]"
+uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve flux2_klein
 ```
 
@@ -27,7 +27,7 @@ mstar serve flux2_klein
 Text, image → image. The default `flux2_klein_9b.yaml` uses 1 GPU. The weights use FLUX Non-Commercial.
 
 ```bash
-pip install "mstar-ai[flux2_klein]"
+uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve flux2_klein_9b
 ```
 
@@ -40,7 +40,7 @@ Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The weights use Apa
 A 256 × 256 image was generated on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[flux2_klein]"
+uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve z_image_turbo
 ```
 

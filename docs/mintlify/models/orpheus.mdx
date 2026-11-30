@@ -14,7 +14,7 @@ Obtain access to both gated Hugging Face repositories, [the fine-tuned weights](
 Text → audio. The default `orpheus_colocated.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[orpheus]"
+uv pip install --torch-backend=auto "mstar-ai[orpheus]"
 mstar serve orpheus
 ```
 

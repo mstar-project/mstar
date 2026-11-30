@@ -16,7 +16,7 @@ For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version
 Text, image, video → image, video, audio, action. The default `cosmos3_nano.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3
 ```
 
@@ -27,7 +27,7 @@ mstar serve cosmos3
 Text, image → action, video. The default `cosmos3_droid.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_droid
 ```
 
@@ -40,7 +40,7 @@ Text, image, video → text, image, video, action. The default `cosmos3_edge.yam
 A nine-frame clip at 192 × 320 ran on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_edge
 ```
 
@@ -51,7 +51,7 @@ mstar serve cosmos3_edge
 Text, image → action, video. The default `cosmos3_edge_droid.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_edge_droid
 ```
 
@@ -62,7 +62,7 @@ mstar serve cosmos3_edge_droid
 Text, image, video → image, video, audio. The default `cosmos3_super_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super
 ```
 
@@ -73,7 +73,7 @@ mstar serve cosmos3_super
 Text, image → video. The default `cosmos3_super_i2v_4step_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super_i2v_4step
 ```
 
@@ -84,7 +84,7 @@ mstar serve cosmos3_super_i2v_4step
 Text → image. The default `cosmos3_super_t2i_4step_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
 
 ```bash
-pip install "mstar-ai[cosmos3]"
+uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super_t2i_4step
 ```
 

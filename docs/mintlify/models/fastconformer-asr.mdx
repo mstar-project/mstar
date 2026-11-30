@@ -16,7 +16,7 @@ Audio → text. The default `canary.yaml` uses 1 GPU. The weights use CC-BY-4.0.
 The November 27, 2026 snippet run exercised transcription on one H200.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve canary
 ```
 
@@ -27,7 +27,7 @@ mstar serve canary
 Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The weights use CC-BY-4.0.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve canary_qwen
 ```
 
@@ -40,7 +40,7 @@ Audio → text. The default `parakeet.yaml` uses 1 GPU. The weights use CC-BY-4.
 The November 27, 2026 snippet run exercised transcription on one H200.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve parakeet
 ```
 
@@ -53,7 +53,7 @@ Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The weights use Open
 File transcription ran on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve nemotron_asr
 ```
 
@@ -80,7 +80,7 @@ print(client.transcribe("speech.wav", language="en"))
 
 ```bash
 curl -fsS http://localhost:8000/v1/audio/transcriptions \
-  -F file=@speech.wav -F response_format=text
+  -F file=@speech.wav -F language=en -F response_format=text
 ```
 
 ## Deployment configs {#configs}
@@ -95,8 +95,6 @@ Each key ships one config with both nodes on one worker.
 | `nemotron_asr.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
 
 Requests past the cap wait in the conductor. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
-
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

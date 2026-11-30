@@ -16,7 +16,7 @@ Text, image, audio → text. The default `phi4mm.yaml` uses 1 GPU. Beta. The wei
 Text chat ran on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[all]"
+uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve phi4mm
 ```
 

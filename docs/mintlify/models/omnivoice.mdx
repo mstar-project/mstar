@@ -14,8 +14,8 @@ The PyPI release lacks the required `omnivoice_flashinfer` module. Install the g
 Text, audio → audio. The default `omnivoice.yaml` uses 1 GPU. The weights use CC-BY-NC.
 
 ```bash
-pip install "mstar-ai[omnivoice]"
-pip install "git+https://github.com/k2-fsa/OmniVoice.git"
+uv pip install --torch-backend=auto "mstar-ai[omnivoice]"
+uv pip install --torch-backend=auto "git+https://github.com/k2-fsa/OmniVoice.git"
 mstar serve omnivoice
 ```
 

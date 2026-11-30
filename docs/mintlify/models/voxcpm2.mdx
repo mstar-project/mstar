@@ -14,7 +14,7 @@ A partial Hugging Face cache can contain the model weights but omit `audiovae.pt
 Text, audio → audio. The default `voxcpm2.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[voxcpm2]"
+uv pip install --torch-backend=auto "mstar-ai[voxcpm2]"
 mstar serve voxcpm2
 ```
 
