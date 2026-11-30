@@ -285,6 +285,31 @@ Apart from ``flash-attn`` and ``flash-attn-4``, these are installed by the extra
 installed ``torch`` must match your system CUDA toolkit — ``--torch-backend=auto`` handles
 that for you (next section).
 
+.. _rocm-flashinfer:
+
+AMD GPUs (ROCm): amd-flashinfer
+-------------------------------
+
+On AMD GPUs M* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on
+``amd-flashinfer``, AMD's FlashInfer fork, so every autoregressive model needs it there. It
+installs as the same ``flashinfer`` package as ``flashinfer-python``, which several extras pin
+(``bagel`` and others at 0.7.2), so it goes in place of ``flashinfer-python``: leave that one
+out when installing the extras (a uv overrides file with
+``flashinfer-python; sys_platform == "never"``, passed as ``--overrides``), or the extras
+replace the fork. It is Python plus HIP sources and compiles nothing at install time:
+
+.. code-block:: bash
+
+   git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
+   # the version override skips a slow walk over every git tag
+   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 \
+       uv pip install --overrides rocm-overrides.txt ./amd-flashinfer
+   python -c "import flashinfer.rocm"   # only the fork has this module
+
+Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
+(``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
+only.
+
 omnivoice (OmniVoice)
 ---------------------
 
