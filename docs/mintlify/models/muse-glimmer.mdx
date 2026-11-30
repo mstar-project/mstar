@@ -14,7 +14,7 @@ The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU
 Text, image → text. The default `muse_glimmer.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[bagel]"
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve muse_glimmer
 ```
 

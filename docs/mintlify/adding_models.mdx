@@ -53,7 +53,7 @@ In `declare_state`, name each resource and list all the nodes that share it. Orp
 
 ### Resource specs {#resource-specs}
 
-Each declaration builds a resource under its declared name. Read the [declaration and override table](/contributing/state-contract#resources) before choosing a YAML key.
+A host-only `Value` stays on the host. A paged array uses its name for the KV pool and the read’s key for attention. The [deployment override table](/contributing/state-contract#resource-notes) lists the resource and YAML keys for each declaration.
 
 ### Layouts {#layouts}
 
@@ -174,11 +174,9 @@ Return one capture config per inner region. With lease_before_step, replay exact
 
 ## Configure the deployment {#config-yaml}
 
-Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the deployment to the [model catalog](/models).
+Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the model name to the first column of a table in `docs/models.rst`, which the registration test reads. Add the deployment to the [Mintlify model catalog](/models) in `docs/mintlify/models.mdx` too.
 
-Start with all your model’s nodes on rank 0. The [Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml) maps `LLM` to `prefill` and `decode`, and `snac_decoder` to `snac_chunk`. [Placement and parallelism](/contributing/batching-and-placement#placement) explains how to change the layout once a request works.
-
-A single-GPU placement for Orpheus puts both nodes on rank zero. In a deployment YAML the relevant fields are:
+For a first deployment, follow the [single-GPU Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml). It places both nodes on rank 0.
 
 ```yaml
 model: orpheus
@@ -189,7 +187,7 @@ node_groups:
 
 ### Tuning resources per deployment {#tuning-resources-per-deployment}
 
-Set capacities by declaration name under resources. The [override table](/contributing/state-contract#resources) gives the keys accepted by each declaration.
+Set capacities under `resources` using the keys in the [override table](/contributing/state-contract#resource-notes). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
 
 ### Routing across data parallel replicas {#routing-across-data-parallel-replicas}
 
@@ -241,7 +239,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `validate_config_yaml(config: dict, config_path: str) → None`. Check a proposed deployment at load time. Return normally on success or raise ValueError with the incompatible setting.
 
-- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Return one WorkerGraph per worker assignment after validating the walks against node_groups.
+- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Validate the placement, then split each walk by its applicable `node_groups`. A worker can participate in several returned graphs.
 
 - `get_sharding_config(config_path: str) → ShardingConfig`. Merge the deployment’s groups and shard dimensions with the model defaults. Return the resulting ShardingConfig.
 
@@ -403,7 +401,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `can_use_accelerator_graphs(batch: ExecutingBatch, model_inputs: list[NodeInputs]) → bool`. Return True only when a captured forward supports this batch.
 
-- `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Return no value.
+- `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Resources are bound, but the engine has admitted and planned nothing. The hook must neither read nor modify resource state.
 
 - `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning.
 
@@ -413,7 +411,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
 
-- `spanned_outputs(graph_walk: str) → frozenset[str]`. Return output names with a per-row valid length along the last dimension.
+- `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
 
 - `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
 

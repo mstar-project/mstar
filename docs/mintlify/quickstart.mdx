@@ -44,4 +44,4 @@ The command prints the model’s answer. To try the other half of BAGEL, [genera
 - To change ports, devices, or authentication, use the <a id="options" href="/reference/cli">CLI reference</a>.
 - To reuse compiled kernels and compare first launch with restart, see <a id="startup-time" href="/cold-start">cold start</a>.
 
-Models with gated weights require Hugging Face access before startup. For example, accept the PaliGemma license before serving pi0.5.
+To download gated weights, authenticate with Hugging Face and accept the checkpoint’s license. pi0.5 first looks for a tokenizer in the policy checkpoint. If it needs to download the gated PaliGemma fallback, accept its license and authenticate with Hugging Face. A cached tokenizer works offline. [pi0.5 setup](/models/world-models#run-pi05).

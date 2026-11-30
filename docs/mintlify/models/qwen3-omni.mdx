@@ -16,7 +16,7 @@ Text, image, audio, video → text, audio. The default `qwen3omni_2gpu.yaml` use
 Chat with text and speech output ran on two H200s on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[qwen3_omni]"
+uv pip install --torch-backend=auto "mstar-ai[qwen3_omni]"
 mstar serve qwen3_omni
 ```
 

@@ -11,12 +11,12 @@ The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` t
 
 ### `minimax_h3` {#run-minimax-h3}
 
-Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The MiniMax H3 Community License excludes the EU, UK, South Korea and US. Commercial products and services with over US$20 million in annual revenue need prior written authorization. [License, sections I, II and IV](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
+Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The weights use the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
 
 The SP2 video deployment ran on two H200 GPUs. [PR #1155](https://github.com/mstar-project/mstar/pull/1155).
 
 ```bash
-pip install "mstar-ai[all]"
+uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve minimax_h3
 ```
 

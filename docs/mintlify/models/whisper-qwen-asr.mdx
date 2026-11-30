@@ -14,7 +14,7 @@ Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcrip
 Audio → text. The default `whisper_large.yaml` uses 1 GPU. The weights use Apache-2.0.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve whisper_large
 ```
 
@@ -27,7 +27,7 @@ Audio → text. The default `whisper_large_v3_turbo.yaml` uses 1 GPU. The weight
 The November 27, 2026 snippet run exercised transcription on one H200.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve whisper_large_v3_turbo
 ```
 
@@ -40,7 +40,7 @@ Audio → text. The default `qwen3_asr.yaml` uses 1 GPU. The weights use Apache-
 File transcription ran on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve qwen3_asr
 ```
 
@@ -53,7 +53,7 @@ Audio → text. The default `qwen3_asr_realtime.yaml` uses 1 GPU. The weights us
 The November 27, 2026 snippet run exercised live transcription on one H200.
 
 ```bash
-pip install "mstar-ai[asr]"
+uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve qwen3_asr_realtime
 ```
 
@@ -80,7 +80,7 @@ print(client.transcribe("speech.wav", language="en"))
 
 ```bash
 curl -fsS http://localhost:8000/v1/audio/transcriptions \
-  -F file=@speech.wav -F response_format=text
+  -F file=@speech.wav -F language=en -F response_format=text
 ```
 
 ## Deployment configs {#configs}
@@ -110,7 +110,8 @@ Request fields on `/v1/audio/transcriptions`. Fields that are not OpenAI's go in
 | `language` | detected | Forces the language: an ISO code, or for Qwen3-ASR also a name. |
 | `prompt` | none | Whisper: prior text as decoder context. Qwen3-ASR: system-turn context. `/generate` calls it `initial_prompt`. |
 | `task` | `transcribe` | Whisper only. `translate` translates into English. |
-| `response_format`, `timestamp_granularities` | `json` | Whisper: a timed format asks for segment timestamps, `word` for word timestamps. |
+| `response_format` | `json` | Choose `text` for plain text. On Whisper, `verbose_json`, `srt` and `vtt` request segment timestamps. |
+| `timestamp_granularities[]` | unset | On Whisper, request `segment` or `word` timestamps. |
 | `long_form` | `parallel` | Whisper: `sequential` decodes windows in order, each conditioned on the transcript so far and decoded again at rising temperatures when its text loops. Slower, and the only mode with that repetition guard. |
 | `window_seconds` | 30 s (Qwen3-ASR) | 5 s up to the clip limit. `1200` sends a whole Qwen3-ASR file as one request. |
 | `assistant_prefix` | none | Qwen3-ASR: text the transcript continues from. |

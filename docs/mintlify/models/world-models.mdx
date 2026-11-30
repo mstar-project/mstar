@@ -24,8 +24,8 @@ Image, actions → video frames. The default `waypoint.yaml` uses 1 GPU. The wei
 Use pip 24.3 or newer (or uv 0.4.0 or newer) for the pinned TAEHV archive. Older installers can report success with an empty `UNKNOWN` wheel. See [Waypoint attention setup](#waypoint-install) for flash-attn-4.
 
 ```bash
-pip install "mstar-ai[waypoint]"
-pip install --no-deps "taehv @ https://github.com/madebyollin/taehv/archive/7dc60ec6601af2e668e31bc70acc4cb3665e4c22.zip"
+uv pip install --torch-backend=auto "mstar-ai[waypoint]"
+uv pip install --torch-backend=auto --no-deps "taehv @ https://github.com/madebyollin/taehv/archive/7dc60ec6601af2e668e31bc70acc4cb3665e4c22.zip"
 mstar serve waypoint
 ```
 
@@ -38,7 +38,7 @@ Text, image, camera poses → video frames. The default `lingbot_world_1_3b.yaml
 A 29-frame rollout streamed in two chunks on one H200 on November 27, 2026.
 
 ```bash
-pip install "mstar-ai[lingbot_world]"
+uv pip install --torch-backend=auto "mstar-ai[lingbot_world]"
 mstar serve lingbot_world_1_3b
 ```
 
@@ -51,7 +51,7 @@ Text, image, robot state → action. The default `pi05.yaml` uses 1 GPU. The wei
 The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
 
 ```bash
-pip install "mstar-ai[pi05]"
+uv pip install --torch-backend=auto "mstar-ai[pi05]"
 mstar serve pi05
 ```
 
@@ -62,7 +62,7 @@ mstar serve pi05
 Video → embeddings. The default `vjepa2.yaml` uses 1 GPU. The weights use MIT.
 
 ```bash
-pip install "mstar-ai[vjepa2]"
+uv pip install --torch-backend=auto "mstar-ai[vjepa2]"
 mstar serve vjepa2
 ```
 
@@ -73,7 +73,7 @@ mstar serve vjepa2
 Video, actions → embeddings. The default `vjepa2_ac.yaml` uses 1 GPU. The license for the separately hosted AC weights is unverified.
 
 ```bash
-pip install "mstar-ai[vjepa2_ac]"
+uv pip install --torch-backend=auto "mstar-ai[vjepa2_ac]"
 mstar serve vjepa2_ac
 ```
 

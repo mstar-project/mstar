@@ -43,7 +43,7 @@ curl -sS http://localhost:8000/v1/chat/completions -H 'Content-Type: application
   -d '{"model": "sql", "messages": [{"role": "user", "content": "List the tables in a library database."}]}'
 ```
 
-For native `/generate`, pass `"lora_adapter": "sql"` in `model_kwargs`. Use the base model’s name to run without an adapter.
+For native `/generate`, pass `"lora_adapter": "sql"` in `model_kwargs`. To use the base weights on this route, omit `lora_adapter`. On an OpenAI route, set `model` to the base model’s name.
 
 ## Load or unload after startup {#runtime-updates}
 
