@@ -73,6 +73,9 @@ def fused_moe_kernel(
     compute_type: tl.constexpr,
     even_Ks: tl.constexpr,
     ACCUMULATE: tl.constexpr,
+    bias_ptr=None,
+    stride_bias_e=0,
+    HAS_BIAS: tl.constexpr = False,
 ):
     """Compute one ``[BLOCK_SIZE_M, BLOCK_SIZE_N]`` tile of the MoE output.
 
@@ -89,7 +92,8 @@ def fused_moe_kernel(
     block to the expert index.
 
     ``ACCUMULATE`` adds the tile into ``C`` instead of overwriting it (a
-    LoRA delta onto a base GEMM's output).
+    LoRA delta onto a base GEMM's output). ``HAS_BIAS`` adds the expert's
+    row of ``bias`` ``(E, N)`` before the routing weight (gpt-oss).
     """
     pid = tl.program_id(axis=0)
     num_pid_m = tl.cdiv(EM, BLOCK_SIZE_M)
@@ -136,6 +140,10 @@ def fused_moe_kernel(
         accumulator += tl.dot(a, b)
         a_ptrs += BLOCK_SIZE_K * stride_ak
         b_ptrs += BLOCK_SIZE_K * stride_bk
+
+    if HAS_BIAS:
+        bias = tl.load(bias_ptr + off_experts * stride_bias_e + offs_bn)
+        accumulator += bias[None, :].to(tl.float32)
 
     if MUL_ROUTED_WEIGHT:
         moe_weight = tl.load(topk_weights_ptr + offs_token, mask=token_mask, other=0)
@@ -289,6 +297,7 @@ def invoke_fused_moe_kernel(
     config: Dict[str, Any],
     compute_type: tl.dtype,
     accumulate: bool = False,
+    bias: torch.Tensor | None = None,
 ) -> None:
     """Launch :func:`fused_moe_kernel` with the right grid size.
 
@@ -318,9 +327,13 @@ def invoke_fused_moe_kernel(
         Dtype for the accumulator store.
     accumulate : bool
         Add into ``C`` rather than overwrite it.
+    bias : torch.Tensor, optional
+        Per-expert bias ``(E, N)``, added before the routing weight.
     """
     assert topk_weights.stride(1) == 1
     assert sorted_token_ids.stride(0) == 1
+    if bias is not None:
+        assert bias.shape == B.shape[:2] and bias.stride(1) == 1, (bias.shape, B.shape)
 
     EM = _grid_rows(sorted_token_ids, topk_ids, config["BLOCK_SIZE_M"])
 
@@ -356,6 +369,10 @@ def invoke_fused_moe_kernel(
         compute_type=compute_type,
         even_Ks=even_Ks,
         ACCUMULATE=accumulate,
+        # a stand-in pointer without a bias, never read
+        bias_ptr=B if bias is None else bias,
+        stride_bias_e=0 if bias is None else bias.stride(0),
+        HAS_BIAS=bias is not None,
         **config,
     )
 
@@ -458,6 +475,9 @@ def _apply_activation(x, ACTIVATION_TYPE: tl.constexpr):
     elif ACTIVATION_TYPE == "gelu":
         k = 0.7978845608028654  # sqrt(2/pi)
         return 0.5 * x * (1.0 + _tanh(k * (x + 0.044715 * x * x * x)))
+    elif ACTIVATION_TYPE == "swigluoai":
+        # gpt-oss's gate: x * sigmoid(1.702 x); `act_and_mul_kernel` multiplies by (up + 1)
+        return x * tl.sigmoid(1.702 * x)
     else:
         tl.static_assert(False, "Unsupported activation")
         return x
@@ -498,8 +518,12 @@ def act_and_mul_kernel(
         if HAS_SWIGLU_CLAMP:
             gate = tl.minimum(gate, SWIGLU_LIMIT)
             up = tl.maximum(tl.minimum(up, SWIGLU_LIMIT), -SWIGLU_LIMIT)
-        activated = _apply_activation(gate, ACTIVATION_TYPE).to(in_dtype)
-        out = activated * up
+        if ACTIVATION_TYPE == "swigluoai":
+            # (up + 1) * gate * sigmoid(1.702 gate), rounded once
+            out = _apply_activation(gate, ACTIVATION_TYPE) * (up.to(tl.float32) + 1.0)
+        else:
+            activated = _apply_activation(gate, ACTIVATION_TYPE).to(in_dtype)
+            out = activated * up
         tl.store(out_row + offset, out.to(out_dtype), mask=mask)
 
 

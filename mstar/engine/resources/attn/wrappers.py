@@ -1231,13 +1231,24 @@ class FlashInferMixedWrapper:
             self._done.record()
 
     @torch.compiler.disable
-    def run(self, q: torch.Tensor, kv_cache_layer: torch.Tensor) -> torch.Tensor:
+    def run(
+        self, q: torch.Tensor, kv_cache_layer: torch.Tensor, return_lse: bool = False,
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+        """The step's output, and with ``return_lse`` each query's natural-log log-sum-exp, as the
+        prefill wrapper's ``run`` (not with an fmha decode half, which reports none)."""
         n = self._num_rows
         rows = q[:n] if q.shape[0] >= n else torch.cat((q, q.new_zeros((n - q.shape[0], *q.shape[1:]))))
-        out = self._prefill.run(q, kv_cache_layer)
-        out_rows = self._decode.run(rows, kv_cache_layer)
+        if return_lse:
+            out, lse = self._prefill.run(q, kv_cache_layer, return_lse=True)
+            out_rows, lse_rows = self._decode.run(rows, kv_cache_layer, return_lse=True)
+        else:
+            out = self._prefill.run(q, kv_cache_layer)
+            out_rows = self._decode.run(rows, kv_cache_layer)
         m = min(n, out.shape[0])
         out[:m] = torch.where(
             self._dec_mask[:m].view(-1, 1, 1), out_rows[:m].to(out.dtype), out[:m],
         )
+        if return_lse:
+            lse[:m] = torch.where(self._dec_mask[:m].view(-1, 1), lse_rows[:m], lse[:m])
+            return out[: q.shape[0]], lse[: q.shape[0]]
         return out[: q.shape[0]]

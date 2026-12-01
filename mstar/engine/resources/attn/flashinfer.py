@@ -16,6 +16,7 @@ from mstar.engine.resources.attn.base import (
     own_queries,
 )
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
+from mstar.engine.resources.attn.sinks import apply_sinks_
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -62,6 +63,7 @@ class FlashInferManager(PlacedAttention):
         decode_fmha: bool = False,
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
+        sinks: bool = False,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
         self._splits = {split.combined_walk: split for split in splits}
@@ -98,11 +100,13 @@ class FlashInferManager(PlacedAttention):
             backend=backend,
             sm_scale=sm_scale,
         )
+        # the fmha decode kernel reports no lse, which the sinks scale by (`apply_sinks_`)
         self._decode_fmha = (
-            decode_fmha and dtype == torch.bfloat16 and sliding_window is None
+            decode_fmha and dtype == torch.bfloat16 and sliding_window is None and not sinks
             and fmha_decode_applies(device)
         )
         self._sm_scale = sm_scale
+        self._sinks = sinks
 
         # a split label's whole step's qo_indptr, for `select_last_hidden` (`kv_gather` plans this
         # rank's queries alone)
@@ -218,10 +222,12 @@ class FlashInferManager(PlacedAttention):
         self._default_layer_idx = layer_idx
 
     def fingerprint(self) -> bytes:
-        if self._window_left == -1 and self._sm_scale is None:
+        if self._window_left == -1 and self._sm_scale is None and not self._sinks:
             return super().fingerprint()
-        # the window and scale shape every later layer's K/V
-        return fingerprint(type(self).__name__, self._window_left, self._sm_scale)
+        # the window, scale and sinks shape every later layer's K/V
+        if not self._sinks:
+            return fingerprint(type(self).__name__, self._window_left, self._sm_scale)
+        return fingerprint(type(self).__name__, self._window_left, self._sm_scale, "sinks")
 
     def _cg_wrapper(
         self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool,
@@ -518,23 +524,37 @@ class FlashInferManager(PlacedAttention):
         k: torch.Tensor | None = None,
         v: torch.Tensor | None = None,
         layer_idx: int | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         # The K/V is already in the pages (the layer wrote it through the KV
         # resource) and the planned wrapper carries the layout, so `k`/`v` are
         # read only over a placed pool, where a step's own tokens attend each
         # other from them. Accepted so one layer body serves either backend —
         # see `requires_kv_write`. `layer_idx` matters only over a pool of more
-        # than one group (`set_default_layer_idx`).
+        # than one group (`set_default_layer_idx`). `sinks`: this layer's
+        # ``[num_qo_heads]`` sink logits, on an attention that declares them.
         if label is None:
             label = self._default_label
+        if (sinks is not None) != self._sinks:
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r} {'declares' if self._sinks else 'declares no'} "
+                f"sinks, and this call passes {'none' if sinks is None else 'them'}"
+            )
         if self._placement is not None:
+            # build refuses sinks over a placed pool; a second check costs nothing here
             return self._attend_placed(label, q, kv_cache_layer, k, v)
-        return self._attend(q, label, kv_cache_layer, layer_idx)
+        return self._attend(q, label, kv_cache_layer, layer_idx, sinks)
 
     @torch.compiler.disable
     def _attend(
         self, q: torch.Tensor, label: str, kv_cache_layer: torch.Tensor, layer_idx: int | None = None,
+        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
+        if sinks is not None and self._shard is not None:
+            # an exchange slices or trades heads, which the sinks would have to follow
+            raise NotImplementedError(
+                f"attention sinks over KV {self._kv_cache_name!r} on a node whose steps split over SP ranks"
+            )
         if self._shard is not None:
             # every rank stores a kv_gather attention's layers whole, heads over TP
             by_head = self._placement is None and self._split_exchange != "kv_gather"
@@ -548,7 +568,11 @@ class FlashInferManager(PlacedAttention):
                     f"KV {self._kv_cache_name!r} has more than one group, so its attention needs the "
                     "layer it runs: set_layer_idx, or run(layer_idx=)"
                 )
-        o = self._current_plan_states[label].run(q, kv_cache_layer)
+        if sinks is not None:
+            o, lse = self._current_plan_states[label].run(q, kv_cache_layer, return_lse=True)
+            apply_sinks_(o, lse, sinks)
+        else:
+            o = self._current_plan_states[label].run(q, kv_cache_layer)
         if o.dtype != q.dtype:
             o = o.to(q.dtype)
         return o

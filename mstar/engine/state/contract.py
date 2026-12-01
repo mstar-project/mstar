@@ -143,12 +143,19 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
+    """Softmax attention of each query over the entries its read's mask reaches. With ``sinks``, every read passes
+    ``sinks`` (q_heads,) on this rank, a logit per query head that joins each query's softmax denominator as a key
+    with no value (gpt-oss's learned sinks)."""
+
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
+    sinks: bool = False
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -236,6 +243,25 @@ class Read:
 
 
 @dataclass(frozen=True, kw_only=True)
+class YaRN:
+    """YaRN scaling (gpt-oss, DeepSeek-V3): each rotary frequency blended between its original and its value divided
+    by ``factor``, by a ramp over the dims that ``beta_fast`` and ``beta_slow`` place at the training length
+    ``original_max_position_embeddings`` (floored and ceiled unless ``truncate`` is False), and cos/sin scaled by
+    ``attention_factor``, or where it is None by ``mscale(mscale) / mscale(mscale_all_dim)`` with
+    ``mscale(m) = 0.1 * m * ln(factor) + 1``. transformers' default for a config that names neither (gpt-oss) is
+    ``0.1 * ln(factor) + 1``, which such a model passes as ``attention_factor``."""
+
+    factor: float
+    original_max_position_embeddings: int
+    beta_fast: float = 32.0
+    beta_slow: float = 1.0
+    mscale: float = 1.0
+    mscale_all_dim: float = 1.0
+    attention_factor: float | None = None
+    truncate: bool = True
+
+
+@dataclass(frozen=True, kw_only=True)
 class Rope:
     theta: float = 10000.0
     rotary_dim: int | None = None              # None: head_dim
@@ -246,11 +272,20 @@ class Rope:
     high_freq_factor: float | None = None
     old_context_len: int | None = None
     dtype: torch.dtype | None = None           # None: q's
-    table_dtype: torch.dtype | None = None     # None: angles in the kernel
+    table_dtype: torch.dtype | None = None     # None: angles in the kernel (a float32 table under yarn)
     longrope: LongRoPE | None = None           # None: one table for every request
+    yarn: YaRN | None = None                   # YaRN's frequencies and amplitude, rotated from a table
 
     def __post_init__(self):
         llama31 = (self.low_freq_factor, self.high_freq_factor, self.old_context_len)
+        if self.yarn is not None and (self.longrope is not None or self.scale != 1.0 or any(
+            f is not None for f in llama31
+        )):
+            raise ValueError(
+                f"Rope.yarn sets the frequencies itself, so it takes no longrope, scale 1.0 and no Llama 3.1 factors, "
+                f"and got longrope={self.longrope}, scale={self.scale}, (low_freq_factor, high_freq_factor, "
+                f"old_context_len)={llama31}"
+            )
         if self.longrope is not None and (self.scale != 1.0 or any(f is not None for f in llama31)):
             raise ValueError(
                 f"Rope.longrope divides the frequencies by its own factors, so it takes scale 1.0 and no Llama 3.1 "

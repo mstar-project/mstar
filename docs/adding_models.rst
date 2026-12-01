@@ -747,7 +747,12 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``prefill_vit``, is checked per request instead: an ids span, or a digest span that shares its
   step, on such a walk fails the request.
   ``Attend(q_heads=)`` is attention with the model's query heads, a multiple of
-  the entry's heads.
+  the entry's heads. ``Attend(q_heads=, sinks=True)`` adds learned sinks (gpt-oss): every read
+  passes ``sinks``, this rank's ``(q_heads,)`` logits, which join each query's softmax
+  denominator as a key with no value. Only a paged self-attention read takes it, on FlashInfer:
+  the kernel returns its log-sum-exp and the output is scaled by ``sigmoid(lse - sink)``
+  (``mstar/engine/resources/attn/sinks.py``). The fmha decode kernel, which reports no
+  log-sum-exp, is off for it, and a context-parallel pool or an SP-split step refuses it.
 - ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
   as a recurrent state. ``updates`` names the kernels that read and write one of its fields
   in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
@@ -768,7 +773,9 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   rotation's ``dtype`` and a ``table_dtype`` for a cos/sin table built once. ``longrope`` takes
   a ``LongRoPE``'s short and long factor sets, and a request rotates with the long set when the
   prompt length ``process_prompt`` sets under ``MAX_POSITION_KWARG`` passes the original context
-  (Phi-4-multimodal). On the contract
+  (Phi-4-multimodal). ``yarn`` takes a ``YaRN`` (gpt-oss): frequencies blended by its ramp,
+  cos/sin scaled by ``attention_factor``, rotated from a table built once in float32 as
+  transformers builds it and rounded to ``table_dtype`` when that is set. On the contract
   this picks the kernel, and a shared layer's ``rope_*`` arguments have no effect, so a port
   declares what its layer passed before. The counter is
   separate from log positions: a kept step advances it by each row's advance, a fork copies
