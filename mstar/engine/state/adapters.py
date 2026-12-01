@@ -1061,8 +1061,9 @@ class PagedLatentAttend(OpBinding):
     """`LatentAttend` on a latent array: FlashInfer's MLA attention over the array's pool."""
 
     def check(self, array: Array, key: str, read: Read) -> None:
-        if not isinstance(read.mask, Causal | Selected):
-            raise _no_layout(array, f"reads[{key!r}].mask must be Causal or Selected, the masks a latent read plans")
+        if not isinstance(read.mask, Causal | Selected | Window):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Selected or Window, the masks a latent read "
+                                    "plans")
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since FlashInfer's MLA plan has no walk")
         if not read.packed:
@@ -1081,6 +1082,8 @@ class PagedLatentAttend(OpBinding):
         steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
 
     def for_mask(self, mask: Mask) -> OpBinding:
+        if isinstance(mask, Window):
+            return WINDOW_LATENT_ATTEND
         return SELECTED_LATENT_ATTEND if isinstance(mask, Selected) else self
 
     def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_LatentRead":
@@ -1088,6 +1091,14 @@ class PagedLatentAttend(OpBinding):
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.reads[key] = run
+
+
+def with_sinks(attn: Any, q: torch.Tensor, sinks: torch.Tensor, **kwargs: Any) -> torch.Tensor:
+    """``attn.run``'s output with a value-less logit ``sinks[h]`` per head: scaled by ``exp(lse) / (exp(lse) +
+    exp(sink))``, from the natural log-sum-exp the kernel returns."""
+    out, lse = attn.run(q, return_lse=True, **kwargs)
+    keep = torch.sigmoid(lse.float() - sinks.float().view(1, -1))
+    return (out.float() * keep.unsqueeze(-1)).to(out.dtype)
 
 
 class _LatentRead:
@@ -1104,11 +1115,16 @@ class _LatentRead:
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
-        selected: torch.Tensor | None = None,
+        selected: torch.Tensor | None = None, sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if selected is not None:
             raise ValueError(f"Array {self._array.name!r}: selected, on a read whose mask picks no positions")
-        return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+        return self._dense(q, label, kv_cache_layer, q_pe, sinks)
+
+    def _dense(self, q, label, kv_cache_layer, q_pe, sinks):
+        if sinks is None:
+            return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+        return with_sinks(self._attn, q, sinks, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
 
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
         return self._attn.select_last_hidden(x, label=label)
@@ -1148,13 +1164,13 @@ class _SelectedRead(_LatentRead):
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
-        selected: torch.Tensor | None = None,
+        selected: torch.Tensor | None = None, sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if selected is None:
-            return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+            return self._dense(q, label, kv_cache_layer, q_pe, sinks)
         if _DEBUG_ASSERTS:
             self._check_distinct(selected)
-        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label)
+        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
 
     def _check_distinct(self, selected: torch.Tensor) -> None:
         picks = selected.sort(dim=1).values
@@ -1162,6 +1178,53 @@ class _SelectedRead(_LatentRead):
         if twice.any():
             raise ValueError(f"Array {self._array.name!r}: selected names a position twice in row "
                              f"{int(twice.nonzero()[0])}")
+
+
+class WindowLatentAttend(PagedLatentAttend):
+    """`LatentAttend` through a `Window`: FlashInfer's MLA plan for a step whose rows reach no more than the window,
+    and past it DSA's attention over each row's window, on a DSA resource of its own over the array's pool, whose
+    plan says which. The pool keeps every entry: freeing what falls out of every row's window is not done yet."""
+
+    @staticmethod
+    def window_key(key: str) -> str:
+        return f"{key}.window"
+
+    def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
+        attend, = super().specs(array, key, read)
+        return [attend, DSASpec(resource_key=self.window_key(key), nodes=array.nodes,
+                                config=DSAConfig(kv_cache=array.name, topk=read.mask.size))]
+
+    def steps(
+        self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
+    ) -> None:
+        super().steps(array, key, read, declared, segments, steps)
+        steps[self.window_key(key)] = DSAStep()
+
+    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_WindowRead":
+        read = next(read for read in array.reads.values() if isinstance(read.mask, Window))
+        return _WindowRead(array, resources[key], resources[self.window_key(key)], read.op.scale, read.mask.size)
+
+
+WINDOW_LATENT_ATTEND = WindowLatentAttend()
+
+
+class _WindowRead(_LatentRead):
+    """A latent read through a `Window`, which runs the dense plan while no row reaches past the window."""
+
+    def __init__(self, array: Array, attn: Any, dsa: Any, scale: float, size: int):
+        super().__init__(array, attn)
+        self._dsa, self._scale, self._size = dsa, scale, size
+
+    def run(
+        self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
+        selected: torch.Tensor | None = None, sinks: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if selected is not None:
+            raise ValueError(f"Array {self._array.name!r}: selected, on a Window read, which picks its own positions")
+        if not self._dsa.needs_selection(label):
+            return self._dense(q, label, kv_cache_layer, q_pe, sinks)
+        picks = self._dsa.window(self._size, label)
+        return self._dsa.attend(picks, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
 
 
 class DsaTopK(OpBinding):
@@ -2212,6 +2275,11 @@ class LatentHandle(PagedArrayHandle):
         super().__init__(array, resources, bindings, resolved)
         self._rank, self._rope_dim = self.storage._latent(array)
         self._fields = {"ckv", "kpe"} if self._rope_dim else {"ckv"}
+        # whether each layer's LatentAttend takes a sink per head
+        self._sinks = {
+            layer: isinstance(read.op, LatentAttend) and read.op.sinks
+            for read in array.reads.values() for layer in read_layers(array, read)
+        }
 
     def _check_labels(self, labels: set[str], segments) -> None:
         raise self._no_layout(f"a step touches labels {sorted(labels)}, and an MLA plan holds one label")
@@ -2253,9 +2321,12 @@ class LatentHandle(PagedArrayHandle):
         layer = self._layer_id(layer)
         if q is None:
             raise self._no_layout("a read with no op")
-        unknown = sorted(mask_args.keys() - {"q_pe", "selected"})
+        unknown = sorted(mask_args.keys() - {"q_pe", "selected", "sinks"})
         if unknown:
             raise self._no_layout(f"read arguments {unknown}, which neither LatentAttend nor a mask defines")
+        if ("sinks" in mask_args) != self._sinks[layer]:
+            raise self._refusal(f"a read {'with' if 'sinks' in mask_args else 'without'} sinks on layer {layer}, whose "
+                                f"LatentAttend declares sinks={self._sinks[layer]}")
         q_pe = mask_args.pop("q_pe", None)
         if (q_pe is None) == bool(self._rope_dim):
             raise self._refusal(f"a read with{'out' if q_pe is None else ''} q_pe, on a latent of rope_dim "
@@ -2329,6 +2400,7 @@ class DsaKeyHandle(ArrayHandle):
         super().__init__(array, resources)
         self._bindings = bindings
         (bound,) = bindings
+        self._op = bound.declared.op
         self._dsa = bound.binding.bind(array, resolved.resource_of[bound.key], resources)
 
     def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
@@ -2346,13 +2418,17 @@ class DsaKeyHandle(ArrayHandle):
 
     @torch.compiler.disable
     def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
-        """Each row's `TopK` picks for ``q``, with the head ``weights``."""
+        """Each row's `TopK` picks for ``q``, with the head ``weights``, and with a grouped TopK the ``pool`` it pools
+        a complete run with."""
         layer = self._layer_id(layer)
-        if q is None or mask_args.keys() != {"weights"}:
+        group = self._op.group
+        wanted = {"weights", "pool"} if group > 1 else {"weights"}
+        if q is None or mask_args.keys() != wanted:
             raise self._refusal(f"a read with q {'None' if q is None else 'given'} and arguments {sorted(mask_args)}, "
-                                "and TopK takes q and weights")
+                                f"and this TopK takes q and {sorted(wanted)}")
         self._record_read(layer)
-        return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label)
+        return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label, group=group,
+                                pool=mask_args.get("pool"))
 
     def _selects(self) -> bool:
         return self._dsa.needs_selection(self.label)
@@ -3256,7 +3332,10 @@ class PagedStorage(Storage):
             if not built:
                 resource_of[key] = binding.resource(array, key)
                 continue
-            (spec,) = built
+            # the read's own spec first, then any its binding keeps beside it under their own keys
+            spec, *companions = built
+            for companion in companions:
+                specs.setdefault(companion.resource_key, companion)
             resource_of[key] = next((
                 first for first, shared in specs.items() if shared.config == spec.config and not any(
                     array.reads[member].mask != read.mask and _share_a_walk(array.reads[member], read)

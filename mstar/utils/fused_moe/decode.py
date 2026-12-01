@@ -776,12 +776,12 @@ def routed_tuning(x, w13, top_k):
     return _tuning(x.device, (H, E, two_inter // 2, top_k), x.dtype)
 
 
-def routed_experts(x, w13, w2, topk_w, topk_ids, *, reduce=True):
+def routed_experts(x, w13, w2, topk_w, topk_ids, *, reduce=True, swiglu_limit=None):
     """``fused_experts`` for up to ``routed_tuning``'s ``pair_max_tokens`` tokens: per-pair
     GEMVs over ``w13 (E, 2I, H)`` / ``w2 (E, H, I)`` in ``x.dtype``, no shared expert, SwiGLU
-    and the routing weights in fp32. ``(T, H)``, or each slot's term ``(T, K, H)`` without
-    ``reduce``. ``topk_ids``: real experts only, distinct per token; the shapes must pass
-    ``routed_fits``."""
+    (clamped by ``swiglu_limit`` when given) and the routing weights in fp32. ``(T, H)``, or
+    each slot's term ``(T, K, H)`` without ``reduce``. ``topk_ids``: real experts only,
+    distinct per token; the shapes must pass ``routed_fits``."""
     T, H = x.shape
     K = topk_ids.shape[1]
     tuning = routed_tuning(x, w13, K)
@@ -792,7 +792,7 @@ def routed_experts(x, w13, w2, topk_w, topk_ids, *, reduce=True):
         act = torch.empty(T * K, w2.shape[2], dtype=torch.float32, device=x.device)
         ids, tw = topk_ids.contiguous(), topk_w.float().contiguous()
         gu, dn = _tiles(T, tuning)
-        _launch_gate_up(x, ids, w13, None, None, act, None, None, False, **gu)
+        _launch_gate_up(x, ids, w13, None, None, act, None, swiglu_limit, False, **gu)
         _launch_down(act, ids, tw, w2, None, None, out, None, False, **dn, reduce=reduce)
     return out
 

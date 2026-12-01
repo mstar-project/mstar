@@ -267,19 +267,26 @@ class LatentAttend(Op):
     """Absorbed multi-head latent attention. Head h scores a reached entry by ``q[h] . ckv`` plus ``q_pe[h] . kpe``,
     times ``scale``, and returns the softmax-weighted sum of ``ckv``, (tokens, q_heads, rank). It reads ``kpe`` where
     the entry has it. The caller folds the key up-projection into ``q`` and applies the value up-projection to the
-    result."""
+    result.
+
+    With ``sinks``, a read passes ``sinks``, fp32 (q_heads on this rank,): head h's softmax takes one more logit,
+    ``sinks[h]``, which weighs no entry, so the result is the plain one times ``exp(lse) / (exp(lse) + exp(sinks[h]))``
+    with ``lse`` the log-sum-exp of the head's scaled scores."""
 
     # the field every latent entry holds
     reads = ("ckv",)
     q_heads: int
     _: KW_ONLY
     scale: float    # the original query-key head dim's, which the absorbed width doesn't give
+    sinks: bool = False
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if not (isinstance(self.scale, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be a positive float, got {self.scale!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         ckv, kpe = entry.tensors["ckv"], entry.tensors.get("kpe")
         for name, tensor in (("ckv", ckv), ("kpe", kpe)):
             if tensor is not None and (len(tensor.shape) != 1 or tensor.shard is not None):
@@ -295,17 +302,26 @@ class TopK(Op):
     """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
     k)``, in fp32, and returns the positions of its ``count`` best, (tokens, count) int32, best first, ties to the
     earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
-    Another score is another op."""
+    Another score is another op.
+
+    With ``group`` g above 1, the entries pool in runs of g positions, run j holding positions j*g to j*g + g - 1. A read
+    passes ``pool``, a function from a complete run's keys, (runs, g, head_dim), and the position of each run's first
+    entry, (runs,), to each run's key, (runs, head_dim); each run is pooled once, when it completes. Row t at position
+    p scores the complete runs before its own, ``j < p // g``, by the same sum, and returns the positions of its
+    ``count // g - 1`` best runs' entries and of its own run's entries up to p, in no set order, -1 after them."""
 
     reads = ("k",)
     count: int
     _: KW_ONLY
     heads: int
+    group: int = 1
 
     def check(self, where: str, entry: Entry) -> None:
-        for name in ("count", "heads"):
+        for name in ("count", "heads", "group"):
             if not _is_positive(getattr(self, name)):
                 raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        if self.group > 1 and (self.count % self.group or self.count < 2 * self.group):
+            raise ValueError(f"{where}.count {self.count} must be a multiple of group {self.group}, at least two runs")
         k = entry.tensors["k"]
         if len(k.shape) != 1 or k.shard is not None:
             raise ValueError(f"{where}: TopK needs entry field k 1-D and unsharded, since every head scores it, and it "
