@@ -3,8 +3,9 @@
 Covers the hipified align op (vs the torch version), and the Triton fused
 MoE with default tiles and with every tuned config shipped for this GPU,
 each vs an fp32 torch MoE at Qwen3-Omni's expert sizes (E=128, Thinker
-hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6). Eager and
-graph replay. The table checks fail on an AMD GPU other than the MI300X
+hidden 2048 / inter 768 / top-8, Talker 1024 / 384 / top-6) and, where the
+MI300X's table has them, Qwen3.5-35B-A3B's (E=256, hidden 2048 / inter 512 /
+top-8). Eager and graph replay. The table checks fail on an AMD GPU other than the MI300X
 and the MI325X, the two Qwen3-Omni's tables ship for.
 
     pytest test/rocm/test_fused_moe.py
