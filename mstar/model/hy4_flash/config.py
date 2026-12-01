@@ -5,15 +5,14 @@ from dataclasses import dataclass, field, replace
 from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
 # The declared state of the one LLM node (`Hy4FlashModel.declare_state`): a latent array per attention kind with its
-# read, the compressed indexer's token keys and their top-k read, the Engram history and the sampler.
-# each with its own positions, whose resource key the `_kv` suffix names (`sparse_pos`, `swa_pos`)
+# read, the compressed indexer's token keys and their top-k read, the Engram history and the sampler. Each latent
+# array gets its own positions resource, keyed by the array's name with `_kv` replaced by `_pos` (`sparse_pos`,
+# `swa_pos`), since the two kinds rotate with different RoPE tables.
 KV_SPARSE, KV_SWA = "sparse_kv", "swa_kv"
 # read names share one namespace across a model's arrays
 SPARSE_ATTN, SWA_ATTN = "sparse_attn", "swa_attn"
 INDEX, TOPK = "index", "index_topk"
 ENGRAM_HIST, SAMPLER = "engram_hist", "sampler"
-# the walk metadata that carries a request's prompt length, which `process_prompt` sets
-PROMPT_LEN = "prompt_len"
 KERNELS = ("auto", "reference")
 
 SPARSE, SWA = "sparse", "swa"
@@ -127,14 +126,11 @@ class Hy4FlashConfig:
     max_output_tokens: int | None = None
 
     # --- serving knobs ---
-    quantization_config: Fp8BlockQuantConfig | None = None
     # "auto": the tuned kernels; "reference": op by op, the numerics anchor
     kernels: str = "auto"
-    graph_compile: bool = True
     # routed experts split whole across the TP group (64 per rank at TP8) rather than by intermediate slice, whose
     # 192-wide shards at TP8 leave the grouped GEMMs mostly padding and the fp8 kernels' 128 alignment unmet
     expert_parallel: bool = True
-    prefill_capture_batch_sizes: list[int] | None = None
 
     def __post_init__(self):
         n = self.num_hidden_layers
@@ -167,10 +163,6 @@ class Hy4FlashConfig:
     def tuned_kernels(self) -> bool:
         return self.kernels == "auto"
 
-    @property
-    def dense_fp8(self) -> bool:
-        return self.quantization_config is not None
-
     def attention(self, kind: str) -> MLAGeometry:
         """The MLA geometry of ``kind``'s layers."""
         return MLAGeometry(
@@ -179,7 +171,7 @@ class Hy4FlashConfig:
             q_lora_rank=self.q_lora_rank, kv_lora_rank=self.kv_lora_rank,
             qk_nope_head_dim=self.qk_nope_head_dim, qk_rope_head_dim=self.qk_rope_head_dim,
             v_head_dim=self.v_head_dim, rms_norm_eps=self.rms_norm_eps, mla_absorb=self.mla_absorb,
-            hidden_act=self.hidden_act, kernels=self.kernels, quantization_config=self.quantization_config,
+            hidden_act=self.hidden_act, kernels=self.kernels,
         )
 
     @property
@@ -200,8 +192,11 @@ class Hy4FlashConfig:
             raise ValueError(f"not a Hy4-flash config: model_type={text.get('model_type')!r}")
         if text.get("n_group", 1) != 1 or text.get("topk_group", 1) != 1:
             raise ValueError("n_group/topk_group != 1: the router is groupless")
-        if text.get("engram_fp8_embedding", False):
+        # absent, the reference's default (True)
+        if text.get("engram_fp8_embedding", True):
             raise ValueError("engram_fp8_embedding: the fp8 round trip on Engram lookups is not implemented")
+        if text.get("quantization_config") or hf_config.get("quantization_config"):
+            raise ValueError("an FP8 checkpoint: Hy4-flash serves the bf16 one (tencent/Hy4-flash) for now")
         if text.get("compressed_indexer_key_pooling", "gated") != "gated":
             raise ValueError(f"compressed_indexer_key_pooling={text['compressed_indexer_key_pooling']!r}: only "
                              "'gated' pooling is implemented")
@@ -239,8 +234,9 @@ class Hy4FlashConfig:
             sliding_window=text["sliding_window"],
             rope_theta=thetas.get(SPARSE, cls.rope_theta),
             swa_rope_theta=thetas.get(SWA, cls.swa_rope_theta),
-            index_n_heads=text.get("compressed_indexer_num_attention_heads", text["index_n_heads"]),
-            index_head_dim=text.get("compressed_indexer_head_dim", text["index_head_dim"]),
+            # the reference reads these two; the checkpoint's compressed_indexer_* copies of them it ignores
+            index_n_heads=text["index_n_heads"],
+            index_head_dim=text["index_head_dim"],
             index_topk=text["index_topk"],
             index_group=text.get("compressed_indexer_compress_ratio", text.get("index_kpool", 4)),
             hc_mult=text["hc_mult"], hc_eps=text["hc_eps"], hc_magnitude=text.get("hc_magnitude", 2.0),
@@ -267,7 +263,6 @@ class Hy4FlashConfig:
             bos_token_id=text.get("bos_token_id", 120000),
             eos_token_ids=tuple(eos) if isinstance(eos, list) else (eos,),
             pad_token_id=text.get("pad_token_id", 120002),
-            quantization_config=Fp8BlockQuantConfig.from_hf_config_dict(text.get("quantization_config")),
         )
 
     @classmethod
@@ -287,6 +282,5 @@ class Hy4FlashConfig:
             engram_pad_id=2, engram_lookup_table_size=500,
             bos_token_id=0, eos_token_ids=(1,), pad_token_id=2,
             max_position_embeddings=512, max_seq_len=256,
-            prefill_capture_batch_sizes=[1],
         )
         return replace(cfg, **overrides) if overrides else cfg

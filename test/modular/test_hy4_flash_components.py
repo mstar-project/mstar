@@ -58,7 +58,7 @@ def _published_config() -> dict:
         "n_routed_experts": 512, "n_shared_experts": 1, "num_experts_per_tok": 16, "routed_scaling_factor": 3.998,
         "norm_topk_prob": True, "engram_layer_ids": [2, 12, 22, 32],
         "engram_layer_head_vocab_sizes": {str(k): p for k, p in zip([2, 12, 22, 32], primes, strict=True)},
-        "max_position_embeddings": 1048576, "eos_token_id": 120025,
+        "max_position_embeddings": 1048576, "eos_token_id": 120025, "engram_fp8_embedding": False,
     }}
 
 
@@ -72,6 +72,18 @@ def test_config_from_the_published_geometry():
     assert cfg.attention(SPARSE).softmax_scale == 256 ** -0.5
     # the default schedule is the published one
     assert Hy4FlashConfig().layer_types == cfg.layer_types
+
+
+@pytest.mark.parametrize("change", ["fp8_checkpoint", "fp8_engram_by_default"])
+def test_config_refuses_what_is_not_served(change):
+    """The FP8 checkpoint, and the Engram fp8 round trip, which the reference turns on when the key is absent."""
+    hf = _published_config()
+    if change == "fp8_checkpoint":
+        hf["quantization_config"] = {"quant_method": "fp8", "weight_block_size": [128, 128]}
+    else:
+        del hf["text_config"]["engram_fp8_embedding"]
+    with pytest.raises(ValueError, match="FP8 checkpoint|engram_fp8_embedding"):
+        Hy4FlashConfig.from_hf_config(hf)
 
 
 def test_engram_hash_matches_a_direct_computation():

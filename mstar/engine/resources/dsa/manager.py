@@ -8,7 +8,8 @@ absorbed MLA over just the picked latents of the MLA cache. A step's rows come f
 rows, the position they start at and its pages.
 
 The keys live in per-request buffers that grow with the context and the selection runs per
-request on the host, so the path is eager only; past ``topk`` it decodes (one row per request).
+request on the host, so the path is eager only. Once a step's request reaches past ``topk``, every row of the step
+selects, prefill rows as well as decode rows, each over its request's keys up to its own position.
 The follow-up moves the keys onto the MLA cache's pages, under its page table, allocator and
 eviction, and gives selection and attention fixed-shape buffers so a decode can capture.
 """

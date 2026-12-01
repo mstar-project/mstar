@@ -25,7 +25,7 @@
       },
       {
         "group": "Reference",
-        "pages": ["architecture", "models", "asr", "api", "environment_variables"]
+        "pages": ["architecture", "models", "models/hy4-flash", "asr", "api", "environment_variables"]
       },
       {
         "group": "Contributing",

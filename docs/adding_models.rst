@@ -787,12 +787,20 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``LatentAttend(q_heads=, scale=)`` is absorbed MLA over a ``LatentEntry``. The model folds
   the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
   value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
-  which the absorbed width doesn't give. ``TopK(count=, heads=)`` is DSA's indexer over an
+  which the absorbed width doesn't give. ``LatentAttend(sinks=True)`` adds a value-less logit
+  per head, which the read takes as ``sinks`` (fp32, one per local head): the dense plan scales
+  its output by ``sigmoid(lse - sink)`` from the kernel's natural log-sum-exp, and a gathered
+  read puts it in the softmax. A latent read through ``Window(size)`` runs the dense plan while
+  no row of the step reaches past ``size`` and otherwise attends each row's window from the
+  pages, one window size per array. ``TopK(count=, heads=)`` is DSA's indexer over an
   entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
-  each query's ``count`` best positions. ``Selected(of=)`` sees only the positions passed as
-  ``selected``, which the ``TopK`` read of array ``of`` picked, and with ``selected=None`` what
-  ``Causal()`` sees. The two arrays hold an entry at the same positions, so analysis refuses
-  them with different ``verify_span``.
+  each query's ``count`` best positions. ``TopK(count=, heads=, group=g)`` scores runs of ``g``
+  keys instead, each pooled once by the read's ``pool(keys, first_positions)``: a query keeps
+  its ``count // g - 1`` best complete runs before its own (a tie to the earlier run) and its
+  own run up to itself, as Hy4-flash's compressed indexer does. ``Selected(of=)`` sees only the
+  positions passed as ``selected``, which the ``TopK`` read of array ``of`` picked, and with
+  ``selected=None`` what ``Causal()`` sees. The two arrays hold an entry at the same positions,
+  so analysis refuses them with different ``verify_span``.
 - ``Value(name, nodes=, layers=, entry=, updates=, verify_span=1)``: a rewritable array of one
   entry, such as a recurrent state. ``updates`` names the kernels that read and write one of its
   fields in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
@@ -1115,11 +1123,14 @@ The spec types are:
        runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
        outside the paged pool and the selection runs per request on the host, so the resource
        can't capture: the runner drops each graph config whose step reaches it and logs the
-       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
-       row per step. Once one row of a batch passes ``topk``, every row of it attends its
-       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
-       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
-       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
+       drop at error. Each row of a step, prefill or decode, selects over its request's keys
+       up to its own position, and once one request of a batch passes ``topk``, every row of
+       it attends its pick (GLM-5.2 still holds a prompt to ``topk`` in its own
+       ``preprocess``). On the state contract the engine builds it for a key ``Array`` with a
+       ``TopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2
+       declares under ``dsa_long_context``, and one per latent read through a ``Window`` (keyed
+       ``<read>.window``), which attends each row's window from the pages once a row reaches
+       past it. Planned: the keys move onto the MLA cache's pages under its page
        table, so the allocator, eviction and prefix caching cover them, and selection gets
        fixed-shape buffers so decode captures.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``

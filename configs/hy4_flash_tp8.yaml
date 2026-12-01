@@ -1,6 +1,7 @@
 model: "hy4_flash"
-# Tencent Hy4-flash (bf16, ~440 GB) on 8 GPUs of 141 GB: ~55 GB of weights per rank, the 64 GB of Engram tables
-# split by rows and the 512 routed experts split 64 per rank (model_kwargs.expert_parallel, the default).
+# Tencent Hy4-flash (bf16, ~440 GB) on 8 GPUs of 141 GB: ~55 GB of weights per rank, of which ~16 GB is its share of
+# the four Engram tables (~127 GB, split by rows), and the 512 routed experts split 64 per rank
+# (model_kwargs.expert_parallel, the default).
 # Resolve the checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
 #
 # Text only: the ViT and the DFly2 drafter in the checkpoint are skipped. Every step runs eager for now (the
@@ -17,7 +18,9 @@ model_kwargs:
 resources:
   # MLA latents, 576 dims x bf16 = 1152 B per token per layer: 12 sparse layers (13.8 KB/token) and 30 window layers
   # (34.6 KB/token), which keep every entry until window retention lands. 64 full windows of 128-token pages and
-  # the pool's sink page = 8193 pages, 1M tokens each, ~14 GB and ~36 GB per rank.
+  # the pool's sink page = 8193 pages, 1M tokens each, ~14 GB and ~36 GB per rank. Outside the pools, on every rank:
+  # the indexer's keys (12 layers x 256 B per token, ~3.2 GB at 64 full windows, up to twice that while a request's
+  # buffer grows) and a full-window prefill's fused-MoE scratch (~12 GB). Not yet measured at this load.
   sparse_kv:
     max_num_pages: 8193
     page_size: 128

@@ -55,9 +55,9 @@ def restore_fp32_params(module: nn.Module) -> None:
             param.data = param.data.float()
 
 
-def read_plan(keys, model: nn.Module, tp_rank: int, tp_size: int) -> tuple[set[str], dict[str, TensorSlice]]:
-    """The keys to read and the per-rank slices of the stacked experts (by expert, under EP) and the Engram tables
-    (by row)."""
+def read_plan(keys, model: nn.Module, tp_size: int) -> tuple[set[str], dict[str, TensorSlice]]:
+    """The keys to read and this rank's slices of the stacked experts (by expert, under EP) and the Engram tables
+    (by row), as the modules placed them."""
     remap = remapper(len(model.model.layers))
     wanted = {key for key in keys if remap(key) is not None}
     specs: dict[str, TensorSlice] = {}
@@ -95,7 +95,7 @@ def load_checkpoint(model: nn.Module, config, source: str, device, tp_group) -> 
             keys = list(f.keys())
     tp_rank = tp_group.rank if tp_group is not None else 0
     tp_size = tp_group.world_size if tp_group is not None else 1
-    wanted, specs = read_plan(keys, model, tp_rank, tp_size)
+    wanted, specs = read_plan(keys, model, tp_size)
     logger.info("Hy4-flash read plan: %d of %d keys, %d sliced (tp %d/%d)", len(wanted), len(keys), len(specs),
                 tp_rank, tp_size)
     weights = iter_safetensors_shards(source, device=device, keys=wanted, slice_spec=specs.get)

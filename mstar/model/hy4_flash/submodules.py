@@ -44,7 +44,7 @@ _PREFILL_TOKENS = 65536
 
 
 class Hy4FlashLLMSubmodule(ARNodeSubmodule):
-    """Embed, 42 decoder layers over iHC streams, the fp32 LM head and the sampler: one TP node.
+    """Embed, the decoder layers over iHC streams, the fp32 LM head and the sampler: one TP node.
 
     Every step runs eager for now: the compressed indexer's keys and the window reads past 512 tokens run on the DSA
     resource, which keeps per-request state on the host."""

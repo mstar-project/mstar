@@ -308,7 +308,8 @@ class TopK(Op):
     read passes ``pool``, a function from a complete run's keys, (runs, g, head_dim), and the position of each run's
     first entry, (runs,), to each run's key, (runs, head_dim); each run is pooled once, when it completes. Row t at
     position p scores the complete runs before its own, ``j < p // g``, by the same sum, and returns the positions of
-    its ``count // g - 1`` best runs' entries and of its own run's entries up to p, in no set order, -1 after them."""
+    its ``count // g - 1`` best runs' entries (ties to the earlier run) and of its own run's entries up to p, in no
+    set order, -1 after them."""
 
     reads = ("k",)
     count: int

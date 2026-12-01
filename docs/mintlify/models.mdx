@@ -27,6 +27,7 @@ Registered model families
 | `ripple_65b` *(Experimental)* | `ricursiveAI/Ripple-65B-Preview` | Ricursive's 65B dense text LLM: sliding-window and NoPE global attention layers 4:1, with a value residual from the token embeddings. BF16, TP2 or TP4. |
 | `nemotron_duplex` *(Beta)* | `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` | Full-duplex speech-to-speech (NemotronLabs VoiceChat-11B): Fast-Conformer encoder + Nemotron-H hybrid Mamba-2/attention backbone + EarTTS talker + RVQ codec; user speech in, agent text and 22.05 kHz speech out. |
 | `glm52` | `zai-org/GLM-5.2-FP8` | GLM-5.2 (753B/40B): MLA + DSA MoE causal LM, fp8 block-scale weights, TP8. |
+| `hy4_flash` *(Experimental)* | `tencent/Hy4-flash` | Tencent Hy4-flash (220B/12B): gated MLA with sinks, 1:3 sparse (compressed indexer) to 512-token window layers, iHC residuals, LatentMoE, Engram n-gram memory. bf16, TP8, text only; eager. See [Hy4-flash](/models/hy4-flash). |
 | `orpheus` | `canopylabs/orpheus-3b-0.1-ft` | TTS: Llama 3.2 3B LLM emitting audio tokens + SNAC 24 kHz decoder. |
 | `pi05` | `lerobot/pi05_base` | Pi0.5 vision-language-action robotics model (ViT encoder + LLM + flow action expert). A request sends one image per camera, up to the config's `num_cameras` (3 in `configs/pi05.yaml`). Cameras it leaves out are masked, as openpi does, and more images than that are a 400. `configs/pi05_droid.yaml` serves the DROID fine-tune (`lerobot/pi05_droid`) with openpi's DROID normalization: raw joint state in, joint velocities out. It also serves openpi's policy WebSocket, so openpi's DROID client connects unchanged (see [Using a Server](/clients#openpi-websocket)). `LLM` and `action_expert` share a KV cache, so `node_groups` must list them in one entry; the server refuses to start otherwise. |
 | `qwen3_5_{0.8,2,4,9,27}b` | `Qwen/Qwen3.5-4B` | Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear attention interleaved with full attention, plus a ViT tower. |
@@ -161,6 +162,16 @@ mstar serve ripple_65b --config configs/ripple_65b_tp2.yaml --gpus 0,1
 
 - Sampling defaults come from the checkpoint's `generation_config.json` (temperature 1.0 and top_p 0.95 for both), read from a local checkpoint or the cached Hub snapshot; the conductor never fetches it, and without it the same values apply. A request may set `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. `min_p` above 0 is refused, since neither checkpoint defaults one. With MTP drafting, only greedy, unpenalized sampling is served.
 - GLM-5.2's `max_tokens` may run to its serving window (`index_topk`, or `max_seq_len` with `dsa_long_context`). GLM-5.3-Flash holds contexts to `index_topk` (2048), where dense MLA computes exactly what its sparse attention does, so `max_tokens` above 2048 is a 400 rather than being shortened; under MTP, a `max_tokens` past the room the prompt leaves is refused too.
+
+## Hy4-flash (`hy4_flash`) {#hy4-flash-hy4-flash}
+
+Text chat on Tencent's Hy4-flash, bf16 on eight 141 GB GPUs (`configs/hy4_flash_tp8.yaml`):
+
+```bash
+mstar serve hy4_flash
+```
+
+The checkpoint's ViT and DFly2 drafter are not served yet; their weights are skipped. Every layer is gated MLA with a learned sink per head: 12 layers attend what the compressed indexer recalls (whole 4-token groups, up to 2048 positions; every earlier position below that) and 30 attend a 512-token window. Both kinds keep their latents in their own pool (`sparse_kv`, `swa_kv`), and the window pool keeps every entry for now. The 512 routed experts split 64 per rank (`model_kwargs.expert_parallel`, default true) and the four Engram tables by rows. Every step runs eager: the indexer and the window reads past 512 tokens run on the DSA resource, which keeps per-request state on the host, and prefix caching and chunked prefill are off. Sampling defaults to the card's temperature 0.9 and top_p 1.0; `reasoning_effort` (`high`, the template's default, or `no_think`) sets the chat template's thinking mode. The weights use the Tencent Hy License (Apache-2.0 with extra terms for large model-as-a-service businesses). The [Hy4-flash page](/models/hy4-flash) has the deployment, its settings and its limits.
 
 ## Muse Glimmer (`muse_glimmer`) {#muse-glimmer-muse-glimmer}
 
