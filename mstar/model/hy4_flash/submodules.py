@@ -23,6 +23,7 @@ from mstar.engine.state import (
     positions,
     sample,
 )
+from mstar.model.components import hyper_connection_kernels as hck
 from mstar.model.hy4_flash.components.engram import next_history, ngram_ids
 from mstar.model.hy4_flash.config import ENGRAM_HIST, INDEX, KV_SPARSE, KV_SWA, SAMPLER, Hy4FlashConfig
 from mstar.model.submodule_base import (
@@ -115,13 +116,17 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
         """The elementwise-heavy parts between the state calls, each compiled on its own (`graph_compile`): every
         layer's hyper-connection reads and writes with their norms, the router, the Engram block and the indexer's
         key and pooling. One code object per kind, so Dynamo traces each once and the layers reuse it; they compile
-        in the decode capture's warm-up, or on first use without capture."""
+        in the decode capture's warm-up, or on first use without capture. Where the fused hyper-connection kernels
+        serve (`Hy4DecoderLayer.fused_hc` on the GPU) they read the streams, and only the write before an Engram
+        block compiles."""
         if not self.config.graph_compile:
             return {}
-        regions: dict[str, list[tuple]] = {"language_model.model.hc_head": []}
+        fused = self.config.tuned_kernels and hck.available(
+            torch.empty(0, dtype=torch.bfloat16, device=self.get_device()))
+        regions: dict[str, list[tuple]] = {} if fused else {"language_model.model.hc_head": []}
         for i, layer in enumerate(self.language_model.model.layers):
             at = f"language_model.model.layers.{i}"
-            for name in ("attn_in", "mlp_in", "mlp_out"):
+            for name in ("mlp_out",) if fused else ("attn_in", "mlp_in", "mlp_out"):
                 regions[f"{at}.{name}"] = []
             if hasattr(layer.mlp, "gate"):
                 regions[f"{at}.mlp.gate"] = []

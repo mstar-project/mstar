@@ -7,17 +7,33 @@ from torch import nn
 
 from mstar.distributed.communication import CommGroup
 from mstar.model.components import RMSNorm
+from mstar.model.components import hyper_connection_kernels as hck
 from mstar.model.components.distributed import ColumnParallelLinear, VocabParallelEmbedding
 from mstar.model.hy4_flash.components.attention import Hy4Attention
 from mstar.model.hy4_flash.components.engram import EngramLayer
-from mstar.model.hy4_flash.components.ihc import HCSite, HyperHead, merge
+from mstar.model.hy4_flash.components.ihc import HCSite, HyperConnection, HyperHead, merge
 from mstar.model.hy4_flash.components.moe import DenseMLP, LatentMoE
+
+# a block's output and the gains it is written back with, which the next read writes first
+Write = tuple[torch.Tensor, torch.Tensor]
+
+
+def _fused_read(hc: HyperConnection | HyperHead, norm: RMSNorm, streams: torch.Tensor, write: Write | None):
+    """A hyper-connection's read (a block's, or the head's) and the norm after it through the fused kernels, ``write``
+    written first: the streams, the post gains (None at the head) and the normed input."""
+    head = isinstance(hc, HyperHead)
+    fn, scale, base = ((hc.hc_head_fn, hc.hc_head_scale, hc.hc_head_base) if head
+                       else (hc.hc_fn, hc.hc_scale, hc.hc_base))
+    return hck.hc_read(streams, fn, scale, base, norm.weight, rms_eps=hc.norm_eps, hc_eps=hc.hc_eps,
+                       norm_eps=norm.variance_epsilon, magnitude=None if head else hc.magnitude, write=write)
 
 
 class Hy4DecoderLayer(nn.Module):
     """Engram (on its layers) into the streams, then attention and the FFN, each read from and written back into the
     streams by its hyper-connection. Each block ends in its sandwich norm (``self_attn.post_proj_norm``, the FFN's
-    ``post_fc2_norm`` / ``combine_output_norm``)."""
+    ``post_fc2_norm`` / ``combine_output_norm``). A layer takes the previous layer's FFN write, which its first read
+    writes back, and leaves its own to the next: with the fused kernels (``fused_hc``) each write rides the read
+    after it."""
 
     def __init__(self, config, layer_idx: int, comm_group: CommGroup | None = None):
         super().__init__()
@@ -31,23 +47,39 @@ class Hy4DecoderLayer(nn.Module):
         self.post_attention_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         dense = config.mlp_layer_types[layer_idx] == "dense"
         self.mlp = DenseMLP(config, comm_group) if dense else LatentMoE(config, comm_group)
+        # the reads through `hyper_connection_kernels` where they serve the streams
+        self.fused_hc = config.tuned_kernels
 
     def forward(self, streams: torch.Tensor, position_ids: torch.Tensor, ngrams: torch.Tensor | None,
-                engram_mask: torch.Tensor | None) -> torch.Tensor:
+                engram_mask: torch.Tensor | None, write: Write | None = None) -> tuple[torch.Tensor, Write]:
+        """The streams after this layer's attention and the FFN's write, which the caller passes on."""
         if self.engram_layer is not None:
+            # the Engram block reads the streams themselves
+            if write is not None:
+                streams, write = self.mlp_out(*write, streams), None
             streams = streams + self.engram_layer(streams, ngrams, engram_mask)
-        post, x = self.attn_in(streams)
+        streams, post, x = self.attn_in(streams, write)
         streams, post, x = self.mlp_in(post, self.self_attn(x, position_ids), streams)
-        return self.mlp_out(post, self.mlp(x), streams)
+        return streams, (post, self.mlp(x))
 
-    # the elementwise work between the blocks, each a region the engine may compile on its own
-    def attn_in(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-        """The attention block's input: its hyper-connection's read of the streams, normed."""
+    def _fused(self, streams: torch.Tensor) -> bool:
+        return self.fused_hc and hck.available(streams)
+
+    # the elementwise work between the blocks, each a region the engine may compile on its own (unfused)
+    def attn_in(self, streams: torch.Tensor, write: Write | None = None):
+        """``write`` written back, then the attention block's input: its hyper-connection's read of the streams,
+        normed. Returns the streams, the read's post gains and the input."""
+        if self._fused(streams):
+            return _fused_read(self.hc_attn_layer.hc_pre, self.input_layernorm, streams, write)
+        if write is not None:
+            streams = merge(*write, streams)
         post, x = self.hc_attn_layer(streams)
-        return post, self.input_layernorm(x)
+        return streams, post, self.input_layernorm(x)
 
     def mlp_in(self, post: torch.Tensor, y: torch.Tensor, streams: torch.Tensor):
         """The attention block's output written back, and the FFN block's normed input."""
+        if self._fused(streams):
+            return _fused_read(self.hc_mlp_layer.hc_pre, self.post_attention_layernorm, streams, (post, y))
         streams = merge(post, y, streams)
         post, x = self.hc_mlp_layer(streams)
         return streams, post, self.post_attention_layernorm(x)
@@ -76,11 +108,19 @@ class Hy4FlashLanguageModel(nn.Module):
         """``(T,)`` ids -> the normed hidden states, of ``rows`` alone when given (the rows the caller samples)."""
         x = self.embed_tokens(input_ids)
         streams = x.unsqueeze(1).expand(-1, self.config.hc_mult, -1).contiguous()
+        write = None
         for layer in self.layers:
-            streams = layer(streams, position_ids, ngrams, engram_mask)
+            streams, write = layer(streams, position_ids, ngrams, engram_mask, write)
         if rows is not None:
             streams = streams.index_select(0, rows)
-        return self.norm(self.hc_head(streams))
+            write = (write[0].index_select(0, rows), write[1].index_select(0, rows))
+        return self.head(streams, write)
+
+    def head(self, streams: torch.Tensor, write: Write) -> torch.Tensor:
+        """The last FFN's write, then the streams' collapse and the model's norm."""
+        if self.layers[-1]._fused(streams):
+            return _fused_read(self.hc_head, self.norm, streams, write)[2]
+        return self.norm(self.hc_head(merge(*write, streams)))
 
 
 class Hy4FlashForCausalLM(nn.Module):
