@@ -23,6 +23,7 @@ from mstar.engine.resources.attn.wrappers import (
     FlashInferPrefillWrapper,
     FmhaDecodeWrapper,
     check_flashinfer_head_dim,
+    flashinfer_kernel_for_head_dim,
     fmha_decode_applies,
 )
 from mstar.engine.resources.base import CGSlotKey
@@ -88,6 +89,7 @@ class FlashInferManager(PlacedAttention):
         self._cg_plan_states: dict[CGSlotKey, AttentionWrapper] = {}
 
         check_flashinfer_head_dim(kv_config.head_dim, device)     # at load, not at the first plan
+        backend = flashinfer_kernel_for_head_dim(backend, kv_config.head_dim)
         self._wrapper_kv_kwargs = dict(
             num_qo_heads=kv_config.num_qo_heads,
             num_kv_heads=kv_config.num_kv_heads,
