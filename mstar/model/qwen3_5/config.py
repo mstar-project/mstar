@@ -38,6 +38,8 @@ Qwen3_5VisionConfig = QwenVisionConfig
 class Qwen3_5Config:
     num_hidden_layers: int
     hidden_size: int
+    # the dense MLP's; 0 on a MoE checkpoint (`qwen3_5_moe`), which has none
+    intermediate_size: int
     # per layer, LINEAR_ATTENTION or FULL_ATTENTION
     layer_types: list[str]
 
@@ -57,14 +59,6 @@ class Qwen3_5Config:
     rms_norm_eps: float
     max_position_embeddings: int
 
-    # the dense MLP's; a MoE checkpoint (`qwen3_5_moe`) has none
-    intermediate_size: int = 0
-    # MoE checkpoints: every layer's MLP is `num_experts` routed experts (softmax top-k,
-    # renormalized) plus one shared expert behind a sigmoid gate. 0 experts is the dense model.
-    num_experts: int = 0
-    num_experts_per_tok: int = 0
-    moe_intermediate_size: int = 0
-    shared_expert_intermediate_size: int = 0
     attn_output_gate: bool = False
     tie_word_embeddings: bool = False
     eos_token_id: int | list[int] | None = None
@@ -81,6 +75,12 @@ class Qwen3_5Config:
     mamba_ssm_dtype: str = "float32"
     # Filled from the tokenizer at model construction; see `stop_token_ids`.
     extra_stop_token_ids: tuple[int, ...] = ()
+    # MoE checkpoints: every layer's MLP is `num_experts` routed experts (softmax top-k,
+    # renormalized) plus one shared expert behind a sigmoid gate. 0 experts is the dense model.
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
 
     @classmethod
     def from_hf(cls, path: str | Path) -> "Qwen3_5Config":
@@ -91,6 +91,8 @@ class Qwen3_5Config:
         tc = raw.get("text_config", raw)
         # root first so `text_config` wins shared names; rope one level down
         merged = {**raw, **tc, **tc.get("rope_parameters", {})}
+        if merged.get("num_experts"):
+            merged.setdefault("intermediate_size", 0)
         known = {f.name for f in fields(cls)}
         return cls(**{k: v for k, v in merged.items() if k in known})
 

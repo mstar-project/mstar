@@ -790,6 +790,20 @@ def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
     )
 
 
+def _qwen3_5_moe(name, model_kwargs, tmp_path, monkeypatch):
+    """`_qwen3_5`'s shapes with routed experts, on the MoE class, whose LLM takes an
+    `ep_config` (the EP config's node groups are checked against it)."""
+    from dataclasses import replace
+
+    from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5MoeModel
+    dense = _qwen3_5(name, model_kwargs, tmp_path, monkeypatch)
+    config = replace(
+        dense.config, intermediate_size=0, num_experts=8, num_experts_per_tok=2,
+        moe_intermediate_size=128, shared_expert_intermediate_size=128,
+    )
+    return _bare(Qwen3_5MoeModel, config=config, vision_config=None, media=dense.media)
+
+
 def _muse_configs(text_cls, max_positions):
     """Small Muse text and vision shapes: the resource rules read the layer
     and head counts, not their sizes."""
@@ -950,6 +964,7 @@ _FACTORIES = {
     "ParakeetModel": _parakeet,
     "Phi4MMModel": _phi4mm,
     "Qwen3_5DenseModel": _qwen3_5,
+    "Qwen3_5MoeModel": _qwen3_5_moe,
     "Qwen3OmniModel": _qwen3_omni,
     "Qwen3TTSModel": _qwen3_tts,
     "Qwen3ASRModel": _qwen3_asr,

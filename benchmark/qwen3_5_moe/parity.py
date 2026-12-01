@@ -11,15 +11,20 @@ GPU only; nothing here runs in CI. Three phases, each writing JSON under ``--out
     mstar with the model's serving config (``--config`` to override) and
     ``sampler.enable_logprobs``, each prompt alone and then all at once, through
     ``/generate`` at temperature 0 with ``return_token_ids`` and ``return_logprobs``.
+    Writes ``run_<tag>.json``.
+``openai``
+    The same requests against a running OpenAI-compatible engine at ``--url`` (vLLM,
+    SGLang), then ``compare``: the yardstick for how far a bf16 engine lands from the
+    reference.
 ``compare``
     vLLM's rule for greedy parity in bf16: equal up to the first differing token, and
-    there mstar's token is in the reference's top-k. Logits: over the steps before the
-    first difference, mstar's log-prob of each token against the reference's.
+    there the served token is in the reference's top-k. Logits: over the steps before the
+    first difference, the served log-prob of each token against the reference's.
 
 Prompts: short text, two long ones (about 2k and 8k tokens, so the 8k one prefills in
 chunks), and two images.
 
-    python -m benchmark.qwen3_5_moe.parity --model qwen3_5_35b_a3b --out /tmp/parity
+    python -m benchmark.qwen3_5_moe.parity all --model qwen3_5_35b_a3b --out /tmp/parity
 """
 
 from __future__ import annotations
@@ -28,6 +33,7 @@ import argparse
 import base64
 import concurrent.futures
 import json
+import math
 import os
 import subprocess
 import sys
@@ -110,7 +116,12 @@ def reference(args) -> None:
     model = AutoModelForImageTextToText.from_pretrained(
         repo, dtype=torch.bfloat16, device_map="auto" if args.ref_gpus > 1 else "cuda",
     ).eval()
-    stop = [tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id]
+    # mstar's stops (`Qwen3_5Config.stop_token_ids`): config.json's eos and the tokenizer's
+    text_eos = model.config.get_text_config().eos_token_id
+    stop = sorted({
+        tok.convert_tokens_to_ids("<|im_end|>"), tok.eos_token_id,
+        *([text_eos] if isinstance(text_eos, int) else text_eos or []),
+    })
     rows = {}
     for key, (text, image) in _prompts(tok, args.no_images).items():
         content = [{"type": "text", "text": text}]
@@ -221,7 +232,45 @@ def serve(args) -> None:
             with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
                 futures = {k: pool.submit(_generate, url, t, i, _max_tokens(k, args)) for k, (t, i) in prompts.items()}
                 mixed = {k: f.result() for k, f in futures.items()}
-    _write(args.out / f"mstar_{args.tag}.json", {"single": single, "mixed": mixed})
+    _write(args.out / f"run_{args.tag}.json", {"single": single, "mixed": mixed})
+
+
+def _chat(url: str, model: str, text: str, image: str | None, max_tokens: int) -> dict:
+    """One greedy chat completion from an OpenAI-compatible engine (vLLM, SGLang): its ids,
+    log-probs and text."""
+    content: list[dict] = [{"type": "text", "text": text}]
+    if image is not None:
+        data = base64.b64encode(Path(_image_path(image)).read_bytes()).decode()
+        content.insert(0, {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{data}"}})
+    body = {
+        "model": model, "messages": [{"role": "user", "content": content}], "temperature": 0,
+        "max_tokens": max_tokens, "logprobs": True, "return_token_ids": True,
+        "chat_template_kwargs": {"enable_thinking": False}, "repetition_penalty": 1.0,
+    }
+    req = urllib.request.Request(
+        f"{url}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+    )
+    with urllib.request.urlopen(req, timeout=900) as r:
+        choice = json.loads(r.read())["choices"][0]
+    logprobs = [t["logprob"] for t in choice["logprobs"]["content"]]
+    ids = choice["token_ids"]
+    if choice.get("finish_reason") == "stop" and len(ids) == len(logprobs) + 1:
+        logprobs.append(0.0)  # the stop token, which some engines leave out of the log-probs
+    return {"ids": ids, "logprobs": logprobs, "text": choice["message"]["content"]}
+
+
+def openai(args) -> None:
+    """The same prompts against a running OpenAI-compatible server at ``--url``, to judge
+    mstar's distance from the reference against another engine's."""
+    from transformers import AutoTokenizer
+
+    repo = _hf_repo(args.model)
+    prompts = _prompts(AutoTokenizer.from_pretrained(repo), args.no_images)
+    single = {k: _chat(args.url, repo, t, i, _max_tokens(k, args)) for k, (t, i) in prompts.items()}
+    with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
+        futures = {k: pool.submit(_chat, args.url, repo, t, i, _max_tokens(k, args)) for k, (t, i) in prompts.items()}
+        mixed = {k: f.result() for k, f in futures.items()}
+    _write(args.out / f"run_{args.tag}.json", {"single": single, "mixed": mixed})
 
 
 # --- compare -----------------------------------------------------------------------------
@@ -238,11 +287,15 @@ def _agree(ids: list[int], ref: dict) -> dict:
 
 def compare(args) -> int:
     ref = json.loads((args.out / "reference.json").read_text())["rows"]
-    ours = json.loads((args.out / f"mstar_{args.tag}.json").read_text())
+    ours = json.loads((args.out / f"run_{args.tag}.json").read_text())
     failed = 0
     report = {}
     for mode in ("single", "mixed"):
+        if set(ours.get(mode, {})) != set(ref):
+            raise SystemExit(f"{mode}: served {sorted(ours.get(mode, {}))}, the reference has {sorted(ref)}")
         for key, row in ours[mode].items():
+            if len(row["logprobs"]) != len(row["ids"]) or not all(math.isfinite(x) for x in row["logprobs"]):
+                raise SystemExit(f"{mode}/{key}: {len(row['ids'])} ids but {len(row['logprobs'])} finite log-probs")
             verdict = _agree(row["ids"], ref[key])
             n = verdict["match"]
             deltas = [abs(a - b) for a, b in zip(row["logprobs"][:n], ref[key]["logprobs"][:n], strict=False)]
@@ -261,12 +314,13 @@ def compare(args) -> int:
 
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("phase", choices=("reference", "serve", "compare", "all"))
+    parser.add_argument("phase", choices=("reference", "serve", "openai", "compare", "all"))
     parser.add_argument("--model", default="qwen3_5_35b_a3b")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--config", help="serving config (default: the model's DEFAULT_CONFIGS one)")
     parser.add_argument("--tag", default="default", help="names the serve/compare outputs, per config")
     parser.add_argument("--gpus", help="CUDA_VISIBLE_DEVICES for the server")
+    parser.add_argument("--url", help="openai: a running OpenAI-compatible server, e.g. http://127.0.0.1:8000")
     parser.add_argument("--ref-gpus", type=int, default=1, help="> 1 spreads the reference over the visible GPUs")
     parser.add_argument("--max-tokens", type=int, default=64)
     parser.add_argument("--long-tokens", type=int, default=48)
@@ -278,7 +332,9 @@ def main() -> int:
         reference(args)
     if args.phase in ("serve", "all"):
         serve(args)
-    if args.phase in ("compare", "all"):
+    if args.phase == "openai":
+        openai(args)
+    if args.phase in ("compare", "all", "openai"):
         return compare(args)
     return 0
 

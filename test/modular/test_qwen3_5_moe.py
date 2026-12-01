@@ -32,7 +32,7 @@ HIDDEN, EXPERTS, TOP_K, INTER, SHARED = 64, 8, 2, 32, 48
 
 def _tiny(**overrides) -> Qwen3_5Config:
     return Qwen3_5Config(**{
-        "num_hidden_layers": 4, "hidden_size": HIDDEN,
+        "num_hidden_layers": 4, "hidden_size": HIDDEN, "intermediate_size": 0,
         "layer_types": [LINEAR_ATTENTION] * 3 + [FULL_ATTENTION],
         "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16,
         "linear_num_key_heads": 2, "linear_num_value_heads": 4, "linear_key_head_dim": 16,
@@ -167,6 +167,19 @@ def test_the_moe_mlp_equals_transformers_block():
     (ours, *_) = _loaded_mlps(None, None)
     x = _tokens()
     torch.testing.assert_close(ours(x), hf(x[None])[0], rtol=1e-5, atol=1e-5)
+
+
+@torch.no_grad()
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused Triton MoE and router run on a GPU")
+@pytest.mark.parametrize("tokens", [1, 4, 24, 300])
+def test_the_fused_moe_mlp_equals_transformers_block_in_bf16(tokens):
+    """The served path: the fused router (``fused_softmax_topk``) and the Triton experts,
+    per-pair GEMVs at a few tokens and grouped GEMMs above."""
+    hf = _hf_block().to("cuda", torch.bfloat16)
+    (ours, *_) = _loaded_mlps(None, None)
+    ours = ours.to("cuda", torch.bfloat16)
+    x = _tokens(tokens).to("cuda", torch.bfloat16)
+    torch.testing.assert_close(ours(x), hf(x[None])[0], rtol=2e-2, atol=2e-3)
 
 
 @torch.no_grad()

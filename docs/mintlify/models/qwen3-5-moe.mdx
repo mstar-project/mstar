@@ -3,7 +3,7 @@ title: "Qwen3.5 and Qwen3.6 MoE"
 description: "Serve a Qwen3.5 or Qwen3.6 mixture-of-experts checkpoint and send an image question."
 ---
 
-The Qwen3.5 and Qwen3.6 MoE checkpoints return text from text, images or video, on the same code as the dense Qwen3.5 models. Every layer's MLP is 256 routed experts (top-8) plus a gated shared expert. For one GPU, use `qwen3_5_35b_a3b` or `qwen3_6_35b_a3b`. The 122B-A10B shards over four GPUs.
+The Qwen3.5 and Qwen3.6 MoE checkpoints return text from text, images or video, on the same code as the dense Qwen3.5 models. Every layer's MLP is 256 routed experts (top-8) plus a gated shared expert. For one 141 GB GPU (an H200), use `qwen3_5_35b_a3b` or `qwen3_6_35b_a3b`. The 122B-A10B shards over four.
 
 ## Install and start {#serve}
 
@@ -100,22 +100,40 @@ print(text.decode())
 
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
-| `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B. 67 GB of weights leave about 60 GB of an H200 for KV, state and graphs. |
+| `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B, sized for a 141 GB H200: about 70 GB of weights (text and vision), 16 GB of DeltaNet state for its 129 slots and 128 prefix snapshots, and 5 GB of KV. It does not fit an 80 GB GPU as shipped. |
 | `configs/qwen3_5_122b_a10b_tp4.yaml` | 4 | TP4 | The default for the 122B-A10B: every rank holds a quarter of each expert. |
 | `configs/qwen3_5_122b_a10b_tp4_ep.yaml` | 4 | TP4, experts EP4 | 64 whole experts per rank; attention, the delta net and the shared expert stay TP4. |
 | `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
 
 All of them set `max_seq_len: 32768`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, copy the shipped YAML ([Config files](/serving#config-files)) and pass its local path.
 
 ## Settings and defaults {#options}
 
-The request knobs and the deployment keys are the dense Qwen3.5 models' ([Qwen3.5 and Qwen3.8](/models/qwen#options)). One more deployment key applies to the MoE checkpoints:
+Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI route. `temperature`, `top_p`, `max_tokens` and `seed` are the standard OpenAI fields.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `enable_thinking` | `true` | `false` writes an empty, closed `<think>` block, which turns reasoning off. `chat_template_kwargs.enable_thinking` works too. |
+| `top_k`, `min_p` | the checkpoint's | A `min_p` above 0 is refused unless the checkpoint's `generation_config.json` sets one. |
+| `repetition_penalty`, `penalize_prompt` | the checkpoint's, `true` | With `penalize_prompt: false` the penalty counts generated tokens only. |
+| `max_output_tokens` | 2048 | At most the checkpoint's `max_position_embeddings`. |
+| `return_token_ids` | `false` | Adds each text chunk's sampled ids to its `metadata` on `/generate`, stop tokens included. |
+| `return_logprobs` | `false` | Adds each token's log-prob to its chunk's `metadata`. Needs `resources: sampler: enable_logprobs: true` in the config. |
+
+Sampling defaults come from the checkpoint's `generation_config.json`, under whatever the request sets.
+
+Deployment keys in the YAML:
 
 | Key | Default | Effect |
 |---|---|---|
 | `node_groups[].ep_config.parallel` | `tp` | `ep` gives each rank of the LLM's group whole experts instead of a slice of every expert. `mask_padding` and `log_expert_load_every` are refused for these checkpoints. |
+| `resources.kv_cache.max_num_pages` | 2048 | KV pool size in 128-token pages. |
+| `resources.gdn_state.max_slots` | 256; 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. On the 35B-A3B each slot is about 63 MB in fp32. |
+| `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state memory and traffic at some precision. |
+| `resources.gdn_state.prefix_slots` | 0; 128 in the one-GPU configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
+| `prefill_token_buckets` | | The captured prefill ladder per walk. Each bucket adds captures and startup time. |
 
 ## Limits {#limits}
 

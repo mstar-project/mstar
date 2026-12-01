@@ -13,8 +13,9 @@ prefill_token_buckets:
     prefill_text: [32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048]
     mixed: [32, 64, 128, 256, 512, 1024, 2048]
 node_groups:
-  # Text, images and video on one GPU: the weights are 67 GB in bf16, and the
-  # encoder runs once per request, then idles.
+  # Text, images and video on one 141 GB H200: ~70 GB of bf16 weights, ~16 GB
+  # of fp32 DeltaNet state for the slots below, 5 GB of KV. The encoder runs
+  # once per request, then idles.
   - node_names: [LLM, vision_encoder]
     ranks: [0]
 resources:
