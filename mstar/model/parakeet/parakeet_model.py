@@ -225,10 +225,10 @@ class ParakeetModel(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device, autocast_dtype)
+            self._submodule_cache[node_name] = self._create_submodule(node_name, device, precision.param_dtype)
         return self._submodule_cache[node_name]
 
     def _weights(self, device: str, prefix: str):
@@ -236,14 +236,14 @@ class ParakeetModel(Model):
 
         return iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
 
-    def _create_submodule(self, node_name: str, device: str, autocast_dtype: torch.dtype | None):
+    def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype | None):
         if node_name == "audio_encoder":
             from mstar.model.components.fastconformer import FastConformerEncoder
             from mstar.model.components.fastconformer_submodule import FastConformerEncoderSubmodule
 
             encoder = FastConformerEncoder.load(
                 self.config.encoder, ((k.removeprefix("encoder."), v) for k, v in self._weights(device, "encoder.")),
-                device=device, dtype=autocast_dtype,
+                device=device, dtype=dtype,
             )
             return FastConformerEncoderSubmodule(encoder, normalize_features=self.config.normalize_features)
         if node_name == "transducer":

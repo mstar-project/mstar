@@ -1,5 +1,4 @@
 import logging
-from dataclasses import replace
 from typing import Any
 
 import torch
@@ -436,7 +435,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
         return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=False)
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.qwen3_5.submodules import (
             LLMSubmodule,
@@ -446,8 +445,6 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
         if node_name not in ("LLM", "vision_encoder"):
             return None
 
-        # the policy as resolved, YAML param dtype included
-        precision = replace(self.get_node_precision(node_name), param_dtype=dtype)
         weights_dir = self._resolve_weights()
 
         if node_name == "vision_encoder":
@@ -462,10 +459,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
                     "deployment asked for a vision_encoder node. Drop it from "
                     "`node_groups`."
                 )
-            tower = self._build(
-                lambda: Qwen3_5VisionModel(self.vision_config), dtype, device,
-                precision,
-            )
+            tower = self._build(lambda: Qwen3_5VisionModel(self.vision_config), precision, device, "model")
             load_qwen3_5_vision_weights(tower, weights_dir, device=device)
             tower.requires_grad_(False).eval()
             logger.info("Loaded Qwen3.5 vision tower onto %s", device)
@@ -475,10 +469,7 @@ class Qwen3_5DenseModel(MultimodalDecoderModel):
 
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights
 
-        model = self._build(
-            lambda: Qwen3_5ForCausalLM(self.config, tp_group), dtype, device,
-            precision,
-        )
+        model = self._build(lambda: Qwen3_5ForCausalLM(self.config, tp_group), precision, device, "model")
         load_qwen3_5_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded Qwen3.5 LLM submodule onto %s", device)

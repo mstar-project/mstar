@@ -46,7 +46,7 @@ class _Model(StubModel):
         dtype = {"inherit": self._dtype, "fp16": torch.float16, "opted_out": None}[node_name]
         return NodePrecision(dtype)
 
-    def get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
         return _Node()
 
     def get_node_resources(self):

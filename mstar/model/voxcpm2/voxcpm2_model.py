@@ -613,7 +613,7 @@ class VoxCPM2Model(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         sp_group=None,
     ) -> NodeSubmodule | None:
         del sp_group
@@ -625,7 +625,7 @@ class VoxCPM2Model(Model):
             checkpoint = self._checkpoint_dir()
             if node_name == "Talker":
                 submodule = submodules.TalkerSubmodule(
-                    load_generator(self.config, checkpoint, device, autocast_dtype or torch.bfloat16, tp_group),
+                    load_generator(self.config, checkpoint, device, precision.param_dtype or torch.bfloat16, tp_group),
                     self.config,
                     self.inference_timesteps,
                     compile_decode=self.compile_talker,

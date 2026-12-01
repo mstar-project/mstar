@@ -668,13 +668,13 @@ class Pi05Model(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # ``autocast_dtype`` (the node's param dtype) is not applied at
-        # allocation: everything loads in fp32 and the engine casts to
-        # ``get_node_precision`` after, which rounds exactly as a meta cast
-        # would and keeps the fp32 params the checkpoint's values. Pi0.5
-        # (~14 GB) does not hit the load-time peak the hint addresses.
+        # ``precision`` is not applied at allocation: everything loads in fp32
+        # and the engine narrows to it after, which rounds exactly as a meta
+        # cast would and keeps the fp32 params the checkpoint's values. Pi0.5
+        # (~14 GB) does not hit the load-time peak that allocating in the
+        # param dtype avoids.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)

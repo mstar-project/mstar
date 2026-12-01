@@ -651,7 +651,7 @@ def test_a_cpu_build_that_asks_for_the_lane_fails_at_startup():
         def get_node_precision(self, node_name):
             return NodePrecision(None)
 
-        def get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None):
+        def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
             return _Submodule() if node_name == "Codec" else _Node()
 
         def get_node_resources(self):

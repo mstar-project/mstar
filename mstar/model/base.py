@@ -1197,7 +1197,7 @@ class Model(ABC):
     @abstractmethod
     def get_submodule(
         self, node_name: str, device="cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None), sp_group=None,
         moe_parallel: "MoeParallelConfig | None" = None, cfg_group=None,
     ) -> torch.nn.Module | None:
         """Return the nn.Module for this node, or None for dummy mode.
@@ -1224,15 +1224,13 @@ class Model(ABC):
         node's routed experts. Passed only for a node in ``ep_enabled_nodes``
         whose group sets one; build MoE layers with ``instantiate_moe_block``.
 
-        ``autocast_dtype`` is the node's param dtype (``get_node_precision``,
-        after any YAML override; the name predates the policy), None for a node
-        that keeps the dtype it is built in. Models that build on the meta
-        device should apply the node's policy to the meta module
-        (``apply_precision``) *before* ``to_empty(device)``, so storage is
-        allocated directly in its final dtypes: casting after ``to_empty`` first
-        materialises every param in the meta default (float32), doubling the
-        load-time VRAM peak. The engine manager applies the same policy to the
-        returned module, a no-op once the model has.
+        ``precision`` is the node's policy as the deployment resolved it
+        (``get_node_precision`` with ``nodes.<name>.precision`` over it).
+        Allocate each param in its final dtype before the checkpoint loads into
+        it, usually by building on the meta device and calling
+        `materialize(module, precision, device)` in place of ``to_empty``. The
+        engine manager then applies the policy to the returned module
+        (`apply_loaded_precision`).
         """
         pass
 

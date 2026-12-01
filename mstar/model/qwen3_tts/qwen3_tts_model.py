@@ -45,7 +45,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import (
     PartitionDefinition,
 )
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -1189,7 +1189,7 @@ class Qwen3TTSModel(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         sp_group=None,
     ) -> NodeSubmodule | None:
         """Build only the node assigned to this worker and cache the wrapper."""
@@ -1201,15 +1201,9 @@ class Qwen3TTSModel(Model):
 
         self._ensure_full_snapshot()
         if node_name == "Talker":
-            submodule = self._create_talker_submodule(
-                device=device,
-                tp_group=tp_group,
-                autocast_dtype=autocast_dtype,
-            )
+            submodule = self._create_talker_submodule(device=device, tp_group=tp_group, precision=precision)
         elif node_name == "RefEncoder":
-            submodule = self._create_ref_encoder_submodule(
-                device=device, autocast_dtype=autocast_dtype
-            )
+            submodule = self._create_ref_encoder_submodule(device=device, precision=precision)
         else:
             submodule = self._create_codec_submodule(device=device)
         self._submodule_cache[node_name] = submodule
@@ -1219,7 +1213,7 @@ class Qwen3TTSModel(Model):
         self,
         device: str,
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         ) -> NodeSubmodule:
         from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
         from mstar.model.loader import LLAMA_STACKED_PARAMS, load_hf_weights
@@ -1231,9 +1225,7 @@ class Qwen3TTSModel(Model):
         # initialization and checkpoint tensors in device memory.
         with torch.device("meta"):
             talker = Qwen3TTSTalkerModel(self.config, comm_group=tp_group)
-        if autocast_dtype is not None:
-            talker = talker.to(autocast_dtype)
-        talker.to_empty(device=device)
+        talker = materialize(talker, precision, device, at="model")
 
         # The top-level checkpoint interleaves Talker and CodePredictor under
         # ``talker.*``; the Talker's rules drop the CodePredictor's keys.
@@ -1257,9 +1249,7 @@ class Qwen3TTSModel(Model):
                 self.config.code_predictor, self.config.talker.hidden_size, TalkerSubmodule.MAX_BATCH_SIZE,
                 embed_sum_dtype=None,
             )
-        if autocast_dtype is not None:
-            code_predictor = code_predictor.to(autocast_dtype)
-        code_predictor.to_empty(device=device)
+        code_predictor = materialize(code_predictor, precision, device, at="code_predictor")
         cp_weights = (
             (name.removeprefix(cp_prefix), tensor)
             for name, tensor in iter_safetensors_shards(
@@ -1322,7 +1312,7 @@ class Qwen3TTSModel(Model):
         return CodecSubmodule(decoder, self.config, watermarker=watermarker)
 
     def _create_ref_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
+        self, device: str, precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule:
         """Speaker encoder (main checkpoint) + codec encoder (speech tokenizer) for Base."""
         if not self.config.supports_reference_audio or self.config.speaker_encoder is None:
@@ -1338,8 +1328,7 @@ class Qwen3TTSModel(Model):
 
         # The x-vector is computed in the Talker's dtype, as the reference does.
         speaker_encoder = Qwen3TTSSpeakerEncoder(self.config.speaker_encoder)
-        if autocast_dtype is not None:
-            speaker_encoder = speaker_encoder.to(autocast_dtype)
+        speaker_encoder = apply_precision(speaker_encoder, precision, at="speaker_encoder")
         speaker_encoder = speaker_encoder.to(device=device)
         prefix = "speaker_encoder."
 

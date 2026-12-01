@@ -14,6 +14,7 @@ from torch import nn
 
 from mstar.conductor.request_info import DEFAULT_PARTITION, FINAL_PREFILL, CurrentForwardPassInfo
 from mstar.distributed.communication import CommGroup
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import AttentionStep, SamplingReqConfig
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import MAX_OUTPUT_TOKENS
@@ -149,7 +150,7 @@ class ModelIntegrationTests(unittest.TestCase):
 
     def test_local_checkpoint_node_runs_prefill_and_four_decode_steps(self):
         save_file(checkpoint(self.model.config), Path(self.directory) / "model.safetensors")
-        node = self.model.get_submodule("LLM", autocast_dtype=torch.float32)
+        node = self.model.get_submodule("LLM", precision=NodePrecision(torch.float32))
         kv, pos, local, global_ = bind_test_resources(node.model.model, self.model.config)
         local.select_last_hidden = lambda hidden: hidden[-1:]
         sampler = SimpleNamespace(sample=lambda request_ids, logits: logits.argmax(-1))
@@ -189,7 +190,7 @@ class ModelIntegrationTests(unittest.TestCase):
         torch.manual_seed(0)
         vision = {checkpoint_name(n): torch.randn_like(p) for n, p in tiny_encoder().named_parameters()}
         save_file({**checkpoint(self.model.config), **vision}, Path(self.directory) / "model.safetensors")
-        node = self.model.get_submodule("vision_encoder", autocast_dtype=torch.float32)
+        node = self.model.get_submodule("vision_encoder", precision=NodePrecision(torch.float32))
         tiles = [torch.rand(2, 3, 32, 32), torch.rand(1, 3, 32, 32)]
         inputs = node.prepare_inputs("prefill_image", info("prefill_image"), {"pixel_values": tiles})
         with torch.inference_mode():
@@ -218,7 +219,7 @@ class ModelIntegrationTests(unittest.TestCase):
 
     def test_load_dtype_and_reject_sequence_parallelism(self):
         save_file(checkpoint(self.model.config), Path(self.directory) / "model.safetensors")
-        node = self.model.get_submodule("LLM", autocast_dtype=torch.bfloat16)
+        node = self.model.get_submodule("LLM", precision=NodePrecision(torch.bfloat16))
         self.assertTrue(all(p.dtype == torch.bfloat16 and not p.is_meta for p in node.parameters()))
         self.assertFalse(node.training)
         with self.assertRaisesRegex(ValueError, "sequence parallelism"):

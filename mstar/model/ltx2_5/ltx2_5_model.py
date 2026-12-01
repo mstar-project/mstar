@@ -505,7 +505,9 @@ class LTX25Model(Model):
         # replicated, so nothing needs a shard_dim.
         return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={}, sp_enabled_nodes={DIT_NODE})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None, sp_group=None):
+    def get_submodule(
+        self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None), sp_group=None,
+    ):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, tp_group, sp_group)

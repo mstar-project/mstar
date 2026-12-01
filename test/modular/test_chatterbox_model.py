@@ -1130,11 +1130,12 @@ def test_s3gen_batching_is_bounded_and_single_requests_keep_the_plain_path():
     assert not sub.can_batch(None, many) and sub.can_batch(None, one * 2)
 
 
-def test_materialize_refuses_modules_with_computed_buffers():
+def test_materialize_checkpointed_refuses_modules_with_computed_buffers():
     """A meta build + to_empty() would hand back uninitialised memory for a
     buffer computed in __init__ (the GPU HiFT window came out as garbage that
     way); such modules must be built for real."""
-    from mstar.model.chatterbox.loader import materialize
+    from mstar.engine.precision import NodePrecision
+    from mstar.model.chatterbox.loader import materialize_checkpointed
 
     class WithWindow(torch.nn.Module):
         def __init__(self):
@@ -1146,8 +1147,8 @@ def test_materialize_refuses_modules_with_computed_buffers():
         bad = WithWindow()
         good = torch.nn.Linear(4, 4)
     with pytest.raises(ValueError, match="window"):
-        materialize(bad, "cpu", torch.float32)
-    assert materialize(good, "cpu", torch.float32).weight.device.type == "cpu"
+        materialize_checkpointed(bad, NodePrecision(torch.float32), "cpu")
+    assert materialize_checkpointed(good, NodePrecision(torch.float32), "cpu").weight.device.type == "cpu"
 
 
 def test_s3gen_context_window_bounds_the_solve_and_keeps_the_frame_bookkeeping():

@@ -190,7 +190,7 @@ You must implement these abstract methods:
    Qwen3.5 (through ``MultimodalDecoderModel``), Z-Image, Orpheus and Chatterbox are
    references.
 
-``get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None, sp_group=None, moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
+``get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None), sp_group=None, moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
    Build and return the ``NodeSubmodule`` for ``node_name``, and cache the result. Load
    weights here, on ``device``. Return ``None`` for dummy mode.
 
@@ -203,14 +203,15 @@ You must implement these abstract methods:
    ``MoeParallelConfig``. It is passed only to an EP-enabled node whose group sets one,
    so a model without MoE layers never receives it. See `Expert parallelism (MoE)`_.
 
-   ``autocast_dtype`` is the node's param dtype from ``get_node_precision`` (after any
-   YAML override; the name predates the policy), or ``None`` for a node that keeps the
-   dtype it is built in. If you build the module on the ``meta`` device, apply the node's
-   policy before calling ``to_empty(device)``:
-   ``apply_precision(module, self.get_node_precision(node_name))`` (from
-   ``mstar.engine.precision``). Casting after ``to_empty`` allocates every parameter in
-   float32 first, which doubles the peak VRAM during loading. The engine applies the same
-   policy to the module you return, which is a no-op once you have.
+   ``precision`` is the node's policy as the deployment resolved it: ``get_node_precision``
+   with the YAML's ``nodes.<name>.precision`` over it. Allocate each parameter in its
+   final dtype before the checkpoint loads, so it loads unrounded, usually by building
+   the module on the ``meta`` device and calling ``materialize(module, precision, device)``
+   (from ``mstar.engine.precision``) in place of ``to_empty(device)``. When the
+   module is only a part of the node, pass its path in the submodule as ``at``
+   (``at="model"``), since the policy's globs name paths in the submodule. The engine
+   applies the policy to the module you return and refuses a tensor loaded narrower than
+   the policy gives it, such as an fp32 island loaded in bfloat16.
 
    See `Step 4 — Implement the submodules`_.
 
@@ -2248,11 +2249,11 @@ Loading weights
 can the same code load both a single-GPU checkpoint and a tensor-parallel shard. See
 :ref:`Step 6 <tensor-parallelism>`. There are three layers:
 
-1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, materialize it
-   with ``to_empty(device=...)``, then call ``load_weights(module, source, device=...)``
-   from ``mstar.model.loader``. This function selects the correct safetensors iterator,
-   for a single file or for a sharded Hugging Face directory, and then calls
-   ``module.load_weights(weights)``.
+1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, allocate it
+   with ``materialize(module, precision, device)``, then call
+   ``load_weights(module, source, device=...)`` from ``mstar.model.loader``. This
+   function selects the correct safetensors iterator, for a single file or for a
+   sharded Hugging Face directory, and then calls ``module.load_weights(weights)``.
 2. Your module implements ``load_weights(self, weights)`` and delegates to
    ``load_hf_weights(self, weights, stacked_params=..., name_remapper=...)``. That
    function streams the ``(name, tensor)`` pairs and dispatches each pair to the
@@ -2266,11 +2267,11 @@ can the same code load both a single-GPU checkpoint and a tensor-parallel shard.
 .. code-block:: python
 
    # in the Model: build on meta, materialize, hand off to the driver
-   def _create_llm_submodule(self, device, tp_group=None):
+   def _create_llm_submodule(self, device, precision, tp_group=None):
        from mstar.model.loader import load_weights
        with torch.device("meta"):
            language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
-       language_model.to_empty(device=device)
+       language_model = materialize(language_model, precision, device, at="model")
        load_weights(language_model, local_dir, device=device)  # → module.load_weights(...)
        ...
 

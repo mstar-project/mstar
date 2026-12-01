@@ -254,7 +254,7 @@ def test_duplex_builds_every_node_on_meta(monkeypatch, node):
     model.model_path_hf, model.cache_dir = "unused", None
     _stub_checkpoint(monkeypatch)
 
-    def built(self, module, device, autocast_dtype, local_dir):
+    def built(self, module, device, precision, local_dir, at):
         assert next(module.parameters()).device.type == "meta"
         raise _LoadReachedError
 

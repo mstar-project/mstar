@@ -12,9 +12,9 @@ from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS
 from mstar.engine.engine import Engine
 from mstar.engine.precision import (
     NodePrecision,
-    apply_precision,
+    apply_loaded_precision,
     deployment_precisions,
-    precision_mismatches,
+    policy_dtypes,
 )
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -301,17 +301,19 @@ def refuse_combined_walks_across_tp_groups(
 
 
 def _refuse_conflicting_shared_modules(
-    submodules: dict[str, torch.nn.Module], precisions: dict[str, NodePrecision],
+    name: str, submodule: torch.nn.Module, precision: NodePrecision,
+    cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]],
 ) -> None:
-    """Refuse two nodes that share a module but cast it differently: the one
-    loaded later would silently set the other's numerics."""
-    for name, submodule in submodules.items():
-        bad = precision_mismatches(submodule, precisions[name])
-        if bad:
+    """Refuse a tensor of ``name`` that a node cast before it, or ``name`` under
+    another of the tensor's names, gives another dtype. Checked before ``name``
+    is cast, since that cast would set the other node's numerics. ``cast``
+    records each tensor's first node, name and dtype."""
+    for key, full, dtype in policy_dtypes(submodule, precision):
+        first, first_full, first_dtype = cast.setdefault(key, (name, full, dtype))
+        if first_dtype != dtype:
             raise ValueError(
-                f"node {name!r} does not hold the dtypes its precision policy gives it; "
-                f"a module it shares with another node was cast differently there: "
-                f"{bad[:5]}{' ...' if len(bad) > 5 else ''}"
+                f"{first_full} of node {first!r} and {full} of node {name!r} are one tensor, "
+                f"which their precision policies give {first_dtype} and {dtype}"
             )
 
 
@@ -367,15 +369,10 @@ class EngineManager:
         # every placed node's policy, this worker's or not (see deployment_precisions)
         policies = deployment_precisions(model, model_config, node_names)
 
-        # Allocation dtype hint for get_submodule: a node's params should be
-        # allocated directly in their param dtype (cast meta -> dtype before
-        # ``to_empty``) instead of allocating fp32 then down-casting after
-        # return — the latter doubles the load-time VRAM peak. The cast below
-        # applies the same resolved policy, so allocation and runtime agree.
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
-        precisions: dict[str, NodePrecision] = {}
+        cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]] = {}
         for name in sorted(node_names):
             precision = policies[name]
             # Sequence and CFG parallelism are opt-in per node; only forward
@@ -390,18 +387,14 @@ class EngineManager:
                     extra[key] = group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
-            submodule = model.get_submodule(
-                name, device, tp_group=joint.tp_group,
-                # the node's param dtype, under its pre-policy name
-                autocast_dtype=precision.param_dtype, **extra,
-            )
+            submodule = model.get_submodule(name, device, tp_group=joint.tp_group, precision=precision, **extra)
             if submodule is None:
                 continue
+            submodule = submodule.to(device=device)
+            _refuse_conflicting_shared_modules(name, submodule, precision, cast)
             # the one policy the load cast and every forward and capture use
-            precisions[name] = precision
-            submodules[name] = apply_precision(submodule.to(device=device), precision)
+            submodules[name] = apply_loaded_precision(submodule, precision)
         _refuse_split_combined_walks(submodules, model)
-        _refuse_conflicting_shared_modules(submodules, precisions)
         _refuse_speculated_spans(submodules, model)
         _refuse_unroutable_withholds(submodules, model)
         side_keys = _side_lane_keys(

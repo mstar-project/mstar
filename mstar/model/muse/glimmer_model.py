@@ -256,7 +256,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.muse import weight_loader
         from mstar.model.muse.submodules import (
@@ -270,7 +270,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
         if node_name == "vision_encoder":
             from mstar.model.muse.components.vision import MuseGlimmerVisionModel
 
-            tower = self._build(lambda: MuseGlimmerVisionModel(self.vision_config), dtype, device)
+            tower = self._build(lambda: MuseGlimmerVisionModel(self.vision_config), precision, device, "model")
             weight_loader.load_vision_weights(tower, weights_dir, device=device)
             tower.requires_grad_(False).eval()
             logger.info("Loaded Muse Glimmer vision encoder onto %s", device)
@@ -280,7 +280,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
 
         from mstar.model.muse.components.text import MuseGlimmerForCausalLM
 
-        model = self._build(lambda: MuseGlimmerForCausalLM(self.config, tp_group), dtype, device)
+        model = self._build(lambda: MuseGlimmerForCausalLM(self.config, tp_group), precision, device, "model")
         weight_loader.load_text_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded Muse Glimmer LLM onto %s", device)

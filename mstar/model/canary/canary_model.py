@@ -25,7 +25,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -299,10 +299,10 @@ class CanaryModel(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device, autocast_dtype)
+            self._submodule_cache[node_name] = self._create_submodule(node_name, device, precision)
         return self._submodule_cache[node_name]
 
     def _weights(self, device: str, *prefixes: str):
@@ -311,7 +311,7 @@ class CanaryModel(Model):
         for prefix in prefixes:
             yield from iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
 
-    def _create_submodule(self, node_name: str, device: str, autocast_dtype: torch.dtype | None):
+    def _create_submodule(self, node_name: str, device: str, precision: NodePrecision):
         if node_name == "audio_encoder":
             from mstar.model.components.fastconformer import FastConformerEncoder
             from mstar.model.components.fastconformer_submodule import FastConformerEncoderSubmodule
@@ -319,7 +319,7 @@ class CanaryModel(Model):
             prefix = "model.encoder."
             encoder = FastConformerEncoder.load(
                 self.config.encoder, ((k.removeprefix(prefix), v) for k, v in self._weights(device, prefix)),
-                device=device, dtype=autocast_dtype,
+                device=device, dtype=precision.param_dtype,
             )
             return FastConformerEncoderSubmodule(encoder)
         if node_name == "decoder":
@@ -329,7 +329,7 @@ class CanaryModel(Model):
 
             with torch.device("meta"):
                 decoder = CanaryDecoderModel(self.config)
-            decoder = _materialize(decoder, device, autocast_dtype)
+            decoder = materialize(decoder, precision, device, at="model")
             loaded = load_hf_weights(
                 decoder, self._weights(device, "model.decoder.", "proj_out."),
                 stacked_params=WHISPER_STACKED_PARAMS,
@@ -338,11 +338,3 @@ class CanaryModel(Model):
             check_loaded(decoder, loaded, "Canary decoder")
             return CanaryDecoderSubmodule(decoder.eval(), self.config)
         return None
-
-
-def _materialize(module: torch.nn.Module, device: str, dtype: torch.dtype | None) -> torch.nn.Module:
-    """Allocate a meta-built module on ``device``; cast first, so storage is
-    allocated in the target dtype rather than fp32 then down-cast."""
-    if dtype is not None:
-        module = module.to(dtype)
-    return module.to_empty(device=device)

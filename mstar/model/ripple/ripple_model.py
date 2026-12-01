@@ -119,14 +119,14 @@ class RippleModel(MultimodalDecoderModel):
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.ripple.language_model import RippleForCausalLM
         from mstar.model.ripple.submodules import RippleLLMSubmodule
 
         if node_name != "LLM":
             return None
-        model = self._build(lambda: RippleForCausalLM(self.config, tp_group), dtype, device)
+        model = self._build(lambda: RippleForCausalLM(self.config, tp_group), precision, device, "model")
         load_weights_into(
             model, iter_safetensors_shards(Path(self._resolve_weights()), device=device),
             stacked_params=_STACKED_PARAMS, strict=True,

@@ -62,7 +62,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision, apply_precision
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -1950,24 +1950,24 @@ class Cosmos3Model(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None), sp_group=None,
     ) -> torch.nn.Module | None:
-        # autocast_dtype is accepted for interface parity; each builder applies
-        # its node's precision policy on the meta module before to_empty.
         # sp_group is the DiT's sequence-parallel comm group (trivial unless the
         # config sets sp_size > 1); it is orthogonal to the tp_group.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, tp_group, sp_group)
+        submodule = self._create_submodule(node_name, device, precision, tp_group, sp_group)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Cosmos3 submodule for %s", node_name)
         return submodule
 
-    def _create_submodule(self, node_name: str, device: str, tp_group=None, sp_group=None):
+    def _create_submodule(
+        self, node_name: str, device: str, precision: NodePrecision, tp_group=None, sp_group=None,
+    ):
         if node_name == DIT_NODE:
             return Cosmos3DiTSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group, sp_group=sp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group, sp_group=sp_group),
                 config=self.config,
                 scheduler=self._build_scheduler(),
                 # Chained windows re-encode the frames they continue from: the
@@ -2000,7 +2000,7 @@ class Cosmos3Model(Model):
             # The same transformer instance as the DiT node (built once, cached
             # below): one copy of the text weights, shared kv/attn resources.
             return Cosmos3ReasonerSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group, sp_group=sp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group, sp_group=sp_group),
                 config=self.config,
                 encoders=(self._vision_encoder(),),
             )
@@ -2028,14 +2028,14 @@ class Cosmos3Model(Model):
             return diffusers.UniPCMultistepScheduler
         raise ValueError(f"Unsupported Cosmos3 scheduler class {name!r}")
 
-    def _build_transformer(self, device: str, tp_group=None, sp_group=None):
+    def _build_transformer(self, device: str, precision: NodePrecision, tp_group=None, sp_group=None):
         # Built once per process: the DiT and the reasoner nodes share it.
         if self._transformer is not None:
             return self._transformer
-        self._transformer = self._build_transformer_uncached(device, tp_group=tp_group, sp_group=sp_group)
+        self._transformer = self._build_transformer_uncached(device, precision, tp_group=tp_group, sp_group=sp_group)
         return self._transformer
 
-    def _build_transformer_uncached(self, device: str, tp_group=None, sp_group=None):
+    def _build_transformer_uncached(self, device: str, precision: NodePrecision, tp_group=None, sp_group=None):
         from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
         from mstar.model.cosmos3.loader import load_transformer_weights
 
@@ -2045,18 +2045,17 @@ class Cosmos3Model(Model):
         # path the other model packages use. bf16 matches the published
         # checkpoint exactly and halves resident weight memory vs the float32
         # meta default.
-        # Always meta: both branches below call ``to_empty``, which re-allocates
-        # uninitialized storage and drops whatever construction produced, so
-        # building on CPU only pays for allocation + parameter init that is then
-        # thrown away (seconds per billion params on the skip_weight_loading
-        # path). Same shape as the orpheus / higgs_audio builders.
+        # Always meta: ``materialize`` re-allocates uninitialized storage and
+        # drops whatever construction produced, so building on CPU only pays
+        # for allocation + parameter init that is then thrown away (seconds per
+        # billion params on the skip_weight_loading path). Same shape as the
+        # orpheus / higgs_audio builders.
         with torch.device("meta"):
             model = Cosmos3OmniTransformer(self.config, comm_group=tp_group, sp_group=sp_group)
-        apply_precision(model, TRANSFORMER_PRECISION)
+        model = materialize(model, precision, device, at="transformer")
         if self.skip_weight_loading:
-            return model.to_empty(device=device)
+            return model
 
-        model.to_empty(device=device)
         load_transformer_weights(model, self._ensure_repo(), device=device)
         model.eval()
         return model

@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -40,7 +41,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import (
     PartitionDefinition,
 )
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -503,7 +504,7 @@ class FishS2ProModel(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         sp_group=None,
     ) -> NodeSubmodule | None:
         del sp_group
@@ -515,7 +516,9 @@ class FishS2ProModel(Model):
             return self._submodule_cache[node_name]
         self._ensure_full_snapshot()
         if node_name == "AR":
-            submodule = self._create_ar_submodule(device, autocast_dtype or torch.bfloat16)
+            submodule = self._create_ar_submodule(
+                device, replace(precision, param_dtype=precision.param_dtype or torch.bfloat16),
+            )
         elif node_name == "Codec":
             submodule = self._create_codec_submodule(device)
         else:
@@ -523,7 +526,7 @@ class FishS2ProModel(Model):
         self._submodule_cache[node_name] = submodule
         return submodule
 
-    def _create_ar_submodule(self, device: str, dtype: torch.dtype) -> NodeSubmodule:
+    def _create_ar_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.fish_s2_pro.components.fast_ar import FishFastAR
         from mstar.model.fish_s2_pro.components.slow_ar import FishSlowAR
         from mstar.model.fish_s2_pro.submodules import ARSubmodule
@@ -532,8 +535,8 @@ class FishS2ProModel(Model):
         with torch.device("meta"):
             slow_ar = FishSlowAR(self.config)
             fast_ar = FishFastAR(self.config.fast_ar)
-        slow_ar = slow_ar.to(dtype).to_empty(device=device)
-        fast_ar = fast_ar.to(dtype).to_empty(device=device)
+        slow_ar = materialize(slow_ar, precision, device, at="slow_ar")
+        fast_ar = materialize(fast_ar, precision, device, at="fast_ar")
         slow_ar.load_weights(iter_safetensors_shards(self.local_dir, device=device, prefix="text_model."))
         load_fast_ar_weights(
             fast_ar,

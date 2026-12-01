@@ -570,8 +570,11 @@ autocast. A ``nodes:`` block tightens it for one deployment:
          param_dtype: float32     # also: fp32_modules: [...], autocast: false
 
 YAML can turn autocast off but not on, add fp32 modules but not remove the model's, and
-cannot give a param dtype to a node pinned to its build dtype. The old model-wide
-``autocast_dtype:`` key raises an error at load. See :doc:`adding_models`.
+cannot give a param dtype to a node pinned to its build dtype. A block that widens a
+tensor the model allocates narrower fails at load, since its weights would load already
+rounded. That includes ``param_dtype: float32``, or an added fp32 module, for a node
+whose model builds it in bfloat16 whatever the policy says.
+The old model-wide ``autocast_dtype:`` key raises an error at load. See :doc:`adding_models`.
 
 ``prefix_cache: false`` turns cross-request prefix reuse off for that cache, and
 ``prefix_cache_salt`` keeps two otherwise identical deployments off each other's

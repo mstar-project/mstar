@@ -634,10 +634,10 @@ class Wan22Model(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None, cfg_group=None,
+        precision: NodePrecision = NodePrecision(None), sp_group=None, cfg_group=None,
     ) -> torch.nn.Module | None:
-        # ``autocast_dtype`` exists for interface parity only: weights load in the
-        # checkpoint's own dtypes. ``sp_group`` and ``cfg_group`` reach the dit only.
+        # ``precision`` exists for interface parity only: each builder allocates in the
+        # dtypes ``_NODE_PRECISION`` gives its node. ``sp_group`` and ``cfg_group`` reach the dit only.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, sp_group=sp_group, cfg_group=cfg_group)

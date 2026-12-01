@@ -800,7 +800,7 @@ class ChatterboxModel(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         sp_group=None,
     ) -> NodeSubmodule | None:
         del sp_group
@@ -809,7 +809,7 @@ class ChatterboxModel(Model):
         if node_name == VOICE_ENCODER_NODE:
             submodule = self._create_voice_encoder_submodule(device)
         elif node_name == T3_NODE:
-            submodule = self._create_t3_submodule(device, tp_group, autocast_dtype)
+            submodule = self._create_t3_submodule(device, tp_group, precision)
         elif node_name == S3GEN_NODE:
             submodule = self._create_s3gen_submodule(device)
         else:
@@ -865,15 +865,15 @@ class ChatterboxModel(Model):
         )
 
     def _create_t3_submodule(
-        self, device: str, tp_group=None, autocast_dtype: torch.dtype | None = None,
+        self, device: str, tp_group=None, precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule:
         from mstar.model.chatterbox.components.t3 import T3Model
-        from mstar.model.chatterbox.loader import iter_weights, materialize
+        from mstar.model.chatterbox.loader import iter_weights, materialize_checkpointed
         from mstar.model.chatterbox.submodules import BuiltinT3Voice, T3Submodule
 
         with torch.device("meta"):
             model = T3Model(self.config.t3, comm_group=tp_group)
-        materialize(model, device, autocast_dtype)
+        materialize_checkpointed(model, precision, device, at="model")
         model.load_weights(iter_weights(self._weights_path(self.config.t3_weights), device=device))
         voice = self._builtin_voice()["t3"]
         builtin = BuiltinT3Voice(

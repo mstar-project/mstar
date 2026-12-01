@@ -466,14 +466,14 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         sp_group=None,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
-            # bf16: the engine passes None for the node's policy, which keeps it
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype or torch.bfloat16,
+            # bf16: the node's policy keeps its build dtypes, so its param dtype is None
+            node_name, device, tp_group=tp_group, dtype=precision.param_dtype or torch.bfloat16,
         )
         self._submodule_cache[node_name] = submodule
         return submodule
@@ -483,7 +483,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         node_name: str,
         device: str,
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
         if node_name != "LLM":
             return None
@@ -505,8 +505,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         # fp32 params (restore_fp32_params)
         with torch.device("meta"):
             language_model = Glm5NextForCausalLM(self.config, comm_group=tp_group)
-        if autocast_dtype is not None:
-            language_model = language_model.to(autocast_dtype)
+        if dtype is not None:
+            language_model = language_model.to(dtype)
         language_model.to_empty(device=device)
         self._load_checkpoint(language_model, source, device, tp_group)
         process_weights_after_loading(language_model, torch.device(device))

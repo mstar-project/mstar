@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -29,7 +30,7 @@ from transformers import Qwen2Tokenizer
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -450,11 +451,11 @@ class MiniCPMOModel(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None), sp_group=None,
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
             self._submodule_cache[node_name] = self._create_submodule(
-                node_name, device, tp_group, autocast_dtype or torch.bfloat16,
+                node_name, device, tp_group, replace(precision, param_dtype=precision.param_dtype or torch.bfloat16),
             )
         return self._submodule_cache[node_name]
 
@@ -468,15 +469,18 @@ class MiniCPMOModel(Model):
         )
 
     @staticmethod
-    def _build(make, dtype: torch.dtype, device: str) -> torch.nn.Module:
-        """Construct on ``meta``, then give it uninitialized ``dtype`` storage on
-        ``device`` for the loader to fill (it raises on any parameter left
-        unfilled); fp32-only buffers restore themselves in ``_apply``."""
+    def _build(make, precision: NodePrecision, device: str) -> torch.nn.Module:
+        """Construct on ``meta``, then give it uninitialized storage on ``device``
+        for the loader to fill (it raises on any parameter left unfilled);
+        fp32-only buffers restore themselves in ``_apply``. Each node holds the
+        module as ``model``."""
         with torch.device("meta"):
             module = make()
-        return module.to(dtype).to_empty(device=device)
+        return materialize(module, precision, device, at="model")
 
-    def _create_submodule(self, node_name: str, device: str, tp_group, dtype: torch.dtype) -> NodeSubmodule | None:
+    def _create_submodule(
+        self, node_name: str, device: str, tp_group, precision: NodePrecision,
+    ) -> NodeSubmodule | None:
         from mstar.model.minicpm_o import submodules, weight_loader
 
         if node_name not in (LLM, VISION, AUDIO):
@@ -485,13 +489,13 @@ class MiniCPMOModel(Model):
         if node_name == VISION:
             from mstar.model.minicpm_o.components.vision import MiniCPMOVision
 
-            tower = self._build(lambda: MiniCPMOVision(self.config.vision, self.config.resampler), dtype, device)
+            tower = self._build(lambda: MiniCPMOVision(self.config.vision, self.config.resampler), precision, device)
             weight_loader.load_vision_weights(tower, weights, device)
             return submodules.VisionEncoderSubmodule(tower.requires_grad_(False).eval(), self.config)
         if node_name == AUDIO:
             from mstar.model.minicpm_o.components.audio import MiniCPMOAudio
 
-            tower = self._build(lambda: MiniCPMOAudio(self.config.audio), dtype, device)
+            tower = self._build(lambda: MiniCPMOAudio(self.config.audio), precision, device)
             weight_loader.load_audio_weights(tower, weights, device)
             return submodules.AudioEncoderSubmodule(tower.requires_grad_(False).eval(), self.config)
 
@@ -501,7 +505,7 @@ class MiniCPMOModel(Model):
             lambda: Qwen3DenseLM(
                 self.config.llm, attn_key=LLM_ATTN, kv_key=LLM_KV, pos_key=LLM_POS, comm_group=tp_group,
             ),
-            dtype, device,
+            precision, device,
         )
         weight_loader.load_llm_weights(lm, weights, device)
         logger.info("Loaded MiniCPM-o LLM onto %s", device)
