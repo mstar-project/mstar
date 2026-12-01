@@ -60,7 +60,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``zai-org/GLM-5.3-Flash``
      - GLM-5.3-Flash (320B/18B): hybrid KDA linear-attention + MLA MoE causal
        LM with a ViT; text, image and video in, text out; fp8 checkpoint, TP8.
-       ``configs/glm5_next_tp8_mtp.yaml`` drafts with MTP k=3 (greedy only).
+       ``configs/glm5_next_tp8_mtp.yaml`` drafts with MTP k=3 (greedy only);
+       ``configs/glm5_next_tp2_vision.yaml`` takes images and videos on 2 GPUs of
+       288 GB.
    * - ``kokoro``
      - ``hexgrad/Kokoro-82M``
      - TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet
@@ -603,8 +605,12 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
 - GLM-5.3-Flash takes images and videos on ``POST /generate`` and
   ``/v1/chat/completions`` (``image_url`` and ``video_url`` parts) in a deployment that
   sets ``model_kwargs.vision: true`` and places a ``vision_encoder`` node, as
-  ``configs/glm5_next_tp8.yaml`` does (on rank 0, about 1.1 GB of bf16); without it the
-  model serves text only, as ``configs/glm5_next_tp8_mtp.yaml`` does. Images are resized
+  ``configs/glm5_next_tp2_vision.yaml`` does (TP2 on GPUs of 288 GB, tested on 2x B300;
+  the tower takes about 1.1 GB of bf16 on rank 0). Without it the model serves text only,
+  as the TP8 configs do. For images on 8 GPUs, add to ``glm5_next_tp8.yaml`` the same
+  ``vision``, ``max_image_tokens`` and ``max_video_tokens`` keys, a ``vision_encoder``
+  group on rank 0 with ``graph_walks: [prefill_vision]``, and ``prefill_vision`` in the
+  LLM's walks; that setup is untested on H200 TP8. Images are resized
   and padded as the checkpoint's processor does them, within a token budget. Videos are
   sampled at 2 frames a second, and each pair of frames is one group of tokens, stamped
   with its time. The 2048-token window holds the whole prompt, attachments included, so
