@@ -12,6 +12,7 @@ agreement to the fake ``_agree``.
 from __future__ import annotations
 
 import inspect
+import logging
 import sys
 import types
 
@@ -386,9 +387,17 @@ def test_a_failed_kernel_check_on_a_peer_builds_nothing(fake_aiter, monkeypatch)
     assert fusion is None and _FakeCA.built[0].closed
 
 
-def test_a_failed_kernel_check_here_builds_nothing(fake_aiter, monkeypatch):
-    fusion, peers = _create(monkeypatch, check="norm at tokens=1: max |err| 3")
+def test_a_failed_kernel_check_here_builds_nothing(fake_aiter, monkeypatch, caplog):
+    """The group falls back to RCCL; that is expected with stock AITER wheels,
+    so it is a WARNING with the reason, not an ERROR."""
+    with caplog.at_level(logging.WARNING, logger=ar_fusion.__name__):
+        fusion, peers = _create(monkeypatch, check="norm at tokens=1: max |err| 3")
     assert fusion is None and peers.seen[2][0] == 1
+    failed = [r for r in caplog.records if "failed its startup check" in r.getMessage()]
+    assert [r.levelname for r in failed] == ["WARNING"]
+    assert "norm at tokens=1: max |err| 3" in failed[0].getMessage()
+    assert failed[0].getMessage().endswith("using RCCL + separate norm")
+    assert not [r for r in caplog.records if r.levelno >= logging.ERROR]
 
 
 def test_unsupported_shapes_skip_aiter_and_every_collective(fake_aiter, monkeypatch):
@@ -442,6 +451,9 @@ def test_the_kernel_check_refuses_a_truncating_kernel():
     ca.fused_ar_rms = truncating
     reason = AiterARFusion._check_kernel(ca, 0, 8, 64, BF16, 1, torch.device("cpu"))
     assert "rounds toward zero" in reason
+    # names the fix and where the docs give it
+    assert "OPUS_FP32_to_BF16_DEFAULT=0" in reason
+    assert "AITER's all-reduce for tensor parallelism" in reason
 
 
 def test_the_kernel_check_allows_sum_order_noise():
