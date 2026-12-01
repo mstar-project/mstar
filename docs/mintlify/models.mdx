@@ -495,7 +495,7 @@ Status, checked with the released checkpoint against NVIDIA's reference implemen
 - Against SGLang-Omni 0.1.9 (SGLang 0.5.22, 32 running requests, async decode) on the same GH200 in November 2026, the same clip sent whole by a closed-loop client at N requests in flight, greedy, two rounds each, alternated, M* on `configs/personaplex.yaml`: M* delivered 3.8, 22.5 and 64 seconds of audio per second at 1, 8 and 32 requests, and SGLang-Omni 2.4, 17 and 55. SGLang-Omni ran FlashInfer attention, as M* does: SGLang publishes its FlashAttention-3 kernels only for x86.
 - Audio is checked by transcription and by ear. Whisper transcripts of M*'s and NVIDIA's responses matched on an English clip (word error rate 0) and differed on a second clip, after their tokens diverge. Listening to matched pairs, dense attention's output is indistinguishable from NVIDIA's; on the paged path the replies start the same, then differ in wording, and both stay coherent.
 
-Reference fixtures are generated outside Git by `test/personaplex/reference_oracle.py` (see `test/modular/fixtures/personaplex/README.rst`). Their tests skip when fixtures are unavailable. The 80 ms frame is model timing, not an achieved processing latency.
+Reference fixtures are generated outside Git by `test/personaplex/reference_oracle.py` (see `test/modular/fixtures/personaplex/README.rst`). Their tests skip when fixtures are unavailable. The 80 ms frame is model timing, not an achieved processing latency. `test/personaplex/` has a launch script and a request client for trying a server by hand (`launch_server.sh`, `request.py --audio user.wav`).
 
 ## Chatterbox notes {#chatterbox-notes}
 

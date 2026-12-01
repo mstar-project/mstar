@@ -2816,3 +2816,5 @@ Reference fixtures are generated outside Git by
 ``test/modular/fixtures/personaplex/README.rst``). Their tests skip when fixtures
 are unavailable. The 80 ms frame is model timing, not an achieved
 processing latency.
+``test/personaplex/`` has a launch script and a request client for trying a
+server by hand (``launch_server.sh``, ``request.py --audio user.wav``).
