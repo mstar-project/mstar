@@ -316,7 +316,8 @@ def _compare(xs, res, w, gemma, out, r, tokens) -> str | None:
     toward_zero = int((got_r < ref_r).sum()) - int((got_r > ref_r).sum())
     if toward_zero > 0.05 * ref_r.numel():
         return (f"residual rounds toward zero ({toward_zero} of {ref_r.numel()} values), "
-                f"needs an AITER build with OPUS_FP32_to_BF16_DEFAULT=0")
+                f"needs an AITER build with OPUS_FP32_to_BF16_DEFAULT=0, see "
+                f"\"AITER's all-reduce for tensor parallelism\" in the installation guide")
     return None
 
 
@@ -437,9 +438,9 @@ class AiterARFusion(ARFusion):
                             and hasattr(ca, "_ops_get_graph_buffer_count"))
             failed, no_register = _agree(group, [int(bad is not None), int(not register)])
             if failed:
-                logger.error("AITER fused all-reduce + RMSNorm failed its startup check "
-                             "(tp=%d hidden=%d %s, %s), using RCCL + separate norm",
-                             world_size, hidden, dtype, bad or "on another rank")
+                logger.warning("AITER fused all-reduce + RMSNorm failed its startup check "
+                               "(tp=%d hidden=%d %s, %s), using RCCL + separate norm",
+                               world_size, hidden, dtype, bad or "on another rank")
                 ca.close()
                 return None
 
