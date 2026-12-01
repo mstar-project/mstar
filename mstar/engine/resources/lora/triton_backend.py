@@ -109,7 +109,9 @@ def _expand_smem(t: _Tiles, block_r: int, elsize: int) -> int:
 
 @functools.cache
 def _smem_limit(device_index: int) -> int:
-    return torch.cuda.get_device_properties(device_index).shared_memory_per_block_optin
+    """The shared memory a kernel may use, as Triton compiles against it: the opt-in per-block
+    limit on NVIDIA, the per-block LDS on AMD (whose device properties have no opt-in limit)."""
+    return triton.runtime.driver.active.utils.get_device_properties(device_index)["max_shared_mem"]
 
 
 @functools.cache

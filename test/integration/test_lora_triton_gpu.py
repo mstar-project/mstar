@@ -27,6 +27,7 @@ from mstar.engine.resources.step import BucketKey, ResourceStep, Segment, SlotLe
 from mstar.model.components.lora.modules import declared_lora_spec  # noqa: E402
 from mstar.model.qwen3_5.config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5Config  # noqa: E402
 from mstar.model.qwen3_5.lora import qwen3_5_lora_roots  # noqa: E402
+from mstar.platforms import current_platform  # noqa: E402
 
 # Qwen3.5-0.8B's geometry, two layers (a delta-net one and a full-attention one)
 HIDDEN, INTER, HEADS, KV_HEADS, HEAD_DIM = 1024, 3584, 8, 2, 256
@@ -528,11 +529,10 @@ def test_bound_experts_match_each_rows_merged_adapter(tmp_path, case):
     against each row's adapter merged into its experts in fp32: eagerly, and inside one captured
     graph replayed for other adapter mixes (``captured-compiled`` captures the Inductor-compiled
     forward, as the runner does). Base rows (and bucket padding) are bitwise the unbound layer's on
-    the grouped path. An eager step of at most the per-pair crossover (``routed_tuning``'s
+    the grouped path. On NVIDIA, an eager step of at most the per-pair crossover (``routed_tuning``'s
     ``pair_max_tokens``), where an unbound layer takes the per-pair GEMVs, keeps a bound one on the
-    grouped GEMMs its deltas join."""
+    grouped GEMMs its deltas join; ROCm keeps both on the grouped path at every size."""
     from mstar.utils.fused_moe.align import moe_align_block_size
-    from mstar.utils.fused_moe.decode import routed_tuning
     from mstar.utils.fused_moe.runner import MoeAlignment, moe_block_m, runs_per_pair
 
     paths, refs = {}, {}
@@ -560,9 +560,13 @@ def test_bound_experts_match_each_rows_merged_adapter(tmp_path, case):
         for mix in mixes:
             step, ctx = eager_step(pool, mix)
             x, weights, ids = routed(sum(n for *_, n in mix), g)
-            crossover = routed_tuning(x, plain.gate_up_proj, MOE_TOP_K).pair_max_tokens
             unbound_per_pair = runs_per_pair(x, plain.gate_up_proj, MOE_TOP_K)
-            assert unbound_per_pair == (len(x) <= crossover)
+            if current_platform.is_cuda():
+                from mstar.utils.fused_moe.decode import routed_tuning
+                crossover = routed_tuning(x, plain.gate_up_proj, MOE_TOP_K).pair_max_tokens
+                assert unbound_per_pair == (len(x) <= crossover)
+            else:  # the per-pair GEMVs target NVIDIA GPUs
+                assert not unbound_per_pair
             per_pair += unbound_per_pair
             # the unbound layer given the alignment fused_experts would make: the grouped path at
             # every size, so its rows compare bitwise
@@ -576,7 +580,8 @@ def test_bound_experts_match_each_rows_merged_adapter(tmp_path, case):
             for rid, *_ in mix:
                 pool.remove_request(rid)
         # a crossover under every mix's size here would leave the `lora is None` gate untested
-        assert per_pair, f"no mix is at or below the per-pair crossover ({crossover}); shrink one"
+        if current_platform.is_cuda():
+            assert per_pair, f"no mix is at or below the per-pair crossover ({crossover}); shrink one"
         return
     lease = SlotLease(slot=0, bucket=BucketKey("prefill_text", BUCKET_BS, BUCKET_TOKENS))
     for i in range(BUCKET_BS):
