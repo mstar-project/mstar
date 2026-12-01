@@ -344,8 +344,8 @@ def test_a_batch_gives_what_each_request_gives_alone():
 _SEQ = (torch.arange(24) * 13 % 400 + 7).tolist()
 
 
-def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str) -> None:
-    """One TP rank (experts split by expert): the TP1 checkpoint through the real loader, then ``_SEQ``'s logits."""
+def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str, expert_parallel: bool) -> None:
+    """One TP rank: the TP1 checkpoint through the real loader, then ``_SEQ``'s logits."""
     from datetime import timedelta
 
     import torch.distributed as dist
@@ -360,7 +360,7 @@ def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str) -> No
     try:
         group = CommGroup(rank, rank, list(range(world)))
         group.device_group = dist.group.WORLD
-        cfg = _cfg()
+        cfg = dataclasses.replace(_cfg(), expert_parallel=expert_parallel)
         model = Hy4FlashForCausalLM(cfg, comm_group=group)
         load_weights_into(model, torch.load(ckpt).items(), stacked_params=STACKED_PARAMS,
                           name_remapper=remapper(cfg.num_hidden_layers), strict=True)
@@ -372,18 +372,20 @@ def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str) -> No
         dist.destroy_process_group()
 
 
-def test_tp2_ranks_with_split_experts_give_the_tp1_logits(tmp_path):
-    """Two gloo ranks: heads, sinks, the gate and o_proj split, the sandwich norms reducing the partials, experts
-    split by expert, the shared expert and layer 0's MLP by slice, the Engram tables by row, the vocabulary by
-    slice; every position's logits equal the TP1 model's, past the window and with the indexer selecting."""
+@pytest.mark.parametrize("expert_parallel", [True, False], ids=["ep", "tp_experts"])
+def test_tp2_ranks_give_the_tp1_logits(tmp_path, expert_parallel):
+    """Two gloo ranks: heads, sinks, the gate and o_proj split, the sandwich norms reducing the partials, the routed
+    experts split by expert (EP, the default) or by intermediate slice, the shared expert and layer 0's MLP by slice,
+    the Engram tables by row, the vocabulary by slice; every position's logits equal the TP1 model's, past the window
+    and with the indexer selecting."""
     import torch.multiprocessing as mp
 
     cfg = _cfg()
-    assert cfg.expert_parallel
     raw = _model(cfg, raw=True)
     torch.save(_checkpoint_of(raw), tmp_path / "ckpt.pt")
     process_weights_after_loading(raw, torch.device("cpu"))
     want = _whole_sequence(raw, cfg, _SEQ)
-    mp.spawn(_tp_worker, args=(2, str(tmp_path / "store"), str(tmp_path / "ckpt.pt"), str(tmp_path)), nprocs=2)
+    mp.spawn(_tp_worker, args=(2, str(tmp_path / "store"), str(tmp_path / "ckpt.pt"), str(tmp_path), expert_parallel),
+             nprocs=2)
     for rank in range(2):
         torch.testing.assert_close(torch.load(tmp_path / f"{rank}.pt"), want, **TOL)
