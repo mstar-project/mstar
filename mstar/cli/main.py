@@ -84,6 +84,9 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "z_image_turbo": "z_image_turbo.yaml",
     "glm52": "glm52_tp8.yaml",
     "glm5_next": "glm5_next_tp8.yaml",
+    # MXFP4 experts: each fits one GPU (13 GB and 61 GB of weights)
+    "gpt_oss_20b": "gpt_oss_20b.yaml",
+    "gpt_oss_120b": "gpt_oss_120b.yaml",
 }
 
 # qwen 3.5 series (dense)
@@ -156,6 +159,7 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     ]
     if model in (
         "bagel", "bagel_cfg_parallel", "qwen3_omni", "command_a_plus", "minicpm_o", "muse_glimmer", "ripple_65b",
+        "gpt_oss_20b", "gpt_oss_120b",
     ):
         lines.append("    print(client.chat(\"Hello!\").text)")
     if model in ("bagel", "bagel_cfg_parallel"):
@@ -222,11 +226,11 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     if model in ("bagel", "qwen3_omni", "orpheus", "kokoro", "cosmos3", "cosmos3_super",
                  "whisper_large", "whisper_large_v3_turbo", "higgs_audio", "qwen3_asr", "qwen3_asr_realtime",
                  "flux2_klein", "flux2_klein_9b", "z_image_turbo", "ltx2_5", "minimax_h3",
-                 "muse_glimmer", "ripple_65b", "phi4mm"):
+                 "muse_glimmer", "ripple_65b", "phi4mm", "gpt_oss_20b", "gpt_oss_120b"):
         lines += ["", "  OpenAI-compatible:",
                   "    from openai import OpenAI",
                   f"    oai = OpenAI(base_url=\"{base}/v1\", api_key=\"{oai_key}\")"]
-        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b", "phi4mm"):
+        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b", "phi4mm", "gpt_oss_20b", "gpt_oss_120b"):
             lines.append(f"    oai.chat.completions.create(model=\"{model}\", "
                          "messages=[{\"role\":\"user\",\"content\":\"hi\"}])")
         if model in ("orpheus", "qwen3_omni", "kokoro"):

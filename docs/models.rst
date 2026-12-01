@@ -79,6 +79,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``ricursiveAI/Ripple-65B-Preview``
      - Ricursive's 65B dense text LLM: sliding-window and NoPE global attention layers
        4:1, with a value residual from the token embeddings. BF16, TP2 or TP4.
+   * - ``gpt_oss_20b`` / ``gpt_oss_120b`` *(Experimental)*
+     - ``openai/gpt-oss-20b``, ``openai/gpt-oss-120b``
+     - OpenAI's MoE text LLMs (21B / 3.6B active, 117B / 5.1B): 32 or 128 MXFP4 experts
+       top-4, alternating sliding-window (128) and full attention with learned sinks, YaRN,
+       harmony chat. One GPU each.
    * - ``nemotron_duplex`` *(Beta)*
      - ``nvidia/NVIDIA-NemotronLabs-VoiceChat-11B``
      - Full-duplex speech-to-speech (NemotronLabs VoiceChat-11B): Fast-Conformer
@@ -600,6 +605,36 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
   so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
   ``max_tokens`` past the room the prompt leaves is refused too.
+
+gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
+-------------------------------------------
+
+.. code-block:: bash
+
+    mstar serve gpt_oss_20b --gpus 0
+    mstar serve gpt_oss_120b --gpus 0
+
+- Each size runs on one GPU from its MXFP4 checkpoint (13 GB and 61 GB). On Hopper the experts
+  stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations); its module is
+  compiled on a node's first start, about 25 minutes on 16 cores, then cached under
+  ``~/.cache/flashinfer``. Elsewhere they are dequantized to bf16 at load and run on the Triton
+  fused MoE, about 41 GB for the 20b; the 120b needs Hopper today, since tensor and expert
+  parallelism of the MXFP4 experts aren't implemented.
+- The chat is OpenAI's harmony format, rendered by the checkpoint's template.
+  ``reasoning_effort`` (``low``, ``medium``, ``high``; the template's default is ``medium``)
+  is a request field on ``/generate`` and the chat route. The reply is the harmony text as the
+  model writes it: the ``analysis`` channel's reasoning, then the ``final`` channel's answer,
+  with their markers. It ends at ``<|return|>`` or ``<|call|>``. Nothing parses it into
+  ``reasoning_content`` or ``tool_calls`` yet, so a chat that asks for tools is refused.
+- Sampling defaults are 1.0 for ``temperature`` and ``top_p``, OpenAI's recommendation; the
+  checkpoint's ``generation_config.json`` sets neither.
+- The shipped configs serve 131072 tokens a request and keep 4096 KV pages. The sliding layers
+  keep about the last 128 tokens of each request, so the pool doesn't prefix cache yet.
+- Attention sinks run on FlashInfer: the paged kernel returns its log-sum-exp and one kernel
+  scales each head's output by the sink. AITER, the dense backends, context-parallel pools and
+  SP-split steps refuse them.
+- The GPU parity harness is ``benchmark/gpt_oss/parity.py`` (transformers with the experts
+  dequantized to bf16, eager attention, greedy).
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------

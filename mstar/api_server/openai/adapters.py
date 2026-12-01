@@ -1780,6 +1780,10 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "z_image_turbo": DiffusionImageAdapter(),
     "glm52": TextChatAdapter(),
     "glm5_next": TextChatAdapter(),
+    # harmony chat; reasoning_effort (low, medium, high) is the template's, and the reply is
+    # the harmony text, channels included (no reasoning_content or tool_calls parsing yet)
+    "gpt_oss_20b": TextChatAdapter(),
+    "gpt_oss_120b": TextChatAdapter(),
     # chat with images; reasoning_effort and the sampling defaults are the model's
     "muse_glimmer": Qwen3_5Adapter(),
     # chat with images and audio (image_url, audio_url and input_audio parts)

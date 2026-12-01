@@ -328,6 +328,19 @@ class Qwen3_8_Dense(Qwen3_5_Dense):
     DEFAULT_MODEL_ID = "Qwen/Qwen3.8-27B"
 
 
+class GptOss(Qwen3_5_Dense):
+    """gpt-oss (text in, text out), defaulting to the 20b."""
+
+    DEFAULT_MODEL_ID = "openai/gpt-oss-20b"
+
+    def get_supported_modalities(self):
+        return {RequestType.T2T}
+
+    def get_model_kwargs(self, request_type: RequestType):
+        # greedy on every engine; the harmony template's default reasoning effort (medium) on all of them
+        return {"temperature": 0.0}
+
+
 class MuseGlimmer(Model):
     """Muse Glimmer 30B (text + image in, text out) benchmark metadata."""
 
@@ -590,6 +603,7 @@ class ModelType(Enum):
     MINICPMO45 = "minicpmo45"
     QWEN3_8 = "qwen3.8"
     MUSE_GLIMMER = "muse_glimmer"
+    GPT_OSS = "gpt_oss"
 
     def inst(self, **kwargs) -> Model:
         if self == ModelType.BAGEL:
@@ -638,4 +652,6 @@ class ModelType(Enum):
             return Qwen3_8_Dense(**kwargs)
         if self == ModelType.MUSE_GLIMMER:
             return MuseGlimmer(**kwargs)
+        if self == ModelType.GPT_OSS:
+            return GptOss(**kwargs)
         raise NotImplementedError(f"Unknown model type {self}")

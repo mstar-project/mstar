@@ -1,0 +1,20 @@
+model: "gpt_oss_20b"
+max_seq_len: 131072
+
+resources:
+  kv_cache:
+    # What bounds a request; the checkpoint's own limit is 128K tokens. Its YaRN table follows.
+    max_seq_len: 131072
+    # 24 layers x 8 KV heads x 64 dims x 2 (k, v) x bf16 = 48 KiB a token, so 24 GiB (pages of
+    # 128 tokens of every layer, whatever page the window derives). A request holds every token
+    # of the 12 full layers but only the last ~128 of the 12 sliding ones (all of a prompt's
+    # until its prefill commits).
+    max_num_pages: 4096
+    # a pool that keeps a window doesn't prefix cache yet
+    prefix_cache: false
+
+node_groups:
+  # ~13 GB of MXFP4 experts and bf16 attention: one GPU. On Hopper the experts run on
+  # FlashInfer's MXFP4 MoE; elsewhere they are dequantized to bf16 at load (~41 GB).
+  - node_names: [LLM]
+    ranks: [0]

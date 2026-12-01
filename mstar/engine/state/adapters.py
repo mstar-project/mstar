@@ -1162,10 +1162,13 @@ class PagedArrayHandle(ArrayHandle):
             return attn.exchange(partial(self._attend, layer), q, *self._take_hold(layer), label=self.label)
         # a read with no add before it attends the pages alone, which a kernel that takes no writes can't
         k, v = self._take_hold(layer) if self._held is not None or not attn.requires_kv_write else (None, None)
-        extra = {} if sinks is None else {"sinks": sinks}
+        if sinks is None:
+            return attn.run(
+                q, label=self.label, kv_cache_layer=self._views[layer], k=k, v=v, layer_idx=self._pool_layer[layer],
+            )
         return attn.run(
             q, label=self.label, kv_cache_layer=self._views[layer], k=k, v=v, layer_idx=self._pool_layer[layer],
-            **extra,
+            sinks=sinks,
         )
 
     def _attend(
