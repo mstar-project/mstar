@@ -205,9 +205,11 @@ class PagedDSAManager(Resource):
             self._plans = plans
         for label, kv_out in plan_outputs.items():
             key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else None
-            # a decode from a plan built from columns skips the views; any other step reads them
+            # a decode from a plan built from columns, every row holding its pages, skips the views; any other step
+            # reads them
             cols = getattr(kv_out, "columns", None)
-            if cols is not None and len(cols.kv_lens) and np.all(np.diff(cols.qo_indptr) == 1):
+            if (cols is not None and cols.all_have_pages and len(cols.kv_lens)
+                    and np.all(np.diff(cols.qo_indptr) == 1)):
                 plans[label] = self._plan_decode(cols, captured, key)
                 continue
             spans, q_start = [], 0
@@ -282,8 +284,10 @@ class PagedDSAManager(Resource):
                 if staged is not None:
                     raise RuntimeError(f"PagedDSA: bucket {key} staged {staged.numel()} entries, now {len(host)}")
                 staged = self._static[key] = torch.zeros(len(host), dtype=torch.long, device=self._device)
-            # one H2D copy straight into the buffer, on the current stream, so after the previous replay of this
-            # slot: a lease's plan runs inline, and each slot has its own buffer
+            # one H2D copy straight into the slot's buffer on the current stream. No force_double_buffer
+            # (invariant 7): an inline plan's copy is stream-ordered after the slot's previous replay, and a
+            # pre-plan writes the next slot's buffer, after the runner synced that slot's last replay, behind the
+            # plan event the step waits on; the stager keeps a host segment until its copies retire
             self._stager.copy_(staged, host)
         plan.pages = staged[:n]
         plan.row_page_offset = staged[n:n + rows]

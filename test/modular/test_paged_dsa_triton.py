@@ -87,6 +87,53 @@ def test_the_selection_kernel_picks_what_the_sort_picks(tied, one_block, monkeyp
     assert got.shape == want.shape == (len(ROWS), TOPK) and got.dtype == torch.int32
     for row in range(len(ROWS)):
         assert sorted(got[row].tolist()) == sorted(want[row].tolist()), row
+        # the TopK read's layout: the picks first, then -1s
+        live = int((got[row] >= 0).sum())
+        assert (got[row, :live] >= 0).all() and (got[row, live:] == -1).all(), row
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_a_decode_planned_from_the_pool_s_columns_addresses_its_views_pages(captured):
+    """A decode planned from the pool plan's columns (`_plan_decode`; under a lease, tables packed at the columns'
+    offsets in the bucket's buffer) and from its views: every row's every position up to its own on the same page
+    and slot, a bucket's padding row on the sink page included."""
+    from mstar.engine.resources.kv.arena import PythonPageArena, plan_columns
+    from mstar.engine.resources.kv.plan import SINK_PAGE
+
+    dev = torch.device("cuda")
+    config = PagedDSAConfig(kv_cache="kv", topk=TOPK, group=GROUP, num_layers=2, key_dim=DIM, key_dtype="bfloat16")
+    by_views, by_columns = (PagedDSAManager(config, page_size=PAGE, num_pages=PAGES, max_len=16 * PAGE, device=dev,
+                                            dtype=torch.bfloat16) for _ in range(2))
+    arena = PythonPageArena(PAGES)
+    # page 0 is the sink's; a column plan's requests start at their first page's slot 0
+    perm = (torch.randperm(PAGES - 1, generator=torch.Generator().manual_seed(2)) + 1).tolist()
+    positions = [pos for _, pos in ROWS] + [0]
+    streams, views, at = [], [], 0
+    for i, pos in enumerate(positions[:-1]):
+        n = -(-(pos + 1) // PAGE)
+        stream = arena.new_stream()
+        stream.assign(perm[at:at + n])
+        streams.append(stream)
+        views.append(SequenceView(f"r{i}", "main", perm[at:at + n], length=pos + 1, to_compute=1, start=0))
+        at += n
+    sink = arena.new_stream()
+    sink.assign([SINK_PAGE])
+    streams.append(sink)
+    views.append(SequenceView("pad", "main", [SINK_PAGE], length=1, to_compute=1, start=0))
+    cols = plan_columns(arena, [s.sid for s in streams], [p + 1 for p in positions], [1] * len(positions), PAGE)
+    assert cols.all_have_pages
+    lease = SimpleNamespace(bucket=len(positions), slot=0) if captured else None
+    for dsa, out in ((by_views, SimpleNamespace(views=views)), (by_columns, SimpleNamespace(views=None, columns=cols))):
+        dsa.plan(DSAStep(), SimpleNamespace(plan_results={"kv": {"main": out}}, slot_lease=lease, is_preplan=False))
+    want, got = by_views._plans["main"], by_columns._plans["main"]
+    assert got.per_row and got.captured == want.captured == captured
+    assert (got.needs_selection, got.max_runs) == (want.needs_selection, want.max_runs)
+    assert torch.equal(got.row_position, want.row_position)
+    rows = torch.arange(len(positions), device=dev)[:, None]
+    reach = torch.arange(16 * PAGE, device=dev)[None, :]
+    live = (reach <= want.row_position[:, None]).expand(len(positions), -1)
+    for a, b in zip(by_columns._page(got, rows, reach), by_views._page(want, rows, reach), strict=True):
+        assert torch.equal(a.expand_as(live)[live], b.expand_as(live)[live])
 
 
 @pytest.mark.parametrize("window", [0, 256])
