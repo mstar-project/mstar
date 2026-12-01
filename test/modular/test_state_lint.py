@@ -36,7 +36,7 @@ PORTED = (
     "mstar/model/components/wan_vae.py",
     "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
-    "mstar/model/components/fastconformer_stream.py",
+    "mstar/model/components/fastconformer_stream.py", "mstar/model/hy4_flash",
     "mstar/model/waypoint", "mstar/model/lingbot_world",
     "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",

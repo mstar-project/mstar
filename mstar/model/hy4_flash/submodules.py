@@ -1,0 +1,170 @@
+"""AR submodule for the Hy4-flash text backbone."""
+from __future__ import annotations
+
+import logging
+from collections.abc import Mapping
+from typing import Any
+
+import torch
+from torch import nn
+
+from mstar.communication.tensors import NameToTensorList
+from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
+from mstar.engine.engine import ExecutingBatch
+from mstar.engine.state import (
+    ArrayStep,
+    SampleStep,
+    Segment,
+    SlotLease,
+    SubmoduleStep,
+    at_last_token,
+    position,
+    positions,
+    sample,
+)
+from mstar.model.hy4_flash.components.engram import next_history, ngram_ids
+from mstar.model.hy4_flash.config import ENGRAM_HIST, INDEX, KV_SPARSE, KV_SWA, SAMPLER, Hy4FlashConfig
+from mstar.model.submodule_base import (
+    ARNodeInputs,
+    ARNodeSubmodule,
+    BatchedModelOutput,
+    ModelInputsFromEngine,
+    NodeInputs,
+    TokenStop,
+)
+
+logger = logging.getLogger(__name__)
+
+_MAIN = "main"
+# the Engram history's one layer
+_HIST = 0
+
+
+class Hy4FlashLLMSubmodule(ARNodeSubmodule):
+    """Embed, 42 decoder layers over iHC streams, the fp32 LM head and the sampler: one TP node.
+
+    Every step runs eager for now: the compressed indexer's keys and the window reads past 512 tokens run on the DSA
+    resource, which keeps per-request state on the host."""
+
+    def __init__(self, language_model: nn.Module, config: Hy4FlashConfig):
+        super().__init__()
+        self.language_model = language_model
+        self.config = config
+        self.token_stop = TokenStop(
+            loop="decode_loop", buffer="new_token", stop_ids=frozenset(config.eos_token_ids),
+            sampler=SAMPLER, prefill_walks=frozenset({"prefill"}),
+        )
+        self.kv = self.hist = self.sampler = None
+
+    # ── state ──
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.kv = handles[KV_SPARSE]
+        self.sampler = handles[SAMPLER]
+        self.hist = handles.get(ENGRAM_HIST)
+        if self.hist is not None:
+            pad = self.config.engram_pad_id
+            self.hist.set_start({"ids": torch.full((self.config.engram_max_ngram_size - 1,), pad, dtype=torch.long,
+                                                   device=self.get_device())})
+
+    def declare_step(
+        self, graph_walk: str, request_ids: list[str], inputs: list[ARNodeInputs],
+        slot_lease: SlotLease | None = None, piecewise_leases=None, **kwargs,
+    ) -> SubmoduleStep | None:
+        state = {KV_SPARSE: ArrayStep(), KV_SWA: ArrayStep(), INDEX: ArrayStep()}
+        if self.hist is not None:
+            state[ENGRAM_HIST] = ArrayStep()
+        prompts = (
+            {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
+            if graph_walk == "prefill" else {}
+        )
+        state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts)
+        return SubmoduleStep(
+            segments=[Segment(rid, _MAIN, inp.input_seq_len) for rid, inp in zip(request_ids, inputs, strict=True)],
+            state=state,
+        )
+
+    # ── capture ──
+
+    def get_accelerator_graph_configs(self, device: torch.device, tp_world_size: int = 1
+                                      ) -> list[AcceleratorGraphConfig]:
+        # the DSA resource's host-side per-request state refuses capture
+        return []
+
+    @property
+    def disable_torch_compile(self) -> bool:
+        return True
+
+    def to(self, *args, **kwargs):
+        """Honor device moves; per-parameter dtypes are fixed at load (the fp32 router, HC, sinks and LM head)."""
+        device, dtype, non_blocking, _ = torch._C._nn._parse_to(*args, **kwargs)
+        if device is not None:
+            self.__dict__.pop("_device", None)
+            return super().to(device=device, non_blocking=non_blocking)
+        return self
+
+    def get_device(self) -> torch.device:
+        if "_device" not in self.__dict__:
+            self._device = super().get_device()
+        return self._device
+
+    # ── per-step contract ──
+
+    def prepare_inputs(self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList,
+                       **kwargs) -> ARNodeInputs:
+        text_inputs = inputs["text_inputs"][0]
+        if graph_walk == "prefill" and text_inputs.shape[0] > self.config.max_prompt_tokens:
+            raise RuntimeError(f"request {fwd_info.request_id}: a prompt of {text_inputs.shape[0]} tokens exceeds "
+                               f"the {self.config.max_prompt_tokens} served")
+        return ARNodeInputs(input_ids=text_inputs, input_seq_len=text_inputs.shape[0])
+
+    def preprocess(self, graph_walk: str, engine_inputs: ModelInputsFromEngine, inputs: list[ARNodeInputs]
+                   ) -> dict[str, torch.Tensor | Any]:
+        limit = self.config.max_seq_len
+        for rid, inp in zip(engine_inputs.request_ids, inputs, strict=True):
+            end = position(self.kv, rid, _MAIN) + inp.input_seq_len
+            if end > limit:
+                raise RuntimeError(f"request {rid}: context {end} exceeds the {limit}-token serving window")
+        return {"input_ids": inputs[0].input_ids if len(inputs) == 1 else torch.cat([i.input_ids for i in inputs])}
+
+    def _engram_inputs(self, input_ids: torch.Tensor, position_ids: torch.Tensor):
+        """The step's n-gram ids and Engram mask, and the rows' next history, which this step writes."""
+        if self.hist is None:
+            return None, None
+        n = input_ids.shape[0]
+        index = torch.arange(n, device=input_ids.device)
+        last = at_last_token(self.kv, index)                     # each row's last token
+        starts = torch.cat([last.new_zeros(1), last[:-1] + 1])
+        rows = torch.searchsorted(last, index)
+        offsets = index - starts[rows]
+        history = self.hist.read(_HIST).fields["ids"]
+        ngrams = ngram_ids(input_ids, history, rows, offsets, position_ids, self.config.engram_pad_id)
+        self.hist.write(_HIST, ids=next_history(input_ids, history, starts, last - starts + 1))
+        return ngrams, input_ids != self.config.engram_pad_id
+
+    def forward(self, graph_walk: str, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **kwargs
+                ) -> NameToTensorList:
+        out = self.forward_batched(graph_walk, engine_inputs, input_ids)
+        return {"logits": [out.row_outputs["new_token"]]}
+
+    def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
+        return True
+
+    def forward_batched(self, graph_walk: str, engine_inputs: ModelInputsFromEngine,
+                        input_ids: torch.Tensor | None = None, **kwargs) -> BatchedModelOutput:
+        if graph_walk not in ("prefill", "decode"):
+            raise ValueError(f"Batched forward not supported for graph walk: {graph_walk!r}")
+        n = input_ids.shape[0]
+        position_ids = positions(self.kv)[:n]
+        ngrams, mask = self._engram_inputs(input_ids, position_ids)
+        rows = at_last_token(self.kv, torch.arange(n, device=input_ids.device)) if graph_walk == "prefill" else None
+        hidden = self.language_model.model(input_ids, position_ids, ngrams, mask, rows=rows)
+        logits = self.language_model.logits(hidden)
+        new_tokens = sample(self.sampler, logits)
+        return BatchedModelOutput(row_outputs={"new_token": new_tokens}, check_stop_buffers={"new_token": new_tokens})
+
+    def postprocess(self, request_id: str, request_info: CurrentForwardPassInfo,
+                    outputs: dict[str, list[torch.Tensor]], **kwargs):
+        if "new_token" in outputs:
+            outputs.setdefault("text_inputs", outputs["new_token"])

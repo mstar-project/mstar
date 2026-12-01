@@ -23,6 +23,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "fish_s2_pro": ("mstar.model.fish_s2_pro.fish_s2_pro_model", "FishS2ProModel"),
     "glm52": ("mstar.model.glm52.glm52_model", "Glm52Model"),
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
+    "hy4_flash": ("mstar.model.hy4_flash.hy4_flash_model", "Hy4FlashModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
     "phi4mm": ("mstar.model.phi4mm.phi4mm_model", "Phi4MMModel"),
@@ -129,6 +130,9 @@ HF_MODELS: dict[str, dict] = {
     # GLM-5.3-Flash: 34 KDA linear-attention + 11 MLA layers with mHC residuals,
     # fp8 checkpoint, text only (the ViT is skipped). TP8 on 8xH100.
     "glm5_next": {"model_path_hf": "zai-org/GLM-5.3-Flash"},
+    # Tencent Hy4-flash: 220B/12B MoE (gated MLA, 1:3 sparse:window attention, iHC, LatentMoE, Engram), bf16,
+    # text only for now (the ViT and the DFly2 drafter are skipped). TP8 on 8xH200.
+    "hy4_flash": {"model_path_hf": "tencent/Hy4-flash"},
     # Higgs-Audio v3 STT: Whisper-style audio tower + Qwen3-1.7B LLM.
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},

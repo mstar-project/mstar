@@ -1,0 +1,280 @@
+"""Hy4-flash's components against independent expected values: the released Engram hash multipliers, n-gram ids
+and the Engram history built from whole sequences, iHC against its formula, grouped top-k selection against a
+brute-force pick, window picks, the sparse latent attention's sink against an explicit softmax, the LSE sink
+correction, and the clamped LatentMoE experts against a per-token loop. CPU only."""
+from __future__ import annotations
+
+import json
+from pathlib import Path
+
+import pytest
+import torch
+import torch.nn.functional as F
+
+from mstar.engine.resources.dsa.manager import (
+    index_topk_grouped,
+    sparse_latent_attention,
+    window_positions,
+)
+from mstar.engine.state.adapters import with_sinks
+from mstar.model.hy4_flash.components.engram import (
+    EngramLayer,
+    draw_hash_multipliers,
+    next_history,
+    ngram_ids,
+)
+from mstar.model.hy4_flash.components.ihc import HyperConnection, HyperHead, merge
+from mstar.model.hy4_flash.components.moe import LatentExperts, clamped_experts_reference
+from mstar.model.hy4_flash.config import SPARSE, SWA, Hy4FlashConfig
+
+
+@pytest.fixture(autouse=True)
+def _threads():
+    torch.set_num_threads(1)
+    torch.manual_seed(0)
+
+
+def test_released_hash_multipliers():
+    # transformers#50903's oracle: the released checkpoint compresses its vocabulary to 92620 ids, and these are its
+    # layer-2 (1-based) multipliers
+    assert draw_hash_multipliers(0, 2, 92620, 3).tolist() == [81853575799317, 39690085502883, 24229915018165]
+
+
+def _published_config() -> dict:
+    """The parts of tencent/Hy4-flash's config.json the geometry reads."""
+    swa = [i not in (0, 1) and (i - 1) % 4 != 0 for i in range(42)]
+    primes = [[[10312007 + 2 * (o * 8 + h) + 1 for h in range(8)] for o in range(2)]] * 4
+    return {"text_config": {
+        "model_type": "hy_v4_flash", "vocab_size": 120832, "hidden_size": 3072, "num_hidden_layers": 42,
+        "rms_norm_eps": 1e-5, "hidden_act": "silu",
+        "layer_types": ["sliding_attention" if s else "deepseek_sparse_attention" for s in swa],
+        "num_attention_heads": 32, "swa_num_attention_heads": 64, "q_lora_rank": 1024, "kv_lora_rank": 512,
+        "qk_nope_head_dim": 192, "qk_rope_head_dim": 64, "v_head_dim": 256, "sliding_window": 512,
+        "rope_parameters": {"sliding_attention": {"rope_theta": 10000, "rope_type": "default"},
+                            "deepseek_sparse_attention": {"rope_theta": 10000000, "rope_type": "default"}},
+        "index_n_heads": 16, "index_head_dim": 128, "index_topk": 2048, "compressed_indexer_compress_ratio": 4,
+        "hc_mult": 4, "hc_eps": 1e-6, "mlp_layer_types": ["dense"] + ["sparse"] * 41,
+        "intermediate_size": 13824, "moe_intermediate_size": 1536, "routed_expert_hidden_size": 1536,
+        "n_routed_experts": 512, "n_shared_experts": 1, "num_experts_per_tok": 16, "routed_scaling_factor": 3.998,
+        "norm_topk_prob": True, "engram_layer_ids": [2, 12, 22, 32],
+        "engram_layer_head_vocab_sizes": {str(k): p for k, p in zip([2, 12, 22, 32], primes)},
+        "max_position_embeddings": 1048576, "eos_token_id": 120025,
+    }}
+
+
+def test_config_from_the_published_geometry():
+    cfg = Hy4FlashConfig.from_hf_config(_published_config())
+    assert cfg.sparse_layers == (0, 1, 5, 9, 13, 17, 21, 25, 29, 33, 37, 41)
+    assert len(cfg.swa_layers) == 30
+    assert cfg.engram_layers == (1, 11, 21, 31)
+    assert (cfg.rope_theta, cfg.swa_rope_theta) == (1e7, 1e4)
+    assert cfg.attention(SWA).num_attention_heads == 64 and cfg.attention(SPARSE).num_attention_heads == 32
+    assert cfg.attention(SPARSE).softmax_scale == 256 ** -0.5
+    # the default schedule is the published one
+    assert Hy4FlashConfig().layer_types == cfg.layer_types
+
+
+def test_engram_hash_matches_a_direct_computation():
+    cfg = Hy4FlashConfig.reduced()
+    layer = EngramLayer(cfg, 1)
+    layer.lookup_table.data = torch.randint(0, 300, (cfg.engram_lookup_table_size,), dtype=torch.int32)
+    layer.process_weights_after_loading()
+    ngrams = torch.tensor([[5, 7, 9], [cfg.engram_lookup_table_size + 3, 7, cfg.engram_pad_id]])
+    got = layer.hash(ngrams)
+    table, mult = layer.lookup_table.tolist(), layer.hash_multipliers.tolist()
+    sizes = [s for order in cfg.engram_head_vocab_sizes[1] for s in order]
+    for row, ids in enumerate(ngrams.tolist()):
+        c = [table[i] if i < len(table) else table[cfg.engram_pad_id] for i in ids]
+        m = [c[j] * mult[j] for j in range(3)]
+        mixes = [m[0] ^ m[1]] * 2 + [m[0] ^ m[1] ^ m[2]] * 2
+        assert got[row].tolist() == [mix % size for mix, size in zip(mixes, sizes)]
+
+
+def test_ngrams_and_history_match_whole_sequences():
+    """Two rows over three steps (a prompt split in two, then one decode token each): every step's n-grams and the
+    history it leaves match the n-grams of each whole sequence, with pad before position 0."""
+    pad = 2
+    seqs = [[11, 12, 13, 14, 15, 16], [21, 22, 23, 24]]
+    steps = [[3, 1], [2, 2], [1, 1]]            # tokens of each row per step
+    history = torch.full((2, 2), pad)
+    done = [0, 0]
+
+    def expected(seq, p):
+        return [seq[p - b] if p - b >= 0 else pad for b in range(3)]
+
+    for lens in steps:
+        toks, rows, offs, pos = [], [], [], []
+        for r, n in enumerate(lens):
+            for o in range(n):
+                toks.append(seqs[r][done[r] + o])
+                rows.append(r)
+                offs.append(o)
+                pos.append(done[r] + o)
+        tokens = torch.tensor(toks)
+        got = ngram_ids(tokens, history, torch.tensor(rows), torch.tensor(offs), torch.tensor(pos), pad)
+        want = [expected(seqs[r], p) for r, p in zip(rows, pos)]
+        assert got.tolist() == want
+        starts = torch.tensor([0, lens[0]])
+        history = next_history(tokens, history, starts, torch.tensor(lens))
+        for r, n in enumerate(lens):
+            done[r] += n
+            # the last two ids so far, the latest last
+            assert history[r].tolist() == [seqs[r][i] if i >= 0 else pad for i in (done[r] - 2, done[r] - 1)]
+
+
+def test_hyper_connection_matches_its_formula():
+    m, d = 4, 8
+    hc = HyperConnection(m, d, norm_eps=1e-5, hc_eps=1e-6, magnitude=2.0)
+    for p in (hc.hc_fn, hc.hc_base, hc.hc_scale):
+        p.data = torch.randn_like(p) * 0.1
+    streams = torch.randn(3, m, d, dtype=torch.bfloat16)
+    post, x = hc(streams)
+    flat = streams.flatten(-2).float()
+    mixes = (flat @ hc.hc_fn.T) / flat.square().mean(-1, keepdim=True).add(1e-5).sqrt()
+    pre = torch.sigmoid(mixes[:, :m] * hc.hc_scale[0] + hc.hc_base[:m]) + 1e-6
+    want_post = 2.0 * torch.sigmoid(mixes[:, m:] * hc.hc_scale[1] + hc.hc_base[m:]) + 1e-6
+    torch.testing.assert_close(post, want_post)
+    torch.testing.assert_close(x, (pre[..., None] * streams.float()).sum(1).to(torch.bfloat16))
+    y = torch.randn(3, d, dtype=torch.bfloat16)
+    torch.testing.assert_close(merge(post, y, streams),
+                               (post[..., None] * y.float()[:, None] + streams.float()).to(torch.bfloat16))
+    cfg = Hy4FlashConfig.reduced(hidden_size=d)
+    head = HyperHead(cfg)
+    for p in (head.hc_head_fn, head.hc_head_base, head.hc_head_scale):
+        p.data = torch.randn_like(p) * 0.1
+    mixes = (flat @ head.hc_head_fn.T) / flat.square().mean(-1, keepdim=True).add(cfg.rms_norm_eps).sqrt()
+    pre = torch.sigmoid(mixes * head.hc_head_scale + head.hc_head_base) + cfg.hc_eps
+    torch.testing.assert_close(head(streams), (pre[..., None] * streams.float()).sum(1).to(torch.bfloat16))
+
+
+@pytest.mark.parametrize("positions", [[3, 15, 16, 17, 40, 63], [0, 1, 2]])
+def test_grouped_topk_picks_the_best_complete_groups_and_its_own(positions):
+    group, count, heads, d = 4, 16, 2, 8
+    positions = torch.tensor(positions)
+    runs = 64 // group
+    q, w = torch.randn(len(positions), heads, d), torch.rand(len(positions), heads)
+    keys = torch.randn(runs, d)
+    got = index_topk_grouped(q, w, keys, positions, count, group)
+    scores = torch.einsum("th,ths->ts", w, torch.einsum("thd,sd->ths", q, keys).relu())
+    for t, p in enumerate(positions.tolist()):
+        own = p // group
+        eligible = list(range(own))
+        best = sorted(eligible, key=lambda j: -scores[t, j].item())[:count // group - 1]
+        want = {j * group + i for j in best for i in range(group)} | set(range(own * group, p + 1))
+        picks = [x for x in got[t].tolist() if x >= 0]
+        assert len(picks) == len(set(picks)) and set(picks) == want
+        if p < count:
+            assert set(picks) == set(range(p + 1))   # below the top-k every earlier position is attended
+
+
+def test_window_positions():
+    got = window_positions(torch.tensor([0, 2, 9]), 4)
+    assert got.tolist() == [[-1, -1, -1, 0], [-1, 0, 1, 2], [6, 7, 8, 9]]
+
+
+def test_sparse_latent_attention_sink_matches_an_explicit_softmax():
+    t, h, k, rank, rope = 3, 2, 5, 6, 2
+    query, picked = torch.randn(t, h, rank + rope), torch.randn(t, k, rank + rope)
+    live = torch.rand(t, k) > 0.3
+    live[:, 0] = True
+    sinks = torch.randn(h)
+    got = sparse_latent_attention(query, picked, live, rank, 0.5, sinks)
+    for row in range(t):
+        for head in range(h):
+            s = (picked[row] @ query[row, head]) * 0.5
+            s = s[live[row]]
+            p = torch.softmax(torch.cat([s, sinks[head:head + 1]]), 0)[:-1]
+            torch.testing.assert_close(got[row, head], p @ picked[row, live[row], :rank], rtol=1e-5, atol=1e-5)
+
+
+class _DenseWithLse:
+    """A dense attention that returns the natural log-sum-exp, as the MLA resource does."""
+
+    def __init__(self, keys):
+        self.keys = keys
+
+    def run(self, q, return_lse=False, **kwargs):
+        s = torch.einsum("thd,kd->thk", q, self.keys)
+        out = torch.einsum("thk,kd->thd", s.softmax(-1), self.keys)
+        return (out, torch.logsumexp(s, -1)) if return_lse else out
+
+
+def test_lse_sink_correction_equals_a_softmax_with_the_sink():
+    keys, q, sinks = torch.randn(7, 4), torch.randn(3, 2, 4), torch.randn(2)
+    got = with_sinks(_DenseWithLse(keys), q, sinks)
+    s = torch.einsum("thd,kd->thk", q, keys)
+    p = torch.cat([s, sinks.view(1, 2, 1).expand(3, 2, 1)], -1).softmax(-1)[..., :-1]
+    torch.testing.assert_close(got, torch.einsum("thk,kd->thd", p, keys))
+
+
+def test_clamped_experts_match_a_per_token_loop():
+    e, latent, inter, limit = 4, 6, 5, 0.5
+    gate_up, down = torch.randn(e, 2 * inter, latent), torch.randn(e, latent, inter)
+    x = torch.randn(3, latent)
+    ids = torch.tensor([[0, 2], [1, 3], [2, 0]])
+    w = torch.rand(3, 2)
+    got = clamped_experts_reference(x, gate_up, down, w, ids, limit)
+    for t in range(3):
+        want = torch.zeros(latent)
+        for j in range(2):
+            g, u = (gate_up[ids[t, j]] @ x[t]).chunk(2)
+            want += w[t, j] * (down[ids[t, j]] @ (F.silu(g.clamp(max=limit)) * u.clamp(-limit, limit)))
+        torch.testing.assert_close(got[t], want, rtol=1e-5, atol=1e-5)
+
+
+@pytest.mark.parametrize("expert_parallel", [False, True])
+def test_latent_experts_load_whole_and_sliced_stacks(expert_parallel):
+    from mstar.distributed.communication import CommGroup
+
+    class _Group(CommGroup):
+        def __init__(self, rank, world):
+            self._r, self._w = rank, world
+
+        @property
+        def rank(self):
+            return self._r
+
+        @property
+        def world_size(self):
+            return self._w
+
+    e, latent, inter = 4, 6, 8
+    gate_up, down = torch.randn(e, 2 * inter, latent), torch.randn(e, latent, inter)
+    shards = [LatentExperts(e, latent, inter, _Group(r, 2), expert_parallel, 10.0) for r in range(2)]
+    for r, shard in enumerate(shards):
+        shard.gate_up_proj.weight_loader(shard.gate_up_proj, gate_up)
+        shard.down_proj.weight_loader(shard.down_proj, down)
+        if expert_parallel:
+            torch.testing.assert_close(shard.gate_up_proj.data, gate_up[2 * r:2 * r + 2])
+            sliced = LatentExperts(e, latent, inter, _Group(r, 2), True, 10.0)
+            sliced.down_proj.weight_loader(sliced.down_proj, down[2 * r:2 * r + 2])
+            torch.testing.assert_close(sliced.down_proj.data, down[2 * r:2 * r + 2])
+        else:
+            s = slice(4 * r, 4 * r + 4)
+            torch.testing.assert_close(shard.gate_up_proj.data[:, :4], gate_up[:, s])
+            torch.testing.assert_close(shard.gate_up_proj.data[:, 4:], gate_up[:, inter + 4 * r:inter + 4 * r + 4])
+            torch.testing.assert_close(shard.down_proj.data, down[:, :, s])
+
+
+def test_declared_state_validates_and_binds():
+    from mstar.engine.state.adapters import node_resources
+    from mstar.engine.state.analysis import state_declaration_problems
+    from mstar.model.hy4_flash.hy4_flash_model import Hy4FlashModel
+
+    model = Hy4FlashModel("", config_variant="reduced")
+    names = {a.name for a in model.declare_state()}
+    assert {"sparse_kv", "swa_kv", "index", "engram_hist", "sampler"} <= names
+    assert state_declaration_problems(model) == []
+    keys = {spec.resource_key for spec in node_resources(model)}
+    # each latent pool, its positions and its read, the window read's own DSA resource, and the index's
+    assert {"sparse_kv", "swa_kv", "sparse_pos", "swa_pos", "sparse_attn", "swa_attn", "swa_attn.window",
+            "index"} <= keys
+
+
+def test_published_config_file_parses_when_cached():
+    path = Path.home() / ".cache/huggingface/hub"
+    configs = sorted(path.glob("models--tencent--Hy4-flash/snapshots/*/config.json"))
+    if not configs:
+        pytest.skip("tencent/Hy4-flash is not cached")
+    cfg = Hy4FlashConfig.from_hf_config(json.loads(configs[-1].read_text()))
+    assert cfg.engram_head_vocab_sizes[1][0][0] == 10312007

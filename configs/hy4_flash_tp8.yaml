@@ -1,0 +1,31 @@
+model: "hy4_flash"
+# Tencent Hy4-flash (bf16, ~440 GB) on 8 GPUs of 141 GB: ~55 GB of weights per rank, the 64 GB of Engram tables
+# split by rows and the 512 routed experts split 64 per rank (model_kwargs.expert_parallel, the default).
+# Resolve the checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
+#
+# Text only: the ViT and the DFly2 drafter in the checkpoint are skipped. Every step runs eager for now (the
+# compressed indexer and the window reads past 512 tokens keep per-request state on the host).
+max_seq_len: 16384
+# A 440 GB load outruns PyTorch's default process-group timeout.
+dist_timeout_s: 7200
+tp_allreduce: "symm_multimem"
+tp_allreduce_max_kb: 32768
+tp_async_sched: true
+max_concurrent_requests: 64
+model_kwargs:
+  max_seq_len: 16384
+resources:
+  # MLA latents, 576 dims x bf16 = 1152 B per token per layer: 12 sparse layers (13.8 KB/token) and 30 window layers
+  # (34.6 KB/token), which keep every entry until window retention lands. 8192 x 128-token pages = 1M tokens each,
+  # ~14 GB and ~36 GB per rank.
+  sparse_kv:
+    max_num_pages: 8192
+    page_size: 128
+  swa_kv:
+    max_num_pages: 8192
+    page_size: 128
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3, 4, 5, 6, 7]
+    tp_size: 8
+    graph_walks: [prefill, decode]
