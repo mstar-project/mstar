@@ -41,7 +41,7 @@ class ProcessedVideo(NamedTuple):
     timestamps: list[float]
 
 
-def sample_video(path: str, video_processor) -> SampledVideo:
+def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVideo:
     """Decode the frames the checkpoint's video processor would sample.
 
     The same call transformers makes for a video path: torchcodec on the host
@@ -49,19 +49,19 @@ def sample_video(path: str, video_processor) -> SampledVideo:
     ``sample_frames`` (``fps`` per second, clamped to ``[min_frames,
     max_frames]``), and only those frames decoded. Not on the GPU: NVDEC's
     colour conversion need not match FFmpeg's, and there is no fallback
-    decoder for the same reason.
+    decoder for the same reason. ``name`` names the model in errors.
     """
     # transformers' loader fetches URLs itself; the API server has already
     # resolved every attachment to a local file
     if not os.path.isfile(path):
-        raise ValueError(f"Qwen3.5 video input {path!r} is not a local file")
+        raise ValueError(f"{name} video input {path!r} is not a local file")
     try:
         from transformers.video_utils import load_video
     except ImportError as exc:
-        raise RuntimeError(f"Qwen3.5 video input needs transformers: {exc}") from exc
+        raise RuntimeError(f"{name} video input needs transformers: {exc}") from exc
     if reason := ffmpeg_unavailable():
         raise RuntimeError(
-            "Qwen3.5 video input needs torchcodec with FFmpeg, the decoder "
+            f"{name} video input needs torchcodec with FFmpeg, the decoder "
             f"transformers uses; {reason}"
         )
 
@@ -76,7 +76,7 @@ def sample_video(path: str, video_processor) -> SampledVideo:
         # transformers samples from the header before decoding, so the cap
         # holds before any frame is in memory
         if not (metadata.height and metadata.width):
-            raise ValueError(f"Qwen3.5 video {path!r} has no frame size in its header")
+            raise ValueError(f"{name} video {path!r} has no frame size in its header")
         budget.add(metadata.height, metadata.width, len(indices))
         return indices
 

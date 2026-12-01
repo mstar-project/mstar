@@ -331,6 +331,10 @@ class VisionAttention(nn.Module):
         """See ``Attention.bind_state``."""
         self.state = handles.get(self.array)
 
+    def norm_qk(self, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """q and k per head before the rope: unchanged here; a tower with QK norm overrides it."""
+        return q, k
+
     def forward(
         self,
         hidden_states: torch.Tensor,
@@ -350,6 +354,7 @@ class VisionAttention(nn.Module):
             .permute(1, 0, 2, 3)
             .unbind(0)
         )
+        q, k = self.norm_qk(q, k)
         # rope in fp32, as upstream does, then back
         dtype = q.dtype
         c, s = cos.unsqueeze(-2).float(), sin.unsqueeze(-2).float()
