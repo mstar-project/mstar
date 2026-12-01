@@ -106,8 +106,7 @@ def _checkpoint_of(model: Hy4FlashForCausalLM) -> dict[str, torch.Tensor]:
 
 def _resources(cfg: Hy4FlashConfig, rids: list[str]):
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
-    from mstar.engine.resources.dsa.config import DSAConfig
-    from mstar.engine.resources.dsa.manager import DSAManager
+    from mstar.engine.resources.dsa.paged import PagedDSAManager
     from mstar.engine.resources.kv import manager as manager_mod
     from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
     from mstar.engine.resources.kv.manager import KVManager
@@ -146,9 +145,10 @@ def _resources(cfg: Hy4FlashConfig, rids: list[str]):
     for pos in ("sparse_pos", "swa_pos"):
         resources[pos] = RopeManager(config=dataclasses.replace(specs[pos].config, rope_dtype=torch.float32),
                                      device=device, max_seq_len=cfg.max_seq_len)
-    resources[f"{SWA_ATTN}.window"] = DSAManager(DSAConfig(kv_cache=KV_SWA, topk=cfg.sliding_window),
-                                                 page_size=PAGE, device=device)
-    resources[INDEX] = DSAManager(DSAConfig(kv_cache=KV_SPARSE, topk=cfg.index_topk), page_size=PAGE, device=device)
+    for key in (f"{SWA_ATTN}.window", INDEX):
+        # the paged DSA resources as the contract specifies them, over the pools above
+        resources[key] = PagedDSAManager(specs[key].config, page_size=PAGE, num_pages=PAGES, max_len=cfg.max_seq_len,
+                                         device=device, dtype=torch.float32)
     resources[ENGRAM_HIST] = RecurrentStatePool(device=device, config=specs[ENGRAM_HIST].config, name=ENGRAM_HIST,
                                                 kv_dtype=torch.float32)
     resources[SAMPLER] = _Recording()
@@ -229,15 +229,15 @@ def _explicit_attention(cfg: Hy4FlashConfig, n: int):
         def __init__(self):
             self.keys = {}
 
-        def add(self, layer, k):
-            self.keys[int(layer)] = k
+        def add(self, layer, k, pool):
+            self.keys[int(layer)], self.pool = k, pool
 
-        def read(self, layer, q, weights, pool):
+        def read(self, layer, q, weights):
             """Row r: its ``count/g - 1`` best complete runs before its own (a tie to the earlier run), then its own
             run up to r; a run's score is ``sum_h w[r, h] * relu(q[r, h] . pooled run)``."""
             g, count = cfg.index_group, cfg.index_topk
             runs = n // g
-            pooled = pool(self.keys[int(layer)][:runs * g].view(runs, g, -1), torch.arange(runs) * g).float()
+            pooled = self.pool(self.keys[int(layer)][:runs * g].view(runs, g, -1), torch.arange(runs) * g).float()
             picks = torch.full((n, count), -1, dtype=torch.long)
             for r in range(n):
                 own = r // g

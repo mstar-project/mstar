@@ -31,7 +31,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
-from mstar.engine.resources.dsa.config import DSAConfig, DSASpec, DSAStep
+from mstar.engine.resources.dsa.config import DSAConfig, DSASpec, DSAStep, PagedDSAConfig, PagedDSASpec
 from mstar.engine.resources.kv.bounded.config import (
     BoundedKVConfig,
     BoundedKVSpec,
@@ -1186,8 +1186,9 @@ class _SelectedRead(_LatentRead):
 
 class WindowLatentAttend(PagedLatentAttend):
     """`LatentAttend` through a `Window`: FlashInfer's MLA plan for a step whose rows reach no more than the window,
-    and past it DSA's attention over each row's window, on a DSA resource of its own over the array's pool, whose
-    plan says which. The pool keeps every entry: freeing what falls out of every row's window is not done yet."""
+    and past it, or in a captured step, attention over each row's window on a paged DSA resource of its own over the
+    array's pool, whose plan says which. The pool keeps every entry: freeing what falls out of every row's window is
+    not done yet."""
 
     @staticmethod
     def window_key(key: str) -> str:
@@ -1210,8 +1211,8 @@ class WindowLatentAttend(PagedLatentAttend):
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         attend, = super().specs(array, key, read)
-        return [attend, DSASpec(resource_key=self.window_key(key), nodes=array.nodes,
-                                config=DSAConfig(kv_cache=array.name, topk=read.mask.size))]
+        return [attend, PagedDSASpec(resource_key=self.window_key(key), nodes=array.nodes,
+                                     config=PagedDSAConfig(kv_cache=array.name, topk=read.mask.size))]
 
     def steps(
         self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
@@ -2414,8 +2415,9 @@ class HoledHandle(LatentHandle):
 
 
 class DsaKeyHandle(ArrayHandle):
-    """Adds and reads DSA index keys through today's DSA resource, which keeps each request's keys in its own store
-    and picks each row's top positions over them."""
+    """Adds and reads DSA index keys through a DSA resource, which picks each row's top positions over them: today's,
+    which keeps each request's keys in its own store, or for a grouped `TopK` the paged one, which keeps them on the
+    latent pool's pages and pools each run as its keys land, with the ``pool`` an add passes."""
 
     def __init__(
         self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
@@ -2432,26 +2434,29 @@ class DsaKeyHandle(ArrayHandle):
         super()._check_storage(declared, segments, ctx)
 
     @torch.compiler.disable
-    def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
+    def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, pool: Any = None,
+            **fields: torch.Tensor) -> None:
+        """Add the step's ``k``; to a grouped `TopK`'s keys with the ``pool`` that pools a run of them."""
         layer = self._layer_id(layer)
         if fields.keys() != {"k"}:
             raise self._refusal(f"an add of fields {sorted(fields)}, and the key entry holds ['k']")
+        if (pool is not None) != (self._op.group > 1):
+            raise self._refusal(f"an add {'with' if pool is not None else 'without'} pool, to the keys of a TopK of "
+                                f"group {self._op.group}, whose runs {'are' if self._op.group > 1 else 'are not'} "
+                                "pooled")
         self._record_add(layer, keep)
-        self._dsa.store_keys(self._pool_layer[layer], fields["k"], label=self.label)
+        extra = {} if pool is None else {"pool": pool}
+        self._dsa.store_keys(self._pool_layer[layer], fields["k"], label=self.label, **extra)
 
     @torch.compiler.disable
     def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
-        """Each row's `TopK` picks for ``q``, with the head ``weights``, and with a grouped TopK the ``pool`` it pools
-        a complete run with."""
+        """Each row's `TopK` picks for ``q``, with the head ``weights``."""
         layer = self._layer_id(layer)
-        group = self._op.group
-        wanted = {"weights", "pool"} if group > 1 else {"weights"}
-        if q is None or mask_args.keys() != wanted:
+        if q is None or mask_args.keys() != {"weights"}:
             raise self._refusal(f"a read with q {'None' if q is None else 'given'} and arguments {sorted(mask_args)}, "
-                                f"and this TopK takes q and {sorted(wanted)}")
+                                "and TopK takes q and weights")
         self._record_read(layer)
-        return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label, group=group,
-                                pool=mask_args.get("pool"))
+        return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label)
 
     def _selects(self) -> bool:
         return self._dsa.needs_selection(self.label)
@@ -3528,8 +3533,9 @@ class HoledStorage(LatentStorage):
 
 
 class DsaKeyStorage(Storage):
-    """An append-only array of DSA index keys, which today's DSA resource keeps per request in its own store, outside
-    any pages, for the one latent array whose `Selected` read names it."""
+    """An append-only array of DSA index keys for the one latent array whose `Selected` read names it: today's DSA
+    resource keeps them per request in its own store, outside any pages; a grouped `TopK`'s go on that latent pool's
+    pages, in the paged DSA resource."""
 
     handle_class = DsaKeyHandle
 
@@ -3550,9 +3556,17 @@ class DsaKeyStorage(Storage):
             if len(latents) != 1:
                 raise _no_layout(array, f"latent arrays {latents} pick through it, and a DSA resource serves one pool")
             ((key, read),) = array.reads.items()
-            resolved.specs[array.name] = [DSASpec(
-                resource_key=array.name, nodes=array.nodes, config=DSAConfig(kv_cache=latents[0], topk=read.op.count),
-            )]
+            if read.op.group > 1:
+                # a grouped TopK's keys and pooled keys live on the latent pool's pages
+                k = array.entry.tensors["k"]
+                spec = PagedDSASpec(resource_key=array.name, nodes=array.nodes, config=PagedDSAConfig(
+                    kv_cache=latents[0], topk=read.op.count, group=read.op.group, num_layers=len(array.layers),
+                    key_dim=k.shape[0], key_dtype=None if k.dtype is None else str(k.dtype).removeprefix("torch."),
+                ))
+            else:
+                spec = DSASpec(resource_key=array.name, nodes=array.nodes,
+                               config=DSAConfig(kv_cache=latents[0], topk=read.op.count))
+            resolved.specs[array.name] = [spec]
             resolved.resource_of[key] = array.name
         return resolved
 

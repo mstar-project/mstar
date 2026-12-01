@@ -795,9 +795,10 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   pages, one window size per array. ``TopK(count=, heads=)`` is DSA's indexer over an
   entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
   each query's ``count`` best positions. ``TopK(count=, heads=, group=g)`` scores runs of ``g``
-  keys instead, each pooled once by the read's ``pool(keys, first_positions)``: a query keeps
-  its ``count // g - 1`` best complete runs before its own (a tie to the earlier run) and its
-  own run up to itself, as Hy4-flash's compressed indexer does. ``Selected(of=)`` sees only the
+  keys instead: an add passes ``pool(keys, first_positions)`` and pools each of its rows' runs,
+  and a query keeps its ``count // g - 1`` best complete runs before its own (a tie to the
+  earlier run) and its own run up to itself, as Hy4-flash's compressed indexer does. Its keys
+  live on the latent pool's pages (``PagedDSASpec``). ``Selected(of=)`` sees only the
   positions passed as ``selected``, which the ``TopK`` read of array ``of`` picked, and with
   ``selected=None`` what ``Causal()`` sees. The two arrays hold an entry at the same positions,
   so analysis refuses them with different ``verify_span``.
@@ -1123,16 +1124,24 @@ The spec types are:
        runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
        outside the paged pool and the selection runs per request on the host, so the resource
        can't capture: the runner drops each graph config whose step reaches it and logs the
-       drop at error. Each row of a step, prefill or decode, selects over its request's keys
-       up to its own position, and once one request of a batch passes ``topk``, every row of
-       it attends its pick (GLM-5.2 still holds a prompt to ``topk`` in its own
-       ``preprocess``). On the state contract the engine builds it for a key ``Array`` with a
-       ``TopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2
-       declares under ``dsa_long_context``, and one per latent read through a ``Window`` (keyed
-       ``<read>.window``), which attends each row's window from the pages once a row reaches
-       past it. Planned: the keys move onto the MLA cache's pages under its page
+       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
+       row per step. Once one row of a batch passes ``topk``, every row of it attends its
+       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
+       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
+       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
        table, so the allocator, eviction and prefix caching cover them, and selection gets
        fixed-shape buffers so decode captures.
+   * - ``PagedDSASpec(config=PagedDSAConfig(kv_cache=..., topk=..., group=..., num_layers=...))``
+     - Sparse attention with its keys on the named ``KVLayout.MLA`` cache's pages: one key per
+       token slot and one pooled key per run of ``group`` slots, for each of ``num_layers`` key
+       layers (none for a ``Window``'s resource). An add writes the step's keys at their slots
+       and pools each row's run, so a run's key is final once its last key lands. Each row of a
+       step, prefill or decode, picks over its request's complete runs, and ``attend`` runs
+       absorbed MLA over the picked latents with an optional sink per head. A decode stages a
+       fixed-width page table per row; under a graph lease it stages into buffers kept per
+       bucket and slot and turns selection on for every row, so the resource captures. The
+       engine builds it for a grouped ``TopK`` key ``Array`` (Hy4-flash) and for each latent
+       read through a ``Window`` (keyed ``<read>.window``).
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``. Only FlashInfer is implemented.

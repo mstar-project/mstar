@@ -304,12 +304,13 @@ class TopK(Op):
     earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
     Another score is another op.
 
-    With ``group`` g above 1, the entries pool in runs of g positions, run j holding positions j*g to j*g + g - 1. A
-    read passes ``pool``, a function from a complete run's keys, (runs, g, head_dim), and the position of each run's
-    first entry, (runs,), to each run's key, (runs, head_dim); each run is pooled once, when it completes. Row t at
-    position p scores the complete runs before its own, ``j < p // g``, by the same sum, and returns the positions of
-    its ``count // g - 1`` best runs' entries (ties to the earlier run) and of its own run's entries up to p, in no
-    set order, -1 after them."""
+    With ``group`` g above 1, the entries pool in runs of g positions, run j holding positions j*g to j*g + g - 1. An
+    add passes ``pool``, a function from runs' keys, (rows, g, head_dim), and the position of each run's first entry,
+    (rows,), to each run's key, (rows, head_dim); each add pools the run of each of its rows, so a run's key is final
+    once its last entry lands. Row t at position p scores the complete runs before its own, ``j < p // g``, by the
+    same sum, and returns the positions of its ``count // g - 1`` best runs' entries (ties to the earlier run) and of
+    its own run's entries up to p, in no set order, -1 after them. The keys live on the pages of the latent array
+    that selects through them."""
 
     reads = ("k",)
     count: int

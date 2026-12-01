@@ -35,6 +35,35 @@ class DSASpec(NodeResourceSpec):
         return DSAManager
 
 
+@dataclass
+class PagedDSAConfig:
+    # the paged MLA cache whose pages hold the keys and whose latents the reads attend
+    kv_cache: str
+    # the positions a row picks: a grouped TopK's count, or a Window's size
+    topk: int
+    # runs of this many keys pooled into one, which a TopK scores (1 with no keys)
+    group: int = 1
+    # the key layers it keeps keys for; 0 for a Window's resource, which keeps none
+    num_layers: int = 0
+    key_dim: int = 0
+    # the keys' dtype by name; None keeps them in the cache's
+    key_dtype: str | None = None
+
+
+@dataclass
+class PagedDSASpec(NodeResourceSpec):
+    config: PagedDSAConfig
+
+    def depends_on(self) -> set[str]:
+        return {self.config.kv_cache}
+
+    @property
+    def resource_class(self) -> "type[Resource]":
+        from mstar.engine.resources.dsa.paged import PagedDSAManager
+
+        return PagedDSAManager
+
+
 @dataclass(frozen=True)
 class DSAStep(ResourceStep):
     pass

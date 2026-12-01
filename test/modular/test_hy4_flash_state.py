@@ -1,8 +1,8 @@
 """The State Contract pieces Hy4-flash adds, through real handles on CPU: a latent read through a `Window`, which runs
 the dense plan until a row reaches past the window and then attends each row's window from the pages; sinks on
 `LatentAttend`, on the dense plan (from the kernel's log-sum-exp) and on the gathered one; a `Selected` read over a
-prefill's rows, each with its own picks; and a grouped `TopK`, which pools complete runs of keys and picks whole runs
-plus each row's own.
+prefill's rows, each with its own picks; and a grouped `TopK`, whose keys and pooled keys the paged DSA resource keeps
+on the latent pool's pages, pooling each run as its keys land, and picks whole runs plus each row's own.
 
 Expected values come from an explicit softmax over the stub pages, independent of the DSA resource's code.
 """
@@ -14,10 +14,10 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from mstar.engine.resources.dsa.config import DSAConfig, DSAStep
-from mstar.engine.resources.dsa.manager import DSAManager, index_topk_grouped
+from mstar.engine.resources.dsa.config import DSAStep, PagedDSAConfig
+from mstar.engine.resources.dsa.paged import PagedDSAManager, grouped_topk
 from mstar.engine.resources.kv.plan import SequenceView
-from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
+from mstar.engine.resources.step import BucketKey, Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
     ArrayStep,
@@ -88,11 +88,23 @@ def _attend(pages, q, q_pe, reach, sinks, lse=False):
     return (out, torch.stack(lses)) if lse else out
 
 
-def _dsa(name: str, topk: int, ctx: int, rows: int) -> DSAManager:
-    """A DSA resource planned for one request on pages 0.. computing ``rows`` tokens after ``ctx``."""
-    dsa = DSAManager(DSAConfig(kv_cache=name, topk=topk), page_size=PAGE, device=torch.device("cpu"))
-    views = [SequenceView("r0", "main", list(range(PAGES)), length=ctx + rows, to_compute=rows)]
-    dsa.plan(DSAStep(), SimpleNamespace(plan_results={name: {"main": SimpleNamespace(views=views)}}))
+def _paged(name: str, topk: int, group: int = 1) -> PagedDSAManager:
+    """A paged DSA resource over a pool of PAGES pages; with ``group`` above 1, one key layer of DIM."""
+    config = PagedDSAConfig(kv_cache=name, topk=topk, group=group, num_layers=1 if group > 1 else 0,
+                            key_dim=DIM if group > 1 else 0, key_dtype="float32" if group > 1 else None)
+    return PagedDSAManager(config, page_size=PAGE, num_pages=PAGES, max_len=PAGES * PAGE,
+                           device=torch.device("cpu"), dtype=torch.float32)
+
+
+def _plan(dsa: PagedDSAManager, views: list[SequenceView], lease=None) -> None:
+    dsa.plan(DSAStep(), SimpleNamespace(plan_results={dsa.config.kv_cache: {"main": SimpleNamespace(views=views)}},
+                                        slot_lease=lease))
+
+
+def _dsa(name: str, topk: int, ctx: int, rows: int, group: int = 1) -> PagedDSAManager:
+    """A paged DSA resource planned for one request on pages 0.. computing ``rows`` tokens after ``ctx``."""
+    dsa = _paged(name, topk, group)
+    _plan(dsa, [SequenceView("r0", "main", list(range(PAGES)), length=ctx + rows, to_compute=rows)])
     return dsa
 
 
@@ -114,7 +126,13 @@ def _window_array(size: int) -> Array:
 
 def test_a_window_read_builds_its_own_dsa_resource_over_its_pool():
     specs = {spec.resource_key: spec for spec in build_specs([_window_array(4)])}
-    assert specs["swa_attn.window"].config == DSAConfig(kv_cache="swa_kv", topk=4)
+    assert specs["swa_attn.window"].config == PagedDSAConfig(kv_cache="swa_kv", topk=4)
+
+
+def test_a_grouped_topk_keeps_its_keys_on_the_latent_pool_s_pages():
+    specs = {spec.resource_key: spec for spec in build_specs(_sparse_arrays(8, 4))}
+    assert specs["index"].config == PagedDSAConfig(kv_cache="sparse_kv", topk=8, group=4, num_layers=1, key_dim=DIM,
+                                                   key_dtype="float32")
 
 
 @pytest.mark.parametrize("ctx, rows, dense", [(0, 4, True), (2, 7, False), (11, 1, False)])
@@ -197,46 +215,110 @@ def test_sinks_from_the_mla_kernel_s_lse_equal_a_softmax_with_the_sink(heads):
     torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
 
 
-def test_pooled_keys_keep_the_pool_s_dtype_and_no_picks_attend_nothing():
-    """A pool wider than the keys keeps its width (a bf16 cache would round near ties into the wrong run), and a
-    selection of no picks returns zeros rather than dividing by them."""
-    from mstar.engine.resources.dsa.manager import IndexKeyStore
-
-    store = IndexKeyStore()
-    store.append("r", 0, torch.zeros(8, 2, dtype=torch.bfloat16), 0)
-    pooled = store.pooled("r", 0, 4, lambda k, first: k.float().sum(1) + 1.001, 8)
-    assert pooled.dtype == torch.float32 and pooled[0, 0].item() == pytest.approx(1.001)
+def test_a_selection_of_no_picks_attends_nothing():
+    """A selection of no picks returns zeros rather than dividing by them."""
     dsa = _dsa("sparse_kv", 8, 0, 2)
     out = dsa.attend(torch.zeros(2, 0, dtype=torch.int32), torch.randn(2, HEADS, RANK), torch.randn(2, HEADS, ROPE),
                      _Pages().pages[0], SCALE, sinks=torch.randn(HEADS))
     assert out.shape == (2, HEADS, RANK) and not out.any()
 
 
+def _pool_with(w_pool):
+    calls = []
+
+    def pool(k, first):
+        calls.append(first.tolist())
+        return k.sum(1) @ w_pool + first[:, None].float()
+
+    return pool, calls
+
+
+def _runs(k: torch.Tensor, w_pool: torch.Tensor, group: int) -> torch.Tensor:
+    """The complete runs of ``k`` pooled as ``_pool_with`` pools them."""
+    n = k.shape[0] // group * group
+    return k[:n].view(-1, group, DIM).sum(1) @ w_pool + torch.arange(0, n, group)[:, None]
+
+
 def test_a_grouped_topk_and_a_selected_read_over_a_prefill():
-    """A prefill of 20 rows on a count of 8 in runs of 4: the key array pools each complete run once, every row
-    picks its best complete run before its own plus its own run, and the latent read attends each row's picks."""
+    """A prefill of 20 rows on a count of 8 in runs of 4: the add pools each row's run, every row picks its best
+    complete run before its own plus its own run, and the latent read attends each row's picks."""
     count, group, rows = 8, 4, 20
     pages = _Pages()
     positions = list(range(rows))
-    dsa = _dsa("sparse_kv", count, 0, rows)
+    dsa = _dsa("sparse_kv", count, 0, rows, group)
     resources = {"sparse_kv": pages, "sparse_attn": _DenseMLA(pages.pages[0], positions), "index": dsa}
     latent, keys = _open(_sparse_arrays(count, group), resources, rows)
     assert selects(keys), "a row past the count selects"
     w_pool = torch.randn(DIM, DIM)
-    pooled = []
-
-    def pool(k, first):
-        pooled.append(first.tolist())
-        return k.sum(1) @ w_pool + first[:, None].float()
-
+    pool, calls = _pool_with(w_pool)
     k = torch.randn(rows, DIM)
-    keys.add(0, k=k)
+    keys.add(0, k=k, pool=pool)
+    assert calls == [[p - p % group for p in positions]], "one pool per add, of every row's run"
     q, weights = torch.randn(rows, HEADS, DIM), torch.rand(rows, HEADS)
-    picks = keys.read(0, q, weights=weights, pool=pool)
-    runs = k[:rows // group * group].view(-1, group, DIM).sum(1) @ w_pool + torch.arange(0, rows, group)[:, None]
-    torch.testing.assert_close(picks, index_topk_grouped(q, weights, runs, torch.arange(rows), count, group))
-    assert pooled == [[0, 4, 8, 12, 16]], "each complete run is pooled once, at its first position"
+    picks = keys.read(0, q, weights=weights)
+    torch.testing.assert_close(picks, grouped_topk(q, weights, _runs(k, w_pool, group), torch.arange(rows), count,
+                                                   group))
     q_lat, q_pe, sinks = torch.randn(rows, HEADS, RANK), torch.randn(rows, HEADS, ROPE), torch.randn(HEADS)
     got = latent.read(0, q_lat, q_pe=q_pe, selected=picks, sinks=sinks)
     reach = [[p for p in row.tolist() if p >= 0] for row in picks]
     torch.testing.assert_close(got, _attend(pages.pages[0], q_lat, q_pe, reach, sinks), rtol=1e-5, atol=1e-5)
+
+
+def test_an_add_to_a_grouped_topk_passes_its_pool():
+    pages = _Pages()
+    resources = {"sparse_kv": pages, "sparse_attn": _DenseMLA(pages.pages[0], [0]),
+                 "index": _dsa("sparse_kv", 8, 0, 1, 4)}
+    _, keys = _open(_sparse_arrays(8, 4), resources, 1)
+    with pytest.raises(ValueError, match="without pool"):
+        keys.add(0, k=torch.randn(1, DIM))
+
+
+def test_a_run_split_across_steps_and_requests_pools_once_complete_and_decode_rows_pick_as_prefill_rows_do():
+    """Two requests on their own pages, out of order in the pool: a prefill that ends mid-run, then decode steps of
+    one row each that complete it. Every complete run's pooled key equals the pool of its whole run, and a decode
+    row's picks, from its own fixed-width table, equal what a prefill row at the same position picks."""
+    count, group = 8, 4
+    tables = {"a": [3, 1, 7], "b": [6, 2, 5]}
+    w_pool = torch.randn(DIM, DIM)
+    pool, _ = _pool_with(w_pool)
+    dsa = _paged("sparse_kv", count, group)
+    k = {rid: torch.randn(10, DIM) for rid in tables}
+    q, w = torch.randn(1, HEADS, DIM), torch.rand(1, HEADS)
+    lengths = {"a": 7, "b": 5}
+    _plan(dsa, [SequenceView(rid, "main", tables[rid], length=n, to_compute=n) for rid, n in lengths.items()])
+    dsa.store_keys(0, torch.cat([k["a"][:7], k["b"][:5]]), pool=pool)
+    for step in range(3):
+        views = [SequenceView(rid, "main", tables[rid], length=lengths[rid] + 1, to_compute=1) for rid in tables]
+        _plan(dsa, views)
+        assert dsa._plans["main"].per_row
+        dsa.store_keys(0, torch.stack([k[rid][lengths[rid]] for rid in tables]), pool=pool)
+        for rid in tables:
+            lengths[rid] += 1
+        got = dsa.select(0, q.expand(2, -1, -1), w.expand(2, -1))
+        for row, rid in enumerate(tables):
+            p = lengths[rid] - 1
+            want = grouped_topk(q, w, _runs(k[rid][:p + 1], w_pool, group), torch.tensor([p]), count, group)
+            assert sorted(got[row].tolist()) == sorted(want[0].tolist()), (step, rid)
+    for rid in tables:
+        n = lengths[rid] // group * group
+        for run in range(n // group):
+            page, slot = tables[rid][run * group // PAGE], (run * group) % PAGE
+            torch.testing.assert_close(dsa.pooled[0, page, slot // group], _runs(k[rid][:n], w_pool, group)[run])
+
+
+def test_a_captured_plan_selects_always_over_static_buffers():
+    """Under a graph lease the plan turns selection and window reads on for every row, whatever they reach, stages
+    into the bucket's own buffers (the same tensors every replay), and scores every run the window can hold."""
+    dsa = _paged("sparse_kv", 8, 4)
+    lease = SimpleNamespace(slot=0, bucket=BucketKey(graph_walk="decode", bs=2, num_tokens=2))
+    seen = []
+    for length in (1, 3):
+        _plan(dsa, [SequenceView(rid, "main", [1 + i], length=length, to_compute=1) for i, rid in enumerate("ab")],
+              lease)
+        plan = dsa._plans["main"]
+        assert plan.needs_selection and plan.per_row and plan.max_runs == PAGES * PAGE // 4
+        seen.append(plan.row_position.data_ptr())
+        assert plan.row_position.tolist() == [length - 1] * 2
+    assert seen[0] == seen[1], "a replay reads the buffers the capture recorded"
+    _plan(dsa, [SequenceView("a", "main", [1], length=3, to_compute=1)])
+    assert not dsa.needs_selection("main"), "an eager step within the count attends every position"

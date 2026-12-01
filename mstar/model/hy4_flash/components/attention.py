@@ -66,8 +66,8 @@ class CompressedIndexer(nn.Module):
         return q.float(), w
 
     def pool(self, keys: torch.Tensor, first_positions: torch.Tensor) -> torch.Tensor:
-        """``keys (G, group, D)`` of complete groups -> their pooled keys ``(G, D)``, rotated at each group's first
-        position. The pooling runs in fp32: a softmax over a few slots in bf16 loses near-tie order."""
+        """``keys (G, group, D)`` of groups -> their pooled keys ``(G, D)``, rotated at each group's first position.
+        The pooling runs in fp32: a softmax over a few slots in bf16 loses near-tie order."""
         dtype = keys.dtype
         with torch.autocast(keys.device.type, enabled=False):
             grouped = keys.float()
@@ -136,13 +136,14 @@ class Hy4Attention(MLAAttention):
         return self._index_pass(hidden_states, q_c, position_ids)
 
     def _index_pass(self, hidden_states, q_c, position_ids):
-        """Add this layer's token keys and return each row's picks, or None while no row reaches past the top-k."""
+        """Add this layer's token keys, which pools each row's run, and return each row's picks, or None while no row
+        reaches past the top-k."""
         indexer = self.compressed_indexer
-        self.index.add(self.layer, k=indexer.token_keys(hidden_states))
+        self.index.add(self.layer, k=indexer.token_keys(hidden_states), pool=indexer.pool)
         if not selects(self.index):
             return None
         q, weights = indexer.query(q_c, hidden_states, position_ids)
-        return self.index.read(self.layer, q, weights=weights, pool=indexer.pool)
+        return self.index.read(self.layer, q, weights=weights)
 
     def _write_and_attend(self, q, k, v, q_pe=None, *, keep=None, selected=None):
         ckv, kpe = k[:, :self.kv_lora_rank], k[:, self.kv_lora_rank:]

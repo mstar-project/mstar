@@ -250,15 +250,10 @@ def test_a_selecting_step_stages_its_page_tables_once(monkeypatch):
     assert len(calls) == 1  # dense: nothing to stage
 
 
-def test_a_prefill_past_topk_stages_every_row():
-    """A prefill's rows select too: each carries its request's table offset and start and its own position."""
+def test_plan_refuses_a_prefill_past_topk():
     dsa = _manager(topk=4)
-    plan = _plan(dsa, [SequenceView("r0", "main", [1, 2], length=7, to_compute=2),
-                       SequenceView("r1", "main", [3], length=1, to_compute=1)])["main"]
-    assert plan.needs_selection
-    assert plan.pages.tolist() == [1, 2, 3]
-    assert plan.row_page_offset.tolist() == [0, 0, 2]
-    assert plan.row_position.tolist() == [5, 6, 0]
+    with pytest.raises(RuntimeError, match="decode-only"):
+        _plan(dsa, [SequenceView("r0", "main", [1, 2], length=7, to_compute=2)])
 
 
 class _StubKeys:

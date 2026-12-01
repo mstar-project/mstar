@@ -11,8 +11,8 @@ import pytest
 import torch
 import torch.nn.functional as F
 
-from mstar.engine.resources.dsa.manager import (
-    index_topk_grouped,
+from mstar.engine.resources.dsa.paged import (
+    grouped_topk,
     sparse_latent_attention,
     window_positions,
 )
@@ -159,14 +159,16 @@ def test_hyper_connection_matches_its_formula():
     torch.testing.assert_close(head(streams), (pre[..., None] * streams.float()).sum(1).to(torch.bfloat16))
 
 
+@pytest.mark.parametrize("per_row", [False, True], ids=["shared_runs", "each_row_s_runs"])
 @pytest.mark.parametrize("positions", [[3, 15, 16, 17, 40, 63], [0, 1, 2]])
-def test_grouped_topk_picks_the_best_complete_groups_and_its_own(positions):
+def test_grouped_topk_picks_the_best_complete_groups_and_its_own(positions, per_row):
     group, count, heads, d = 4, 16, 2, 8
     positions = torch.tensor(positions)
     runs = 64 // group
     q, w = torch.randn(len(positions), heads, d), torch.rand(len(positions), heads)
     keys = torch.randn(runs, d)
-    got = index_topk_grouped(q, w, keys, positions, count, group)
+    # every row's own copy of the runs scores as the one shared set does
+    got = grouped_topk(q, w, keys.expand(len(positions), -1, -1) if per_row else keys, positions, count, group)
     scores = torch.einsum("th,ths->ts", w, torch.einsum("thd,sd->ths", q, keys).relu())
     for t, p in enumerate(positions.tolist()):
         own = p // group

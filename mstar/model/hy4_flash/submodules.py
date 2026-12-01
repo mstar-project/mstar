@@ -46,8 +46,8 @@ _PREFILL_TOKENS = 65536
 class Hy4FlashLLMSubmodule(ARNodeSubmodule):
     """Embed, the decoder layers over iHC streams, the fp32 LM head and the sampler: one TP node.
 
-    Every step runs eager for now: the compressed indexer's keys and the window reads past 512 tokens run on the DSA
-    resource, which keeps per-request state on the host."""
+    The compressed indexer's keys and the window reads past 512 tokens run on the paged DSA resources, which keep the
+    keys on the sparse pool's pages."""
 
     def __init__(self, language_model: nn.Module, config: Hy4FlashConfig):
         super().__init__()
@@ -98,7 +98,7 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
 
     def get_accelerator_graph_configs(self, device: torch.device, tp_world_size: int = 1
                                       ) -> list[AcceleratorGraphConfig]:
-        # the DSA resource's host-side per-request state refuses capture
+        # eager for now: the decode capture follows the paged keys
         return []
 
     @property

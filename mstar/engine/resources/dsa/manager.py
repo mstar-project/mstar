@@ -8,8 +8,7 @@ absorbed MLA over just the picked latents of the MLA cache. A step's rows come f
 rows, the position they start at and its pages.
 
 The keys live in per-request buffers that grow with the context and the selection runs per
-request on the host, so the path is eager only. Once a step's request reaches past ``topk``, every row of the step
-selects, prefill rows as well as decode rows, each over its request's keys up to its own position.
+request on the host, so the path is eager only; past ``topk`` it decodes (one row per request).
 The follow-up moves the keys onto the MLA cache's pages, under its page table, allocator and
 eviction, and gives selection and attention fixed-shape buffers so a decode can capture.
 """
@@ -35,34 +34,6 @@ class IndexKeyStore:
     def __init__(self) -> None:
         # request_id -> layer_idx -> [buffer (capacity, head_dim), filled rows]
         self._buffers: dict[str, dict[int, list]] = {}
-        # request_id -> layer_idx -> [buffer (capacity, head_dim), pooled runs], for a grouped TopK
-        self._pooled: dict[str, dict[int, list]] = {}
-
-    def pooled(self, request_id: str, layer_idx: int, group: int, pool, length: int) -> torch.Tensor:
-        """The pooled keys of the complete runs of ``group`` keys among the first ``length``, ``(runs, head_dim)``:
-        each run pooled once, by ``pool(keys (runs, group, head_dim), first_positions (runs,))``, when first asked
-        for."""
-        keys = self.history(request_id, layer_idx, length)
-        runs = length // group
-        per_layer = self._pooled.setdefault(request_id, {})
-        entry = per_layer.get(layer_idx)
-        done = 0 if entry is None else entry[1]
-        if runs > done:
-            first = torch.arange(done, runs, device=keys.device) * group
-            new = pool(keys[done * group:runs * group].view(runs - done, group, -1), first)
-            if entry is None:
-                # in the pool's dtype, which may be wider than the keys'
-                entry = per_layer[layer_idx] = [new.new_empty((max(_INITIAL_CAPACITY, runs), new.shape[1])), 0]
-            buffer = entry[0]
-            if runs > buffer.shape[0]:
-                grown = buffer.new_empty((max(runs, 2 * buffer.shape[0]), buffer.shape[1]))
-                grown[:done] = buffer[:done]
-                entry[0] = buffer = grown
-            buffer[done:runs] = new
-            entry[1] = runs
-        if entry is None:
-            return keys.new_empty((0, keys.shape[1]))
-        return entry[0][:runs]
 
     def append(
         self,
@@ -109,7 +80,6 @@ class IndexKeyStore:
         """Drop all of a request's buffers. Idempotent — the engine may retire
         a request that never reached a DSA forward."""
         self._buffers.pop(request_id, None)
-        self._pooled.pop(request_id, None)
 
     # -- introspection (tests + leak asserts) ---------------------------------
 
@@ -167,62 +137,6 @@ def index_topk(
     return select_topk_causal(scores, positions, topk)
 
 
-def index_topk_grouped(
-    q: torch.Tensor, weights: torch.Tensor, run_keys: torch.Tensor, positions: torch.Tensor, count: int, group: int,
-) -> torch.Tensor:
-    """`TopK` with ``group``: each row's ``count // group - 1`` best complete runs before its own, scored over
-    ``run_keys (runs, D)``, and its own run up to its position, as positions ``(T, count)`` int32, -1 after them."""
-    budget = count // group - 1
-    with torch.autocast(q.device.type, enabled=False):
-        dots = torch.einsum("thd,sd->ths", q.float(), run_keys.float()).relu()
-        scores = torch.einsum("th,ths->ts", weights.float(), dots)
-    own = positions // group                                   # each row's own run
-    run_ids = torch.arange(run_keys.shape[0], device=q.device)
-    scores = scores.masked_fill(run_ids.unsqueeze(0) >= own.unsqueeze(1), float("-inf"))
-    k_eff = min(budget, run_keys.shape[0])
-    picked = scores.sort(dim=1, descending=True, stable=True).indices[:, :k_eff]
-    # a row with fewer complete runs than the budget keeps all of them; the -inf rest sort last
-    picked = picked.masked_fill(torch.arange(k_eff, device=q.device).unsqueeze(0) >= own.unsqueeze(1), -1)
-    offsets = torch.arange(group, device=q.device)
-    picked_pos = torch.where(picked.unsqueeze(-1) >= 0, picked.unsqueeze(-1) * group + offsets, -1).flatten(1)
-    own_pos = own.unsqueeze(1) * group + offsets
-    own_pos = own_pos.masked_fill(own_pos > positions.unsqueeze(1), -1)
-    selection = torch.full((q.shape[0], count), -1, dtype=torch.int64, device=q.device)
-    selection[:, :picked_pos.shape[1]] = picked_pos
-    selection[:, count - group:] = own_pos
-    # the picks first, the -1s after them
-    order = (selection < 0).to(torch.int8).argsort(dim=1, stable=True)
-    return selection.gather(1, order).to(torch.int32)
-
-
-def window_positions(positions: torch.Tensor, size: int) -> torch.Tensor:
-    """A `Window` of ``size`` as picks: each row's positions ``p - size + 1 .. p``, ``(T, size)`` int32, -1 before
-    position 0."""
-    picks = positions.unsqueeze(1) - size + 1 + torch.arange(size, device=positions.device)
-    return picks.masked_fill(picks < 0, -1).to(torch.int32)
-
-
-def sparse_latent_attention(
-    query: torch.Tensor, picked: torch.Tensor, live: torch.Tensor, rank: int, sm_scale: float,
-    sinks: torch.Tensor | None,
-) -> torch.Tensor:
-    """Absorbed MLA of ``query (T, H, rank + rope)`` over each row's ``picked (T, K, rank + rope)`` latents where
-    ``live (T, K)``, in fp32, with a value-less ``sinks (H,)`` logit per head when given."""
-    with torch.autocast(query.device.type, enabled=False):
-        scores = torch.einsum("thd,tkd->thk", query.float(), picked.float()) * sm_scale
-        scores = scores.masked_fill(~live[:, None, :], float("-inf"))
-        if sinks is not None:
-            sink = sinks.float().view(1, -1, 1).expand(scores.shape[0], -1, 1)
-            attn = torch.cat([scores, sink], dim=-1).softmax(dim=-1)[..., :-1]
-        else:
-            attn = scores.softmax(dim=-1)
-        return torch.einsum("thk,tkd->thd", attn, picked[..., :rank].float())
-
-
-# fp32 bytes one chunk of `attend` may gather, (rows, picks, rank + rope)
-_ATTEND_CHUNK_BYTES = 1 << 30
-
-
 @dataclass
 class DSASpan:
     """One request's rows of a step: ``q_len`` rows from row ``q_start``, the first at position
@@ -240,9 +154,9 @@ class DSASpan:
 class DSAPlan:
     """A label's rows this step. ``needs_selection``: some row sees more than ``topk`` keys.
 
-    Under selection ``pages`` holds the requests' page tables back to back on the device, and each row (token) of the
-    step has its request's: row ``r``'s table starts at ``row_page_offset[r]``, its request's first token sits
-    ``row_start[r]`` slots into it, and the row sits at position ``row_position[r]``."""
+    Under selection every row is its request's one decode row, and ``pages`` holds the rows'
+    page tables back to back on the device: row ``r``'s starts at ``row_page_offset[r]``, its
+    first token sits ``row_start[r]`` slots into it, and it sits at position ``row_position[r]``."""
 
     spans: list[DSASpan]
     needs_selection: bool
@@ -305,14 +219,19 @@ class DSAManager(Resource):
 
     def _stage_page_tables(self, plan: DSAPlan) -> None:
         """Every layer of the step attends through the same page tables, so they go to the
-        device once, here, rather than once per layer. A request's rows each carry its table."""
+        device once, here, rather than once per layer."""
+        for span in plan.spans:
+            if span.q_len != 1:
+                raise RuntimeError(
+                    "sparse attention beyond topk is decode-only (one row per request); a "
+                    "prefill past topk is refused before the step"
+                )
         pages = [page for span in plan.spans for page in span.pages]
-        table_at = list(itertools.accumulate((len(span.pages) for span in plan.spans[:-1]), initial=0))
-        offsets = [at for span, at in zip(plan.spans, table_at, strict=True) for _ in range(span.q_len)]
-        starts = [span.page_start for span in plan.spans for _ in range(span.q_len)]
-        positions = [p for span in plan.spans for p in range(span.ctx_start, span.ctx_start + span.q_len)]
+        offsets = list(itertools.accumulate((len(span.pages) for span in plan.spans[:-1]), initial=0))
+        starts = [span.page_start for span in plan.spans]
+        positions = [span.ctx_start for span in plan.spans]
         staged = to_device_nonblocking(pages + offsets + starts + positions, self._device, dtype=torch.long)
-        n, rows = len(pages), len(positions)
+        n, rows = len(pages), len(plan.spans)
         plan.pages = staged[:n]
         plan.row_page_offset = staged[n:n + rows]
         plan.row_start = staged[n + rows:n + 2 * rows]
@@ -337,35 +256,19 @@ class DSAManager(Resource):
     @torch.compiler.disable
     def select(
         self, layer_idx: int, q: torch.Tensor, weights: torch.Tensor, label: str = _MAIN,
-        *, group: int = 1, pool=None,
     ) -> torch.Tensor:
-        """Each row's top ``topk`` positions of its request over this layer's stored keys, ``(T, topk)`` int32, -1
-        padded: ``index_topk``, or with ``group`` above 1 ``index_topk_grouped`` over the keys ``pool`` pools."""
+        """Each row's top ``topk`` positions of its request (``index_topk``) over this layer's
+        stored keys, ``(T, topk)`` int32, -1 padded."""
         plan = self._plans[label]
         rows = []
         for span in plan.spans:
-            length = span.ctx_start + span.q_len
-            positions = torch.arange(span.ctx_start, length, device=q.device)
-            if group == 1:
-                keys = self.keys.history(span.request_id, layer_idx, length)
-            else:
-                keys = self.keys.pooled(span.request_id, layer_idx, group, pool, length)
-            # the (rows, heads, keys) fp32 scores of one chunk stay under a fixed budget
-            chunk = max(1, _ATTEND_CHUNK_BYTES // max(1, 4 * q.shape[1] * keys.shape[0]))
-            for start in range(0, span.q_len, chunk):
-                stop = min(span.q_len, start + chunk)
-                at = slice(span.q_start + start, span.q_start + stop)
-                if group == 1:
-                    rows.append(index_topk(q[at], weights[at], keys, positions[start:stop], self.config.topk))
-                else:
-                    rows.append(index_topk_grouped(q[at], weights[at], keys, positions[start:stop],
-                                                   self.config.topk, group))
+            rows_of = slice(span.q_start, span.q_start + span.q_len)
+            keys = self.keys.history(span.request_id, layer_idx, span.ctx_start + span.q_len)
+            positions = torch.arange(
+                span.ctx_start, span.ctx_start + span.q_len, device=q.device)
+            rows.append(index_topk(q[rows_of], weights[rows_of], keys, positions,
+                                   self.config.topk))
         return torch.cat(rows, dim=0) if len(rows) > 1 else rows[0]
-
-    @torch.compiler.disable
-    def window(self, size: int, label: str = _MAIN) -> torch.Tensor:
-        """Each row's `Window` of ``size`` as picks, ``(T, size)`` int32."""
-        return window_positions(self._plans[label].row_position, size)
 
     @torch.compiler.disable
     def attend(
@@ -376,32 +279,23 @@ class DSAManager(Resource):
         latent_layer: torch.Tensor,
         sm_scale: float,
         label: str = _MAIN,
-        sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        """Absorbed MLA of each row over its picked latents, ``(T, H, kv_lora_rank)``, with a value-less logit
-        ``sinks[h]`` per head when given.
+        """Absorbed MLA of each row over its picked latents, ``(T, H, kv_lora_rank)``.
 
         ``latent_layer`` is the MLA cache's layer view ``[pages, page_size, kv_lora_rank +
         rope]``, this step's latents already written; ``selection`` holds request-local
-        positions (-1: none), and a pick past its row's position is masked before it addresses a page. Rows run in
-        chunks whose gathered latents stay under a fixed budget."""
+        positions (-1: none), and a pick past its row's position is masked. Past ``topk`` a
+        request decodes, so row ``r`` is request ``r``'s."""
         plan = self._plans[label]
         rank = q_nope.shape[-1]  # the ckv width, after w_kc absorption
-        width = rank + q_pe.shape[-1]
-        num_rows, picks = selection.shape
-        if picks == 0:
-            # nothing reached: the softmax's mass is the sink's, and the result zero
-            return q_nope.new_zeros(num_rows, q_nope.shape[1], rank)
-        chunk = max(1, _ATTEND_CHUNK_BYTES // (4 * picks * width))
-        out = q_nope.new_empty(num_rows, q_nope.shape[1], rank)
-        for start in range(0, num_rows, chunk):
-            rows = slice(start, min(num_rows, start + chunk))
-            sel = selection[rows]
-            live = (sel >= 0) & (sel <= plan.row_position[rows, None])
-            # a dead pick reads position 0, which every row's table holds
-            slots = torch.where(live, sel.long(), 0) + plan.row_start[rows, None]
-            pages = plan.pages[plan.row_page_offset[rows, None] + slots // self.page_size]
-            picked = latent_layer[pages, slots % self.page_size]
-            query = torch.cat([q_nope[rows], q_pe[rows]], dim=-1)
-            out[rows] = sparse_latent_attention(query, picked, live, rank, sm_scale, sinks).to(out.dtype)
-        return out
+        query = torch.cat([q_nope, q_pe], dim=-1).float()  # (T, H, rank + rope)
+        live = (selection >= 0) & (selection <= plan.row_position[:, None])
+        slots = selection.clamp_min(0).long() + plan.row_start[:, None]  # (T, topk)
+        pages = plan.pages[plan.row_page_offset[:, None] + slots // self.page_size]
+        picked = latent_layer[pages, slots % self.page_size].float()  # (T, topk, rank + rope)
+        # fp32 outside the engine's bf16 autocast, which would run both einsums in bf16
+        with torch.autocast(query.device.type, enabled=False):
+            scores = torch.einsum("thd,tkd->thk", query, picked) * sm_scale
+            attn = scores.masked_fill(~live[:, None, :], float("-inf")).softmax(dim=-1)
+            out = torch.einsum("thk,tkd->thd", attn, picked[..., :rank])
+        return out.to(q_nope.dtype)
