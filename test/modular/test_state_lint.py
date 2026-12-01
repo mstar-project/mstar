@@ -141,6 +141,7 @@ ADAPTER_IMPORTERS = {
     "benchmark/command_a_plus/validate_checkpoint.py": _BY_HAND,
     "benchmark/lora/module_parity.py": _BY_HAND,
     "benchmark/ltx2_5/profile_step.py": _BY_HAND,
+    "benchmark/personaplex/resources.py": _BY_HAND,
 }
 # the source directories, apart from test/
 SOURCE_ROOTS = ("mstar", "mstar_sim", "benchmark", "examples", "scripts")

@@ -92,6 +92,10 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
    * - ``orpheus``
      - ``canopylabs/orpheus-3b-0.1-ft``
      - TTS: Llama 3.2 3B LLM emitting audio tokens + SNAC 24 kHz decoder.
+   * - ``personaplex`` *(Beta)*
+     - ``nvidia/personaplex-7b-v1`` (gated)
+     - Full-duplex speech LM (Moshi architecture), served as an offline replay of a
+       preloaded user WAV: temporal transformer + depformer + Mimi codec.
    * - ``pi05``
      - ``lerobot/pi05_base``
      - Pi0.5 vision-language-action robotics model (ViT encoder + LLM + flow action expert).
@@ -2669,3 +2673,146 @@ own scaling follows PEFT: an ``alpha`` key in the weights, else the ``lora_alpha
 fused result — M* merges in fp32 with one rounding, PEFT fuses in bf16).
 A DoRA adapter (PEFT's ``lora_magnitude_vector`` or Kohya's ``dora_scale``) is refused,
 since its magnitudes would be dropped from the merge.
+
+
+PersonaPlex (``personaplex``) *(Beta)*
+---------------------------------------
+
+NVIDIA PersonaPlex-7B is a frame-synchronous, full-duplex speech model. M*
+serves it as an **offline, preloaded-input replay**: the whole user WAV arrives
+with the request, the model advances once per 80 ms frame across all of it, and
+the response is an agent audio track time-aligned to the input (plus the
+agent's text stream). It is not turn-based: the agent may speak while the user
+speaks. The reply streams back while the model works through the clip: text
+every frame, audio in chunks. Live ingress (feeding audio into a running
+request), barge-in and tensor parallelism are out of scope.
+
+.. code-block:: bash
+
+   pip install -e ".[personaplex]"
+   # Accept NVIDIA's license on Hugging Face and use a token with access, then:
+   mstar serve personaplex
+   # Voice presets come from the repo's voices.tgz, fetched and extracted into
+   # the Hugging Face cache on first use; set model_kwargs.voice_dir in a copy
+   # of configs/personaplex.yaml to use a local directory instead.
+
+``torchcodec`` must match the torch build, or every request fails decoding its
+audio. With a torch from a PyTorch CUDA index, install ``torchcodec`` from the same
+index (on ``2.10.0+cu129``, ``torchcodec==0.10.0+cu129``).
+
+Concurrent requests share LM and decoder steps, up to
+``model_kwargs.max_batch_size`` and the YAML's ``max_concurrent_requests``,
+32 each in ``configs/personaplex.yaml``, which is sized for one 80 GB GPU: a
+full-length request holds 24 of the 769 KV pages (48 GiB, next to about 17 GB
+of weights). With 32 full-length requests at once, a GH200 peaked at 77,059 MiB
+in use, 4.4 GiB under an H100 80GB's 81,559 MiB; it has not been booted on an
+80 GB card. On a smaller GPU, lower ``max_concurrent_requests``,
+``max_batch_size`` and ``resources.lm_kv.max_num_pages`` together; startup
+refuses a cap the pages cannot hold. Without a YAML the defaults are 8 and 128
+pages. A batched step rounds differently from a request
+run alone, so a greedy response can depend on what else is being served;
+``max_batch_size: 1`` runs every request alone.
+
+The model declares its state through the state contract (``declare_state``).
+Each request's delayed token cache is the ``lm_cache`` Value, so the generate
+step reads and updates it inside its captured graph. Conditioning forces every
+channel, so its caches don't depend on the model: ``process_prompt`` builds
+each conditioning frame's input and cache at intake, and each frame writes its
+cache to the Value.
+``resources: {lm_cache: {max_slots: N}}`` sizes the pool for N - 1 requests (one
+slot is the pool's sink); 255 requests by default.
+
+The agent's audio streams from the LM to a codec partition one frame at a
+time. The first chunk holds 4 frames (320 ms of audio), then 8, 16 and 25
+frames (2 s) each, a ramp like Qwen3-TTS's for its 12 Hz codec, so a running
+stream needs few decodes. Each chunk decodes only its new frames, from the
+stream's decoder state: every causal conv's last inputs, each transposed conv's
+last input, the transformer's last 249 keys and values per layer, and its step
+count. Mimi's decoder is causal throughout, so that state is all a later chunk
+needs: in exact arithmetic a stream equals one whole-track decode, whatever its
+length and however the stream groups its frames. In floating point the two
+round differently. Measured on the released weights, a 2,999-frame track decoded
+in the stream's chunks (4, 8, 16, then 25 frames) differed from its whole decode
+by at most 1.1e-6 in fp32 on CPU, and by at most 1.0e-3 (RMS 3.0e-5) on a GH200
+with TF32; these are single measurements, not bounds. The state is the
+``mimi_state`` Value, about 8 MB per stream, with a host field counting the
+samples sent;
+``resources: {mimi_state: {max_slots: N}}`` sizes it for N - 1 requests, 64 by
+default, and startup refuses a ``max_concurrent_requests`` it cannot hold.
+
+Request: ``/generate`` with one audio input (decoded at 24 kHz; **channel 0** is
+used, not a downmix) and output modalities ``audio`` or ``audio`` + ``text``.
+``model_kwargs``:
+
+- ``voice`` (required, as in NVIDIA's ``offline.py``): a preset name such as
+  ``NATF2`` or ``NATF2.pt``; ``GET /v1/audio/voices`` lists them once fetched.
+  Presets are loaded with ``torch.load(weights_only=True)`` and validated;
+  raw-WAV voice prompts are not supported yet.
+- ``text_prompt``: the persona, wrapped in ``<system>`` tags as NVIDIA does;
+  defaults to NVIDIA's offline default. The request prompt may carry it instead.
+- ``temp_text`` / ``topk_text`` (0.7 / 25), ``temp_audio`` / ``topk_audio``
+  (0.8 / 250), ``greedy``. Seeded sampled output does not reproduce NVIDIA's,
+  whose RNG stream differs; parity is defined on greedy and forced paths. M*
+  also stops the depformer after the last codebook it samples (8 of 16 steps
+  per frame, since the user's codebooks are given), which leaves greedy output
+  unchanged but draws fewer random numbers than NVIDIA does.
+
+Uploads longer than 2999 × 80 ms (239.9 s) are rejected from the file header,
+or after at most that much decoding, before the exact budget below is checked.
+
+Limits: voice embeddings + 12 silence frames + persona tokens + user frames must
+not exceed **2999** temporal forwards, so user audio is capped at
+(2999 − conditioning frames) × 80 ms, just under 4 minutes. NVIDIA's 3000-slot
+ring KV equals dense causal attention only up to that point. Output audio is
+trimmed to the input's sample count and lags it by one frame, as in NVIDIA's
+``offline.py``; the input fixes the output length, so ``max_output_tokens`` is
+ignored. Text frames that are padding or special tokens produce empty chunks.
+
+Status, checked with the released checkpoint against NVIDIA's reference
+implementation on H100 and GH200 GPUs:
+
+- With dense attention, M* reproduces NVIDIA's greedy tokens exactly and its
+  audio to within 5.7e-7 on the measured clips. The served path uses FlashInfer paged attention, whose
+  different rounding flips near-tied token choices (first flips at logit
+  margins of 0 to 0.0625, at most one bfloat16 step), so a long greedy
+  trajectory departs from NVIDIA's after some frames. NVIDIA's own code departs
+  comparably when only PyTorch's attention kernel changes, first flipping at the
+  same decision: on a 222-frame clip, 762 agent codes differed between M* and
+  NVIDIA and 779 between NVIDIA's default and math SDPA kernels on an H100, and
+  216 and 130 on a GH200. Batching changes rounding the same way.
+- Cancellation, recovery and malformed inputs (rejected with 400) are checked
+  on a live server; after them, 32 full-length requests at once on
+  ``configs/personaplex.yaml`` all completed.
+- The LM's generate step runs from CUDA graphs captured at batch sizes up to
+  ``max_batch_size`` (conditioning frames run eagerly). Measured in November
+  2026 on one GH200 with N simultaneous streamed requests of a 17.7 s clip,
+  three waves per N, and the YAML changed per N (``max_batch_size`` N, no
+  ``max_concurrent_requests``, and ``lm_kv.max_num_pages`` sized for N requests
+  of this clip rather than full-length ones, so past 32 requests this is not the
+  shipped configuration), M* delivered 3.9 seconds of audio per second at one
+  request, 23 at 8, 64 at 32 and 115 at 128. Every request stayed under 10 ms of
+  total stall at 1 and 8 requests, and 95 of 96 did at 32; at 128, 311 of 384
+  did, and the worst stalled 1.7 s. Median time to first audio was 2.4 s at one
+  request and 16 s at 128, since conditioning runs before the first frame, so no
+  request met a 200 ms limit. Setup (upload, Mimi encode, conditioning and the
+  first generated frame) took a median 2.4, 3.3, 5.4 and 13 s at 1, 8, 32 and
+  128 requests, and the first audio came 44, 90, 161 and 3,100 ms after it.
+- Against SGLang-Omni 0.1.9 (SGLang 0.5.22, 32 running requests, async decode)
+  on the same GH200 in November 2026, the same clip sent whole by a closed-loop
+  client at N requests in flight, greedy, two rounds each, alternated, M* on
+  ``configs/personaplex.yaml``: M* delivered 3.8, 22.5 and 64 seconds of audio
+  per second at 1, 8 and 32 requests, and SGLang-Omni 2.4, 17 and 55.
+  SGLang-Omni ran FlashInfer attention, as M* does: SGLang publishes its
+  FlashAttention-3 kernels only for x86.
+- Audio is checked by transcription and by ear. Whisper transcripts of M*'s
+  and NVIDIA's responses matched on an English clip (word error rate 0) and
+  differed on a second clip, after their tokens diverge. Listening to matched
+  pairs, dense attention's output is indistinguishable from NVIDIA's; on the
+  paged path the replies start the same, then differ in wording, and both stay
+  coherent.
+
+Reference fixtures are generated outside Git by
+``test/personaplex/reference_oracle.py`` (see
+``test/modular/fixtures/personaplex/README.rst``). Their tests skip when fixtures
+are unavailable. The 80 ms frame is model timing, not an achieved
+processing latency.
