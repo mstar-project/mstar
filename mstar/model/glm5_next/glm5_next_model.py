@@ -71,6 +71,7 @@ from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     TEXT,
     VIDEO,
+    BytePatchNormalizer,
     PromptPart,
     as_uint8_chw,
     chat_turns,
@@ -79,7 +80,7 @@ from mstar.model.multimodal import (
     messages_from_parts,
     vision_encoder,
 )
-from mstar.model.multimodal_decoder import MediaIntake, PreparedMedia, media_intake
+from mstar.model.multimodal_decoder import MediaIntake, MediaPrompt, PreparedMedia, media_intake
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -517,7 +518,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         )
 
     def _media_prompt_output(
-        self, prompt_in, tensors: NameToTensorList | None, block: int,
+        self, prompt_in: MediaPrompt, tensors: NameToTensorList | None, block: int,
     ) -> ProcessPromptOutput:
         """A media prompt's ids, the tower's inputs and the ``MEDIA_LAYOUT`` that places its rows. The whole prompt
         is the one step of the vision walk: an ``ids`` span for the text around each run of pads and a ``rows``
@@ -648,6 +649,9 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
     def _video_runs(self, video: torch.Tensor, metadata: dict) -> int:
         """A video's runs of pads: one per frame group of ``temporal_patch_size`` sampled frames."""
         frames = len(metadata["frames_indices"])
+        if frames == 0:
+            # `load_video` refuses such a video first (`sample_video`)
+            raise ValueError(f"{NAME} got a video with no sampled frame; one under half a second has none")
         t = self.vision_config.temporal_patch_size
         return (frames + t - 1) // t
 
@@ -802,7 +806,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
     ) -> NodeSubmodule:
         """The ViT and projector, bf16 in the checkpoint (never fp8), on this node's one GPU."""
         from mstar.model.glm5_next.components.vision import Glm5NextVisionModel
-        from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule, pixel_normalizer
+        from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule
         from mstar.model.glm5_next.weight_loader import VISION_PREFIX
         from mstar.model.loader.iterators import iter_safetensors_shards
 
@@ -828,9 +832,9 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             raise RuntimeError(f"{source} has no weights for {len(missing)} vision parameters, e.g. {missing[:3]}")
         tower.requires_grad_(False).eval()
         logger.info("Loaded GLM-5.3-Flash's vision tower onto %s", device)
-        return Glm5NextVisionEncoderSubmodule(
-            tower, self.vision_config, VISION.output, pixel_normalizer(self.image_processor),
-        )
+        # on the device now, so no step copies it there
+        normalizer = BytePatchNormalizer.from_processor(self.image_processor).to(device)
+        return Glm5NextVisionEncoderSubmodule(tower, self.vision_config, VISION.output, normalizer)
 
     def _load_checkpoint(self, language_model, source: str, device, tp_group) -> None:
         """Load weights, taking the sliced TP fast read path when possible."""

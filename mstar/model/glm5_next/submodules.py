@@ -110,8 +110,8 @@ def _upload(stager: PinnedStager, values: list, device: torch.device) -> torch.T
     return out
 
 class Glm5NextLLMSubmodule(ARNodeSubmodule):
-    """Embed + 45 hybrid decoder layers + lm_head, one fat TP node, and with MTP the
-    layer-45 draft module."""
+    """Embed + 45 hybrid decoder layers (or the first ``num_hidden_layers``) + lm_head, one fat TP node, and with
+    MTP the layer-45 draft module."""
 
     # torch.compile of the eager forwards is untested: they host the KDA resource
     # (compiler-disabled) and the reference MoE loop
@@ -322,11 +322,12 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 f"or {self.config.kv_rows} rows; index_topk is the regime where "
                 "dense MLA is exactly GLM-5.3-Flash's DSA computation"
             )
+        # checked before the request's state changes, as the context limit is
+        media = self._media_rows(fwd_info, inputs, seq_len) if graph_walk == self._media_walk else {}
         if _is_prefill(graph_walk):
             state.add("prompt_len", committed + seq_len)
             if self.mtp_k > 0:
                 state.add_all(mtp_generated=1, mtp_pending=None)
-        media = self._media_rows(fwd_info, inputs, seq_len) if graph_walk == self._media_walk else {}
         return ARNodeInputs(input_ids=text_inputs, input_seq_len=seq_len, tensor_inputs=media)
 
     def _media_rows(
@@ -334,7 +335,11 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
     ) -> dict[str, torch.Tensor]:
         """A media prompt's tower rows (``MEDIA_EMBEDS``), in prompt order, and the host mask of the tokens they
         replace (``MEDIA_MASK``), from the walk's ``MEDIA_LAYOUT``. The row count is checked against the pads on
-        host values, so a mismatch fails this request rather than splicing the wrong rows."""
+        host values, so a mismatch fails this request rather than splicing the wrong rows.
+
+        This node is not a `SampledTokenDecoder`, whose ``_media_inputs`` and ``_pack_media`` do this for the VLM
+        scaffold's models; it keeps their one-encoder, uncaptured case, on the same `media_rows` and
+        `splice_media`."""
         mask, runs = media_rows(fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}, seq_len)
         pads = sum(r.tokens for r in runs if r.output == self._media.output)
         rows = inputs[self._media.output][0] if inputs.get(self._media.output) else None

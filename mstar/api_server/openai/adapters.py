@@ -534,7 +534,8 @@ class Qwen3_5Adapter(OpenAIAdapter):
     * ``repetition_penalty`` — counts the prompt's tokens as well as the
       generated ones unless ``penalize_prompt`` is false.
     * ``enable_thinking`` (default true) — Qwen's template opens a ``<think>``
-      block; for Muse Glimmer false means reasoning strength low.
+      block; for Muse Glimmer false means reasoning strength low. GLM-5.3-Flash
+      always thinks and ignores it.
     * ``reasoning_effort`` — Muse Glimmer's reasoning strength.
 
     ``chat_template_kwargs`` keys are read as flat ones, and a flat key wins.

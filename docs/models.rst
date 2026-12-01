@@ -610,7 +610,11 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   with its time. The 2048-token window holds the whole prompt, attachments included, so
   the config caps one image at ``max_image_tokens`` and one whole video at
   ``max_video_tokens`` (1024 each; the checkpoint's own budgets are 8000 and 240000),
-  and a prompt past the window is a 400.
+  and a prompt past the window is a 400. A video under half a second, from which the
+  processor samples no frame, is a 400 too.
+- ``model_kwargs.num_hidden_layers: N`` serves only the checkpoint's first N text layers
+  (no MTP), for a test of the whole serving path on fewer GPUs; its replies are not the
+  model's.
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------

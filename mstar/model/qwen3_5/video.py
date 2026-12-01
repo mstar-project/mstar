@@ -77,6 +77,9 @@ def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVi
         # holds before any frame is in memory
         if not (metadata.height and metadata.width):
             raise ValueError(f"{name} video {path!r} has no frame size in its header")
+        if len(indices) == 0:
+            # GLM-5.3-Flash's sampler takes none from a video under half a second; Qwen's floor at min_frames
+            raise ValueError(f"{name} video {path!r} is too short: the processor samples no frame from it")
         budget.add(metadata.height, metadata.width, len(indices))
         return indices
 

@@ -11,7 +11,7 @@ Workloads:
 - ``two_images``: two of them and a question comparing them
 
 Every image is its own, from ``--offset`` on: vLLM caches processed media and prefixes across requests, and would
-otherwise serve repeats from its cache. The Food-101 shard is read from the HF cache (``ethz/food101``).
+otherwise serve repeats from its cache. The Food-101 shard comes from the HF Hub (``ethz/food101``), or its cache.
 
 usage: python benchmark/glm5_next/bench_vision.py --url http://127.0.0.1:8000 --engine mstar \
     --model glm5_next --workload image --concurrency 16 --requests 96 --out results.jsonl
@@ -22,7 +22,6 @@ from __future__ import annotations
 import argparse
 import asyncio
 import base64
-import glob
 import json
 import os
 import statistics
@@ -31,7 +30,6 @@ from dataclasses import asdict, dataclass, field
 
 import aiohttp
 
-HUB = os.path.expanduser(os.path.join(os.environ.get("HF_HOME", "~/.cache/huggingface"), "hub"))
 REPO = os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 
@@ -80,8 +78,10 @@ def _texts(n: int) -> list[str]:
 
 def _images(n: int, offset: int) -> list[str]:
     import pyarrow.parquet as pq
+    from huggingface_hub import hf_hub_download
 
-    path = glob.glob(f"{HUB}/datasets--ethz--food101/snapshots/*/data/train-00000-of-00008.parquet")[0]
+    # one shard of Food-101's train split (~9.4k images, ~0.5 GB), fetched on first use
+    path = hf_hub_download("ethz/food101", "data/train-00000-of-00008.parquet", repo_type="dataset")
     rows = pq.read_table(path, columns=["image"]).slice(offset, n).to_pylist()
     if len(rows) < n:
         raise ValueError(f"only {len(rows)} images from offset {offset}; every request needs its own")

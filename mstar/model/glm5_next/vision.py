@@ -15,6 +15,7 @@ from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.components.qwen3_vit import vision_position_ids, vision_seq_lengths
 from mstar.model.glm5_next.config import Glm5NextVisionConfig
+from mstar.model.multimodal import BytePatchNormalizer, normalize_byte_patches
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs
 
 
@@ -37,10 +38,11 @@ class Glm5NextVisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(
         self, model: torch.nn.Module, config: Glm5NextVisionConfig, output: str,
-        pixel_normalizer: tuple[torch.Tensor, torch.Tensor],
+        pixel_normalizer: BytePatchNormalizer,
     ):
         super().__init__(model, config, output)
-        # per-column (mean, std) that turn byte patches into the processor's normalized pixels
+        # turns byte patches into the processor's normalized pixels; on the tower's device already, so no step
+        # copies it there
         self._pixel_normalizer = pixel_normalizer
 
     @classmethod
@@ -82,30 +84,8 @@ class Glm5NextVisionEncoderSubmodule(PackedBlockLoopEncoder):
         inputs: list[NodeInputs],
     ) -> dict[str, Any]:
         out = super().preprocess(graph_walk, engine_inputs, inputs)
-        out["pixel_values"] = self._normalize(out["pixel_values"])
+        out["pixel_values"] = normalize_byte_patches(out["pixel_values"], self._pixel_normalizer)
         return out
-
-    def _normalize(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """Byte patches to the processor's float pixels, ``(x - mean) / std`` per column, which is its fused
-        rescale and normalize element for element."""
-        if pixel_values.dtype != torch.uint8:
-            # the intake ships bytes; anything else would skip normalization
-            raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")
-        mean, std = self._pixel_normalizer
-        if mean.device != pixel_values.device:
-            mean, std = mean.to(pixel_values.device), std.to(pixel_values.device)
-            self._pixel_normalizer = (mean, std)
-        return (pixel_values.to(torch.float32) - mean) / std
-
-
-def pixel_normalizer(processor) -> tuple[torch.Tensor, torch.Tensor]:
-    """Per-column mean and std of byte patches from ``processor`` (the checkpoint's image processor):
-    ``mean / rescale`` and ``std / rescale``, a patch's columns being channel-major (C x T x P x P)."""
-    scale = 1.0 / processor.rescale_factor
-    mean = torch.tensor(processor.image_mean) * scale
-    std = torch.tensor(processor.image_std) * scale
-    per_channel = processor.temporal_patch_size * processor.patch_size ** 2
-    return mean.repeat_interleave(per_channel), std.repeat_interleave(per_channel)
 
 
 def video_frames_text(timestamps: list[float], image_pad: str) -> str:

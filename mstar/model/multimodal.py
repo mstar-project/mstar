@@ -345,6 +345,39 @@ def as_uint8_chw(image, truncate: bool = False) -> torch.Tensor:
     return image[:3].contiguous()
 
 
+class BytePatchNormalizer(NamedTuple):
+    """Per-column ``mean`` and ``std`` that turn byte patches, cut by a Qwen-VL-style processor with
+    ``do_rescale=False, do_normalize=False``, into its normalized pixels (`normalize_byte_patches`): its fused
+    rescale and normalize, ``(x - mean / rescale) / (std / rescale)``, element for element. An intake ships the
+    bytes, a quarter of the floats, and the vision node normalizes them on its device."""
+
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    @classmethod
+    def from_processor(cls, processor) -> BytePatchNormalizer:
+        """From the checkpoint's image processor; a patch's columns are channel-major (C x T x P x P)."""
+        scale = 1.0 / processor.rescale_factor
+        per_channel = processor.temporal_patch_size * processor.patch_size ** 2
+        return cls(
+            (torch.tensor(processor.image_mean) * scale).repeat_interleave(per_channel),
+            (torch.tensor(processor.image_std) * scale).repeat_interleave(per_channel),
+        )
+
+    def to(self, device: torch.device | str) -> BytePatchNormalizer:
+        return BytePatchNormalizer(self.mean.to(device), self.std.to(device))
+
+
+def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
+    """Byte patches to the processor's float pixels, by ``normalizer`` (a `BytePatchNormalizer` on their device).
+    Eager, not in a compiled embed, so the arithmetic (a subtract, a true divide) is the processor's exactly."""
+    if pixel_values.dtype != torch.uint8:
+        # the intake ships bytes; anything else would skip normalization
+        raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")
+    mean, std = normalizer
+    return (pixel_values.to(torch.float32) - mean) / std
+
+
 class MediaRun(NamedTuple):
     """One placeholder's run: ``tokens`` pads, read from encoder ``output``,
     with its ``grid`` (empty without one)."""

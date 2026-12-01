@@ -1,5 +1,5 @@
-"""GLM-5.3-Flash's image and video input on CPU: the vision tower against transformers' tower, the intake that
-expands each attachment's placeholder, and the LLM's media prefill through the real ``Engine``.
+"""GLM-5.3-Flash's image and video input on CPU: the vision tower and node against transformers' tower, the
+intake that expands each attachment's placeholder, and the LLM's media prefill through the real ``Engine``.
 
 Tiny random weights. The tower's attention resource is stood in for by per-frame SDPA, which is what the ragged
 kernel computes over the segments ``vision_seq_lengths`` plans.
@@ -7,6 +7,7 @@ kernel computes over the segments ``vision_seq_lengths`` plans.
 from __future__ import annotations
 
 import dataclasses
+import json
 import sys
 import types
 from pathlib import Path
@@ -41,9 +42,21 @@ from mstar.model.glm5_next.glm5_next_model import (  # noqa: E402
     process_weights_after_loading,
 )
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule  # noqa: E402
-from mstar.model.glm5_next.vision import frame_group_timestamps, video_frames_text  # noqa: E402
+from mstar.model.glm5_next.vision import (  # noqa: E402
+    Glm5NextVisionEncoderSubmodule,
+    frame_group_timestamps,
+    video_frames_text,
+)
 from mstar.model.keys import VISION_ATTN  # noqa: E402
-from mstar.model.multimodal import MEDIA_LAYOUT, TEXT, VIDEO, PromptPart, vision_encoder  # noqa: E402
+from mstar.model.multimodal import (  # noqa: E402
+    MEDIA_LAYOUT,
+    TEXT,
+    VIDEO,
+    BytePatchNormalizer,
+    PromptPart,
+    normalize_byte_patches,
+    vision_encoder,
+)
 from mstar.model.multimodal_decoder import PreparedMedia  # noqa: E402
 from mstar.model.submodule_base import InputMetadata  # noqa: E402
 from mstar.testing_utils.resource import StubResource  # noqa: E402
@@ -89,16 +102,86 @@ def test_tower_matches_transformers():
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
 
 
-def test_tower_reads_a_video_as_its_frame_groups():
-    """transformers encodes a video's (t, h, w) grid as t one-frame grids; so does the vision node, whose layout
-    has a run per frame group."""
+def _media_step(grids) -> types.SimpleNamespace:
+    """A vision walk's step info for a request whose runs have these grids."""
+    layout = {"grid": [list(g) for g in grids], "output": ["vision_embeds"] * len(grids)}
+    return types.SimpleNamespace(step_metadata={MEDIA_LAYOUT: layout})
+
+
+def _image_processor():
+    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
+
+    return Glm5NextImageProcessor()
+
+
+def test_the_vision_node_packs_two_requests_as_transformers_reads_them():
+    """One step of the vision node over two requests, two images and a video's two frame groups: byte patches
+    through `prepare_inputs`, `preprocess` (packed, normalized) and `forward_batched`, cut back into each request's
+    rows. transformers' tower takes the same pixels with the video as one (2, h, w) grid."""
     reference, ours = _towers()
-    pixels = _patches(torch.float32)
-    video = [(1, 4, 6), (1, 2, 4), (2, 4, 4)]
+    normalizer = BytePatchNormalizer.from_processor(_image_processor())
+    node = Glm5NextVisionEncoderSubmodule(ours, Glm5NextVisionConfig.reduced(), "vision_embeds", normalizer)
+    torch.manual_seed(1)
+    pixels = torch.randint(0, 256, (sum(t * h * w for t, h, w in GRID), 3 * 2 * 14 * 14), dtype=torch.uint8)
+    inputs = [
+        node.prepare_inputs(VISION_WALK, _media_step(GRID[:2]), {"pixel_values": [pixels[:32]]}),
+        node.prepare_inputs(VISION_WALK, _media_step(GRID[2:]), {"pixel_values": [pixels[32:]]}),
+    ]
+    engine = types.SimpleNamespace(request_ids=["a", "b"], piecewise_runners={}, piecewise_leases={})
+    kwargs = node.preprocess(VISION_WALK, engine, inputs)
+    # each image and each frame group attends to itself alone
+    assert kwargs["segment_lengths"] == {"main": [24, 8, 16, 16]}
     with torch.no_grad():
-        want = reference(pixels, grid_thw=torch.tensor(video)).pooler_output
-        got = ours(pixels, vision_position_ids(GRID, 2))
+        out = node.forward_batched(VISION_WALK, engine, **kwargs)
+        want = reference(
+            normalize_byte_patches(pixels, normalizer), grid_thw=torch.tensor([*GRID[:2], (2, 4, 4)]),
+        ).pooler_output
+    a, b = out["a"]["vision_embeds"][0], out["b"]["vision_embeds"][0]
+    assert a.shape[0] == b.shape[0] == 8
+    torch.testing.assert_close(torch.cat([a, b]), want, rtol=1e-5, atol=1e-5)
+    # patches that miss the layout's fail the request before the tower reads them
+    with pytest.raises(ValueError, match="31 vision patches for the layout's 32"):
+        node.prepare_inputs(VISION_WALK, _media_step(GRID[:2]), {"pixel_values": [pixels[:31]]})
+
+
+def test_the_vision_node_loads_the_towers_weights(tmp_path):
+    """`_create_vision_submodule` reads the checkpoint's ``model.visual.*`` into the tower (its rope recomputed on
+    the device after ``to_empty``), and refuses a checkpoint missing any of them."""
+    from safetensors.torch import save_file
+
+    reference, _ = _towers()
+    weights = {f"model.visual.{k}": v.contiguous() for k, v in reference.state_dict().items()}
+    save_file(weights, tmp_path / "model.safetensors")
+    node = _model()._create_vision_submodule(str(tmp_path), "cpu", torch.float32)
+    for block in node.model.blocks:
+        block.attn.bind_resources({VISION_ATTN: FrameSDPA(vision_seq_lengths(GRID))})
+    pixels = _patches(torch.float32)
+    with torch.no_grad():
+        want = reference(pixels, grid_thw=torch.tensor(GRID)).pooler_output
+        got = node.model(pixels, vision_position_ids(GRID, 2))
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
+    assert node._pixel_normalizer.mean.device == torch.device("cpu")
+    missing = sorted(weights)[0]
+    del weights[missing]
+    save_file(weights, tmp_path / "model.safetensors")
+    with pytest.raises(RuntimeError, match="no weights for 1 vision parameters"):
+        _model()._create_vision_submodule(str(tmp_path), "cpu", torch.float32)
+
+
+def _cached_file(name: str) -> str | None:
+    """One of the checkpoint's small files, when the HF cache holds it."""
+    from huggingface_hub import try_to_load_from_cache
+
+    path = try_to_load_from_cache("zai-org/GLM-5.3-Flash", name)
+    return path if isinstance(path, str) else None
+
+
+@pytest.mark.skipif(_cached_file("config.json") is None, reason="zai-org/GLM-5.3-Flash's config.json is not cached")
+def test_the_checkpoints_vision_config_is_the_pinned_one():
+    """The full model's vision config is pinned (`Glm5NextVisionConfig()`); the node refuses a checkpoint whose
+    config.json says otherwise, so the default serve config would fail at start-up if the two drifted."""
+    config = json.loads(Path(_cached_file("config.json")).read_text())
+    assert Glm5NextVisionConfig.from_hf_config(config) == Glm5NextVisionConfig()
 
 
 def test_bf16_tower_stays_close_to_transformers():
@@ -157,11 +240,9 @@ class _Tokenizer:
 
 
 def _model() -> Glm5NextModel:
-    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
-
     model = Glm5NextModel("x", config_variant="reduced", vision=True, kda_conv_dtype=torch.float32)
     model._tokenizer = _Tokenizer()
-    model._image_processor = Glm5NextImageProcessor()
+    model._image_processor = _image_processor()
     return model
 
 
@@ -206,19 +287,16 @@ def test_an_image_prompt_expands_each_placeholder_to_its_tokens():
 def test_byte_patches_normalize_to_the_processors_pixels():
     """The intake ships the processor's patches as bytes, and the vision node normalizes them on the device: the
     result is the processor's own float pixels."""
-    from transformers.models.glm5_next.image_processing_glm5_next import Glm5NextImageProcessor
-
-    from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule, pixel_normalizer
-
-    processor = Glm5NextImageProcessor()
+    processor = _image_processor()
     image = _image(70, 45, 2).permute(1, 2, 0).numpy()
     want = processor(images=[image], return_tensors="pt", input_data_format="channels_last")["pixel_values"]
     raw = processor(
         images=[image], return_tensors="pt", input_data_format="channels_last", do_rescale=False, do_normalize=False,
     )["pixel_values"]
-    node = object.__new__(Glm5NextVisionEncoderSubmodule)
-    node._pixel_normalizer = pixel_normalizer(processor)
-    torch.testing.assert_close(node._normalize(raw), want, rtol=0, atol=1e-6)
+    normalizer = BytePatchNormalizer.from_processor(processor)
+    torch.testing.assert_close(normalize_byte_patches(raw, normalizer), want, rtol=0, atol=1e-6)
+    with pytest.raises(ValueError, match="must be uint8"):
+        normalize_byte_patches(want, normalizer)
 
 
 def test_a_video_prompt_writes_each_frame_group_with_its_time():
@@ -243,9 +321,12 @@ def test_a_video_prompt_writes_each_frame_group_with_its_time():
     assert seen == [metadata]
     layout = out.metadata[MEDIA_LAYOUT]
     assert layout["tokens"] == [2] * 2 and layout["grid"] == [[1, 2, 4]] * 2
-    # every second sampled frame's time, as transformers' processor writes it
+    # every second sampled frame's time, written as transformers' processor writes it
     times = frame_group_timestamps(frames, 6.0, 2)
     assert times == [0.0, 1.0]
+    assert video_frames_text(times, "<|image|>") == (
+        "<|begin_of_image|><|image|><|end_of_image|>0.0 seconds<|begin_of_image|><|image|><|end_of_image|>1.0 seconds"
+    )
     ids = out.new_input_tensors["text_inputs"][0]
     want = model._tokenizer(
         "[gMASK]<sop><|user|><|begin_of_video|>" + video_frames_text(times, "<|image|>") + "<|end_of_video|>?"
@@ -260,11 +341,8 @@ def test_a_video_prompt_writes_each_frame_group_with_its_time():
 
 def _cached_snapshot() -> str | None:
     """The checkpoint's processor and tokenizer files, when the HF cache holds them (no weights needed)."""
-    from huggingface_hub import try_to_load_from_cache
-
-    files = [try_to_load_from_cache("zai-org/GLM-5.3-Flash", name)
-             for name in ("processor_config.json", "tokenizer.json", "chat_template.jinja")]
-    if not all(isinstance(f, str) for f in files):
+    files = [_cached_file(name) for name in ("processor_config.json", "tokenizer.json", "chat_template.jinja")]
+    if not all(files):
         return None
     return str(Path(files[0]).parent)
 
@@ -305,32 +383,68 @@ def test_prompt_ids_match_the_checkpoints_processor():
         video_metadata=[VideoMetadata(**meta)], do_sample_frames=False, return_tensors="pt",
     )
     assert out.new_input_tensors["text_inputs"][0].tolist() == want["input_ids"][0].tolist()
-    from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule, pixel_normalizer
-
-    node = object.__new__(Glm5NextVisionEncoderSubmodule)
-    node._pixel_normalizer = pixel_normalizer(processor.image_processor)
+    normalizer = BytePatchNormalizer.from_processor(processor.image_processor)
     image_patches, video_patches = out.new_input_tensors["pixel_values"]
-    assert torch.equal(node._normalize(image_patches), want["pixel_values"])
-    assert torch.equal(node._normalize(video_patches), want["pixel_values_videos"])
+    assert torch.equal(normalize_byte_patches(image_patches, normalizer), want["pixel_values"])
+    assert torch.equal(normalize_byte_patches(video_patches, normalizer), want["pixel_values_videos"])
 
 
 def test_budgets_cap_an_image_and_a_whole_video():
     """`max_image_tokens` and `max_video_tokens` reach the processors: an image and a video past them are resized
     to fit, as the checkpoint's own budgets would resize larger ones."""
     from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+    from transformers.video_utils import VideoMetadata
 
     model = Glm5NextModel("x", config_variant="reduced", vision=True, kda_conv_dtype=torch.float32,
                           max_image_tokens=64, max_video_tokens=48)
-    model._image_processor = _model()._image_processor
+    model._image_processor = _image_processor()
     model._video_processor = Glm5NextVideoProcessor()
     image = model._image_intake(_image(560, 840, 6), {})
     assert sum(image.tokens) <= 64 and sum(_model()._image_intake(_image(560, 840, 6), {}).tokens) > 64
     meta = {"total_num_frames": 8, "fps": 4.0, "width": 336, "height": 224, "duration": 2.0,
             "video_backend": "torchcodec", "frames_indices": list(range(8))}
-    video = model._video_intake(torch.zeros(8, 3, 224, 336, dtype=torch.uint8), meta)
+    torch.manual_seed(7)
+    frames = torch.randint(0, 256, (8, 3, 224, 336), dtype=torch.uint8)
+    video = model._video_intake(frames, meta)
     assert len(video.tokens) == 4 and sum(video.tokens) <= 48
+    # the video's patches ship as bytes too, which normalize to the video processor's own pixels
+    want = model._video_processor(
+        videos=[frames], video_metadata=[VideoMetadata(**meta)], do_sample_frames=False, return_tensors="pt",
+        max_image_tokens=48,
+    )["pixel_values_videos"]
+    patches = video.inputs["pixel_values"]
+    assert patches.dtype == torch.uint8
+    normalizer = BytePatchNormalizer.from_processor(model._image_processor)
+    torch.testing.assert_close(normalize_byte_patches(patches, normalizer), want, rtol=0, atol=1e-6)
     with pytest.raises(ValueError, match="max_image_tokens"):
         Glm5NextModel("x", config_variant="reduced", max_image_tokens=8)
+
+
+def test_a_video_too_short_for_a_frame_is_refused(tmp_path, monkeypatch):
+    """The checkpoint's sampler takes 2 frames a second, so none from a video under half a second: a 400 at load,
+    before a decode or the processor's division by the frame count."""
+    import transformers.video_utils
+    from transformers.models.glm5_next.video_processing_glm5_next import Glm5NextVideoProcessor
+    from transformers.video_utils import VideoMetadata
+
+    from mstar.model.qwen3_5 import video as video_mod
+
+    def load_video(path, backend, sample_indices_fn):
+        # 12 frames at 30 fps: 0.4 s
+        sample_indices_fn(VideoMetadata(total_num_frames=12, fps=30.0, width=64, height=48, duration=0.4))
+        raise AssertionError("decoded a video with no frame to sample")
+
+    monkeypatch.setattr(transformers.video_utils, "load_video", load_video)
+    monkeypatch.setattr(video_mod, "ffmpeg_unavailable", lambda: None)
+    clip = tmp_path / "clip.mp4"
+    clip.write_bytes(b"\0")
+    model = _model()
+    model._video_processor = Glm5NextVideoProcessor()
+    with pytest.raises(ValueError, match="too short"):
+        model.load_video(str(clip), "cpu")
+    # and the intake, should metadata without frames reach it
+    with pytest.raises(ValueError, match="no sampled frame"):
+        model._video_runs(torch.zeros(0, 3, 28, 28, dtype=torch.uint8), {"frames_indices": []})
 
 
 def test_num_hidden_layers_cuts_the_schedule():
@@ -485,7 +599,7 @@ def _step(engine: Engine, walk: str, tensors: dict, layouts: dict | None = None)
     return {rid: int(outputs.per_rid_outputs[rid]["new_token"][0]) for rid in rids}
 
 
-def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine):
+def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine, _threads):
     engine, sub, lm = _engine
     ids = torch.tensor([0, 1, 2, 241, 240, 240, 240, 242, 105, 3], dtype=torch.long)
     layout = {"offset": [4], "tokens": [3], "output": ["vision_embeds"], "grid": [[1, 2, 6]]}
@@ -506,6 +620,49 @@ def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine):
     text = _step(engine, "prefill", {"two": {"text_inputs": [ids]}})
     assert media["pads"] == text["two"]
     for rid in ("img", "pads", "two"):
+        engine.remove_request(rid)
+
+
+def test_a_media_step_of_two_prompts_splices_each_its_own_rows(_engine, _threads):
+    """Two media prompts in one prefill step: the step packs their rows and masks in row order, so each prompt's
+    pads take its own rows, and each gets the token it gets alone."""
+    engine, sub, lm = _engine
+    ids = {
+        "a": torch.tensor([0, 1, 2, 241, 240, 240, 240, 242, 105, 3], dtype=torch.long),
+        "b": torch.tensor([0, 241, 240, 240, 242, 7, 241, 240, 240, 240, 242, 3], dtype=torch.long),
+    }
+    layouts = {
+        "a": {"offset": [4], "tokens": [3], "output": ["vision_embeds"], "grid": [[1, 2, 6]]},
+        "b": {"offset": [2, 7], "tokens": [2, 3], "output": ["vision_embeds"] * 2, "grid": [[1, 2, 4], [1, 2, 6]]},
+    }
+    torch.manual_seed(4)
+    rows = {"a": torch.randn(3, lm.config.hidden_size), "b": torch.randn(5, lm.config.hidden_size)}
+
+    def tensors(rid: str) -> dict:
+        return {"text_inputs": [ids[rid]], "vision_embeds": [rows[rid]]}
+
+    for rid in ("a", "b", "a alone", "b alone"):
+        engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0)})
+    seen = []
+    hook = lm.model.register_forward_pre_hook(
+        lambda module, args, kwargs: seen.append(kwargs.get("inputs_embeds")), with_kwargs=True,
+    )
+    got = _step(engine, VISION_WALK, {rid: tensors(rid) for rid in ids}, layouts)
+    hook.remove()
+    # the trunk's embeddings: each prompt's ids embedded, its pads (240) replaced by its own rows, in row order
+    want = []
+    with torch.no_grad():
+        for rid, prompt in ids.items():
+            embeds = lm.model.embed_tokens(prompt)
+            embeds[prompt == 240] = rows[rid]
+            want.append(embeds)
+    (packed,) = [e for e in seen if e is not None]
+    torch.testing.assert_close(packed, torch.cat(want))
+    # and each prompt gets the token it gets in a step of its own
+    for rid in ids:
+        alone = f"{rid} alone"
+        assert got[rid] == _step(engine, VISION_WALK, {alone: tensors(rid)}, {alone: layouts[rid]})[alone]
+    for rid in ("a", "b", "a alone", "b alone"):
         engine.remove_request(rid)
 
 
