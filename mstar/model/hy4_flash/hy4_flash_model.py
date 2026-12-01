@@ -331,6 +331,12 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
         load_checkpoint(language_model, self.config, source, device, tp_group)
         process_weights_after_loading(language_model, torch.device(device))
         language_model.eval()
+        if self.config.tuned_kernels and tp_group is not None and tp_group.world_size > 1:
+            # each block's sandwich norm reduces its TP partial in FlashInfer's fused all-reduce and norm, up to
+            # 1 MiB of rows; collective over the TP group, which builds the LLM on every rank here
+            dtype = language_model.model.norm.weight.dtype
+            tp_group.init_allreduce_fusion(self.config.hidden_size, dtype,
+                                           max_tokens=(1 << 20) // (self.config.hidden_size * dtype.itemsize))
         logger.info("Loaded Hy4-flash for %s (%s of %s layers sparse)", node_name,
                     len(self.config.sparse_layers), self.config.num_hidden_layers)
         return Hy4FlashLLMSubmodule(language_model, self.config)
