@@ -31,11 +31,16 @@ _MESSAGE_ENDS = ("<|return|>", "<|end|>", "<|call|>")
 def harmony_final(content: str) -> str:
     """A past assistant turn as the template takes it. A client sends back the harmony text this model replied with,
     markers and all, which the template refuses; it renders a past turn's final message alone and drops its
-    reasoning, so the turn keeps the text after its last final-channel header, up to that message's end."""
-    if "<|channel|>" not in content:
+    reasoning, so the turn keeps the text after its last final-channel header, up to that message's end. Only a
+    reply, which opens on a channel header, is read so: other text goes to the template as it is."""
+    if not content.lstrip().startswith("<|channel|>"):
         return content
     _, found, final = content.rpartition(_FINAL)
     if not found:
+        if "<|call|>" in content:
+            # the template renders a past call from a message's tool_calls, which the chat layer doesn't carry
+            raise ValueError("a past assistant turn ends in a tool call (<|call|>); gpt-oss's tool calls aren't served")
+        # cut off while reasoning
         return ""
     for end in _MESSAGE_ENDS:
         final = final.split(end, 1)[0]

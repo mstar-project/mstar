@@ -182,6 +182,12 @@ def test_a_reply_sent_back_keeps_its_final_message():
     # cut off while reasoning: no final message to keep
     assert harmony_final("<|channel|>analysis<|message|>Thinking") == ""
     assert harmony_final("plain text") == "plain text"
+    # text that only names the markers is not a reply
+    about = "Harmony opens a message with <|channel|>, then the channel's name."
+    assert harmony_final(about) == about
+    # a tool call has no final message, and isn't served
+    with pytest.raises(ValueError, match="tool call"):
+        harmony_final("<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{}<|call|>")
 
 
 def _array(reads):
