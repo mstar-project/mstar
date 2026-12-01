@@ -222,6 +222,14 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
     if not paged:
         return problems
     window, layers = (windows[0], tuple(sorted(window_of))) if window_of and not problems else (None, ())
+    if window is not None and len(layers) == cfg.num_layers:
+        # A pool keeps a window only beside layers that keep every token (`keep_window`); one whose
+        # every layer reads through the window keeps every token, and its attention masks the rest.
+        logger.info(
+            "KV %s: every layer reads through a %d-token window, which a pool keeps only beside layers "
+            "that keep every token, so it keeps every token", name, window,
+        )
+        window, layers = None, ()
     try:
         cfg.keep_window(window, layers)
     except ValueError as e:

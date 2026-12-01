@@ -350,7 +350,11 @@ class AttentionManager(AttentionResource):
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
-        keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+        # a window over every layer of the pool keeps every token (`derive_kv_groups`)
+        keeps_window = (
+            isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+            and len(spec.config.layers or ()) < kv_config.num_layers
+        )
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
             raise ValueError(
