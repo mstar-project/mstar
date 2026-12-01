@@ -1158,7 +1158,7 @@ class PagedArrayHandle(ArrayHandle):
         attn = self._attn[layer]
         if _exchanges(attn, self.label):
             # the add's write and the attention as one call, on the tokens and heads this rank stores; no sinks,
-            # which the attention refuses over an exchange
+            # which the attention's build refuses where it would exchange
             return attn.exchange(partial(self._attend, layer), q, *self._take_hold(layer), label=self.label)
         # a read with no add before it attends the pages alone, which a kernel that takes no writes can't
         k, v = self._take_hold(layer) if self._held is not None or not attn.requires_kv_write else (None, None)

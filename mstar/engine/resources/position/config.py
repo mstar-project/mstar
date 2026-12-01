@@ -32,7 +32,9 @@ class PosScheme(Enum):
 class YaRNConfig:
     """Static YaRN frequency interpolation and cos/sin amplitude scaling. The amplitude is transformers':
     ``attention_factor`` when given, else ``mscale(mscale) / mscale(mscale_all_dim)`` when both are given
-    (DeepSeek-V3), else ``mscale(1) = 0.1 * ln(factor) + 1``, with ``mscale(m) = 0.1 * m * ln(factor) + 1``."""
+    (DeepSeek-V3), else ``mscale(1) = 0.1 * ln(factor) + 1``, with ``mscale(m) = 0.1 * m * ln(factor) + 1``.
+    ``factor`` is used as given; transformers instead takes ``max_position_embeddings /
+    original_max_position_embeddings`` when a config names both, so a model whose two disagree passes that ratio."""
 
     factor: float
     original_max_position_embeddings: int
@@ -52,7 +54,7 @@ class YaRNConfig:
         def mscale(m: float) -> float:
             return 1.0 if self.factor <= 1 else 0.1 * m * math.log(self.factor) + 1.0
 
-        if self.mscale and self.mscale_all_dim:
+        if self.mscale is not None and self.mscale_all_dim is not None:
             return mscale(self.mscale) / mscale(self.mscale_all_dim)
         return mscale(1.0)
 

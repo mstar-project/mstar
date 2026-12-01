@@ -250,7 +250,8 @@ class YaRN:
     ``original_max_position_embeddings`` (floored and ceiled unless ``truncate`` is False), and cos/sin scaled as
     transformers scales them: by ``attention_factor`` when given, else ``mscale(mscale) / mscale(mscale_all_dim)``
     when both are given, else ``mscale(1)``, with ``mscale(m) = 0.1 * m * ln(factor) + 1``. Its fields are the
-    config's ``rope_scaling`` keys of the same names."""
+    config's ``rope_scaling`` keys of the same names, ``factor`` as given (transformers takes
+    ``max_position_embeddings / original_max_position_embeddings`` when a config names both)."""
 
     factor: float
     original_max_position_embeddings: int
