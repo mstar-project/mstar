@@ -51,6 +51,15 @@ def _direct_plan_supported() -> bool:
     if version in DIRECT_PLAN_FLASHINFER_VERSIONS:
         return True
     checked = ", ".join(sorted(DIRECT_PLAN_FLASHINFER_VERSIONS))
+    if current_platform.is_rocm():
+        # AMD's fork (amd-flashinfer): the checked versions are NVIDIA's package, which a ROCm
+        # install must not take, so there is nothing to install; say so once, without a warning
+        logger.info(
+            "FlashInfer %s (AMD's fork): captured wrappers plan with FlashInfer's plan(); the "
+            "direct planner calls are checked against NVIDIA's FlashInfer only (%s).",
+            version, checked,
+        )
+        return False
     logger.warning(
         "FlashInfer %s is not a version the attention wrappers' direct planner calls were "
         "checked against (%s), so captured wrappers plan with FlashInfer's plan(), which is "
