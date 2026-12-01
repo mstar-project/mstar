@@ -76,8 +76,9 @@ class FlashInferMxfp4(NamedTuple):
     limit: torch.Tensor
     hidden: int
     hidden_padded: int
-    # the token buckets FlashInfer's autotuner tunes up to, the same at tuning and at every call
-    tune_max_tokens: int = 4096
+    # the token buckets FlashInfer's autotuner tunes up to, the same at tuning and at every call: the largest step
+    # the decoder scaffold runs (its 2048-token budget)
+    tune_max_tokens: int = 2048
 
 
 def flashinfer_sm90_layout(
@@ -172,7 +173,9 @@ def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.
     x = torch.randn(tokens, weights.hidden, device=device, generator=torch.Generator(device).manual_seed(0)).to(dtype)
     ids = torch.argsort(torch.rand(tokens, experts, device=device), dim=-1)[:, :top_k].to(torch.int32)
     scores = torch.full((tokens, top_k), 1.0 / top_k, device=device)
-    with autotune(True):
+    # the powers of two up to the largest step, which the capture buckets are
+    buckets = tuple(1 << i for i in range(tokens.bit_length()) if 1 << i <= tokens)
+    with autotune(True, tuning_buckets=buckets):
         flashinfer_sm90_experts(x, weights, scores, ids)
 
 
