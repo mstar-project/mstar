@@ -166,8 +166,8 @@ def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.
     every capture) takes the tactic it measured fastest for its token bucket rather than the default. Its buckets
     are the powers of two to 256, then steps of 256 to ``tune_max_tokens``, the largest step the node runs; a larger
     step takes the largest bucket's tactic. On one gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster
-    from 256 to 2048 tokens, and tuning to 2048 adds about 40 s to startup. The choice lives in FlashInfer's
-    process-wide tuner cache."""
+    from 256 to 2048 tokens; tuning to 2048 takes about 1 minute of its start (3 for the 120b's 128 experts). The
+    choice lives in FlashInfer's process-wide tuner cache."""
     from flashinfer.autotuner import autotune
 
     experts, device = weights.w13.shape[0], weights.w13.device

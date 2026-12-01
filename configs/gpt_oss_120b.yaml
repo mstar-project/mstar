@@ -16,7 +16,7 @@ resources:
 
 node_groups:
   # ~61 GB of MXFP4 experts and bf16 attention on one Hopper GPU, with FlashInfer's MXFP4 MoE.
-  # Dequantized to bf16 (other GPUs) the experts take ~220 GB, which no single GPU here holds,
-  # and tensor parallelism of the experts isn't implemented yet.
+  # Dequantized to bf16 (other GPUs) the experts take ~230 GB, which only a 256 GB or larger GPU
+  # holds, and tensor parallelism of the experts isn't implemented yet.
   - node_names: [LLM]
     ranks: [0]

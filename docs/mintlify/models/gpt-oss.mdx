@@ -98,4 +98,5 @@ To use an alternative, pass `--config configs/<file>` after the launcher name. F
 
 - The reply is harmony text. Nothing parses it into `reasoning_content` or `tool_calls` yet, so a chat that asks for tools is refused.
 - `enable_thinking` is ignored: the harmony template always reasons, at the requested effort.
-- Not supported: tensor or expert parallelism, prefix caching (a pool that keeps a sliding window does not prefix cache), DP replicas, and AMD GPUs for the 120b (bf16 experts don't fit one GPU).
+- Not supported: tensor or expert parallelism, prefix caching (a pool that keeps a sliding window does not prefix cache), and DP replicas.
+- Not yet run on AMD GPUs. There the experts are dequantized to bf16: about 41 GB for the 20b and about 230 GB for the 120b, which only a 256 GB or larger GPU holds.
