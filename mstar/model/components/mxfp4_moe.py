@@ -66,16 +66,13 @@ class Mxfp4Experts(nn.Module):
         if backend == FLASHINFER_SM90:
             if not mxfp4.flashinfer_sm90_applies(device):
                 raise ValueError(f"the {FLASHINFER_SM90} experts run on an NVIDIA Hopper GPU, not {device}")
-            fi = mxfp4.flashinfer_sm90_layout(
+            # A plain attribute, not buffers, so the engine's cast of the node to its dtype leaves the fp32
+            # swiglu tensors FlashInfer requires as they are; the layout is built on the device it runs on.
+            self._flashinfer = mxfp4.flashinfer_sm90_layout(
                 self.gate_up_proj_blocks, self.gate_up_proj_scales, self.gate_up_proj_bias,
                 self.down_proj_blocks, self.down_proj_scales, self.down_proj_bias,
                 alpha=self.swiglu_alpha, beta=1.0, limit=self.swiglu_limit,
             )
-            # buffers, so a move of the module moves them; the tuple is rebuilt from them per call
-            for name, value in fi._asdict().items():
-                if isinstance(value, torch.Tensor):
-                    self.register_buffer(f"fi_{name}", value, persistent=False)
-            self._fi_meta = (fi.hidden, fi.hidden_padded)
         else:
             if self.swiglu_alpha != 1.702:
                 # the Triton kernels' swigluoai has gpt-oss's alpha built in
@@ -100,11 +97,7 @@ class Mxfp4Experts(nn.Module):
 
     def forward(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.backend == FLASHINFER_SM90:
-            fi = mxfp4.FlashInferMxfp4(
-                self.fi_w13, self.fi_w2, self.fi_s13, self.fi_s2, self.fi_b13, self.fi_b2,
-                self.fi_alpha, self.fi_beta, self.fi_limit, *self._fi_meta,
-            )
-            return mxfp4.flashinfer_sm90_experts(x, fi, topk_weights, topk_ids)
+            return mxfp4.flashinfer_sm90_experts(x, self._flashinfer, topk_weights, topk_ids)
         if self.backend != BF16:
             raise RuntimeError("Mxfp4Experts.finalize has not run")
         if not x.is_cuda:

@@ -25,8 +25,9 @@ from mstar.model.components.distributed import (
     RowParallelLinear,
     VocabParallelEmbedding,
 )
-from mstar.model.components.mxfp4_moe import Mxfp4Experts
+from mstar.model.components.mxfp4_moe import FLASHINFER_SM90, Mxfp4Experts
 from mstar.model.gpt_oss.config import ATTN_FULL, ATTN_SLIDING, KV_CACHE, GptOssConfig
+from mstar.utils.fused_moe.mxfp4 import autotune_flashinfer_sm90
 
 
 class GptOssAttention(Attention):
@@ -157,9 +158,14 @@ class GptOssForCausalLM(nn.Module):
         )
 
     def finalize(self, experts_backend: str | None = None) -> str:
-        """Lay out every layer's experts for the device's kernel, once the weights are loaded. Returns the backend."""
+        """Lay out every layer's experts for the device's kernel, once the weights are loaded, and tune FlashInfer's
+        MoE for their shape (every layer shares it). Returns the backend."""
         backends = {layer.mlp.experts.finalize(experts_backend) for layer in self.model.layers}
         (backend,) = backends
+        if backend == FLASHINFER_SM90:
+            experts = self.model.layers[0].mlp.experts
+            autotune_flashinfer_sm90(experts._flashinfer, self.config.num_experts_per_tok,
+                                     self.model.embed_tokens.weight.dtype)
         return backend
 
     @property

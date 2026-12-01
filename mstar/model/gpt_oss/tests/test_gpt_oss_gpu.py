@@ -44,6 +44,8 @@ def test_bf16_experts_match_torch(tokens):
     want = _reference(_random_experts(E, H, I).float(), x, weights, ids)
     experts = _random_experts(E, H, I).to(device="cuda", dtype=torch.bfloat16)
     assert experts.finalize(BF16) == BF16
+    # the engine casts the node to its dtype after the model finalizes
+    experts.to(torch.bfloat16)
     got = experts(x.to(torch.bfloat16), weights, ids).float()
     torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2 * want.abs().max().item())
 
@@ -61,5 +63,7 @@ def test_flashinfer_experts_match_torch(tokens):
     want = _reference(_random_experts(E, H, I).float(), x, weights, ids)
     experts = _random_experts(E, H, I).to(device="cuda", dtype=torch.bfloat16)
     assert experts.finalize(FLASHINFER_SM90) == FLASHINFER_SM90
+    # the engine casts the node to its dtype after the model finalizes; FlashInfer's swiglu scalars stay fp32
+    experts.to(torch.bfloat16)
     got = experts(x.to(torch.bfloat16), weights, ids).float()
     torch.testing.assert_close(got, want, rtol=3e-2, atol=3e-2 * want.abs().max().item())

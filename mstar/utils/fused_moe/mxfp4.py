@@ -76,6 +76,8 @@ class FlashInferMxfp4(NamedTuple):
     limit: torch.Tensor
     hidden: int
     hidden_padded: int
+    # the token buckets FlashInfer's autotuner tunes up to, the same at tuning and at every call
+    tune_max_tokens: int = 4096
 
 
 def flashinfer_sm90_layout(
@@ -123,7 +125,7 @@ def flashinfer_sm90_layout(
 def _flashinfer_mxfp4_moe(
     x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor,
     w13: torch.Tensor, w2: torch.Tensor, s13: torch.Tensor, s2: torch.Tensor, b13: torch.Tensor, b2: torch.Tensor,
-    alpha: torch.Tensor, beta: torch.Tensor, limit: torch.Tensor, hidden_padded: int,
+    alpha: torch.Tensor, beta: torch.Tensor, limit: torch.Tensor, hidden_padded: int, tune_max_tokens: int,
 ) -> torch.Tensor:
     """Opaque to Dynamo: FlashInfer's Python wrapper (its tactic lookup, workspace) is not traced per capture bucket."""
     from flashinfer.fused_moe import cutlass_fused_moe
@@ -136,13 +138,13 @@ def _flashinfer_mxfp4_moe(
         token_final_scales=topk_weights.float().contiguous(),
         fc1_expert_weights=w13, fc2_expert_weights=w2, output_dtype=x.dtype, quant_scales=[s13, s2],
         fc1_expert_biases=b13, fc2_expert_biases=b2, swiglu_alpha=alpha, swiglu_beta=beta, swiglu_limit=limit,
-        use_w4_group_scaling=True, output=out,
+        use_w4_group_scaling=True, output=out, tune_max_num_tokens=tune_max_tokens,
     )
     return out[:, :hidden].contiguous() if hidden_padded != hidden else out
 
 
 @_flashinfer_mxfp4_moe.register_fake
-def _(x, topk_weights, topk_ids, w13, w2, s13, s2, b13, b2, alpha, beta, limit, hidden_padded):
+def _(x, topk_weights, topk_ids, w13, w2, s13, s2, b13, b2, alpha, beta, limit, hidden_padded, tune_max_tokens):
     return torch.empty_like(x)
 
 
@@ -153,7 +155,25 @@ def flashinfer_sm90_experts(
     w = weights
     return _flashinfer_mxfp4_moe(
         x, topk_weights, topk_ids, w.w13, w.w2, w.s13, w.s2, w.b13, w.b2, w.alpha, w.beta, w.limit, w.hidden_padded,
+        w.tune_max_tokens,
     )
+
+
+@torch.no_grad()
+def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.dtype) -> None:
+    """Run FlashInfer's autotuner over the layer's shapes once, so every later call (every layer of the same shape,
+    every capture) takes the tactic it measured fastest for its token bucket rather than the default. On one
+    gpt-oss-20b layer on an H200 that is 1.9-2.8x faster from 256 tokens up, and it adds about a minute and a half to
+    startup. The choice lives in FlashInfer's process-wide tuner cache."""
+    from flashinfer.autotuner import autotune
+
+    tokens, experts = weights.tune_max_tokens, weights.w13.shape[0]
+    device = weights.w13.device
+    x = torch.randn(tokens, weights.hidden, device=device, generator=torch.Generator(device).manual_seed(0)).to(dtype)
+    ids = torch.argsort(torch.rand(tokens, experts, device=device), dim=-1)[:, :top_k].to(torch.int32)
+    scores = torch.full((tokens, top_k), 1.0 / top_k, device=device)
+    with autotune(True):
+        flashinfer_sm90_experts(x, weights, scores, ids)
 
 
 def flashinfer_sm90_applies(device: torch.device) -> bool:
