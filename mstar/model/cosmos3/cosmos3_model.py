@@ -1934,12 +1934,15 @@ class Cosmos3Model(Model):
         reference pipeline does (autocast's fp32 norms perturb the velocity
         ~1 ULP/step, amplified over the multi-step video denoise).
 
-        The dit and the reasoner share one transformer, so one policy. The
-        encode VAE and the sound tokenizer are bf16, as built. The decode VAEs
-        keep the cuDNN-gated dtype ``Cosmos3VAEDecoderSubmodule`` casts them to.
+        The dit and the reasoner share one transformer, so one policy, rooted
+        where each holds it. The encode VAE and the sound tokenizer are bf16, as
+        built. The decode VAEs keep the cuDNN-gated dtype
+        ``Cosmos3VAEDecoderSubmodule`` casts them to.
         """
-        if node_name in (DIT_NODE, REASONER_NODE):
+        if node_name == DIT_NODE:
             return _under("transformer", TRANSFORMER_PRECISION)
+        if node_name == REASONER_NODE:
+            return _under("model.transformer", TRANSFORMER_PRECISION)
         if node_name == VISION_ENCODER_NODE:
             # the tower is built bf16 and runs so, norms included: autocast's
             # fp32 norm outputs cost ~18% of its block loop for the same rounding
