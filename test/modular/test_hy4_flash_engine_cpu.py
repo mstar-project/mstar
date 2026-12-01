@@ -344,6 +344,13 @@ def test_a_batch_gives_what_each_request_gives_alone():
 _SEQ = (torch.arange(24) * 13 % 400 + 7).tolist()
 
 
+def _tp_cfg(world: int) -> Hy4FlashConfig:
+    """The reduced config with a head of each kind per rank at least: at 8 ranks one sparse and one SWA head, one
+    expert per rank, and the Engram tables (420 and 508 rows) in shards of 53 and 64 with a short last one."""
+    cfg = _cfg()
+    return dataclasses.replace(cfg, num_attention_heads=8, swa_num_attention_heads=8) if world > 2 else cfg
+
+
 def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str, expert_parallel: bool) -> None:
     """One TP rank: the TP1 checkpoint through the real loader, then ``_SEQ``'s logits."""
     from datetime import timedelta
@@ -360,7 +367,7 @@ def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str, exper
     try:
         group = CommGroup(rank, rank, list(range(world)))
         group.device_group = dist.group.WORLD
-        cfg = dataclasses.replace(_cfg(), expert_parallel=expert_parallel)
+        cfg = dataclasses.replace(_tp_cfg(world), expert_parallel=expert_parallel)
         model = Hy4FlashForCausalLM(cfg, comm_group=group)
         load_weights_into(model, torch.load(ckpt).items(), stacked_params=STACKED_PARAMS,
                           name_remapper=remapper(cfg.num_hidden_layers), strict=True)
@@ -372,20 +379,21 @@ def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str, exper
         dist.destroy_process_group()
 
 
-@pytest.mark.parametrize("expert_parallel", [True, False], ids=["ep", "tp_experts"])
-def test_tp2_ranks_give_the_tp1_logits(tmp_path, expert_parallel):
-    """Two gloo ranks: heads, sinks, the gate and o_proj split, the sandwich norms reducing the partials, the routed
+@pytest.mark.parametrize("world, expert_parallel", [(2, True), (2, False), (8, True)],
+                         ids=["tp2_ep", "tp2_tp_experts", "tp8_ep"])
+def test_tp_ranks_give_the_tp1_logits(tmp_path, world, expert_parallel):
+    """Gloo ranks: heads, sinks, the gate and o_proj split, the sandwich norms reducing the partials, the routed
     experts split by expert (EP, the default) or by intermediate slice, the shared expert and layer 0's MLP by slice,
     the Engram tables by row, the vocabulary by slice; every position's logits equal the TP1 model's, past the window
     and with the indexer selecting."""
     import torch.multiprocessing as mp
 
-    cfg = _cfg()
+    cfg = _tp_cfg(world)
     raw = _model(cfg, raw=True)
     torch.save(_checkpoint_of(raw), tmp_path / "ckpt.pt")
     process_weights_after_loading(raw, torch.device("cpu"))
     want = _whole_sequence(raw, cfg, _SEQ)
-    mp.spawn(_tp_worker, args=(2, str(tmp_path / "store"), str(tmp_path / "ckpt.pt"), str(tmp_path), expert_parallel),
-             nprocs=2)
-    for rank in range(2):
+    mp.spawn(_tp_worker, args=(world, str(tmp_path / "store"), str(tmp_path / "ckpt.pt"), str(tmp_path),
+                               expert_parallel), nprocs=world)
+    for rank in range(world):
         torch.testing.assert_close(torch.load(tmp_path / f"{rank}.pt"), want, **TOL)
