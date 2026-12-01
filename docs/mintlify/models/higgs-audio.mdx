@@ -3,11 +3,13 @@ title: "Higgs Audio"
 description: "Serve Higgs Audio v3 STT and transcribe a recording in windows."
 ---
 
-Higgs Audio v3 STT transcribes one audio recording to text. Start here for the Boson AI checkpoint. Choose [Whisper](/models/whisper-qwen-asr) if you need word timestamps.
+Higgs Audio v3 STT transcribes one audio recording to text. Start here for the Boson AI checkpoint. Choose [Whisper](./whisper-qwen-asr.mdx) if you need word timestamps.
 
 ## Install and start {#serve}
 
 The audio encoder and language model share one GPU. Offline deployments need both `bosonai/higgs-audio-v3-stt` and the `openai/whisper-large-v3` feature extractor.
+
+<a name="run-higgs-audio"></a>
 
 ### `higgs_audio` {#run-higgs-audio}
 
@@ -26,9 +28,11 @@ mstar serve higgs_audio
 
 Run either client example in a second terminal after `/health` returns 200.
 
+<a name="transcribe"></a>
+
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](../clients.mdx#transcription) applies the model’s windowing policy.
 
 **Python SDK**
 

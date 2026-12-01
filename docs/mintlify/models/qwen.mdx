@@ -9,6 +9,8 @@ The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video
 
 The default configs warm the vision path before accepting requests. If you send video, install FFmpeg’s shared libraries so TorchCodec can decode it.
 
+<a name="run-qwen3-5-0-8b"></a>
+
 ### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
 
 Text, image, video → text. The default `qwen3_5_0.8b.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -22,6 +24,8 @@ mstar serve qwen3_5_0.8b
 
 [Send the request](#describe-image).
 
+<a name="run-qwen3-5-2b"></a>
+
 ### `qwen3_5_2b` {#run-qwen3-5-2b}
 
 Text, image, video → text. The default `qwen3_5_2b.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -32,6 +36,8 @@ mstar serve qwen3_5_2b
 ```
 
 [Send the request](#describe-image).
+
+<a name="run-qwen3-5-4b"></a>
 
 ### `qwen3_5_4b` {#run-qwen3-5-4b}
 
@@ -46,6 +52,8 @@ mstar serve qwen3_5_4b
 
 [Send the request](#describe-image).
 
+<a name="run-qwen3-5-9b"></a>
+
 ### `qwen3_5_9b` {#run-qwen3-5-9b}
 
 Text, image, video → text. The default `qwen3_5_9b.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -59,6 +67,8 @@ mstar serve qwen3_5_9b
 
 [Send the request](#describe-image).
 
+<a name="run-qwen3-5-27b"></a>
+
 ### `qwen3_5_27b` {#run-qwen3-5-27b}
 
 Text, image, video → text. The default `qwen3_5_27b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
@@ -69,6 +79,8 @@ mstar serve qwen3_5_27b
 ```
 
 [Send the request](#describe-image).
+
+<a name="run-qwen3-8-27b"></a>
 
 ### `qwen3_8_27b` {#run-qwen3-8-27b}
 
@@ -84,6 +96,8 @@ mstar serve qwen3_8_27b
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="describe-image"></a>
 
 ### Ask about an image {#describe-image}
 
@@ -136,7 +150,7 @@ print(text.decode())
 
 All of them set `max_seq_len: 32768`. Under DP2 the conductor sends each request to the cheaper replica, judged by live requests and the prompt's predicted prefix hit.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -162,8 +176,8 @@ Deployment keys in the YAML:
 | `resources.gdn_state.max_slots` | 256; 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
 | `resources.gdn_state.prefix_slots` | 0; 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
-| `prefill_token_buckets` | | The captured prefill ladder per walk ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
-| `resources.lora` | | Per-request LoRA adapters; see [LoRA](/models/lora). |
+| `prefill_token_buckets` | | The captured prefill ladder per walk ([Config reference](../reference/config.mdx#prefill-token-buckets)). Each bucket adds captures and startup time. |
+| `resources.lora` | | Per-request LoRA adapters; see [LoRA](./lora.mdx). |
 
 `MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap is a 400.
 

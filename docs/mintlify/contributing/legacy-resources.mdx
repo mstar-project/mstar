@@ -3,13 +3,15 @@ title: "Maintain a legacy resource"
 description: "Read a hand-written NodeResourceSpec and trace its binding, step, and deployment settings."
 ---
 
-Some older model packages still construct engine resources directly in `get_node_resources()`. Check the package’s entry in [test_state_lint.py](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py). Its `UNPORTED` list names the legacy packages and individual exceptions explain why specific ported files still use an older interface. MiniMax-H3’s video decoder, for example, has a sequence shard without arrays to bracket. For a new model, use [declare_state](/contributing/state-contract).
+Some older model packages still construct engine resources directly in `get_node_resources()`. Check the package’s entry in [test_state_lint.py](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py). Its `UNPORTED` list names the legacy packages and individual exceptions explain why specific ported files still use an older interface. MiniMax-H3’s video decoder, for example, has a sequence shard without arrays to bracket. For a new model, use [declare_state](./state-contract.mdx).
+
+<a name="hand-written-specs"></a>
 
 ## Identify the resource {#hand-written-specs}
 
 Start at the model’s `get_node_resources()`. Each [NodeResourceSpec](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/spec.py) names a `resource_key`, the `nodes` sharing the resource, and any dependencies. A paged attention spec and a positions spec both depend on their KV pool. A worker binds only the resources its node declares. The YAML’s `resources:` overrides use those same keys.
 
-Most legacy specs have a counterpart in the [state contract](/contributing/state-contract#names). Check the geometry and lifetime before replacing one. These examples need particular care:
+Most legacy specs have a counterpart in the [state contract](./state-contract.mdx#names). Check the geometry and lifetime before replacing one. These examples need particular care:
 
 | Existing resource | Semantics to preserve |
 | --- | --- |
@@ -32,7 +34,7 @@ A step that combines prefill and decode may run different kernels for each sub-b
 
 Find where the submodule and its layers take their resource handles. An older attention layer can bind a label for the step and set the layer index before calling its attention wrapper. A fused writer can ask `kv.write_target(layer_idx, label)` for the layer’s NHD pages, the destination slots, and the number of real tokens to write. A padded capture must stop writing at that count. Consult the [legacy forward helpers](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/convenience.py) before changing an index or replacing a resource call.
 
-A recurrent pool needs a separate slot per live row and a sink for padding when its gather/scatter helpers require one. A cacheless attention reads the current step’s ragged plan. A sequence shard supplies scatter and gather with the label of the split. Each of these has a distinct lifetime. Reuse an existing [bound state operation](/contributing/state-contract#names) when it expresses the same operation.
+A recurrent pool needs a separate slot per live row and a sink for padding when its gather/scatter helpers require one. A cacheless attention reads the current step’s ragged plan. A sequence shard supplies scatter and gather with the label of the split. Each of these has a distinct lifetime. Reuse an existing [bound state operation](./state-contract.mdx#names) when it expresses the same operation.
 
 ## Preserve layouts and captures {#layouts}
 

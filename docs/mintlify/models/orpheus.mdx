@@ -9,6 +9,8 @@ Choose Orpheus for English speech in one of eight preset voices. The service str
 
 Obtain access to both gated Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained). The default `orpheus_colocated.yaml` uses one GPU.
 
+<a name="run-orpheus"></a>
+
 ### `orpheus` {#run-orpheus}
 
 Text → audio. The default `orpheus_colocated.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -23,6 +25,8 @@ mstar serve orpheus
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -62,7 +66,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

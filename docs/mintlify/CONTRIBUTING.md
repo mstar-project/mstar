@@ -15,7 +15,7 @@ The preview opens at `http://localhost:3000`. Before submitting changes, run:
 
 ```bash
 npx --yes mint@4.2.1184 validate
-npx --yes mint@4.2.1184 broken-links
+npx --yes mint@4.2.1184 broken-links --check-anchors
 ```
 
 The pinned CLI is a documentation tool only; it is not a Python runtime dependency.
@@ -38,8 +38,9 @@ The pinned CLI is a documentation tool only; it is not a Python runtime dependen
 Mintlify's GitHub App publishes updates from the configured branch. The Sphinx
 workflow publishes the API reference and redirects the old guide URLs. Set the
 GitHub Actions repository variable `MINTLIFY_URL` to the published site URL.
-Until it is set, redirects open the corresponding MDX page on GitHub. Old
-`design/*.html` links open their design notes in the repository.
+Until it is set, the old home page opens the guide folder on GitHub and each
+guide opens its MDX file. Old `design/*.html` links open their design notes
+in the repository.
 
 Official instructions: [quickstart](https://www.mintlify.com/docs/quickstart),
 [GitHub](https://www.mintlify.com/docs/deploy/github), and
@@ -48,12 +49,16 @@ Official instructions: [quickstart](https://www.mintlify.com/docs/quickstart),
 ## Maintaining guides
 
 Update the relevant guide with the code change. From the repository root, run
-`python -m unittest discover -s test/ci` to check CLI flags and defaults,
-environment variables, HTTP routes and model recipes against the source.
+`python -m pip install -r scripts/ci/lint-requirements.txt`, then
+`python -m unittest discover -s test/ci` to check CLI defaults, environment variables,
+Axum routes, links and model recipes. The CPU Core test in
+`test/modular/test_http_route_docs.py` checks the assembled FastAPI routes.
 For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against
 the shipped YAML, extras against `pyproject.toml`, and maturity against the
 README. Follow links to renamed sections in the preview.
 
 Use an explicit ID for a heading that other pages link to, as in `## Model matrix {#matrix}`.
 Keep an ID stable when editing a heading so incoming section links continue to
-work. For links within Mintlify, use `/page` or `/page#section-id`.
+work. For sections with incoming links, add `<a name="section-id"></a>` before
+the heading so GitHub can find it too. Use relative links such as
+`./page.mdx#section-id` or `../models.mdx` on both sites.

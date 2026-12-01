@@ -3,11 +3,13 @@ title: "Qwen3-Omni"
 description: "Request a transcript and a spoken answer from the same chat turn."
 ---
 
-Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](/models#speech-generation-and-conversation).
+Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](../models.mdx#speech-generation-and-conversation).
 
 ## Install and start {#serve}
 
 The default uses two GPUs. For two 80 GB GPUs choose `qwen3omni_2gpu_h100.yaml`, which moves both encoders off the Thinker’s GPU. On one 80 GB device use `qwen3omni_colocated.yaml` and budget for its smaller shared context pool.
+
+<a name="run-qwen3-omni"></a>
 
 ### `qwen3_omni` {#run-qwen3-omni}
 
@@ -25,6 +27,8 @@ mstar serve qwen3_omni
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="spoken-reply"></a>
 
 ### Ask for a spoken reply {#spoken-reply}
 
@@ -65,6 +69,8 @@ with open("reply.pcm", "wb") as file:
 '
 ```
 
+<a name="configs"></a>
+
 ## Deployment configs {#configs}
 
 | File | GPUs | Parallelism | When to use |
@@ -83,7 +89,9 @@ with open("reply.pcm", "wb") as file:
 
 The others serve 32768 tokens a request.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+
+<a name="options"></a>
 
 ## Settings and defaults {#options}
 
@@ -106,7 +114,7 @@ Deployment keys in the YAML:
 | `model_kwargs.codec_chunk_schedule` | `[12, 13]` | Streamed audio starts after 12 codec frames (0.96 s), then 13, then `codec_chunk_frames` (25) behind `codec_left_context_frames` (25). `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. At the full 32k context: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
-| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder; a longer step runs eagerly. See [Config reference](/reference/config). |
+| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder; a longer step runs eagerly. See [Config reference](../reference/config.mdx). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
 
 ## Limits {#limits}

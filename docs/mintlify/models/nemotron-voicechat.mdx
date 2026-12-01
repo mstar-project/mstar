@@ -9,6 +9,8 @@ Nemotron VoiceChat listens and speaks simultaneously. Audio input advances the m
 
 The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment.
 
+<a name="run-nemotron-duplex"></a>
+
 ### `nemotron_duplex` {#run-nemotron-duplex}
 
 Audio → text, audio. The default `nemotron_duplex.yaml` uses 1 GPU. Beta. The weights use OpenMDW-1.1.
@@ -24,9 +26,11 @@ mstar serve nemotron_duplex
 
 Run either client example in a second terminal after `/health` returns 200.
 
+<a name="recorded-turn"></a>
+
 ### Listen to a recorded turn {#recorded-turn}
 
-Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](/clients#realtime-conversation).
+Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](../clients.mdx#realtime-conversation).
 
 **Python SDK**
 
@@ -70,7 +74,7 @@ with open("reply.pcm", "wb") as file:
 
 Both set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. To serve more, raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one, for the sink), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold. A live call that opens while the server is at the cap ends at once with a 503; one-shot requests queue.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -85,7 +89,7 @@ To use an alternative, pass `--config configs/<file>` after the launcher name. F
 
 - A call is capped at `max_session_s`. An upload past it gets a 400, as does a file with more than two channels, and so does a live call whose appends pass it. The server refuses to start with a `max_session_s` past 596 s, where a session's talker positions would pass the talker's 7500-position sliding window.
 - `/generate/ws` appends must be 16 kHz audio; they are not resampled one by one. `/v1/realtime` resamples for the client.
-- Live audio reaches the model in whole 80 ms frames (1280 samples at 16 kHz). The part of a frame that waits for the next append adds latency, so send 80 ms appends. <a id="encoder-numerics" href="https://github.com/mstar-project/mstar/pull/934">Streaming encoder precision measurements</a>.
+- Live audio reaches the model in whole 80 ms frames (1280 samples at 16 kHz). The part of a frame that waits for the next append adds latency, so send 80 ms appends. <a name="encoder-numerics" id="encoder-numerics" href="https://github.com/mstar-project/mstar/pull/934">Streaming encoder precision measurements</a>.
 - A call that ends with no more than 16 ms of audio fails with a 500.
 - `response.create`, `response.cancel` and the item-editing events get an `unsupported` error over `/v1/realtime`; the model decides when to speak. Input transcription and tools are not supported.
 - The checkpoint often answers speech not addressed to it, such as a side conversation or background speech. Its model card says it is not suited to noisy environments. Nothing in the serving path tells speakers apart.

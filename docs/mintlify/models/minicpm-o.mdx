@@ -9,6 +9,8 @@ MiniCPM-o 4.5 generates a text or spoken response to text, an image or an audio 
 
 The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting.
 
+<a name="run-minicpm-o"></a>
+
 ### `minicpm_o` {#run-minicpm-o}
 
 Text, image, audio → text, audio. The default `minicpm_o.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
@@ -23,6 +25,8 @@ mstar serve minicpm_o
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="spoken-reply"></a>
 
 ### Ask for a spoken reply {#spoken-reply}
 
@@ -88,7 +92,7 @@ Deployment keys: each spoken reply holds a slot of each `t2w_*` resource while i
 
 ## Limits {#limits}
 
-- No OpenAI routes; see [No OpenAI adapter](/models#no-openai-adapter).
+- No OpenAI routes; see [No OpenAI adapter](../models.mdx#no-openai-adapter).
 - A spoken request with a system prompt of its own is a 400 unless it sets `voice_prompt: false`.
 - Video input, upstream's `streaming_generate` and full duplex are not supported.
 - `mps: true` is refused off NVIDIA.

@@ -13,9 +13,13 @@ Choose by what the next stage consumes. These keys use the native M* API and hav
 | Video → embeddings | `vjepa2` |
 | Video and actions → predicted embeddings | `vjepa2_ac` |
 
+<a name="serve"></a>
+
 ## Install and start {#serve}
 
 The [Waypoint](#waypoint-install) and [LingBot](#lingbot-install) setup notes cover their external kernels and weights.
+
+<a name="run-waypoint"></a>
 
 ### `waypoint` {#run-waypoint}
 
@@ -31,6 +35,8 @@ mstar serve waypoint
 
 [Send the request](#waypoint-frames).
 
+<a name="run-lingbot-world-1-3b"></a>
+
 ### `lingbot_world_1_3b` {#run-lingbot-world-1-3b}
 
 Text, image, camera poses → video frames. The default `lingbot_world_1_3b.yaml` uses 1 GPU. The weights use CC-BY-NC-SA-4.0.
@@ -44,11 +50,13 @@ mstar serve lingbot_world_1_3b
 
 [Send the request](#lingbot-frames).
 
+<a name="run-pi05"></a>
+
 ### `pi05` {#run-pi05}
 
 Text, image, robot state → action. The default `pi05.yaml` uses 1 GPU. The weight license for `lerobot/pi05_base` is unverified.
 
-The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
+The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](../clients.mdx#openpi-websocket).
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[pi05]"
@@ -56,6 +64,8 @@ mstar serve pi05
 ```
 
 [Send the request](#pi05-action).
+
+<a name="run-vjepa2"></a>
 
 ### `vjepa2` {#run-vjepa2}
 
@@ -68,6 +78,8 @@ mstar serve vjepa2
 
 [Send the request](#video-embeddings).
 
+<a name="run-vjepa2-ac"></a>
+
 ### `vjepa2_ac` {#run-vjepa2-ac}
 
 Video, actions → embeddings. The default `vjepa2_ac.yaml` uses 1 GPU. The license for the separately hosted AC weights is unverified.
@@ -78,6 +90,8 @@ mstar serve vjepa2_ac
 ```
 
 [Send the request](#action-embeddings).
+
+<a name="waypoint-install"></a>
 
 ### Waypoint attention {#waypoint-install}
 
@@ -92,6 +106,8 @@ uv pip install --torch-backend=auto ./flash-attention/flash_attn/cute
 ```
 
 Its kernels compile on first use, which slows the first startup. If the FLASH backend is unavailable, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH. `MSTAR_FLEX_BACKEND=TRITON` picks Triton; `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+
+<a name="lingbot-install"></a>
 
 ### LingBot-World: flash-attn {#lingbot-install}
 
@@ -114,6 +130,8 @@ python -c "import flash_attn; print(flash_attn.__version__)"
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="waypoint-frames"></a>
 
 ### Stream Waypoint frames {#waypoint-frames}
 
@@ -148,6 +166,8 @@ curl -fsS http://localhost:8000/generate \
   --form-string streaming=true \
   --form-string 'model_kwargs={"actions":[{"mouse":[1,0],"buttons":[],"scroll":0}]}' > frames.ndjson
 ```
+
+<a name="lingbot-frames"></a>
 
 ### Roll out a camera trajectory {#lingbot-frames}
 
@@ -194,6 +214,8 @@ curl -fsS http://localhost:8000/generate \
   -F 'model_kwargs=<settings.json' > frames.ndjson
 ```
 
+<a name="pi05-action"></a>
+
 ### Get a pi0.5 action chunk {#pi05-action}
 
 Use the base policy with a camera view in `scene.png` and the observed robot state. The base policy returns a 50×32 float32 action chunk. The DROID config uses its own normalization, takes up to two camera views and returns 15×32 values.
@@ -235,6 +257,8 @@ with open("actions.f32", "wb") as file:
 '
 ```
 
+<a name="video-embeddings"></a>
+
 ### Encode a video {#video-embeddings}
 
 Supply `input.mp4`. The native API labels the float32 tensor as video. The example saves the encoder features. Omit `skip_predictor` for predicted features.
@@ -273,6 +297,8 @@ with open("features.f32", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
+
+<a name="action-embeddings"></a>
 
 ### Predict future video features {#action-embeddings}
 
@@ -334,7 +360,7 @@ with open("features.f32", "wb") as file:
 | `pi05_droid.yaml` | 1 | `lerobot/pi05_droid`, two cameras, openpi's DROID normalization and socket. |
 | `vjepa2.yaml`, `vjepa2_ac.yaml` | 1 | Default. |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

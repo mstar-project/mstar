@@ -3,7 +3,9 @@ title: "Environment variables"
 description: "Defaults and effects of server, transport, model and worker settings."
 ---
 
-Set deployment-wide variables before starting the server. Most placement, batching and capacity settings belong in the [deployment YAML](/reference/config). For a configuration knob with an environment override, an explicitly set variable takes precedence.
+Set deployment-wide variables before starting the server. Most placement, batching and capacity settings belong in the [deployment YAML](./reference/config.mdx). For a configuration knob with an environment override, an explicitly set variable takes precedence.
+
+<a name="serving-api-server"></a>
 
 ## HTTP, authentication and tokenization {#serving-api-server}
 
@@ -11,7 +13,7 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_API_KEY` | unset | Enable bearer authentication. `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
+| `MSTAR_API_KEY` | unset | Enable bearer authentication. `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](./serving.mdx#api-key) |
 | `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The Rust transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
@@ -22,13 +24,15 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 | `MSTAR_SILERO_VAD_PATH` | unset | Local Silero ONNX file for realtime `server_vad`. Otherwise use the file in the installed `silero-vad` package. A missing model prevents that session mode. |
 | `MSTAR_SMART_TURN_PATH` | unset | Local Pipecat Smart Turn v3 ONNX file for realtime `semantic_vad`. Otherwise use `smart-turn-v3.2-cpu.onnx` in the Hugging Face cache. Download it before use. |
 
+<a name="serving-rust-frontend"></a>
+
 ## Rust frontend and remote media {#serving-rust-frontend}
 
-Read by `mstar-server`, the default HTTP frontend (see [Installation](/installation#rust)).
+Read by `mstar-server`, the default HTTP frontend (see [Installation](./installation.mdx#rust)).
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_SERVER_BIN` | unset | Select a particular `mstar-server` binary. `--rust-frontend-bin` takes precedence. [Binary lookup](/reference/cli#serve) |
+| `MSTAR_SERVER_BIN` | unset | Select a particular `mstar-server` binary. `--rust-frontend-bin` takes precedence. [Binary lookup](./reference/cli.mdx#serve) |
 | `MSTAR_SERVER_HOST` | `--host` (default `0.0.0.0`) | Bind address for the Rust frontend. An exported value overrides the launcher’s `--host`. |
 | `MSTAR_REQUEST_TIMEOUT_S` | `600` | Per-request deadline in seconds, set by the launcher from `--timeout`. Zero expires immediately. Invalid or negative values use the default. |
 | `MSTAR_MAX_CONCURRENT_REQUESTS` | `512` | Maximum in-flight generation POSTs at the Rust frontend. Additional POSTs receive 503. The YAML’s `max_concurrent_requests` separately limits conductor admission. |
@@ -36,6 +40,8 @@ Read by `mstar-server`, the default HTTP frontend (see [Installation](/installat
 | `MSTAR_REMOTE_ALLOWED_HOSTS` | unset | Comma-separated hosts and `*.suffix` patterns (`*.example.com` matches its subdomains, not `example.com`). When set, only these hosts are fetched, on every redirect, and they skip the address check. An entry matches only the canonical spelling of a host, so `127.1` or `0x7f000001` never match. |
 | `MSTAR_REMOTE_MAX_BYTES` | `67108864` (64 MiB) | Maximum downloaded media size, enforced on the declared length and received bytes. |
 | `MSTAR_TOKENIZER` | unset | Path to a `tokenizer.json` for frontend tokenization. Leave it unset: the API server's bridge to `mstar-server` refuses to start while it is set, since the model side owns tokenization. |
+
+<a name="request-media"></a>
 
 ## Request media {#request-media}
 
@@ -47,6 +53,8 @@ The data worker validates these limits on startup. They apply across all files i
 | `MSTAR_MAX_VIDEO_PIXELS` | `1073741824` | Total decoded pixels allowed across video frames. Each decoded frame counts at least 64 × 64 pixels. Effective duration depends on frame sampling and resolution. |
 | `MSTAR_MAX_MEDIA_FILES` | `16` | Total image, video and audio attachments allowed per request. A model can impose a smaller limit. |
 | `MSTAR_MAX_AUDIO_SECONDS` | `3600` | Maximum total decoded audio duration per request, checked before and during decoding. |
+
+<a name="communication"></a>
 
 ## Communication {#communication}
 
@@ -73,6 +81,8 @@ The data worker validates these limits on startup. They apply across all files i
 | `NCCL_SOCKET_IFNAME` | `lo` | NCCL socket interface. The conductor selects loopback for same-host workers unless the deployment sets this or `NCCL_SOCKET_FAMILY`. |
 | `NCCL_GRAPH_REGISTER` | `0` | Register NCCL buffers in CUDA graphs. Workers normally disable it because it affected captured Cosmos3 SP4 outputs. |
 | `GLOO_SOCKET_IFNAME` | `lo` | PyTorch's variable for the Gloo groups. The conductor sets `lo` for its workers unless you set it. |
+
+<a name="models"></a>
 
 ## Models {#models}
 
@@ -101,18 +111,22 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_OMNIVOICE_MODEL_PATH` | unset | Load an architecture-compatible OmniVoice checkpoint from this directory. |
 | `WAN22_VAE_DECODE_TILING` | the Wan2.2 config's `vae_decode_tiling`, `auto` | Wan2.2 VAE decode path. `auto` decodes untiled when free GPU memory is at least 1.3 times the estimated untiled peak for the output size, and tiled otherwise; `tiled` and `untiled` force one. The chosen path is logged per request. |
 
+<a name="compilation"></a>
+
 ## Compilation {#compilation}
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_COMPILE_LEVEL` | `1` | Compile tuning level for captured forwards. `mstar serve -O` sets this variable. [Compile levels](/cold-start#compile-levels) |
+| `MSTAR_COMPILE_LEVEL` | `1` | Compile tuning level for captured forwards. `mstar serve -O` sets this variable. [Compile levels](./cold-start.mdx#compile-levels) |
 | `MSTAR_REQUIRE_ACCELERATOR_GRAPHS` | `0` | `1` fails startup on a failed graph-bucket capture. Otherwise the worker logs the failure and runs that bucket eagerly. |
 | `MSTAR_RECOMPILE_LIMIT` | `84` | Dynamo's recompile limit, clamped to \[8, 256\]. Raise it if the logs show `hit config.recompile_limit`. |
 | `MSTAR_KERNEL_TABLES` | unset | Search directories for kernel tuning tables, separated by the platform path separator. Use the same tables on all ranks. |
 | `MSTAR_COMPILE_DETERMINISTIC` | config's `knobs: compile_deterministic`, else `0` | Enable deterministic Inductor mode for Qwen3.5 decode captures. Its prefill, mixed and vision captures already use this mode. |
 | `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 (Triton 3.7.1 bundles 13.1.80) miscompiles some integer floor divisions on sm_103. Unset, on a compute capability 10.x GPU where only torch's ptxas is new enough, the conductor points its workers at `torch/bin/ptxas` and sets `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse the old ptxas's kernels. An existing cache tag is preserved and suffixed with `-ptxas-blackwell-<version>`. |
-| `TORCHINDUCTOR_CACHE_DIR` | `$XDG_CACHE_HOME/mstar/torchinductor` (`~/.cache/mstar/torchinductor`) | Persistent compiled-graph and autotuning cache. Set a writable path before launch. [Compile cache](/cold-start#compile-cache) |
+| `TORCHINDUCTOR_CACHE_DIR` | `$XDG_CACHE_HOME/mstar/torchinductor` (`~/.cache/mstar/torchinductor`) | Persistent compiled-graph and autotuning cache. Set a writable path before launch. [Compile cache](./cold-start.mdx#compile-cache) |
 | `TRITON_CACHE_DIR` | `$TORCHINDUCTOR_CACHE_DIR/triton` | Persistent Triton kernel cache. An explicit value overrides the default derived from the Inductor cache. |
+
+<a name="worker-scheduling"></a>
 
 ## Worker scheduling {#worker-scheduling}
 
@@ -167,7 +181,8 @@ These values describe one launch. The launcher supplies them to its child proces
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_SERVER_SOURCE_HASH` | generated by Cargo | Build-time hash embedded in `mstar-server` for the [source-hash check](/installation#rust). |
+| `MSTAR_RUST_SOURCE_HASH` | generated by Cargo | `rust/build.rs` sets the source hash that `rust/src/lib.rs` embeds in the Rust runtime. |
+| `MSTAR_SERVER_SOURCE_HASH` | generated by Cargo | Build-time hash embedded in `mstar-server` for the [source-hash check](./installation.mdx#rust). |
 | `MSTAR_KV_DEBUG_ASSERTS` | `0` | Check KV page ownership, reservations and commits on lifecycle changes. Use this in a diagnostic run. |
 | `MSTAR_TEST_HF` | unset | `1` runs Command A+ comparisons against the Transformers reference. |
 | `MSTAR_TEST_TP` | unset | `1` runs the Command A+ GPU reference comparison with tensor parallelism under torchrun. |

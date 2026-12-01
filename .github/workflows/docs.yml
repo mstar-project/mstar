@@ -33,7 +33,7 @@ jobs:
         working-directory: docs/mintlify
         run: |
           npx --yes mint@4.2.1184 validate
-          npx --yes mint@4.2.1184 broken-links
+          npx --yes mint@4.2.1184 broken-links --check-anchors
 
   build-and-publish:
     if: github.event_name != 'pull_request'

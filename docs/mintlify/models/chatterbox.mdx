@@ -9,6 +9,8 @@ Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Ch
 
 Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatterbox,chatterbox_multilingual]` and start `chatterbox_multilingual`.
 
+<a name="run-chatterbox"></a>
+
 ### `chatterbox` {#run-chatterbox}
 
 Text, audio → audio. The default `chatterbox.yaml` uses 1 GPU. The weights use MIT.
@@ -20,6 +22,8 @@ mstar serve chatterbox
 
 [Send the request](#synthesize).
 
+<a name="run-chatterbox-multilingual"></a>
+
 ### `chatterbox_multilingual` {#run-chatterbox-multilingual}
 
 Text, audio → audio. The default `chatterbox_multilingual.yaml` uses 1 GPU. The weights use MIT.
@@ -30,6 +34,8 @@ mstar serve chatterbox_multilingual
 ```
 
 [Send the request](#synthesize).
+
+<a name="run-chatterbox-turbo"></a>
 
 ### `chatterbox_turbo` {#run-chatterbox-turbo}
 
@@ -45,6 +51,8 @@ mstar serve chatterbox_turbo
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -80,7 +88,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 The split configs pay only under CUDA MPS, which lets the two workers' kernels overlap: more throughput at high concurrency, a later first chunk. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

@@ -9,6 +9,8 @@ Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcrip
 
 `whisper_large_v3_turbo` and `whisper_large` have one-GPU defaults. Keep the decoder on one GPU when you need word timestamps. The TP2 Whisper layout refuses them.
 
+<a name="run-whisper-large"></a>
+
 ### `whisper_large` {#run-whisper-large}
 
 Audio → text. The default `whisper_large.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -19,6 +21,8 @@ mstar serve whisper_large
 ```
 
 [Send the request](#transcribe).
+
+<a name="run-whisper-large-v3-turbo"></a>
 
 ### `whisper_large_v3_turbo` {#run-whisper-large-v3-turbo}
 
@@ -33,6 +37,8 @@ mstar serve whisper_large_v3_turbo
 
 [Send the request](#transcribe).
 
+<a name="run-qwen3-asr"></a>
+
 ### `qwen3_asr` {#run-qwen3-asr}
 
 Audio → text. The default `qwen3_asr.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -46,6 +52,8 @@ mstar serve qwen3_asr
 
 [Send the request](#transcribe).
 
+<a name="run-qwen3-asr-realtime"></a>
+
 ### `qwen3_asr_realtime` {#run-qwen3-asr-realtime}
 
 Audio → text. The default `qwen3_asr_realtime.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -57,15 +65,17 @@ uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve qwen3_asr_realtime
 ```
 
-[Transcribe a recording](#transcribe) or [connect a live caption client](/asr#realtime).
+[Transcribe a recording](#transcribe) or [connect a live caption client](../asr.mdx#realtime).
 
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
 
+<a name="transcribe"></a>
+
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](../clients.mdx#transcription) applies the model’s windowing policy.
 
 **Python SDK**
 
@@ -99,7 +109,9 @@ curl -fsS http://localhost:8000/v1/audio/transcriptions \
 
 `mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`; it ships with the NVIDIA driver.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+
+<a name="options"></a>
 
 ## Settings and defaults {#options}
 
@@ -117,7 +129,7 @@ Request fields on `/v1/audio/transcriptions`. Fields that are not OpenAI's go in
 | `assistant_prefix` | none | Qwen3-ASR: text the transcript continues from. |
 | `max_output_tokens` | 4096 (Qwen3-ASR) | Transcript token cap. |
 
-Deployment keys: `max_concurrent_requests` (64; 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](/asr#tuning)).
+Deployment keys: `max_concurrent_requests` (64; 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](../asr.mdx#tuning)).
 
 ## Limits {#limits}
 

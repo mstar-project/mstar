@@ -9,6 +9,8 @@ Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to
 
 The default runs on one GPU. The [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro) limits the weights to research and non-commercial use.
 
+<a name="run-fish-s2-pro"></a>
+
 ### `fish_s2_pro` {#run-fish-s2-pro}
 
 Text, audio → audio. The default `fish_s2_pro.yaml` uses 1 GPU. The weights use Fish Audio Research License (non-commercial).
@@ -23,6 +25,8 @@ mstar serve fish_s2_pro
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -67,6 +71,8 @@ with open("reply.pcm", "wb") as file:
 | File | GPUs | Layout | Use |
 |---|---|---|---|
 | `fish_s2_pro.yaml` | 1 | RefEncoder and AR on one worker, codec beside them, cap 64, warmup requests | Default |
+
+<a name="options"></a>
 
 ## Settings and defaults {#options}
 

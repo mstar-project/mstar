@@ -3,9 +3,11 @@ title: "Clients"
 description: "Send requests to a running server with the Python SDK, the native /generate routes, or an OpenAI client."
 ---
 
-A server started with [`mstar serve`](/serving) takes requests three ways: the Python SDK, the native `/generate` routes that every model serves, and OpenAI-compatible `/v1` routes for the models that have an OpenAI adapter. [HTTP API](/reference/http-api) lists every route and the models behind each one.
+A server started with [`mstar serve`](./serving.mdx) takes requests three ways: the Python SDK, the native `/generate` routes that every model serves, and OpenAI-compatible `/v1` routes for the models that have an OpenAI adapter. [HTTP API](./reference/http-api.mdx) lists every route and the models behind each one.
 
-Poll `GET /health` until it returns 200 `{"status": "healthy"}`; it answers 503 when the backend does not respond or is shutting down ([Health](/reference/http-api#health)).
+Poll `GET /health` until it returns 200 `{"status": "healthy"}`; it answers 503 when the backend does not respond or is shutting down ([Health](./reference/http-api.mdx#health)).
+
+<a name="python-sdk"></a>
 
 ## Python SDK {#python-sdk}
 
@@ -26,11 +28,13 @@ for event in client.stream(text="Tell me a story"):
 
 - Keyword arguments other than the named ones are sent as the model's `model_kwargs` (`voice="tara"`, `temperature=0.7`, `max_output_tokens=256`). `None` values are dropped.
 - `tts(text, *, voice=None, reference_audio=None, **kw)` clones a voice from `reference_audio` (a path, bytes or a `(filename, bytes)` tuple) on models that take a reference clip. `examples/sdk_tts_qwen3.py` shows it for `qwen3_tts_base`.
-- `api_key="..."`, or `MSTAR_API_KEY` in the client's environment, sends the server's key as a bearer token ([API key](/serving#api-key)).
+- `api_key="..."`, or `MSTAR_API_KEY` in the client's environment, sends the server's key as a bearer token ([API key](./serving.mdx#api-key)).
 - `session=` takes your own `requests.Session`. `enable_nvtx=True` adds NVTX ranges around the client's reads and decodes for a CUDA profile (it imports torch).
 - A non-streaming call returns a `GenerateResult` with `.request_id`, `.text`, `.images`, `.audio` and `.raw`. Video (mp4) and action (float32) outputs land only in `.raw`, a list of `{"modality", "bytes", "metadata"}` entries. Request them with `stream=False`: streamed, they arrive as `TextChunk`s decoded with `errors="replace"`, which corrupts the bytes.
 
-[Python SDK](/api) lists every method, argument and result type.
+[Python SDK](./api.mdx) lists every method, argument and result type.
+
+<a name="openai-compatible-api"></a>
 
 ## OpenAI-compatible API {#openai-compatible-api}
 
@@ -48,12 +52,14 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-- `api_key` can be any string unless the server sets a key ([API key](/serving#api-key)); the client sends it as `Authorization: Bearer <key>`.
-- The `model` field is read only when the deployment serves LoRA adapters, where it names one ([LoRA adapters](/models/lora)).
-- The routes a model serves are in the [OpenAI coverage table](/reference/http-api#openai-coverage). A route the model does not serve answers 404; use `/generate` or the SDK for it.
+- `api_key` can be any string unless the server sets a key ([API key](./serving.mdx#api-key)); the client sends it as `Authorization: Bearer <key>`.
+- The `model` field is read only when the deployment serves LoRA adapters, where it names one ([LoRA adapters](./models/lora.mdx)).
+- The routes a model serves are in the [OpenAI coverage table](./reference/http-api.mdx#openai-coverage). A route the model does not serve answers 404; use `/generate` or the SDK for it.
 - A field that is not an OpenAI field (`top_k`, `repetition_penalty`, a model's own knob) goes in `extra_body` and reaches the model as `model_kwargs` ([Generation parameters](#generation-parameters)).
 - Media references (`image_url` parts, a video route's `image` or `video`) are data URLs. An `http(s)` URL is fetched only when the server sets `MSTAR_ALLOW_REMOTE=1`.
 - Image and video results come back inline as `b64_json`; `response_format: "url"` is refused.
+
+<a name="chat"></a>
 
 ### Chat {#chat}
 
@@ -66,6 +72,8 @@ print(reply.choices[0].message.content)
 - On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge` and `cosmos3_edge_droid`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
 - `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed; a stream sends `pcm16`.
 
+<a name="speech"></a>
+
 ### Speech {#speech}
 
 `POST /v1/audio/speech` takes `input`, `voice`, `response_format`, `speed` and `stream`.
@@ -76,6 +84,8 @@ print(reply.choices[0].message.content)
 - On `qwen3_omni` the route returns the audio of the model's reply to `input`, not a reading of `input`.
 
 `GET /v1/audio/voices` returns `{"voices": [{"id", "name"}], "default_voice"}`. `kokoro`, `orpheus` and `cosyvoice3` (when its voices directory exists) publish a list; other speech models answer 404.
+
+<a name="transcription"></a>
 
 ### Transcription {#transcription}
 
@@ -94,17 +104,21 @@ An upload longer than the model's clip is cut into windows at quiet points, and 
 | `parakeet`, `nemotron_asr` | 600 s |
 | `qwen3_asr`, `qwen3_asr_realtime` | 1200 s, cut into 30 s windows by default |
 
-In `extra_body`, `window_seconds` (5 up to the clip) sets the window length for one request, and `long_form: "sequential"` runs the windows in order, passing each one the transcript so far as `initial_prompt` on a model that reads it. Per-model language and timestamp support is in [Speech recognition](/asr).
+In `extra_body`, `window_seconds` (5 up to the clip) sets the window length for one request, and `long_form: "sequential"` runs the windows in order, passing each one the transcript so far as `initial_prompt` on a model that reads it. Per-model language and timestamp support is in [Speech recognition](./asr.mdx).
 
 For Whisper, set `task=translate` for English output. For Canary, set `language` to the source language, `target_language` to the translation target and `punctuation` to control punctuation.
+
+<a name="realtime"></a>
 
 ### Realtime {#realtime}
 
 `WS /v1/realtime` speaks OpenAI's Realtime events; a model without the requested intent closes the socket with code 1008.
 
+<a name="realtime-conversation"></a>
+
 #### Conversation {#realtime-conversation}
 
-With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](/models/nemotron-voicechat)) holds a conversation in OpenAI's GA events.
+With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](./models/nemotron-voicechat.mdx)) holds a conversation in OpenAI's GA events.
 
 - The call is one engine request, opened by the first append (`input_audio_buffer.append`, or `conversation.item.create` with `input_audio` parts), with the session's `instructions` as its prompt. Instructions, formats and voice are fixed from then on.
 - `audio.input.format` and `audio.output.format` are `{"type": "audio/pcm", "rate": N}` (24 kHz when left out; 8, 11.025, 16, 22.05, 32, 44.1 and 48 kHz too), `{"type": "audio/pcmu"}` or `{"type": "audio/pcma"}`. One append holds at most 300 s.
@@ -125,11 +139,15 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 - `turn_detection` null (the default) leaves the commit to the client. `{"type": "server_vad"}` lets the server end turns with Silero VAD (`threshold` 0.5, `prefix_padding_ms` 300, `silence_duration_ms` 500). `{"type": "semantic_vad", "eagerness": "auto"}` asks Pipecat's Smart Turn v3 at each pause (`low`, `medium`, `high` or `auto`). Both send `input_audio_buffer.speech_started`, `speech_stopped` and `committed`.
 - `server_vad` needs `mstar-ai[vad]`, or `onnxruntime` and `MSTAR_SILERO_VAD_PATH` set to a `silero_vad.onnx`. `semantic_vad` needs `mstar-ai[vad]` and weights at `MSTAR_SMART_TURN_PATH` or in the Hugging Face cache (`hf download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx`). Weights are never downloaded; without them the update gets an `error` and the session keeps its settings.
 
+<a name="images"></a>
+
 ### Images {#images}
 
 - `POST /v1/images/generations` takes `prompt`, `size` (`WxH`), `n` and `seed`. `n` runs as `n` requests batched together, up to `MSTAR_MAX_IMAGES_PER_REQUEST` (default 10). With a seed, image `i` uses `seed + i`.
 - `POST /v1/images/edits` is multipart: one `image` (or `image[]`), `prompt`, optional `size`, and other fields passed to the model. The route edits one whole image. An inpainting `mask`, a second image or `n` above 1 receives a 400. `bagel`, `flux2_klein` and `flux2_klein_9b` edit; other image models refuse it.
 - BAGEL, FLUX.2 klein and Z-Image read `output_format` (`png` default, `jpeg`, `webp`), `output_compression` (0 to 100) and `png_compress_level` (0 to 9, default 1) from `extra_body`.
+
+<a name="videos"></a>
 
 ### Videos {#videos}
 
@@ -141,7 +159,9 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 
 ### LoRA adapters {#lora-adapters}
 
-`POST /v1/load_lora_adapter` (`{"lora_name", "lora_path"}`) and `POST /v1/unload_lora_adapter` (`{"lora_name"}`) change the served adapters while the server runs. They work only on a deployment whose `resources: lora:` block sets `runtime_updates: true`, and answer 404 otherwise. `GET /v1/models` lists the served model and each adapter, with `parent` naming the base model. See [LoRA adapters](/models/lora).
+`POST /v1/load_lora_adapter` (`{"lora_name", "lora_path"}`) and `POST /v1/unload_lora_adapter` (`{"lora_name"}`) change the served adapters while the server runs. They work only on a deployment whose `resources: lora:` block sets `runtime_updates: true`, and answer 404 otherwise. `GET /v1/models` lists the served model and each adapter, with `parent` naming the base model. See [LoRA adapters](./models/lora.mdx).
+
+<a name="native-generate"></a>
 
 ## Native `/generate` {#native-generate}
 
@@ -189,6 +209,8 @@ curl -f http://localhost:8000/generate \
 ```
 
 
+
+<a name="websocket-generatews"></a>
 
 ## WebSocket `/generate/ws` {#websocket-generatews}
 
@@ -239,7 +261,7 @@ An append of text alone, or of `model_kwargs` alone (a game controller's actions
 
 A live call needs a `request_id`; only the socket that opened it can append to it, and closing the socket aborts it. A message is an append if it carries `append` at its top level, or `end_input` (true or a list) and no `text` or `files`. A message that opens a request under the call's id gets a 409 while the call goes on. Text, files and `model_kwargs` go inside the append's record; beside it they are rejected. Input resets the request timeout.
 
-A rejected append (an unknown file type, say) ends the call with its error (`status` 400), and no finish follows. So does an append the server fails to load or process (a corrupt file), with that failure's status, and input past a limit on how much a stream may carry over a call (`client_streams` in [Config keys](/reference/config)), with a 400 that names the limit. An append after `end_input`, after the model has ended the call, or to a request this socket has no live call under, gets `{"request_id", "append": true, "error"}`: a reply to that append, and the call goes on.
+A rejected append (an unknown file type, say) ends the call with its error (`status` 400), and no finish follows. So does an append the server fails to load or process (a corrupt file), with that failure's status, and input past a limit on how much a stream may carry over a call (`client_streams` in [Config keys](./reference/config.mdx)), with a 400 that names the limit. An append after `end_input`, after the model has ended the call, or to a request this socket has no live call under, gets `{"request_id", "append": true, "error"}`: a reply to that append, and the call goes on.
 
 A live call that opens while the server is at `max_concurrent_requests` ends at once with `status` 503; a one-shot request waits in the queue. Other models ignore `end_input`, and an append to them is rejected. A model that declares its audio frame (Nemotron VoiceChat: 80 ms, 1280 samples at 16 kHz) takes a live call's audio in whole frames: each whole frame of an append is a step of its own, and the rest waits for the next append or the stream's end, so appends of whole frames add no wait.
 
@@ -257,6 +279,8 @@ ws.send(msgpack.packb({"request_id": "call", "append": {
 }}))
 ws.send(msgpack.packb({"request_id": "call", "end_input": True}))
 ```
+
+<a name="openpi-websocket"></a>
 
 ## openpi WebSocket `/` {#openpi-websocket}
 
@@ -285,9 +309,11 @@ actions = policy.infer({
 })["actions"]                                       # float32 (15, 8)
 ```
 
+<a name="generation-parameters"></a>
+
 ## Generation parameters {#generation-parameters}
 
-The shared sampling parameters have the meanings below on models that use them. The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Model guides](/models)
+The shared sampling parameters have the meanings below on models that use them. The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Model guides](./models.mdx)
 
 | Knob | Allowed | Meaning |
 |----|----|----|

@@ -17,7 +17,7 @@ from mstar.model.command_a_plus.assets import CHECKPOINT_REVISION, MODEL_ID
 
 ROOT = Path(__file__).resolve().parents[2]
 SITE = ROOT / "docs/mintlify"
-LOCAL_LINK = re.compile(r'(?:\]\(|href=")/([^)"\s]+)')
+LOCAL_LINK = re.compile(r'(?:\]\(|href=")\./([^)"\s]+\.mdx(?:#[\w-]+)?)')
 SECTION = re.compile(r"^### ([^\n]+) \{#([\w-]+)\}\n(.*?)(?=^#{1,3} |\Z)", re.M | re.S)
 
 # Families without a dedicated extra use one of the shared dependency sets.
@@ -485,7 +485,7 @@ class ModelRecipeTests(unittest.TestCase):
                         self.assertIn(name, rows)
                         self.assertNotIn(name, documented)
                         documented.add(name)
-                        self.assertEqual(rows[name][-1], f"{page}#{anchor}", f"{name}: catalog recipe link")
+                        self.assertEqual(rows[name][-1], f"{page}.mdx#{anchor}", f"{name}: catalog recipe link")
                         self.check_recipe(name, section, rows[name], sections)
             for cmd in commands(source):
                 if cmd[:2] == ["mstar", "serve"]:
@@ -494,7 +494,7 @@ class ModelRecipeTests(unittest.TestCase):
 
         for target in set(LOCAL_LINK.findall(catalog)):
             page, _, anchor = target.partition("#")
-            path = SITE / (page + ".mdx")
+            path = SITE / page
             self.assertTrue(path.is_file(), target)
             if anchor:
                 ids = re.findall(r'\{#([\w-]+)\}|\bid="([\w-]+)"', path.read_text())

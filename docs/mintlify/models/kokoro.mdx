@@ -5,9 +5,13 @@ description: "Install the English pronunciation model, choose a voice and save a
 
 Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
 
+<a name="serve"></a>
+
 ## Install and start {#serve}
 
 For English text, use Python 3.12 and install the spaCy tagger before starting. The default `kokoro.yaml` uses float32. `kokoro_bf16.yaml` runs the vocoder trunk in bfloat16.
+
+<a name="run-kokoro"></a>
 
 ### `kokoro` {#run-kokoro}
 
@@ -26,6 +30,8 @@ mstar serve kokoro
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -61,7 +67,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 | `kokoro.yaml` | 1 | Default; the model runs in float32 |
 | `kokoro_bf16.yaml` | 1 | The vocoder trunk in bfloat16 for more throughput; float32 is the parity-tested path |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -94,4 +100,4 @@ Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
 - Text synthesis with a missing G2P package returns HTTP 400. Use Python 3.12 for the suggested `misaki` install. On Python 3.13 or later, pass precomputed `phonemes`.
 - Text is cut at sentence boundaries into chunks of at most 510 phonemes, the PL-BERT window.
 - `temperature` and `top_p` are ignored: Kokoro does not sample.
-- With the default `compile_decoder: true`, the first start on a GPU compiles the vocoder; see [Cold start](/cold-start#compile-cache).
+- With the default `compile_decoder: true`, the first start on a GPU compiles the vocoder; see [Cold start](../cold-start.mdx#compile-cache).

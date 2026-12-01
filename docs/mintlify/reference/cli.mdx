@@ -3,7 +3,9 @@ title: "Launcher CLI"
 description: "Flags, defaults and exit codes for the model launcher, direct YAML launcher and Dynamo worker."
 ---
 
-Use `mstar serve` for a shipped model key or an edited copy of its config. For an explicit YAML without a launch key, use `mstar-serve`. Their transport and upload-directory defaults differ. Run `--help` on the installed command to check the interface for your version. [Configure a deployment](/serving)
+Use `mstar serve` for a shipped model key or an edited copy of its config. For an explicit YAML without a launch key, use `mstar-serve`. Their transport and upload-directory defaults differ. Run `--help` on the installed command to check the interface for your version. [Configure a deployment](../serving.mdx)
+
+<a name="serve"></a>
 
 ## mstar serve {#serve}
 
@@ -14,29 +16,31 @@ mstar serve <model> [options]
 | Flag | Default | Meaning |
 |---|---|---|
 | `-h`, `--help` | exits | Show usage and exit. |
-| `model` | required | Model key from [Supported models](/models). Required with `--config`. The YAML selects the model and the positional key selects startup examples. |
+| `model` | required | Model key from [Supported models](../models.mdx). Required with `--config`. The YAML selects the model and the positional key selects startup examples. |
 | `--host` | `0.0.0.0` | Address to bind. An exported `MSTAR_SERVER_HOST` wins over it on `mstar-server`. |
 | `--port` | `8000` | HTTP port. |
-| `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
+| `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](../serving.mdx#api-key) |
 | `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
-| `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](/cold-start#compile-levels) |
+| `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](../cold-start.mdx#compile-levels) |
 | `--config` | the model's default | Path to your own deployment YAML. The command exits if the path does not exist. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
 | `--socket-path-prefix` | `/tmp/mstar_<user>_<port>/` | ZMQ IPC socket prefix. Use a distinct prefix per running server. A prefix already held by another deployment is refused. |
 | `--upload-dir` | `/tmp/mstar_uploads_<user>/` | Temporary directory for uploaded media. |
-| `--tensor-comm-protocol` | `SHM` | `SHM`, `TCP` or `RDMA`, in uppercase. `TCP` and `RDMA` need Mooncake ([Tensor transport](/serving#tensor-transport)). |
+| `--tensor-comm-protocol` | `SHM` | `SHM`, `TCP` or `RDMA`, in uppercase. `TCP` and `RDMA` need Mooncake ([Tensor transport](../serving.mdx#tensor-transport)). |
 | `--tcp-transfer-device` | empty | Network device for the `TCP` transport, passed to Mooncake's transfer engine. Empty leaves the choice to Mooncake. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
-| `--log-stats` | off | Print a profile of each request when it finishes ([Request profiling](/serving#request-profiling)). |
+| `--log-stats` | off | Print a profile of each request when it finishes ([Request profiling](../serving.mdx#request-profiling)). |
 | `--log-stats-file` | none | Append the profiles to this file instead of stdout. Implies `--log-stats`. |
-| `--enable-metrics` | off | Serve Prometheus metrics at `/metrics`. Needs `mstar-ai[metrics]` ([Metrics](/metrics)). |
+| `--enable-metrics` | off | Serve Prometheus metrics at `/metrics`. Needs `mstar-ai[metrics]` ([Metrics](../metrics.mdx)). |
 | `--enable-nvtx` | off | Emit NVTX markers for CUDA profiling. Ignored on other devices. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--python-frontend` | off | Serve HTTP from the deprecated uvicorn/FastAPI frontend instead of `mstar-server`. Cannot be combined with `--rust-frontend-bin`. |
 | `--rust-frontend` | off | Compatibility flag for selecting the default Rust frontend. |
-| `--rust-frontend-bin` | lookup | Path to the `mstar-server` binary. Without it the launcher tries `MSTAR_SERVER_BIN`, the environment's scripts directory, `$PATH`, then `rust/server/target/release` ([Frontends](/serving#frontends)). |
+| `--rust-frontend-bin` | lookup | Path to the `mstar-server` binary. Without it the launcher tries `MSTAR_SERVER_BIN`, the environment's scripts directory, `$PATH`, then `rust/server/target/release` ([Frontends](../serving.mdx#frontends)). |
 
-Readiness begins with a successful `/health` response. [Startup sequence](/cold-start#startup-sequence)
+Readiness begins with a successful `/health` response. [Startup sequence](../cold-start.mdx#startup-sequence)
+
+<a name="mstar-serve"></a>
 
 ## mstar-serve {#mstar-serve}
 
@@ -77,7 +81,9 @@ mstar-serve --config configs/kokoro.yaml --tensor-comm-protocol SHM --port 8001
 | `mstar-server` | The Rust HTTP frontend that the launcher starts. | Not meant to be run by hand: it takes positional arguments and reads its settings from environment variables the launcher sets. |
 | `python -m mstar.integrations.dynamo --config <yaml> --model-path <dir>` | Serves a deployment as an NVIDIA Dynamo backend worker. | Needs `mstar-ai[dynamo]`. Flags in [Dynamo worker](#dynamo). |
 | `python -m mstar.model.audio_watermark detect <files>` | Detect the AudioSeal watermark in audio. | Requires the `audioseal` extra and `soundfile`. Use `--help` for detection thresholds and device selection. |
-| `python -m benchmark.eval <command>` | The evaluation and benchmark runner (`run`, `report`, `compare` and more). | Needs a source checkout, since `benchmark/` is not in the wheel. Install `mstar-ai[eval]` for it. See [Evaluation](/evaluation). |
+| `python -m benchmark.eval <command>` | The evaluation and benchmark runner (`run`, `report`, `compare` and more). | Needs a source checkout, since `benchmark/` is not in the wheel. Install `mstar-ai[eval]` for it. See [Evaluation](../evaluation.mdx). |
+
+<a name="dynamo"></a>
 
 ## Dynamo worker {#dynamo}
 
@@ -103,4 +109,4 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
-Dynamo registers the routes declared by the model’s OpenAI adapter, or the tensor interface for `pi05` and `vjepa2_ac`. If neither is available, as with `command_a_plus`, the worker exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
+Dynamo registers the routes declared by the model’s OpenAI adapter, or the tensor interface for `pi05` and `vjepa2_ac`. If neither is available, as with `command_a_plus`, the worker exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](./http-api.mdx#openai-coverage) · [Authentication](../serving.mdx#api-key)

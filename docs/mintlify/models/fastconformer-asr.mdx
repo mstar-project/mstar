@@ -9,6 +9,8 @@ Choose `parakeet` for automatic transcription in 25 European languages, `canary`
 
 Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B` tokenizer. Make it available before an offline launch.
 
+<a name="run-canary"></a>
+
 ### `canary` {#run-canary}
 
 Audio → text. The default `canary.yaml` uses 1 GPU. The weights use CC-BY-4.0.
@@ -22,6 +24,8 @@ mstar serve canary
 
 [Send the request](#transcribe).
 
+<a name="run-canary-qwen"></a>
+
 ### `canary_qwen` {#run-canary-qwen}
 
 Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The weights use CC-BY-4.0.
@@ -32,6 +36,8 @@ mstar serve canary_qwen
 ```
 
 [Send the request](#transcribe).
+
+<a name="run-parakeet"></a>
 
 ### `parakeet` {#run-parakeet}
 
@@ -45,6 +51,8 @@ mstar serve parakeet
 ```
 
 [Send the request](#transcribe).
+
+<a name="run-nemotron-asr"></a>
 
 ### `nemotron_asr` {#run-nemotron-asr}
 
@@ -63,9 +71,11 @@ mstar serve nemotron_asr
 
 Run either client example in a second terminal after `/health` returns 200.
 
+<a name="transcribe"></a>
+
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](../clients.mdx#transcription) applies the model’s windowing policy.
 
 **Python SDK**
 

@@ -9,6 +9,8 @@ Use Omnilingual CTC when you need transcriptions across more than 1,600 language
 
 The default loads v2 weights from Meta’s CDN. All four keys use one GPU. Start with the smallest key for a smoke test.
 
+<a name="run-omnilingual-asr-ctc-300m"></a>
+
 ### `omnilingual_asr_ctc_300m` {#run-omnilingual-asr-ctc-300m}
 
 Audio → text. The default `omnilingual_asr_ctc_300m.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -19,6 +21,8 @@ mstar serve omnilingual_asr_ctc_300m
 ```
 
 [Send the request](#transcribe).
+
+<a name="run-omnilingual-asr-ctc-1b"></a>
 
 ### `omnilingual_asr_ctc_1b` {#run-omnilingual-asr-ctc-1b}
 
@@ -31,6 +35,8 @@ mstar serve omnilingual_asr_ctc_1b
 
 [Send the request](#transcribe).
 
+<a name="run-omnilingual-asr-ctc-3b"></a>
+
 ### `omnilingual_asr_ctc_3b` {#run-omnilingual-asr-ctc-3b}
 
 Audio → text. The default `omnilingual_asr_ctc_3b.yaml` uses 1 GPU. The weights use Apache-2.0.
@@ -41,6 +47,8 @@ mstar serve omnilingual_asr_ctc_3b
 ```
 
 [Send the request](#transcribe).
+
+<a name="run-omnilingual-asr-ctc-7b"></a>
 
 ### `omnilingual_asr_ctc_7b` {#run-omnilingual-asr-ctc-7b}
 
@@ -56,6 +64,8 @@ mstar serve omnilingual_asr_ctc_7b
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="transcribe"></a>
 
 ### Transcribe without a language code {#transcribe}
 

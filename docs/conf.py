@@ -1,7 +1,9 @@
 import os
 import sys
+import tomllib
 from datetime import datetime
 from importlib.metadata import version as _pkg_version
+from pathlib import Path
 
 PROJECT_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, PROJECT_ROOT)
@@ -51,11 +53,14 @@ redirects = {
     page: f"{mintlify_url}/{'' if page == 'index' else page}" if mintlify_url else f"{docs_source}/mintlify/{page}.mdx"
     for page in guide_pages
 }
+if not mintlify_url:
+    redirects["index"] = "https://github.com/mstar-project/mstar/tree/main/docs/mintlify"
 # These design notes previously had HTML URLs. Their source stays in the repository.
 for note in ("admission_and_preemption", "episode_state", "runtime_inbox"):
     redirects[f"design/{note}"] = f"{docs_source}/design/{note}.md"
 html_additional_pages = dict.fromkeys(redirects, "guide_redirect.html")
-html_context = {"redirects": redirects}
+fragment_aliases = tomllib.loads(Path(__file__).with_name("redirect_fragments.toml").read_text())
+html_context = {"redirects": redirects, "fragment_aliases": fragment_aliases}
 
 language = "en"
 exclude_patterns = ["_build", "mintlify", "Thumbs.db", ".DS_Store"]

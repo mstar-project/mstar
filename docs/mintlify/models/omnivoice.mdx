@@ -5,9 +5,13 @@ description: "Install the separate runtime and generate multilingual speech with
 
 OmniVoice supports speech synthesis in more than 600 languages. It can pick a voice, construct one from a description, or clone a speaker. Its output is 24 kHz.
 
+<a name="serve"></a>
+
 ## Install and start {#serve}
 
 The PyPI release lacks the required `omnivoice_flashinfer` module. Install the git package in a separate environment with transformers 5.3 or later. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+
+<a name="run-omnivoice"></a>
 
 ### `omnivoice` {#run-omnivoice}
 
@@ -24,6 +28,8 @@ mstar serve omnivoice
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -60,7 +66,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -83,7 +89,7 @@ Deployment settings:
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.backbone_graphs` | `true` | `false` runs the backbone's layer loop eagerly instead of replaying captured graphs. |
-| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone; larger steps run eagerly. See [Config files](/serving#config-files). |
+| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone; larger steps run eagerly. See [Config files](../serving.mdx#config-files). |
 
 ## Limits {#limits}
 

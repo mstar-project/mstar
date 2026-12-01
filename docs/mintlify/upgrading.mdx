@@ -18,7 +18,7 @@ python -c 'import mstar_rust; print(mstar_rust.__version__)'
 python -c 'from mstar.api_server.rust_frontend import find_server_binary; print(find_server_binary())'
 ```
 
-For this release the extension reports `0.2.0`. If you installed the generic 0.3.0 wheel between 02:04 and 02:45 UTC on 2026-11-30, reinstall the same version on a supported Linux platform using `uv pip install --reinstall-package mstar-ai 'mstar-ai[bagel]==0.3.0' --torch-backend=auto`. For an editable installation, [build both Rust components](/installation#rust).
+For this release the extension reports `0.2.0`. If you installed the generic 0.3.0 wheel between 02:04 and 02:45 UTC on 2026-11-30, reinstall the same version on a supported Linux platform using `uv pip install --reinstall-package mstar-ai 'mstar-ai[bagel]==0.3.0' --torch-backend=auto`. For an editable installation, [build both Rust components](./installation.mdx#rust).
 
 For an in-place upgrade, keep the extras your deployment uses. For an existing `all` installation run:
 
@@ -30,16 +30,16 @@ If you installed via `mstar-serve` or `mstar-project`, upgrade `mstar-ai` itself
 
 | Check before starting | Action |
 | --- | --- |
-| Python and model extras | Use Python 3.12 for Kokoro text input. Install Qwen3-TTS’s [separate package](/installation#manual-installs). Check PyTorch and CUDA before reusing a compiled dependency. |
+| Python and model extras | Use Python 3.12 for Kokoro text input. Install Qwen3-TTS’s [separate package](./installation.mdx#manual-installs). Check PyTorch and CUDA before reusing a compiled dependency. |
 | Frontend and supervisor | Start with `mstar serve`. It selects the model adapter and starts the native HTTP frontend. Exit code 3 identifies a frontend failure, 1 a worker or conductor failure, and 0 a clean interrupt. |
 | IPC and containers | The socket prefix now includes the port. Give each launch its own socket prefix and deployment token when managing processes yourself. Give containers enough shared memory for tensor transport. |
 | Checkpoints | The loader refuses a quantized checkpoint unless the model explicitly supports its quantization method. Use the family’s documented checkpoint, especially for models with specialized FP8 loaders. |
 
 ## Check clients {#requests-and-responses}
 
-- Send files as uploads or `data:` URLs. Remote image and audio URLs require server-side opt-in. See [request and media limits](/environment_variables#request-media).
-- Send form fields to `/generate`. Check a streaming request’s HTTP status before consuming its body. Unsupported OpenAI fields and invalid generation parameters can now produce a 400. [HTTP routes](/reference/http-api) · [Generation parameters](/clients#generation-parameters)
-- Read streamed PCM as raw 16-bit samples. Request WAV if the reader needs a header. Long transcriptions use parallel windows by default. Whisper can request sequential decoding, and Qwen3-ASR can set its window length. [Speech recognition](/asr)
+- Send files as uploads or `data:` URLs. Remote image and audio URLs require server-side opt-in. See [request and media limits](./environment_variables.mdx#request-media).
+- Send form fields to `/generate`. Check a streaming request’s HTTP status before consuming its body. Unsupported OpenAI fields and invalid generation parameters can now produce a 400. [HTTP routes](./reference/http-api.mdx) · [Generation parameters](./clients.mdx#generation-parameters)
+- Read streamed PCM as raw 16-bit samples. Request WAV if the reader needs a header. Long transcriptions use parallel windows by default. Whisper can request sequential decoding, and Qwen3-ASR can set its window length. [Speech recognition](./asr.mdx)
 - Match a server fault to its error ID in the server log. Applications should branch on the status code. Internal exception text stays on the server.
 
 ## Compare output {#outputs}
@@ -61,7 +61,7 @@ Use your own representative prompts. Pin sampling settings if you depended on th
 | `MSTAR_RUST_ZMQ`, `MSTAR_SHM_ARENA` | Remove the selectors. Rust control messages and the shared-memory arena are standard. Arena sizing variables still apply. |
 | Cosmos3 `cuda_graph`, `COSMOS3_DISABLE_CUDA_GRAPH`, `COSMOS3_DISABLE_PREFILL_CUDA_GRAPH` | Use `accelerator_graph`, `COSMOS3_DISABLE_ACCELERATOR_GRAPH`, and `COSMOS3_DISABLE_PREFILL_ACCELERATOR_GRAPH`. |
 | `MSTAR_VIT_CUDA_GRAPH`, `MSTAR_VIT_CG_BATCH_SIZES` | Use `MSTAR_VIT_ACCELERATOR_GRAPH` and `MSTAR_VIT_ACCELERATOR_GRAPH_BATCH_SIZES`. |
-| Per-model prefill bucket lists, `MSTAR_VIT_CG_TOKEN_BUCKETS`, `COSMOS3_PREFILL_CAPTURE_TOKENS` | Move the sizes to the top-level [prefill token buckets](/reference/config#prefill-token-buckets) for the node and region. |
+| Per-model prefill bucket lists, `MSTAR_VIT_CG_TOKEN_BUCKETS`, `COSMOS3_PREFILL_CAPTURE_TOKENS` | Move the sizes to the top-level [prefill token buckets](./reference/config.mdx#prefill-token-buckets) for the node and region. |
 | `COSMOS3_VAE_DECODE_FP32`, `WAN22_VAE_DECODE_FP32` | Remove them. The VAE selects its decoding dtype. |
 | INFO-level per-request logs | Enable `MSTAR_LOG_REQUESTS=1` or DEBUG for `mstar.requests` if a dashboard consumes these lines. |
 
@@ -69,7 +69,7 @@ List the ranks of each lockstep group in ascending order. Drop a non-null `autoc
 
 ## Port an external model package {#model-code}
 
-Use the [model porting guide](/adding_models) and the [state contract](/contributing/state-contract) to check one graph walk before loading weights.
+Use the [model porting guide](./adding_models.mdx) and the [state contract](./contributing/state-contract.mdx) to check one graph walk before loading weights.
 
 - Declare state and implement `walk_plan`. Declare recognized model-specific key names in `request_kwargs()`. Return per-request resource settings from `get_request_resource_configs()`. Worker-local state uses `fwd_info.rid_handle`.
 - Use `PagedKVConfig` or `RingKVConfig` for KV storage. Rename `SamplerSpec.enable_repetion_penalty` to `enable_repetition_penalty`.

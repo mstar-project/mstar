@@ -6,10 +6,10 @@ description: "Serve a multimodal model, connect an application, or bring a new m
 M\* serves models that work with text, images, sound, video, and robot actions. You choose a model and a GPU layout when you start the server. Applications send requests over HTTP or through the Python SDK.
 
 <CardGroup cols={2}>
-  <Card title="Run your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and get a text reply.</Card>
-  <Card title="Find a model" icon="table" href="/models">Look up what a model accepts, what it returns, and the GPUs its default config uses.</Card>
-  <Card title="Connect an application" icon="plug" href="/clients">Choose a client and send or stream the output you need.</Card>
-  <Card title="Port a model" icon="code" href="/adding_models">Trace one request through a new model and check its first output.</Card>
+  <Card title="Run your first model" icon="terminal" href="./quickstart.mdx">Start BAGEL on one NVIDIA GPU and get a text reply.</Card>
+  <Card title="Find a model" icon="table" href="./models.mdx">Look up what a model accepts, what it returns, and the GPUs its default config uses.</Card>
+  <Card title="Connect an application" icon="plug" href="./clients.mdx">Choose a client and send or stream the output you need.</Card>
+  <Card title="Port a model" icon="code" href="./adding_models.mdx">Trace one request through a new model and check its first output.</Card>
 </CardGroup>
 
 ## Use a running server {#use-a-running-server}
@@ -23,10 +23,10 @@ client = MStarClient("http://127.0.0.1:8000")
 print(client.chat("Name one planet.").text)
 ```
 
-The same server can [generate an image](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). To start it, follow the [quickstart](/quickstart).
+The same server can [generate an image](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). To start it, follow the [quickstart](./quickstart.mdx).
 
 ## From request to result {#from-request-to-result}
 
-For an image-and-text request, a vision encoder can run on one GPU and the language model on another. M\* calls these components *nodes*. A deployment YAML places the nodes on workers. The conductor follows each request through the graph, and each worker batches the work ready for its GPU. The client can read the reply as it arrives. [Follow a request through the runtime](/architecture).
+For an image-and-text request, a vision encoder can run on one GPU and the language model on another. M\* calls these components *nodes*. A deployment YAML places the nodes on workers. The conductor follows each request through the graph, and each worker batches the work ready for its GPU. The client can read the reply as it arrives. [Follow a request through the runtime](./architecture.mdx).
 
-Already running a server? [Change its placement](/serving), [investigate slow startup](/cold-start), or [inspect its metrics](/metrics).
+Already running a server? [Change its placement](./serving.mdx), [investigate slow startup](./cold-start.mdx), or [inspect its metrics](./metrics.mdx).

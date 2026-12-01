@@ -5,9 +5,11 @@ description: "Enable Prometheus metrics, find the source of latency and read the
 
 Enable metrics to see whether a slowdown begins before admission, inside the workers or during delivery. The endpoint exposes Prometheus text at `/metrics`, including on a server that requires a bearer key for inference.
 
+<a name="enable"></a>
+
 ## Enable metrics {#enable}
 
-Install the `metrics` extra alongside the model’s dependencies and pass `--enable-metrics`. For a [Kokoro](/models/kokoro#serve) deployment:
+Install the `metrics` extra alongside the model’s dependencies and pass `--enable-metrics`. For a [Kokoro](./models/kokoro.mdx#serve) deployment:
 
 ```bash
 uv pip install --torch-backend=auto 'mstar-ai[kokoro,metrics]'
@@ -24,6 +26,8 @@ After `/health` reports ready, send an inference request and run `curl -fsS http
 | Where is latency accumulating? | [Preprocess, admission, engine and delivery](#request-stages). For speech, compare first-audio latency with [output volume](#output). |
 | Is a worker at capacity? | [Conductor queue](#conductor), [pending steps, KV pages and preemptions](#engine-workers). |
 | Are transfers expensive? | [Consumer-side bytes and time](#tensor-transport), broken down by edge and transport. |
+
+<a name="metrics-setup"></a>
 
 ## Prometheus and Grafana {#metrics-setup}
 
@@ -51,9 +55,11 @@ scrape_configs:
 
 The conductor and workers report once a second, so a scrape interval under a second only repeats values. Keep the scrape timeout above two seconds: `mstar-server` waits that long for the bridge before answering `503`.
 
+<a name="example-queries"></a>
+
 ## Example queries {#example-queries}
 
-These aggregate every matching series; add a `model_name` selector to look at one model. A KV cache that two nodes share shows under each node, so read [Engine workers](/metrics#engine-workers) before summing KV gauges over `component`.
+These aggregate every matching series; add a `model_name` selector to look at one model. A KV cache that two nodes share shows under each node, so read [Engine workers](./metrics.mdx#engine-workers) before summing KV gauges over `component`.
 
 ```text
 # Requests per second by outcome
@@ -74,9 +80,13 @@ mstar_kv_pages_used / mstar_kv_pages_total
 mstar_conductor_status_age_seconds > 10
 ```
 
+<a name="where-the-numbers-come-from"></a>
+
 ## Check freshness {#where-the-numbers-come-from}
 
 The API server renders a single registry. Its own values are current at scrape time. The conductor reports every second. Worker updates pass through the conductor and can lag by roughly two seconds in a healthy deployment. If `mstar_conductor_status_age_seconds` rises, those values may be older. A Rust frontend that cannot obtain the registry from its backend can return 503.
+
+<a name="conventions"></a>
 
 ## Conventions {#conventions}
 
@@ -97,9 +107,13 @@ The API server renders a single registry. Its own values are current at scrape t
   - `term`: `prefix`, the term of the config's `routing_weights` other than `load`.
 - A labeled series appears the first time it is used. For a new set of output modalities, `mstar_requests_total` exports all four outcomes at zero from that request on, and the data worker's two families start together, so a later first error shows in `rate()`. `rate()` and `increase()` miss what was counted before the first scrape that saw a series: if a set's first request fails, its error series starts at 1.
 
+<a name="what-is-counted-from-when"></a>
+
 ## Account for warmup and failures {#what-is-counted-from-when}
 
 Request histograms, step counters and transfers begin after warmup. Gauges can reflect resources allocated at worker startup. Read request latency histograms together with success and failure counts, since a successful-request histogram excludes failed calls.
+
+<a name="requests"></a>
 
 ## Requests {#requests}
 
@@ -114,6 +128,8 @@ Histogram. Successful requests, from submission after body read to the result le
 
 `mstar_time_to_first_output_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from submission to the first result chunk of any modality.
+
+<a name="request-stages"></a>
 
 ## Request stages {#request-stages}
 
@@ -131,6 +147,8 @@ Histogram. Successful requests, from conductor dispatch to completion on the con
 `mstar_request_delivery_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from conductor completion to the result leaving the API server. Includes postprocessing and pickup of the last result.
 
+<a name="output"></a>
+
 ## Output {#output}
 
 `mstar_output_chunks_total{model_name, modality}` <br />
@@ -144,6 +162,8 @@ Counter. PCM16 audio duration using each chunk’s sample rate and channel count
 
 `mstar_time_to_first_chunk_seconds{model_name, modality}` <br />
 Histogram. Successful requests, from submission to first chunk for each modality. Select `modality="audio"` for time to first audio.
+
+<a name="data-worker"></a>
 
 ## Preprocessing {#data-worker}
 
@@ -161,12 +181,16 @@ Histogram. Bytes per media file presented to preprocessing, after decoding inlin
 `mstar_data_worker_queue_depth{model_name}` <br />
 Gauge. Submitted requests still waiting for the data worker. Excludes requests already being processed.
 
+<a name="http-refusals"></a>
+
 ## HTTP refusals {#http-refusals}
 
 Exported by the API server, counted by whichever frontend serves the deployment.
 
 `mstar_http_refusals_total{model_name, route, status}` <br />
 Counter. HTTP requests the frontend answered with an error without submitting them to the API server: `401` (missing or wrong API key), `413` (body over `MSTAR_MAX_BODY_MB`), `422` (body that fails validation), `400` (a bad form field or request), `409` (a `request_id` in flight), `404` (unknown route, or a model without the endpoint), `405` (wrong method), and `503` when the Rust frontend's `MSTAR_MAX_CONCURRENT_REQUESTS` cap turns a request away. WebSocket handshakes are not counted. Unless `--python-frontend` is set, the values are the totals `mstar-server` sent with the latest `/metrics` request.
+
+<a name="conductor"></a>
 
 ## Conductor {#conductor}
 
@@ -182,9 +206,11 @@ Counter. Unweighted routing credit on the chosen replica. For `term="prefix"`, e
 `mstar_conductor_status_age_seconds{model_name}` <br />
 Gauge. Time since the latest conductor status message, or since enabling metrics if none has arrived. Read this before relying on worker and conductor gauges.
 
+<a name="engine-workers"></a>
+
 ## Engine workers {#engine-workers}
 
-Workers report per graph node. Replicas sum across workers. TP, SP and CFG groups report once per instance. A physical cache shared by nodes appears under each node. Inspect individual resources before aggregating. [Admission and preemption](/serving#kv-admission)
+Workers report per graph node. Replicas sum across workers. TP, SP and CFG groups report once per instance. A physical cache shared by nodes appears under each node. Inspect individual resources before aggregating. [Admission and preemption](./serving.mdx#kv-admission)
 
 `mstar_kv_pages_used{model_name, component, resource}` <br />
 Gauge. Pages held by requests or the prefix cache. Query by `component` and `resource`. A shared cache can appear under more than one node.
@@ -245,6 +271,8 @@ Gauge. Requests with inputs ready for this node, waiting for room in a batch or 
 
 For a token-weighted prefix hit rate over five minutes, divide `sum(rate(mstar_prefix_cache_hit_tokens_total[5m]))` by `sum(rate(mstar_prefix_cache_query_tokens_total[5m]))`. Use matching selectors for model and component.
 
+<a name="tensor-transport"></a>
+
 ## Tensor transport {#tensor-transport}
 
 The consumer records each edge read. `src` and `dst` are nodes or `api_server`. A tensor already at its destination requires no transfer. Multiple ranks reading the same edge each count their own read.
@@ -257,6 +285,8 @@ Counter. Tensors read over this edge by the consumer.
 
 `mstar_transfer_seconds{model_name, src, dst, transport}` <br />
 Histogram. Consumer-side duration per edge read. The producer’s write or registration is measured separately in request profiles. A GPU consumer may only have enqueued its H2D copy when the timing ends.
+
+<a name="metrics-buckets"></a>
 
 ## Histogram buckets {#metrics-buckets}
 

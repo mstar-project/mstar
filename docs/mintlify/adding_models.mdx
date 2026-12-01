@@ -5,13 +5,17 @@ description: "Take one prompt from a graph sketch to a response served with real
 
 Start with one prompt, one output, and a single GPU. For Orpheus, a speech model, success means hearing the final word of a sentence even when its audio arrives in several chunks.
 
+<a name="what-you-will-create"></a>
+
 ## What you will create {#what-you-will-create}
 
-Create a package under `mstar/model/<name>/`. Keep checkpoint configuration and weights, the model class, and the node submodules together. A [legacy package](/contributing/legacy-resources) can help you understand a checkpoint. Use the [state contract](/contributing/state-contract) for a new port.
+Create a package under `mstar/model/<name>/`. Keep checkpoint configuration and weights, the model class, and the node submodules together. A [legacy package](./contributing/legacy-resources.mdx) can help you understand a checkpoint. Use the [state contract](./contributing/state-contract.mdx) for a new port.
+
+<a name="overview"></a>
 
 ### Overview {#overview}
 
-A request takes a sequence of walks through a graph. A node runs a forward. A partition can make progress independently and exchanges streamed items with other partitions. See the [runtime architecture](/architecture).
+A request takes a sequence of walks through a graph. A node runs a forward. A partition can make progress independently and exchanges streamed items with other partitions. See the [runtime architecture](./architecture.mdx).
 
 ### Before you start {#before-you-start}
 
@@ -29,93 +33,131 @@ Use packages on the state lint’s `PORTED` list as examples. Each declares pers
 
 | If your checkpoint… | Start here |
 | --- | --- |
-| Decodes text from a mixture of text and images | <a id="worked-example-a-vision-language-model-on-the-vlm-scaffold" href="/contributing/worked-examples#worked-example-a-vision-language-model-on-the-vlm-scaffold">Qwen3.5’s vision-language scaffold</a> |
-| Attends to a fixed encoder output while decoding | <a id="worked-example-whisper" href="/contributing/worked-examples#worked-example-whisper">Whisper’s two caches</a> |
-| Denoises an image or video over a known number of steps | <a id="worked-example-an-image-dit-on-the-diffusion-scaffold" href="/contributing/worked-examples#worked-example-an-image-dit-on-the-diffusion-scaffold">FLUX.2’s diffusion scaffold</a> |
-| Streams audio tokens through a second decoder | <a id="worked-example-orpheus" href="/contributing/worked-examples#worked-example-orpheus">Orpheus’s two partitions</a> |
-| Changes paths with the requested output | <a id="worked-example-bagel" href="/contributing/worked-examples#worked-example-bagel">BAGEL’s text and image walks</a> |
+| Decodes text from a mixture of text and images | <a name="worked-example-a-vision-language-model-on-the-vlm-scaffold" id="worked-example-a-vision-language-model-on-the-vlm-scaffold" href="./contributing/worked-examples.mdx#worked-example-a-vision-language-model-on-the-vlm-scaffold">Qwen3.5’s vision-language scaffold</a> |
+| Attends to a fixed encoder output while decoding | <a name="worked-example-whisper" id="worked-example-whisper" href="./contributing/worked-examples.mdx#worked-example-whisper">Whisper’s two caches</a> |
+| Denoises an image or video over a known number of steps | <a name="worked-example-an-image-dit-on-the-diffusion-scaffold" id="worked-example-an-image-dit-on-the-diffusion-scaffold" href="./contributing/worked-examples.mdx#worked-example-an-image-dit-on-the-diffusion-scaffold">FLUX.2’s diffusion scaffold</a> |
+| Streams audio tokens through a second decoder | <a name="worked-example-orpheus" id="worked-example-orpheus" href="./contributing/worked-examples.mdx#worked-example-orpheus">Orpheus’s two partitions</a> |
+| Changes paths with the requested output | <a name="worked-example-bagel" id="worked-example-bagel" href="./contributing/worked-examples.mdx#worked-example-bagel">BAGEL’s text and image walks</a> |
+
+<a name="step-1-register-the-model"></a>
 
 ## Register the model {#step-1-register-the-model}
 
 Register the module and class name in MODEL_REGISTRY, the checkpoint in HF_MODELS and the deployment YAML in DEFAULT_CONFIGS.
 
+<a name="step-2-implement-the-model-class"></a>
+
 ### Implement the Model class {#step-2-implement-the-model-class}
 
 Implement the four abstract model hooks. See the [model hook reference](#model-hooks) for arguments, results and call order.
+
+<a name="per-request-settings"></a>
 
 ### Per request settings {#per-request-settings}
 
 Return resource-specific settings keyed by declaration name. Construct each sampler’s settings from the checkpoint defaults and request overrides.
 
+<a name="step-2a-declare-your-state"></a>
+
 ## Step 2a. Declare state {#step-2a-declare-your-state}
 
-In `declare_state`, name each resource and list all the nodes that share it. Orpheus’s LLM needs a KV cache and a sampler. Its SNAC decoder needs neither. Describe each step’s reads and writes in `declare_step`, then use the bound handles in the forward. [Trace an array from declaration to forward](/contributing/state-contract#example).
+In `declare_state`, name each resource and list all the nodes that share it. Orpheus’s LLM needs a KV cache and a sampler. Its SNAC decoder needs neither. Describe each step’s reads and writes in `declare_step`, then use the bound handles in the forward. [Trace an array from declaration to forward](./contributing/state-contract.mdx#example).
+
+<a name="resource-specs"></a>
 
 ### Resource specs {#resource-specs}
 
-A host-only `Value` stays on the host. A paged array uses its name for the KV pool and the read’s key for attention. The [deployment override table](/contributing/state-contract#resource-notes) lists the resource and YAML keys for each declaration.
+A host-only `Value` stays on the host. A paged array uses its name for the KV pool and the read’s key for attention. The [deployment override table](./contributing/state-contract.mdx#resource-notes) lists the resource and YAML keys for each declaration.
+
+<a name="layouts"></a>
 
 ### Layouts {#layouts}
 
 A label names a logical cache stream. A span counts positions written or read in one step. At intake, describe each label’s prompt spans, decode growth and bounds in the request state layout. The engine uses that layout to size admission and index reusable prefixes.
 
+<a name="cross-request-prefix-reuse"></a>
+
 ### Cross request prefix reuse {#cross-request-prefix-reuse}
 
 For reusable KV, include the checkpoint, adapters and all media that change the prefix in its identity. Only reuse a boundary that every relevant state resource can restore.
+
+<a name="two-samplers-on-one-node"></a>
 
 ### Two samplers on one node {#two-samplers-on-one-node}
 
 Declare one named Sampler per independent draw. Give each a request config and a step under its own name, then call the corresponding handle.
 
+<a name="cross-attention-encoder-decoder-models"></a>
+
 ### Cross attention encoder decoder models {#cross-attention-encoder-decoder-models}
 
-Use separate arrays for decoder self-attention and encoder output. Write the encoder context once at prefill and declare zero growth on decode. [Whisper example](/contributing/worked-examples#worked-example-whisper).
+Use separate arrays for decoder self-attention and encoder output. Write the encoder context once at prefill and declare zero growth on decode. [Whisper example](./contributing/worked-examples.mdx#worked-example-whisper).
+
+<a name="cacheless-attention-encoder-towers"></a>
 
 ### Cacheless attention encoder towers {#cacheless-attention-encoder-towers}
 
 Declare temporary arrays with max_len=0. One segment per image or audio item keeps packed rows from attending to their neighbors.
 
+<a name="cross-attention-between-spans"></a>
+
 ### Cross attention between spans {#cross-attention-between-spans}
 
 Declare a Block read on the key/value array with queries naming the query array. Supply aligned segment lengths for each stream. The number of queries can differ from the number of keys.
+
+<a name="block-causal-attention-within-spans"></a>
 
 ### Block causal attention within spans {#block-causal-attention-within-spans}
 
 For a block-causal read, tokens within a block can attend to each other. Later blocks are masked. Count positions in tokens when declaring the segments.
 
+<a name="key-padding-within-spans"></a>
+
 ### Key padding within spans {#key-padding-within-spans}
 
 For a key-prefix read, declare each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment.
+
+<a name="block-causal-attention-over-a-kv-cache"></a>
 
 ### Block causal attention over a kv cache {#block-causal-attention-over-a-kv-cache}
 
 For persistent block-causal attention, declare the position of each block boundary with the KV span. Query rows can attend to the current block and earlier committed blocks.
 
+<a name="bounded-sink-window-caches"></a>
+
 ### Bounded sink window caches {#bounded-sink-window-caches}
 
 An unbounded stream with a fixed Window read holds a slot for its lifetime. The bounded cache retains the trailing context for the next chunk.
 
+<a name="rolling-compacted-caches"></a>
+
 ### Rolling compacted caches {#rolling-compacted-caches}
 
-The rolling layout compacts a fixed sink plus the trailing window into contiguous storage for the model’s own attention. [Legacy layout reference](/contributing/legacy-resources).
+The rolling layout compacts a fixed sink plus the trailing window into contiguous storage for the model’s own attention. [Legacy layout reference](./contributing/legacy-resources.mdx).
 
-For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). For a port with block-causal masking, key padding, or a compaction step, see the [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs).
+For attention, decide whether the context [persists across steps](./contributing/state-contract.mdx#attention), [exists only within the forward](./contributing/state-contract.mdx#ragged-attention), or [has a bounded lifetime](./contributing/state-contract.mdx#bounded-kv). For a port with block-causal masking, key padding, or a compaction step, see the [legacy layout comparisons](./contributing/legacy-resources.mdx#hand-written-specs).
+
+<a name="per-request-lora-adapters"></a>
 
 ### Per request lora adapters {#per-request-lora-adapters}
 
-Return the supported node weight roots from lora_roots. The deployment allocates slots and names the adapters under resources.lora. [Adapter configuration](/models/lora#configure).
+Return the supported node weight roots from lora_roots. The deployment allocates slots and names the adapters under resources.lora. [Adapter configuration](./models/lora.mdx#configure).
+
+<a name="admission-capacity-a-request-holds-until-it-is-removed"></a>
 
 ### Admission capacity a request holds until it is removed {#admission-capacity-a-request-holds-until-it-is-removed}
 
-A lifetime resource reports demand before a request runs, reserves capacity at admission and releases it on teardown. [Admission hooks](/contributing/state-contract#admission-hooks).
+A lifetime resource reports demand before a request runs, reserves capacity at admission and releases it on teardown. [Admission hooks](./contributing/state-contract.mdx#admission-hooks).
 
-Use the contract reference for [multiple samplers](/contributing/state-contract#sampler), [reusable prefixes](/contributing/state-contract#prefix-cache), [LoRA weights](/contributing/state-contract#lora-pool), and [request admission](/contributing/state-contract#admission-hooks).
+Use the contract reference for [multiple samplers](./contributing/state-contract.mdx#sampler), [reusable prefixes](./contributing/state-contract.mdx#prefix-cache), [LoRA weights](./contributing/state-contract.mdx#lora-pool), and [request admission](./contributing/state-contract.mdx#admission-hooks).
+
+<a name="step-3-declare-the-computation-graph"></a>
 
 ## Connect the graph {#step-3-declare-the-computation-graph}
 
 Write down each node’s inputs, its outputs, and what ends a loop. Orpheus prefills its LLM with a voice and text, decodes audio tokens, and sends overlapping windows to a SNAC decoder. The decoder returns PCM audio. A streaming edge lets it decode one window while the LLM produces the next.
 
-Implement `process_prompt`, `get_graph_walk_graphs`, and `walk_plan` on your model or use a scaffold that supplies them. The conductor follows one plan per partition. [Implement nodes and walks](/contributing/graph-and-nodes).
+Implement `process_prompt`, `get_graph_walk_graphs`, and `walk_plan` on your model or use a scaffold that supplies them. The conductor follows one plan per partition. [Implement nodes and walks](./contributing/graph-and-nodes.mdx).
 
 For example, the last node of an audio walk consumes codec tokens and emits audio. The edge name must match the key returned by its forward.
 
@@ -130,9 +172,13 @@ audio_output = GraphNode(
 )
 ```
 
+<a name="advanced-async-partitions-and-streaming"></a>
+
 ### Advanced async partitions and streaming {#advanced-async-partitions-and-streaming}
 
 A producer and consumer in different partitions can advance independently. Connect them with a streaming edge and choose a chunk policy for the consumer.
+
+<a name="streams-from-the-client"></a>
 
 ### Streams from the client {#streams-from-the-client}
 
@@ -140,41 +186,59 @@ Declare a topology connection with `from_partition=CLIENT`. Intake tensors under
 
 For OpenAI Realtime conversations, declare `turn_tokens = (start_id, end_id)` on the model subclass. These text token IDs open and close a reply. The Rust frontend refuses conversations when the model declares no turn tokens.
 
+<a name="step-4-implement-the-submodules"></a>
+
 ## Implement the submodules {#step-4-implement-the-submodules}
 
-Load each node’s weights in `get_submodule` so a worker only allocates weights for its nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint. Then [batch rows and declare capture shapes](/contributing/batching-and-placement#capture).
+Load each node’s weights in `get_submodule` so a worker only allocates weights for its nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint. Then [batch rows and declare capture shapes](./contributing/batching-and-placement.mdx#capture).
+
+<a name="step-4a-declare-the-step"></a>
 
 ### Declare a step {#step-4a-declare-the-step}
 
 Return a step with the rows, segments, array growth and sampler operations in forward order. The engine admits it, plans its buffers and commits the updates after execution.
 
+<a name="reaching-your-state"></a>
+
 ### Reaching your state {#reaching-your-state}
 
 Implement `bind_state` on layers that use state. Look up handles by declaration name and call them for the current batch in the forward.
+
+<a name="loading-weights"></a>
 
 ### Loading weights {#loading-weights}
 
 Construct a node’s parameters in its target dtype before allocating device storage. Pass the sharding groups from get_submodule through to the layers and weight loader.
 
+<a name="step-5"></a>
+
 ### Batch rows and capture forwards {#step-5}
 
 Implement can_batch and forward_batched together. First verify row order and values eagerly, then return the supported capture shapes from get_accelerator_graph_configs.
+
+<a name="combined-walks"></a>
 
 ### Combined walks {#combined-walks}
 
 A node may return named sets of compatible walks. The worker can then batch rows from those walks together. The declaration and output routing still use each row’s real walk.
 
+<a name="device-loop-back"></a>
+
 ### Device loop back {#device-loop-back}
 
 For a one-token decode loop, declare the signal the sampler holds on device. The next iteration consumes the token from that slot.
+
+<a name="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
 
 ### Piecewise cuda graphs capturing an inner loop {#piecewise-cuda-graphs-capturing-an-inner-loop}
 
 Return one capture config per inner region. With lease_before_step, replay exactly when the region has a lease in engine_inputs.piecewise_leases. The region owns its own declaration, planning and commit. Exclude its resources from the outer declaration when leased. If can_lease refuses a batch, the outer step declares the eager work.
 
+<a name="config-yaml"></a>
+
 ## Configure the deployment {#config-yaml}
 
-Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the deployment to the [model catalog](/models#matrix). The registration test reads the model key from the first column.
+Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the deployment to the [model catalog](./models.mdx#matrix). The registration test reads the model key from the first column.
 
 For a first deployment, follow the [single-GPU Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml). It places both nodes on rank 0.
 
@@ -185,33 +249,49 @@ node_groups:
     ranks: [0]
 ```
 
+<a name="tuning-resources-per-deployment"></a>
+
 ### Tuning resources per deployment {#tuning-resources-per-deployment}
 
-Set capacities under `resources` using the keys in the [override table](/contributing/state-contract#resource-notes). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
+Set capacities under `resources` using the keys in the [override table](./contributing/state-contract.mdx#resource-notes). Once a request works, see [placement and parallelism](./contributing/batching-and-placement.mdx#placement) to split the nodes across GPUs.
+
+<a name="routing-across-data-parallel-replicas"></a>
 
 ### Routing across data parallel replicas {#routing-across-data-parallel-replicas}
 
 A routing mirror estimates the admission cost on each replica, including any reusable prefix. Actual capacity is checked on the chosen worker.
 
+<a name="preprocessing-threads"></a>
+
 ### Preprocessing threads {#preprocessing-threads}
 
 For a model with stateless intake, set `PREPROCESS_PARALLEL = True` on the model class. Set preprocess_workers in the deployment for independent CPU work such as decoding uploads. The pool helps work that releases the GIL. Client-stream openings and appends must be processed in order.
+
+<a name="tensor-parallelism"></a>
 
 ### Tensor parallelism {#tensor-parallelism}
 
 Set tp_size on the node group and name the sharded node in tp_enabled_nodes. The group’s declared ranks determine the process group passed to the layers.
 
+<a name="guidance-cfg-parallelism"></a>
+
 ### Guidance cfg parallelism {#guidance-cfg-parallelism}
 
 Declare eligible nodes in cfg_enabled_nodes. Set cfg_size on their node group and gather the branch results before combining guidance.
+
+<a name="expert-parallelism-moe"></a>
 
 ### Expert parallelism moe {#expert-parallelism-moe}
 
 For a routed MoE, declare eligible nodes and pass the deployment’s moe_parallel argument to the MoE layers. All participants must use the same routing and collective order.
 
+<a name="tuned-kernel-configs"></a>
+
 ### Tuned kernel configs {#tuned-kernel-configs}
 
 Use the existing architecture and geometry tables for measured kernel choices. Keep deployment capacity settings under resources.
+
+<a name="testing"></a>
 
 ## Check the port {#testing}
 
@@ -221,15 +301,19 @@ Add CPU tests for the prompt, walk choice, step declarations, and output edges. 
 python -m pytest -q test/modular/test_model_registration.py test/modular/test_state_lint.py
 ```
 
-Install the model’s dependencies and make the checkpoint available. Start `mstar serve <name> --gpus 0`, wait for `/health`, and send your test prompt through the [native API or SDK](/clients). Compare its result with the reference implementation and record the checkpoint, hardware, and outcome. For Orpheus, the [stream test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) also checks that stitching chunks gives the same audio as decoding the complete sequence.
+Install the model’s dependencies and make the checkpoint available. Start `mstar serve <name> --gpus 0`, wait for `/health`, and send your test prompt through the [native API or SDK](./clients.mdx). Compare its result with the reference implementation and record the checkpoint, hardware, and outcome. For Orpheus, the [stream test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) also checks that stitching chunks gives the same audio as decoding the complete sequence.
 
 ### Lint rules {#lint-rules}
 
 The state lint checks resource boundaries and the ported model list. New models declare state and join PORTED.
 
+<a name="checklist"></a>
+
 ### Checklist {#checklist}
 
 Verify a single row against the checkpoint, two unequal rows against single-row results, and eager execution against captured execution. Exercise the last chunk and request teardown.
+
+<a name="model-hooks"></a>
 
 ## Model hook reference {#model-hooks}
 

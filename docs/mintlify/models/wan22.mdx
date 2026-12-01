@@ -3,11 +3,13 @@ title: "Wan2.2"
 description: "Turn a prompt or first image into a silent MP4."
 ---
 
-Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5) or [MiniMax-H3](/models/minimax-h3).
+Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](./ltx2-5.mdx) or [MiniMax-H3](./minimax-h3.mdx).
 
 ## Install and start {#serve}
 
 The default uses one GPU. `wan22_dp2.yaml` runs two replicas, while `wan22_cfg_parallel_2gpu.yaml` puts guidance branches on separate GPUs.
+
+<a name="run-wan22"></a>
 
 ### `wan22` {#run-wan22}
 
@@ -25,6 +27,8 @@ mstar serve wan22
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
+
+<a name="generate-video"></a>
 
 ### Generate a clip {#generate-video}
 
@@ -76,7 +80,7 @@ with open("clip.mp4", "wb") as file:
 
 `sp_size` must divide the DiT's 24 attention heads.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
