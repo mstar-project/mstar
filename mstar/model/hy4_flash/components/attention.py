@@ -98,7 +98,14 @@ class Hy4Attention(MLAAttention):
         self.compressed_indexer = CompressedIndexer(config) if kind == SPARSE else None
         self.index = None
 
+    def _apply(self, fn, recurse=True):
+        # a dtype or device move (`to_empty` too) builds new parameters, without the loader
+        result = super()._apply(fn, recurse=recurse)
+        self.learnable_sink_param.weight_loader = self._load_sinks
+        return result
+
     def _load_sinks(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
+        """This rank's heads' sinks."""
         start = self.comm_group.rank * self.num_heads
         param.data.copy_(loaded[start:start + self.num_heads].float())
 

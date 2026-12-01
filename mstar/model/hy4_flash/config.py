@@ -112,6 +112,8 @@ class Hy4FlashConfig:
     # 0-based layer id -> per n-gram order, its heads' hash moduli
     engram_head_vocab_sizes: dict[int, tuple[tuple[int, ...], ...]] = field(default_factory=dict)
     engram_pad_id: int = 120002
+    # ids with no n-gram of their own, whose positions the memory adds nothing to: the image and video placeholders
+    engram_skip_ids: tuple[int, ...] = (120120, 120124)
     engram_seed: int = 0
     engram_lookup_table_size: int = 120818
 
@@ -258,6 +260,7 @@ class Hy4FlashConfig:
                 int(k) - 1: tuple(tuple(order) for order in v) for k, v in sizes.items()
             },
             engram_pad_id=text.get("engram_pad_id", 120002),
+            engram_skip_ids=tuple(hf_config[k] for k in ("image_token_id", "video_token_id") if k in hf_config),
             engram_seed=text.get("engram_seed", 0),
             engram_lookup_table_size=text.get("engram_lookup_table_size", 120818),
             max_position_embeddings=text["max_position_embeddings"],

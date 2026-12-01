@@ -23,6 +23,7 @@ from mstar.engine.state import (
     Array,
     ArrayStep,
     Attend,
+    Bidirectional,
     Causal,
     Entry,
     KVEntry,
@@ -35,7 +36,6 @@ from mstar.engine.state import (
     Read,
     Rope,
     TensorType,
-    Window,
     at_last_token,
     state_op,
 )
@@ -153,7 +153,8 @@ def test_a_latent_read_takes_causal_rows():
     def read(**fields):
         return lambda: build_specs([_latent(reads={"attn": Read(op=LatentAttend(HEADS, scale=SCALE), **fields)})])
 
-    _refused("mask must be Causal", read(mask=Window(4)))
+    # a Window runs (test_hy4_flash_state.py); a mask the latent plans don't have doesn't
+    _refused("mask must be Causal, Selected or Window", read(mask=Bidirectional()))
     _refused("walks must be None", read(mask=Causal(), walks={"decode"}))
     _refused("packed=False", read(mask=Causal(), packed=False))
 

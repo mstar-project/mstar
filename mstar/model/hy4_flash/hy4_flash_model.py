@@ -56,7 +56,12 @@ from mstar.model.hy4_flash.config import (
 )
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.submodule_base import NodeSubmodule
-from mstar.model.utils import ByteLevelTextOutput, load_snapshot_tokenizer, resolve_checkpoint
+from mstar.model.utils import (
+    ByteLevelTextOutput,
+    check_kv_pools_fit,
+    load_snapshot_tokenizer,
+    resolve_checkpoint,
+)
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 
 logger = logging.getLogger(__name__)
@@ -89,6 +94,9 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
             self.config.layer_types = self.config.layer_types[:n]
             self.config.mlp_layer_types = self.config.mlp_layer_types[:n]
             self.config.engram_layers = tuple(i for i in self.config.engram_layers if i < n)
+            if not (self.config.sparse_layers and self.config.swa_layers):
+                # each kind's latent array declares its layers, and an array of none is refused
+                raise ValueError(f"num_hidden_layers={n} leaves one attention kind; serve layers of both, 3 or more")
         if "max_seq_len" in kwargs:
             self.config.max_seq_len = int(kwargs["max_seq_len"])
         if "kernels" in kwargs:
@@ -103,8 +111,11 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
         self._tokenizer_mode = kwargs.get("tokenizer_mode", "hf")
         self._tokenizer = None
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
-        self.sampling_defaults = sampling_defaults(
-            generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
+        defaults = sampling_defaults(generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
+        # the checkpoint spells "no top-k" as vLLM does, -1; the sampler's is 0
+        if isinstance(defaults.get("top_k"), int) and defaults["top_k"] < 0:
+            defaults["top_k"] = 0
+        self.sampling_defaults = defaults
 
     def _checkpoint_config(self) -> Hy4FlashConfig:
         """A local checkpoint's config.json geometry, else the published one."""
@@ -168,6 +179,10 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         # each request's Engram history sits beside its latents, so its pool admits every request theirs can
         return {ENGRAM_HIST: {"max_slots_of": KV_SPARSE}} if self.config.engram_layers else {}
+
+    def validate_config_yaml(self, config: dict, config_path: str) -> None:
+        super().validate_config_yaml(config, config_path)
+        check_kv_pools_fit(self, config, config_path, logger)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         label = {"main": KVLabel(growth=(("decode", self.DECODE_LOOP),))}

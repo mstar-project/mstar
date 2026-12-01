@@ -79,6 +79,12 @@ class EngramEmbedding(nn.Module):
         self.weight = nn.Parameter(torch.empty(max(self.local_rows, 1), head_dim), requires_grad=False)
         self.weight.weight_loader = self._load
 
+    def _apply(self, fn, recurse=True):
+        # a dtype or device move (`to_empty` too) builds new parameters, without the loader
+        result = super()._apply(fn, recurse=recurse)
+        self.weight.weight_loader = self._load
+        return result
+
     def process_weights_after_loading(self, device=None) -> None:
         """Fill the offsets, which a model built on the meta device and moved with ``to_empty`` leaves unset."""
         del device
@@ -170,19 +176,26 @@ class EngramLayer(nn.Module):
         rows = self.multi_head_embedding(self.hash(ngrams))
         if self.comm_group.world_size > 1:
             rows = self.comm_group.all_reduce(rows.contiguous())
-        rows = rows.to(dtype)
+        # in the streams' dtype throughout, as the reference runs it: autocast would run the norms in fp32
+        with torch.autocast(streams.device.type, enabled=False):
+            out = self._mix(streams, rows.to(dtype), dtype)
+        return out.masked_fill(~mask[:, None, None], 0.0)
+
+    def _mix(self, streams: torch.Tensor, rows: torch.Tensor, dtype: torch.dtype) -> torch.Tensor:
+        def linear(proj, x):
+            return F.linear(x, proj.weight.to(dtype), proj.bias.to(dtype))
+
         emb = torch.stack([F.rms_norm(rows[:, h], (rows.shape[-1],), norm.weight.to(dtype), eps=None)
                            for h, norm in enumerate(self.lookup_per_head_norms)], dim=1).flatten(1)
         gates = []
         d = (self.hidden_size,)
         for i in range(self.hc_mult):
-            key = F.rms_norm(self.key_projs[i](emb), d, self.norm_key[i].weight.to(dtype), eps=None)
+            key = F.rms_norm(linear(self.key_projs[i], emb), d, self.norm_key[i].weight.to(dtype), eps=None)
             query = F.rms_norm(streams[:, i], d, self.norm_query[i].weight.to(dtype), eps=None)
             gate = (key * query).sum(dim=-1) * self.hidden_size ** -0.5
             gate = gate.abs().clamp_min(1e-6).sqrt() * gate.sign()
             gates.append(gate.sigmoid())
         gates = torch.stack(gates, dim=1).unsqueeze(-1)
-        main = self.unified_pre_gamma.to(dtype) * F.rms_norm(self.value_proj(emb), (self.hidden_size,), eps=None)
+        main = self.unified_pre_gamma.to(dtype) * F.rms_norm(linear(self.value_proj, emb), d, eps=None)
         branch = torch.stack([s.to(dtype) * main for s in self.unified_per_hc_scales], dim=1)
-        out = gates * main.unsqueeze(1) + branch
-        return out.masked_fill(~mask[:, None, None], 0.0)
+        return (gates * main.unsqueeze(1) + branch).to(dtype)

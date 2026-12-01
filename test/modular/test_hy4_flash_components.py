@@ -163,6 +163,7 @@ def test_grouped_topk_picks_the_best_complete_groups_and_its_own(positions):
         want = {j * group + i for j in best for i in range(group)} | set(range(own * group, p + 1))
         picks = [x for x in got[t].tolist() if x >= 0]
         assert len(picks) == len(set(picks)) and set(picks) == want
+        assert got[t, :len(picks)].min() >= 0, "the picks come first, the -1s after them"
         if p < count:
             assert set(picks) == set(range(p + 1))   # below the top-k every earlier position is attended
 
@@ -254,6 +255,33 @@ def test_latent_experts_load_whole_and_sliced_stacks(expert_parallel):
             torch.testing.assert_close(shard.gate_up_proj.data[:, :4], gate_up[:, s])
             torch.testing.assert_close(shard.gate_up_proj.data[:, 4:], gate_up[:, inter + 4 * r:inter + 4 * r + 4])
             torch.testing.assert_close(shard.down_proj.data, down[:, :, s])
+
+
+def test_rank_loaders_survive_a_meta_build():
+    """The engine builds the model on meta, casts it and moves it with ``to_empty``, which makes new parameters: the
+    sinks and the Engram table must keep the loaders that take this rank's slice."""
+    from mstar.distributed.communication import CommGroup
+    from mstar.model.hy4_flash.components.attention import Hy4Attention
+    from mstar.model.hy4_flash.components.engram import EngramEmbedding
+
+    class _Rank1Of2(CommGroup):
+        rank, world_size = 1, 2
+
+        def __init__(self):
+            pass
+
+    cfg = Hy4FlashConfig.reduced()
+    with torch.device("meta"):
+        attn = Hy4Attention(cfg, SWA, 2, _Rank1Of2())
+        table = EngramEmbedding([7, 6], 4, _Rank1Of2())
+    attn = attn.to(torch.bfloat16).to_empty(device="cpu")
+    table = table.to(torch.bfloat16).to_empty(device="cpu")
+    sinks = torch.arange(cfg.swa_num_attention_heads, dtype=torch.float32)
+    attn.learnable_sink_param.weight_loader(attn.learnable_sink_param, sinks)
+    assert attn.learnable_sink_param.tolist() == sinks[2:].tolist(), "rank 1 of 2 holds the last two heads"
+    full = torch.arange(13 * 4, dtype=torch.float32).view(13, 4)
+    table.weight.weight_loader(table.weight, full)
+    assert torch.equal(table.weight[:table.local_rows].float(), full[7:]), "rank 1 of 2 holds rows 7 to 12"
 
 
 def test_declared_state_validates_and_binds():

@@ -16,13 +16,13 @@ model_kwargs:
   max_seq_len: 16384
 resources:
   # MLA latents, 576 dims x bf16 = 1152 B per token per layer: 12 sparse layers (13.8 KB/token) and 30 window layers
-  # (34.6 KB/token), which keep every entry until window retention lands. 8192 x 128-token pages = 1M tokens each,
-  # ~14 GB and ~36 GB per rank.
+  # (34.6 KB/token), which keep every entry until window retention lands. 64 full windows of 128-token pages and
+  # the pool's sink page = 8193 pages, 1M tokens each, ~14 GB and ~36 GB per rank.
   sparse_kv:
-    max_num_pages: 8192
+    max_num_pages: 8193
     page_size: 128
   swa_kv:
-    max_num_pages: 8192
+    max_num_pages: 8193
     page_size: 128
 node_groups:
   - node_names: [LLM]

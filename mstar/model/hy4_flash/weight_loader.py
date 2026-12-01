@@ -34,12 +34,18 @@ FP32_PARAM_SUFFIXES = (
 )
 
 
-def remap(name: str) -> str | None:
-    if name.startswith(_SKIP_PREFIXES):
-        return None
-    if name.startswith("model.") or name.startswith("lm_head."):
+def remapper(num_layers: int):
+    """Checkpoint name -> module name, None for what the text model doesn't hold: the ViT, the drafter, and the
+    layers past ``num_layers`` when serving the first layers of the checkpoint."""
+
+    def remap(name: str) -> str | None:
+        if name.startswith(_SKIP_PREFIXES) or not name.startswith(("model.", "lm_head.")):
+            return None
+        if name.startswith("model.layers.") and int(name.split(".")[2]) >= num_layers:
+            return None
         return name.replace(".multi_head_embedding.embedding.weight", ".multi_head_embedding.weight")
-    return None
+
+    return remap
 
 
 def restore_fp32_params(module: nn.Module) -> None:
@@ -52,6 +58,7 @@ def restore_fp32_params(module: nn.Module) -> None:
 def read_plan(keys, model: nn.Module, tp_rank: int, tp_size: int) -> tuple[set[str], dict[str, TensorSlice]]:
     """The keys to read and the per-rank slices of the stacked experts (by expert, under EP) and the Engram tables
     (by row)."""
+    remap = remapper(len(model.model.layers))
     wanted = {key for key in keys if remap(key) is not None}
     specs: dict[str, TensorSlice] = {}
     if tp_size == 1:
@@ -73,7 +80,7 @@ def read_plan(keys, model: nn.Module, tp_rank: int, tp_size: int) -> tuple[set[s
 
 def load_checkpoint(model: nn.Module, config, source: str, device, tp_group) -> set[str]:
     """Load ``source`` into ``model`` (`Hy4FlashForCausalLM`), refusing a parameter the checkpoint left unset."""
-    from mstar.model.loader import load_hf_weights
+    from mstar.model.loader.base import load_weights_into
     from mstar.model.loader.iterators import iter_safetensors_shards
 
     del config
@@ -85,9 +92,6 @@ def load_checkpoint(model: nn.Module, config, source: str, device, tp_group) -> 
     logger.info("Hy4-flash read plan: %d of %d keys, %d sliced (tp %d/%d)", len(wanted), len(keys), len(specs),
                 tp_rank, tp_size)
     weights = iter_safetensors_shards(source, device=device, keys=wanted, slice_spec=specs.get)
-    loaded = load_hf_weights(model, weights, stacked_params=STACKED_PARAMS, name_remapper=remap)
-    missing = sorted(set(dict(model.named_parameters())) - loaded)
-    if missing:
-        raise RuntimeError(f"{len(missing)} parameters got no checkpoint weight and would serve uninitialized memory, "
-                           f"e.g. {missing[:5]}")
-    return loaded
+    # strict: every key read lands, and every parameter (each shard of a fused one) gets a weight
+    return load_weights_into(model, weights, stacked_params=STACKED_PARAMS,
+                             name_remapper=remapper(len(model.model.layers)), strict=True)

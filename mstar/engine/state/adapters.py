@@ -1137,6 +1137,8 @@ class HoledLatentAttend(PagedLatentAttend):
         if not isinstance(read.mask, Causal):
             raise _no_layout(array, f"reads[{key!r}].mask must be Causal, the one mask a holed array's marks are "
                                     "written for")
+        if read.op.sinks:
+            raise _no_layout(array, f"reads[{key!r}].op declares sinks, which a holed array's read doesn't take")
         super().check(array, key, read)
 
     def for_mask(self, mask: Mask) -> OpBinding:
@@ -1188,6 +1190,13 @@ class WindowLatentAttend(PagedLatentAttend):
     @staticmethod
     def window_key(key: str) -> str:
         return f"{key}.window"
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        super().check(array, key, read)
+        sizes = {other.mask.size for other in array.reads.values() if isinstance(other.mask, Window)}
+        if len(sizes) > 1:
+            raise _no_layout(array, f"reads[{key!r}]: Window reads of sizes {sorted(sizes)}, and a latent array's "
+                                    "window reads share one window resource")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         attend, = super().specs(array, key, read)
@@ -2324,9 +2333,13 @@ class LatentHandle(PagedArrayHandle):
         unknown = sorted(mask_args.keys() - {"q_pe", "selected", "sinks"})
         if unknown:
             raise self._no_layout(f"read arguments {unknown}, which neither LatentAttend nor a mask defines")
-        if ("sinks" in mask_args) != self._sinks[layer]:
-            raise self._refusal(f"a read {'with' if 'sinks' in mask_args else 'without'} sinks on layer {layer}, whose "
+        sinks = mask_args.get("sinks")
+        if (sinks is not None) != self._sinks[layer]:
+            raise self._refusal(f"a read {'with' if sinks is not None else 'without'} sinks on layer {layer}, whose "
                                 f"LatentAttend declares sinks={self._sinks[layer]}")
+        if sinks is not None and (sinks.dtype != torch.float32 or tuple(sinks.shape) != (q.shape[1],)):
+            raise self._refusal(f"sinks of {sinks.dtype} {tuple(sinks.shape)}, and the read takes one fp32 logit per "
+                                f"head on this rank, ({q.shape[1]},)")
         q_pe = mask_args.pop("q_pe", None)
         if (q_pe is None) == bool(self._rope_dim):
             raise self._refusal(f"a read with{'out' if q_pe is None else ''} q_pe, on a latent of rope_dim "

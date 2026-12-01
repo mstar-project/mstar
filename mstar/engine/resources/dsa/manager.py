@@ -182,10 +182,12 @@ def index_topk_grouped(
     picked_pos = torch.where(picked.unsqueeze(-1) >= 0, picked.unsqueeze(-1) * group + offsets, -1).flatten(1)
     own_pos = own.unsqueeze(1) * group + offsets
     own_pos = own_pos.masked_fill(own_pos > positions.unsqueeze(1), -1)
-    selection = torch.full((q.shape[0], count), -1, dtype=torch.int32, device=q.device)
-    selection[:, :picked_pos.shape[1]] = picked_pos.to(torch.int32)
-    selection[:, count - group:] = own_pos.to(torch.int32)
-    return selection
+    selection = torch.full((q.shape[0], count), -1, dtype=torch.int64, device=q.device)
+    selection[:, :picked_pos.shape[1]] = picked_pos
+    selection[:, count - group:] = own_pos
+    # the picks first, the -1s after them
+    order = (selection < 0).to(torch.int8).argsort(dim=1, stable=True)
+    return selection.gather(1, order).to(torch.int32)
 
 
 def window_positions(positions: torch.Tensor, size: int) -> torch.Tensor:
