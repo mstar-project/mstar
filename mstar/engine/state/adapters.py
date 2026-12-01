@@ -1157,12 +1157,20 @@ class SelectedLatentAttend(PagedLatentAttend):
 SELECTED_LATENT_ATTEND = SelectedLatentAttend()
 
 
+def _skip_captured_plans(attn: Any, dsa: Any) -> None:
+    """A DSA resource that takes every captured step (`PagedDSAManager.selects_when_captured`) leaves the MLA
+    resource's plan to eager steps alone, so the MLA resource plans no captured step."""
+    if getattr(dsa, "selects_when_captured", False) and hasattr(attn, "captured_plans"):
+        attn.captured_plans = False
+
+
 class _SelectedRead(_LatentRead):
     """A latent read through a `Selected` mask, which runs the dense plan where the model passes no picks."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float):
         super().__init__(array, attn)
         self._dsa, self._scale = dsa, scale
+        _skip_captured_plans(attn, dsa)
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
@@ -1234,6 +1242,7 @@ class _WindowRead(_LatentRead):
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float, size: int):
         super().__init__(array, attn)
         self._dsa, self._scale, self._size = dsa, scale, size
+        _skip_captured_plans(attn, dsa)
 
     def run(
         self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
@@ -1243,8 +1252,7 @@ class _WindowRead(_LatentRead):
             raise ValueError(f"Array {self._array.name!r}: selected, on a Window read, which picks its own positions")
         if not self._dsa.needs_selection(label):
             return self._dense(q, label, kv_cache_layer, q_pe, sinks)
-        picks = self._dsa.window(self._size, label)
-        return self._dsa.attend(picks, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
+        return self._dsa.attend_window(self._size, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
 
 
 class DsaTopK(OpBinding):

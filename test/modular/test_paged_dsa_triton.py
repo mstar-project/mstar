@@ -1,0 +1,108 @@
+"""The paged DSA resource's Triton decode path against its torch path on the GPU, one resource of each over the same
+pages: a decode of requests on scattered pages, some starting mid-page, at positions inside a run, on a run's last
+slot and short of the first complete run. The key kernels must store the same keys and pooled keys, bit for bit;
+the selection kernel must pick the same positions per row (scores are continuous, so no ties); the attention over
+the picks and over each row's window must match the fp32 gather."""
+
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from mstar.engine.resources.dsa.config import DSAStep, PagedDSAConfig
+from mstar.engine.resources.dsa.paged import PagedDSAManager
+from mstar.engine.resources.kv.plan import SequenceView
+
+pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="Triton kernels")
+
+PAGE, PAGES, GROUP, TOPK, DIM, HEADS, RANK, ROPE = 64, 96, 4, 128, 128, 16, 512, 64
+# (first slot in the first page, position of the decode row): mid-run, a run's last slot, before the first complete
+# run, and long rows
+ROWS = [(0, 37), (8, 139), (16, 2), (4, 1023), (0, 700), (60, 255)]
+
+
+def _managers():
+    dev = torch.device("cuda")
+    config = PagedDSAConfig(kv_cache="kv", topk=TOPK, group=GROUP, num_layers=2, key_dim=DIM, key_dtype="bfloat16")
+    made = [PagedDSAManager(config, page_size=PAGE, num_pages=PAGES, max_len=16 * PAGE, device=dev,
+                            dtype=torch.bfloat16) for _ in range(2)]
+    torch.manual_seed(0)
+    keys, pooled = torch.randn_like(made[0].keys), torch.randn_like(made[0].pooled)
+    perm = torch.randperm(PAGES).tolist()
+    views, at = [], 0
+    for i, (first, pos) in enumerate(ROWS):
+        n = -(-(first + pos + 1) // PAGE)
+        views.append(SequenceView(f"r{i}", "main", perm[at:at + n], length=pos + 1, to_compute=1, start=first))
+        at += n
+    for dsa in made:
+        dsa.keys.copy_(keys)
+        dsa.pooled.copy_(pooled)
+        dsa.plan(DSAStep(), SimpleNamespace(plan_results={"kv": {"main": SimpleNamespace(views=views)}},
+                                            slot_lease=None, is_preplan=False))
+    triton_dsa, torch_dsa = made
+    torch_dsa._kernels = lambda x: False
+    torch_dsa._triton = lambda *args: False
+    assert triton_dsa._plans["main"].per_row
+    return triton_dsa, torch_dsa
+
+
+def _pool(run, first):
+    """A stand-in for the model's pooling, of the run's keys and its first position."""
+    return (run.float().mean(1) + run.float()[:, -1] * 0.5) * (1 + (first[:, None] % 7) / 7)
+
+
+def test_the_key_kernels_store_what_the_torch_path_stores():
+    triton_dsa, torch_dsa = _managers()
+    new = torch.randn(len(ROWS), DIM, device="cuda", dtype=torch.bfloat16)
+    for dsa in (triton_dsa, torch_dsa):
+        dsa.store_keys(1, new, pool=_pool)
+    assert torch.equal(triton_dsa.keys, torch_dsa.keys)
+    assert torch.equal(triton_dsa.pooled, torch_dsa.pooled)
+
+
+@pytest.mark.parametrize("tied", [False, True])
+@pytest.mark.parametrize("one_block", [True, False])
+def test_the_selection_kernel_picks_what_the_sort_picks(tied, one_block, monkeypatch):
+    from mstar.engine.resources.dsa import paged_triton
+
+    if not one_block:
+        # rows longer than a block: the search reads the scores per pass
+        monkeypatch.setattr(paged_triton, "_ONE_BLOCK", 64)
+    triton_dsa, torch_dsa = _managers()
+    if tied:
+        # every pooled key one of three, so most runs tie, and the earlier runs must win the ties
+        for dsa in (triton_dsa, torch_dsa):
+            pooled = dsa.pooled[1].view(-1, DIM)
+            pooled.copy_(pooled[torch.arange(pooled.shape[0], device="cuda") % 3])
+    q = torch.randn(len(ROWS), HEADS, DIM, device="cuda")
+    weights = torch.randn(len(ROWS), HEADS, device="cuda")
+    got = triton_dsa.select(1, q, weights)
+    # the sort's scores in full fp32, as the kernel's (the process default is TF32)
+    was = torch.get_float32_matmul_precision()
+    torch.set_float32_matmul_precision("highest")
+    try:
+        want = torch_dsa.select(1, q, weights)
+    finally:
+        torch.set_float32_matmul_precision(was)
+    assert got.shape == want.shape == (len(ROWS), TOPK) and got.dtype == torch.int32
+    for row in range(len(ROWS)):
+        assert sorted(got[row].tolist()) == sorted(want[row].tolist()), row
+
+
+@pytest.mark.parametrize("window", [0, 256])
+def test_the_paged_attention_matches_the_gather(window):
+    triton_dsa, torch_dsa = _managers()
+    torch.manual_seed(1)
+    latent = torch.randn(PAGES, PAGE, RANK + ROPE, device="cuda", dtype=torch.bfloat16)
+    q_nope = torch.randn(len(ROWS), 32, RANK, device="cuda", dtype=torch.bfloat16)
+    q_pe = torch.randn(len(ROWS), 32, ROPE, device="cuda", dtype=torch.bfloat16)
+    sinks = torch.randn(32, device="cuda")
+    if window:
+        got = triton_dsa.attend_window(window, q_nope, q_pe, latent, 0.06, sinks=sinks)
+        want = torch_dsa.attend_window(window, q_nope, q_pe, latent, 0.06, sinks=sinks)
+    else:
+        selection = torch_dsa.select(1, torch.randn(len(ROWS), HEADS, DIM, device="cuda"),
+                                     torch.randn(len(ROWS), HEADS, device="cuda"))
+        got = triton_dsa.attend(selection, q_nope, q_pe, latent, 0.06, sinks=sinks)
+        want = torch_dsa.attend(selection, q_nope, q_pe, latent, 0.06, sinks=sinks)
+    torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)

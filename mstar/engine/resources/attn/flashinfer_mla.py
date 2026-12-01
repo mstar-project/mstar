@@ -244,6 +244,9 @@ class FlashInferMLAManager(AttentionManager):
         self._cg_plan_states: dict[CGSlotKey, FlashInferMLAWrapper] = {}
         self._preplan_states: dict[str, FlashInferMLAWrapper] = {}
         self._preplanned = False
+        # False where no captured step reads this resource's plan: a Selected or Window read whose DSA resource takes
+        # every captured step (`selects_when_captured`) says so when it binds, and captured steps then plan nothing
+        self.captured_plans = True
         if sm_scale is None:
             raise ValueError(
                 "AttentionConfig.sm_scale must be set for MLA: the kernel scores the absorbed "
@@ -327,6 +330,10 @@ class FlashInferMLAManager(AttentionManager):
         assert plan_outputs is not None, f"expected plan result from {self._kv_cache_name}"
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
         plan_states.clear()
+        if not self.captured_plans and lease is not None and lease.bucket is not None:
+            # a captured step's reads take the DSA resource's path: FlashInfer's plan would go unread
+            self._preplanned = ctx.is_preplan
+            return
         for label, kv_out in plan_outputs.items():
             indptrs = kv_out.cpu_indptrs
             if step.context_only:

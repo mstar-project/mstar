@@ -98,7 +98,7 @@ def _paged(name: str, topk: int, group: int = 1) -> PagedDSAManager:
 
 def _plan(dsa: PagedDSAManager, views: list[SequenceView], lease=None) -> None:
     dsa.plan(DSAStep(), SimpleNamespace(plan_results={dsa.config.kv_cache: {"main": SimpleNamespace(views=views)}},
-                                        slot_lease=lease))
+                                        slot_lease=lease, is_preplan=False))
 
 
 def _dsa(name: str, topk: int, ctx: int, rows: int, group: int = 1) -> PagedDSAManager:
@@ -366,3 +366,27 @@ def test_a_captured_plan_selects_always_over_static_buffers():
     assert seen[0] == seen[1], "a replay reads the buffers the capture recorded"
     _plan(dsa, [SequenceView("a", "main", [1], length=3, to_compute=1)])
     assert not dsa.needs_selection("main"), "an eager step within the count attends every position"
+
+
+def test_a_pre_plan_stages_its_own_slot_and_waits_for_its_step():
+    """A pre-plan of the next captured step stages into its lease's slot while the plans in use stay; that step's
+    own plan takes the staged plans, and a dropped pre-plan stages nothing the step then reads."""
+    dsa = _paged("sparse_kv", 8, 4)
+    bucket = BucketKey(graph_walk="decode", bs=1, num_tokens=1)
+
+    def plan(length, slot, pre):
+        views = [SequenceView("a", "main", [1], length=length, to_compute=1)]
+        return dsa.plan(DSAStep(), SimpleNamespace(plan_results={"sparse_kv": {"main": SimpleNamespace(views=views)}},
+                                                   slot_lease=SimpleNamespace(slot=slot, bucket=bucket),
+                                                   is_preplan=pre))
+
+    plan(2, 0, False)
+    in_flight = dsa._plans["main"]
+    plan(3, 1, True)
+    assert dsa._plans["main"] is in_flight and in_flight.row_position.tolist() == [1]
+    staged = plan(3, 1, False)["main"]
+    assert dsa._plans["main"] is staged and staged.row_position.tolist() == [2]
+    assert staged.row_position.data_ptr() != in_flight.row_position.data_ptr(), "the slots' buffers are apart"
+    plan(4, 0, True)
+    dsa.clear_preplan()
+    assert plan(5, 0, False)["main"].row_position.tolist() == [4]

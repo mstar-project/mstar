@@ -168,19 +168,27 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
                 raise RuntimeError(f"request {rid}: context {end} exceeds the {limit}-token serving window")
         return {"input_ids": inputs[0].input_ids if len(inputs) == 1 else torch.cat([i.input_ids for i in inputs])}
 
-    def _engram_inputs(self, input_ids: torch.Tensor, position_ids: torch.Tensor):
+    def _engram_inputs(self, input_ids: torch.Tensor, position_ids: torch.Tensor, decode: bool):
         """The step's n-gram ids and Engram mask, and the rows' next history, which this step writes."""
         if self.hist is None:
             return None, None
-        n = input_ids.shape[0]
-        index = torch.arange(n, device=input_ids.device)
-        last = at_last_token(self.kv, index)                     # each row's last token
-        starts = torch.cat([last.new_zeros(1), last[:-1] + 1])
-        rows = torch.searchsorted(last, index)
-        offsets = index - starts[rows]
         history = self.hist.read(_HIST).fields["ids"]
-        ngrams = ngram_ids(input_ids, history, rows, offsets, position_ids, self.config.engram_pad_id)
-        self.hist.write(_HIST, ids=next_history(input_ids, history, starts, last - starts + 1))
+        pad = self.config.engram_pad_id
+        if decode:
+            # a token per row: its n-gram is its history's latest ids then itself, and the history shifts it in
+            back = torch.arange(1, history.shape[1] + 1, device=input_ids.device)
+            earlier = history.flip(1).to(input_ids.dtype).masked_fill(position_ids[:, None] < back, pad)
+            ngrams = torch.cat([input_ids[:, None], earlier], dim=1)
+            self.hist.write(_HIST, ids=torch.cat([history[:, 1:], input_ids[:, None].to(history.dtype)], dim=1))
+        else:
+            n = input_ids.shape[0]
+            index = torch.arange(n, device=input_ids.device)
+            last = at_last_token(self.kv, index)                     # each row's last token
+            starts = torch.cat([last.new_zeros(1), last[:-1] + 1])
+            rows = torch.searchsorted(last, index)
+            offsets = index - starts[rows]
+            ngrams = ngram_ids(input_ids, history, rows, offsets, position_ids, pad)
+            self.hist.write(_HIST, ids=next_history(input_ids, history, starts, last - starts + 1))
         # the pad and the image and video placeholders own no n-gram
         mask = input_ids != self.config.engram_pad_id
         for skip in self.config.engram_skip_ids:
@@ -196,7 +204,7 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
         """fp32 logits of each row's last token on a prefill, of every row on a decode."""
         n = input_ids.shape[0]
         position_ids = positions(self.kv)[:n]
-        ngrams, mask = self._engram_inputs(input_ids, position_ids)
+        ngrams, mask = self._engram_inputs(input_ids, position_ids, graph_walk == "decode")
         rows = at_last_token(self.kv, torch.arange(n, device=input_ids.device)) if graph_walk == "prefill" else None
         hidden = self.language_model.model(input_ids, position_ids, ngrams, mask, rows=rows)
         return self.language_model.logits(hidden)
