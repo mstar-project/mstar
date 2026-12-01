@@ -156,7 +156,7 @@ class GptOssForCausalLM(nn.Module):
             output_size=config.vocab_size, bias=False, gather_output=True,
         )
 
-    def finalize(self, experts_backend: str | None, max_tokens: int) -> str:
+    def finalize(self, experts_backend: str | None, *, max_tokens: int) -> str:
         """Lay out every layer's experts for the device's kernel, once the weights are loaded, and tune their kernel
         for their shape (every layer shares it) up to ``max_tokens``, the node's largest step. Returns the backend."""
         backends = {layer.mlp.experts.finalize(experts_backend, max_tokens=max_tokens) for layer in self.model.layers}

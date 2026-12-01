@@ -113,7 +113,7 @@ def test_experts_and_router_match_transformers():
                                          num_experts_per_tok=k))
     router = GptOssRouter(cfg).float()
     router.load_state_dict(router_ref.state_dict())
-    assert ours.finalize(BF16, max_tokens=64) == BF16
+    assert ours.finalize(BF16) == BF16
 
     x = torch.randn(10, H, generator=torch.Generator().manual_seed(3))
     _, scores_ref, ids_ref = router_ref(x)
@@ -185,9 +185,12 @@ def test_a_reply_sent_back_keeps_its_final_message():
     # text that only names the markers is not a reply
     about = "Harmony opens a message with <|channel|>, then the channel's name."
     assert harmony_final(about) == about
-    # a tool call has no final message, and isn't served
+    # a tool call isn't served, before a final message or after one
+    call = "<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{}<|call|>"
     with pytest.raises(ValueError, match="tool call"):
-        harmony_final("<|channel|>commentary to=functions.get_weather <|constrain|>json<|message|>{}<|call|>")
+        harmony_final(call)
+    with pytest.raises(ValueError, match="tool call"):
+        harmony_final(reply.removesuffix("<|return|>") + "<|end|><|start|>assistant" + call)
 
 
 def _array(reads):

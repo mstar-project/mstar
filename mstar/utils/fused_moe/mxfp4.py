@@ -152,7 +152,8 @@ def flashinfer_sm90_experts(
 ) -> torch.Tensor:
     """``(tokens, hidden)``: the routed experts' weighted sum, biases and clamped SwiGLU included.
     ``tune_max_tokens`` sets the token buckets FlashInfer looks its tactics up in, so it is the value they were
-    tuned with (`autotune_flashinfer_sm90`)."""
+    tuned with (`autotune_flashinfer_sm90`). FlashInfer keeps the bucket mapping of the last value it was given
+    process-wide, so every caller in a process passes the same one."""
     w = weights
     return _flashinfer_mxfp4_moe(
         x, topk_weights, topk_ids, w.w13, w.w2, w.s13, w.s2, w.b13, w.b2, w.alpha, w.beta, w.limit, w.hidden_padded,
@@ -164,8 +165,9 @@ def flashinfer_sm90_experts(
 def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.dtype, tune_max_tokens: int) -> None:
     """Run FlashInfer's autotuner over the layer's shapes once, so every later call (every layer of the same shape,
     every capture) takes the tactic it measured fastest for its token bucket rather than the default. Its buckets
-    are the powers of two to 256, then steps of 256 to ``tune_max_tokens``, the largest step the node runs; a larger
-    step takes the largest bucket's tactic. On one gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster
+    are FlashInfer's own up to ``tune_max_tokens``, the largest step the node runs (`get_hybrid_num_tokens_buckets`:
+    to 2048, the powers of two to 256, then steps of 256); a larger step takes the largest bucket's tactic. On one
+    gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster
     from 256 to 2048 tokens; tuning to 2048 takes about 1 minute of its start (3 for the 120b's 128 experts). The
     choice lives in FlashInfer's process-wide tuner cache."""
     from flashinfer.autotuner import autotune

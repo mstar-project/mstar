@@ -25,7 +25,7 @@ logger = logging.getLogger(__name__)
 
 _REASONING_EFFORTS = ("low", "medium", "high")
 _FINAL = "<|channel|>final<|message|>"
-_MESSAGE_ENDS = ("<|return|>", "<|end|>", "<|call|>")
+_MESSAGE_ENDS = ("<|return|>", "<|end|>")
 
 
 def harmony_final(content: str) -> str:
@@ -35,11 +35,11 @@ def harmony_final(content: str) -> str:
     reply, which opens on a channel header, is read so: other text goes to the template as it is."""
     if not content.lstrip().startswith("<|channel|>"):
         return content
+    if "<|call|>" in content:
+        # the template renders a past call from a message's tool_calls, which the chat layer doesn't carry
+        raise ValueError("a past assistant turn makes a tool call (<|call|>); gpt-oss's tool calls aren't served")
     _, found, final = content.rpartition(_FINAL)
     if not found:
-        if "<|call|>" in content:
-            # the template renders a past call from a message's tool_calls, which the chat layer doesn't carry
-            raise ValueError("a past assistant turn ends in a tool call (<|call|>); gpt-oss's tool calls aren't served")
         # cut off while reasoning
         return ""
     for end in _MESSAGE_ENDS:
@@ -174,8 +174,9 @@ class GptOssModel(DeclaredDecoderModel):
         finally:
             torch.set_default_dtype(torch.float32)
         load_weights(model, Path(self._resolve_weights()), device=device)
-        # a serving config that raises the step budget past this runs its larger steps on the largest bucket's tactic
-        backend = model.finalize(self.experts_backend, GptOssLLMSubmodule.MAX_BATCH_TOKENS)
+        # a serving config that raises the step budget past this, or turns chunking off, runs its larger steps on the
+        # largest bucket's tactic
+        backend = model.finalize(self.experts_backend, max_tokens=GptOssLLMSubmodule.MAX_BATCH_TOKENS)
         model.requires_grad_(False).eval()
         logger.info("Loaded %s onto %s; its MXFP4 experts run on %s", self.NAME, device, backend)
         return GptOssLLMSubmodule(model, self.config)

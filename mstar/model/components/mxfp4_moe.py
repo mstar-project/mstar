@@ -54,15 +54,13 @@ class Mxfp4Experts(nn.Module):
         self._max_tokens = 0
 
     @torch.no_grad()
-    def finalize(self, backend: str | None = None, *, max_tokens: int) -> str:
+    def finalize(self, backend: str | None = None, *, max_tokens: int | None = None) -> str:
         """Lay the loaded weights out for ``backend`` (default: ``flashinfer_sm90`` where it applies, else ``bf16``),
         and drop the checkpoint's copies. Once, after loading. ``max_tokens`` is the largest step the node runs: the
-        range FlashInfer's tactics are tuned for (`autotune`) and looked up in. Returns the backend."""
+        range FlashInfer's tactics are tuned for (`autotune`) and looked up in, which ``flashinfer_sm90`` needs.
+        Returns the backend."""
         if self.backend is not None:
             raise RuntimeError(f"experts already finalized for {self.backend!r}")
-        if max_tokens < 1:
-            raise ValueError(f"max_tokens is the node's largest step, got {max_tokens}")
-        self._max_tokens = max_tokens
         device = self.gate_up_proj_blocks.device
         if backend is None:
             backend = FLASHINFER_SM90 if mxfp4.flashinfer_sm90_applies(device) else BF16
@@ -71,6 +69,9 @@ class Mxfp4Experts(nn.Module):
         if backend == FLASHINFER_SM90:
             if not mxfp4.flashinfer_sm90_applies(device):
                 raise ValueError(f"the {FLASHINFER_SM90} experts run on an NVIDIA Hopper GPU, not {device}")
+            if max_tokens is None or max_tokens < 1:
+                raise ValueError(f"the {FLASHINFER_SM90} experts need the node's largest step, got {max_tokens}")
+            self._max_tokens = max_tokens
             # A plain attribute, not buffers, so the engine's cast of the node to its dtype leaves the fp32
             # swiglu tensors FlashInfer requires as they are; the layout is built on the device it runs on.
             self._flashinfer = mxfp4.flashinfer_sm90_layout(
