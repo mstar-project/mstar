@@ -1172,7 +1172,9 @@ class _SelectedRead(_LatentRead):
             return self._dense(q, label, kv_cache_layer, q_pe, sinks)
         if _DEBUG_ASSERTS:
             self._check_distinct(selected)
-        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label, sinks=sinks)
+        # a read without sinks calls the resource as before them
+        extra = {} if sinks is None else {"sinks": sinks}
+        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label, **extra)
 
     def _check_distinct(self, selected: torch.Tensor) -> None:
         picks = selected.sort(dim=1).values

@@ -117,6 +117,7 @@ SNAPSHOT = {
     "LatentAttend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
         ["scale", "KEYWORD_ONLY", None],
+        ["sinks", "KEYWORD_ONLY", 'False'],
     ],
     "LatentEntry": [
         ["rank", "KEYWORD_ONLY", None],
@@ -267,6 +268,7 @@ SNAPSHOT = {
     "TopK": [
         ["count", "POSITIONAL_OR_KEYWORD", None],
         ["heads", "KEYWORD_ONLY", None],
+        ["group", "KEYWORD_ONLY", '1'],
     ],
     "Value": [
         ["name", "POSITIONAL_OR_KEYWORD", None],
