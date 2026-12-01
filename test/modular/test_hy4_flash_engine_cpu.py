@@ -4,7 +4,8 @@ window read's DSA resource, the index's DSA resource, both position resources, t
 a recompute of the whole sequence each token with the engine replaced by explicit attention and the indexer's picks
 ranked one row at a time. A prompt long enough for the window (8) to cut and the indexer (top 16, groups of 4) to
 select in the prefill, prefilled in one step and decoded one token a step, then two requests batched, must give the
-recompute's logits (fp32 tolerance) and tokens."""
+recompute's logits (fp32 tolerance) and tokens. Two gloo ranks loading the same weights through the real loader must
+give the one-rank model's logits."""
 from __future__ import annotations
 
 import contextlib
@@ -63,8 +64,9 @@ def _cfg() -> Hy4FlashConfig:
     return Hy4FlashConfig.reduced(max_seq_len=128)
 
 
-def _model(cfg: Hy4FlashConfig) -> Hy4FlashForCausalLM:
-    """Every parameter randomized, then the loader's finishing step (absorbed MLA, hash multipliers, router)."""
+def _model(cfg: Hy4FlashConfig, raw: bool = False) -> Hy4FlashForCausalLM:
+    """Every parameter randomized, then (unless ``raw``) the loader's finishing step (absorbed MLA, hash multipliers,
+    router)."""
     model = Hy4FlashForCausalLM(cfg)
     for name, p in model.named_parameters():
         if not p.is_floating_point():
@@ -81,8 +83,25 @@ def _model(cfg: Hy4FlashConfig) -> Hy4FlashForCausalLM:
         if layer.engram_layer is not None:
             layer.engram_layer.lookup_table.data = torch.randint(0, 300, (cfg.engram_lookup_table_size,),
                                                                  dtype=torch.int32)
-    process_weights_after_loading(model, torch.device("cpu"))
+    if not raw:
+        process_weights_after_loading(model, torch.device("cpu"))
     return model.eval()
+
+
+def _checkpoint_of(model: Hy4FlashForCausalLM) -> dict[str, torch.Tensor]:
+    """An unprocessed TP1 model's parameters under the checkpoint's names: the gated MLPs' gate and up halves apart,
+    the Engram table under its embedding's name."""
+    out = {}
+    for name, p in model.named_parameters():
+        t = p.detach().clone()
+        if name.endswith(".gate_up_proj.weight"):
+            out[name.replace(".gate_up_proj.", ".gate_proj.")], out[name.replace(".gate_up_proj.", ".up_proj.")] = (
+                t.chunk(2, 0))
+        elif name.endswith(".multi_head_embedding.weight"):
+            out[name.replace(".multi_head_embedding.weight", ".multi_head_embedding.embedding.weight")] = t
+        else:
+            out[name] = t
+    return out
 
 
 def _resources(cfg: Hy4FlashConfig, rids: list[str]):
@@ -242,34 +261,39 @@ def _explicit_attention(cfg: Hy4FlashConfig, n: int):
         mla.rope = saved_mla
 
 
+def _whole_sequence(model: Hy4FlashForCausalLM, cfg: Hy4FlashConfig, seq: list[int]) -> torch.Tensor:
+    """Every position's logits of ``seq`` in one forward, the engine replaced by explicit attention."""
+    n = len(seq)
+    with _explicit_attention(cfg, n) as fake:
+        saved = []
+        for layer in model.model.layers:
+            attn = layer.self_attn
+            saved.append((attn.state, attn.index))
+            attn.state = fake.sparse if attn.kind == "sparse" else fake.swa
+            attn.index = fake.index if attn.compressed_indexer is not None else None
+            if attn.compressed_indexer is not None:
+                attn.compressed_indexer.kv = attn.state
+        try:
+            ids = torch.tensor(seq)
+            pos = torch.arange(n)
+            ngrams = ngram_ids(ids, torch.full((1, 2), cfg.engram_pad_id), torch.zeros_like(ids), pos, pos,
+                               cfg.engram_pad_id)
+            with torch.no_grad():
+                return model(ids, pos, ngrams, ids != cfg.engram_pad_id)
+        finally:
+            for layer, (state, index) in zip(model.model.layers, saved, strict=True):
+                layer.self_attn.state, layer.self_attn.index = state, index
+                if layer.self_attn.compressed_indexer is not None:
+                    layer.self_attn.compressed_indexer.kv = state
+
+
 def _recompute(model: Hy4FlashForCausalLM, cfg: Hy4FlashConfig, prompt: list[int], steps: int
                ) -> list[tuple[int, torch.Tensor]]:
     """Greedy tokens, each with its logits, by recomputing the whole sequence for each one."""
     seq = list(prompt)
     out = []
     for _ in range(steps):
-        n = len(seq)
-        with _explicit_attention(cfg, n) as fake:
-            saved = []
-            for layer in model.model.layers:
-                attn = layer.self_attn
-                saved.append((attn.state, attn.index))
-                attn.state = fake.sparse if attn.kind == "sparse" else fake.swa
-                attn.index = fake.index if attn.compressed_indexer is not None else None
-                if attn.compressed_indexer is not None:
-                    attn.compressed_indexer.kv = attn.state
-            try:
-                ids = torch.tensor(seq)
-                pos = torch.arange(n)
-                ngrams = ngram_ids(ids, torch.full((1, 2), cfg.engram_pad_id), torch.zeros_like(ids), pos, pos,
-                                   cfg.engram_pad_id)
-                with torch.no_grad():
-                    logits = model(ids, pos, ngrams, ids != cfg.engram_pad_id)
-            finally:
-                for layer, (state, index) in zip(model.model.layers, saved, strict=True):
-                    layer.self_attn.state, layer.self_attn.index = state, index
-                    if layer.self_attn.compressed_indexer is not None:
-                        layer.self_attn.compressed_indexer.kv = state
+        logits = _whole_sequence(model, cfg, seq)
         out.append((int(logits[-1].argmax()), logits[-1]))
         seq.append(out[-1][0])
     return out
@@ -315,3 +339,51 @@ def test_a_batch_gives_what_each_request_gives_alone():
     together = _engine(model, cfg, prompts, 8)
     for rid in prompts:
         _same(together[rid], alone[rid])
+
+
+_SEQ = (torch.arange(24) * 13 % 400 + 7).tolist()
+
+
+def _tp_worker(rank: int, world: int, store: str, ckpt: str, out_dir: str) -> None:
+    """One TP rank (experts split by expert): the TP1 checkpoint through the real loader, then ``_SEQ``'s logits."""
+    from datetime import timedelta
+
+    import torch.distributed as dist
+
+    from mstar.distributed.communication import CommGroup
+    from mstar.model.hy4_flash.weight_loader import STACKED_PARAMS, remapper
+    from mstar.model.loader.base import load_weights_into
+
+    dist.init_process_group("gloo", init_method=f"file://{store}", rank=rank, world_size=world,
+                            timeout=timedelta(seconds=120))
+    torch.set_num_threads(1)
+    try:
+        group = CommGroup(rank, rank, list(range(world)))
+        group.device_group = dist.group.WORLD
+        cfg = _cfg()
+        model = Hy4FlashForCausalLM(cfg, comm_group=group)
+        load_weights_into(model, torch.load(ckpt).items(), stacked_params=STACKED_PARAMS,
+                          name_remapper=remapper(cfg.num_hidden_layers), strict=True)
+        process_weights_after_loading(model, torch.device("cpu"))
+        with pytest.MonkeyPatch.context() as patch:
+            flashinfer_testing.install_cpu_rope(patch)
+            torch.save(_whole_sequence(model.eval(), cfg, _SEQ), f"{out_dir}/{rank}.pt")
+    finally:
+        dist.destroy_process_group()
+
+
+def test_tp2_ranks_with_split_experts_give_the_tp1_logits(tmp_path):
+    """Two gloo ranks: heads, sinks, the gate and o_proj split, the sandwich norms reducing the partials, experts
+    split by expert, the shared expert and layer 0's MLP by slice, the Engram tables by row, the vocabulary by
+    slice; every position's logits equal the TP1 model's, past the window and with the indexer selecting."""
+    import torch.multiprocessing as mp
+
+    cfg = _cfg()
+    assert cfg.expert_parallel
+    raw = _model(cfg, raw=True)
+    torch.save(_checkpoint_of(raw), tmp_path / "ckpt.pt")
+    process_weights_after_loading(raw, torch.device("cpu"))
+    want = _whole_sequence(raw, cfg, _SEQ)
+    mp.spawn(_tp_worker, args=(2, str(tmp_path / "store"), str(tmp_path / "ckpt.pt"), str(tmp_path)), nprocs=2)
+    for rank in range(2):
+        torch.testing.assert_close(torch.load(tmp_path / f"{rank}.pt"), want, **TOL)
