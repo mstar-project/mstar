@@ -159,6 +159,60 @@ def test_hyper_connection_matches_its_formula():
     torch.testing.assert_close(head(streams), (pre[..., None] * streams.float()).sum(1).to(torch.bfloat16))
 
 
+class _Block(torch.nn.Module):
+    """A stand-in for a layer's attention, FFN or Engram block."""
+
+    def __init__(self, scale: float):
+        super().__init__()
+        self.scale = scale
+
+    def forward(self, x, *args):
+        return torch.tanh(x.float() * self.scale).to(x.dtype)
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the fused hyper-connection kernels")
+@pytest.mark.parametrize("rows", [3, 40])
+def test_the_fused_reads_wire_the_layers_as_the_torch_reads(rows):
+    """The layer loop and the head with the fused reads (each block's write folded into the read after it, the write
+    before an Engram block on its own, the last write into the head's read) and with the torch reads give the same
+    streams and hidden states. The blocks are stand-ins, the same on both sides."""
+    from mstar.model.hy4_flash.components.language_model import Hy4FlashLanguageModel
+
+    torch.manual_seed(0)
+    cfg = Hy4FlashConfig.reduced()
+    model = Hy4FlashLanguageModel(cfg)
+    for i, layer in enumerate(model.layers):
+        layer.self_attn, layer.mlp = _Block(1 + i / 10), _Block(0.5 + i / 10)
+        if layer.engram_layer is not None:
+            layer.engram_layer = _Block(0.3)
+    model.cuda()
+    for name, p in model.named_parameters():
+        if ".hc_" in f".{name.rsplit('.', 1)[-1]}":
+            p.data = (torch.randn_like(p) * (0.5 if "base" in name else 0.1)).float()
+        else:
+            p.data = (1 + 0.1 * torch.randn_like(p)).to(torch.bfloat16)
+    assert all(layer.fused_hc for layer in model.layers)
+    assert any(layer.engram_layer is not None for layer in model.layers)
+    streams0 = torch.randn(rows, cfg.hc_mult, cfg.hidden_size, device="cuda", dtype=torch.bfloat16)
+    pos = torch.arange(rows, device="cuda")
+    out = []
+    for fused in (True, False):
+        for layer in model.layers:
+            layer.fused_hc = fused
+        was = torch.get_float32_matmul_precision()
+        torch.set_float32_matmul_precision("highest")
+        try:
+            streams, write = streams0, None
+            for layer in model.layers:
+                streams, write = layer(streams, pos, None, None, write)
+            out.append((streams, model.head(streams, write)))
+        finally:
+            torch.set_float32_matmul_precision(was)
+    # a fused write may round once where torch rounds twice
+    for got, want in zip(*out, strict=True):
+        torch.testing.assert_close(got.float(), want.float(), rtol=3e-2, atol=3e-2)
+
+
 @pytest.mark.parametrize("per_row", [False, True], ids=["shared_runs", "each_row_s_runs"])
 @pytest.mark.parametrize("positions", [[3, 15, 16, 17, 40, 63], [0, 1, 2]])
 def test_grouped_topk_picks_the_best_complete_groups_and_its_own(positions, per_row):

@@ -1,5 +1,6 @@
-"""Fused hyper-connection reads (Triton) for models whose residual is ``m`` parallel streams (DeepSeek-V4's mHC family):
-a block's read of the streams and the norm after it in two launches, the previous block's write folded in.
+"""Fused hyper-connection reads (Triton) for models whose residual is ``m`` parallel streams that a block's write adds
+its output to, each with its gain, mixing no streams (Hy4-flash's iHC; an mHC's stream mix is not here): a block's
+read of the streams and the norm after it in two launches, the previous block's write folded in.
 
 A site's read of ``streams (T, m, D)``: ``mix = (flat @ fn.T) * rsqrt(mean(flat ** 2) + rms_eps)`` over the flattened
 streams ``flat (T, m D)`` in fp32, the pre gains ``sigmoid(mix[:m] * scale[0] + base[:m]) + hc_eps`` and, at a block's

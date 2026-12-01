@@ -139,12 +139,16 @@ class Hy4FlashForCausalLM(nn.Module):
         head = self.lm_head
         with torch.autocast(hidden.device.type, enabled=False):
             x = hidden.float()
-            if head.weight.dtype == torch.float32 or head._local_output_start:
-                return head(x.to(head.weight.dtype))
-            if fp32_logits.available(x, head.weight):
-                return head._gather(fp32_logits.fp32_logits(x, head.weight))
+            if head.weight.dtype == torch.float32:
+                return head(x)
+            # this rank's columns of the head's window (`ColumnParallelLinear.output_start`), on one path on every rank
+            start = head._local_output_start
+            w = head.weight[start:]
             # no kernel here (the CPU): the weights widened for the call
-            return head._gather(F.linear(x, head.weight.float()))
+            local = fp32_logits.fp32_logits(x, w) if fp32_logits.available(x, w) else F.linear(x, w.float())
+            if start:
+                local = F.pad(local, (start, 0), value=float("-inf"))
+            return head._gather(local)
 
     def forward(self, input_ids, position_ids, ngrams=None, engram_mask=None, rows=None) -> torch.Tensor:
         return self.logits(self.model(input_ids, position_ids, ngrams, engram_mask, rows))
