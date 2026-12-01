@@ -1539,9 +1539,8 @@ placed exactly as weights are.
   LoRA capture when the twin was not captured. The choice reads only which adapter each
   request named, the same on every rank, and the pool checks it again at plan;
   ``cg_key_info`` and ``declare_step`` still state only the node's own key.
-- **dtype.** The slot weights take the nodes' compute dtype (the serving config's
-  ``autocast_dtype``, e.g. ``float16``). A node that runs outside autocast sets
-  ``LoraSpec.dtype`` to its weights' dtype.
+- **dtype.** The slot weights take the dtype their nodes compute in. A node that keeps
+  its build dtypes without autocast sets ``LoraSpec.dtype`` to its weights' dtype.
 
 A request takes its adapter's slot on its first admit and holds it until it is removed.
 Slot 0 is a zero adapter (rank 0) that base-model rows and capture padding rows address,
