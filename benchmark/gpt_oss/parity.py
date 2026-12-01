@@ -12,8 +12,8 @@ GPU only; nothing here runs in CI. Phases, each writing JSON under ``--out``:
     alone and then all at once, through ``/generate`` at temperature 0 with ``return_token_ids`` and
     ``return_logprobs``. Writes ``run_<tag>.json``.
 ``openai``
-    The same prompts against a running OpenAI-compatible engine at ``--url`` (vLLM, SGLang): the yardstick for how
-    far a bf16 engine lands from the reference.
+    The reference's own prompt ids against a running OpenAI-compatible engine at ``--url`` (vLLM, SGLang), through
+    ``/v1/completions``: the yardstick for how far another engine lands from the reference.
 ``compare``
     vLLM's rule for greedy parity in bf16: equal up to the first differing token, and there the served token is in
     the reference's top-k. Logits: over the steps before the first difference, the served log-prob of each token
@@ -195,33 +195,32 @@ def serve(args) -> None:
     _write(args.out / f"run_{args.tag}.json", {"single": single, "mixed": mixed})
 
 
-def _chat(url: str, model: str, text: str, max_tokens: int) -> dict:
-    """One greedy chat completion from an OpenAI-compatible engine (vLLM, SGLang): its ids, log-probs and text."""
+def _complete(url: str, model: str, prompt_ids: list[int], max_tokens: int) -> dict:
+    """One greedy completion of the reference's own prompt ids from an OpenAI-compatible engine (vLLM, SGLang): its
+    ids, log-probs and text. Token ids, not a chat: an engine's own harmony renderer needn't match the template's."""
     body = {
-        "model": model, "messages": [{"role": "user", "content": text}], "temperature": 0,
-        "max_tokens": max_tokens, "logprobs": True, "return_token_ids": True, "repetition_penalty": 1.0,
-        "skip_special_tokens": False,
+        "model": model, "prompt": prompt_ids, "temperature": 0, "max_tokens": max_tokens, "logprobs": 1,
+        "return_token_ids": True, "repetition_penalty": 1.0, "skip_special_tokens": False,
     }
     req = urllib.request.Request(
-        f"{url}/v1/chat/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
+        f"{url}/v1/completions", data=json.dumps(body).encode(), headers={"Content-Type": "application/json"},
     )
     with urllib.request.urlopen(req, timeout=900) as r:
         choice = json.loads(r.read())["choices"][0]
-    logprobs = [t["logprob"] for t in (choice.get("logprobs") or {}).get("content") or []]
+    logprobs = [float(x) for x in (choice.get("logprobs") or {}).get("token_logprobs") or []]
     ids = choice.get("token_ids") or []
     if choice.get("finish_reason") == "stop" and len(ids) == len(logprobs) + 1:
         logprobs.append(0.0)  # the stop token, which some engines leave out of the log-probs
-    return {"ids": ids, "logprobs": logprobs, "text": choice["message"].get("content") or ""}
+    return {"ids": ids, "logprobs": logprobs, "text": choice.get("text") or ""}
 
 
 def openai(args) -> None:
-    from transformers import AutoTokenizer
-
-    repo = _hf_repo(args.model)
-    prompts = _prompts(AutoTokenizer.from_pretrained(repo))
-    single = {k: _chat(args.url, repo, t, _max_tokens(k, args)) for k, t in prompts.items()}
-    with concurrent.futures.ThreadPoolExecutor(len(prompts)) as pool:
-        futures = {k: pool.submit(_chat, args.url, repo, t, _max_tokens(k, args)) for k, t in prompts.items()}
+    ref = json.loads((args.out / "reference.json").read_text())
+    repo, rows = ref["repo"], ref["rows"]
+    single = {k: _complete(args.url, repo, r["prompt_ids"], _max_tokens(k, args)) for k, r in rows.items()}
+    with concurrent.futures.ThreadPoolExecutor(len(rows)) as pool:
+        futures = {k: pool.submit(_complete, args.url, repo, r["prompt_ids"], _max_tokens(k, args))
+                   for k, r in rows.items()}
         mixed = {k: f.result() for k, f in futures.items()}
     _write(args.out / f"run_{args.tag}.json", {"single": single, "mixed": mixed})
 
