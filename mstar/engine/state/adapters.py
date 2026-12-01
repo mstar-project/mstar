@@ -693,6 +693,7 @@ class PagedAttend(OpBinding):
                 kv_cache=array.name,
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                sm_scale=read.op.scale,
             ),
         )]
 
@@ -722,6 +723,7 @@ class PagedCrossAttend(PagedAttend):
         super().check(array, key, read)
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since CrossAttentionConfig has no walk")
+        _refuse_scale(array, key, read, "CrossAttentionConfig")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         return [CrossAttentionSpec(
@@ -809,6 +811,7 @@ class BoundedAttend(OpBinding):
         if not tiles_head_dim(head_dim):
             raise _no_layout(array, f"entry head_dim {head_dim}, and the bounded kernels tile a power of two of at "
                                     "least 16")
+        _refuse_scale(array, key, read, "the bounded kernels")
 
     def resource(self, array: Array, key: str) -> str:
         return array.name
@@ -818,6 +821,12 @@ class BoundedAttend(OpBinding):
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.reads[key] = run
+
+
+def _refuse_scale(array: Array, key: str, read: Read, runner: str) -> None:
+    if read.op.scale is not None:
+        raise _no_layout(array, f"reads[{key!r}].op.scale is {read.op.scale}, and {runner} attend at the default "
+                                "head_dim ** -0.5")
 
 
 def _bounded_attend(
@@ -878,6 +887,7 @@ class SdpaAttend(WithinStepAttend):
         if read.packed:
             raise _no_layout(array, f"reads[{key!r}] runs SDPA, which can't tell one segment of packed queries from "
                                     "the next, and a read of rows of one length declares packed=False")
+        _refuse_scale(array, key, read, "the SDPA binding")
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """Nothing: SDPA builds no resource to set."""
@@ -2145,6 +2155,7 @@ class WithinStepStorage(Storage):
             queries.plan_label(array)
             config = RaggedAttentionConfig(
                 num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype,
+                sm_scale=read.op.scale,
             )
             spec = queries.spec_class(resource_key=key, nodes=array.nodes, config=config)
             spec = shared.setdefault((queries.spec_class, array.nodes, astuple(config)), spec)
