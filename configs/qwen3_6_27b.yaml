@@ -1,0 +1,19 @@
+model: "qwen3_6_27b"
+max_seq_len: 32768
+# Qwen3.6-27B (dense, the Qwen3.5-27B architecture) on one 141 GB H200: ~54 GB
+# of bf16 weights. This is the setting its parity against transformers ran on;
+# a TP4 layout like qwen3_5_27b_tp4.yaml's has not been run for it.
+node_groups:
+  - node_names: [LLM, vision_encoder]
+    ranks: [0]
+resources:
+  gdn_state:
+    max_slots: 33
+    # state_dtype: bfloat16  # default: the checkpoint's mamba_ssm_dtype (float32)
+
+# The vision regions compile at start-up; this image (64 image tokens) warms
+# the captured block loop and the LLM's vision prefill before the server binds.
+warmup_requests:
+  - text: What is in this image?
+    files: [hf://nvidia/Cosmos3-Edge/assets/example_action_fd_umi_first_frame.png]
+    model_kwargs: {max_output_tokens: 4}

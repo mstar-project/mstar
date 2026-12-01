@@ -16,7 +16,9 @@ node_groups:
 
 resources:
   gdn_state:
-    max_slots: 65
+    # 32 requests in flight: the setting this config's parity and perf ran with
+    # (the TP2 config holds 64)
+    max_slots: 33
   kv_cache:
     max_num_pages: 1024
 

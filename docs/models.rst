@@ -110,7 +110,8 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        attention interleaved with full attention, plus a ViT tower.
    * - ``qwen3_8_27b``, ``qwen3_6_27b``
      - ``Qwen/Qwen3.8-27B``, ``Qwen/Qwen3.6-27B``
-     - Qwen3.8-27B and Qwen3.6-27B on the Qwen3.5 code above (same architecture); each ships a TP4 config.
+     - Qwen3.8-27B and Qwen3.6-27B on the Qwen3.5 code above (same architecture); 3.8 ships a TP4
+       config, 3.6 a one-GPU one.
    * - ``qwen3_5_35b_a3b``, ``qwen3_6_35b_a3b``, ``qwen3_5_122b_a10b``
      - ``Qwen/Qwen3.5-35B-A3B``, ``Qwen/Qwen3.6-35B-A3B``, ``Qwen/Qwen3.5-122B-A10B``
      - The Qwen3.5 MoE checkpoints on the same code: every MLP is 256 routed experts
@@ -934,8 +935,8 @@ refused and the MTP head is skipped. The chat template's new
 ``reasoning_effort`` and ``preserve_thinking`` are not forwarded: every
 request gets the template's defaults (``xhigh`` and preserved), whatever the
 client sends, and a request that sends one is logged as ignoring it.
-Qwen3.6-27B (``qwen3_6_27b``, ``configs/qwen3_6_27b_tp4.yaml``) is the same
-architecture again.
+Qwen3.6-27B (``qwen3_6_27b``, ``configs/qwen3_6_27b.yaml``, one H200) is the
+same architecture again; a TP4 layout like Qwen3.5-27B's has not been run for it.
 
 The MoE checkpoints (``qwen3_5_35b_a3b``, ``qwen3_6_35b_a3b``,
 ``qwen3_5_122b_a10b``) run on the same code: the same hybrid stack, vision
@@ -963,8 +964,9 @@ The configs:
 - ``configs/qwen3_5_122b_a10b_tp2.yaml``: two H200s, half of each expert per
   rank, 65 DeltaNet slots (about 75 MB a rank each) and 1024 KV pages.
 - ``configs/qwen3_5_122b_a10b_tp2_ep.yaml``: the same with 128 whole experts
-  per rank. On two H200s it served 5-28% fewer tokens per second than TP2.
-- ``configs/qwen3_6_27b_tp4.yaml``: Qwen3.5-27B's TP4 layout.
+  per rank and 33 DeltaNet slots. On two H200s it served 5-28% fewer tokens per
+  second than TP2.
+- ``configs/qwen3_6_27b.yaml``: one H200, 33 DeltaNet slots.
 
 The MTP head is skipped, as on the dense models, and the FP8 checkpoints
 (``Qwen/Qwen3.5-*-FP8``) are not served.

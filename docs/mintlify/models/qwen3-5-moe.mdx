@@ -44,7 +44,7 @@ mstar serve qwen3_5_122b_a10b
 
 ### `qwen3_6_27b` {#run-qwen3-6-27b}
 
-Qwen3.6-27B is dense, the Qwen3.5-27B architecture. Text, image, video → text. The default `qwen3_6_27b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+Qwen3.6-27B is dense, the Qwen3.5-27B architecture. Text, image, video → text. The default `qwen3_6_27b.yaml` uses 1 GPU (an H200). The weights use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -102,8 +102,8 @@ print(text.decode())
 |---|---|---|---|
 | `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B, sized for a 141 GB H200: about 70 GB of weights (text and vision), 16 GB of DeltaNet state for its 129 slots and 128 prefix snapshots, and 5 GB of KV. It does not fit an 80 GB GPU as shipped. |
 | `configs/qwen3_5_122b_a10b_tp2.yaml` | 2 | TP2 | The default for the 122B-A10B, sized for two H200s: each rank holds half of each expert (~117 GB of weights a rank), which leaves room for 64 requests in flight (65 DeltaNet slots) and 1024 KV pages. |
-| `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. On two H200s it served 5-28% fewer tokens per second than the TP2 default, so use it to compare, not by default. |
-| `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
+| `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. 32 requests in flight. On two H200s it served 5-28% fewer tokens per second than TP2, so use it to compare, not by default. |
+| `configs/qwen3_6_27b.yaml` | 1 | none | The default for `qwen3_6_27b`: ~54 GB of weights and 33 DeltaNet slots on one H200. A TP4 layout like Qwen3.5-27B's has not been run for it. |
 
 All of them set `max_seq_len: 32768`.
 
@@ -130,9 +130,9 @@ Deployment keys in the YAML:
 |---|---|---|
 | `node_groups[].ep_config.parallel` | `tp` | `ep` gives each rank of the LLM's group whole experts instead of a slice of every expert. `mask_padding` and `log_expert_load_every` are refused for these checkpoints. |
 | `resources.kv_cache.max_num_pages` | 2048 | KV pool size in 128-token pages. |
-| `resources.gdn_state.max_slots` | 256; 129 in the 35B-A3B configs, 65 in the 122B-A10B ones | DeltaNet state slots: the concurrency you serve plus one for the sink. On the 35B-A3B each slot is about 64 MB in fp32. |
+| `resources.gdn_state.max_slots` | 256; 129 in the 35B-A3B configs, 65 and 33 in the 122B-A10B TP2 and EP2 ones, 33 in the 27B one | DeltaNet state slots: the concurrency you serve plus one for the sink. On the 35B-A3B each slot is about 64 MB in fp32. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state memory and traffic at some precision. |
-| `resources.gdn_state.prefix_slots` | 0; 128 in the one-GPU configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
+| `resources.gdn_state.prefix_slots` | 0; 128 in the 35B-A3B configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
 | `prefill_token_buckets` | | The captured prefill ladder per walk. Each bucket adds captures and startup time. |
 
 ## Limits {#limits}
@@ -140,6 +140,6 @@ Deployment keys in the YAML:
 - The MTP head is not loaded, so there is no speculative decoding.
 - The FP8 checkpoints (`Qwen/Qwen3.5-*-FP8`) are not served; use the bf16 ones.
 - The 397B-A17B has no launcher name yet.
-- Prefix caching is off by default when the LLM spans more than one rank, as in the 122B-A10B and 27B configs (`prefix_cache_tp` opts in).
+- Prefix caching is off by default when the LLM spans more than one rank, as in the 122B-A10B configs (`prefix_cache_tp` opts in). The 27B config keeps no prefix snapshots.
 - The 122B-A10B's configs are sized for two H200s; there is no four-GPU config yet.
 - The chat route returns one choice of plain text, with the same refusals as the dense models.
