@@ -3,6 +3,7 @@
 from collections.abc import Mapping
 from typing import TYPE_CHECKING
 
+import numpy as np
 import torch
 
 from mstar.engine.resources.attn.base import (
@@ -11,7 +12,8 @@ from mstar.engine.resources.attn.base import (
     EagerSlotKey,
     captured_page_capacity,
 )
-from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
+from mstar.engine.resources.attn.config import AttentionStep, PromptSinkReqConfig, refuse_context_only
+from mstar.engine.resources.attn.prompt_sink import prompt_behind_window
 from mstar.engine.resources.attn.workspace import Workspace, WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -24,9 +26,10 @@ from mstar.engine.resources.attn.wrappers import (
 from mstar.engine.resources.base import CGSlotKey
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
-from mstar.engine.resources.kv.plan import KVPlanOutputs
+from mstar.engine.resources.kv.plan import KVPlanOutputs, PinnedIndexRing
 from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.resources.step import SlotLease, StepContext
+from mstar.utils.knobs import kv_pinned_indptrs
 from mstar.utils.profiler import PhaseLaps
 
 if TYPE_CHECKING:
@@ -50,6 +53,7 @@ class FlashInferManager(AttentionManager):
         decode_fmha: bool = False,
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
+        prompt_sink: bool = False,
     ):
         self._kv_cache_name = kv_cache
         self._splits = {split.combined_walk: split for split in splits}
@@ -58,6 +62,25 @@ class FlashInferManager(AttentionManager):
         self._dtype = dtype
         # FlashInfer counts preceding positions; M* counts the current token too.
         self._window_left = -1 if sliding_window is None else sliding_window - 1
+        # `AttentionConfig.prompt_sink`: each label also plans a prompt pass over the prompt
+        # behind the window (`prompt_behind_window`), merged with the window's on their
+        # log-sum-exps. rid -> label -> prompt tokens, from the request's config.
+        if prompt_sink and sliding_window is None:
+            raise ValueError("prompt_sink keeps a prompt beside a sliding_window; it needs one")
+        self._prompt_sink = prompt_sink
+        self._window = sliding_window
+        self._prompt_lens: dict[str, dict[str, int]] = {}
+        self._prompt_ring = None
+        if prompt_sink:
+            from flashinfer import merge_state
+
+            self._merge_state = merge_state
+            # A rebuilt row recomputes its replies in one prefill, several queries past
+            # its prompt, which the prompt pass refuses (see `prompt_sink`).
+            self.supports_drop = False
+            # the prompt pass's arrays page-locked, as the KV plan's are under the same knob
+            if kv_pinned_indptrs() and torch.cuda.is_available():
+                self._prompt_ring = PinnedIndexRing()
         # The index of the group of the pool's layers this reads (`PagedKVConfig.groups`): the
         # group of the layers it declares, else the first, the layers no window is kept for.
         groups = kv_config.groups
@@ -79,6 +102,12 @@ class FlashInferManager(AttentionManager):
 
         self._preplan_states: dict[str, AttentionWrapper] = {}
         self._preplanned = False
+
+        # a prompt sink's prompt pass, label to plan state, as the above
+        self._current_prompt_states: dict[str, AttentionWrapper] = {}
+        self._preplan_prompt_states: dict[str, AttentionWrapper] = {}
+        self._eager_prompt_states: dict[EagerSlotKey, AttentionWrapper] = {}
+        self._cg_prompt_states: dict[CGSlotKey, AttentionWrapper] = {}
 
         self._kv_config = kv_config
         check_flashinfer_head_dim(kv_config.head_dim, device)     # at load, not at the first plan
@@ -104,8 +133,28 @@ class FlashInferManager(AttentionManager):
     def depends_on(self):
         return {self._kv_cache_name}
 
+    def ingest_request(self, rid, overrides) -> None:
+        if not self._prompt_sink:
+            return
+        if not isinstance(overrides, PromptSinkReqConfig):
+            # its queries past the window would lose the prompt without a word
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r} keeps each request's prompt, and request "
+                f"{rid!r} came without its length (PromptSinkReqConfig, from AttentionSpec.request_config)"
+            )
+        self._prompt_lens[rid] = dict(overrides.prompt_lens)
+
+    def ingest_capture_row(self, rid) -> None:
+        # a padding row keeps no prompt; its output is dropped
+        return
+
+    def remove_request(self, rid) -> None:
+        self._prompt_lens.pop(rid, None)
+
     def resident_refusal(self) -> str | None:
         if self._window_left >= 0:
+            if self._prompt_sink:
+                return "a sliding window's prompt sink plans its prompt pass on the host"
             return "a sliding window reads pages a resident row no longer holds"
         return None
 
@@ -143,11 +192,21 @@ class FlashInferManager(AttentionManager):
     def fingerprint(self) -> bytes:
         if self._window_left == -1 and self._sm_scale is None:
             return super().fingerprint()
-        # the window and scale shape every later layer's K/V
+        # the window, its prompt sink and the scale shape every later layer's K/V
+        if self._prompt_sink:
+            return fingerprint(type(self).__name__, self._window_left, self._sm_scale, "prompt_sink")
         return fingerprint(type(self).__name__, self._window_left, self._sm_scale)
 
+    def _prompt_pass_rows(self, bucket, num_rows: int, force_prefill: bool) -> int | None:
+        """The rows a captured prompt pass plans in a bucket the window plans ``num_rows``
+        of: twice them on a prefill or mixed wrapper, since the pass plans a prompt row as
+        up to two (`prompt_behind_window`), or None on a decode wrapper, a row a token."""
+        if bucket.bs == bucket.num_tokens and not force_prefill and bucket.graph_walk not in self._splits:
+            return None
+        return 2 * num_rows
+
     def _cg_wrapper(
-        self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool,
+        self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool, prompt_pass: bool = False,
     ) -> AttentionWrapper:
         """The captured-graph wrapper for one (bucket, slot, label).
 
@@ -164,35 +223,44 @@ class FlashInferManager(AttentionManager):
         contributes several rows per request; using ``bucket.bs`` there
         under-allocates the wrapper's fixed buffers and every later plan()
         call overruns them with a "runtime batch size" mismatch.
+
+        ``prompt_pass`` asks for the wrapper of a prompt sink's prompt pass, of the
+        same kind, on workspaces of its own: both are planned for the one step. Its
+        prefill and mixed wrappers hold the rows (and prompt rows) of
+        `_prompt_pass_rows`. (A sliding window turns the fmha decode kernel off.)
         """
         key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label)
-        wrapper = self._cg_plan_states.get(key)
+        states = self._cg_prompt_states if prompt_pass else self._cg_plan_states
+        wrapper = states.get(key)
         if wrapper is not None:
             return wrapper
 
         bucket = lease.bucket
-        workspace = self._workspaces.get(label, lease.slot)
+        space = f"{label}#prompt" if prompt_pass else label
+        workspace = self._workspaces.get(space, lease.slot)
+        decode = bucket.bs == bucket.num_tokens and not force_prefill
+        split = self._splits.get(bucket.graph_walk)
+        rows = (prompt_pass and self._prompt_pass_rows(bucket, num_rows, force_prefill)) or num_rows
         kv_kwargs = {
             **self._wrapper_kv_kwargs,
             "max_num_pages": captured_page_capacity(num_rows, bucket.num_tokens, self._kv_config, self._group),
         }
-        split = self._splits.get(bucket.graph_walk)
         if split is not None:
             # its own workspaces: both wrappers are planned for the one step
-            decode_workspace = self._workspaces.get(f"{label}.split_decode", lease.slot)
+            decode_workspace = self._workspaces.get(f"{space}.split_decode", lease.slot)
             wrapper = FlashInferMixedWrapper(
                 decode_workspace=decode_workspace,
-                prefill_workspace=self._workspaces.get(f"{label}.split_prefill", lease.slot),
-                batch_size=num_rows,
+                prefill_workspace=self._workspaces.get(f"{space}.split_prefill", lease.slot),
+                batch_size=rows,
                 max_total_tokens=bucket.num_tokens,
                 max_prefill_rows=split.max_prefill_rows(
                     self._max_rows_in_combined, num_rows,
-                ),
+                ) * (rows // num_rows),
                 use_tensor_cores=self._decode_tensor_cores,
                 decode_wrapper=self._fmha_wrapper(decode_workspace, num_rows),
                 **kv_kwargs,
             )
-        elif bucket.bs == bucket.num_tokens and not force_prefill:
+        elif decode:
             wrapper = self._fmha_wrapper(workspace, num_rows) or FlashInferDecodeWrapper(
                 workspace_buffer=workspace,
                 batch_size=num_rows,
@@ -203,12 +271,12 @@ class FlashInferManager(AttentionManager):
         else:
             wrapper = FlashInferPrefillWrapper(
                 workspace_buffer=workspace,
-                batch_size=num_rows,
+                batch_size=rows,
                 max_total_tokens=bucket.num_tokens,
                 accelerator_graph=True,
                 **kv_kwargs,
             )
-        self._cg_plan_states[key] = wrapper
+        states[key] = wrapper
         return wrapper
 
     def _fmha_wrapper(self, workspace: Workspace, num_rows: int) -> FmhaDecodeWrapper | None:
@@ -231,18 +299,20 @@ class FlashInferManager(AttentionManager):
         return wrapper if wrapper.has_kernel(config.head_dim, config.num_qo_heads) else None
 
     def _eager_wrapper(
-        self, label: str, is_decode: bool, slot: int
+        self, label: str, is_decode: bool, slot: int, prompt_pass: bool = False,
     ) -> AttentionWrapper:
-        """The persistent eager wrapper for one (label, kind, slot).
+        """The persistent eager wrapper for one (label, kind, slot), or with ``prompt_pass``
+        its prompt sink's prompt pass (see `_cg_wrapper`).
 
         Takes the workspace this slot's captured wrappers already hold: the
         two never run at once, since the pipeline retires step N before the
         host stages N+2 and a slot repeats no sooner than that.
         """
         key = EagerSlotKey(label=label, slot=slot, is_decode=is_decode)
-        wrapper = self._eager_plan_states.get(key)
+        states = self._eager_prompt_states if prompt_pass else self._eager_plan_states
+        wrapper = states.get(key)
         if wrapper is None:
-            workspace = self._workspaces.get(label, slot)
+            workspace = self._workspaces.get(f"{label}#prompt" if prompt_pass else label, slot)
             if is_decode:
                 wrapper = FlashInferDecodeWrapper(
                     workspace_buffer=workspace,
@@ -251,7 +321,7 @@ class FlashInferManager(AttentionManager):
                 )
             else:
                 wrapper = FlashInferPrefillWrapper(workspace_buffer=workspace, **self._wrapper_kv_kwargs)
-            self._eager_plan_states[key] = wrapper
+            states[key] = wrapper
         return wrapper
 
     @property
@@ -287,6 +357,9 @@ class FlashInferManager(AttentionManager):
             # KV plan; nothing left to do but promote them
             self._current_plan_states = self._preplan_states
             self._preplan_states = {}
+            if self._prompt_sink:
+                self._current_prompt_states = self._preplan_prompt_states
+                self._preplan_prompt_states = {}
             self._preplanned = False
             return
 
@@ -298,8 +371,12 @@ class FlashInferManager(AttentionManager):
         # a preplan leases a different cg slot, so its wrappers and workspaces
         # are disjoint from the ones the in-flight forward reads
         plan_states = self._preplan_states if ctx.is_preplan else self._current_plan_states
-
         plan_states.clear()
+        if self._prompt_sink:
+            prompt_states = self._preplan_prompt_states if ctx.is_preplan else self._current_prompt_states
+            prompt_states.clear()
+            if self._prompt_ring is not None:
+                self._prompt_ring.begin_plan()
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
         for label, kv_out in plan_outputs.items():
             indptrs = kv_out.cpu_indptrs
@@ -307,9 +384,8 @@ class FlashInferManager(AttentionManager):
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)
             else:
-                is_decode = not ctx.force_prefill and bool(
-                    indptrs.qo_indptr[-1] == len(indptrs.qo_indptr) - 1
-                )
+                # every row one token: a zero-span row (read-only) needs the prefill kernel
+                is_decode = not ctx.force_prefill and bool((np.diff(indptrs.qo_indptr.numpy()) == 1).all())
                 wrapper = self._eager_wrapper(label, is_decode, ctx.slot)
 
             if ctx.resident is not None and (lease.bucket, self._kv_cache_name) in ctx.resident.lengths_only:
@@ -317,6 +393,18 @@ class FlashInferManager(AttentionManager):
                 laps.lap("schedule")
                 plan_states[label] = wrapper
                 continue
+            if self._prompt_sink:
+                if lease is not None:
+                    prompt_wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill, prompt_pass=True)
+                else:
+                    prompt_wrapper = self._eager_wrapper(label, is_decode, ctx.slot, prompt_pass=True)
+                # read now: the arrays may sit in a ring a later plan rewrites. A captured
+                # prefill or mixed wrapper plans its fixed rows; a decode one a row a token.
+                behind = prompt_behind_window(
+                    indptrs, self._row_prompt_lens(kv_out), self._window, self._group.page_size,
+                    rows=None if lease is None else self._prompt_pass_rows(lease.bucket, num_rows, ctx.force_prefill),
+                    make=None if self._prompt_ring is None else self._prompt_ring.take,
+                )
             kwargs = indptrs.to_kwargs_dict()
             laps.lap("wrapper")
             # TODO: cache the latest plan state
@@ -326,13 +414,37 @@ class FlashInferManager(AttentionManager):
             )
             laps.lap("wrapper_plan")
             plan_states[label] = wrapper
+            if self._prompt_sink:
+                prompt_wrapper.plan(causal=step.causal, dtype=self._dtype, **behind.to_kwargs_dict())
+                laps.lap("prompt_plan")
+                prompt_states[label] = prompt_wrapper
 
         self._preplanned = ctx.is_preplan
+
+    def _row_prompt_lens(self, kv_out) -> np.ndarray:
+        """Each row's prompt length on its label, -1 for a row that keeps none (a padding row)."""
+        rows = kv_out.rows
+        if rows is None:
+            rows = kv_out.views
+        out = np.full(len(rows), -1, dtype=np.int64)
+        for i, (rid, label, *_) in enumerate(rows):
+            prompt = self._prompt_lens.get(rid)
+            if prompt is None:
+                continue
+            if label not in prompt:
+                raise ValueError(
+                    f"request {rid!r} runs label {label!r} of KV {self._kv_cache_name!r}, "
+                    f"whose prompt it didn't lay out (labels {sorted(prompt)})"
+                )
+            out[i] = prompt[label]
+        return out
 
     def clear_preplan(self):
         # rebind rather than clear: a consumed preplan dict is the live one
         self._preplanned = False
         self._preplan_states = {}
+        if self._prompt_sink:
+            self._preplan_prompt_states = {}
 
     ### Submodule-level functionality
     @torch.compiler.disable
@@ -392,7 +504,13 @@ class FlashInferManager(AttentionManager):
                     f"KV {self._kv_cache_name!r} has more than one group, so its attention needs the "
                     "layer it runs: set_layer_idx, or run(layer_idx=)"
                 )
-        o = self._current_plan_states[label].run(q, kv_cache_layer)
+        if self._prompt_sink:
+            # the window and the prompt behind it, merged on their log-sum-exps
+            o, lse = self._current_plan_states[label].run(q, kv_cache_layer, return_lse=True)
+            behind, behind_lse = self._current_prompt_states[label].run(q, kv_cache_layer, return_lse=True)
+            o, _ = self._merge_state(o, lse, behind, behind_lse)
+        else:
+            o = self._current_plan_states[label].run(q, kv_cache_layer)
         if o.dtype != q.dtype:
             o = o.to(q.dtype)
         return o

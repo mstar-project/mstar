@@ -101,7 +101,11 @@ class AttentionManager(AttentionResource):
         kv_config = info.dependency(spec.config.kv_cache).config
         windowed = isinstance(kv_config, PagedKVConfig) and len(kv_config.groups) > 1
         window = spec.config.sliding_window
-        keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+        # a prompt sink reads its whole prompt, so its pool keeps every token
+        keeps_window = (
+            isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+            and not spec.config.prompt_sink
+        )
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
             raise ValueError(
@@ -197,6 +201,7 @@ class AttentionManager(AttentionResource):
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                prompt_sink=spec.config.prompt_sink,
             )
 
         if backend == AttnBackend.FLEX:
