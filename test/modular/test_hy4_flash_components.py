@@ -368,9 +368,9 @@ def test_declared_state_validates_and_binds():
 
 
 def test_prefill_steps_pack_prompts_by_the_token_budget():
-    """The prefill walk carries a token budget, and the submodule reports each row's length: a node that reports none
-    is scheduled with no budget at all (`MicroScheduler`). Under it whole prompts pack up to the budget, and one
-    longer than it runs alone."""
+    """The prefill walk carries a token budget and chunks, and the submodule reports each row's length: a node that
+    reports none is scheduled with no budget at all (`MicroScheduler`). Under it whole prompts pack up to the budget,
+    the one that does not fit is cut to what is left, and a cut keeps its token ids' span."""
     from mstar.model.hy4_flash.components.language_model import Hy4FlashForCausalLM
     from mstar.model.hy4_flash.hy4_flash_model import Hy4FlashModel
     from mstar.model.hy4_flash.submodules import PREFILL_TOKENS, Hy4FlashLLMSubmodule
@@ -378,19 +378,23 @@ def test_prefill_steps_pack_prompts_by_the_token_budget():
     from mstar.worker.batch_builder import fill_token_budget_in_start_order as fill
 
     policy = Hy4FlashModel("", config_variant="reduced").chunking_policy_of()[("LLM", "prefill")]
-    assert policy.max_batch_tokens == PREFILL_TOKENS and not policy.chunkable
+    assert policy.max_batch_tokens == PREFILL_TOKENS and policy.chunkable
     # what `Engine.declares_input_sequence_len` asks
     assert Hy4FlashLLMSubmodule.get_input_sequence_len is not NodeSubmodule.get_input_sequence_len
     cfg = Hy4FlashConfig.reduced()
     sub = Hy4FlashLLMSubmodule(Hy4FlashForCausalLM(cfg), cfg)
-    prompt = {"text_inputs": [torch.zeros(37, dtype=torch.long)]}
+    prompt = {"text_inputs": [torch.arange(37)]}
     assert sub.get_input_sequence_len("prefill", None, prompt).seq_len == 37
     assert sub.get_input_sequence_len("decode", None, {"text_inputs": [torch.zeros(1, dtype=torch.long)]}).seq_len == 1
-    # the default (FIFO) builder's share: whole prompts while they fit, the rest wait
+    whole = sub.prepare_inputs("prefill", None, prompt)
+    cut = sub.split_inputs("prefill", None, whole, 10, 25)
+    assert cut.input_seq_len == 15 and cut.input_ids.tolist() == list(range(10, 25))
+    # the default (FIFO) builder's share: whole prompts while they fit, then the next cut to what is left
     rows = list(range(64))
-    take, waiting = fill(rows, dict.fromkeys(rows, 1500), set(), PREFILL_TOKENS)
-    assert len(take) == PREFILL_TOKENS // 1500 and len(waiting) == 64 - len(take)
-    assert fill([0], {0: PREFILL_TOKENS + 10}, set(), PREFILL_TOKENS)[0] == {0: PREFILL_TOKENS + 10}
+    take, waiting = fill(rows, dict.fromkeys(rows, 1500), set(rows), PREFILL_TOKENS)
+    assert len(take) == PREFILL_TOKENS // 1500 + 1 and sum(take.values()) == PREFILL_TOKENS
+    assert len(waiting) == 64 - len(take)
+    assert fill([0], {0: PREFILL_TOKENS + 10}, {0}, PREFILL_TOKENS)[0] == {0: PREFILL_TOKENS}
 
 
 @pytest.mark.parametrize("cuda_graphs, graph_compile", [(True, True), (False, False)])

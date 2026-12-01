@@ -623,7 +623,7 @@ The 512 routed experts split 64 per rank (``model_kwargs.expert_parallel``, defa
 tables by rows. The indexer's keys live on the sparse pool's pages (the paged DSA resource), and the
 picked and window reads run a Triton sparse MLA kernel. Decode replays a CUDA graph per batch bucket
 (``model_kwargs.cuda_graphs``), each layer's elementwise regions compiled (``graph_compile``); prefill runs
-eager, and prefix caching and chunked prefill are off.
+eager and chunked (65,536 tokens a step by default), and prefix caching is off.
 Sampling defaults to the card's temperature 0.9 and top_p 1.0; ``reasoning_effort`` (``high``, the
 template's default, or ``no_think``) sets the chat template's thinking mode. The weights use the Tencent Hy
 License (Apache-2.0 with extra terms for large model-as-a-service businesses).

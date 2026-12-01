@@ -213,11 +213,13 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
         return dict(prefill=prefill, decode=decode)
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
-        """Prefill packs whole prompts, however many, up to `PREFILL_TOKENS` a step (a longer prompt runs alone): the
-        MoE's per-token scratch and the gathered attention grow with a step's tokens, not its rows. No chunking."""
+        """Prefill packs prompts up to `PREFILL_TOKENS` a step (the MoE's per-token scratch and the gathered attention
+        grow with a step's tokens, not its rows) and cuts the one that does not fit: a chunk continues its request as
+        a prompt after a cached prefix does (its pages, its DSA runs, which pool once complete, its Engram history),
+        and the default ARNode cut serves, Hy4-flash's prefill inputs being its token ids alone."""
         from mstar.model.hy4_flash.submodules import PREFILL_TOKENS
 
-        return {"LLM": (ChunkingPolicy(walks=("prefill",), max_batch_tokens=PREFILL_TOKENS),)}
+        return {"LLM": (ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=PREFILL_TOKENS),)}
 
     def walk_plan(
         self, partition_name: str, input_modalities: list[str], output_modalities: list[str],

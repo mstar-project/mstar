@@ -88,6 +88,6 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 
 - Prefill runs eager.
 - The window pool keeps every entry of a request, not just the last 512, so long contexts cost the full 48 KB of latents per token.
-- Prefix caching and chunked prefill are off; a prompt prefills in one step.
+- Prefix caching is off. Prefill packs prompts up to 65,536 tokens a step and cuts the one that doesn't fit, which finishes in the next steps (chunked prefill); `max_batch_tokens: {LLM: N}` in the serving config sets a smaller budget.
 - Images, video and DFly2 speculative decoding aren't served.
 - The FP8 checkpoint (`tencent/Hy4-flash-FP8`) isn't served yet.
