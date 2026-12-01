@@ -753,8 +753,8 @@ class Engine:
         manager cast it, for every node the deployment places (a prefix-cache
         root names the policies of all of a cache's nodes, local or not); a
         local node missing from it keeps its dtypes and runs without autocast.
-        A resource's dtype is its spec's, else its local nodes' common param
-        dtype."""
+        A resource's dtype is its spec's, else the common dtype of every placed
+        node it serves, on this worker or another."""
         self._device = device
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
@@ -790,15 +790,19 @@ class Engine:
             # This Engine constructs only the local instance, whose consumers
             # validate_deployment checked share one parallel group.
             joint_comm_group = parallel_groups.get_joint_group_for_node(min(relevant_nodes))
-            local_dtypes = {node: precisions[node].compute_dtype for node in relevant_nodes}
+            # Every placed node of the spec, not only this worker's, so its replicas on other
+            # workers resolve the same dtype.
+            node_dtypes = {
+                node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions
+            }
             self._resources[spec.resource_key] = build_resource(
                 spec,
                 EngineResourceInfo(
                     device=device,
                     joint_comm_group=joint_comm_group,
                     transfer_engine_info=transfer_engine_info,
-                    compute_dtype=_common_dtype(local_dtypes.values()),
-                    node_dtypes=local_dtypes,
+                    compute_dtype=_common_dtype(node_dtypes.values()),
+                    node_dtypes=node_dtypes,
                     needs_remote_transfer=(
                         parallel_groups.resource_needs_remote_transfer(
                             spec.nodes, relevant_nodes

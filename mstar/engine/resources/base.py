@@ -65,10 +65,10 @@ class EngineResourceInfo:
     device: torch.device
     joint_comm_group: JointGroups | None = None
     transfer_engine_info: "TransferEngineInfo | None" = None
-    # the dtype this resource's local nodes compute in (``NodePrecision.compute_dtype``:
-    # autocast's, else the params'); None when they disagree or one has none
+    # the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:
+    # autocast's, else the params'), on every worker; None when they disagree or one has none
     compute_dtype: torch.dtype | None = None
-    # each local node's resolved dtype, to name them when there is no common one
+    # each of its nodes' resolved dtype, to name them when there is no common one
     node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
