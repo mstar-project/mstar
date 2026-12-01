@@ -38,6 +38,7 @@ from mstar.api_server.openai.speech_chunking import _cut_evenly, split_sentences
 from mstar.model.multimodal import PromptPart
 from mstar.model.qwen3_asr.constants import ASR_TEXT_TAG
 from mstar.model.registry import qwen_3_5_dense_sizes as QWEN_3_5_DENSE_SIZES
+from mstar.model.registry import qwen_3_5_moe_names as QWEN_3_5_MOE_NAMES
 from mstar.model.whisper.config import WORDS_MARKER
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 
@@ -1791,8 +1792,11 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
 ADAPTER_REGISTRY.update({
     f"qwen3_5_{size}b": Qwen3_5Adapter() for size in QWEN_3_5_DENSE_SIZES
 })
-# Qwen3.8-27B is the Qwen3.5 architecture and chat template family.
+# Qwen3.8-27B, Qwen3.6-27B and the MoE checkpoints are the Qwen3.5 architecture and chat
+# template family.
 ADAPTER_REGISTRY["qwen3_8_27b"] = Qwen3_5Adapter()
+ADAPTER_REGISTRY["qwen3_6_27b"] = Qwen3_5Adapter()
+ADAPTER_REGISTRY.update({name: Qwen3_5Adapter() for name in QWEN_3_5_MOE_NAMES})
 
 
 def get_adapter(model_name: str) -> OpenAIAdapter | None:

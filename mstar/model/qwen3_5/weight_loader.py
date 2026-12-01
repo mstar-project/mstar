@@ -5,6 +5,11 @@ net mixer is ``linear_attn`` (ours: ``self_attn``); vision tensors lose their
 ``model.visual.`` prefix. ``_STACKED_PARAMS`` routes the separate q/k/v, gate/up
 and delta net input projections by shard id into their fused parameters. The two
 towers load separately, as separate nodes. The MTP head (``mtp.*``) is skipped.
+
+A MoE checkpoint stores each layer's routed experts already stacked
+(``mlp.experts.gate_up_proj`` / ``mlp.experts.down_proj``, ``FusedExperts``'
+layout), which load whole and shard by their own loaders; the shared expert's
+gate/up fuse like a dense MLP's.
 """
 from __future__ import annotations
 

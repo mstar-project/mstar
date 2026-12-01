@@ -1,0 +1,126 @@
+---
+title: "Qwen3.5 and Qwen3.6 MoE"
+description: "Serve a Qwen3.5 or Qwen3.6 mixture-of-experts checkpoint and send an image question."
+---
+
+The Qwen3.5 and Qwen3.6 MoE checkpoints return text from text, images or video, on the same code as the dense Qwen3.5 models. Every layer's MLP is 256 routed experts (top-8) plus a gated shared expert. For one GPU, use `qwen3_5_35b_a3b` or `qwen3_6_35b_a3b`. The 122B-A10B shards over four GPUs.
+
+## Install and start {#serve}
+
+The default configs warm the vision path before accepting requests. If you send video, install FFmpeg’s shared libraries so TorchCodec can decode it.
+
+### `qwen3_5_35b_a3b` {#run-qwen3-5-35b-a3b}
+
+Text, image, video → text. The default `qwen3_5_35b_a3b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve qwen3_5_35b_a3b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_6_35b_a3b` {#run-qwen3-6-35b-a3b}
+
+Text, image, video → text. The default `qwen3_6_35b_a3b.yaml` uses 1 GPU. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve qwen3_6_35b_a3b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_5_122b_a10b` {#run-qwen3-5-122b-a10b}
+
+Text, image, video → text. The default `qwen3_5_122b_a10b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve qwen3_5_122b_a10b
+```
+
+[Send the request](#describe-image).
+
+### `qwen3_6_27b` {#run-qwen3-6-27b}
+
+Qwen3.6-27B is dense, the Qwen3.5-27B architecture. Text, image, video → text. The default `qwen3_6_27b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve qwen3_6_27b
+```
+
+[Send the request](#describe-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Ask about an image {#describe-image}
+
+Save an image as `scene.png`. The same request works with each checkpoint above.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+    enable_thinking=False,
+    max_output_tokens=128,
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"enable_thinking":false,"max_output_tokens":128}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B. 67 GB of weights leave about 60 GB of an H200 for KV, state and graphs. |
+| `configs/qwen3_5_122b_a10b_tp4.yaml` | 4 | TP4 | The default for the 122B-A10B: every rank holds a quarter of each expert. |
+| `configs/qwen3_5_122b_a10b_tp4_ep.yaml` | 4 | TP4, experts EP4 | 64 whole experts per rank; attention, the delta net and the shared expert stay TP4. |
+| `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
+
+All of them set `max_seq_len: 32768`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+The request knobs and the deployment keys are the dense Qwen3.5 models' ([Qwen3.5 and Qwen3.8](/models/qwen#options)). One more deployment key applies to the MoE checkpoints:
+
+| Key | Default | Effect |
+|---|---|---|
+| `node_groups[].ep_config.parallel` | `tp` | `ep` gives each rank of the LLM's group whole experts instead of a slice of every expert. `mask_padding` and `log_expert_load_every` are refused for these checkpoints. |
+
+## Limits {#limits}
+
+- The MTP head is not loaded, so there is no speculative decoding.
+- The FP8 checkpoints (`Qwen/Qwen3.5-*-FP8`) are not served; use the bf16 ones.
+- The 397B-A17B has no launcher name yet.
+- Prefix caching is off when the LLM spans more than one rank, as in the TP4 configs.
+- The chat route returns one choice of plain text, with the same refusals as the dense models.

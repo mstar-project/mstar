@@ -108,9 +108,13 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``Qwen/Qwen3.5-4B``
      - Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear
        attention interleaved with full attention, plus a ViT tower.
-   * - ``qwen3_8_27b``
-     - ``Qwen/Qwen3.8-27B``
-     - Qwen3.8-27B on the Qwen3.5 code above (same architecture); ships a TP4 config.
+   * - ``qwen3_8_27b``, ``qwen3_6_27b``
+     - ``Qwen/Qwen3.8-27B``, ``Qwen/Qwen3.6-27B``
+     - Qwen3.8-27B and Qwen3.6-27B on the Qwen3.5 code above (same architecture); each ships a TP4 config.
+   * - ``qwen3_5_35b_a3b``, ``qwen3_6_35b_a3b``, ``qwen3_5_122b_a10b``
+     - ``Qwen/Qwen3.5-35B-A3B``, ``Qwen/Qwen3.6-35B-A3B``, ``Qwen/Qwen3.5-122B-A10B``
+     - The Qwen3.5 MoE checkpoints on the same code: every MLP is 256 routed experts
+       (top-8) plus a gated shared expert. The 35B-A3B on one GPU, the 122B-A10B at TP4.
    * - ``minicpm_o`` *(Beta)*
      - ``openbmb/MiniCPM-o-4_5``
      - Omni-modal chat (text/image/audio in, text and speech out): Qwen3-8B over a navit
@@ -635,8 +639,8 @@ torchvision falls back to PIL's Lanczos with a warning, and its pixels differ sl
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------
 
-Text, image and video chat on the Qwen3.5 dense family (five sizes; MoE
-variants are not supported yet). Served on both ``POST /generate`` and
+Text, image and video chat on the Qwen3.5 dense family (five sizes) and its
+MoE checkpoints (see the end of this section). Served on both ``POST /generate`` and
 ``/v1/chat/completions`` (``image_url`` and ``video_url`` parts). Images and
 videos may be interleaved with text anywhere in the prompt, and prefill follows
 the order they were written::
@@ -930,6 +934,27 @@ refused and the MTP head is skipped. The chat template's new
 ``reasoning_effort`` and ``preserve_thinking`` are not forwarded: every
 request gets the template's defaults (``xhigh`` and preserved), whatever the
 client sends, and a request that sends one is logged as ignoring it.
+Qwen3.6-27B (``qwen3_6_27b``, ``configs/qwen3_6_27b_tp4.yaml``) is the same
+architecture again.
+
+The MoE checkpoints (``qwen3_5_35b_a3b``, ``qwen3_6_35b_a3b``,
+``qwen3_5_122b_a10b``) run on the same code: the same hybrid stack, vision
+tower and state, with every layer's MLP replaced by 256 routed experts (softmax
+top-8, renormalized) plus a shared expert scaled by a sigmoid gate. The
+routed experts run through the fused Triton MoE (``mstar.utils.fused_moe``);
+the checkpoints store them already stacked, in the layout it reads. Under TP
+the routed and shared experts both return partial sums, which the next norm's
+fused all-reduce adds up with the residual, as for a dense MLP. A node group's
+``ep_config: {parallel: ep}`` holds whole experts per rank instead
+(``configs/qwen3_5_122b_a10b_tp4_ep.yaml``); the shared expert stays TP.
+The 35B-A3B (67 GB in bf16) serves on one GPU, the 122B-A10B (~250 GB) at
+TP4::
+
+    mstar serve qwen3_5_35b_a3b --gpus 0
+    mstar serve qwen3_5_122b_a10b --gpus 0,1,2,3
+
+The MTP head is skipped, as on the dense models, and the FP8 checkpoints
+(``Qwen/Qwen3.5-*-FP8``) are not served.
 
 MiniCPM-o 4.5 (``minicpm_o``)
 ------------------------------

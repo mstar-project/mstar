@@ -215,7 +215,7 @@ HF_MODELS: dict[str, dict] = {
     "z_image_turbo": {"model_path_hf": "Tongyi-MAI/Z-Image-Turbo"},
 }
 
-# qwen 3.5 family: dense (MoE TODO)
+# qwen 3.5 family: dense, then MoE
 qwen_3_5_dense_sizes = ("0.8", "2", "4", "9", "27")
 MODEL_REGISTRY.update({
     f"qwen3_5_{size}b": ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5DenseModel") \
@@ -225,9 +225,19 @@ HF_MODELS.update({
     f"qwen3_5_{size}b": {"model_path_hf": f"Qwen/Qwen3.5-{size}B"} \
         for size in qwen_3_5_dense_sizes
 })
-# Qwen3.8-27B is the Qwen3.5 architecture (same config.json geometry)
+# Qwen3.8-27B and Qwen3.6-27B are the Qwen3.5 architecture (same config.json geometry)
 MODEL_REGISTRY["qwen3_8_27b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5DenseModel")
 HF_MODELS["qwen3_8_27b"] = {"model_path_hf": "Qwen/Qwen3.8-27B"}
+MODEL_REGISTRY["qwen3_6_27b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5DenseModel")
+HF_MODELS["qwen3_6_27b"] = {"model_path_hf": "Qwen/Qwen3.6-27B"}
+# The MoE checkpoints (`qwen3_5_moe`); Qwen3.6-35B-A3B has Qwen3.5-35B-A3B's geometry
+MODEL_REGISTRY["qwen3_5_35b_a3b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5MoeModel")
+HF_MODELS["qwen3_5_35b_a3b"] = {"model_path_hf": "Qwen/Qwen3.5-35B-A3B"}
+MODEL_REGISTRY["qwen3_5_122b_a10b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5MoeModel")
+HF_MODELS["qwen3_5_122b_a10b"] = {"model_path_hf": "Qwen/Qwen3.5-122B-A10B"}
+MODEL_REGISTRY["qwen3_6_35b_a3b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5MoeModel")
+HF_MODELS["qwen3_6_35b_a3b"] = {"model_path_hf": "Qwen/Qwen3.6-35B-A3B"}
+qwen_3_5_moe_names = ("qwen3_5_35b_a3b", "qwen3_5_122b_a10b", "qwen3_6_35b_a3b")
 
 
 def model_init_kwargs(name: str) -> dict:

@@ -8,6 +8,10 @@ engine shards the KV cache and recurrent pool to match, so
 net's four projections are each fused into one GEMM, since at decode width they
 are latency-bound. ``num_key_value_heads`` is 4 or 2, so past
 that TP degree the K/V heads replicate (see ``QKVParallelLinear``).
+
+A MoE checkpoint swaps every layer's MLP for routed experts plus a gated shared
+expert (``ParallelSparseMoeBlock``); its experts split over the TP ranks by
+intermediate slice, or whole under the node group's ``ep_config``.
 """
 from __future__ import annotations
 
@@ -28,6 +32,8 @@ from mstar.model.components.distributed import (
 from mstar.model.components.distributed.linear_attn import ParallelGatedDeltaNet
 from mstar.model.components.distributed.mlp import ParallelGatedMLP
 from mstar.model.components.linear_attn import GDNProjLayout
+from mstar.model.components.moe import ParallelSparseMoeBlock, TopKRouter
+from mstar.model.components.moe_parallel import MoeParallelConfig, instantiate_moe_block
 from mstar.model.qwen3_5.components.rope import (
     apply_partial_mrope,
     compute_3d_cos_sin,
@@ -137,18 +143,41 @@ def _norm(config: Qwen3_5Config) -> RMSNorm:
     return RMSNorm(config.hidden_size, eps=config.rms_norm_eps, gemma_mode=True)
 
 
-def _build_mlp(config: Qwen3_5Config, comm_group: CommGroup) -> nn.Module:
-    # fused gate/up; see `weight_loader._STACKED_PARAMS`
-    return ParallelGatedMLP(
+def _build_mlp(
+    config: Qwen3_5Config, comm_group: CommGroup, moe_parallel: MoeParallelConfig | None,
+) -> nn.Module:
+    # fused gate/up (the shared expert's too); see `weight_loader._STACKED_PARAMS`
+    if not config.is_moe:
+        return ParallelGatedMLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.intermediate_size,
+            comm_group=comm_group,
+            activation="silu",
+        )
+    return instantiate_moe_block(
         hidden_size=config.hidden_size,
-        intermediate_size=config.intermediate_size,
+        num_experts=config.num_experts,
+        num_experts_per_tok=config.num_experts_per_tok,
+        moe_intermediate_size=config.moe_intermediate_size,
         comm_group=comm_group,
-        activation="silu",
+        moe_parallel=moe_parallel,
+        # HF's router: softmax in fp32 over bf16 logits, top-k, always renormalized
+        router=TopKRouter(
+            config.hidden_size, config.num_experts, config.num_experts_per_tok,
+            norm_topk_prob=True, fused_softmax_topk=True,
+        ),
+        shared_expert=ParallelGatedMLP(
+            hidden_size=config.hidden_size,
+            intermediate_size=config.shared_expert_intermediate_size,
+            comm_group=comm_group,
+            activation="silu",
+        ),
     )
 
 
 def _build_linear_attn_layer(
     config: Qwen3_5Config, comm_group: CommGroup, layer: int,
+    moe_parallel: MoeParallelConfig | None,
 ) -> DecoderLayer:
     return DecoderLayer(
         self_attn=ParallelGatedDeltaNet(
@@ -164,7 +193,7 @@ def _build_linear_attn_layer(
             comm_group=comm_group,
             layer=layer,
         ),
-        mlp=_build_mlp(config, comm_group),
+        mlp=_build_mlp(config, comm_group, moe_parallel),
         input_layernorm=_norm(config),
         post_attention_layernorm=_norm(config),
     )
@@ -172,6 +201,7 @@ def _build_linear_attn_layer(
 
 def _build_full_attn_layer(
     config: Qwen3_5Config, rope_cache: RopeCache, comm_group: CommGroup, layer: int,
+    moe_parallel: MoeParallelConfig | None,
 ) -> DecoderLayer:
     return DecoderLayer(
         self_attn=Qwen3_5Attention(
@@ -189,7 +219,7 @@ def _build_full_attn_layer(
             comm_group=comm_group,
             layer=layer,
         ),
-        mlp=_build_mlp(config, comm_group),
+        mlp=_build_mlp(config, comm_group, moe_parallel),
         input_layernorm=_norm(config),
         post_attention_layernorm=_norm(config),
     )
@@ -198,6 +228,7 @@ def _build_full_attn_layer(
 class Qwen3_5LanguageModel(nn.Module):
     def __init__(
         self, config: Qwen3_5Config, comm_group: CommGroup | None = None,
+        moe_parallel: MoeParallelConfig | None = None,
     ):
         super().__init__()
         self.config = config
@@ -209,9 +240,9 @@ class Qwen3_5LanguageModel(nn.Module):
         )
         self.rope_cache = RopeCache()
         self.layers = nn.ModuleList(
-            _build_linear_attn_layer(config, comm_group, layer)
+            _build_linear_attn_layer(config, comm_group, layer, moe_parallel)
             if kind == LINEAR_ATTENTION
-            else _build_full_attn_layer(config, self.rope_cache, comm_group, layer)
+            else _build_full_attn_layer(config, self.rope_cache, comm_group, layer, moe_parallel)
             for layer, kind in enumerate(config.layer_types)
         )
         self.register_buffer(
@@ -228,7 +259,12 @@ class Qwen3_5LanguageModel(nn.Module):
             mixer = layer.self_attn
             out = mixer.o_proj if hasattr(mixer, "o_proj") else mixer.out_proj
             out.reduce_results = False
-            layer.mlp.down_proj.reduce_results = False
+            mlp = layer.mlp
+            if isinstance(mlp, ParallelSparseMoeBlock):
+                # routed and shared partial sums, one reduction for both
+                mlp.reduce_results = False
+                mlp = mlp.shared_expert
+            mlp.down_proj.reduce_results = False
 
     def build_cos_sin(
         self, position_ids_3d: torch.Tensor, dtype: torch.dtype,
@@ -257,10 +293,11 @@ class Qwen3_5LanguageModel(nn.Module):
 class Qwen3_5ForCausalLM(nn.Module):
     def __init__(
         self, config: Qwen3_5Config, comm_group: CommGroup | None = None,
+        moe_parallel: MoeParallelConfig | None = None,
     ):
         super().__init__()
         self.config = config
-        self.model = Qwen3_5LanguageModel(config, comm_group)
+        self.model = Qwen3_5LanguageModel(config, comm_group, moe_parallel)
         # Gathers the vocab so the sampler is TP-oblivious. Its `[vocab/tp,
         # hidden]` shard matches the embedding's, so the tie works per rank.
         self.lm_head = ColumnParallelLinear(

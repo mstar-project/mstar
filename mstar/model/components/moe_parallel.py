@@ -67,10 +67,12 @@ def instantiate_moe_block(
     router: nn.Module | None = None,
     comm_group: CommGroup | None = None,
     moe_parallel: MoeParallelConfig | None = None,
+    shared_expert: nn.Module | None = None,
 ) -> ParallelSparseMoeBlock:
     """The routed-expert block ``moe_parallel`` asks for; TP when None.
 
-    ``comm_group`` is the node's TP group; EP picks its group from it.
+    ``comm_group`` is the node's TP group; EP picks its group from it. A
+    ``shared_expert`` stays TP-sharded on ``comm_group`` either way.
     """
     moe_parallel = moe_parallel or MoeParallelConfig()
     ep = moe_parallel.parallel == "ep"
@@ -83,6 +85,7 @@ def instantiate_moe_block(
         norm_topk_prob=norm_topk_prob,
         router=router,
         comm_group=group,
+        shared_expert=shared_expert,
         expert_parallel=ep,
         # Counts are identical on every rank, so only rank 0 keeps them.
         track_expert_load=(

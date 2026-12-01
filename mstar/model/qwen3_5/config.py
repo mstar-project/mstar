@@ -38,7 +38,6 @@ Qwen3_5VisionConfig = QwenVisionConfig
 class Qwen3_5Config:
     num_hidden_layers: int
     hidden_size: int
-    intermediate_size: int
     # per layer, LINEAR_ATTENTION or FULL_ATTENTION
     layer_types: list[str]
 
@@ -58,6 +57,14 @@ class Qwen3_5Config:
     rms_norm_eps: float
     max_position_embeddings: int
 
+    # the dense MLP's; a MoE checkpoint (`qwen3_5_moe`) has none
+    intermediate_size: int = 0
+    # MoE checkpoints: every layer's MLP is `num_experts` routed experts (softmax top-k,
+    # renormalized) plus one shared expert behind a sigmoid gate. 0 experts is the dense model.
+    num_experts: int = 0
+    num_experts_per_tok: int = 0
+    moe_intermediate_size: int = 0
+    shared_expert_intermediate_size: int = 0
     attn_output_gate: bool = False
     tie_word_embeddings: bool = False
     eos_token_id: int | list[int] | None = None
@@ -107,6 +114,10 @@ class Qwen3_5Config:
         ``extra_stop_token_ids``; without it every reply runs to the budget.
         """
         return self.eos_token_ids | frozenset(self.extra_stop_token_ids)
+
+    @property
+    def is_moe(self) -> bool:
+        return self.num_experts > 0
 
     @property
     def linear_layer_indices(self) -> list[int]:
