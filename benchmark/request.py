@@ -948,7 +948,10 @@ def _record_vllm_omni_chunk(chunk: dict, metrics: "RequestMetrics") -> None:
     chunk_modality = chunk.get("modality")
     for choice in chunk.get("choices", []):
         delta = choice.get("delta") or {}
-        content = delta.get("content")
+        # a reasoning model's thinking streams in its own field (vLLM's `reasoning`, older servers'
+        # `reasoning_content`), and its tokens are output as much as the answer's: without them the
+        # first token is timed at the answer and a reply cut off while thinking counts none
+        content = delta.get("content") or delta.get("reasoning") or delta.get("reasoning_content")
         audio_obj = delta.get("audio") if isinstance(delta.get("audio"), dict) else None
         audio_b64_field = audio_obj.get("data") if audio_obj else None
 
