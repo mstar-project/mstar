@@ -2,10 +2,10 @@
 weights in their checkpoint dtype instead of a widened fp32 copy of them, so a decode step reads half the bytes.
 
 Each fp32 activation splits into three bf16 terms, each the rounding of what the ones before leave, which sum to it
-within ``2**-24`` of its magnitude. A bf16 weight times a bf16 term is exact in the tensor cores' fp32 accumulator,
-so the three products sum to the fp32 head's product, and the sums run in fp32, in another order than a cuBLAS
-SGEMM's. The weights are the GEMM's wide side (``w @ x.T``), so a decode's few rows fill the tile's narrow side, and
-a program covers up to ``_MAX_BT`` rows, so a decode bucket reads each weight once.
+within ``2**-24`` of its magnitude. A bf16 weight times a bf16 term is exact, so the three products sum to the fp32
+head's product; the sums run in fp32 (a chunk of the width's in the tensor cores, the chunks' rounded to nearest),
+in another order than a cuBLAS SGEMM's. The weights are the GEMM's wide side (``w @ x.T``), so a decode's few rows
+fill the tile's narrow side, and a program covers up to ``_MAX_BT`` rows, so a decode bucket reads each weight once.
 """
 
 from __future__ import annotations
@@ -18,7 +18,8 @@ try:
 except ImportError:  # pragma: no cover -- no Triton: the caller widens the weights
     triton = None
 
-_BV, _BD, _MAX_BT, _WARPS, _STAGES = 128, 64, 64, 4, 4
+# the fastest of BV 64/128/256, 4/8 warps and 3/4 stages on an H200 at Hy4-flash's head (TP1 and TP2, 1 to 64 rows)
+_BV, _BD, _MAX_BT, _WARPS, _STAGES = 256, 64, 64, 8, 3
 
 
 def available(x: torch.Tensor, weight: torch.Tensor) -> bool:
@@ -47,10 +48,11 @@ if triton is not None:
             rest = x - hi.to(tl.float32)
             mid = rest.to(tl.bfloat16)
             lo = (rest - mid.to(tl.float32)).to(tl.bfloat16)
-            # the small terms first
-            acc = tl.dot(w, lo, acc)
-            acc = tl.dot(w, mid, acc)
-            acc = tl.dot(w, hi, acc)
+            # the chunk's sum, the small terms first, in its own accumulator: the tensor cores' adds truncate, so
+            # they see a chunk's magnitude, and the running sum rounds to nearest
+            part = tl.dot(w, lo)
+            part = tl.dot(w, mid, part)
+            acc += tl.dot(w, hi, part)
         tl.store(out_ptr + t[None, :].to(tl.int64) * s_o + v[:, None], acc, mask=(v < V)[:, None] & (t < T)[None, :])
 
 
