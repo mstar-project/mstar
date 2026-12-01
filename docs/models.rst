@@ -89,6 +89,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - GLM-5.2 (753B/40B): MLA + DSA MoE causal LM, fp8 block-scale weights, TP8.
        ``model_kwargs.kernels`` is ``auto`` (the tuned kernels) or ``reference``, the numerics
        anchor, served eager. ``configs/glm52_tp8_mtp.yaml`` drafts with MTP k=3 (greedy only).
+   * - ``hy4_flash`` *(Experimental)*
+     - ``tencent/Hy4-flash``
+     - Tencent Hy4-flash (220B/12B): gated MLA with sinks, 1:3 sparse (compressed indexer) to
+       512-token window layers, iHC residuals, LatentMoE, Engram n-gram memory. bf16, TP8,
+       text only; eager.
    * - ``orpheus``
      - ``canopylabs/orpheus-3b-0.1-ft``
      - TTS: Llama 3.2 3B LLM emitting audio tokens + SNAC 24 kHz decoder.
@@ -602,6 +607,24 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
   so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
   ``max_tokens`` past the room the prompt leaves is refused too.
+
+Hy4-flash (``hy4_flash``)
+-------------------------
+
+Text chat on Tencent's Hy4-flash, bf16 on eight 141 GB GPUs (``configs/hy4_flash_tp8.yaml``)::
+
+    mstar serve hy4_flash
+
+The checkpoint's ViT and DFly2 drafter are not served yet; their weights are skipped. Every layer is gated
+MLA with a learned sink per head: 12 layers attend what the compressed indexer recalls (whole 4-token groups,
+up to 2048 positions; every earlier position below that) and 30 attend a 512-token window. Both kinds keep
+their latents in their own pool (``sparse_kv``, ``swa_kv``), and the window pool keeps every entry for now.
+The 512 routed experts split 64 per rank (``model_kwargs.expert_parallel``, default true) and the four Engram
+tables by rows. Every step runs eager: the indexer and the window reads past 512 tokens run on the DSA
+resource, which keeps per-request state on the host, and prefix caching and chunked prefill are off.
+Sampling defaults to the card's temperature 0.9 and top_p 1.0; ``reasoning_effort`` (``high``, the
+template's default, or ``no_think``) sets the chat template's thinking mode. The weights use the Tencent Hy
+License (Apache-2.0 with extra terms for large model-as-a-service businesses).
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------

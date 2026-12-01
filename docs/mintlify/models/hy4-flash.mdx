@@ -1,0 +1,88 @@
+---
+title: "Hy4-flash"
+description: "Serve Tencent Hy4-flash for text chat on eight 141 GB GPUs."
+---
+
+Tencent's Hy4-flash is a 220B-parameter mixture of experts with about 12B active per token. Pick `hy4_flash` for text chat. The checkpoint also ships a vision encoder and the DFly2 speculative drafter; M* doesn't serve either yet and skips their weights.
+
+## Install and start {#serve}
+
+The default is sized for eight 141 GB GPUs and the bf16 checkpoint, about 440 GB. For local weights set `model_kwargs.checkpoint_path`.
+
+### `hy4_flash` {#run-hy4-flash}
+
+Text → text. The default `hy4_flash_tp8.yaml` uses 8 GPUs. The weights use the Tencent Hy License, which is Apache-2.0 with extra terms for model-as-a-service businesses above US$50M revenue or 100M monthly users.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[glm]"
+mstar serve hy4_flash
+```
+
+[Send the request](#reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate text {#reply}
+
+Read the text answer from the response. `reasoning_effort: "no_think"` answers directly; the template's default, `high`, thinks first.
+
+**Python (OpenAI client)**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
+reply = client.chat.completions.create(
+    model="hy4_flash",
+    messages=[{"role": "user", "content": "Write a short explanation of a solar eclipse."}],
+    extra_body={"reasoning_effort": "no_think"},
+)
+print(reply.choices[0].message.content)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model": "hy4_flash", "reasoning_effort": "no_think",
+       "messages": [{"role": "user", "content": "Write a short explanation of a solar eclipse."}]}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/hy4_flash_tp8.yaml` | 8 | TP8, experts EP8 | The default: contexts up to 16,384 tokens, 64 concurrent requests. |
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+Deployment keys under `model_kwargs`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `max_seq_len` | 16384 in the shipped config | The serving window. Both latent pools are sized to hold `max_concurrent_requests` of it. |
+| `expert_parallel` | `true` | Split the 512 routed experts whole over the TP group (64 per rank at TP8). `false` splits each expert's intermediate instead. |
+| `kernels` | `auto` | `reference` runs the routed experts in a per-expert loop, the numerics anchor. |
+| `checkpoint_path` | | A local checkpoint directory. |
+
+Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt`, `ignore_eos` and `reasoning_effort` (`high` or `no_think`). Sampling defaults to the card's temperature 0.9 and top_p 1.0, read from `generation_config.json` when it is cached.
+
+## How it runs {#design}
+
+- Every layer is gated MLA with a learned sink per head. 12 layers attend what the compressed indexer recalls: it pools each 4-token group's keys into one and keeps a query's 511 best complete groups plus its own, so below 2048 tokens a query attends every earlier position. The other 30 layers attend a 512-token window.
+- The residual stream is four streams mixed by identity hyper-connections. Four layers add a hashed bigram and trigram memory (Engram) before attention; its tables, about 64 GB, split by rows over the TP group.
+- Each attention kind keeps its latents in its own pool (`sparse_kv`, `swa_kv`).
+
+## Limits {#limits}
+
+- Every step runs eager: the compressed indexer and window reads past 512 tokens keep per-request state on the host, which a captured graph can't replay. Throughput is well below what the architecture allows; see the port notes for the plan.
+- The window pool keeps every entry of a request, not just the last 512, so long contexts cost the full 48 KB of latents per token.
+- Prefix caching and chunked prefill are off; a prompt prefills in one step.
+- Images, video and DFly2 speculative decoding aren't served.
+- The FP8 checkpoint (`tencent/Hy4-flash-FP8`) isn't served yet.

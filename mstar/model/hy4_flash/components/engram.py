@@ -9,6 +9,8 @@ the reference, so the bits follow it.
 """
 from __future__ import annotations
 
+import itertools
+
 import numpy as np
 import torch
 import torch.nn.functional as F
@@ -72,10 +74,15 @@ class EngramEmbedding(nn.Module):
         self.total_rows, self.head_dim = total, head_dim
         self.start = min(rank * per_rank, total)
         self.local_rows = max(0, min(total, self.start + per_rank) - self.start)
-        offsets = torch.tensor([0] + list(head_vocab_sizes[:-1]), dtype=torch.int64).cumsum(0)
-        self.register_buffer("offsets", offsets, persistent=False)
+        self.head_offsets = [0, *itertools.accumulate(head_vocab_sizes[:-1])]
+        self.register_buffer("offsets", torch.tensor(self.head_offsets, dtype=torch.int64), persistent=False)
         self.weight = nn.Parameter(torch.empty(max(self.local_rows, 1), head_dim), requires_grad=False)
         self.weight.weight_loader = self._load
+
+    def process_weights_after_loading(self, device=None) -> None:
+        """Fill the offsets, which a model built on the meta device and moved with ``to_empty`` leaves unset."""
+        del device
+        self.offsets.copy_(torch.tensor(self.head_offsets, dtype=torch.int64))
 
     def _load(self, param: torch.Tensor, loaded: torch.Tensor) -> None:
         """The table, or this rank's rows of it when the read plan sliced them."""
@@ -113,6 +120,7 @@ class EngramLayer(nn.Module):
         self.n_head_per_ngram = config.engram_n_head_per_ngram
         self.pad_id, self.seed = config.engram_pad_id, config.engram_seed
         sizes = [size for order in config.engram_head_vocab_sizes[layer_idx] for size in order]
+        self.sizes = sizes
         self.num_heads = len(sizes)
         head_dim = config.engram_head_dim
         width = (self.max_ngram_size - 1) * config.engram_n_embed_per_ngram
@@ -134,8 +142,10 @@ class EngramLayer(nn.Module):
             [nn.Parameter(torch.zeros(self.hidden_size), requires_grad=False) for _ in range(self.hc_mult)])
 
     def process_weights_after_loading(self, device=None) -> None:
-        """Draw the hash multipliers from the loaded map's compressed vocabulary."""
+        """Draw the hash multipliers from the loaded map's compressed vocabulary, and fill the moduli, which a model
+        built on the meta device and moved with ``to_empty`` leaves unset."""
         del device
+        self.head_vocab_sizes.copy_(torch.tensor(self.sizes, dtype=torch.int64))
         compressed = int(self.lookup_table.max()) + 1
         self.hash_multipliers.copy_(draw_hash_multipliers(self.seed, self.layer_id, compressed, self.max_ngram_size))
 
