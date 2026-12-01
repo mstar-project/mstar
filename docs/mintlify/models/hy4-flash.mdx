@@ -1,17 +1,17 @@
 ---
 title: "Hy4-flash"
-description: "Serve Tencent Hy4-flash for text chat on eight 141 GB GPUs."
+description: "Serve Tencent Hy4-flash for text chat on four 141 GB GPUs."
 ---
 
 Tencent's Hy4-flash is a 220B-parameter mixture of experts with about 12B active per token. Pick `hy4_flash` for text chat. The checkpoint also ships a vision encoder and the DFly2 speculative drafter; M* doesn't serve either yet and skips their weights.
 
 ## Install and start {#serve}
 
-The default is sized for eight 141 GB GPUs and the bf16 checkpoint, about 440 GB. For local weights set `model_kwargs.checkpoint_path`.
+The default is sized for four 141 GB GPUs (H200) and the bf16 checkpoint, about 440 GB, which leaves room for four concurrent requests of a 10,240-token window. For local weights set `model_kwargs.checkpoint_path`.
 
 ### `hy4_flash` {#run-hy4-flash}
 
-Text → text. The default `hy4_flash_tp8.yaml` uses 8 GPUs. The weights use the Tencent Hy License, which is Apache-2.0 with extra terms for model-as-a-service businesses above US$50M revenue or 100M monthly users.
+Text → text. The default `hy4_flash_tp4.yaml` uses 4 GPUs. The weights use the Tencent Hy License, which is Apache-2.0 with extra terms for model-as-a-service businesses above US$50M revenue or 100M monthly users.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[glm]"
@@ -56,7 +56,9 @@ curl -fsS http://localhost:8000/v1/chat/completions \
 
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
-| `configs/hy4_flash_tp8.yaml` | 8 | TP8, experts EP8 | The default: contexts up to 16,384 tokens, 64 concurrent requests. |
+| `configs/hy4_flash_tp4.yaml` | 4 | TP4, experts EP4 | The default, run as shipped on four H200s: contexts up to 10,240 tokens, 4 concurrent requests. |
+
+Also tested, with no shipped file: the whole model at TP2 on two 288 GB B300s, 64 concurrent requests of a 10,240-token window (5,121 pages of 128 tokens in each pool, the all-reduce left on its default). Eight GPUs have not been tested.
 
 To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, copy the shipped YAML (see [Config files](/serving#config-files)) and pass its local path.
 
@@ -66,8 +68,8 @@ Deployment keys under `model_kwargs`:
 
 | Knob | Default | Effect |
 |---|---|---|
-| `max_seq_len` | 16384 in the shipped config | The serving window. Both latent pools are sized to hold `max_concurrent_requests` of it. |
-| `expert_parallel` | `true` | Split the 512 routed experts whole over the TP group (64 per rank at TP8). `false` splits each expert's intermediate instead. |
+| `max_seq_len` | 10240 in the shipped config | The serving window. Both latent pools are sized to hold `max_concurrent_requests` of it. |
+| `expert_parallel` | `true` | Split the 512 routed experts whole over the TP group (128 per rank at TP4). `false` splits each expert's intermediate instead. |
 | `kernels` | `auto` | `reference` runs the routed experts in a per-expert loop, the numerics anchor. |
 | `cuda_graphs` | `true` | Decode replays a CUDA graph per batch bucket. `false` runs every step eager. |
 | `graph_compile` | `true` | Compile each layer's elementwise regions (the router, the Engram block, the indexer's key and pooling, and off the GPU the hyper-connection reads and writes with their norms) with `torch.compile`. |
@@ -78,7 +80,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 ## How it runs {#design}
 
 - Every layer is gated MLA with a learned sink per head. 12 layers attend what the compressed indexer recalls: it pools each 4-token group's keys into one and keeps a query's 511 best complete groups plus its own, so below 2048 tokens a query attends every earlier position. The other 30 layers attend a 512-token window.
-- The residual stream is four streams mixed by identity hyper-connections. Four layers add a hashed bigram and trigram memory (Engram) before attention; its four tables, about 127 GB in bf16 (16 GB per rank at TP8), split by rows over the TP group.
+- The residual stream is four streams mixed by identity hyper-connections. Four layers add a hashed bigram and trigram memory (Engram) before attention; its four tables, about 127 GB in bf16 (32 GB per rank at TP4), split by rows over the TP group.
 - Each attention kind keeps its latents in its own pool (`sparse_kv`, `swa_kv`). The indexer's token keys and each group's pooled key live on the sparse pool's pages, and an add pools a group as its keys land.
 - Decode replays a CUDA graph per batch bucket: selection and window reads run for every row (a row within the window or the top-k picks every position it reaches), and the picked latents go through a Triton sparse MLA kernel with the sink in its softmax. Triton kernels find each pick's page themselves, store the indexer's keys, and select each row's best groups; the step's page tables come from the KV plan, planned on the plan thread while the previous step replays.
 - On the GPU, each hyper-connection read and the norm after it run in two fused kernels, with the previous block's write folded in; the router's logits are one fp32 GEMM and its top-16 one kernel.

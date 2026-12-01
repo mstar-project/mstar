@@ -92,7 +92,7 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
    * - ``hy4_flash`` *(Experimental)*
      - ``tencent/Hy4-flash``
      - Tencent Hy4-flash (220B/12B): gated MLA with sinks, 1:3 sparse (compressed indexer) to
-       512-token window layers, iHC residuals, LatentMoE, Engram n-gram memory. bf16, TP8,
+       512-token window layers, iHC residuals, LatentMoE, Engram n-gram memory. bf16, TP4,
        text only; decode captured.
    * - ``orpheus``
      - ``canopylabs/orpheus-3b-0.1-ft``
@@ -611,7 +611,8 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
 Hy4-flash (``hy4_flash``)
 -------------------------
 
-Text chat on Tencent's Hy4-flash, bf16 on eight 141 GB GPUs (``configs/hy4_flash_tp8.yaml``)::
+Text chat on Tencent's Hy4-flash, bf16 on four 141 GB GPUs (``configs/hy4_flash_tp4.yaml``; also tested at
+TP2 on two B300s)::
 
     mstar serve hy4_flash
 
@@ -619,7 +620,7 @@ The checkpoint's ViT and DFly2 drafter are not served yet; their weights are ski
 MLA with a learned sink per head: 12 layers attend what the compressed indexer recalls (whole 4-token groups,
 up to 2048 positions; every earlier position below that) and 30 attend a 512-token window. Both kinds keep
 their latents in their own pool (``sparse_kv``, ``swa_kv``), and the window pool keeps every entry for now.
-The 512 routed experts split 64 per rank (``model_kwargs.expert_parallel``, default true) and the four Engram
+The 512 routed experts split 128 per rank (``model_kwargs.expert_parallel``, default true) and the four Engram
 tables by rows. The indexer's keys live on the sparse pool's pages (the paged DSA resource), and the
 picked and window reads run a Triton sparse MLA kernel. Decode replays a CUDA graph per batch bucket
 (``model_kwargs.cuda_graphs``), each layer's elementwise regions compiled (``graph_compile``); prefill runs

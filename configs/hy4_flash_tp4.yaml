@@ -1,0 +1,32 @@
+model: "hy4_flash"
+# Tencent Hy4-flash (bf16, ~440 GB) on 4 GPUs of 141 GB (H200): ~110 GB of weights per rank, of which ~32 GB is its
+# share of the four Engram tables (~127 GB, split by rows), and the 512 routed experts split 128 per rank
+# (model_kwargs.expert_parallel, the default). That leaves room for a small KV pool only: a 10,240-token window and
+# four concurrent requests. Run as shipped on 4 H200s (captured decode, parity against the reference).
+# Resolve the checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
+#
+# Text only: the ViT and the DFly2 drafter in the checkpoint are skipped. Decode replays a CUDA graph per batch
+# bucket (model_kwargs.cuda_graphs); prefill runs eager.
+max_seq_len: 10240
+# A 440 GB load outruns PyTorch's default process-group timeout.
+dist_timeout_s: 7200
+tp_allreduce: "symm_multimem"
+tp_allreduce_max_kb: 32768
+tp_async_sched: true
+max_concurrent_requests: 4
+model_kwargs:
+  max_seq_len: 10240
+resources:
+  # MLA latents, 576 dims x bf16 = 1152 B per token per layer, in 128-token pages: 400 pages per pool hold four
+  # full windows. The indexer's keys sit on the sparse pool's pages in the paged DSA resource.
+  sparse_kv:
+    max_num_pages: 400
+    page_size: 128
+  swa_kv:
+    max_num_pages: 400
+    page_size: 128
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1, 2, 3]
+    tp_size: 4
+    graph_walks: [prefill, decode]
