@@ -55,7 +55,7 @@ from mstar.model.hy4_flash.config import (
     Hy4FlashConfig,
 )
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
     check_kv_pools_fit,
@@ -211,6 +211,13 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
             outputs=[],
         )
         return dict(prefill=prefill, decode=decode)
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        """Prefill packs whole prompts, however many, up to `PREFILL_TOKENS` a step (a longer prompt runs alone): the
+        MoE's per-token scratch and the gathered attention grow with a step's tokens, not its rows. No chunking."""
+        from mstar.model.hy4_flash.submodules import PREFILL_TOKENS
+
+        return {"LLM": (ChunkingPolicy(walks=("prefill",), max_batch_tokens=PREFILL_TOKENS),)}
 
     def walk_plan(
         self, partition_name: str, input_modalities: list[str], output_modalities: list[str],

@@ -40,8 +40,9 @@ logger = logging.getLogger(__name__)
 _MAIN = "main"
 # the Engram history's one layer
 _HIST = 0
-# the most tokens a prefill step may hold at full-window prompts: ~12 GB of fused-MoE scratch per rank under EP8
-_PREFILL_TOKENS = 65536
+# the most tokens a prefill step holds (`Hy4FlashModel.get_chunking_policies`): ~12 GB of fused-MoE scratch per rank
+# under EP8
+PREFILL_TOKENS = 65536
 
 
 class Hy4FlashLLMSubmodule(ARNodeSubmodule):
@@ -91,13 +92,6 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
             segments=[Segment(rid, _MAIN, inp.input_seq_len) for rid, inp in zip(request_ids, inputs, strict=True)],
             state=state,
         )
-
-    def max_batch_size(self, graph_walk: str):
-        """Prefill packs whole prompts with no chunking, so a step holds at most ``_PREFILL_TOKENS`` of the window's
-        tokens: the MoE's per-token scratch and the gathered attention grow with them."""
-        if graph_walk == "prefill":
-            return max(1, _PREFILL_TOKENS // self.config.max_seq_len)
-        return None
 
     # ── capture ──
 
