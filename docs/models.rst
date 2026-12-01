@@ -93,7 +93,7 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``tencent/Hy4-flash``
      - Tencent Hy4-flash (220B/12B): gated MLA with sinks, 1:3 sparse (compressed indexer) to
        512-token window layers, iHC residuals, LatentMoE, Engram n-gram memory. bf16, TP8,
-       text only; eager.
+       text only; decode captured.
    * - ``orpheus``
      - ``canopylabs/orpheus-3b-0.1-ft``
      - TTS: Llama 3.2 3B LLM emitting audio tokens + SNAC 24 kHz decoder.
@@ -620,8 +620,10 @@ MLA with a learned sink per head: 12 layers attend what the compressed indexer r
 up to 2048 positions; every earlier position below that) and 30 attend a 512-token window. Both kinds keep
 their latents in their own pool (``sparse_kv``, ``swa_kv``), and the window pool keeps every entry for now.
 The 512 routed experts split 64 per rank (``model_kwargs.expert_parallel``, default true) and the four Engram
-tables by rows. Every step runs eager: the indexer and the window reads past 512 tokens run on the DSA
-resource, which keeps per-request state on the host, and prefix caching and chunked prefill are off.
+tables by rows. The indexer's keys live on the sparse pool's pages (the paged DSA resource), and the
+picked and window reads run a Triton sparse MLA kernel. Decode replays a CUDA graph per batch bucket
+(``model_kwargs.cuda_graphs``), each layer's elementwise regions compiled (``graph_compile``); prefill runs
+eager, and prefix caching and chunked prefill are off.
 Sampling defaults to the card's temperature 0.9 and top_p 1.0; ``reasoning_effort`` (``high``, the
 template's default, or ``no_think``) sets the chat template's thinking mode. The weights use the Tencent Hy
 License (Apache-2.0 with extra terms for large model-as-a-service businesses).
