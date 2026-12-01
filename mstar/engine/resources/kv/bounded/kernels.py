@@ -15,6 +15,7 @@ import triton
 import triton.language as tl
 
 from mstar.engine.resources.kv.bounded.layout import NUM_READS, NUM_WRITES, ROW_HEAD, ROW_INTS, tiles_head_dim
+from mstar.platforms import current_platform
 
 
 @triton.jit
@@ -39,6 +40,7 @@ def _bounded_attention_kernel(
     ROWS: tl.constexpr, HAS_SOURCE: tl.constexpr, HAS_ROW_SOURCE: tl.constexpr, HAS_BIAS: tl.constexpr,
     PER_QUERY: tl.constexpr, ROW_INTS: tl.constexpr, HEAD: tl.constexpr,
     BLOCK_M: tl.constexpr, BLOCK_N: tl.constexpr, D: tl.constexpr, PRECISION: tl.constexpr,
+    SPLIT_LOADS: tl.constexpr,
 ):
     pid_m = tl.program_id(0)
     pid_nh = tl.program_id(1)
@@ -135,11 +137,23 @@ def _bounded_attention_kernel(
               tl.where(j < e3, s2 + j - e2,
               tl.where(j < e4, s3 + j - e3, s4 + j - e4))))
         ptrs = slot_base + pos[:, None] * s_cp + offs_d[None, :]
-        if HAS_SOURCE:
+        if HAS_SOURCE and SPLIT_LOADS:
+            # a masked load from each base, not one load through a select between the two
+            # bases' pointers, which AMD's Triton (3.7, gfx942) can't compile: its
+            # TritonAMDGPUCanonicalizePointers pass asserts on it
             source_ptrs = source_base + pos[:, None] * s_pos + offs_d[None, :]
-            ptrs = tl.where(in_source[:, None], source_ptrs, ptrs)
-        k = tl.load(ptrs, mask=valid[:, None], other=0.0)
-        v = tl.load(ptrs + D, mask=valid[:, None], other=0.0)
+            from_source = valid[:, None] & in_source[:, None]
+            from_slot = valid[:, None] & ~in_source[:, None]
+            k = tl.where(from_source, tl.load(source_ptrs, mask=from_source, other=0.0),
+                         tl.load(ptrs, mask=from_slot, other=0.0))
+            v = tl.where(from_source, tl.load(source_ptrs + D, mask=from_source, other=0.0),
+                         tl.load(ptrs + D, mask=from_slot, other=0.0))
+        else:
+            if HAS_SOURCE:
+                source_ptrs = source_base + pos[:, None] * s_pos + offs_d[None, :]
+                ptrs = tl.where(in_source[:, None], source_ptrs, ptrs)
+            k = tl.load(ptrs, mask=valid[:, None], other=0.0)
+            v = tl.load(ptrs + D, mask=valid[:, None], other=0.0)
         seen = mask_m[:, None] & valid[None, :]
         if PER_QUERY:
             rel = total + offs_m[:, None] - j[None, :]
@@ -253,7 +267,13 @@ def bounded_attention(
     # programs idle SMs, and past 256 bytes per head row (fp32 at D=128) one
     # overflows shared memory under TF32 and spills thousands of registers under
     # IEEE (H100), where a 16-query tile fits with no spills.
-    block_m = 64 if t > 16 and n * h >= 128 and d * q.element_size() <= 256 else 16
+    row_bytes = d * q.element_size()
+    block_m = 64 if t > 16 and n * h >= 128 and row_bytes <= 256 else 16
+    # 64-key tiles, but fewer on ROCm past 256 bytes per head row: there 64 keys and
+    # values of fp32 at D=128 alone fill an MI300X's 64 KiB of shared memory. Still at
+    # least BLOCK_M, which the first loop relies on.
+    rocm = current_platform.is_rocm()
+    block_n = 64 if not rocm or row_bytes <= 256 else 32 if row_bytes <= 512 else 16
     grid = (triton.cdiv(t, block_m), n * h)
     _bounded_attention_kernel[grid](
         q, k, v, out, cache, source, row_storage, row_slots, table, rel_bias,
@@ -266,7 +286,8 @@ def bounded_attention(
         *s_bias,
         ROWS=rows, HAS_SOURCE=has_source, HAS_ROW_SOURCE=has_row_source, HAS_BIAS=has_bias,
         PER_QUERY=window is not None, ROW_INTS=ROW_INTS, HEAD=ROW_HEAD,
-        BLOCK_M=block_m, BLOCK_N=64, D=d, PRECISION="ieee" if ieee else "tf32",
+        BLOCK_M=block_m, BLOCK_N=block_n, D=d, PRECISION="ieee" if ieee else "tf32",
+        SPLIT_LOADS=rocm,
     )
     return out
 
