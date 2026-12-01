@@ -1,7 +1,6 @@
 # Mintlify documentation
 
-The MDX files in this directory are the canonical M* guides. Sphinx builds the
-[Python API reference](https://m-star.org/mstar/api.html) from docstrings.
+The MDX files in this directory are the canonical M* guides and SDK reference.
 
 ## Preview and validate
 
@@ -35,23 +34,39 @@ The pinned CLI is a documentation tool only; it is not a Python runtime dependen
 6. Add a custom domain in Mintlify when ready. Use the DNS records supplied by the
    dashboard, then verify the domain and HTTPS before changing public links.
 
-Mintlify's GitHub App publishes updates from the configured branch. The Sphinx
-workflow publishes the API reference and redirects the old guide URLs. Set the
-GitHub Actions repository variable `MINTLIFY_URL` to the published site URL.
-Until it is set, the old home page opens the guide folder on GitHub and each
-guide opens its MDX file. Old `design/*.html` links open their design notes
-in the repository.
+Mintlify documents the [initial setup](https://www.mintlify.com/docs/quickstart),
+[GitHub integration](https://www.mintlify.com/docs/deploy/github), and
+[subdirectory settings](https://www.mintlify.com/docs/deploy/monorepo).
 
-Official instructions: [quickstart](https://www.mintlify.com/docs/quickstart),
-[GitHub](https://www.mintlify.com/docs/deploy/github), and
-[subdirectory setup](https://www.mintlify.com/docs/deploy/monorepo).
+## Redirects from GitHub Pages
+
+Mintlify's GitHub App publishes updates from the configured branch. The Docs
+workflow publishes redirects for [the previous site](https://mstar.stanford.edu/mstar/)
+on each push to `main`, to https://m-star-labs.mintlify.site. If the docs move
+to a custom domain, set the Actions repository variable `MINTLIFY_URL` to it
+and rerun the workflow on `main`. Old guide pages open their Mintlify pages,
+and old API pages open the SDK reference. Design notes and module source views
+open their files on GitHub. The old `_sources/`, `_downloads/` and
+`objects.inv` files are retired.
+
+The redirect manifest, `docs/old_site_paths.txt`, lists the content pages from
+`gh-pages` commit `04f999e26b1b`. The two HTML templates under `_static/`
+were build assets. Unlisted URLs reach the home page through the Pages 404.
+Run these commands from the repository root to check the inventory and
+generate a local copy.
+
+```bash
+git ls-tree -r --name-only 04f999e26b1b | grep '\.html$' | grep -v '^_static/' | diff - docs/old_site_paths.txt
+python3 scripts/docs/redirect_site.py /tmp/redirect-site
+```
 
 ## Maintaining guides
 
 Update the relevant guide with the code change. From the repository root, run
 `python -m pip install -r scripts/ci/lint-requirements.txt`, then
 `python -m unittest discover -s test/ci` to check CLI defaults, environment variables,
-Axum routes, links and model recipes. The CPU Core test in
+Axum routes, SDK methods, links and model recipes. The redirect tests also
+use Node.js to follow old fragment links. The CPU Core test in
 `test/modular/test_http_route_docs.py` checks the assembled FastAPI routes.
 For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against
 the shipped YAML, extras against `pyproject.toml`, and maturity against the

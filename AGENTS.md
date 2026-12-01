@@ -122,7 +122,7 @@ To branch on the GPU vendor or architecture, ask `mstar.platforms.current_platfo
 
 ### 9. Update the documentation
 
-**Mintlify**: The guides in `docs/mintlify/` are canonical. Update the relevant `.mdx` page in the same PR as the code. This applies to the model, resource, installation, and environment-variable documentation below. See [docs/mintlify/CONTRIBUTING.md](docs/mintlify/CONTRIBUTING.md) for preview and validation commands; the generated Python API reference remains on Sphinx.
+**Mintlify**: The guides in `docs/mintlify/` are canonical. Update the relevant `.mdx` page in the same PR as the code. This applies to the model, resource, installation, and environment-variable documentation below. See [docs/mintlify/CONTRIBUTING.md](docs/mintlify/CONTRIBUTING.md) for preview and validation commands. Document public client methods in the [SDK reference](docs/mintlify/api.mdx).
 
 **Models and resources**: should be documented in docs/mintlify/models.mdx and docs/mintlify/adding_models.mdx, respectively.
 

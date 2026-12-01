@@ -26,7 +26,7 @@ client = MStarClient("http://localhost:8000", timeout=600)
 
 | Method | Result |
 | --- | --- |
-| `generate(...)` | `GenerateResult`. Set `stream=True` for an iterator of events. Accepts `text`, `images`, `audio`, `video` and the desired `output_modalities`. |
+| `generate(...)` | Returns a `GenerateResult`. Pass `text`, `images`, `audio` or `video` by keyword. `output_modalities` defaults to `("text",)`. You can also supply `input_modalities` and a `request_id`. With `stream=True`, returns an iterator of `StreamEvent` objects. |
 | `stream(**kwargs)` | Iterator over the same request as `generate(..., stream=True)`. |
 | `chat(prompt, ...)` | `GenerateResult` or stream. Accepts images, audio and output modalities. |
 | `generate_image(prompt, **kwargs)` | First generated image as bytes. |
@@ -34,7 +34,7 @@ client = MStarClient("http://localhost:8000", timeout=600)
 | `tts(text, *, voice=None, reference_audio=None, **kwargs)` | `AudioBuffer`. Models that clone voices accept one reference clip. |
 | `transcribe(audio, *, language=None, text="", **kwargs)` | Transcript as a string. |
 | `voices()` | Preset voice IDs from `/v1/audio/voices`, when available. |
-| `health()` | Boolean readiness result. |
+| `health()` | Returns `True` when `/health` reports `healthy`. Returns `False` on a failed check or connection error. |
 
 Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](./clients.mdx#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
 
@@ -45,12 +45,25 @@ A completed `GenerateResult` exposes `.request_id`, `.text`, `.images` and `.aud
 | Stream event | Payload |
 | --- | --- |
 | `TextChunk` | `.text` contains incrementally decoded UTF-8. |
-| `ImageChunk` | `.data` contains the encoded image. Use `.save(path)`. |
+| `ImageChunk` | `.data` contains the encoded image. |
 | `AudioChunk` | `.pcm` contains PCM16 samples. Read `.sample_rate` and `.metadata`. |
-| `VideoFrameChunk` | `.to_numpy()` returns a read-only uint8 array shaped `[frame_count, height, width, 3]`. Read `.fps` for playback. |
+| `VideoFrameChunk` | `.data` contains consecutive RGB24 frames. Read `.frame_index`, `.frame_count` and `.fps` for playback. |
 
-All four events carry `.metadata`. For completed audio, `AudioBuffer.to_wav(path)` preserves the stream’s sample rate and channels. `to_numpy()` returns int16 samples. For completed images, use `GenerateResult.save_image(path, index=0)`.
+All four events carry `.metadata`. A completed result holds its audio in an `AudioBuffer` with `.pcm`, `.sample_rate` and `.num_channels`.
 
-## Generated reference {#generated-reference}
+| Method | Result |
+| --- | --- |
+| `GenerateResult.save_image(path, index=0)` | Writes the selected image and returns its path as a string. An out-of-range index raises `IndexError`. |
+| `GenerateResult.save_audio(path)` | Writes the completed audio as a WAV and returns its path as a string. Raises `RuntimeError` if there is no audio. |
+| `AudioBuffer.to_numpy()` | Returns int16 PCM samples as a NumPy array, one-dimensional for mono or shaped `[samples, channels]` for multichannel audio. |
+| `AudioBuffer.wav_bytes()` | Returns a WAV file as bytes, with the buffer’s sample rate and channel count. |
+| `AudioBuffer.to_wav(path)` | Writes those WAV bytes and returns the path as a string. |
+| `ImageChunk.save(path)` | Writes the chunk’s encoded image and returns the path as a string. |
+| `AudioChunk.to_numpy()` | Returns the chunk’s PCM samples as a flat int16 NumPy array. |
+| `VideoFrameChunk.to_numpy()` | Returns a zero-copy, read-only uint8 NumPy array shaped `[frame_count, height, width, 3]`. |
 
-For exact Python signatures and package modules, see the [generated Python API reference](https://m-star.org/mstar/api.html) or the [client source](https://github.com/mstar-project/mstar/tree/main/mstar/client).
+<a name="generated-reference"></a>
+
+## Client source {#generated-reference}
+
+For exact signatures, see the [client source on GitHub](https://github.com/mstar-project/mstar/tree/main/mstar/client).

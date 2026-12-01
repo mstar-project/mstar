@@ -1,4 +1,4 @@
-# Published Sphinx fragment IDs that differ from their destinations.
+# Published guide fragment IDs that differ from their destinations.
 # An empty destination goes to the top of the page. Other fragments pass through.
 
 ["adding_models"]

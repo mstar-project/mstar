@@ -1,11 +1,16 @@
-"""Old Sphinx URLs and guide links must also work before the Mintlify site goes live."""
+"""Published documentation URLs and guide links must also work before the Mintlify site goes live."""
 
+import hashlib
+import json
+import os
 import re
-import runpy
+import subprocess
+import sys
+import tempfile
 import tomllib
 import unittest
+from html.parser import HTMLParser
 from pathlib import Path
-from unittest.mock import patch
 from urllib.parse import urlsplit
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
@@ -22,27 +27,86 @@ def mdx_anchors(path):
     return github & mint
 
 
+class RedirectPage(HTMLParser):
+    def __init__(self, path):
+        super().__init__()
+        self.canonical = self.refresh = self.link = self.script = None
+        self.feed(path.read_text())
+        self.close()
+
+    def handle_starttag(self, tag, attrs):
+        attrs = dict(attrs)
+        if tag == "link" and attrs.get("rel") == "canonical":
+            self.canonical = attrs["href"]
+        elif tag == "meta" and attrs.get("http-equiv") == "refresh":
+            self.refresh = attrs["content"]
+        elif tag == "a":
+            self.link = attrs["href"]
+
+    def handle_data(self, data):
+        if self.lasttag == "script" and data.strip():
+            self.script = data
+
+
 class RedirectTests(unittest.TestCase):
-    def test_sphinx_destinations(self):
-        for url in ("", "https://docs.example.org/"):
-            with patch.dict("os.environ", MINTLIFY_URL=url), patch("importlib.metadata.version", return_value="0"):
-                config = runpy.run_path(str(DOCS / "conf.py"))
-            targets = config["html_context"]["redirects"]
-            self.assertEqual(config["html_additional_pages"].keys(), targets.keys())
-            for page, target in targets.items():
-                with self.subTest(page=page, url=url):
-                    if page.startswith("design/"):
-                        self.assertEqual(target, f"{BLOB}/{page}.md")
-                        self.assertTrue((DOCS / f"{page}.md").is_file())
-                    elif page == "index" and not url:
-                        self.assertEqual(target, "https://github.com/mstar-project/mstar/tree/main/docs/mintlify")
+    @classmethod
+    def setUpClass(cls):
+        cls.paths = (DOCS / "old_site_paths.txt").read_text().splitlines()
+        tmp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
+        cls.sites = {}
+        for folder, base in (("fallback", ""), ("mint", "https://docs.example.org/mstar/")):
+            out = tmp / folder
+            env = os.environ.copy()
+            env.pop("MINTLIFY_URL", None)
+            if base:
+                env["MINTLIFY_URL"] = base
+            subprocess.run([sys.executable, DOCS.parent / "scripts/docs/redirect_site.py", out], env=env, check=True)
+            cls.sites[base] = out
+
+    def test_published_inventory(self):
+        # Digest of the 503 content paths in gh-pages at 04f999e26b1b. This
+        # catches a dropped URL even in shallow CI checkouts without that ref.
+        snapshot = "\n".join(sorted(set(self.paths))) + "\n"
+        self.assertEqual(hashlib.sha256(snapshot.encode()).hexdigest(),
+                         "ac17e7d70f0e700cada91d2b65b3479d159216240972375b9a81a820865b07ce",
+                         "published paths changed (see docs/mintlify/CONTRIBUTING.md)")
+
+    def test_redirect_site(self):
+        repo = "https://github.com/mstar-project/mstar"
+        revision = "a3cf9cf4048500ea85dcf6a731ec411d85089ebf"
+        for base, out in self.sites.items():
+            files = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
+            self.assertSetEqual(files, {*self.paths, "404.html", ".nojekyll"})
+            self.assertEqual((out / ".nojekyll").read_bytes(), b"")
+            home = base or f"{repo}/tree/main/docs/mintlify"
+            sdk = f"{base}api" if base else f"{BLOB}/mintlify/api.mdx"
+            for path in sorted(files - {".nojekyll"}):
+                with self.subTest(path=path, base=base):
+                    page = RedirectPage(out / path)
+                    stem = path.removesuffix(".html")
+                    if stem in {"index", "404", "search"}:
+                        target = home
+                    elif stem in {"api", "genindex", "py-modindex"} or stem.startswith("_autosummary/"):
+                        target = sdk
+                    elif stem == "_modules/index":
+                        target = f"{repo}/tree/{revision}/mstar"
+                    elif stem.startswith("_modules/"):
+                        module = stem.split("/", 1)[1]
+                        file = module + ("/__init__.py" if module == "mstar/engine" else ".py")
+                        target = f"{repo}/blob/{revision}/{file}"
+                    elif stem.startswith("design/"):
+                        self.assertTrue((DOCS / f"{stem}.md").is_file())
+                        target = f"{BLOB}/{stem}.md"
                     else:
-                        self.assertTrue((SITE / f"{page}.mdx").is_file())
-                        live = url if page == "index" else url + page
-                        self.assertEqual(target, live if url else f"{BLOB}/mintlify/{page}.mdx")
+                        self.assertTrue((SITE / f"{stem}.mdx").is_file())
+                        target = f"{base}{stem}" if base else f"{BLOB}/mintlify/{stem}.mdx"
+                    self.assertEqual(page.canonical, target)
+                    self.assertEqual(page.refresh, f"0; url={target}")
+                    self.assertEqual(page.link, target)
 
     def test_old_fragments(self):
         aliases = tomllib.loads((DOCS / "redirect_fragments.toml").read_text())
+        self.assertEqual(sum(map(len, aliases.values())), 71)
         self.assertEqual(aliases["clients"]["websocket-generate-ws"], "websocket-generatews")
         self.assertEqual(aliases["adding_models"]["step-6-write-a-config-yaml"], "config-yaml")
         for page, changes in aliases.items():
@@ -54,6 +118,30 @@ class RedirectTests(unittest.TestCase):
                 anchors = mdx_anchors(SITE / f"{page}.mdx")
             with self.subTest(page=page):
                 self.assertLessEqual(set(changes.values()) - {""}, anchors)
+
+        # Execute the generated inline scripts with the same URL API as a browser.
+        cases = []
+        for out in self.sites.values():
+            for path in self.paths:
+                stem = path.removesuffix(".html")
+                if not (stem.startswith("design/") or (stem != "api" and (SITE / f"{stem}.mdx").is_file())):
+                    continue
+                page = RedirectPage(out / path)
+                for old, new in {"": "", "unchanged": "unchanged", **aliases.get(stem, {})}.items():
+                    cases.append([path, page.canonical, page.script, old, new])
+        js = """
+            const assert = require("node:assert/strict");
+            const vm = require("node:vm");
+            for (const [path, href, script, old, next] of JSON.parse(require("node:fs").readFileSync(0))) {
+                const expected = href + "?from=old" + (next ? "#" + next : "");
+                let redirected;
+                const location = {hash: "#" + old, search: "?from=old", replace: url => redirected = url};
+                const document = {querySelector: s => s === "link[rel=canonical]" ? {href} : null};
+                vm.runInNewContext(script, {URL, document, location});
+                assert.equal(redirected, expected, path + "#" + old);
+            }
+        """
+        subprocess.run(["node", "-e", js], input=json.dumps(cases), text=True, check=True)
 
     def test_links_on_github(self):
         pages = {path.resolve(): mdx_anchors(path) for path in SITE.rglob("*.mdx")}
