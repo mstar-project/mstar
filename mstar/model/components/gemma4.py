@@ -115,29 +115,38 @@ class Gemma4TextConfig:
             raise NotImplementedError(f"Gemma 4 layer kinds are {SLIDING} and {FULL}; got {sorted(kinds)}")
         names = cls.__dataclass_fields__
         values = {k: tuple(v) if isinstance(v, list) else v for k, v in tc.items() if k in names}
+        # absent, transformers' default; the field's default is LTX-2.5's 12B, for direct construction
+        values["attention_k_eq_v"] = tc.get("attention_k_eq_v", False)
         values["global_head_dim"], values["num_global_key_value_heads"] = _global_geometry(tc)
         return cls(**values)
 
 
+_PER_LAYER_KEYS = frozenset({"head_dim", "num_key_value_heads"})
+
+
 def _global_geometry(tc: dict) -> tuple[int, int]:
     """The global layers' head dim and KV heads, as ``Gemma4TextConfig`` in transformers resolves
-    them: a ``per_layer_config`` (what transformers writes back when it saves a checkpoint) gives
-    them per layer; otherwise ``global_head_dim`` (512 when absent), and ``num_global_key_value_heads``
-    only under ``attention_k_eq_v``, the ordinary KV heads else."""
+    them. A ``per_layer_config`` key (what transformers writes when it saves a checkpoint) is taken
+    as given, an empty or null one included: a layer it doesn't name keeps ``head_dim`` and
+    ``num_key_value_heads``. Without the key, ``global_head_dim`` (512 when absent), and
+    ``num_global_key_value_heads`` only under ``attention_k_eq_v``."""
+    if "per_layer_config" not in tc:
+        heads = tc.get("num_global_key_value_heads")
+        if heads is None or not tc.get("attention_k_eq_v", False):
+            heads = tc["num_key_value_heads"]
+        return tc.get("global_head_dim") or 512, heads
     full = [i for i, kind in enumerate(tc["layer_types"]) if kind == FULL]
-    per_layer = {int(k): v for k, v in (tc.get("per_layer_config") or {}).items()}
-    if per_layer:
-        if set(per_layer) - set(full):
-            raise NotImplementedError(f"Gemma 4 overrides only global layers' geometry; got {sorted(per_layer)}")
-        found = {
-            (per_layer.get(i, {}).get("head_dim", tc["head_dim"]),
-             per_layer.get(i, {}).get("num_key_value_heads", tc["num_key_value_heads"]))
-            for i in full
-        }
-        if len(found) != 1:
-            raise NotImplementedError(f"Gemma 4's global layers differ in geometry: {sorted(found)}")
-        return found.pop()
-    heads = tc.get("num_global_key_value_heads")
-    if heads is None or not tc.get("attention_k_eq_v", True):
-        heads = tc["num_key_value_heads"]
-    return tc.get("global_head_dim") or 512, heads
+    per_layer = {int(k): v for k, v in (tc["per_layer_config"] or {}).items()}
+    if set(per_layer) - set(full):
+        raise NotImplementedError(f"Gemma 4 overrides only global layers' geometry; got {sorted(per_layer)}")
+    unknown = set().union(*per_layer.values()) - _PER_LAYER_KEYS if per_layer else set()
+    if unknown:
+        raise NotImplementedError(f"Gemma 4 overrides a layer's {sorted(_PER_LAYER_KEYS)} only; got {sorted(unknown)}")
+    found = {
+        (per_layer.get(i, {}).get("head_dim", tc["head_dim"]),
+         per_layer.get(i, {}).get("num_key_value_heads", tc["num_key_value_heads"]))
+        for i in full
+    }
+    if len(found) > 1:
+        raise NotImplementedError(f"Gemma 4's global layers differ in geometry: {sorted(found)}")
+    return found.pop() if found else (tc["head_dim"], tc["num_key_value_heads"])

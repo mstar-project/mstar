@@ -342,17 +342,13 @@ class Gemma4ForCausalLM(nn.Module):
         return self.model(input_embeds, positions)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """``cap * tanh(lm_head(x) / cap)`` as the reference caps them, then fp32."""
-        x = self.lm_head(hidden)
-        return x.float() if self._cap is None else _softcap(x, self._cap)
+        """``cap * tanh(lm_head(x) / cap)``, in fp32 from the head's output.
 
-
-# Uncompiled: Inductor keeps a bf16 chain's intermediates in fp32 and drops even explicit
-# round trips, where the reference rounds each step (10 -> 9.6875; fused, 9.645).
-@torch.compiler.disable
-def _softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
-    """``cap * tanh(x / cap)``, each step rounded to ``x``'s dtype, in fp32."""
-    dtype = x.dtype
-    x = (x.float() / cap).to(dtype)
-    x = torch.tanh(x.float()).to(dtype)
-    return (x.float() * cap).to(dtype).float()
+        The reference caps in the head's dtype, rounding each step. Done here, that moved real-weight
+        logprobs further from the reference, not closer: at |logit| 16 to 30 a bf16 step is 0.125, so
+        rounding a capped logit whose input already differs by kernel error can move it a whole
+        step. 31B, the four parity prompts: max logprob delta 0.021 / 0.003 / 0.034 in fp32,
+        0.072 / 0.010 / 0.054 rounded, every token matching either way. fp32 also has no rounding
+        for a compiled graph to fuse away."""
+        x = self.lm_head(hidden).float()
+        return x if self._cap is None else torch.tanh(x / self._cap) * self._cap

@@ -202,15 +202,21 @@ def test_meta_construction_and_to_empty_keep_the_frequencies_and_the_tie():
     assert model.lm_head.weight is model.model.embed_tokens.weight
 
 
-def test_the_softcap_rounds_where_the_reference_does():
-    """HF caps bf16 logits in bf16: 10 -> 9.6875, where fp32 math gives 9.645."""
+def test_the_softcap_runs_in_fp32_compiled_or_not():
+    """The cap is computed in fp32 from the bf16 head (10 -> 9.6454; the reference's bf16 steps
+    give 9.6875, see `Gemma4ForCausalLM.logits`), and a compiled head gives the same."""
     model = Gemma4ForCausalLM(Gemma4TextConfig.from_dict(TINY))
     head = torch.zeros(TINY["vocab_size"], TINY["hidden_size"], dtype=torch.bfloat16)
     head[0, 0] = 10.0
+    head[1:] = torch.randn(TINY["vocab_size"] - 1, TINY["hidden_size"]).to(torch.bfloat16)
     model.lm_head.weight = torch.nn.Parameter(head)
-    hidden = torch.zeros(1, TINY["hidden_size"], dtype=torch.bfloat16)
+    hidden = torch.randn(3, TINY["hidden_size"]).to(torch.bfloat16) * 4
+    hidden[0] = 0.0
     hidden[0, 0] = 1.0
-    assert model.logits(hidden)[0, 0].item() == 9.6875
+    eager = model.logits(hidden)
+    assert eager.dtype == torch.float32
+    assert eager[0, 0].item() == pytest.approx(30 * torch.tanh(torch.tensor(10 / 30)).item(), abs=1e-6)
+    torch.testing.assert_close(torch.compile(model.logits, backend="inductor")(hidden), eager, rtol=1e-6, atol=1e-5)
 
 
 def _global_layer_config(**text) -> dict:
@@ -219,16 +225,31 @@ def _global_layer_config(**text) -> dict:
     return {**cfg, **text}
 
 
-def test_the_global_geometry_resolves_as_transformers_resolves_it():
-    written_back = _global_layer_config(per_layer_config={"05": {"head_dim": 32, "num_key_value_heads": 1}})
-    config = Gemma4TextConfig.from_dict(written_back)
-    assert (config.global_head_dim, config.num_global_key_value_heads) == (32, 1)
-    # without K = V the global layers keep the ordinary KV heads
-    config = Gemma4TextConfig.from_dict({**TINY, "attention_k_eq_v": False})
-    assert (config.global_head_dim, config.num_global_key_value_heads) == (32, TINY["num_key_value_heads"])
-    # absent, the reference's defaults
-    config = Gemma4TextConfig.from_dict(_global_layer_config())
-    assert (config.global_head_dim, config.num_global_key_value_heads) == (512, TINY["num_key_value_heads"])
+_ABSENT = object()
+
+
+@pytest.mark.parametrize("k_eq_v", [_ABSENT, False, True])
+@pytest.mark.parametrize("per_layer", [
+    _ABSENT, None, {}, {"05": {"head_dim": 64, "num_key_value_heads": 1}}, {"5": {"head_dim": 64}},
+])
+@pytest.mark.parametrize("global_fields", [True, False])
+def test_the_global_geometry_resolves_as_transformers_resolves_it(k_eq_v, per_layer, global_fields):
+    """Every way a config can carry the global layers' geometry (as written, or as transformers
+    writes it back when it saves a checkpoint: a ``per_layer_config`` and no global fields)."""
+    from transformers.models.gemma4.configuration_gemma4 import Gemma4TextConfig as HFConfig
+
+    cfg = dict(TINY) if global_fields else _global_layer_config()
+    cfg.pop("attention_k_eq_v")
+    if k_eq_v is not _ABSENT:
+        cfg["attention_k_eq_v"] = k_eq_v
+    if per_layer is not _ABSENT:
+        cfg["per_layer_config"] = per_layer
+    hf = HFConfig(**json.loads(json.dumps(cfg)))
+    layer = hf.per_layer_config[5]
+    ours = Gemma4TextConfig.from_dict(cfg)
+    assert (ours.global_head_dim, ours.num_global_key_value_heads, ours.attention_k_eq_v) == (
+        layer.head_dim, layer.num_key_value_heads, hf.attention_k_eq_v,
+    )
 
 
 def test_the_loader_refuses_a_projection_the_config_disagrees_with():
