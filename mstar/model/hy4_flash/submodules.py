@@ -123,11 +123,13 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
 
     def compile_regions(self) -> dict[str, list[tuple]]:
         """The elementwise-heavy parts between the state calls, each compiled on its own (`graph_compile`): every
-        layer's hyper-connection reads and writes with their norms, the attention's output gate, the router, the
-        Engram block and the indexer's key and pooling. One code object per kind, so Dynamo traces each once and the
-        layers reuse it; they compile in the decode capture's warm-up, or on first use without capture. Where the
-        fused hyper-connection kernels serve (`Hy4DecoderLayer.fused_hc` on the GPU) they read the streams, and only
-        the write before an Engram block compiles."""
+        layer's hyper-connection reads and writes with their norms, the router, the Engram block and the indexer's
+        key and pooling. One code object per kind, so Dynamo traces each once and the layers reuse it; they compile
+        in the decode capture's warm-up, or on first use without capture. Where the fused hyper-connection kernels
+        serve (`Hy4DecoderLayer.fused_hc` on the GPU) they read the streams, and only the write before an Engram
+        block compiles. Not the attention's output gate: compiled, ``out * sigmoid(gate)`` rounds once from fp32
+        where the reference rounds the sigmoid and the product to bf16 each, and that moved the logits away from the
+        reference's (6 layers, 58-token prompt: RMS 0.014 -> 0.046)."""
         if not self.config.graph_compile:
             return {}
         fused = self.config.tuned_kernels and hck.available(
@@ -137,7 +139,6 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
             at = f"language_model.model.layers.{i}"
             for name in ("mlp_out",) if fused else ("attn_in", "mlp_in", "mlp_out"):
                 regions[f"{at}.{name}"] = []
-            regions[f"{at}.self_attn.gated"] = []
             if hasattr(layer.mlp, "gate"):
                 regions[f"{at}.mlp.gate"] = []
             if layer.engram_layer is not None:

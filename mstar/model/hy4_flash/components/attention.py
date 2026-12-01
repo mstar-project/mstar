@@ -131,7 +131,8 @@ class Hy4Attention(MLAAttention):
         return self.post_proj_norm(out, self.comm_group if world > 1 else None)
 
     def gated(self, out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
-        """Each head's output times the sigmoid of its gate: a region the engine may compile into one kernel."""
+        """Each head's output times the sigmoid of its gate, eager: compiled into one kernel it would round once from
+        fp32, where the reference rounds the sigmoid and the product to bf16 each."""
         return out * torch.sigmoid(gate)
 
     def _sinks(self) -> torch.Tensor:

@@ -70,7 +70,7 @@ Deployment keys under `model_kwargs`:
 | `expert_parallel` | `true` | Split the 512 routed experts whole over the TP group (64 per rank at TP8). `false` splits each expert's intermediate instead. |
 | `kernels` | `auto` | `reference` runs the routed experts in a per-expert loop, the numerics anchor. |
 | `cuda_graphs` | `true` | Decode replays a CUDA graph per batch bucket. `false` runs every step eager. |
-| `graph_compile` | `true` | Compile each layer's elementwise regions (the attention's output gate, the router, the Engram block, the indexer's key and pooling, and off the GPU the hyper-connection reads and writes with their norms) with `torch.compile`. |
+| `graph_compile` | `true` | Compile each layer's elementwise regions (the router, the Engram block, the indexer's key and pooling, and off the GPU the hyper-connection reads and writes with their norms) with `torch.compile`. |
 | `checkpoint_path` | | A local checkpoint directory. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt`, `ignore_eos` and `reasoning_effort` (`high` or `no_think`). Sampling defaults to the card's temperature 0.9 and top_p 1.0, read from `generation_config.json` when it is cached.
