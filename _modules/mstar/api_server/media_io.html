@@ -1375,6 +1375,12 @@ window.runMermaid = runMermaid;</script>
 <span class="n">REMOTE_MAX_BYTES</span> <span class="o">=</span> <span class="mi">64</span> <span class="o">*</span> <span class="mi">2</span><span class="o">**</span><span class="mi">20</span>
 <span class="n">REMOTE_MAX_REDIRECTS</span> <span class="o">=</span> <span class="mi">3</span>
 <span class="n">REMOTE_USER_AGENT</span> <span class="o">=</span> <span class="s2">"mstar"</span>
+<span class="c1"># mstar-server (rust/server/src/media.rs) refuses with the same words (test_rust_openai_adapters' parity cases).</span>
+<span class="c1"># Every route that takes a media reference takes a data URL in its place; fetching is the operator's opt-in.</span>
+<span class="n">REMOTE_MEDIA_DISABLED</span> <span class="o">=</span> <span class="p">(</span>
+    <span class="s2">"Remote media fetch is disabled on this server: send the media inline as a data: URL "</span>
+    <span class="s2">"(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"</span>
+<span class="p">)</span>
 <span class="n">_URL_SAFE</span> <span class="o">=</span> <span class="s2">""</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="nb">map</span><span class="p">(</span><span class="nb">chr</span><span class="p">,</span> <span class="nb">range</span><span class="p">(</span><span class="mh">0x21</span><span class="p">,</span> <span class="mh">0x7F</span><span class="p">)))</span>  <span class="c1"># printable ASCII, so existing %-escapes stay</span>
 <span class="c1"># Refused unless the host is allowlisted: loopback, private, link-local (cloud</span>
 <span class="c1"># metadata at 169.254.169.254), shared/CGNAT, multicast, reserved. The same list</span>
@@ -1645,7 +1651,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">if</span> <span class="n">ref</span><span class="o">.</span><span class="n">split</span><span class="p">(</span><span class="s2">":"</span><span class="p">,</span> <span class="mi">1</span><span class="p">)[</span><span class="mi">0</span><span class="p">]</span><span class="o">.</span><span class="n">lower</span><span class="p">()</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"http"</span><span class="p">,</span> <span class="s2">"https"</span><span class="p">):</span>
         <span class="n">allow_remote</span> <span class="o">=</span> <span class="n">allow_remote</span> <span class="ow">or</span> <span class="n">os</span><span class="o">.</span><span class="n">getenv</span><span class="p">(</span><span class="s2">"MSTAR_ALLOW_REMOTE"</span><span class="p">,</span> <span class="s2">"0"</span><span class="p">)</span> <span class="o">==</span> <span class="s2">"1"</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">allow_remote</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"Remote media fetch is disabled on this server"</span><span class="p">)</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="n">REMOTE_MEDIA_DISABLED</span><span class="p">)</span>
         <span class="k">return</span> <span class="n">save_remote_url</span><span class="p">(</span><span class="n">ref</span><span class="p">,</span> <span class="n">upload_dir</span><span class="p">)</span>
     <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"server file paths are refused; send media as a data URL or a file upload"</span><span class="p">)</span></div>
 
