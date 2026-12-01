@@ -30,6 +30,7 @@ from mstar.engine.resources import (
 from mstar.engine.resources.convenience import KDACallable
 from mstar.engine.resources.linear_attn.config import LinearAttnStep
 from mstar.engine.resources.recurrent.config import RecurrentStep
+from mstar.model.components.sampled_token_decoder import MEDIA_EMBEDS, MEDIA_MASK
 from mstar.model.glm5_next.config import (
     ATTN,
     KDA,
@@ -41,6 +42,13 @@ from mstar.model.glm5_next.config import (
     SAMPLER,
     Glm5NextModelConfig,
 )
+from mstar.model.multimodal import (
+    MEDIA_LAYOUT,
+    MediaEncoder,
+    media_rows,
+    media_walk_name,
+    splice_media,
+)
 from mstar.model.submodule_base import (
     END_PARTITION,
     ARNodeInputs,
@@ -50,7 +58,7 @@ from mstar.model.submodule_base import (
     ModelInputsFromEngine,
     NodeInputs,
 )
-from mstar.utils.h2d import PinnedStager
+from mstar.utils.h2d import PinnedStager, to_device_nonblocking
 
 logger = logging.getLogger(__name__)
 
@@ -90,6 +98,10 @@ def _shard_best(local: torch.Tensor, first_id: int) -> torch.Tensor:
     return torch.cat([val, (idx + first_id).to(torch.int32)], -1)
 
 
+def _is_prefill(graph_walk: str) -> bool:
+    """The text prompt's walk and the media prompt's: each prefills a whole prompt and samples its first token."""
+    return graph_walk != "decode"
+
 
 def _upload(stager: PinnedStager, values: list, device: torch.device) -> torch.Tensor:
     """``values`` on ``device`` in ``stager``'s dtype: one non-blocking copy out of its pinned ring."""
@@ -108,11 +120,18 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
     # in fp32 on purpose, which the engine's bf16 autocast would undo.
     disable_autocast: bool = True
 
-    def __init__(self, language_model: nn.Module, config: Glm5NextModelConfig) -> None:
+    def __init__(
+        self, language_model: nn.Module, config: Glm5NextModelConfig, media: MediaEncoder | None = None,
+    ) -> None:
         super().__init__()
         self.language_model = language_model  # Glm5NextForCausalLM
         self.lm_head = language_model.lm_head
         self.config = config
+        # With vision, the media walk prefills a whole prompt with the tower's rows spliced in at its pads
+        # (`mstar.model.multimodal`). Like the text prefill it samples the prompt's first token (`_is_prefill`);
+        # unlike it, it runs eager.
+        self._media = media
+        self._media_walk = None if media is None else media_walk_name([media])
         # MTP: a decode step verifies the last token and k drafts per request
         self.mtp_k = config.mtp_num_draft_tokens
         self._mtp_seq = 0
@@ -179,13 +198,18 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         # diverged from rank 0. The engine also holds a captured prefill to its largest
         # graph's rows: past them, the eager last layer would compile the MoE decode
         # kernels for its row count mid-serve.
-        if graph_walk == "prefill":
+        if graph_walk == self._media_walk:
+            # Not captured, so that hold doesn't reach it: it takes no more rows than a captured text prefill,
+            # which also bounds the activations of one eager step.
+            ceiling = max(self.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES)
+            return min(pool.num_free_slots, ceiling)
+        if _is_prefill(graph_walk):
             return pool.num_free_slots
         return pool.config.usable_slots
 
     def batch_cap_varies(self, graph_walk: str) -> bool:
         # the prefill cap follows the free KDA slots
-        return graph_walk == "prefill"
+        return _is_prefill(graph_walk)
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
@@ -298,11 +322,27 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 f"or {self.config.kv_rows} rows; index_topk is the regime where "
                 "dense MLA is exactly GLM-5.3-Flash's DSA computation"
             )
-        if graph_walk == "prefill":
+        if _is_prefill(graph_walk):
             state.add("prompt_len", committed + seq_len)
             if self.mtp_k > 0:
                 state.add_all(mtp_generated=1, mtp_pending=None)
-        return ARNodeInputs(input_ids=text_inputs, input_seq_len=seq_len)
+        media = self._media_rows(fwd_info, inputs, seq_len) if graph_walk == self._media_walk else {}
+        return ARNodeInputs(input_ids=text_inputs, input_seq_len=seq_len, tensor_inputs=media)
+
+    def _media_rows(
+        self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, seq_len: int,
+    ) -> dict[str, torch.Tensor]:
+        """A media prompt's tower rows (``MEDIA_EMBEDS``), in prompt order, and the host mask of the tokens they
+        replace (``MEDIA_MASK``), from the walk's ``MEDIA_LAYOUT``. The row count is checked against the pads on
+        host values, so a mismatch fails this request rather than splicing the wrong rows."""
+        mask, runs = media_rows(fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}, seq_len)
+        pads = sum(r.tokens for r in runs if r.output == self._media.output)
+        rows = inputs[self._media.output][0] if inputs.get(self._media.output) else None
+        found = 0 if rows is None else rows.shape[0]
+        if found != pads or pads != int(mask.sum()):
+            raise RuntimeError(
+                f"request {fwd_info.request_id}: {self._media.output} has {found} rows for the prompt's {pads} pads")
+        return {MEDIA_EMBEDS: rows, MEDIA_MASK: mask} if pads else {}
 
     def _check_mtp_sampling(self, fwd_info: CurrentForwardPassInfo) -> None:
         """MTP verifies by argmax: refuse what it would silently ignore."""
@@ -330,7 +370,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         **kwargs,
     ) -> SubmoduleStep:
         prefill_tokens: dict[str, torch.Tensor] = {}
-        if graph_walk == "prefill":
+        if _is_prefill(graph_walk):
+            # a media prompt's pads and sentinels included, as in transformers and vLLM
             prefill_tokens = {
                 rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)
             }
@@ -367,7 +408,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         out = {"input_ids": torch.cat([inp.input_ids for inp in inputs])}
         if graph_walk == "prefill" and engine_inputs.captured:
             out["last_rows"] = self._last_rows(inputs)
-        if self.mtp_k > 0 and graph_walk == "prefill":
+        if graph_walk == self._media_walk:
+            out.update(self._pack_media(inputs, out["input_ids"].device))
+        if self.mtp_k > 0 and _is_prefill(graph_walk):
             out["mtp_keep"] = self._mtp_keep(engine_inputs, inputs, out["input_ids"].shape[0])
         if self.mtp_k > 0 and graph_walk == "decode":
             out["mtp_seq"] = self._mtp_stage_seq(engine_inputs)
@@ -426,6 +469,29 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             last.append(max(end - 1, 0))  # a padding row repeats the one before
         return _upload(self._int_stager, last, self.lm_head.weight.device)
 
+    def _pack_media(self, inputs: list[ARNodeInputs], device: torch.device) -> dict[str, torch.Tensor]:
+        """A media step's tower rows in row order, as the forward's cumulative mask count reads them, and the
+        mask over the step's tokens (a row without media masks none of its own)."""
+        rows = [inp.tensor_inputs[MEDIA_EMBEDS] for inp in inputs if MEDIA_EMBEDS in inp.tensor_inputs]
+        if not rows:
+            return {}
+        masks = [
+            inp.tensor_inputs.get(MEDIA_MASK, torch.zeros(inp.input_seq_len, dtype=torch.bool)) for inp in inputs
+        ]
+        return {
+            MEDIA_EMBEDS: rows[0] if len(rows) == 1 else torch.cat(rows),
+            MEDIA_MASK: to_device_nonblocking(masks[0] if len(masks) == 1 else torch.cat(masks), device),
+        }
+
+    def _embed(
+        self, input_ids: torch.Tensor, media_embeds: torch.Tensor | None, media_mask: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        """The prompt's embeddings with the tower's rows at its pads, or None for a step without media (the
+        trunk embeds its ids itself)."""
+        if media_embeds is None:
+            return None
+        return splice_media(self.language_model.model.embed_tokens(input_ids), media_mask, media_embeds)
+
     def _forward(
         self,
         graph_walk: str,
@@ -433,26 +499,29 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         input_ids: torch.Tensor,
         last_rows: torch.Tensor | None = None,
         mtp_keep: torch.Tensor | None = None,
+        media_embeds: torch.Tensor | None = None,
+        media_mask: torch.Tensor | None = None,
     ) -> torch.Tensor:
         attn = engine_inputs.resources[ATTN]
         sampler = engine_inputs.resources[SAMPLER]
         last = None  # prefill samples each row's last token: the model computes only those
+        if graph_walk not in ("prefill", self._media_walk, "decode"):
+            raise ValueError(f"unsupported graph walk: {graph_walk!r}")
         if last_rows is not None:
             last = last_rows
-        elif graph_walk == "prefill":
+        elif _is_prefill(graph_walk):
             positions = torch.arange(input_ids.shape[0], device=input_ids.device)
             last = attn.select_last_hidden(positions, LABEL)
-        elif graph_walk != "decode":
-            raise ValueError(f"unsupported graph walk: {graph_walk!r}")
-        if self.mtp_k > 0 and graph_walk == "prefill":
+        embeds = self._embed(input_ids, media_embeds, media_mask)
+        if self.mtp_k > 0 and _is_prefill(graph_walk):
             # the MTP pass reads the trunk's hidden state at every prompt row
-            hidden = self.language_model.model(input_ids)
+            hidden = self.language_model.model(input_ids, inputs_embeds=embeds)
             last = last.long()
             new_tokens = sampler.sample(
                 engine_inputs.request_ids, logits=self.lm_head(hidden.index_select(0, last)))
-            self._mtp_prefill(engine_inputs, input_ids, hidden, last, new_tokens, mtp_keep)
+            self._mtp_prefill(engine_inputs, input_ids, hidden, last, new_tokens, mtp_keep, embeds)
             return new_tokens
-        hidden = self.language_model.model(input_ids, rows=last)
+        hidden = self.language_model.model(input_ids, rows=last, inputs_embeds=embeds)
         logits = self.lm_head(hidden)  # (rows, vocab)
         return sampler.sample(engine_inputs.request_ids, logits=logits)
 
@@ -490,16 +559,25 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         pool.scatter_(MTP_HIDDEN, hidden, None)
         pool.scatter_(MTP_DRAFT, self._draft_tokens(hidden, prev)[:, None], None)
 
-    def _mtp_prefill(self, engine_inputs, input_ids, hidden, last, new_tokens, mtp_keep) -> None:
+    def _mtp_prefill(
+        self, engine_inputs, input_ids, hidden, last, new_tokens, mtp_keep, prompt_embeds=None,
+    ) -> None:
         """The MTP pass over the prompt: row i pairs the trunk's state at token i with the
-        embedding of token i + 1 (each request's last row: its sampled token). It fills the
-        MTP layer's KV plane and drafts d1 from each request's last row."""
+        embedding of token i + 1 (each request's last row: its sampled token), a media
+        prompt's pads taking the tower's rows as the trunk did (``prompt_embeds``). It fills
+        the MTP layer's KV plane and drafts d1 from each request's last row."""
         lm = self.language_model
         # roll, not a shifted copy into empty memory: a captured bucket's last slot is
         # padding, and every slot must hold a valid id for the embedding
-        nxt = torch.roll(input_ids, -1)
-        nxt.index_copy_(0, last, _real_row_values(last, new_tokens).to(nxt.dtype))
-        embeds = lm.model.embed_tokens(nxt) * mtp_keep[:, None]
+        sampled = _real_row_values(last, new_tokens)
+        if prompt_embeds is None:
+            nxt = torch.roll(input_ids, -1)
+            nxt.index_copy_(0, last, sampled.to(nxt.dtype))
+            embeds = lm.model.embed_tokens(nxt)
+        else:
+            embeds = torch.roll(prompt_embeds, -1, 0)
+            embeds.index_copy_(0, last, lm.model.embed_tokens(sampled.to(input_ids.dtype)).to(embeds.dtype))
+        embeds = embeds * mtp_keep[:, None]
         self._mtp_seed(engine_inputs, lm.mtp(embeds, hidden).index_select(0, last), new_tokens)
 
     def _mtp_decode(
@@ -571,13 +649,15 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         last_rows: torch.Tensor | None = None,
         mtp_keep: torch.Tensor | None = None,
         mtp_seq: torch.Tensor | None = None,
+        media_embeds: torch.Tensor | None = None,
+        media_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> NameToTensorList:
         if mtp_seq is not None:
             return self.forward_batched(graph_walk, engine_inputs, input_ids,
                                         mtp_seq=mtp_seq)[engine_inputs.request_ids[0]]
         return {"new_token": self._forward(
-            graph_walk, engine_inputs, input_ids, last_rows, mtp_keep)}
+            graph_walk, engine_inputs, input_ids, last_rows, mtp_keep, media_embeds, media_mask)}
 
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         return True
@@ -590,6 +670,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         last_rows: torch.Tensor | None = None,
         mtp_keep: torch.Tensor | None = None,
         mtp_seq: torch.Tensor | None = None,
+        media_embeds: torch.Tensor | None = None,
+        media_mask: torch.Tensor | None = None,
         **kwargs,
     ) -> dict[str, NameToTensorList] | BatchedModelOutput:
         if mtp_seq is not None:
@@ -600,7 +682,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 rid: {"text_inputs": [next_input[i : i + 1]]}
                 for i, rid in enumerate(engine_inputs.request_ids)
             }
-        new_tokens = self._forward(graph_walk, engine_inputs, input_ids, last_rows, mtp_keep)
+        new_tokens = self._forward(
+            graph_walk, engine_inputs, input_ids, last_rows, mtp_keep, media_embeds, media_mask)
         # row i is request i: one clone out of the graph and one host copy a step
         return BatchedModelOutput(
             row_outputs={"new_token": new_tokens},
@@ -749,7 +832,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         state = self.request_states.get(request_id)
         is_eos = token in self.config.eos_token_ids
         ignore_eos = request_info.resource_configs[SAMPLER].ignore_eos
-        if request_info.graph_walk == "prefill":
+        if _is_prefill(request_info.graph_walk):
             # no decode_loop on this walk to stop: a stop token ends the partition before any
             # decode step runs, and the conductor ends a max_tokens of 1 here
             return {END_PARTITION} if not ignore_eos and is_eos else set()
@@ -779,13 +862,14 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         tokens emitted up to this step itself: the next step is in flight when this one is
         checked, so the GPU thread's ``mtp_generated`` may already include its tokens."""
         state = self.request_state(request_id)
-        before = 0 if request_info.graph_walk == "prefill" else state.get("mtp_checked", 0)
+        prefill = _is_prefill(request_info.graph_walk)
+        before = 0 if prefill else state.get("mtp_checked", 0)
         generated = before + new_token.numel()
         state.add("mtp_checked", generated)
         ignore_eos = request_info.resource_configs[SAMPLER].ignore_eos
         is_eos = not ignore_eos and any(
             t in self.config.eos_token_ids for t in new_token.tolist())
-        if request_info.graph_walk == "prefill":
+        if prefill:
             # as in _stops: the prefill walk has no decode_loop to stop
             return {END_PARTITION} if is_eos else set()
         steps = request_info.dynamic_loop_iter_counts.get("decode_loop", 0)

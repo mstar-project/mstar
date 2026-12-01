@@ -43,10 +43,12 @@ class Glm5NextLanguageModel(nn.Module):
         input_ids: torch.Tensor,
         return_prenorm: bool = False,
         rows: torch.Tensor | None = None,
+        inputs_embeds: torch.Tensor | None = None,
     ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """``input_ids (T,)`` flat batch -> ``(T, hidden)`` final hidden, or only its
-        ``rows``."""
-        hidden_states = self.embed_tokens(input_ids)
+        ``rows``. ``inputs_embeds``, when given, are the ids' embeddings with a media
+        prompt's tower rows spliced in."""
+        hidden_states = self.embed_tokens(input_ids) if inputs_embeds is None else inputs_embeds
         # (1, T, hc_mult, hidden): one batch row over the flat tokens is exact, as mHC is per token
         hidden_streams = expand_streams(hidden_states.unsqueeze(0), self.hc_mult)
         pending = None
