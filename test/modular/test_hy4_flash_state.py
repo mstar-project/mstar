@@ -154,6 +154,49 @@ def _sparse_arrays(count: int, group: int) -> list[Array]:
     return [latent, keys]
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer's MLA kernel needs a GPU")
+@pytest.mark.parametrize("heads", [4, 8, 32, 64])
+def test_sinks_from_the_mla_kernel_s_lse_equal_a_softmax_with_the_sink(heads):
+    """The real kernel at Hy4-flash's latent shape (ckv 512, rope 64) and its heads per rank (TP8: 4 sparse, 8 SWA;
+    TP1: 32, 64): the dense plan's natural log-sum-exp through `with_sinks` gives an explicit fp32 softmax with the
+    sink column, the sinks set near each head's log-sum-exp so that a wrong base or scale shows."""
+    from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAWrapper
+    from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.state.adapters import with_sinks
+
+    dev = torch.device("cuda", 0)
+    latent, rope, page, n, rows, scale = 512, 64, 128, 300, 5, 256 ** -0.5
+    pages = -(-n // page)
+    cache = torch.randn(pages, page, latent + rope, device=dev, dtype=torch.bfloat16)
+    q = torch.randn(rows, heads, latent, device=dev, dtype=torch.bfloat16)
+    q_pe = torch.randn(rows, heads, rope, device=dev, dtype=torch.bfloat16)
+    keys = cache.view(-1, latent + rope)[:n].float()
+    scores = torch.einsum("thd,kd->thk", torch.cat([q, q_pe], -1).float(), keys) * scale
+    # causal, the rows at the last positions
+    after = torch.arange(n, device=dev)[None, None] > torch.arange(n - rows, n, device=dev)[:, None, None]
+    scores = scores.masked_fill(after, float("-inf"))
+    sinks = torch.logsumexp(scores, -1).mean(0) + torch.randn(heads, device=dev)
+    p = torch.cat([scores, sinks.view(1, -1, 1).expand(rows, -1, 1)], -1).softmax(-1)[..., :-1]
+    want = torch.einsum("thk,kd->thd", p, keys[:, :latent])
+
+    wrapper = FlashInferMLAWrapper(WorkspacePool(dev, size_mb=128).get("main"), num_qo_heads=heads,
+                                   kv_lora_rank=latent, qk_rope_head_dim=rope, page_size=page, sm_scale=scale,
+                                   device=dev)
+    assert not wrapper.fallback
+    wrapper.plan(qo_indptr=torch.tensor([0, rows], dtype=torch.int32),
+                 paged_kv_indptr=torch.tensor([0, pages], dtype=torch.int32),
+                 paged_kv_indices=torch.arange(pages, dtype=torch.int32),
+                 paged_kv_last_page_len=torch.tensor([n - (pages - 1) * page], dtype=torch.int32),
+                 causal=True, dtype=torch.bfloat16)
+
+    class _Plan:
+        def run(self, q_nope, return_lse, q_pe):
+            return wrapper.run(q_nope, q_pe, cache, return_lse=return_lse)
+
+    got = with_sinks(_Plan(), q, sinks, q_pe=q_pe).float()
+    torch.testing.assert_close(got, want, rtol=2e-2, atol=2e-2)
+
+
 def test_pooled_keys_keep_the_pool_s_dtype_and_no_picks_attend_nothing():
     """A pool wider than the keys keeps its width (a bf16 cache would round near ties into the wrong run), and a
     selection of no picks returns zeros rather than dividing by them."""
