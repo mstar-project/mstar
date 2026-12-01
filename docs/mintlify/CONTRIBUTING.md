@@ -1,7 +1,7 @@
 # Mintlify documentation
 
-This directory contains the M* Mintlify site. The existing
-Sphinx source and publishing workflow remain active during migration.
+The MDX files in this directory are the canonical M* guides. Sphinx builds the
+[Python API reference](https://m-star.org/mstar/api.html) from docstrings.
 
 ## Preview and validate
 
@@ -36,43 +36,24 @@ The pinned CLI is a documentation tool only; it is not a Python runtime dependen
    dashboard, then verify the domain and HTTPS before changing public links.
 
 Mintlify's GitHub App publishes updates from the configured branch. The Sphinx
-workflow publishes the existing site independently.
+workflow publishes the API reference and redirects the old guide URLs. Set the
+GitHub Actions repository variable `MINTLIFY_URL` to the published site URL.
+Until it is set, redirects open the corresponding MDX page on GitHub. Old
+`design/*.html` links open their design notes in the repository.
 
 Official instructions: [quickstart](https://www.mintlify.com/docs/quickstart),
 [GitHub](https://www.mintlify.com/docs/deploy/github), and
 [subdirectory setup](https://www.mintlify.com/docs/deploy/monorepo).
 
-## Migration status
+## Maintaining guides
 
-- Installation, quickstart, architecture, serving, clients, models, speech
-  recognition, metrics, environment variables, evaluation, and model authoring
-  are converted from the corresponding `.rst` guides. The introduction and
-  `reference.mdx` provide the landing page and guide navigation.
-- The generated Python API reference continues to use Sphinx. Migrating narrative
-  pages does not replace the docstring generation pipeline. `api.mdx` links to
-  that reference; Python symbol links in the guides open their source on GitHub.
-- Both copies are maintained manually during migration. There is no automatic
-  RST-to-MDX synchronization.
-
-The `.rst` files remain the canonical sources during this transition. Update a
-guide's `.rst` and `.mdx` files in the same PR when changing overlapping content;
-this rule also appears in the [root contributor guide](../../CONTRIBUTING.md#documentation)
-and [AGENTS.md invariant 9](../../AGENTS.md#9-update-the-documentation). Check code blocks,
-tables, callouts, internal links, and section anchors in the local preview.
-
-When editing a reference, compare CLI flags and defaults with the parsers in
-`mstar/cli/main.py` and `mstar/api_server/entrypoint.py`. Check environment
-variables at their read sites and HTTP routes in `rust/server/src/main.rs`.
+Update the relevant guide with the code change. From the repository root, run
+`python -m unittest discover -s test/ci` to check CLI flags and defaults,
+environment variables, HTTP routes and model recipes against the source.
 For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against
 the shipped YAML, extras against `pyproject.toml`, and maturity against the
 README. Follow links to renamed sections in the preview.
 
-Converted headings have explicit IDs, such as `## Metrics {#serving-metrics}`.
+Use an explicit ID for a heading that other pages link to, as in `## Model matrix {#matrix}`.
 Keep an ID stable when editing a heading so incoming section links continue to
 work. For links within Mintlify, use `/page` or `/page#section-id`.
-
-Follow-ups are automated documentation checks, a decision on generated Python API
-reference hosting, and a public-site cutover. At cutover, update the repository's
-contribution and agent instructions to name the new canonical sources. Retire or
-redirect the old site only after checking the replacement and its API-reference
-coverage.

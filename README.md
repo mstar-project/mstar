@@ -69,11 +69,11 @@ mstar serve bagel          # one command — launch a server (default: http://lo
 The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
 and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torch-backend=auto -e .[all]`,
 then build the [Rust extension and HTTP frontend](#rust-extension).
-Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see `docs/installation.rst`).
+Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see [installation](docs/mintlify/installation.mdx#qwen-tts-qwen3-tts)).
 
 To enable flash-attn support (recommended for BAGEL),
 ```bash
-# torch 2.10 built for CUDA 13.x (cu13); on a cu12 torch, build from source (docs/installation.rst)
+# torch 2.10 built for CUDA 13.x (cu13); on a cu12 torch, build from source (docs/mintlify/installation.mdx#no-matching-wheel-build-from-source)
 uv pip install \
   "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 ```
@@ -154,7 +154,7 @@ _Note_: The **first request(s) on a fresh environment can be slow** — often te
 
 Every model is reachable through the SDK and the native `/generate` endpoint; the OpenAI-compatible
 routes cover the chat, speech, transcription, image, and video models. Registry keys, configs and
-per-model notes are in [docs/models.rst](https://m-star.org/mstar/models.html).
+per-model notes are in [the model catalog](docs/mintlify/models.mdx).
 
 ## How it works
 
@@ -183,8 +183,8 @@ From a checkout, build it with [maturin](https://www.maturin.rs): `uv pip instal
 `cargo build --release --manifest-path rust/server/Cargo.toml`.
 The Linux wheels of `mstar-ai` on PyPI carry both, the extension with libzmq 4.3.4 statically linked under
 LGPL-3.0-or-later and its static-linking exception ([PACKAGING.md](https://github.com/mstar-project/mstar/blob/main/PACKAGING.md) has where its source is).
-See the [installation docs](https://m-star.org/mstar/installation.html) and
-[environment variables](https://m-star.org/mstar/environment_variables.html).
+See the [installation docs](docs/mintlify/installation.mdx) and
+[environment variables](docs/mintlify/environment_variables.mdx).
 
 ## Performance
 
@@ -202,7 +202,7 @@ that go stale, we keep the current results and full methodology in the
 
 Issues and pull requests are welcome. Found a bug, or want a model or feature supported?
 **[Open an issue](https://github.com/mstar-project/mstar/issues).** To add a model yourself,
-follow the [Adding a New Model](https://m-star.org/mstar/adding_models.html) guide.
+follow the [Adding a New Model](docs/mintlify/adding_models.mdx) guide.
 PRs to `main` go through review and CI (`ruff`).
 
 ## Citation

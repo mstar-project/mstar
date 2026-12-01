@@ -23,9 +23,7 @@ extensions = [
     "sphinx.ext.autosectionlabel",
     "sphinx.ext.viewcode",
     "sphinx.ext.intersphinx",
-    "myst_parser",
     "sphinx_copybutton",
-    "sphinxcontrib.mermaid",
     "sphinx.ext.mathjax",
 ]
 
@@ -38,26 +36,31 @@ autodoc_default_options = {
     "show-inheritance": True,
 }
 
-myst_enable_extensions = [
-    "dollarmath",
-    "deflist",
-    "colon_fence",
-    "linkify",
-]
-myst_heading_anchors = 3
-myst_fence_as_directive = ["mermaid"]
-
 templates_path = ["_templates"]
-source_suffix = {
-    ".rst": "restructuredtext",
-    ".md": "markdown",
+source_suffix = ".rst"
+root_doc = "api"
+
+# Keep the published Sphinx guide URLs as static redirects, including the old home page.
+guide_pages = (
+    "adding_models", "architecture", "asr", "clients", "environment_variables",
+    "evaluation", "index", "installation", "metrics", "models", "quickstart", "serving",
+)
+mintlify_url = os.environ.get("MINTLIFY_URL", "").rstrip("/")
+docs_source = "https://github.com/mstar-project/mstar/blob/main/docs"
+redirects = {
+    page: f"{mintlify_url}/{'' if page == 'index' else page}" if mintlify_url else f"{docs_source}/mintlify/{page}.mdx"
+    for page in guide_pages
 }
-master_doc = "index"
+# These design notes previously had HTML URLs. Their source stays in the repository.
+for note in ("admission_and_preemption", "episode_state", "runtime_inbox"):
+    redirects[f"design/{note}"] = f"{docs_source}/design/{note}.md"
+html_additional_pages = dict.fromkeys(redirects, "guide_redirect.html")
+html_context = {"redirects": redirects}
+
 language = "en"
 exclude_patterns = ["_build", "mintlify", "Thumbs.db", ".DS_Store"]
 
 html_theme = "sphinx_book_theme"
-html_static_path = ["_static"]
 html_title = f"{project} v{version} Documentation"
 html_copy_source = True
 html_last_updated_fmt = ""

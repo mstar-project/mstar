@@ -40,10 +40,10 @@ extension (`rust/`) and the `mstar-server` HTTP frontend binary
 (`rust/server/`, installed into the environment's `bin/`). `setup.py` compiles
 both with setuptools-rust only when `CIBUILDWHEEL=1`; every other build,
 including `pip install -e .`, is pure Python, and a checkout builds the Rust
-parts with maturin and cargo (docs/installation.rst). pip picks the matching
+parts with maturin and cargo (docs/mintlify/installation.mdx#rust). pip picks the matching
 manylinux wheel and falls back to the pure one elsewhere, which can import
 mstar but cannot serve until the extension and `mstar-server` are built
-(docs/installation.rst).
+(docs/mintlify/installation.mdx#rust).
 
 - **Compiler.** `rust-toolchain.toml` at the repo root pins the Rust version
   for CI, the release wheels and local builds. Bump it there.

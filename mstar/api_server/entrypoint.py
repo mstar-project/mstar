@@ -3096,7 +3096,7 @@ def _ws_max_size(config: dict) -> int:
 def _uvicorn_config(app, host: str, port: int, config: dict) -> uvicorn.Config:
     # Per-message deflate is negotiated server-wide, for every WebSocket route,
     # so it is the deployment's to turn off (see ws_per_message_deflate in
-    # docs/serving.rst); on by default, as uvicorn's. With no log config of its
+    # docs/mintlify/reference/config.mdx#api-server); on by default, as uvicorn's. With no log config of its
     # own, uvicorn's records reach the root logger and its writer thread.
     return uvicorn.Config(
         app, host=host, port=port, access_log=False, log_config=None,

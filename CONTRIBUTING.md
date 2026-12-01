@@ -27,9 +27,8 @@ The Python HTTP frontend is being retired in favor of the Rust one (`rust/server
 
 ### Documentation
 
-During the Mintlify migration, `docs/*.rst` remains the canonical source. If a guide
-has a counterpart in `docs/mintlify/`, update its `.rst` and `.mdx` files in the
-same PR, including model, resource, installation, and environment-variable changes.
+The guides in `docs/mintlify/` are canonical. Update the relevant MDX page in the
+same PR as model, resource, installation, and environment-variable changes.
 See [the Mintlify contributor guide](docs/mintlify/CONTRIBUTING.md) for preview and
 validation commands. The generated Python API reference remains on Sphinx.
 
@@ -188,7 +187,7 @@ and recent operations to a failure; rerun one with the node id pytest prints.
 
 ## Adding a model
 
-Start with the [Adding a New Model](https://mstar-project.github.io/mstar/adding_models.html)
+Start with the [Adding a New Model](docs/mintlify/adding_models.mdx)
 guide — it walks through the component graph, Walks, and the submodule pattern.
 
 By contributing, you agree that your contributions are licensed under the repository's
