@@ -10,7 +10,9 @@ description = "Alias for the M* multimodal inference engine (installs mstar-ai).
 readme = "README.md"
 requires-python = ">=3.12"
 authors = [{name = "mstar-serve"}]
-dependencies = ["mstar-ai"]
+# The engine of this version: unpinned, `pip install -U mstar-serve` upgraded
+# the alias and left an older engine in place.
+dependencies = ["mstar-ai==0.3.0"]
 
 # Mirror mstar-ai's extras so `mstar-serve[bagel]`, `mstar-serve[all]`, etc.
 # forward to the real package instead of silently installing the bare engine.

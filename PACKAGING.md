@@ -14,8 +14,13 @@ mstar --help
 ```
 
 `mstar-project` and `mstar-serve` are alias packages (under
-`packaging/aliases/`) that carry no code and just depend on `mstar-ai`, so
-`pip install mstar-project` resolves to the same thing. They mirror mstar-ai's
+`packaging/aliases/`) that carry no code and just depend on `mstar-ai` of
+their own version (from the alias release after 0.3.0; 0.3.0's and earlier
+require any `mstar-ai`), so `pip install mstar-project` resolves to the same thing
+and `pip install -U mstar-project` upgrades the engine too (with the extras a
+user installed, `pip install -U "mstar-project[all]"`, or a new release's new
+optional dependencies are left out; with both aliases installed, upgrade both
+in one command, or the one left behind holds the engine back). They mirror mstar-ai's
 extras, so `pip install "mstar-project[all]"` forwards to `mstar-ai[all]`. Keep
 their `[project.optional-dependencies]` in sync when mstar-ai's extras change.
 PyPI treats `mstar-ai`, `mstar_ai`, `mstar.ai` and `MSTAR-AI` as one name.
@@ -85,7 +90,8 @@ Version lives in `pyproject.toml` (`[project] version`), and the alias
 packages carry the same version in `packaging/aliases/*/pyproject.toml`. To
 release:
 
-1. Bump the version in all three pyproject files and land it on `main`.
+1. Bump the version in all three pyproject files, and the aliases' `mstar-ai==` pin with it
+   (test/ci/test_alias_packages.py checks both), and land it on `main`.
 2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages

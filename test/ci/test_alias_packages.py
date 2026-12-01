@@ -1,5 +1,6 @@
 """The alias packages (packaging/aliases/*) forward to mstar-ai: same version,
-and every mstar-ai extra under the same name, so `pip install
+pinned to the engine of that version (so `pip install -U mstar-serve` upgrades
+the engine too), and every mstar-ai extra under the same name, so `pip install
 "mstar-serve[flux2_klein]"` installs the extra instead of the bare engine."""
 
 import tomllib
@@ -36,7 +37,7 @@ class AliasPackagesTest(unittest.TestCase):
         for path in ALIASES:
             with self.subTest(alias=path.parent.name):
                 alias = project(path)
-                self.assertEqual(alias["dependencies"], ["mstar-ai"])
+                self.assertEqual(alias["dependencies"], [f"mstar-ai=={self.engine['version']}"])
                 self.assertEqual(alias["urls"]["Homepage"], "https://github.com/mstar-project/mstar")
 
 
