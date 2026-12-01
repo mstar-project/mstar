@@ -30,6 +30,7 @@ from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
+    InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
     TokenStop,
@@ -92,6 +93,16 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
             segments=[Segment(rid, _MAIN, inp.input_seq_len) for rid, inp in zip(request_ids, inputs, strict=True)],
             state=state,
         )
+
+    def get_input_sequence_len(self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList,
+                               **kwargs) -> InputSeqLenInfo | None:
+        """A prompt's length, which the prefill walk's token budget (`PREFILL_TOKENS`) packs steps by: a node that
+        reports none is scheduled with no budget at all. A decode row is one token."""
+        if graph_walk == "decode":
+            return InputSeqLenInfo(1)
+        if graph_walk == "prefill" and "text_inputs" in inputs:
+            return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
+        return None
 
     # ── capture ──
 

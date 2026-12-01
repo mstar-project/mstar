@@ -78,9 +78,9 @@ def _run_scores_kernel(
     t = tl.program_id(0).to(tl.int64)
     j0 = tl.program_id(1) * BLOCK_R
     pos = tl.load(pos_ptr + t).to(tl.int64)
-    # the complete runs before the row's own, which `_top_runs_kernel` reads only for a row of more than B of them:
-    # a block past them, or of a row of B or fewer, scores nothing
-    n = pos // G
+    # the complete runs before the row's own that were asked for, which `_top_runs_kernel` reads only for a row of
+    # more than B of them (its ``reach``): a block past them, or of a row of B or fewer, scores nothing
+    n = tl.minimum(pos // G, R)
     if (j0 < n) & (n > B):
         j = j0 + tl.arange(0, BLOCK_R)
         table = tl.load(table_ptr + t).to(tl.int64)

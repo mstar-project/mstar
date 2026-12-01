@@ -367,6 +367,32 @@ def test_declared_state_validates_and_binds():
             "index"} <= keys
 
 
+def test_prefill_steps_pack_prompts_by_the_token_budget():
+    """The prefill walk carries a token budget, and the submodule reports each row's length: a node that reports none
+    is scheduled with no budget at all (`MicroScheduler`). Under it whole prompts pack up to the budget, and one
+    longer than it runs alone."""
+    from mstar.model.hy4_flash.components.language_model import Hy4FlashForCausalLM
+    from mstar.model.hy4_flash.hy4_flash_model import Hy4FlashModel
+    from mstar.model.hy4_flash.submodules import PREFILL_TOKENS, Hy4FlashLLMSubmodule
+    from mstar.model.submodule_base import NodeSubmodule
+    from mstar.worker.batch_builder import fill_token_budget_in_start_order as fill
+
+    policy = Hy4FlashModel("", config_variant="reduced").chunking_policy_of()[("LLM", "prefill")]
+    assert policy.max_batch_tokens == PREFILL_TOKENS and not policy.chunkable
+    # what `Engine.declares_input_sequence_len` asks
+    assert Hy4FlashLLMSubmodule.get_input_sequence_len is not NodeSubmodule.get_input_sequence_len
+    cfg = Hy4FlashConfig.reduced()
+    sub = Hy4FlashLLMSubmodule(Hy4FlashForCausalLM(cfg), cfg)
+    prompt = {"text_inputs": [torch.zeros(37, dtype=torch.long)]}
+    assert sub.get_input_sequence_len("prefill", None, prompt).seq_len == 37
+    assert sub.get_input_sequence_len("decode", None, {"text_inputs": [torch.zeros(1, dtype=torch.long)]}).seq_len == 1
+    # the default (FIFO) builder's share: whole prompts while they fit, the rest wait
+    rows = list(range(64))
+    take, waiting = fill(rows, dict.fromkeys(rows, 1500), set(), PREFILL_TOKENS)
+    assert len(take) == PREFILL_TOKENS // 1500 and len(waiting) == 64 - len(take)
+    assert fill([0], {0: PREFILL_TOKENS + 10}, set(), PREFILL_TOKENS)[0] == {0: PREFILL_TOKENS + 10}
+
+
 @pytest.mark.parametrize("cuda_graphs, graph_compile", [(True, True), (False, False)])
 def test_decode_capture_and_compile_regions(cuda_graphs, graph_compile):
     """Decode declares one batched capture, which compiles nothing whole; every compile region names a module or a
