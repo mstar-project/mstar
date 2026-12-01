@@ -98,6 +98,10 @@ class Mxfp4Experts(nn.Module):
                      "down_proj_blocks", "down_proj_scales", "down_proj_bias"):
             delattr(self, name)
         self.backend = backend
+        if device.type != "cpu":
+            # Hand this layer's checkpoint copies and layout temporaries back whole before the next layer lays out:
+            # a later layer's tensors carved out of them would pin their segments, 16 GiB of the 120b's otherwise.
+            torch.accelerator.empty_cache()
         return backend
 
     def autotune(self, top_k: int, dtype: torch.dtype) -> None:
