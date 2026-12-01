@@ -54,6 +54,45 @@
         "1536": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "down": {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}}},
         "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "down": {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}}}
       }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"E": 128, "K": 2816, "N": 1408, "top_k": 8},
+      "provenance": {"device": "NVIDIA H200", "arch": "sm_90", "date": "2026-12-01", "harness": "python -m benchmark.kernels.sweep moe_gemm --dtype bfloat16 --shape E=128,N=1408,K=2816,top_k=8", "torch": "2.12.1+cu129", "triton": "3.7.1", "mstar": "6c09e022c", "note": "Gemma 4 26B-A4B experts, TP1. M=1 keeps the built-in tiles: the swept row (28.9 vs 35.1 us alone) made served c1 decode slower (ITL 4.61 vs 4.36 ms)"},
+      "rows": {
+        "1": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "down": {}}},
+        "2": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 5, "down": {"num_stages": 3}}},
+        "4": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "down": {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64}}},
+        "8": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 4, "down": {"BLOCK_SIZE_K": 64, "num_warps": 8, "num_stages": 5}}},
+        "16": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_K": 64, "num_warps": 8, "num_stages": 5}}},
+        "24": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_stages": 5}}},
+        "48": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_K": 64, "num_stages": 5}}},
+        "64": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 4, "down": {"BLOCK_SIZE_K": 64, "num_warps": 8, "num_stages": 5}}},
+        "96": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 4, "down": {"BLOCK_SIZE_K": 64, "num_stages": 5}}},
+        "128": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 2, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_stages": 5}}},
+        "256": {"impl": "triton", "config": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 2, "down": {"BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "num_warps": 8, "num_stages": 4}}},
+        "512": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 8, "num_stages": 4, "down": {"BLOCK_SIZE_K": 64}}},
+        "2048": {"impl": "triton", "config": {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 256, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 8, "num_stages": 4, "down": {}}},
+        "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 128, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 256, "GROUP_SIZE_M": 8, "num_warps": 8, "num_stages": 4}}}
+      },
+      "measured": {
+        "1": {"us": 35.11, "default_us": 35.11, "triton_us": 28.86},
+        "2": {"us": 49.98, "default_us": 52.09, "triton_us": 49.98},
+        "4": {"us": 87.16, "default_us": 89.78, "triton_us": 87.16},
+        "8": {"us": 150.31, "default_us": 167.23, "triton_us": 150.31},
+        "16": {"us": 234.6, "default_us": 255.25, "triton_us": 234.6},
+        "24": {"us": 281.74, "default_us": 290.64, "triton_us": 281.74},
+        "32": {"us": 312.88, "default_us": 327.65, "triton_us": 312.88},
+        "48": {"us": 339.26, "default_us": 356.27, "triton_us": 339.26},
+        "64": {"us": 351.37, "default_us": 368.53, "triton_us": 351.37},
+        "96": {"us": 359.99, "default_us": 378.76, "triton_us": 359.99},
+        "128": {"us": 365.62, "default_us": 380.99, "triton_us": 365.62},
+        "256": {"us": 376.2, "default_us": 587.42, "triton_us": 376.2},
+        "512": {"us": 396.44, "default_us": 626.65, "triton_us": 396.44},
+        "1024": {"us": 443.01, "default_us": 683.38, "triton_us": 443.01},
+        "2048": {"us": 574.42, "default_us": 918.53, "triton_us": 574.42},
+        "4096": {"us": 929.27, "default_us": 1587.25, "triton_us": 929.27}
+      }
     }
   ]
 }
