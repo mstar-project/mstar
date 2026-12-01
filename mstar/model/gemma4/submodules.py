@@ -19,9 +19,17 @@ from mstar.model.submodule_base import ModelInputsFromEngine
 
 
 class LLMSubmodule(DeclaredTokenDecoder):
-    # The prompt ladder of Qwen3.5's node (see its comment): powers of two to 8192, and
-    # 1152-1792 so a prompt a little past 1024 tokens doesn't pad to 2048.
-    PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048, 4096, 8192]
+    # Tokens a chunked prefill step runs (`Gemma4Model.get_chunking_policies`), as Qwen3.5's and
+    # Ripple's nodes do, so no prompt step holds the decode rows beside it past this.
+    MAX_BATCH_TOKENS = 2048
+    # Qwen3.5's ladder up to the budget: powers of two, and 1152-1792 so a prompt a little past
+    # 1024 tokens doesn't pad to 2048.
+    PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024, 1152, 1280, 1536, 1792, 2048]
+    # A mixed step's decode rows (up to the largest mixed capture batch) leave its chunk at least
+    # `min_chunk_tokens`, so it can pass the budget by that many: Qwen3.5's slack rung.
+    MIXED_TOKEN_BUCKETS = [
+        32, 64, 128, 256, 512, 1024, 2048, MAX_BATCH_TOKENS + DeclaredTokenDecoder.MIXED_CAPTURE_BATCH_SIZES[-1],
+    ]
 
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,

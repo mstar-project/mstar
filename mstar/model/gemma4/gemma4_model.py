@@ -27,9 +27,11 @@ from mstar.model.gemma4.config import (
     SLIDING_ATTN,
     Gemma4Config,
 )
+from mstar.model.keys import MIXED, PREFILL_TEXT
 from mstar.model.multimodal import PromptPart, messages_from_parts
 from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.rebuild import RebuildPolicy
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
@@ -66,7 +68,8 @@ class Gemma4Model(DeclaredDecoderModel):
                 KV_CACHE, nodes={"LLM"}, layers=t.sliding_layers,
                 entry=KVEntry(heads=t.num_key_value_heads, head_dim=t.head_dim),
                 max_len=t.max_position_embeddings,
-                positions=Positions(rope=Rope(theta=t.sliding_rope_theta)),
+                # the reference rounds cos/sin to the activations' dtype before rotating
+                positions=Positions(rope=Rope(theta=t.sliding_rope_theta, table_dtype=torch.bfloat16)),
                 reads={SLIDING_ATTN: Read(mask=Window(t.sliding_window), op=attend)},
             ),
             # rotated in the forward (`ProportionalRope`), at the sliding array's positions
@@ -84,6 +87,20 @@ class Gemma4Model(DeclaredDecoderModel):
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         return {SLIDING_ATTN: {"splits": (MIXED_SPLIT,)}, GLOBAL_ATTN: {"splits": (MIXED_SPLIT,)}}
+
+    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        # not yet dropped: no drop and rebuild has run through these two pools
+        return {}
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        from mstar.model.gemma4.submodules import LLMSubmodule
+
+        budget = LLMSubmodule.MAX_BATCH_TOKENS
+        return {"LLM": (
+            ChunkingPolicy(walks=(PREFILL_TEXT,), chunkable=True, max_batch_tokens=budget),
+            # carries the budget for the steps that mix a chunk with decode rows
+            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
+        )}
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         # No prefix keys: a pool that keeps a sliding window doesn't prefix cache yet, and

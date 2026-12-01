@@ -30,6 +30,7 @@ from torch import nn
 from mstar.distributed.communication import CommGroup
 from mstar.engine.state import add_read, rope
 from mstar.model.components import RMSNorm
+from mstar.model.components.decoder_layer import eager_frame
 from mstar.model.components.distributed import (
     ColumnParallelLinear,
     QKVParallelLinear,
@@ -168,10 +169,14 @@ class Gemma4Experts(FusedExperts):
     def _dispatch(self, hidden_states, routing_weights, selected_experts, skip_invalid, alignment=None, lora=None):
         if lora is not None:
             raise NotImplementedError("Gemma 4's experts take no LoRA")
-        if _fused_experts is not None and hidden_states.is_cuda:
+        if hidden_states.device.type != "cpu":
+            if _fused_experts is None:
+                # the loop below syncs on every expert's token count, which a captured step can't
+                raise RuntimeError("Gemma 4's experts need the Triton fused MoE kernel off the CPU; install triton")
+            # the routing weights stay fp32, as the reference's: the kernel scales its fp32 accumulator
             return _fused_experts(
-                hidden_states, self.gate_up_proj, self.down_proj, routing_weights.to(hidden_states.dtype),
-                selected_experts, activation="gelu", skip_invalid=skip_invalid, alignment=alignment,
+                hidden_states, self.gate_up_proj, self.down_proj, routing_weights, selected_experts,
+                activation="gelu", skip_invalid=skip_invalid, alignment=alignment,
             )
         return _experts_loop(
             hidden_states, self.gate_up_proj, self.down_proj, routing_weights, selected_experts,
@@ -229,6 +234,8 @@ class Gemma4DecoderLayer(nn.Module):
         """``x``, the residual stream, which this overwrites, and ``h``, its input norm, in;
         the next residual stream out."""
         a = self.post_attention_layernorm(self.self_attn(h), cg)
+        # one fused kernel, which normalizes the fp32 sum and stores it rounded; the reference
+        # rounds the sum first, a rounding-level difference
         h, residual = self.pre_feedforward_layernorm.forward_residual(a, x)
         if not self.moe:
             m = self.post_feedforward_layernorm(self.mlp(h), cg)
@@ -259,11 +266,22 @@ class Gemma4TextModel(nn.Module):
         )
         self.norm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
 
+    def _apply(self, fn, recurse=True):
+        # The engine casts the node to its dtype, which would round the frequencies (bf16 puts a
+        # global angle off by radians at a few thousand positions): rebuild them in fp32 wherever
+        # the buffer moved.
+        result = super()._apply(fn, recurse=recurse)
+        self.global_inv_freq = self.global_rope.inv_freq.to(self.global_inv_freq.device)
+        return result
+
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids) * self._embed_scale
 
+    @eager_frame
     def forward(self, hidden: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        """``hidden``: ``(tokens, hidden)``; ``positions``: the step's ``(tokens,)`` ids."""
+        """``hidden``: ``(tokens, hidden)``; ``positions``: the step's ``(tokens,)`` ids. The loop
+        runs uncompiled and each layer compiles as a frame of its own, which every layer of a
+        kind reuses, rather than all 60 inlined into one graph."""
         self.global_rope.set(positions, self.global_inv_freq, hidden.dtype)
         cg = self.comm_group
         # the residual stream is updated in place, so not the caller's tensor
@@ -303,8 +321,8 @@ class Gemma4ForCausalLM(nn.Module):
         return self.model(input_embeds, positions)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """``cap * tanh(lm_head(x) / cap)``, in fp32."""
-        x = self.lm_head(hidden).float()
-        if self._cap is None:
-            return x
-        return self._cap * torch.tanh(x / self._cap)
+        """``cap * tanh(lm_head(x) / cap)`` in the head's dtype, as the reference caps them, then fp32."""
+        x = self.lm_head(hidden)
+        if self._cap is not None:
+            x = torch.tanh(x / self._cap) * self._cap
+        return x.float()

@@ -1,0 +1,90 @@
+---
+title: "Gemma 4"
+description: "Serve Gemma 4 31B or 26B-A4B on one GPU and send a chat request."
+---
+
+Gemma 4 31B (dense) and 26B-A4B (mixture of experts, about 4B active) serve text in and text out. Images, audio and the 12B, E4B and E2B checkpoints are not served yet.
+
+## Install and start {#serve}
+
+The BF16 weights are about 62 GB (31B) and 52 GB (26B-A4B). Each default layout uses one 141 GB GPU.
+
+### `gemma4_31b` {#run-gemma4-31b}
+
+Text → text. The default `gemma4_31b.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve gemma4_31b
+```
+
+[Send the request](#chat).
+
+### `gemma4_26b_a4b` {#run-gemma4-26b-a4b}
+
+Text → text. The default `gemma4_26b_a4b.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve gemma4_26b_a4b
+```
+
+[Send the request](#chat).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Chat {#chat}
+
+Ask a question and read the reply. Replace `gemma4_31b` with `gemma4_26b_a4b` for the other launcher.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.chat("What is the capital of France? Answer in one sentence.").text)
+```
+
+**OpenAI**
+
+```python
+from openai import OpenAI
+
+client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
+reply = client.chat.completions.create(
+    model="gemma4_31b",
+    messages=[{"role": "user", "content": "What is the capital of France? Answer in one sentence."}],
+    max_tokens=64,
+)
+print(reply.choices[0].message.content)
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/gemma4_31b.yaml` | 1 | none | One 141 GB GPU. |
+| `configs/gemma4_26b_a4b.yaml` | 1 | none | One 141 GB GPU. |
+
+Each model keeps two KV pools: `kv_cache` for the sliding-window layers (head dim 256) and `kv_global` for the global layers (head dim 512). Both configs set `prefix_cache: false`.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI route.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `enable_thinking` | the template's (off) | `true` asks the chat template for a thinking turn. |
+| `top_k`, `min_p`, `repetition_penalty` | the checkpoint's | Sampling defaults come from the checkpoint's `generation_config.json` (temperature 1, top_p 0.95, top_k 64). A `min_p` above 0 is refused unless that file sets one. |
+
+## Limits {#limits}
+
+- Images, audio and video are refused.
+- No prefix cache: the sliding layers' pool does not prefix cache yet.
+- The sliding layers' pool keeps every token of a request, not only its last 1024, so long requests hold more KV than the window needs.
+- The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.

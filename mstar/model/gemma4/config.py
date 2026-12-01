@@ -58,6 +58,12 @@ class Gemma4Config:
         ]
         if text.hidden_activation != "gelu_pytorch_tanh":
             refused.append(f"hidden_activation={text.hidden_activation!r}")
+        # "all" makes every layer bidirectional; "vision" changes images' masks only, and no image is served
+        if text.use_bidirectional_attention not in (None, "vision"):
+            refused.append(f"use_bidirectional_attention={text.use_bidirectional_attention!r}")
+        # the loader reads the text tower alone, so an untied head would stay unloaded
+        if not text.tie_word_embeddings or raw.get("tie_word_embeddings") is False:
+            refused.append("tie_word_embeddings=False")
         if refused:
             # the E2B / E4B layout: per-layer embeddings and KV-shared layers
             raise NotImplementedError(f"this Gemma 4 port does not run {', '.join(refused)} yet")

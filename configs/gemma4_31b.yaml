@@ -4,15 +4,16 @@ max_seq_len: 32768
 resources:
   # The 50 sliding layers: 16 KV heads x 256 dims x 2 (k, v) x bf16 = 800 KiB a token, so a
   # 128-token page is 100 MiB. A pool whose every layer reads through the 1024-token window
-  # keeps every token for now, so this holds about 61K tokens in flight (48 GiB).
+  # keeps every token for now, so this holds about 77K tokens in flight (59 GiB): 64 requests
+  # of 1.2K tokens.
   kv_cache:
-    max_num_pages: 480
+    max_num_pages: 600
     max_seq_len: 32768
     prefix_cache: false
   # The 10 global layers: 4 KV heads x 512 dims x 2 x bf16 = 80 KiB a token, 10 MiB a page,
-  # the same pages as the sliding pool (4.7 GiB).
+  # the same pages as the sliding pool (5.9 GiB).
   kv_global:
-    max_num_pages: 480
+    max_num_pages: 600
     max_seq_len: 32768
     prefix_cache: false
 

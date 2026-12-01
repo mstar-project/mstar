@@ -1,11 +1,13 @@
 """Gemma 4's text stack against transformers' on tiny random configs, the 31B's layout and the
 26B-A4B's (experts beside the dense MLP): a prompt three windows long, then decode steps fed the
 reference's own tokens, every position's logits compared. The stack runs through the declared
-arrays' real handles, over attention and position doubles that keep every token; the doubles
-apply the declared window and scale, as the paged kernels do."""
+arrays' real handles, over attention and position doubles that keep every token and apply the
+window and scale the declarations resolve to, as the paged kernels do; the global layers' positions
+come through the node's `decoder_kwargs`."""
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -16,11 +18,19 @@ pytest.importorskip("transformers.models.gemma4.modeling_gemma4")
 
 from mstar.engine.resources.step import StepContext  # noqa: E402
 from mstar.engine.state import ArrayStep, Segment, SubmoduleStep  # noqa: E402
-from mstar.engine.state.adapters import node_handles  # noqa: E402
-from mstar.model.components.gemma4 import Gemma4TextConfig  # noqa: E402
+from mstar.engine.state.adapters import build_specs, node_handles  # noqa: E402
+from mstar.model.components.gemma4 import Gemma4TextConfig, inv_freq_proportional  # noqa: E402
 from mstar.model.gemma4.components.language_model import Gemma4ForCausalLM  # noqa: E402
-from mstar.model.gemma4.config import GLOBAL_ATTN, GLOBAL_KV, KV_CACHE, SLIDING_ATTN  # noqa: E402
+from mstar.model.gemma4.config import (  # noqa: E402
+    GLOBAL_ATTN,
+    GLOBAL_KV,
+    KV_CACHE,
+    SAMPLER,
+    SLIDING_ATTN,
+    Gemma4Config,
+)
 from mstar.model.gemma4.gemma4_model import Gemma4Model  # noqa: E402
+from mstar.model.gemma4.submodules import LLMSubmodule  # noqa: E402
 from mstar.model.gemma4.weight_loader import load_text_tensors  # noqa: E402
 
 WINDOW = 8
@@ -53,10 +63,13 @@ class _KV:
 
 
 class _Attention:
+    """Causal attention over every token the double keeps, masked to ``window`` at ``scale``, as an
+    attention resource built from the spec would run it."""
+
     requires_kv_write = True
 
-    def __init__(self, kv, window=None):
-        self.kv, self.window = kv, window
+    def __init__(self, kv, config):
+        self.kv, self.window, self.scale = kv, config.sliding_window, config.sm_scale
 
     def run(self, q, *, label, kv_cache_layer, k, v, layer_idx):
         keys, values = self.kv.cache[label, layer_idx]
@@ -69,7 +82,7 @@ class _Attention:
         groups = q.shape[1] // keys.shape[1]
         keys, values = keys.repeat_interleave(groups, 1), values.repeat_interleave(groups, 1)
         out = F.scaled_dot_product_attention(
-            q.transpose(0, 1), keys.transpose(0, 1), values.transpose(0, 1), attn_mask=mask, scale=1.0,
+            q.transpose(0, 1), keys.transpose(0, 1), values.transpose(0, 1), attn_mask=mask, scale=self.scale,
         )
         return out.transpose(0, 1).contiguous()
 
@@ -111,7 +124,9 @@ def _hf(cfg: dict):
     return model
 
 
-def _ours(hf, cfg: dict) -> tuple[Gemma4ForCausalLM, dict]:
+def _ours(hf, cfg: dict) -> tuple[LLMSubmodule, _Positions]:
+    """Our stack with ``hf``'s weights, as the node that runs it, bound to doubles of the resources
+    its declarations resolve to."""
     config = Gemma4TextConfig.from_dict(cfg)
     model = Gemma4ForCausalLM(config).eval()
     # the checkpoint's names: the multimodal model's text tower, its head tied
@@ -121,30 +136,30 @@ def _ours(hf, cfg: dict) -> tuple[Gemma4ForCausalLM, dict]:
     stub = SimpleNamespace(
         config=SimpleNamespace(text=config), _sampler_spec=lambda vocab: SimpleNamespace(enable_min_p=False),
     )
-    arrays = [d for d in Gemma4Model.declare_state(stub) if d.name in (KV_CACHE, GLOBAL_KV)]
+    declared = Gemma4Model.declare_state(stub)
+    specs = {spec.resource_key: spec for spec in build_specs(declared)}
     sliding_kv, global_kv = _KV(), _KV()
     positions = _Positions(config.sliding_rope_theta)
     resources = {
-        KV_CACHE: sliding_kv, "rope": positions, SLIDING_ATTN: _Attention(sliding_kv, WINDOW),
-        GLOBAL_KV: global_kv, GLOBAL_ATTN: _Attention(global_kv),
+        KV_CACHE: sliding_kv, "rope": positions, GLOBAL_KV: global_kv, SAMPLER: SimpleNamespace(),
+        SLIDING_ATTN: _Attention(sliding_kv, specs[SLIDING_ATTN].config),
+        GLOBAL_ATTN: _Attention(global_kv, specs[GLOBAL_ATTN].config),
     }
-    handles = node_handles(SimpleNamespace(declare_state=lambda: arrays), "LLM", resources)
-    for module in model.modules():
-        if hasattr(module, "bind_state"):
-            module.bind_state(handles)
-    return model, {"handles": handles, "positions": positions}
+    node = LLMSubmodule(model, SimpleNamespace(stop_token_ids=(1,), hidden_size=config.hidden_size))
+    node.bind_node_state(node_handles(SimpleNamespace(declare_state=lambda: declared), "LLM", resources))
+    return node, positions
 
 
-def _step(model, state, ids: torch.Tensor, start: int) -> torch.Tensor:
+def _step(node: LLMSubmodule, positions: _Positions, ids: torch.Tensor, start: int) -> torch.Tensor:
     """One step of ``ids`` at positions from ``start``, as the engine brackets it; every token's logits."""
-    pos = torch.arange(start, start + len(ids))
-    state["positions"].ids["main"] = pos
-    for handle in state["handles"].values():
+    positions.ids["main"] = torch.arange(start, start + len(ids))
+    for handle in (node.state_handles[KV_CACHE], node.state_handles[GLOBAL_KV]):
         step = SubmoduleStep(segments=[Segment("r", "main", len(ids))], state={handle.name: ArrayStep()})
         step.set_ctx(StepContext(("r",), "walk", 0, False))
         handle.end_step(step)
         handle.begin_step(step)
-    hidden = model(model.embed(ids), label="main", positions=pos)
+    model = node.model
+    hidden = model(model.embed(ids), label="main", **node.decoder_kwargs("prefill_text", None, len(ids)))
     return model.logits(hidden)
 
 
@@ -152,7 +167,7 @@ def _step(model, state, ids: torch.Tensor, start: int) -> torch.Tensor:
 def test_prefill_past_the_window_then_decode_match_transformers(cfg):
     torch.manual_seed(1)
     hf = _hf(cfg)
-    ours, state = _ours(hf, cfg)
+    node, positions = _ours(hf, cfg)
     prompt = torch.randint(0, cfg["vocab_size"], (3 * WINDOW,))
     with torch.no_grad():
         # the reference's greedy continuation, then its logits over the whole sequence
@@ -161,22 +176,26 @@ def test_prefill_past_the_window_then_decode_match_transformers(cfg):
             next_id = hf(sequence[None]).logits[0, -1].argmax()
             sequence = torch.cat([sequence, next_id[None]])
         want = hf(sequence[None]).logits[0]
-        got = [_step(ours, state, prompt, 0)]
+        got = [_step(node, positions, prompt, 0)]
         for i in range(len(prompt), len(sequence)):
-            got.append(_step(ours, state, sequence[i:i + 1], i))
-    got = torch.cat(got)
-    torch.testing.assert_close(got, want, rtol=1e-4, atol=1e-4)
+            got.append(_step(node, positions, sequence[i:i + 1], i))
+    torch.testing.assert_close(torch.cat(got), want, rtol=1e-4, atol=1e-4)
 
 
-def test_the_config_refuses_what_this_port_does_not_run(tmp_path):
-    import json
+def test_the_global_rope_frequencies_stay_fp32_through_the_engines_cast():
+    """The engine casts a node to its dtype; bf16 frequencies would put a global angle off by radians
+    a few thousand positions in."""
+    config = Gemma4TextConfig.from_dict(TINY)
+    model = Gemma4ForCausalLM(config).to(torch.bfloat16)
+    want = inv_freq_proportional(config.global_head_dim, config.global_rope_theta, 0.25)[:4]
+    assert model.model.global_inv_freq.dtype == torch.float32
+    torch.testing.assert_close(model.model.global_inv_freq, want, rtol=0, atol=0)
 
-    from mstar.model.gemma4.config import Gemma4Config
 
-    raw = {"text_config": {**TINY, "hidden_size_per_layer_input": 256, "rope_parameters": {
-        "sliding_attention": {"rope_type": "default", "rope_theta": 10000.0},
-        "full_attention": {"rope_type": "proportional", "rope_theta": 1e6, "partial_rotary_factor": 0.25},
-    }}}
-    (tmp_path / "config.json").write_text(json.dumps(raw))
-    with pytest.raises(NotImplementedError, match="hidden_size_per_layer_input"):
+@pytest.mark.parametrize("field, value", [
+    ("hidden_size_per_layer_input", 256), ("use_bidirectional_attention", "all"), ("tie_word_embeddings", False),
+])
+def test_the_config_refuses_what_this_port_does_not_run(tmp_path, field, value):
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": {**TINY, field: value}}))
+    with pytest.raises(NotImplementedError, match=field):
         Gemma4Config.from_hf(tmp_path)

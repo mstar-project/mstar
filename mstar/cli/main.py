@@ -78,7 +78,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "minimax_h3": "minimax_h3.yaml",
     # bf16 fits one 141 GB GPU; muse_glimmer_tp2.yaml for two 80 GB ones
     "muse_glimmer": "muse_glimmer.yaml",
-    # bf16 on one 141 GB GPU each; gemma4_31b_tp2.yaml for two 80 GB ones
+    # bf16 on one 141 GB GPU each
     "gemma4_31b": "gemma4_31b.yaml",
     "gemma4_26b_a4b": "gemma4_26b_a4b.yaml",
     # bf16 on four 80 GB GPUs; ripple_65b_tp2.yaml for two 141 GB ones
@@ -159,6 +159,7 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     ]
     if model in (
         "bagel", "bagel_cfg_parallel", "qwen3_omni", "command_a_plus", "minicpm_o", "muse_glimmer", "ripple_65b",
+        "gemma4_31b", "gemma4_26b_a4b",
     ):
         lines.append("    print(client.chat(\"Hello!\").text)")
     if model in ("bagel", "bagel_cfg_parallel"):
@@ -225,11 +226,11 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     if model in ("bagel", "qwen3_omni", "orpheus", "kokoro", "cosmos3", "cosmos3_super",
                  "whisper_large", "whisper_large_v3_turbo", "higgs_audio", "qwen3_asr", "qwen3_asr_realtime",
                  "flux2_klein", "flux2_klein_9b", "z_image_turbo", "ltx2_5", "minimax_h3",
-                 "muse_glimmer", "ripple_65b", "phi4mm"):
+                 "muse_glimmer", "ripple_65b", "phi4mm", "gemma4_31b", "gemma4_26b_a4b"):
         lines += ["", "  OpenAI-compatible:",
                   "    from openai import OpenAI",
                   f"    oai = OpenAI(base_url=\"{base}/v1\", api_key=\"{oai_key}\")"]
-        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b", "phi4mm"):
+        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b", "phi4mm", "gemma4_31b", "gemma4_26b_a4b"):
             lines.append(f"    oai.chat.completions.create(model=\"{model}\", "
                          "messages=[{\"role\":\"user\",\"content\":\"hi\"}])")
         if model in ("orpheus", "qwen3_omni", "kokoro"):
