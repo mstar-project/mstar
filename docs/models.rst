@@ -949,7 +949,7 @@ fused all-reduce adds up with the residual, as for a dense MLP. A node group's
 (``configs/qwen3_5_122b_a10b_tp2_ep.yaml``); the shared expert stays TP.
 The 35B-A3B serves on one 141 GB H200 (about 70 GB of weights plus 16 GB of
 DeltaNet state at the shipped slot counts, so not on an 80 GB GPU as shipped),
-the 122B-A10B (~234 GB) on two, with 32 requests in flight and 1024 KV pages
+the 122B-A10B (~234 GB) on two, with 64 requests in flight and 1024 KV pages
 in what the weights leave::
 
     mstar serve qwen3_5_35b_a3b --gpus 0
@@ -961,7 +961,7 @@ The configs:
   129 DeltaNet slots and 128 prefix snapshots (about 64 MB each in fp32), 2048
   KV pages.
 - ``configs/qwen3_5_122b_a10b_tp2.yaml``: two H200s, half of each expert per
-  rank, 33 DeltaNet slots (about 75 MB a rank each) and 1024 KV pages.
+  rank, 65 DeltaNet slots (about 75 MB a rank each) and 1024 KV pages.
 - ``configs/qwen3_5_122b_a10b_tp2_ep.yaml``: the same with 128 whole experts
   per rank. On two H200s it served 5-28% fewer tokens per second than TP2.
 - ``configs/qwen3_6_27b_tp4.yaml``: Qwen3.5-27B's TP4 layout.

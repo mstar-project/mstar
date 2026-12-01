@@ -16,7 +16,7 @@ node_groups:
 
 resources:
   gdn_state:
-    max_slots: 33
+    max_slots: 65
   kv_cache:
     max_num_pages: 1024
 

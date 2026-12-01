@@ -101,7 +101,7 @@ print(text.decode())
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
 | `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B, sized for a 141 GB H200: about 70 GB of weights (text and vision), 16 GB of DeltaNet state for its 129 slots and 128 prefix snapshots, and 5 GB of KV. It does not fit an 80 GB GPU as shipped. |
-| `configs/qwen3_5_122b_a10b_tp2.yaml` | 2 | TP2 | The default for the 122B-A10B, sized for two H200s: each rank holds half of each expert (~117 GB of weights a rank), which leaves room for 32 requests in flight (33 DeltaNet slots) and 1024 KV pages. |
+| `configs/qwen3_5_122b_a10b_tp2.yaml` | 2 | TP2 | The default for the 122B-A10B, sized for two H200s: each rank holds half of each expert (~117 GB of weights a rank), which leaves room for 64 requests in flight (65 DeltaNet slots) and 1024 KV pages. |
 | `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. On two H200s it served 5-28% fewer tokens per second than the TP2 default, so use it to compare, not by default. |
 | `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
 
@@ -130,7 +130,7 @@ Deployment keys in the YAML:
 |---|---|---|
 | `node_groups[].ep_config.parallel` | `tp` | `ep` gives each rank of the LLM's group whole experts instead of a slice of every expert. `mask_padding` and `log_expert_load_every` are refused for these checkpoints. |
 | `resources.kv_cache.max_num_pages` | 2048 | KV pool size in 128-token pages. |
-| `resources.gdn_state.max_slots` | 256; 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. On the 35B-A3B each slot is about 64 MB in fp32. |
+| `resources.gdn_state.max_slots` | 256; 129 in the 35B-A3B configs, 65 in the 122B-A10B ones | DeltaNet state slots: the concurrency you serve plus one for the sink. On the 35B-A3B each slot is about 64 MB in fp32. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state memory and traffic at some precision. |
 | `resources.gdn_state.prefix_slots` | 0; 128 in the one-GPU configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
 | `prefill_token_buckets` | | The captured prefill ladder per walk. Each bucket adds captures and startup time. |
