@@ -42,6 +42,7 @@ PORTED = (
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/components/dspark",
     "mstar/model/components/eagle3.py", "mstar/model/components/draft_checkpoint.py", "mstar/model/deepseek_ocr",
+    "mstar/model/personaplex",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
