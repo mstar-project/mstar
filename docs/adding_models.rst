@@ -1138,11 +1138,13 @@ The spec types are:
        layers (none for a ``Window``'s resource). An add writes the step's keys at their slots
        and pools each row's run, so a run's key is final once its last key lands. Each row of a
        step, prefill or decode, picks over its request's complete runs, and ``attend`` runs
-       absorbed MLA over the picked latents with an optional sink per head. A decode stages a
-       fixed-width page table per row; under a graph lease it stages into buffers kept per
-       bucket and slot and turns selection on for every row, so the resource captures. The
-       engine builds it for a grouped ``TopK`` key ``Array`` (Hy4-flash) and for each latent
-       read through a ``Window`` (keyed ``<read>.window``).
+       absorbed MLA over the picked latents with an optional sink per head. A decode stages each
+       row's page table from the KV plan's columns; under a graph lease it stages into buffers
+       kept per bucket and slot, can be pre-planned, and turns selection on for every row, so
+       the resource captures, and the latent read's FlashInfer plan, which no captured step then
+       reads, is skipped. On the GPU, Triton kernels address the pages themselves. The engine
+       builds it for a grouped ``TopK`` key ``Array`` (Hy4-flash) and for each latent read
+       through a ``Window`` (keyed ``<read>.window``).
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``. Only FlashInfer is implemented.
