@@ -194,3 +194,139 @@ def sparse_mla_paged(
     paging = (pages, row_table, row_first, row_position, page_size)
     mode = _WINDOW if picks is None else _PICKS
     return _launch(q_nope, q_pe, kv, K, mode.value, picks, paging, sm_scale, sinks, splits, out)
+
+
+# a prefill window tile: rows (consecutive positions of one request) x heads per program, keys per inner step, and
+# the launch's stages and warps. On an H200 at 8000 rows (64 / 32 heads) 3.7 / 1.9 ms against the split kernel's
+# 11.3 / 5.7; 4x16 rows by heads with 64 keys a step was the fastest of 1x16, 2x16, 4x16 (32 or 64 keys), 8x8 and
+# 16x4. On a B300 (Triton 3.7) a tile of 64 queries (4x16) faults with a misaligned address at every key block and
+# stage count tried, and 2x16 with 32 keys is the fastest that runs: 8000 rows at 32 heads 2.1 ms against 4.8. Every
+# GPU but Hopper takes the small tile: sm80-class shared memory (<= 164 KB) holds no two stages of 64 keys beside a
+# 64-query tile's queries
+_TILE_HEADS = 16
+_TILE_SHAPES = {"sm90": (4, 64, 2, 8), "other": (2, 32, 2, 4)}
+
+
+@functools.cache
+def _tile_shape(device: torch.device) -> tuple[int, int, int, int]:
+    """(rows, keys a step, stages, warps) of the window tile on ``device``'s GPU."""
+    return _TILE_SHAPES["sm90" if torch.cuda.get_device_capability(device)[0] == 9 else "other"]
+
+
+def tile_rows(device: torch.device) -> int:
+    """The rows of a window tile on ``device``'s GPU, which `window_tile_bounds` cuts spans by."""
+    return _tile_shape(torch.device(device))[0]
+
+
+def window_tile_bounds(q_starts, q_lens, rows: int):
+    """Each span of consecutive rows (a request's rows of the step, at consecutive positions; numpy int64 arrays of
+    its first row and its rows) cut into tiles of up to ``rows`` rows: the tiles' first rows and row counts (int64)."""
+    import numpy as np
+
+    q_starts, q_lens = np.asarray(q_starts, dtype=np.int64), np.asarray(q_lens, dtype=np.int64)
+    n_tiles = -(-q_lens // rows)
+    span = np.repeat(np.arange(len(q_lens)), n_tiles)
+    within = (np.arange(int(n_tiles.sum()), dtype=np.int64) - np.repeat(np.cumsum(n_tiles) - n_tiles, n_tiles)) * rows
+    return q_starts[span] + within, np.minimum(q_lens[span] - within, rows)
+
+
+@triton.jit
+def _window_tile_kernel(
+    qn_ptr, qp_ptr, kv_ptr, pages_ptr, table_ptr, first_ptr, pos_ptr, tile_row_ptr, tile_n_ptr, sinks_ptr, out_ptr,
+    H, W, sm_scale, s_qn_t, s_qn_h, s_qp_t, s_qp_h, s_kv, s_o_t, s_o_h,
+    RANK: tl.constexpr, ROPE: tl.constexpr, BT: tl.constexpr, BH: tl.constexpr, BLOCK_N: tl.constexpr,
+    PAGE: tl.constexpr, HAS_SINKS: tl.constexpr,
+):
+    """One tile of up to BT rows at consecutive positions of one request, BH heads: flash attention over the keys
+    the tile's windows reach, each read once for all its rows (the split kernel reads a row's window per row)."""
+    tile = tl.program_id(0)
+    h0 = tl.program_id(1) * BH
+    r0 = tl.load(tile_row_ptr + tile).to(tl.int64)
+    nrows = tl.load(tile_n_ptr + tile)
+    m = tl.arange(0, BT * BH)
+    i = m // BH
+    head = h0 + m % BH
+    live_m = (i < nrows) & (head < H)
+    row = r0 + i
+    d = tl.arange(0, RANK)
+    r = tl.arange(0, ROPE)
+    q_nope = tl.load(qn_ptr + row[:, None] * s_qn_t + head[:, None] * s_qn_h + d[None, :], mask=live_m[:, None],
+                     other=0.0)
+    q_pe = tl.load(qp_ptr + row[:, None] * s_qp_t + head[:, None] * s_qp_h + r[None, :], mask=live_m[:, None],
+                   other=0.0)
+    # each query's position; the tile's rows share their request's table and first slot
+    p_row = tl.load(pos_ptr + row, mask=live_m, other=0).to(tl.int64)
+    table = tl.load(table_ptr + r0).to(tl.int64)
+    first = tl.load(first_ptr + r0).to(tl.int64)
+    pos0 = tl.load(pos_ptr + r0).to(tl.int64)
+    lo = tl.maximum(pos0 - W + 1, 0)
+    hi = pos0 + nrows - 1
+    m_i = tl.full([BT * BH], -1.0e30, dtype=tl.float32)
+    s_i = tl.zeros([BT * BH], dtype=tl.float32)
+    acc = tl.zeros([BT * BH, RANK], dtype=tl.float32)
+    for n0 in range(lo - lo % BLOCK_N, hi + 1, BLOCK_N):
+        k = n0 + tl.arange(0, BLOCK_N)
+        k_live = (k >= lo) & (k <= hi)
+        at = tl.where(k_live, k, 0) + first
+        page = tl.load(pages_ptr + table + at // PAGE, mask=k_live, other=0).to(tl.int64)
+        slot = tl.where(k_live, page * PAGE + at % PAGE, 0) * s_kv
+        c = tl.load(kv_ptr + slot[:, None] + d[None, :], mask=k_live[:, None], other=0.0)
+        rp = tl.load(kv_ptr + slot[:, None] + RANK + r[None, :], mask=k_live[:, None], other=0.0)
+        qk = tl.dot(q_nope, tl.trans(c)) + tl.dot(q_pe, tl.trans(rp))
+        live = k_live[None, :] & (k[None, :] <= p_row[:, None]) & (k[None, :] > p_row[:, None] - W)
+        qk = tl.where(live, qk * sm_scale, float("-inf"))
+        m_new = tl.maximum(m_i, tl.max(qk, 1))
+        alpha = tl.exp(m_i - m_new)
+        p = tl.exp(qk - m_new[:, None])
+        s_i = s_i * alpha + tl.sum(p, 1)
+        acc = acc * alpha[:, None] + tl.dot(p.to(c.dtype), c)
+        m_i = m_new
+    if HAS_SINKS:
+        # the sink, a value-less logit per head, in the softmax's denominator
+        sink = tl.load(sinks_ptr + head, mask=live_m, other=-1.0e30).to(tl.float32)
+        big = tl.maximum(m_i, sink)
+        acc = acc * tl.exp(m_i - big)[:, None]
+        s_i = s_i * tl.exp(m_i - big) + tl.exp(sink - big)
+    o = tl.where(s_i[:, None] > 0, acc / tl.maximum(s_i, 1.0e-30)[:, None], 0.0)
+    tl.store(out_ptr + row[:, None] * s_o_t + head[:, None] * s_o_h + d[None, :], o.to(out_ptr.dtype.element_ty),
+             mask=live_m[:, None])
+
+
+def window_tiles(q_starts: list[int], q_lens: list[int], device: torch.device,
+                 rows: int | None = None) -> tuple[torch.Tensor, torch.Tensor, int]:
+    """The tiles of `window_mla_tiles` for spans of consecutive rows (`window_tile_bounds`, by default the device's
+    tile rows), on the device: ``(first rows, row counts, rows)``. A plan stages its own with its tables."""
+    import numpy as np
+
+    rows = rows or tile_rows(device)
+    starts, lens = window_tile_bounds(q_starts, q_lens, rows)
+    both = torch.from_numpy(np.concatenate([starts, lens])).to(device)
+    return both[:len(starts)], both[len(starts):], rows
+
+
+def window_mla_tiles(
+    q_nope: torch.Tensor, q_pe: torch.Tensor, kv: torch.Tensor, pages: torch.Tensor, row_table: torch.Tensor,
+    row_first: torch.Tensor, row_position: torch.Tensor, page_size: int, sm_scale: float, window: int,
+    tiles: tuple[torch.Tensor, torch.Tensor, int], *, sinks: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """`sparse_mla_paged` with ``window``, for a prefill: ``tiles`` (`window_tiles`: first rows, row counts and the
+    rows they were cut by) cover every row with tiles at consecutive positions of one request, and a tile reads the
+    keys its rows' windows reach once for all of them. Writes ``out`` when given (any strides, unit in the last
+    dim)."""
+    T, H, rank = q_nope.shape
+    if out is None:
+        out = torch.empty(T, H, rank, dtype=q_nope.dtype, device=q_nope.device)
+    tile_row, tile_n, rows = tiles
+    if T == 0 or tile_row.numel() == 0:
+        return out
+    q_nope, q_pe = _unit_last(q_nope), _unit_last(q_pe)
+    _, block_n, stages, warps = _tile_shape(q_nope.device)
+    _window_tile_kernel[(tile_row.numel(), triton.cdiv(H, _TILE_HEADS))](
+        q_nope, q_pe, kv, pages, row_table, row_first, row_position, tile_row, tile_n,
+        sinks if sinks is not None else row_position, out, H, window, sm_scale,
+        q_nope.stride(0), q_nope.stride(1), q_pe.stride(0), q_pe.stride(1), kv.stride(0), out.stride(0),
+        out.stride(1), RANK=rank, ROPE=q_pe.shape[-1], BT=rows, BH=_TILE_HEADS, BLOCK_N=block_n,
+        PAGE=page_size, HAS_SINKS=sinks is not None, num_warps=warps, num_stages=stages,
+    )
+    return out

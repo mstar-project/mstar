@@ -368,6 +368,20 @@ def test_a_captured_plan_selects_always_over_static_buffers():
     assert not dsa.needs_selection("main"), "an eager step within the count attends every position"
 
 
+def test_the_plan_names_each_request_s_last_row():
+    """`last_rows`, which the logits read when the MLA resource skipped a step's plan (`dense_reach`): each request's
+    last row of the step in the plan's order, for a prefill of two requests (one continuing after a cached prefix)
+    and for a decode step of a row each."""
+    dsa = _paged("sparse_kv", 8, 4)
+    _plan(dsa, [SequenceView("a", "main", [3, 1], length=7, to_compute=5),
+                SequenceView("b", "main", [6, 2], length=6, to_compute=6)])
+    last = dsa.last_rows()
+    assert last.tolist() == [4, 10]
+    assert dsa._plans["main"].row_position[last].tolist() == [6, 5]
+    _plan(dsa, [SequenceView(rid, "main", [1 + i], length=3, to_compute=1) for i, rid in enumerate("ab")])
+    assert dsa.last_rows().tolist() == [0, 1]
+
+
 def test_a_pre_plan_stages_its_own_slot_and_waits_for_its_step():
     """A pre-plan of the next captured step stages into its lease's slot while the plans in use stay; that step's
     own plan takes the staged plans, and a dropped pre-plan stages nothing the step then reads."""

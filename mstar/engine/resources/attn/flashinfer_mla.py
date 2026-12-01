@@ -53,6 +53,15 @@ def _flashinfer_at_least(version: str) -> bool:
     return Version(flashinfer.__version__) >= Version(version)
 
 
+def _reach(kv_out) -> int:
+    """The longest row's length after the step, as a DSA resource reckons a step's reach: from the plan's columns
+    when every row holds its pages, else from its views."""
+    cols = getattr(kv_out, "columns", None)
+    if cols is not None and cols.all_have_pages and len(cols.kv_lens):
+        return int(cols.kv_lens.max())
+    return max((view.length for view in kv_out.views), default=0)
+
+
 class FlashInferMLAWrapper:
     """Thin wrapper over ``flashinfer.mla.BatchMLAPagedAttentionWrapper``.
 
@@ -247,6 +256,9 @@ class FlashInferMLAManager(AttentionManager):
         # False where no captured step reads this resource's plan: a Selected or Window read whose DSA resource takes
         # every captured step (`selects_when_captured`) says so when it binds, and captured steps then plan nothing
         self.captured_plans = True
+        # Set by the same reads: the most a row may reach for an eager step to take this plan. A label whose rows
+        # reach further attends through the DSA resource for every row, so its plan would go unread too.
+        self.dense_reach: int | None = None
         if sm_scale is None:
             raise ValueError(
                 "AttentionConfig.sm_scale must be set for MLA: the kernel scores the absorbed "
@@ -335,6 +347,9 @@ class FlashInferMLAManager(AttentionManager):
             self._preplanned = ctx.is_preplan
             return
         for label, kv_out in plan_outputs.items():
+            if (self.dense_reach is not None and lease is None and not step.context_only
+                    and _reach(kv_out) > self.dense_reach):
+                continue
             indptrs = kv_out.cpu_indptrs
             if step.context_only:
                 # the rows' query counts come from this step's own segments, the kv from the

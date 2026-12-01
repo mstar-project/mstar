@@ -108,6 +108,39 @@ def test_mla_wrapper_matches_dense_reference(heads, lora, rope, page):
     torch.testing.assert_close(out2[1:].float(), ref2b, rtol=2e-2, atol=2e-2)
 
 
+@pytest.mark.parametrize("dense_reach", [32, 64])
+def test_an_eager_step_past_the_dense_reach_plans_nothing(dense_reach):
+    """With `dense_reach` set (a paged DSA resource takes every row past it), an eager step whose longest row reaches
+    past it leaves the label unplanned and one within it plans as before; the reach it compares is the one a DSA
+    resource reckons from the same plan (its views' longest length), so the two always decide alike."""
+    from mstar.engine.resources.attn.flashinfer_mla import _reach
+    from mstar.engine.resources.dsa.config import DSAStep, PagedDSAConfig
+    from mstar.engine.resources.dsa.paged import PagedDSAManager
+
+    kv_cfg = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=576, max_seq_len=1024, max_num_pages=64,
+                           page_size=16, num_qo_heads=8, layout=KVLayout.MLA, kv_lora_rank=512, qk_rope_head_dim=64)
+    specs = [
+        KVSpec(resource_key="kv", nodes={"n"}, config=kv_cfg),
+        AttentionSpec(resource_key="attn", nodes={"n"},
+                      config=AttentionConfig(kv_cache="kv", backend=AttnBackend.FLASHINFER_MLA, sm_scale=0.1)),
+    ]
+    res, runner = _build(specs)
+    attn = res["attn"]
+    attn.dense_reach = dense_reach
+    for rid in "ab":
+        runner.ingest_request(rid)
+    step = _step(runner, {"kv": KVStep(), "attn": AttentionStep(causal=True)},
+                 [Segment("a", "main", 37), Segment("b", "main", 5)], "prefill")
+    kv_out = step.ctx.plan_results["kv"]["main"]
+    dsa = PagedDSAManager(PagedDSAConfig(kv_cache="kv", topk=dense_reach), page_size=16, num_pages=64,
+                          max_len=1024, device=DEV, dtype=torch.bfloat16)
+    dsa.plan(DSAStep(), StepContext(request_ids=["a", "b"], graph_walk="prefill", slot=0, capture=False,
+                                    plan_results={"kv": {"main": kv_out}}))
+    assert _reach(kv_out) == 37
+    assert (attn.qo_indptr_buf("main") is None) == dsa.needs_selection("main") == (37 > dense_reach)
+    assert dsa.last_rows("main").tolist() == [36, 41]
+
+
 def test_captured_plan_takes_rows_that_share_a_prefix():
     """Rows that matched one cached prefix all name its pages, so a step can name
     more page ids than the pool holds: 4 rows x the same 6 pages, a pool of 8.

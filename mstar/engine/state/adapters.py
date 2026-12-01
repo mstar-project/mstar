@@ -1161,12 +1161,26 @@ def _skip_captured_plans(attn: Any, dsa: Any) -> None:
     """A DSA resource that takes every captured step (`PagedDSAManager.selects_when_captured`) leaves the MLA
     resource's plan to eager steps alone, so the MLA resource plans no captured step. Every latent read binds its own
     MLA resource (its `AttentionSpec`'s ``resource_key``), so no read without the DSA resource shares the one this
-    turns off."""
+    turns off. An eager step whose rows reach past the DSA resource's count (``config.topk``: the top-k, or the
+    window) takes its path for every row (`PagedDSAManager.needs_selection`), so the MLA resource skips that plan
+    too (``dense_reach``)."""
     if getattr(dsa, "selects_when_captured", False) and hasattr(attn, "captured_plans"):
         attn.captured_plans = False
+        if hasattr(attn, "dense_reach"):
+            attn.dense_reach = dsa.config.topk
 
 
-class _SelectedRead(_LatentRead):
+class _PagedLastRows:
+    """Each request's last row from the DSA resource's plan when the MLA resource planned none for the step (it
+    skips a step whose every row takes the DSA path, ``dense_reach``)."""
+
+    def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
+        if getattr(self._attn, "dense_reach", None) is not None and self._attn.qo_indptr_buf(label) is None:
+            return x.index_select(0, self._dsa.last_rows(label))
+        return super().select_last_hidden(x, label=label)
+
+
+class _SelectedRead(_PagedLastRows, _LatentRead):
     """A latent read through a `Selected` mask, which runs the dense plan where the model passes no picks."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float):
@@ -1238,7 +1252,7 @@ class WindowLatentAttend(PagedLatentAttend):
 WINDOW_LATENT_ATTEND = WindowLatentAttend()
 
 
-class _WindowRead(_LatentRead):
+class _WindowRead(_PagedLastRows, _LatentRead):
     """A latent read through a `Window`, which runs the dense plan while no row reaches past the window."""
 
     def __init__(self, array: Array, attn: Any, dsa: Any, scale: float, size: int):

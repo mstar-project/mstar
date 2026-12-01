@@ -67,3 +67,40 @@ def test_the_paged_form_addresses_positions_as_the_tables_say(heads, window, wit
     got = sparse_mla_paged(q_nope, q_pe, kv, pages, row_table, firsts, positions, page, scale,
                            picks=None if window else picks.int(), window=window, sinks=sinks)
     torch.testing.assert_close(got, want, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("heads", [8, 64])
+@pytest.mark.parametrize("with_sinks", [False, True])
+@pytest.mark.parametrize("tile_rows", [1, None])
+def test_the_tiled_prefill_window_matches_the_split_kernel(heads, with_sinks, tile_rows):
+    """A prefill's window reads by tiles of rows (`window_mla_tiles`, at one row a tile and at the GPU's own tile)
+    against the per-row split kernel: two requests' rows, one starting mid-request (a cached prefix before it) and one
+    from position 0, spans not multiples of the tile, the window crossing pages and a request's first token some
+    slots into its first page."""
+    from mstar.engine.resources.dsa.sparse_mla import sparse_mla_paged, window_mla_tiles, window_tiles
+
+    torch.manual_seed(1)
+    dev, rank, rope, page, pages_total, scale, window = torch.device("cuda"), 512, 64, 64, 300, 256 ** -0.5, 512
+    kv = torch.randn(pages_total * page, rank + rope, device=dev, dtype=torch.bfloat16)
+    # (first position of the step's rows, rows, first slot): a request continuing at 900, one from 0
+    spans = [(900, 203, 8), (0, 701, 0)]
+    width = 1200 // page + 2
+    pages = torch.cat([torch.randperm(pages_total, device=dev)[:width] for _ in spans])
+    row_table, row_first, positions, q_starts, q_lens = [], [], [], [], []
+    for r, (p0, n, first) in enumerate(spans):
+        q_starts.append(len(positions))
+        q_lens.append(n)
+        positions.extend(range(p0, p0 + n))
+        row_table.extend([r * width] * n)
+        row_first.extend([first] * n)
+    positions, row_table, row_first = (torch.tensor(x, device=dev) for x in (positions, row_table, row_first))
+    rows = positions.numel()
+    q_nope = torch.randn(rows, heads, rank, device=dev, dtype=torch.bfloat16)
+    q_pe = torch.randn(rows, heads, rope, device=dev, dtype=torch.bfloat16)
+    sinks = torch.randn(heads, device=dev) * 3 if with_sinks else None
+    want = sparse_mla_paged(q_nope, q_pe, kv, pages, row_table, row_first, positions, page, scale, window=window,
+                            sinks=sinks)
+    tiles = window_tiles(q_starts, q_lens, dev, rows=tile_rows)
+    got = window_mla_tiles(q_nope, q_pe, kv, pages, row_table, row_first, positions, page, scale, window, tiles,
+                           sinks=sinks)
+    torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)

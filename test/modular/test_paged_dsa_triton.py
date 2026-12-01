@@ -129,6 +129,9 @@ def test_a_decode_planned_from_the_pool_s_columns_addresses_its_views_pages(capt
     assert got.per_row and got.captured == want.captured == captured
     assert (got.needs_selection, got.max_runs) == (want.needs_selection, want.max_runs)
     assert torch.equal(got.row_position, want.row_position)
+    if not captured:
+        # the logits' rows when the MLA resource skipped the step: a row per request either way
+        assert by_columns.last_rows().tolist() == by_views.last_rows().tolist() == list(range(len(positions)))
     rows = torch.arange(len(positions), device=dev)[:, None]
     reach = torch.arange(16 * PAGE, device=dev)[None, :]
     live = (reach <= want.row_position[:, None]).expand(len(positions), -1)
@@ -152,4 +155,33 @@ def test_the_paged_attention_matches_the_gather(window):
                                      torch.randn(len(ROWS), HEADS, device="cuda"))
         got = triton_dsa.attend(selection, q_nope, q_pe, latent, 0.06, sinks=sinks)
         want = torch_dsa.attend(selection, q_nope, q_pe, latent, 0.06, sinks=sinks)
+    torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
+
+
+def test_a_prefill_s_window_by_tiles_matches_the_gather():
+    """A prefill's window read through the resource (`attend_window` on a plan of spans, whose tiles and last rows
+    `_stage` copies with the tables) against the torch gather: a request continuing after 700 cached tokens from 8
+    slots into its first page, and one prefilling from position 0, neither a multiple of the tile."""
+    dev, window = torch.device("cuda"), 256
+    config = PagedDSAConfig(kv_cache="kv", topk=window)
+    made = [PagedDSAManager(config, page_size=PAGE, num_pages=PAGES, max_len=32 * PAGE, device=dev,
+                            dtype=torch.bfloat16) for _ in range(2)]
+    perm = torch.randperm(PAGES, generator=torch.Generator().manual_seed(3)).tolist()
+    views = [SequenceView("a", "main", perm[:15], length=903, to_compute=203, start=8),
+             SequenceView("b", "main", perm[15:27], length=701, to_compute=701, start=0)]
+    for dsa in made:
+        dsa.plan(DSAStep(), SimpleNamespace(plan_results={"kv": {"main": SimpleNamespace(views=views)}},
+                                            slot_lease=None, is_preplan=False))
+    triton_dsa, torch_dsa = made
+    torch_dsa._triton = lambda *args: False
+    plan = triton_dsa._plans["main"]
+    assert not plan.per_row and plan.window_tiles is not None
+    assert triton_dsa.last_rows().tolist() == [202, 903]
+    torch.manual_seed(4)
+    latent = torch.randn(PAGES, PAGE, RANK + ROPE, device=dev, dtype=torch.bfloat16)
+    q_nope = torch.randn(904, 32, RANK, device=dev, dtype=torch.bfloat16)
+    q_pe = torch.randn(904, 32, ROPE, device=dev, dtype=torch.bfloat16)
+    sinks = torch.randn(32, device=dev)
+    got = triton_dsa.attend_window(window, q_nope, q_pe, latent, 0.06, sinks=sinks)
+    want = torch_dsa.attend_window(window, q_nope, q_pe, latent, 0.06, sinks=sinks)
     torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
