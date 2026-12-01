@@ -81,7 +81,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 - The residual stream is four streams mixed by identity hyper-connections. Four layers add a hashed bigram and trigram memory (Engram) before attention; its four tables, about 127 GB in bf16 (16 GB per rank at TP8), split by rows over the TP group.
 - Each attention kind keeps its latents in its own pool (`sparse_kv`, `swa_kv`). The indexer's token keys and each group's pooled key live on the sparse pool's pages, and an add pools a group as its keys land.
 - Decode replays a CUDA graph per batch bucket: selection and window reads run for every row (a row within the window or the top-k picks every position it reaches), and the picked latents go through a Triton sparse MLA kernel with the sink in its softmax. Triton kernels find each pick's page themselves, store the indexer's keys, and select each row's best groups; the step's page tables come from the KV plan, planned on the plan thread while the previous step replays.
-- On the GPU, each hyper-connection read and the norm after it run in two fused kernels, with the previous block's write folded in; the routing runs in the fused MoE router kernels.
+- On the GPU, each hyper-connection read and the norm after it run in two fused kernels, with the previous block's write folded in; the router's logits are one fp32 GEMM and its top-16 one kernel.
 - What the reference keeps in fp32 (the hyper-connections, the router, the indexer's pooling, the LM head) runs in full fp32 rather than TF32. The LM head multiplies fp32 hidden states by its bf16 weights, as the checkpoint stores them, with fp32 sums.
 
 ## Limits {#limits}

@@ -11,7 +11,8 @@ pooled pages.
 * `store_pooled`: each row's pooled run at its run's slot.
 * `select_runs`: each row's scores of the complete runs before its own, ``sum_h w[h] relu(q[h] . key)`` in fp32,
   then in one program per row the best ``count // group - 1`` of them, ties to the earlier run as the stable sort
-  takes them, as positions, the row's own run after them and -1s after that.
+  takes them, as positions, the row's own run after them and -1s after that. A row with no more complete runs than
+  that takes them all with no score computed.
 """
 
 from __future__ import annotations
@@ -71,25 +72,29 @@ def _store_pooled_kernel(
 @triton.jit
 def _run_scores_kernel(
     q_ptr, w_ptr, pooled_ptr, pages_ptr, table_ptr, first_ptr, pos_ptr, out_ptr,
-    H, R, s_q_t, s_q_h, s_w_t, s_o_t,
+    H, R, B, s_q_t, s_q_h, s_w_t, s_o_t,
     HP: tl.constexpr, D: tl.constexpr, G: tl.constexpr, PAGE: tl.constexpr, BLOCK_R: tl.constexpr,
 ):
     t = tl.program_id(0).to(tl.int64)
-    j = tl.program_id(1) * BLOCK_R + tl.arange(0, BLOCK_R)
+    j0 = tl.program_id(1) * BLOCK_R
     pos = tl.load(pos_ptr + t).to(tl.int64)
-    table = tl.load(table_ptr + t).to(tl.int64)
-    first = tl.load(first_ptr + t).to(tl.int64)
-    # complete runs before the row's own: a dead run reads nothing
-    live = j < pos // G
-    slot = _slot(pages_ptr, table, first, j * G, live, PAGE)
-    d = tl.arange(0, D)
-    keys = tl.load(pooled_ptr + (slot // G)[:, None] * D + d[None, :], mask=live[:, None], other=0.0)
-    h = tl.arange(0, HP)
-    q = tl.load(q_ptr + t * s_q_t + h[:, None] * s_q_h + d[None, :], mask=(h < H)[:, None], other=0.0)
-    dots = tl.dot(q.to(tl.float32), tl.trans(keys.to(tl.float32)), input_precision="ieee")
-    w = tl.load(w_ptr + t * s_w_t + h, mask=h < H, other=0.0).to(tl.float32)
-    score = tl.sum(tl.maximum(dots, 0.0) * w[:, None], axis=0)
-    tl.store(out_ptr + t * s_o_t + j, tl.where(live, score, float("-inf")), mask=j < R)
+    # the complete runs before the row's own, which `_top_runs_kernel` reads only for a row of more than B of them:
+    # a block past them, or of a row of B or fewer, scores nothing
+    n = pos // G
+    if (j0 < n) & (n > B):
+        j = j0 + tl.arange(0, BLOCK_R)
+        table = tl.load(table_ptr + t).to(tl.int64)
+        first = tl.load(first_ptr + t).to(tl.int64)
+        live = j < n
+        slot = _slot(pages_ptr, table, first, j * G, live, PAGE)
+        d = tl.arange(0, D)
+        keys = tl.load(pooled_ptr + (slot // G)[:, None] * D + d[None, :], mask=live[:, None], other=0.0)
+        h = tl.arange(0, HP)
+        q = tl.load(q_ptr + t * s_q_t + h[:, None] * s_q_h + d[None, :], mask=(h < H)[:, None], other=0.0)
+        dots = tl.dot(q.to(tl.float32), tl.trans(keys.to(tl.float32)), input_precision="ieee")
+        w = tl.load(w_ptr + t * s_w_t + h, mask=h < H, other=0.0).to(tl.float32)
+        score = tl.sum(tl.maximum(dots, 0.0) * w[:, None], axis=0)
+        tl.store(out_ptr + t * s_o_t + j, tl.where(live, score, float("-inf")), mask=j < R)
 
 
 @triton.jit
@@ -111,14 +116,26 @@ def _top_runs_kernel(
     COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr, BLOCK: tl.constexpr, ONE: tl.constexpr,
 ):
     """Row t's B best live runs (score above -inf), ties to the earlier run, as the stable descending sort picks
-    them: with more than B live, the B-th best key (a byte-wise radix select on a row that fits one block, a bit-wise
-    binary search over passes on a longer one), then every run above it and the earliest of those equal to it; with B
-    or fewer, every live run. Written as positions in run order, then the row's own run up to its position, then -1s.
-    Only the complete runs before the row's own are read: past them the scores are dead."""
+    them, written as positions in run order, then the row's own run up to its position, then -1s. A row of B or
+    fewer complete runs before its own takes them all: each position up to its own, read from no score (none is
+    written for it, `_run_scores_kernel`). A longer row searches (`_search_runs`)."""
     t = tl.program_id(0).to(tl.int64)
-    row = scores_ptr + t * s_s_t
     pos = tl.load(pos_ptr + t).to(tl.int64)
     reach = tl.minimum(pos // G, R).to(tl.int32)
+    if reach <= B:
+        c = tl.arange(0, COUNTP)
+        tl.store(out_ptr + t * s_o_t + c, tl.where(c <= pos, c, -1).to(tl.int32), mask=c < COUNT)
+    else:
+        _search_runs(scores_ptr + t * s_s_t, out_ptr + t * s_o_t, pos, reach, B, COUNT, COUNTP, G, BLOCK, ONE)
+
+
+@triton.jit
+def _search_runs(row, out, pos, reach, B, COUNT: tl.constexpr, COUNTP: tl.constexpr, G: tl.constexpr,
+                 BLOCK: tl.constexpr, ONE: tl.constexpr):
+    """`_top_runs_kernel` for a row of more than B complete runs before its own, ``reach`` of them scored in ``row``:
+    with more than B live, the B-th best key (a byte-wise radix select on a row that fits one block, a bit-wise
+    binary search over passes on a longer one), then every run above it and the earliest of those equal to it; with B
+    or fewer, every live run."""
     # below every live key: a row of B or fewer live runs keeps them all, with no search
     best = tl.full([], -1, tl.int64)
     if ONE:
@@ -180,15 +197,14 @@ def _top_runs_kernel(
         rank = tied + tl.cumsum(eq.to(tl.int32), 0) - 1
         sel = ((key > best) & live) | (eq & (rank < ties))
         at = taken + tl.cumsum(sel.to(tl.int32), 0) - 1
-        tl.store(out_ptr + t * s_o_t + at[:, None] * G + o[None, :], (j[:, None] * G + o[None, :]).to(tl.int32),
-                 mask=sel[:, None])
+        tl.store(out + at[:, None] * G + o[None, :], (j[:, None] * G + o[None, :]).to(tl.int32), mask=sel[:, None])
         tied += tl.sum(eq.to(tl.int32), 0)
         taken += tl.sum(sel.to(tl.int32), 0)
     # the row's own run, up to its position, right after the picks, then -1s
     own = pos - pos % G + o
-    tl.store(out_ptr + t * s_o_t + taken * G + o, tl.where(own <= pos, own, -1).to(tl.int32))
+    tl.store(out + taken * G + o, tl.where(own <= pos, own, -1).to(tl.int32))
     c = tl.arange(0, COUNTP)
-    tl.store(out_ptr + t * s_o_t + c, tl.full([COUNTP], -1, tl.int32), mask=(c >= taken * G + G) & (c < COUNT))
+    tl.store(out + c, tl.full([COUNTP], -1, tl.int32), mask=(c >= taken * G + G) & (c < COUNT))
 
 
 def store_key_run(keys: torch.Tensor, new: torch.Tensor, pages: torch.Tensor, row_table: torch.Tensor,
@@ -228,15 +244,17 @@ def select_runs(q: torch.Tensor, weights: torch.Tensor, pooled: torch.Tensor, pa
     out = torch.empty(T, count, dtype=torch.int32, device=q.device)
     if T == 0:
         return out
-    block = 64
+    block, budget = 64, count // group - 1
+    # a row's scores past its complete runs, and every score of a row of no more than the budget, stay unwritten:
+    # the selection reads none of them
     scores = torch.empty(T, runs, dtype=torch.float32, device=q.device)
     _run_scores_kernel[(T, triton.cdiv(runs, block))](
         q, weights, pooled, pages, row_table, row_first, row_position, scores,
-        H, runs, q.stride(0), q.stride(1), weights.stride(0), scores.stride(0),
+        H, runs, budget, q.stride(0), q.stride(1), weights.stride(0), scores.stride(0),
         HP=max(16, triton.next_power_of_2(H)), D=D, G=group, PAGE=page_size, BLOCK_R=block, num_warps=4)
     # a row of up to _ONE_BLOCK runs sits in one block's registers through the search; a longer one is read per pass
     block = min(_ONE_BLOCK, triton.next_power_of_2(runs))
-    _top_runs_kernel[(T,)](scores, row_position, out, runs, count // group - 1, scores.stride(0), out.stride(0),
+    _top_runs_kernel[(T,)](scores, row_position, out, runs, budget, scores.stride(0), out.stride(0),
                            COUNT=count, COUNTP=triton.next_power_of_2(count), G=group, BLOCK=block,
                            ONE=runs <= block, num_warps=8 if block >= 2048 else 4)
     return out

@@ -231,19 +231,23 @@ class NoAuxTcRouter(nn.Module):
         # so model.to(bf16) cannot downcast it.
         self._weight_fp32: torch.Tensor | None = None
 
-    def finalize_weights(self, topk_kernel: bool = False) -> None:
+    def finalize_weights(self, topk_kernel: bool = False, route_rows: int | None = None) -> None:
         """Cache the fp32 router weight; call after the weights are loaded. ``topk_kernel``
         routes CUDA tokens through fused_moe's router kernels, whose ids can differ from
         torch's at exact ties. Up to its MAX_ROUTER_TOKENS rows that is the decode router
         itself, the one a fused decode chain runs, so a block's gate and its decode kernels
-        give the same weights bit for bit (a GEMM sums the logits in another order)."""
+        give the same weights bit for bit (a GEMM sums the logits in another order).
+        ``route_rows`` lowers that bound (0: GEMM logits and the top-k program always), for a
+        model with no fused decode chain: an fp32 weight's split-K logits run on CUDA cores,
+        which a cuBLAS GEMM beats past a few rows."""
         self._weight_fp32 = self.weight.detach().float()
         self._route_op = self._topk_op = None
         if topk_kernel:
             from mstar.utils.fused_moe import decode  # registers the ops
 
             self._route_op, self._topk_op = decode.route_op, decode.router_topk
-            self._route_rows = decode.MAX_ROUTER_TOKENS
+            self._route_rows = decode.MAX_ROUTER_TOKENS if route_rows is None else min(
+                route_rows, decode.MAX_ROUTER_TOKENS)
 
     def forward(
         self, hidden_states: torch.Tensor, router_states: torch.Tensor | None = None,
