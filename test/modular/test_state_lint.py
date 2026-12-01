@@ -139,6 +139,9 @@ ALLOWED_IN_FUNCTION = {
     ("mstar/model/glm52/components/attention.py", "Glm52MLAAttention._index_pass", "disable"):
         "the key array's add and top-k read, with the branch on `selects` and the indexer's query between them, "
         "which stay out of the compiled frame as DSA steps run eager",
+    ("mstar/model/hy4_flash/components/engram.py", "_sum_rows", "disable"):
+        "the Engram rows' TP all-reduce, whose symm_multimem copy-out a compiled region can't trace; no state call "
+        "sits behind it",
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
