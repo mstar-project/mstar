@@ -412,6 +412,14 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    @staticmethod
+    def _build(make, dtype: torch.dtype, device: str) -> torch.nn.Module:
+        """`MultimodalDecoderModel._build`, constructed on ``device`` rather than on the host
+        and copied over. The ``.to`` still runs, for the modules whose ``_apply`` keeps their
+        fp32 parameters fp32."""
+        with torch.device(device):
+            return DeclaredDecoderModel._build(make, dtype, device)
+
     def _create_submodule(
         self, node_name: str, device: str, dtype: torch.dtype, tp_group,
     ) -> NodeSubmodule | None:
