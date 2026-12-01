@@ -664,7 +664,7 @@ def test_every_port_tested_model_digests_alike_in_processes_with_different_hash_
                               capture_output=True, text=True, check=False)
         assert done.returncode == 0, done.stderr[-2000:]
         outputs.append(json.loads(done.stdout))
-    assert len(outputs[0]) == 30, f"the script built {sorted(outputs[0])}"
+    assert len(outputs[0]) == 32, f"the script built {sorted(outputs[0])}"
     assert outputs[0] == outputs[1], "a deployment of one of these models would fail its startup check"
 
 
