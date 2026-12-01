@@ -10,7 +10,8 @@ import torch
 
 from mstar.engine.precision import apply_precision
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer, TimestepEmbedder
-from mstar.model.cosmos3.cosmos3_model import TRANSFORMER_PRECISION
+from mstar.model.cosmos3.cosmos3_model import REASONER_NODE, TRANSFORMER_PRECISION, Cosmos3Model
+from mstar.model.cosmos3.submodules import Cosmos3ReasonerSubmodule
 from mstar.model.cosmos3.tests.test_edge import _init_all, _tiny_edge_config
 
 
@@ -42,3 +43,12 @@ def test_embedder_forward_takes_fp32_and_bf16_timestep_features():
     assert out32.dtype == torch.float32 and out16.dtype == torch.float32
     assert torch.allclose(out32, emb(feats.float()))
     torch.testing.assert_close(out16, emb(feats.to(torch.bfloat16).float()))
+
+
+def test_the_reasoner_pins_the_embedder_where_it_holds_the_transformer():
+    config = _tiny_edge_config()
+    with torch.device("meta"):
+        transformer = Cosmos3OmniTransformer(config)
+    reasoner = Cosmos3ReasonerSubmodule(transformer=transformer, config=config)
+    apply_precision(reasoner, object.__new__(Cosmos3Model).get_node_precision(REASONER_NODE))
+    assert _embedder_dtypes(transformer) == {torch.float32}, "the reasoner's glob names the embedder by its path"
