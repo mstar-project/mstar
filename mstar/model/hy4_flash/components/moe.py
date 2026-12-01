@@ -77,14 +77,22 @@ class LatentExperts(nn.Module):
 
     def _load_gate_up(self, param, loaded: torch.Tensor) -> None:
         loaded = self._experts(loaded)
+        latent = param.shape[2]
+        if tuple(loaded.shape) != (self.num_local, 2 * self.inter, latent):
+            raise ValueError(f"experts.gate_up_proj is {tuple(loaded.shape)} for this rank's experts, expected "
+                             f"{(self.num_local, 2 * self.inter, latent)}")
         s, n = self.inter_start, self.local_inter
         param.data[:, :n].copy_(loaded[:, s:s + n])
         param.data[:, n:].copy_(loaded[:, self.inter + s:self.inter + s + n])
 
     def _load_down(self, param, loaded: torch.Tensor) -> None:
         loaded = self._experts(loaded)
-        if loaded.shape[2] != self.local_inter:   # not sliced by the read plan
-            loaded = loaded[:, :, self.inter_start:self.inter_start + self.local_inter]
+        latent = param.shape[1]
+        if tuple(loaded.shape) == (self.num_local, latent, self.inter) and self.inter != self.local_inter:
+            loaded = loaded[:, :, self.inter_start:self.inter_start + self.local_inter]   # not sliced by the plan
+        if tuple(loaded.shape) != (self.num_local, latent, self.local_inter):
+            raise ValueError(f"experts.down_proj is {tuple(loaded.shape)} for this rank's experts, expected "
+                             f"{(self.num_local, latent, self.local_inter)}")
         param.data.copy_(loaded)
 
     def forward(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor,

@@ -1199,6 +1199,14 @@ class WindowLatentAttend(PagedLatentAttend):
         if len(sizes) > 1:
             raise _no_layout(array, f"reads[{key!r}]: Window reads of sizes {sorted(sizes)}, and a latent array's "
                                     "window reads share one window resource")
+        if self.window_key(key) in array.reads:
+            raise _no_layout(array, f"reads[{self.window_key(key)!r}], the name of reads[{key!r}]'s window resource")
+
+    def _read(self, array: Array, key: str) -> Read:
+        """The window read a resource key names: its own, or, for reads that share one spec, the first's (whose
+        scale they share, since the spec holds it)."""
+        own = array.reads.get(key)
+        return own if own is not None else next(r for r in array.reads.values() if isinstance(r.mask, Window))
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         attend, = super().specs(array, key, read)
@@ -1212,7 +1220,7 @@ class WindowLatentAttend(PagedLatentAttend):
         steps[self.window_key(key)] = DSAStep()
 
     def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_WindowRead":
-        read = next(read for read in array.reads.values() if isinstance(read.mask, Window))
+        read = self._read(array, key)
         return _WindowRead(array, resources[key], resources[self.window_key(key)], read.op.scale, read.mask.size)
 
 

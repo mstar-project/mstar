@@ -158,8 +158,17 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
 
     def forward(self, graph_walk: str, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **kwargs
                 ) -> NameToTensorList:
-        out = self.forward_batched(graph_walk, engine_inputs, input_ids)
-        return {"logits": [out.row_outputs["new_token"]]}
+        """One request's logits at its last token."""
+        return {"logits": [self._logits(graph_walk, input_ids)[-1:]]}
+
+    def _logits(self, graph_walk: str, input_ids: torch.Tensor) -> torch.Tensor:
+        """fp32 logits of each row's last token on a prefill, of every row on a decode."""
+        n = input_ids.shape[0]
+        position_ids = positions(self.kv)[:n]
+        ngrams, mask = self._engram_inputs(input_ids, position_ids)
+        rows = at_last_token(self.kv, torch.arange(n, device=input_ids.device)) if graph_walk == "prefill" else None
+        hidden = self.language_model.model(input_ids, position_ids, ngrams, mask, rows=rows)
+        return self.language_model.logits(hidden)
 
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         return True
@@ -168,13 +177,7 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
                         input_ids: torch.Tensor | None = None, **kwargs) -> BatchedModelOutput:
         if graph_walk not in ("prefill", "decode"):
             raise ValueError(f"Batched forward not supported for graph walk: {graph_walk!r}")
-        n = input_ids.shape[0]
-        position_ids = positions(self.kv)[:n]
-        ngrams, mask = self._engram_inputs(input_ids, position_ids)
-        rows = at_last_token(self.kv, torch.arange(n, device=input_ids.device)) if graph_walk == "prefill" else None
-        hidden = self.language_model.model(input_ids, position_ids, ngrams, mask, rows=rows)
-        logits = self.language_model.logits(hidden)
-        new_tokens = sample(self.sampler, logits)
+        new_tokens = sample(self.sampler, self._logits(graph_walk, input_ids))
         return BatchedModelOutput(row_outputs={"new_token": new_tokens}, check_stop_buffers={"new_token": new_tokens})
 
     def postprocess(self, request_id: str, request_info: CurrentForwardPassInfo,

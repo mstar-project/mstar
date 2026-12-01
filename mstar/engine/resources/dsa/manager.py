@@ -45,19 +45,23 @@ class IndexKeyStore:
         runs = length // group
         per_layer = self._pooled.setdefault(request_id, {})
         entry = per_layer.get(layer_idx)
-        if entry is None:
-            entry = per_layer[layer_idx] = [keys.new_empty((max(_INITIAL_CAPACITY, runs), keys.shape[1])), 0]
-        buffer, done = entry
+        done = 0 if entry is None else entry[1]
         if runs > done:
+            first = torch.arange(done, runs, device=keys.device) * group
+            new = pool(keys[done * group:runs * group].view(runs - done, group, -1), first)
+            if entry is None:
+                # in the pool's dtype, which may be wider than the keys'
+                entry = per_layer[layer_idx] = [new.new_empty((max(_INITIAL_CAPACITY, runs), new.shape[1])), 0]
+            buffer = entry[0]
             if runs > buffer.shape[0]:
                 grown = buffer.new_empty((max(runs, 2 * buffer.shape[0]), buffer.shape[1]))
                 grown[:done] = buffer[:done]
                 entry[0] = buffer = grown
-            first = torch.arange(done, runs, device=keys.device) * group
-            new = pool(keys[done * group:runs * group].view(runs - done, group, -1), first)
-            buffer[done:runs] = new.to(buffer.dtype)
+            buffer[done:runs] = new
             entry[1] = runs
-        return buffer[:runs]
+        if entry is None:
+            return keys.new_empty((0, keys.shape[1]))
+        return entry[0][:runs]
 
     def append(
         self,
@@ -343,18 +347,18 @@ class DSAManager(Resource):
             positions = torch.arange(span.ctx_start, length, device=q.device)
             if group == 1:
                 keys = self.keys.history(span.request_id, layer_idx, length)
-                rows.append(index_topk(q[span.q_start:span.q_start + span.q_len],
-                                       weights[span.q_start:span.q_start + span.q_len], keys, positions,
-                                       self.config.topk))
-                continue
-            runs = self.keys.pooled(span.request_id, layer_idx, group, pool, length)
-            # the (rows, heads, runs) fp32 scores of one chunk stay under a fixed budget
-            chunk = max(1, _ATTEND_CHUNK_BYTES // max(1, 4 * q.shape[1] * runs.shape[0]))
+            else:
+                keys = self.keys.pooled(span.request_id, layer_idx, group, pool, length)
+            # the (rows, heads, keys) fp32 scores of one chunk stay under a fixed budget
+            chunk = max(1, _ATTEND_CHUNK_BYTES // max(1, 4 * q.shape[1] * keys.shape[0]))
             for start in range(0, span.q_len, chunk):
                 stop = min(span.q_len, start + chunk)
                 at = slice(span.q_start + start, span.q_start + stop)
-                rows.append(index_topk_grouped(q[at], weights[at], runs, positions[start:stop],
-                                               self.config.topk, group))
+                if group == 1:
+                    rows.append(index_topk(q[at], weights[at], keys, positions[start:stop], self.config.topk))
+                else:
+                    rows.append(index_topk_grouped(q[at], weights[at], keys, positions[start:stop],
+                                                   self.config.topk, group))
         return torch.cat(rows, dim=0) if len(rows) > 1 else rows[0]
 
     @torch.compiler.disable
@@ -384,6 +388,9 @@ class DSAManager(Resource):
         rank = q_nope.shape[-1]  # the ckv width, after w_kc absorption
         width = rank + q_pe.shape[-1]
         num_rows, picks = selection.shape
+        if picks == 0:
+            # nothing reached: the softmax's mass is the sink's, and the result zero
+            return q_nope.new_zeros(num_rows, q_nope.shape[1], rank)
         chunk = max(1, _ATTEND_CHUNK_BYTES // (4 * picks * width))
         out = q_nope.new_empty(num_rows, q_nope.shape[1], rank)
         for start in range(0, num_rows, chunk):

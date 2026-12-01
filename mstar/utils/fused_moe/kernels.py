@@ -484,7 +484,8 @@ def act_and_mul_kernel(
     out_dtype = down_input_ptr.dtype.element_ty
 
     half = hidden_size // 2
-    pid = tl.program_id(0)
+    # 64-bit: rows times width passes int32 at about 700k slots of a 3072-wide gate/up (44k tokens at top-16)
+    pid = tl.program_id(0).to(tl.int64)
 
     gate_row = gateup_output_ptr + pid * hidden_size
     up_row = gate_row + half

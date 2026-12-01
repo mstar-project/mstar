@@ -84,8 +84,15 @@ def load_checkpoint(model: nn.Module, config, source: str, device, tp_group) -> 
     from mstar.model.loader.iterators import iter_safetensors_shards
 
     del config
-    with open(Path(source) / "model.safetensors.index.json") as f:
-        keys = list(json.load(f)["weight_map"])
+    index = Path(source) / "model.safetensors.index.json"
+    if index.is_file():
+        with open(index) as f:
+            keys = list(json.load(f)["weight_map"])
+    else:
+        from safetensors import safe_open
+
+        with safe_open(str(Path(source) / "model.safetensors"), framework="pt") as f:
+            keys = list(f.keys())
     tp_rank = tp_group.rank if tp_group is not None else 0
     tp_size = tp_group.world_size if tp_group is not None else 1
     wanted, specs = read_plan(keys, model, tp_rank, tp_size)

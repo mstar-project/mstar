@@ -113,7 +113,7 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         defaults = sampling_defaults(generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
         # the checkpoint spells "no top-k" as vLLM does, -1; the sampler's is 0
-        if isinstance(defaults.get("top_k"), int) and defaults["top_k"] < 0:
+        if defaults.get("top_k") == -1:
             defaults["top_k"] = 0
         self.sampling_defaults = defaults
 
@@ -122,9 +122,11 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
         if not self.model_path_hf:
             return Hy4FlashConfig()
         config_json = Path(self.model_path_hf) / "config.json"
-        if not config_json.is_file():
-            resolved = resolve_checkpoint(self.model_path_hf, self.cache_dir)
-            config_json = Path(resolved) / "config.json" if resolved else config_json
+        if not config_json.is_file() and not Path(self.model_path_hf).exists():
+            # a Hub id: the config file alone, not the 440 GB snapshot, which only the workers load
+            from huggingface_hub import hf_hub_download
+
+            config_json = Path(hf_hub_download(self.model_path_hf, "config.json", cache_dir=self.cache_dir))
         if not config_json.is_file():
             raise ValueError(f"Hy4-flash needs its checkpoint's config.json (Engram hash moduli and layer kinds); "
                              f"none found for {self.model_path_hf!r}")
