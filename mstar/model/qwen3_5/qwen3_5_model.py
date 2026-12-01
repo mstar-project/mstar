@@ -467,8 +467,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
 
 
 class Qwen3_5MoeModel(Qwen3_5DenseModel):
-    """The MoE checkpoints (``qwen3_5_moe``: Qwen3.5 and Qwen3.6 35B-A3B, 122B-A10B,
-    397B-A17B). Graph, nodes, state and vision tower are the dense model's; every layer's
+    """The MoE checkpoints (``qwen3_5_moe``: Qwen3.5 and Qwen3.6 35B-A3B, Qwen3.5
+    122B-A10B). Graph, nodes, state and vision tower are the dense model's; every layer's
     MLP is routed experts plus a gated shared expert, which split over the LLM's TP ranks
     by intermediate slice, or by whole experts under the node group's ``ep_config``."""
 

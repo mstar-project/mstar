@@ -8,7 +8,8 @@ layout (``experts.gate_up_proj`` and ``experts.down_proj`` packed as
   over a tensor-parallel group by intermediate slice or by whole experts.
 * :class:`ParallelSparseMoeBlock` -- router, experts and the all-reduce,
   plus an optional shared expert with sigmoid gating (the Qwen3-Omni
-  Talker's) and, under expert parallelism, optional expert-load counts.
+  Talker's, Qwen3.5 MoE's) and, under expert parallelism, optional
+  expert-load counts.
 
 When triton is installed and inputs are on CUDA, dispatch goes through
 the Triton fused-MoE kernel in :mod:`mstar.utils.fused_moe`; otherwise it
@@ -513,7 +514,7 @@ class FusedExperts(nn.Module, LoraCapable):
         return proj, (local if 0 <= local < self.num_local_experts else None)
 
     @staticmethod
-    def _check_shape(loaded_shard_id: str, loaded_weight: torch.Tensor, expected: tuple[int, int]) -> None:
+    def _check_shape(loaded_shard_id: str, loaded_weight: torch.Tensor, expected: tuple[int, ...]) -> None:
         if tuple(loaded_weight.shape) != expected:
             raise ValueError(f"expert {loaded_shard_id} shape {tuple(loaded_weight.shape)} != {expected}")
 
@@ -756,18 +757,16 @@ class ParallelSparseMoeBlock(nn.Module):
     slice of every expert, and :func:`_sync_routing` first makes every rank use rank 0's
     top-k.
 
-    With a ``shared_expert`` (any ``hidden -> hidden`` module, a ``ParallelGatedMLP`` on
-    the same group reducing its own output) the output is::
+    With a ``shared_expert`` (a ``ParallelGatedMLP`` on the same group, which reduces its
+    own output unless :meth:`defer_reduction` turns that off) the output is::
 
         out = routed(x) + sigmoid(shared_expert_gate(x)) * shared_expert(x)
 
     ``token_valid`` (``(tokens,)`` bool) marks padding rows False; they skip every
     routed-expert GEMM.
 
-    ``reduce_results = False`` (as on a ``RowParallelLinear``) skips the all-reduce and
-    returns this rank's partial sum, for a caller that reduces it later (fused into the
-    next norm). The shared expert must then return its partial sum too: its gate is a
-    per-token scalar of the replicated input, so it scales the partial sums alike.
+    :meth:`defer_reduction` skips the all-reduce and returns this rank's partial sum, for
+    a caller that reduces it later (fused into the next norm).
 
     ``track_expert_load`` (EP only, off by default, CUDA-graph safe) accumulates
     per-expert slot counts of the valid rows in the ``expert_load`` buffer; read and
@@ -817,6 +816,15 @@ class ParallelSparseMoeBlock(nn.Module):
             self.register_buffer(
                 "expert_load", torch.zeros(num_experts, dtype=torch.int64), persistent=False,
             )
+
+    def defer_reduction(self) -> None:
+        """Return this rank's partial sum, the shared expert's included, for the caller to
+        reduce (as ``RowParallelLinear.reduce_results = False``). Both halves change
+        together: the shared expert's gate is a per-token scalar of the replicated input,
+        so it scales the partial sums alike."""
+        self.reduce_results = False
+        if self.shared_expert is not None:
+            self.shared_expert.down_proj.reduce_results = False
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)

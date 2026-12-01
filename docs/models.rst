@@ -955,6 +955,17 @@ in what the weights leave::
     mstar serve qwen3_5_35b_a3b --gpus 0
     mstar serve qwen3_5_122b_a10b --gpus 0,1
 
+The configs:
+
+- ``configs/qwen3_5_35b_a3b.yaml``, ``configs/qwen3_6_35b_a3b.yaml``: one H200,
+  129 DeltaNet slots and 128 prefix snapshots (about 64 MB each in fp32), 2048
+  KV pages.
+- ``configs/qwen3_5_122b_a10b_tp2.yaml``: two H200s, half of each expert per
+  rank, 33 DeltaNet slots (about 75 MB a rank each) and 1024 KV pages.
+- ``configs/qwen3_5_122b_a10b_tp2_ep.yaml``: the same with 128 whole experts
+  per rank.
+- ``configs/qwen3_6_27b_tp4.yaml``: Qwen3.5-27B's TP4 layout.
+
 The MTP head is skipped, as on the dense models, and the FP8 checkpoints
 (``Qwen/Qwen3.5-*-FP8``) are not served.
 

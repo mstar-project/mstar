@@ -259,12 +259,10 @@ class Qwen3_5LanguageModel(nn.Module):
             mixer = layer.self_attn
             out = mixer.o_proj if hasattr(mixer, "o_proj") else mixer.out_proj
             out.reduce_results = False
-            mlp = layer.mlp
-            if isinstance(mlp, ParallelSparseMoeBlock):
-                # routed and shared partial sums, one reduction for both
-                mlp.reduce_results = False
-                mlp = mlp.shared_expert
-            mlp.down_proj.reduce_results = False
+            if isinstance(layer.mlp, ParallelSparseMoeBlock):
+                layer.mlp.defer_reduction()  # routed and shared partial sums, one reduction
+            else:
+                layer.mlp.down_proj.reduce_results = False
 
     def build_cos_sin(
         self, position_ids_3d: torch.Tensor, dtype: torch.dtype,
