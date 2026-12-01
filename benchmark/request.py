@@ -924,6 +924,19 @@ def _parse_sse_chunk(raw_line: bytes) -> Optional[dict]:
         return None
 
 
+def _delta_text(delta: dict) -> str | None:
+    """A streamed chat delta's text: a reasoning model's thinking, which streams in a field of its own
+    (vLLM's `reasoning`, SGLang's `reasoning_content`), then any answer text. The thinking's tokens are
+    output as much as the answer's: without them the first token is timed at the answer and a reply cut
+    off while thinking counts none. The two reasoning names are alternatives, not parts, since a server
+    may send both with the same text."""
+    reasoning = delta.get("reasoning") or delta.get("reasoning_content")
+    content = delta.get("content")
+    if not reasoning:
+        return content
+    return reasoning + (content or "")
+
+
 def _record_vllm_omni_chunk(chunk: dict, metrics: "RequestMetrics") -> None:
     """Extract content from one vllm-omni SSE chunk and feed it to metrics.
 
@@ -948,10 +961,7 @@ def _record_vllm_omni_chunk(chunk: dict, metrics: "RequestMetrics") -> None:
     chunk_modality = chunk.get("modality")
     for choice in chunk.get("choices", []):
         delta = choice.get("delta") or {}
-        # a reasoning model's thinking streams in its own field (vLLM's `reasoning`, older servers'
-        # `reasoning_content`), and its tokens are output as much as the answer's: without them the
-        # first token is timed at the answer and a reply cut off while thinking counts none
-        content = delta.get("content") or delta.get("reasoning") or delta.get("reasoning_content")
+        content = delta.get("content")
         audio_obj = delta.get("audio") if isinstance(delta.get("audio"), dict) else None
         audio_b64_field = audio_obj.get("data") if audio_obj else None
 
@@ -959,9 +969,9 @@ def _record_vllm_omni_chunk(chunk: dict, metrics: "RequestMetrics") -> None:
             modality, data_b64 = "audio", content
         elif content and chunk_modality == "image":
             modality, data_b64 = "image", content
-        elif content:
+        elif text := _delta_text(delta):
             modality = "text"
-            data_b64 = base64.b64encode(content.encode()).decode()
+            data_b64 = base64.b64encode(text.encode()).decode()
         elif audio_b64_field:
             modality, data_b64 = "audio", audio_b64_field
         else:
@@ -1440,7 +1450,7 @@ class SGLangOmni(InferenceSystem):
 
                     for choice in chunk.get("choices", []):
                         delta = choice.get("delta") or {}
-                        text_content = delta.get("content")
+                        text_content = _delta_text(delta)
                         audio_obj = delta.get("audio") if isinstance(delta.get("audio"), dict) else None
                         audio_b64 = audio_obj.get("data") if audio_obj else None
 

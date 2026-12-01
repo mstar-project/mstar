@@ -117,10 +117,19 @@ def test_a_reasoning_models_thinking_is_output():
     m.start_time = time.monotonic()
     _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": "The"}}]}, m)
     assert "text" in m.ttft
-    # older vLLM's field, then the answer
-    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning_content": " user"}}]}, m)
-    _record_vllm_omni_chunk({"choices": [{"delta": {"content": "Paris"}}]}, m)
-    assert m.response_chunks["text"] == 3
+    # both names with the same text count once; the chunk that hands over to the answer keeps both parts
+    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": " user", "reasoning_content": " user"}}]}, m)
+    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": ".", "content": "Par"}}]}, m)
+    _record_vllm_omni_chunk({"choices": [{"delta": {"content": "is"}}]}, m)
+    assert m.response_chunks["text"] == 4
+    assert b"".join(m._text_chunks) == b"The user.Paris"
+
+    # SGLang streams it as reasoning_content
+    lines = [b"data: " + json.dumps({"choices": [{"delta": d}]}).encode()
+             for d in ({"reasoning_content": "Hmm"}, {"content": "Paris"})]
+    req = RequestInput(req_type=RequestType.T2T, prompt="hi")
+    m = asyncio.run(SGLangOmni().send_request(_Session(lines + [b"data: [DONE]"]), req, "http://x", 0, _TextModel()))
+    assert m.response_chunks["text"] == 2
 
 
 @pytest.mark.parametrize(
