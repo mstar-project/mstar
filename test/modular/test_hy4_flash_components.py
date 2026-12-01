@@ -57,7 +57,7 @@ def _published_config() -> dict:
         "intermediate_size": 13824, "moe_intermediate_size": 1536, "routed_expert_hidden_size": 1536,
         "n_routed_experts": 512, "n_shared_experts": 1, "num_experts_per_tok": 16, "routed_scaling_factor": 3.998,
         "norm_topk_prob": True, "engram_layer_ids": [2, 12, 22, 32],
-        "engram_layer_head_vocab_sizes": {str(k): p for k, p in zip([2, 12, 22, 32], primes)},
+        "engram_layer_head_vocab_sizes": {str(k): p for k, p in zip([2, 12, 22, 32], primes, strict=True)},
         "max_position_embeddings": 1048576, "eos_token_id": 120025,
     }}
 
@@ -87,7 +87,7 @@ def test_engram_hash_matches_a_direct_computation():
         c = [table[i] if i < len(table) else table[cfg.engram_pad_id] for i in ids]
         m = [c[j] * mult[j] for j in range(3)]
         mixes = [m[0] ^ m[1]] * 2 + [m[0] ^ m[1] ^ m[2]] * 2
-        assert got[row].tolist() == [mix % size for mix, size in zip(mixes, sizes)]
+        assert got[row].tolist() == [mix % size for mix, size in zip(mixes, sizes, strict=True)]
 
 
 def test_ngrams_and_history_match_whole_sequences():
@@ -112,7 +112,7 @@ def test_ngrams_and_history_match_whole_sequences():
                 pos.append(done[r] + o)
         tokens = torch.tensor(toks)
         got = ngram_ids(tokens, history, torch.tensor(rows), torch.tensor(offs), torch.tensor(pos), pad)
-        want = [expected(seqs[r], p) for r, p in zip(rows, pos)]
+        want = [expected(seqs[r], p) for r, p in zip(rows, pos, strict=True)]
         assert got.tolist() == want
         starts = torch.tensor([0, lens[0]])
         history = next_history(tokens, history, starts, torch.tensor(lens))

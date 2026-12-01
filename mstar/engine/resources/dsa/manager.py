@@ -303,7 +303,7 @@ class DSAManager(Resource):
         device once, here, rather than once per layer. A request's rows each carry its table."""
         pages = [page for span in plan.spans for page in span.pages]
         table_at = list(itertools.accumulate((len(span.pages) for span in plan.spans[:-1]), initial=0))
-        offsets = [at for span, at in zip(plan.spans, table_at) for _ in range(span.q_len)]
+        offsets = [at for span, at in zip(plan.spans, table_at, strict=True) for _ in range(span.q_len)]
         starts = [span.page_start for span in plan.spans for _ in range(span.q_len)]
         positions = [p for span in plan.spans for p in range(span.ctx_start, span.ctx_start + span.q_len)]
         staged = to_device_nonblocking(pages + offsets + starts + positions, self._device, dtype=torch.long)
