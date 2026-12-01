@@ -152,6 +152,23 @@ def test_a_window_read_of_every_layer_lists_them_all():
     assert _by_key(_kv(reads={"attn": _read(mask=Window(6))}))["attn"].config.layers == (0, 1, 2, 3)
 
 
+def test_an_attend_scale_is_the_attention_softmax_scale():
+    assert _by_key(_kv())["attn"].config.sm_scale is None, "None: the kernel's head_dim ** -0.5"
+    scaled = _read(op=Attend(q_heads=8, scale=1.0))
+    assert _by_key(_kv(reads={"attn": scaled}))["attn"].config.sm_scale == 1.0
+    within_step = Array(
+        "vis", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+        reads={"vis_attn": Read(mask=Block(), op=Attend(q_heads=4, scale=0.5))},
+    )
+    assert _by_key(within_step)["vis_attn"].config.sm_scale == 0.5
+
+
+@pytest.mark.parametrize("scale", [0, -1.0, "1"])
+def test_an_attend_scale_must_be_positive(scale):
+    with pytest.raises(ValueError, match="scale must be a positive number"):
+        build_specs([_kv(reads={"attn": _read(op=Attend(q_heads=8, scale=scale))})])
+
+
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
     specs = _by_key(_kv(), _gdn())
     assert set(specs) == {"kv", "attn", "gdn", "delta"}, "a CausalConv runs through the delta's spec and has none"
@@ -310,6 +327,10 @@ NO_LAYOUT = {
         "ctx", nodes={"llm"}, layers={2, 5, 7, 9}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
         reads={"x": _read(mask=Bidirectional(), queries="kv", walks={"decode"})},
     )], "reads['x'].walks"),
+    "a cross read with a scale": ("ctx", lambda: [_kv(), Array(
+        "ctx", nodes={"llm"}, layers={2, 5, 7, 9}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
+        reads={"x": _read(mask=Bidirectional(), queries="kv", op=Attend(q_heads=8, scale=1.0))},
+    )], "reads['x'].op.scale"),
     "a mask of no known name": ("kv", lambda: [_kv(reads={"r": _read(mask=_OtherMask())})], "reads['r'].mask"),
     "two query head counts": ("kv", lambda: [_kv(reads={"a": _read(layers={2}), "b": _MIXED})], "q_heads"),
     "no reads": ("kv", lambda: [_kv(reads={})], "reads is empty"),
