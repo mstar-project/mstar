@@ -192,14 +192,16 @@ def test_the_moe_mlp_equals_transformers_block():
 def test_the_fused_moe_mlp_equals_transformers_block_in_bf16(tokens, per_pair):
     """The served path: the fused router (``fused_softmax_topk``) and the Triton experts,
     per-pair GEMVs up to a few tokens, then grouped GEMMs, aligned by the router's own
-    kernel up to its slot cap (``route_align``) and routed by ``router_topk`` past it."""
+    kernel up to its slot cap (``route_align``) and routed by ``router_topk`` past it.
+    On ROCm every size takes the grouped GEMMs: the per-pair GEMVs target NVIDIA GPUs."""
+    from mstar.platforms import current_platform
     from mstar.utils.fused_moe.runner import runs_per_pair
 
     hf = _hf_block(GPU_DIMS).to("cuda", torch.bfloat16)
     (ours, *_) = _loaded_mlps(None, None, GPU_DIMS)
     ours = ours.to("cuda", torch.bfloat16)
     x = _tokens(tokens, GPU_DIMS.hidden).to("cuda", torch.bfloat16)
-    assert runs_per_pair(x, ours.experts.gate_up_proj, TOP_K) is per_pair
+    assert runs_per_pair(x, ours.experts.gate_up_proj, TOP_K) is (per_pair and current_platform.is_cuda())
     # bf16 ulps at the outputs' scale: the fused kernels sum in another order than HF's
     # per-expert loop
     torch.testing.assert_close(ours(x), hf(x[None])[0], rtol=2e-2, atol=1e-2)
