@@ -623,16 +623,17 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   ``~/.cache/flashinfer``. Set ``MAX_JOBS`` to the cores the server may use: without it
   FlashInfer's build runs ninja at the machine's core count plus two, all at once on a large
   shared host. Elsewhere they are dequantized to bf16 at load and run on the Triton
-  fused MoE, about 41 GB for the 20b; the 120b needs Hopper today, since tensor and expert
+  fused MoE: about 41 GB of weights for the 20b and about 234 GB for the 120b, before the KV
+  pool. Neither has been run that way on a GPU other than an H200, and tensor and expert
   parallelism of the MXFP4 experts aren't implemented. The serving config's
   ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.
-  On FlashInfer's, the load times its MoE tactics for the experts' shape at the step sizes
-  the node runs, up to its 2048-token budget: about 1 minute of the 20b's start and 3 of the
-  120b's. A deployment that raises ``max_batch_tokens`` runs its larger steps on the 2048
-  tactic.
-  ``configs/gpt_oss_120b.yaml`` needs a 141 GB GPU (H200). On an emulated 80 GB GPU it ran
-  out of memory sizing its graph captures, at 1024 and at 512 KV pages alike: the 120b
-  doesn't serve on 80 GB GPUs yet.
+  On FlashInfer's, the load times its MoE tactics for the experts' shape at FlashInfer's token
+  buckets up to the node's 2048-token step budget: about 1 minute of the 20b's start and 3 of
+  the 120b's. A deployment that raises ``max_batch_tokens`` or turns chunking off runs its
+  larger steps on the 2048 tactic.
+  ``configs/gpt_oss_120b.yaml`` needs a 141 GB GPU (H200). With the shipped config on an
+  emulated 80 GB GPU it ran out of memory sizing its graph captures, at 1024 and at 512 KV
+  pages alike, so the 120b doesn't serve on 80 GB GPUs yet.
 - The chat is OpenAI's harmony format, rendered by the checkpoint's template.
   ``reasoning_effort`` (``low``, ``medium``, ``high``; the template's default is ``medium``)
   is a request field on ``/generate`` and the chat route. The reply is the harmony text as the
@@ -640,7 +641,7 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   with their markers. It ends at ``<|return|>`` or ``<|call|>``. A client may send that text back
   as an assistant turn: the prompt keeps its final message, as the template renders a past turn.
   Nothing parses it into ``reasoning_content`` or ``tool_calls`` yet, so a chat that asks for
-  tools is refused.
+  tools is refused, and so is a sent-back turn that makes a tool call (``<|call|>``), with a 400.
 - Sampling defaults are 1.0 for ``temperature`` and ``top_p``, OpenAI's recommendation; the
   checkpoint's ``generation_config.json`` sets neither.
 - The shipped configs serve 131072 tokens a request and keep 4096 KV pages. The sliding layers
