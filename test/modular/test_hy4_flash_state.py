@@ -154,6 +154,21 @@ def _sparse_arrays(count: int, group: int) -> list[Array]:
     return [latent, keys]
 
 
+def test_pooled_keys_keep_the_pool_s_dtype_and_no_picks_attend_nothing():
+    """A pool wider than the keys keeps its width (a bf16 cache would round near ties into the wrong run), and a
+    selection of no picks returns zeros rather than dividing by them."""
+    from mstar.engine.resources.dsa.manager import IndexKeyStore
+
+    store = IndexKeyStore()
+    store.append("r", 0, torch.zeros(8, 2, dtype=torch.bfloat16), 0)
+    pooled = store.pooled("r", 0, 4, lambda k, first: k.float().sum(1) + 1.001, 8)
+    assert pooled.dtype == torch.float32 and pooled[0, 0].item() == pytest.approx(1.001)
+    dsa = _dsa("sparse_kv", 8, 0, 2)
+    out = dsa.attend(torch.zeros(2, 0, dtype=torch.int32), torch.randn(2, HEADS, RANK), torch.randn(2, HEADS, ROPE),
+                     _Pages().pages[0], SCALE, sinks=torch.randn(HEADS))
+    assert out.shape == (2, HEADS, RANK) and not out.any()
+
+
 def test_a_grouped_topk_and_a_selected_read_over_a_prefill():
     """A prefill of 20 rows on a count of 8 in runs of 4: the key array pools each complete run once, every row
     picks its best complete run before its own plus its own run, and the latent read attends each row's picks."""
