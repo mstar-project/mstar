@@ -963,7 +963,7 @@ The configs:
 - ``configs/qwen3_5_122b_a10b_tp2.yaml``: two H200s, half of each expert per
   rank, 33 DeltaNet slots (about 75 MB a rank each) and 1024 KV pages.
 - ``configs/qwen3_5_122b_a10b_tp2_ep.yaml``: the same with 128 whole experts
-  per rank.
+  per rank. On two H200s it served 5-28% fewer tokens per second than TP2.
 - ``configs/qwen3_6_27b_tp4.yaml``: Qwen3.5-27B's TP4 layout.
 
 The MTP head is skipped, as on the dense models, and the FP8 checkpoints

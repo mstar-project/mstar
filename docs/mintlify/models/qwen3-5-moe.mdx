@@ -102,7 +102,7 @@ print(text.decode())
 |---|---|---|---|
 | `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B, sized for a 141 GB H200: about 70 GB of weights (text and vision), 16 GB of DeltaNet state for its 129 slots and 128 prefix snapshots, and 5 GB of KV. It does not fit an 80 GB GPU as shipped. |
 | `configs/qwen3_5_122b_a10b_tp2.yaml` | 2 | TP2 | The default for the 122B-A10B, sized for two H200s: each rank holds half of each expert (~117 GB of weights a rank), which leaves room for 32 requests in flight (33 DeltaNet slots) and 1024 KV pages. |
-| `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. |
+| `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. On two H200s it served 5-28% fewer tokens per second than the TP2 default, so use it to compare, not by default. |
 | `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
 
 All of them set `max_seq_len: 32768`.
