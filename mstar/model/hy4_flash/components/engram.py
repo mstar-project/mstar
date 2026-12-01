@@ -28,6 +28,14 @@ def draw_hash_multipliers(seed: int, layer_id: int, compressed_vocab_size: int, 
     return torch.tensor((drawn * 2 + 1).tolist(), dtype=torch.int64)
 
 
+@torch.compiler.disable
+def _sum_rows(comm_group: CommGroup, rows: torch.Tensor) -> torch.Tensor:
+    """The rows' all-reduce over the TP group, outside the Engram block's compiled graph: a symmetric-memory
+    all-reduce (`tp_allreduce: symm_multimem`, the TP8 config's) copies the sum out of a slice of its buffer, which
+    Dynamo cannot size to the message (``copy_`` of s41 into s5 at the decode capture's warm-up, on 4 H200s)."""
+    return comm_group.all_reduce(rows.contiguous())
+
+
 def ngram_ids(tokens: torch.Tensor, history: torch.Tensor, rows: torch.Tensor, offsets: torch.Tensor,
               positions: torch.Tensor, pad_id: int) -> torch.Tensor:
     """``(T, n)`` ids of the n-gram ending at each of the step's tokens, the token itself first.
@@ -175,7 +183,7 @@ class EngramLayer(nn.Module):
         dtype = streams.dtype
         rows = self.multi_head_embedding(self.hash(ngrams))
         if self.comm_group.world_size > 1:
-            rows = self.comm_group.all_reduce(rows.contiguous())
+            rows = _sum_rows(self.comm_group, rows)
         # in the streams' dtype throughout, as the reference runs it: autocast would run the norms in fp32
         with torch.autocast(streams.device.type, enabled=False):
             out = self._mix(streams, rows.to(dtype), dtype)
