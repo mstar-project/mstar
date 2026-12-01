@@ -76,9 +76,6 @@ class FlashInferMxfp4(NamedTuple):
     limit: torch.Tensor
     hidden: int
     hidden_padded: int
-    # the token buckets FlashInfer's autotuner tunes up to, the same at tuning and at every call: the largest step
-    # the decoder scaffold runs (its 2048-token budget)
-    tune_max_tokens: int = 2048
 
 
 def flashinfer_sm90_layout(
@@ -151,32 +148,35 @@ def _(x, topk_weights, topk_ids, w13, w2, s13, s2, b13, b2, alpha, beta, limit, 
 
 def flashinfer_sm90_experts(
     x: torch.Tensor, weights: FlashInferMxfp4, topk_weights: torch.Tensor, topk_ids: torch.Tensor,
+    tune_max_tokens: int,
 ) -> torch.Tensor:
-    """``(tokens, hidden)``: the routed experts' weighted sum, biases and clamped SwiGLU included."""
+    """``(tokens, hidden)``: the routed experts' weighted sum, biases and clamped SwiGLU included.
+    ``tune_max_tokens`` sets the token buckets FlashInfer looks its tactics up in, so it is the value they were
+    tuned with (`autotune_flashinfer_sm90`)."""
     w = weights
     return _flashinfer_mxfp4_moe(
         x, topk_weights, topk_ids, w.w13, w.w2, w.s13, w.s2, w.b13, w.b2, w.alpha, w.beta, w.limit, w.hidden_padded,
-        w.tune_max_tokens,
+        tune_max_tokens,
     )
 
 
 @torch.no_grad()
-def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.dtype) -> None:
+def autotune_flashinfer_sm90(weights: FlashInferMxfp4, top_k: int, dtype: torch.dtype, tune_max_tokens: int) -> None:
     """Run FlashInfer's autotuner over the layer's shapes once, so every later call (every layer of the same shape,
-    every capture) takes the tactic it measured fastest for its token bucket rather than the default. On one
-    gpt-oss-20b layer on an H200 that is 1.9-2.8x faster from 256 tokens up, and it adds about a minute and a half to
-    startup. The choice lives in FlashInfer's process-wide tuner cache."""
+    every capture) takes the tactic it measured fastest for its token bucket rather than the default. Its buckets
+    are the powers of two to 256, then steps of 256 to ``tune_max_tokens``, the largest step the node runs; a larger
+    step takes the largest bucket's tactic. On one gpt-oss-20b layer on an H200 the tuned tactics are 1.9-2.8x faster
+    from 256 to 2048 tokens, and tuning to 2048 adds about 40 s to startup. The choice lives in FlashInfer's
+    process-wide tuner cache."""
     from flashinfer.autotuner import autotune
 
-    tokens, experts = weights.tune_max_tokens, weights.w13.shape[0]
-    device = weights.w13.device
-    x = torch.randn(tokens, weights.hidden, device=device, generator=torch.Generator(device).manual_seed(0)).to(dtype)
-    ids = torch.argsort(torch.rand(tokens, experts, device=device), dim=-1)[:, :top_k].to(torch.int32)
-    scores = torch.full((tokens, top_k), 1.0 / top_k, device=device)
-    # the powers of two up to the largest step, which the capture buckets are
-    buckets = tuple(1 << i for i in range(tokens.bit_length()) if 1 << i <= tokens)
-    with autotune(True, tuning_buckets=buckets):
-        flashinfer_sm90_experts(x, weights, scores, ids)
+    experts, device = weights.w13.shape[0], weights.w13.device
+    generator = torch.Generator(device).manual_seed(0)
+    x = torch.randn(tune_max_tokens, weights.hidden, device=device, generator=generator).to(dtype)
+    ids = torch.argsort(torch.rand(tune_max_tokens, experts, device=device, generator=generator), dim=-1)
+    scores = torch.full((tune_max_tokens, top_k), 1.0 / top_k, device=device)
+    with autotune(True):
+        flashinfer_sm90_experts(x, weights, scores, ids[:, :top_k].to(torch.int32), tune_max_tokens)
 
 
 def flashinfer_sm90_applies(device: torch.device) -> bool:

@@ -113,7 +113,7 @@ def test_experts_and_router_match_transformers():
                                          num_experts_per_tok=k))
     router = GptOssRouter(cfg).float()
     router.load_state_dict(router_ref.state_dict())
-    assert ours.finalize(BF16) == BF16
+    assert ours.finalize(BF16, max_tokens=64) == BF16
 
     x = torch.randn(10, H, generator=torch.Generator().manual_seed(3))
     _, scores_ref, ids_ref = router_ref(x)

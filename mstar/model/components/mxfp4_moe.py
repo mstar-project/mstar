@@ -51,13 +51,18 @@ class Mxfp4Experts(nn.Module):
         self.down_proj_bias = nn.Parameter(torch.empty(num_experts, hidden_size))
         self.backend: str | None = None
         self._flashinfer: mxfp4.FlashInferMxfp4 | None = None
+        self._max_tokens = 0
 
     @torch.no_grad()
-    def finalize(self, backend: str | None = None) -> str:
+    def finalize(self, backend: str | None = None, *, max_tokens: int) -> str:
         """Lay the loaded weights out for ``backend`` (default: ``flashinfer_sm90`` where it applies, else ``bf16``),
-        and drop the checkpoint's copies. Once, after loading. Returns the backend."""
+        and drop the checkpoint's copies. Once, after loading. ``max_tokens`` is the largest step the node runs: the
+        range FlashInfer's tactics are tuned for (`autotune`) and looked up in. Returns the backend."""
         if self.backend is not None:
             raise RuntimeError(f"experts already finalized for {self.backend!r}")
+        if max_tokens < 1:
+            raise ValueError(f"max_tokens is the node's largest step, got {max_tokens}")
+        self._max_tokens = max_tokens
         device = self.gate_up_proj_blocks.device
         if backend is None:
             backend = FLASHINFER_SM90 if mxfp4.flashinfer_sm90_applies(device) else BF16
@@ -95,9 +100,16 @@ class Mxfp4Experts(nn.Module):
         self.backend = backend
         return backend
 
+    def autotune(self, top_k: int, dtype: torch.dtype) -> None:
+        """Tune FlashInfer's MoE for this layer's shape, ``top_k`` experts a token and ``dtype`` activations, up to
+        the node's largest step (`mxfp4.autotune_flashinfer_sm90`). The tactics are process-wide, so one layer
+        tunes every layer of its shape. Nothing to tune for the bf16 layout."""
+        if self.backend == FLASHINFER_SM90:
+            mxfp4.autotune_flashinfer_sm90(self._flashinfer, top_k, dtype, self._max_tokens)
+
     def forward(self, x: torch.Tensor, topk_weights: torch.Tensor, topk_ids: torch.Tensor) -> torch.Tensor:
         if self.backend == FLASHINFER_SM90:
-            return mxfp4.flashinfer_sm90_experts(x, self._flashinfer, topk_weights, topk_ids)
+            return mxfp4.flashinfer_sm90_experts(x, self._flashinfer, topk_weights, topk_ids, self._max_tokens)
         if self.backend != BF16:
             raise RuntimeError("Mxfp4Experts.finalize has not run")
         if not x.is_cuda:

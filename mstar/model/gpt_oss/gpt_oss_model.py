@@ -169,7 +169,8 @@ class GptOssModel(DeclaredDecoderModel):
         finally:
             torch.set_default_dtype(torch.float32)
         load_weights(model, Path(self._resolve_weights()), device=device)
-        backend = model.finalize(self.experts_backend)
+        # a serving config that raises the step budget past this runs its larger steps on the largest bucket's tactic
+        backend = model.finalize(self.experts_backend, GptOssLLMSubmodule.MAX_BATCH_TOKENS)
         model.requires_grad_(False).eval()
         logger.info("Loaded %s onto %s; its MXFP4 experts run on %s", self.NAME, device, backend)
         return GptOssLLMSubmodule(model, self.config)

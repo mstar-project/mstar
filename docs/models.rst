@@ -626,6 +626,9 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   fused MoE, about 41 GB for the 20b; the 120b needs Hopper today, since tensor and expert
   parallelism of the MXFP4 experts aren't implemented. The serving config's
   ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.
+  On FlashInfer's, the load times its MoE tactics for the experts' shape at the step sizes
+  the node runs, up to its 2048-token budget, about 40 s of the start; a deployment that
+  raises ``max_batch_tokens`` runs its larger steps on the 2048 tactic.
   ``configs/gpt_oss_120b.yaml`` fills a 141 GB GPU; on an 80 GB one, set
   ``resources.kv_cache.max_num_pages: 1024``.
 - The chat is OpenAI's harmony format, rendered by the checkpoint's template.
