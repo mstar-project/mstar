@@ -148,6 +148,9 @@ class Gemma4Model(DeclaredDecoderModel):
         from mstar.model.gemma4.submodules import LLMSubmodule
         from mstar.model.gemma4.weight_loader import load_text_weights
 
+        if dtype != torch.bfloat16:
+            # the sliding RoPE table rounds to bf16, as the reference's cos/sin do (`declare_state`)
+            raise NotImplementedError(f"Gemma 4 runs in bfloat16, not {dtype}")
         text = self.config.text
         model = self._build(lambda: Gemma4ForCausalLM(text, tp_group), dtype, device)
         load_text_weights(model, self._resolve_weights(), text, device=device)

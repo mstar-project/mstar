@@ -20,6 +20,32 @@ GLOBAL_KV = "kv_global"
 SLIDING_ATTN = "attn_sliding"
 GLOBAL_ATTN = "attn_global"
 
+# What the stack reads that `Gemma4TextConfig` would otherwise fill with LTX-2.5's 12B values,
+# where transformers fills its own (a 512 window, per-layer embeddings on, ...): a config.json
+# without one is refused rather than run as some other model.
+_REQUIRED_TEXT_KEYS = (
+    "vocab_size", "hidden_size", "intermediate_size", "num_hidden_layers", "num_attention_heads",
+    "num_key_value_heads", "head_dim", "rms_norm_eps", "sliding_window", "layer_types", "rope_parameters",
+    "max_position_embeddings", "hidden_size_per_layer_input",
+)
+_REQUIRED_MOE_KEYS = ("num_experts", "top_k_experts", "moe_intermediate_size")
+
+
+def _check_text_config(tc: dict) -> None:
+    """Refuse a text config this port would read differently from transformers."""
+    missing = [k for k in _REQUIRED_TEXT_KEYS if tc.get(k) is None]
+    if tc.get("enable_moe_block"):
+        missing += [k for k in _REQUIRED_MOE_KEYS if tc.get(k) is None]
+    if missing:
+        raise NotImplementedError(f"Gemma 4's text config has no {', '.join(missing)}")
+    # transformers makes the last layer global whatever the list says
+    if tc["layer_types"][-1] != "full_attention":
+        raise NotImplementedError(f"Gemma 4's last layer is global; got {tc['layer_types'][-1]!r}")
+    # transformers divides the proportional frequencies by a "factor"
+    factor = tc["rope_parameters"].get("full_attention", {}).get("factor", 1.0)
+    if factor != 1.0:
+        raise NotImplementedError(f"this Gemma 4 port runs the global RoPE at factor 1; got {factor}")
+
 
 @dataclass(frozen=True)
 class Gemma4Config:
@@ -49,6 +75,7 @@ class Gemma4Config:
     @classmethod
     def from_hf(cls, local_dir: str | Path) -> Gemma4Config:
         raw = json.loads((Path(local_dir) / "config.json").read_text())
+        _check_text_config(raw.get("text_config", raw))
         text = Gemma4TextConfig.from_dict(raw)
         refused = [
             f"{flag}={getattr(text, flag)!r}" for flag, ok in (

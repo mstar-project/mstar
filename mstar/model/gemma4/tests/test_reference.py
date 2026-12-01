@@ -37,6 +37,7 @@ WINDOW = 8
 TINY = dict(
     vocab_size=128, hidden_size=64, intermediate_size=96, num_hidden_layers=6, num_attention_heads=4,
     num_key_value_heads=2, head_dim=16, global_head_dim=32, num_global_key_value_heads=1, sliding_window=WINDOW,
+    rms_norm_eps=1e-6,
     attention_k_eq_v=True, final_logit_softcapping=30.0, hidden_size_per_layer_input=0, max_position_embeddings=256,
     layer_types=["sliding_attention"] * 5 + ["full_attention"],
     rope_parameters={
@@ -139,7 +140,8 @@ def _ours(hf, cfg: dict) -> tuple[LLMSubmodule, _Positions]:
     declared = Gemma4Model.declare_state(stub)
     specs = {spec.resource_key: spec for spec in build_specs(declared)}
     sliding_kv, global_kv = _KV(), _KV()
-    positions = _Positions(config.sliding_rope_theta)
+    # the theta the declared `Rope` resolves to, so a wrong one in `declare_state` shows
+    positions = _Positions(specs["rope"].config.rope_theta)
     resources = {
         KV_CACHE: sliding_kv, "rope": positions, GLOBAL_KV: global_kv, SAMPLER: SimpleNamespace(),
         SLIDING_ATTN: _Attention(sliding_kv, specs[SLIDING_ATTN].config),
@@ -268,4 +270,21 @@ def test_the_loader_refuses_a_projection_the_config_disagrees_with():
 def test_the_config_refuses_what_this_port_does_not_run(tmp_path, field, value):
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {**TINY, field: value}}))
     with pytest.raises(NotImplementedError, match=field):
+        Gemma4Config.from_hf(tmp_path)
+
+
+@pytest.mark.parametrize("change, match", [
+    # absent, transformers would fill a 512 window and per-layer embeddings, where the config class
+    # holds LTX-2.5's 12B values
+    (lambda c: c.pop("sliding_window"), "sliding_window"),
+    (lambda c: c.pop("hidden_size_per_layer_input"), "hidden_size_per_layer_input"),
+    (lambda c: c.update(enable_moe_block=True, num_experts=4), "top_k_experts"),
+    (lambda c: c.update(layer_types=["full_attention"] + ["sliding_attention"] * 5), "last layer"),
+    (lambda c: c["rope_parameters"]["full_attention"].update(factor=8.0), "factor"),
+])
+def test_the_config_refuses_what_transformers_would_read_differently(tmp_path, change, match):
+    cfg = json.loads(json.dumps(TINY))
+    change(cfg)
+    (tmp_path / "config.json").write_text(json.dumps({"text_config": cfg}))
+    with pytest.raises(NotImplementedError, match=match):
         Gemma4Config.from_hf(tmp_path)

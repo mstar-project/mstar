@@ -45,7 +45,7 @@ from mstar.model.gemma4.config import GLOBAL_KV, KV_CACHE
 
 try:
     from mstar.utils.fused_moe import fused_experts as _fused_experts
-except Exception:  # pragma: no cover -- no triton
+except ImportError:  # pragma: no cover -- no triton
     _fused_experts = None
 
 
@@ -120,7 +120,7 @@ class Gemma4Attention(nn.Module):
         self.state = None
 
     def bind_state(self, handles: dict) -> None:
-        self.state = handles.get(self._state_key)
+        self.state = handles[self._state_key]
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         n = hidden_states.shape[0]
@@ -265,10 +265,7 @@ class Gemma4TextModel(nn.Module):
         self.config = config
         self.comm_group = comm_group
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size, comm_group=comm_group)
-        # sqrt(hidden) rounded to the weights' dtype, which the reference scales by (on the CPU,
-        # whatever device the module is built on)
-        scale = torch.tensor(config.hidden_size ** 0.5, device="cpu")
-        self._embed_scale = float(scale.to(self.embed_tokens.weight.dtype))
+        self._set_embed_scale()
         self.global_rope = ProportionalRope(
             config.global_head_dim, config.global_rope_theta, config.global_partial_rotary_factor,
         )
@@ -284,7 +281,14 @@ class Gemma4TextModel(nn.Module):
         # the buffer moved.
         result = super()._apply(fn, recurse=recurse)
         self.global_inv_freq = self.global_rope.inv_freq(self.global_inv_freq.device)
+        self._set_embed_scale()
         return result
+
+    def _set_embed_scale(self) -> None:
+        """sqrt(hidden) rounded to the weights' dtype, as the reference scales by (on the CPU,
+        whatever device the module is on), again after every cast."""
+        scale = torch.tensor(self.config.hidden_size ** 0.5, device="cpu")
+        self._embed_scale = float(scale.to(self.embed_tokens.weight.dtype))
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids) * self._embed_scale
@@ -345,10 +349,8 @@ class Gemma4ForCausalLM(nn.Module):
         """``cap * tanh(lm_head(x) / cap)``, in fp32 from the head's output.
 
         The reference caps in the head's dtype, rounding each step. Done here, that moved real-weight
-        logprobs further from the reference, not closer: at |logit| 16 to 30 a bf16 step is 0.125, so
-        rounding a capped logit whose input already differs by kernel error can move it a whole
-        step. 31B, the four parity prompts: max logprob delta 0.021 / 0.003 / 0.034 in fp32,
-        0.072 / 0.010 / 0.054 rounded, every token matching either way. fp32 also has no rounding
-        for a compiled graph to fuse away."""
+        logprobs further from the reference, not closer (the 31B's greedy parity prompts): at |logit| 16 to 30 a
+        bf16 step is 0.125, so rounding a capped logit whose input already differs by kernel error
+        can move it a whole step. fp32 also has no rounding for a compiled graph to fuse away."""
         x = self.lm_head(hidden).float()
         return x if self._cap is None else torch.tanh(x / self._cap) * self._cap
