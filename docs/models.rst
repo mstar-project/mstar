@@ -114,7 +114,7 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
    * - ``qwen3_5_35b_a3b``, ``qwen3_6_35b_a3b``, ``qwen3_5_122b_a10b``
      - ``Qwen/Qwen3.5-35B-A3B``, ``Qwen/Qwen3.6-35B-A3B``, ``Qwen/Qwen3.5-122B-A10B``
      - The Qwen3.5 MoE checkpoints on the same code: every MLP is 256 routed experts
-       (top-8) plus a gated shared expert. The 35B-A3B on one H200, the 122B-A10B at TP4.
+       (top-8) plus a gated shared expert. The 35B-A3B on one H200, the 122B-A10B on two.
    * - ``minicpm_o`` *(Beta)*
      - ``openbmb/MiniCPM-o-4_5``
      - Omni-modal chat (text/image/audio in, text and speech out): Qwen3-8B over a navit
@@ -946,13 +946,14 @@ the checkpoints store them already stacked, in the layout it reads. Under TP
 the routed and shared experts both return partial sums, which the next norm's
 fused all-reduce adds up with the residual, as for a dense MLP. A node group's
 ``ep_config: {parallel: ep}`` holds whole experts per rank instead
-(``configs/qwen3_5_122b_a10b_tp4_ep.yaml``); the shared expert stays TP.
+(``configs/qwen3_5_122b_a10b_tp2_ep.yaml``); the shared expert stays TP.
 The 35B-A3B serves on one 141 GB H200 (about 70 GB of weights plus 16 GB of
 DeltaNet state at the shipped slot counts, so not on an 80 GB GPU as shipped),
-the 122B-A10B (~250 GB) at TP4::
+the 122B-A10B (~234 GB) on two, with 32 requests in flight and 1024 KV pages
+in what the weights leave::
 
     mstar serve qwen3_5_35b_a3b --gpus 0
-    mstar serve qwen3_5_122b_a10b --gpus 0,1,2,3
+    mstar serve qwen3_5_122b_a10b --gpus 0,1
 
 The MTP head is skipped, as on the dense models, and the FP8 checkpoints
 (``Qwen/Qwen3.5-*-FP8``) are not served.

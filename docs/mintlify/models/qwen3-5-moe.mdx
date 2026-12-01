@@ -3,7 +3,7 @@ title: "Qwen3.5 and Qwen3.6 MoE"
 description: "Serve a Qwen3.5 or Qwen3.6 mixture-of-experts checkpoint and send an image question."
 ---
 
-The Qwen3.5 and Qwen3.6 MoE checkpoints return text from text, images or video, on the same code as the dense Qwen3.5 models. Every layer's MLP is 256 routed experts (top-8) plus a gated shared expert. For one 141 GB GPU (an H200), use `qwen3_5_35b_a3b` or `qwen3_6_35b_a3b`. The 122B-A10B shards over four.
+The Qwen3.5 and Qwen3.6 MoE checkpoints return text from text, images or video, on the same code as the dense Qwen3.5 models. Every layer's MLP is 256 routed experts (top-8) plus a gated shared expert. For one 141 GB GPU (an H200), use `qwen3_5_35b_a3b` or `qwen3_6_35b_a3b`. The 122B-A10B shards over two.
 
 ## Install and start {#serve}
 
@@ -33,7 +33,7 @@ mstar serve qwen3_6_35b_a3b
 
 ### `qwen3_5_122b_a10b` {#run-qwen3-5-122b-a10b}
 
-Text, image, video → text. The default `qwen3_5_122b_a10b_tp4.yaml` uses 4 GPUs. The weights use Apache-2.0.
+Text, image, video → text. The default `qwen3_5_122b_a10b_tp2.yaml` uses 2 GPUs. The weights use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -101,8 +101,8 @@ print(text.decode())
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
 | `configs/qwen3_5_35b_a3b.yaml`, `configs/qwen3_6_35b_a3b.yaml` | 1 | none | The default for each 35B-A3B, sized for a 141 GB H200: about 70 GB of weights (text and vision), 16 GB of DeltaNet state for its 129 slots and 128 prefix snapshots, and 5 GB of KV. It does not fit an 80 GB GPU as shipped. |
-| `configs/qwen3_5_122b_a10b_tp4.yaml` | 4 | TP4 | The default for the 122B-A10B: every rank holds a quarter of each expert. |
-| `configs/qwen3_5_122b_a10b_tp4_ep.yaml` | 4 | TP4, experts EP4 | 64 whole experts per rank; attention, the delta net and the shared expert stay TP4. |
+| `configs/qwen3_5_122b_a10b_tp2.yaml` | 2 | TP2 | The default for the 122B-A10B, sized for two H200s: each rank holds half of each expert (~117 GB of weights a rank), which leaves room for 32 requests in flight (33 DeltaNet slots) and 1024 KV pages. |
+| `configs/qwen3_5_122b_a10b_tp2_ep.yaml` | 2 | TP2, experts EP2 | 128 whole experts per rank; attention, the delta net and the shared expert stay TP2. |
 | `configs/qwen3_6_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_6_27b`. |
 
 All of them set `max_seq_len: 32768`.
@@ -140,5 +140,6 @@ Deployment keys in the YAML:
 - The MTP head is not loaded, so there is no speculative decoding.
 - The FP8 checkpoints (`Qwen/Qwen3.5-*-FP8`) are not served; use the bf16 ones.
 - The 397B-A17B has no launcher name yet.
-- Prefix caching is off when the LLM spans more than one rank, as in the TP4 configs.
+- Prefix caching is off when the LLM spans more than one rank, as in the 122B-A10B and 27B configs.
+- The 122B-A10B's configs are sized for two H200s; there is no four-GPU config yet.
 - The chat route returns one choice of plain text, with the same refusals as the dense models.

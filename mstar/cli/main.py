@@ -97,11 +97,11 @@ DEFAULT_CONFIGS["qwen3_5_27b"] = "qwen3_5_27b_tp4.yaml"
 # Qwen3.8-27B and Qwen3.6-27B run on the Qwen3.5 code; TP4 like the 3.5 27B
 DEFAULT_CONFIGS["qwen3_8_27b"] = "qwen3_8_27b_tp4.yaml"
 DEFAULT_CONFIGS["qwen3_6_27b"] = "qwen3_6_27b_tp4.yaml"
-# qwen 3.5 / 3.6 series (MoE); the 35B-A3B (67 GB in bf16) fits one GPU, the
-# 122B-A10B (~250 GB) shards over four
+# qwen 3.5 / 3.6 series (MoE); the 35B-A3B (~70 GB in bf16) fits one H200, the
+# 122B-A10B (~234 GB) two
 DEFAULT_CONFIGS["qwen3_5_35b_a3b"] = "qwen3_5_35b_a3b.yaml"
 DEFAULT_CONFIGS["qwen3_6_35b_a3b"] = "qwen3_6_35b_a3b.yaml"
-DEFAULT_CONFIGS["qwen3_5_122b_a10b"] = "qwen3_5_122b_a10b_tp4.yaml"
+DEFAULT_CONFIGS["qwen3_5_122b_a10b"] = "qwen3_5_122b_a10b_tp2.yaml"
 
 
 def _repo_root() -> Path:
