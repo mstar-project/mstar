@@ -1,0 +1,108 @@
+---
+title: "PersonaPlex"
+description: "Replay a recorded conversation and get the agent's time-aligned spoken reply in a preset voice."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/personaplex" />
+
+PersonaPlex is a full-duplex speech model: it listens and speaks at the same time, one 80 ms frame per step, so the agent may talk while the user does. M* serves it as an offline replay. The whole user recording arrives with the request, the model steps through every frame of it, and the reply is an agent audio track time-aligned to the input, plus the agent's text. Both stream back while the model works through the clip. Live microphone input is not supported yet.
+
+The Mimi encoder turns the user's audio into codes. The LM first conditions on the voice preset and the persona prompt, then runs a 7B temporal transformer once per frame to pick the agent's text token and a small depth transformer to pick the frame's eight agent audio codes. The Mimi decoder turns those codes into 24 kHz audio in chunks.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "MimiEncoder", role: "enc",
+      walks: [{ name: "encode_user_audio" }] },
+    { name: "LM", role: "llm", keeps: ["KV pages", "delayed token cache", "text and audio samplers"],
+      walks: [{ name: "conditioning", loop: "once per prompt frame" }, { name: "generate", loop: "once per frame", out: "text" }] },
+    { name: "MimiDecoder", role: "dec", keeps: ["decoder stream state"],
+      walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "MimiEncoder", to: "LM", kind: "signal", label: "user codes" },
+    { from: "LM", to: "MimiDecoder", kind: "stream" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+Accept NVIDIA's license for [the weights](https://huggingface.co/nvidia/personaplex-7b-v1) on Hugging Face and use a token with access. The voice presets come from the repository's `voices.tgz`, which the server fetches into the Hugging Face cache on first use; set `model_kwargs.voice_dir` in a copy of the config to use a local directory instead.
+
+<a id="run-personaplex"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="personaplex" request="replay" checkpoints={[
+  {"key": "personaplex", "label": "personaplex-7b-v1", "anchor": "run-personaplex", "weights": "https://huggingface.co/nvidia/personaplex-7b-v1",
+   "configs": [
+     {"file": "personaplex.yaml", "gpus": 1, "name": "Default", "layout": "Encoder, LM and decoder on one GPU"}]}
+]} />
+
+`torchcodec` must match the torch build, or every request fails decoding its audio. With a torch from a PyTorch CUDA index, install `torchcodec` from the same index (on `2.10.0+cu129`, `torchcodec==0.10.0+cu129`).
+
+`personaplex.yaml` is sized for one 80 GB GPU (its peak was measured on a GH200; it has not been booted on an 80 GB card): 32 concurrent requests, batched together up to `model_kwargs.max_batch_size` (32), on 769 KV pages of 128 tokens (48 GiB, next to about 17 GB of weights). A full-length request holds 24 pages. Each request reserves its pages when it is admitted, so with fewer pages the requests past what fits wait for pages. On a smaller GPU, lower `max_concurrent_requests`, `max_batch_size` and `resources.lm_kv.max_num_pages` together.
+
+## Send a request {#request}
+
+### Replay a recorded conversation {#replay}
+
+Use a recording of the user's side in `user.wav`. It is decoded at 24 kHz, and only channel 0 is used. `voice` picks a preset such as `NATF2`; `GET /v1/audio/voices` lists them. The SDK writes a WAV. curl saves the agent's audio as raw mono 16-bit PCM at 24 kHz.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    audio='user.wav',
+    input_modalities=('audio',),
+    output_modalities=('audio', 'text'),
+    voice='NATF2',
+)
+reply.audio.to_wav("reply.wav")
+print(reply.text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  -F files=@user.wav \
+  --form-string input_modalities=audio \
+  --form-string output_modalities=audio,text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"voice": "NATF2"}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+| Knob | Where | Default | Effect |
+|---|---|---|---|
+| `voice` | request | none (required) | A preset name such as `NATF2` or `NATF2.pt`. Raw-WAV voice prompts are not supported. |
+| `text_prompt` | request | NVIDIA's offline default | The persona, wrapped in `<system>` tags as NVIDIA does. The request's text may carry it instead. |
+| `temp_text`, `topk_text` | request | 0.7, 25 | Agent-text sampling. |
+| `temp_audio`, `topk_audio` | request | 0.8, 250 | Agent-audio sampling. |
+| `greedy` | request | `false` | Greedy text and audio. Seeded sampled output does not reproduce NVIDIA's, whose random stream differs. |
+| `max_batch_size` | deployment `model_kwargs` | 32 in `personaplex.yaml`, 8 without a config | Requests the LM and the decoder run together in one step. 1 runs each request alone. |
+| `voice_dir` | deployment `model_kwargs` | `null` | A local directory of `.pt` voice presets instead of the repository's `voices.tgz`. |
+
+## Limits {#limits}
+
+- Voice embeddings, 12 silence frames, the persona's tokens and the user's frames must fit in 2999 frames, so user audio is capped just under 4 minutes. An upload past 239.9 s gets a 400, from its header when it has one or after decoding just past the limit.
+- The output audio is trimmed to the input's length and lags it by one frame, as in NVIDIA's `offline.py`. The input fixes the output length, so `max_output_tokens` is ignored.
+- The request takes exactly one audio file, and the persona may come as its text. The reply is audio, optionally with text.
+- A batched step rounds differently from a request run alone, so a greedy reply can depend on what else is being served. The served attention kernel's rounding also flips near-tied token choices, so a long greedy reply departs from NVIDIA's after some frames, as NVIDIA's own code does when only its attention kernel changes.
+- Weights are under the NVIDIA Open Model License, not Apache-2.0; check it before deploying.

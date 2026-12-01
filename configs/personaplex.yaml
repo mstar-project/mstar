@@ -1,0 +1,45 @@
+model: "personaplex"
+
+# One temporal forward per 80 ms frame: voice embeddings + 12 silence frames +
+# persona tokens + user frames. NVIDIA's 3000-slot ring KV equals dense causal
+# attention for at most 2999 forwards, so requests beyond that are rejected.
+max_seq_len: 2999
+
+# Sized for one 80 GB GPU. A full-length request holds ceil(2999 / 128) = 24 KV
+# pages, so 32 of them and the pool's reserved sink page take all 769 pages
+# below. With 32 full-length requests at once, a GH200 peaked at 77,021 MiB in
+# use, 4.4 GiB under an H100 80GB's 81,559 MiB; not booted on an 80 GB card.
+# Requests over the cap wait in the conductor, and each request reserves its
+# pages at admission, so with fewer pages the rest wait there for pages. On a
+# smaller GPU, lower this and max_num_pages together.
+max_concurrent_requests: 32
+
+resources:
+  lm_kv:
+    # 32 layers x 32 heads x 128 dims x K+V x bf16 = 512 KiB per token, so
+    # 769 pages x 128 tokens = 48 GiB of KV next to the ~17 GB of weights.
+    page_size: 128
+    max_num_pages: 769
+
+model_kwargs:
+  # Directory of extracted .pt voice presets. null fetches the gated repo's
+  # voices.tgz into the Hugging Face cache and extracts it beside the archive,
+  # as NVIDIA's offline.py does. Requests name a preset with
+  # model_kwargs["voice"] (for example "NATF2").
+  voice_dir: null
+  # Requests the LM and the decoder run together in one step, up to
+  # max_concurrent_requests. 1 runs each request alone.
+  max_batch_size: 32
+
+# Single GPU: every node on rank 0.
+node_groups:
+  - node_names:
+      - MimiEncoder
+      - MimiDecoder
+    ranks:
+      - 0
+
+  - node_names:
+      - LM
+    ranks:
+      - 0
