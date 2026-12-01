@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 import json
-import math
 from dataclasses import dataclass, fields
 from pathlib import Path
 
@@ -77,12 +76,13 @@ class GptOssConfig:
                 f"YaRN factor {factor} is not max_position_embeddings / original_max_position_embeddings "
                 f"({data['max_position_embeddings']} / {original})"
             )
+        # the amplitude follows from the keys as transformers reads them: 0.1 * ln(factor) + 1 where, as in
+        # gpt-oss's, none of attention_factor, mscale and mscale_all_dim is named
         yarn = YaRN(
             factor=factor, original_max_position_embeddings=original,
             beta_fast=float(rope.get("beta_fast", 32.0)), beta_slow=float(rope.get("beta_slow", 1.0)),
-            truncate=bool(rope.get("truncate", True)),
-            # transformers' default where the config names no mscale: 0.1 * ln(factor) + 1
-            attention_factor=float(rope.get("attention_factor") or (0.1 * math.log(factor) + 1.0)),
+            mscale=rope.get("mscale"), mscale_all_dim=rope.get("mscale_all_dim"),
+            attention_factor=rope.get("attention_factor"), truncate=bool(rope.get("truncate", True)),
         )
         eos: list[int] = []
         for source in (data.get("eos_token_id"), (generation or {}).get("eos_token_id")):

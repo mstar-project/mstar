@@ -818,15 +818,8 @@ class RopeManager(PositionManager):
         wavelengths = theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
         extrapolation = 1 - ramp
         inv_freq = (1 / (config.factor * wavelengths)) * (1 - extrapolation) + (1 / wavelengths) * extrapolation
-
-        def mscale(value: float) -> float:
-            return 1.0 if config.factor <= 1 else 1 + 0.1 * value * math.log(config.factor)
-
-        amplitude = config.attention_factor
-        if amplitude is None:
-            amplitude = mscale(config.mscale) / mscale(config.mscale_all_dim)
         angles = torch.outer(torch.arange(self._max_seq_len, device=device, dtype=torch.float32), inv_freq)
-        return (torch.cat((angles.cos(), angles.sin()), dim=-1) * amplitude).to(dtype)
+        return (torch.cat((angles.cos(), angles.sin()), dim=-1) * config.amplitude).to(dtype)
 
     def apply_qk(
         self,

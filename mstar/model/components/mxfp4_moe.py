@@ -77,6 +77,9 @@ class Mxfp4Experts(nn.Module):
                     self.register_buffer(f"fi_{name}", value, persistent=False)
             self._fi_meta = (fi.hidden, fi.hidden_padded)
         else:
+            if self.swiglu_alpha != 1.702:
+                # the Triton kernels' swigluoai has gpt-oss's alpha built in
+                raise ValueError(f"the {BF16} experts run swiglu alpha 1.702, not {self.swiglu_alpha}")
             gate, up = mxfp4.split_interleaved(
                 mxfp4.dequantize_mxfp4(self.gate_up_proj_blocks, self.gate_up_proj_scales, self.gate_up_proj_bias.dtype)
             )

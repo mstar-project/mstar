@@ -246,17 +246,17 @@ class Read:
 class YaRN:
     """YaRN scaling (gpt-oss, DeepSeek-V3): each rotary frequency blended between its original and its value divided
     by ``factor``, by a ramp over the dims that ``beta_fast`` and ``beta_slow`` place at the training length
-    ``original_max_position_embeddings`` (floored and ceiled unless ``truncate`` is False), and cos/sin scaled by
-    ``attention_factor``, or where it is None by ``mscale(mscale) / mscale(mscale_all_dim)`` with
-    ``mscale(m) = 0.1 * m * ln(factor) + 1``. transformers' default for a config that names neither (gpt-oss) is
-    ``0.1 * ln(factor) + 1``, which such a model passes as ``attention_factor``."""
+    ``original_max_position_embeddings`` (floored and ceiled unless ``truncate`` is False), and cos/sin scaled as
+    transformers scales them: by ``attention_factor`` when given, else ``mscale(mscale) / mscale(mscale_all_dim)``
+    when both are given, else ``mscale(1)``, with ``mscale(m) = 0.1 * m * ln(factor) + 1``. Its fields are the
+    config's ``rope_scaling`` keys of the same names."""
 
     factor: float
     original_max_position_embeddings: int
     beta_fast: float = 32.0
     beta_slow: float = 1.0
-    mscale: float = 1.0
-    mscale_all_dim: float = 1.0
+    mscale: float | None = None
+    mscale_all_dim: float | None = None
     attention_factor: float | None = None
     truncate: bool = True
 

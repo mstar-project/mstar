@@ -541,7 +541,7 @@ class FlashInferManager(PlacedAttention):
                 f"sinks, and this call passes {'none' if sinks is None else 'them'}"
             )
         if self._placement is not None:
-            # build refuses sinks over a placed pool; a second check costs nothing here
+            # no sinks: build refuses them over a placed (context-parallel) pool
             return self._attend_placed(label, q, kv_cache_layer, k, v)
         return self._attend(q, label, kv_cache_layer, layer_idx, sinks)
 
@@ -550,11 +550,7 @@ class FlashInferManager(PlacedAttention):
         self, q: torch.Tensor, label: str, kv_cache_layer: torch.Tensor, layer_idx: int | None = None,
         sinks: torch.Tensor | None = None,
     ) -> torch.Tensor:
-        if sinks is not None and self._shard is not None:
-            # an exchange slices or trades heads, which the sinks would have to follow
-            raise NotImplementedError(
-                f"attention sinks over KV {self._kv_cache_name!r} on a node whose steps split over SP ranks"
-            )
+        # `sinks`: never on a node whose steps split over SP ranks, which build refuses
         if self._shard is not None:
             # every rank stores a kv_gather attention's layers whole, heads over TP
             by_head = self._placement is None and self._split_exchange != "kv_gather"

@@ -1,6 +1,6 @@
 """gpt-oss's pieces on CPU: the config, MXFP4 decoding, the experts and router against transformers' modules, the
 attention sinks' scale against the softmax with a sink column, and the YaRN table against transformers'.
-No checkpoint is read; the real-weights parity is `test/gpt_oss/parity_gpt_oss.py`."""
+No checkpoint is read; the real-weights parity is `benchmark/gpt_oss/parity.py`."""
 
 import json
 import math
@@ -39,7 +39,7 @@ def test_config_reads_the_20b():
     assert c.is_sliding[:4] == (True, False, True, False) and c.sliding_window == 128
     assert c.stop_token_ids == (200002, 199999, 200012)
     assert c.yarn.factor == 32.0 and c.yarn.truncate is False
-    assert c.yarn.attention_factor == pytest.approx(0.1 * math.log(32.0) + 1.0)
+    assert YaRNConfig(**asdict(c.yarn)).amplitude == pytest.approx(0.1 * math.log(32.0) + 1.0)
     assert c.swiglu_limit == 7.0 and c.swiglu_alpha == 1.702
 
 
@@ -158,6 +158,30 @@ def test_yarn_table_matches_transformers():
         torch.device("cpu"), max_seq_len=70001, head_dim=cfg.head_dim,
     )
     assert torch.equal(manager.cos_sin_table[positions], want)
+
+
+def test_yarn_amplitude_follows_transformers():
+    # transformers' _compute_yarn_parameters: attention_factor, else the mscale ratio when both are named, else
+    # get_mscale(factor)
+    base = dict(factor=40.0, original_max_position_embeddings=4096)
+    assert YaRNConfig(**base).amplitude == pytest.approx(0.1 * math.log(40.0) + 1.0)
+    assert YaRNConfig(**base, mscale=1.0, mscale_all_dim=1.0).amplitude == 1.0
+    assert YaRNConfig(**base, mscale=1.0, mscale_all_dim=0.707).amplitude == pytest.approx(
+        (0.1 * math.log(40.0) + 1.0) / (0.0707 * math.log(40.0) + 1.0))
+    assert YaRNConfig(**base, mscale=1.0, attention_factor=1.25).amplitude == 1.25
+
+
+def test_a_reply_sent_back_keeps_its_final_message():
+    from mstar.model.gpt_oss.gpt_oss_model import harmony_final
+
+    reply = ("<|channel|>analysis<|message|>The user asks for a capital.<|end|><|start|>assistant"
+             "<|channel|>final<|message|>Paris.<|return|>")
+    assert harmony_final(reply) == "Paris."
+    # without its stop token, as a client may strip it
+    assert harmony_final(reply.removesuffix("<|return|>")) == "Paris."
+    # cut off while reasoning: no final message to keep
+    assert harmony_final("<|channel|>analysis<|message|>Thinking") == ""
+    assert harmony_final("plain text") == "plain text"
 
 
 def _array(reads):

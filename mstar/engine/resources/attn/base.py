@@ -462,6 +462,12 @@ class AttentionManager(AttentionResource):
         if backend == AttnBackend.FLASHINFER:
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
+            if spec.config.sinks and sp_split_ranks(spec, info) > 1:
+                # an exchange slices or trades heads, which the sinks would have to follow
+                raise ValueError(
+                    f"attention {spec.resource_key!r} declares sinks, and its node's steps split over "
+                    f"{sp_split_ranks(spec, info)} SP ranks, which don't carry them yet"
+                )
             return FlashInferManager(
                 kv_cache=spec.config.kv_cache,
                 device=info.device,

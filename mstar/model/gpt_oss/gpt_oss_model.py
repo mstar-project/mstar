@@ -24,6 +24,22 @@ from mstar.utils.fast_tokenize import encode_ids
 logger = logging.getLogger(__name__)
 
 _REASONING_EFFORTS = ("low", "medium", "high")
+_FINAL = "<|channel|>final<|message|>"
+_MESSAGE_ENDS = ("<|return|>", "<|end|>", "<|call|>")
+
+
+def harmony_final(content: str) -> str:
+    """A past assistant turn as the template takes it. A client sends back the harmony text this model replied with,
+    markers and all, which the template refuses; it renders a past turn's final message alone and drops its
+    reasoning, so the turn keeps the text after its last final-channel header, up to that message's end."""
+    if "<|channel|>" not in content:
+        return content
+    _, found, final = content.rpartition(_FINAL)
+    if not found:
+        return ""
+    for end in _MESSAGE_ENDS:
+        final = final.split(end, 1)[0]
+    return final
 
 
 class GptOssModel(DeclaredDecoderModel):
@@ -119,10 +135,10 @@ class GptOssModel(DeclaredDecoderModel):
         effort = kwargs.get("reasoning_effort")
         if effort is not None and effort not in _REASONING_EFFORTS:
             raise ValueError(f"{self.NAME}'s reasoning_effort is one of {_REASONING_EFFORTS}, got {effort!r}")
-        messages = [
-            {"role": turn.role, "content": "".join(part.text or "" for part in turn.parts)}
-            for turn in chat_turns(parts)
-        ]
+        messages = []
+        for turn in chat_turns(parts):
+            text = "".join(part.text or "" for part in turn.parts)
+            messages.append({"role": turn.role, "content": harmony_final(text) if turn.role == "assistant" else text})
         template_kwargs = {} if effort is None else {"reasoning_effort": effort}
         try:
             text = self.tokenizer.apply_chat_template(

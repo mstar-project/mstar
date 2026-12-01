@@ -30,18 +30,31 @@ class PosScheme(Enum):
 
 @dataclass(frozen=True)
 class YaRNConfig:
-    """Static YaRN frequency interpolation and cos/sin amplitude scaling (as draft #1446 has it). The amplitude is
-    ``attention_factor`` when given, else ``mscale(mscale) / mscale(mscale_all_dim)``; a checkpoint that names neither
-    (gpt-oss) takes transformers' ``0.1 * ln(factor) + 1``, which its model passes as ``attention_factor``."""
+    """Static YaRN frequency interpolation and cos/sin amplitude scaling. The amplitude is transformers':
+    ``attention_factor`` when given, else ``mscale(mscale) / mscale(mscale_all_dim)`` when both are given
+    (DeepSeek-V3), else ``mscale(1) = 0.1 * ln(factor) + 1``, with ``mscale(m) = 0.1 * m * ln(factor) + 1``."""
 
     factor: float
     original_max_position_embeddings: int
     beta_fast: float = 32.0
     beta_slow: float = 1.0
-    mscale: float = 1.0
-    mscale_all_dim: float = 1.0
+    mscale: float | None = None
+    mscale_all_dim: float | None = None
     attention_factor: float | None = None
     truncate: bool = True
+
+    @property
+    def amplitude(self) -> float:
+        """What cos and sin are scaled by."""
+        if self.attention_factor is not None:
+            return self.attention_factor
+
+        def mscale(m: float) -> float:
+            return 1.0 if self.factor <= 1 else 0.1 * m * math.log(self.factor) + 1.0
+
+        if self.mscale and self.mscale_all_dim:
+            return mscale(self.mscale) / mscale(self.mscale_all_dim)
+        return mscale(1.0)
 
     def __post_init__(self):
         for name in ("factor", "beta_fast", "beta_slow"):

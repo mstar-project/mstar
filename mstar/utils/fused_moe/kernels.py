@@ -598,6 +598,8 @@ def act_and_mul_quant_fp8(
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """:func:`act_and_mul_triton` then ``per_token_group_quant_fp8(_, group_size)`` in one
     launch: ``(q, s)``, e4m3 ``(M, inter)`` and fp32 ``(M, inter // group_size)``."""
+    # its kernel has no (up + 1) term
+    assert activation != "swigluoai", "swigluoai runs only in act_and_mul_triton"
     assert gateup_output.is_contiguous() and gateup_output.dim() == 2
     M, two_inter = gateup_output.shape
     inter = two_inter // 2

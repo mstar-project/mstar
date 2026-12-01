@@ -616,16 +616,22 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
 
 - Each size runs on one GPU from its MXFP4 checkpoint (13 GB and 61 GB). On Hopper the experts
   stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations); its module is
-  compiled on a node's first start, about 25 minutes on 16 cores, then cached under
-  ``~/.cache/flashinfer``. Elsewhere they are dequantized to bf16 at load and run on the Triton
+  compiled on a node's first start, then cached under ``~/.cache/flashinfer``. Set ``MAX_JOBS``
+  to the cores the server may use: without it FlashInfer's build runs ninja at the machine's
+  core count plus two, about 250 heavy CUDA compiles at once on a large shared host. Elsewhere they are dequantized to bf16 at load and run on the Triton
   fused MoE, about 41 GB for the 20b; the 120b needs Hopper today, since tensor and expert
-  parallelism of the MXFP4 experts aren't implemented.
+  parallelism of the MXFP4 experts aren't implemented. The serving config's
+  ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.
+  ``configs/gpt_oss_120b.yaml`` fills a 141 GB GPU; on an 80 GB one, set
+  ``resources.kv_cache.max_num_pages: 1024``.
 - The chat is OpenAI's harmony format, rendered by the checkpoint's template.
   ``reasoning_effort`` (``low``, ``medium``, ``high``; the template's default is ``medium``)
   is a request field on ``/generate`` and the chat route. The reply is the harmony text as the
   model writes it: the ``analysis`` channel's reasoning, then the ``final`` channel's answer,
-  with their markers. It ends at ``<|return|>`` or ``<|call|>``. Nothing parses it into
-  ``reasoning_content`` or ``tool_calls`` yet, so a chat that asks for tools is refused.
+  with their markers. It ends at ``<|return|>`` or ``<|call|>``. A client may send that text back
+  as an assistant turn: the prompt keeps its final message, as the template renders a past turn.
+  Nothing parses it into ``reasoning_content`` or ``tool_calls`` yet, so a chat that asks for
+  tools is refused.
 - Sampling defaults are 1.0 for ``temperature`` and ``top_p``, OpenAI's recommendation; the
   checkpoint's ``generation_config.json`` sets neither.
 - The shipped configs serve 131072 tokens a request and keep 4096 KV pages. The sliding layers
