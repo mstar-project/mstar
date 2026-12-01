@@ -147,10 +147,22 @@ class DeepseekOCRConfig:
     text: DeepseekOCRTextConfig
     projector_input_dim: int
     projector_dim: int
+    # Baidu's Unlimited-OCR (``model_type`` unlimited_ocr): DeepSeek-OCR's weights layout with
+    # R-SWA in the decoder, its own prompts (``<image>`` with no newline after it) and up to
+    # 32 tiles a page
+    unlimited: bool = False
 
     @classmethod
     def from_json(cls, path: Path) -> "DeepseekOCRConfig":
         data = json.loads(Path(path).read_text())
+        sparse = data.get("sparse_attention_config") or {}
+        if sparse.get("use_sparse_attention"):
+            # Unlimited-OCR-2: a learned block router (DASH) picks each query's blocks of
+            # the context, with YaRN and page-2D RoPE; none of it is ported
+            raise NotImplementedError(
+                f"{data.get('_name_or_path') or 'this checkpoint'}: sparse-reference sliding-window "
+                "attention (Unlimited-OCR-2's SR-SWA) is not supported"
+            )
         projector = data["projector_config"]
         if projector.get("projector_type") != "linear" or data.get("tile_tag", "2D") != "2D":
             raise ValueError("DeepSeek-OCR: only the linear projector with 2D tile tags is ported")
@@ -158,8 +170,16 @@ class DeepseekOCRConfig:
         sam, clip = vision["sam_vit_b"], vision["clip-l-14-224"]
         if (sam["width"], sam["layers"], clip["width"], clip["layers"]) != (768, 12, 1024, 24):
             raise ValueError("DeepSeek-OCR: only DeepEncoder's SAM-B + CLIP-L is ported")
+        text = DeepseekOCRTextConfig.from_dict(data["language_config"])
+        unlimited = data.get("model_type") == "unlimited_ocr"
+        if (text.sliding_window is not None) != unlimited:
+            raise ValueError(
+                f"DeepSeek-OCR: model_type {data.get('model_type')!r} with sliding window "
+                f"{text.sliding_window}; only Unlimited-OCR (unlimited_ocr) has one, and it always does"
+            )
         return cls(
-            text=DeepseekOCRTextConfig.from_dict(data["language_config"]),
+            text=text,
             projector_input_dim=projector["input_dim"],
             projector_dim=projector["n_embed"],
+            unlimited=unlimited,
         )

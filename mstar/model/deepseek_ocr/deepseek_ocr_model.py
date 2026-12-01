@@ -1,4 +1,4 @@
-"""DeepSeek-OCR: page images in, text out, on the shared VLM scaffold.
+"""DeepSeek-OCR and Unlimited-OCR: page images in, text out, on the shared VLM scaffold.
 
 Two nodes: ``vision_encoder`` (DeepEncoder: SAM-B + CLIP-L + projector) turns
 a request's image views into the rows of its ``<image>`` tokens, and ``LLM``
@@ -6,6 +6,12 @@ a request's image views into the rows of its ``<image>`` tokens, and ``LLM``
 splices them in and prefills the prompt as one row, then decodes. The views
 are cut on the API server, as the model card's ``infer`` cuts them; see
 ``preprocessing``.
+
+Unlimited-OCR (``baidu/Unlimited-OCR``) is the same network trained further,
+whose decoder attends with R-SWA: a generated token sees the whole prompt and
+the last ``sliding_window`` tokens (the attention's ``prompt_sink``). Its
+prompts put no newline after ``<image>``, a page takes up to 32 tiles, and a
+request of several pages is its ``infer_multi``: one 1024 px view a page.
 """
 
 import dataclasses
@@ -34,6 +40,12 @@ VISION_WEIGHTS = ("model.sam_model.", "model.vision_model.", "model.projector.",
                   "model.image_newline", "model.view_seperator")
 # room for the BOS and an OCR instruction ("Free OCR.", the grounding prompts) beside the image
 PROMPT_TEXT_ROOM = 64
+# Unlimited-OCR's ``infer`` tiles a page up to 32 times (``dynamic_preprocess``'s default)
+UNLIMITED_MAX_CROPS = 32
+# An image's loader metadata key marking it one page of several (`intake`). It rides on
+# ``input_metadata`` since that is what `MediaIntake` hands each image's `_image_intake`
+# beside the image, which is cut alone and can't count the request's images.
+_PAGE_OF_MANY = "deepseek_ocr.page_of_many"
 
 
 class DeepseekOCRModel(MultimodalDecoderModel):
@@ -51,15 +63,9 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         super().__init__(model_path_hf, cache_dir)
         self.full_config = DeepseekOCRConfig.from_json(f"{self.local_dir}/config.json")
         text = self.full_config.text
-        if text.sliding_window is not None:
-            # Unlimited-OCR: generated tokens see the prompt plus a window of
-            # generated ones. No attention resource expresses a per-request
-            # prompt sink beside a window yet, and full attention diverges
-            # from the reference once a reply outgrows the window.
-            raise NotImplementedError(
-                f"{model_path_hf}: prompt-sink sliding-window attention (window "
-                f"{text.sliding_window}) is not supported yet"
-            )
+        self.unlimited = self.full_config.unlimited
+        if self.unlimited:
+            self.NAME = "Unlimited-OCR"
         if image_mode not in MODES:
             raise ValueError(f"image_mode must be one of {sorted(MODES)}, got {image_mode!r}")
         mode = MODES[image_mode]
@@ -69,7 +75,12 @@ class DeepseekOCRModel(MultimodalDecoderModel):
             if type(max_crops) is not int:
                 raise ValueError(f"max_crops must be an int, got {max_crops!r}")
             mode = dataclasses.replace(mode, max_crops=max_crops)
+        elif self.unlimited and mode.crop_mode:
+            mode = dataclasses.replace(mode, max_crops=UNLIMITED_MAX_CROPS)
         self.image_mode = mode
+        # Unlimited-OCR's ``infer_multi``: each page of a request of several is one 1024 px
+        # view, the base mode's, whatever mode a single image is read in
+        self.page_mode = MODES["base"] if self.unlimited else None
         limit = text.max_position_embeddings
         self.max_seq_len = limit if max_seq_len is None else max_seq_len
         if type(self.max_seq_len) is not int or not 0 < self.max_seq_len <= limit:
@@ -87,7 +98,9 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         # one input per view size: an image smaller than a tile has no tiles
         encoder = MediaEncoder("vision", "vision_encoder", ("global_views", "tiles"), "vision_embeds")
         self.media = (MediaIntake("image", encoder, self.image_token_id, self._image_intake),)
-        # the model card decodes greedily; the checkpoint ships no generation_config
+        # The model cards decode greedily. DeepSeek-OCR ships no generation_config;
+        # Unlimited-OCR's asks for an n-gram ban (no_repeat_ngram_size 35 over the last
+        # 128 tokens), which M* doesn't have yet, so it decodes greedily without one.
         self.sampling_defaults = {"temperature": 0.0, **self.sampling_defaults}
 
     # ------------------------------------------------------------------
@@ -101,8 +114,10 @@ class DeepseekOCRModel(MultimodalDecoderModel):
                 num_kv_heads=config.num_key_value_heads, head_dim=config.head_dim,
                 max_seq_len=self.max_seq_len,
             )),
+            # Unlimited-OCR's R-SWA: a token sees the prompt and its window
             AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
                 kv_cache=KV_CACHE, splits=(MIXED_SPLIT,),
+                sliding_window=config.sliding_window, prompt_sink=config.sliding_window is not None,
             )),
             # The reference rotates with a bf16 cos/sin table (Llama's rotary
             # embedding casts it to the activations' dtype).
@@ -114,10 +129,49 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         ]
 
     def get_max_output_tokens(self, **model_kwargs):
-        return model_kwargs.get("max_output_tokens", 4096)
+        # Unlimited-OCR reads documents of many pages in one reply
+        return model_kwargs.get("max_output_tokens", 8192 if self.unlimited else 4096)
+
+    def rebuild_policies(self):
+        # A prompt sink's prompt pass can't mask a rebuild's prefill of the replies
+        # (`AttentionConfig.prompt_sink`), so Unlimited-OCR never drops a request.
+        return {} if self.unlimited else super().rebuild_policies()
 
     # ------------------------------------------------------------------
     # weights
+
+    def _resolve_weights(self) -> str:
+        """The files the loader reads (`iter_safetensors_shards`): the shards the index
+        names, or ``model.safetensors`` where there is no index, and the metadata.
+        Unlimited-OCR's repo also holds its weights a second time as ``model.safetensors``
+        (6.7 GB), a demo GIF and an SGLang wheel."""
+        import json
+        from pathlib import Path
+
+        if Path(self.model_path_hf).is_dir():
+            return self.model_path_hf
+        from huggingface_hub import hf_hub_download, snapshot_download
+        from huggingface_hub.errors import EntryNotFoundError, LocalEntryNotFoundError
+
+        index = "model.safetensors.index.json"
+        try:
+            weight_map = json.loads(Path(hf_hub_download(
+                self.model_path_hf, index, cache_dir=self.cache_dir,
+            )).read_text())["weight_map"]
+            shards = sorted(set(weight_map.values()))
+        except EntryNotFoundError as e:
+            if isinstance(e, LocalEntryNotFoundError):
+                # offline with no index cached: an unsharded checkpoint, if its weights are
+                try:
+                    hf_hub_download(self.model_path_hf, "model.safetensors", cache_dir=self.cache_dir,
+                                    local_files_only=True)
+                except LocalEntryNotFoundError:
+                    raise e from None
+            shards = ["model.safetensors"]
+        return snapshot_download(
+            repo_id=self.model_path_hf, cache_dir=self.cache_dir,
+            allow_patterns=[*self.METADATA_FILES, index, *shards],
+        )
 
     def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype, tp_group) -> NodeSubmodule | None:
         if node_name not in ("LLM", "vision_encoder"):
@@ -139,9 +193,9 @@ class DeepseekOCRModel(MultimodalDecoderModel):
                 encoder = DeepEncoder(self.full_config.projector_input_dim, self.full_config.projector_dim)
             encoder = encoder.to(dtype=dtype).to_empty(device=device)
             _load_strict(encoder, weights, "DeepEncoder")
-            mode = self.image_mode
-            sizes = (mode.global_size, mode.image_size) if mode.crop_mode else (mode.global_size,)
-            return DeepseekOCRVisionSubmodule(encoder, self.encoder(node_name).output, view_sizes=sizes).eval()
+            return DeepseekOCRVisionSubmodule(
+                encoder, self.encoder(node_name).output, view_sizes=self.view_sizes(),
+            ).eval()
         with torch.device("meta"):
             language_model = DeepseekOCRLanguageModel(self.config, tp_group)
         language_model = language_model.to(dtype=dtype).to_empty(device=device)
@@ -149,6 +203,15 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         return DeepseekOCRLLMSubmodule(
             language_model.eval(), self.config, self.encoders, max_prompt_tokens=self.max_prompt_tokens(),
         ).eval()
+
+    def view_sizes(self) -> tuple[int, ...]:
+        """The side of every view this deployment cuts, each a capture region of the encoder:
+        the mode's global view and tiles, and Unlimited-OCR's pages of a request of several."""
+        mode = self.image_mode
+        sizes = (mode.global_size, mode.image_size) if mode.crop_mode else (mode.global_size,)
+        if self.page_mode is not None:
+            sizes += (self.page_mode.global_size,)
+        return tuple(sorted(set(sizes)))
 
     # ------------------------------------------------------------------
     # prompts
@@ -167,43 +230,67 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         return TensorAndMetadata(read_image(filepath, rgb=True))
 
     @staticmethod
-    def render(parts: list[PromptPart], num_images: int) -> str:
+    def render(
+        parts: list[PromptPart], num_images: int, separator: str = "\n", pages_at_one: bool = False,
+    ) -> str:
         """The prompt with ``<image>`` where each image goes.
 
-        Text that places ``<image>`` itself is taken as written. Otherwise the
-        images lead, each as ``<image>\\n``, then the text, whatever order a
-        chat sends its parts in: the model card's prompts
-        (``<image>\\nFree OCR.``), as vLLM places them. With the instruction
-        before the page the model mostly loops (olmOCR-bench 33% against 75%).
+        Text that places ``<image>`` itself is taken as written, but with
+        ``pages_at_one`` a lone ``<image>`` before several images takes them
+        all, as Unlimited-OCR's ``infer_multi`` reads ``<image>Multi page
+        parsing.``. Otherwise the images lead, each as ``<image>`` and
+        ``separator``, then the text, whatever order a chat sends its parts in:
+        the model card's prompts (DeepSeek-OCR's ``<image>\\nFree OCR.``,
+        Unlimited-OCR's ``<image>document parsing.`` with no separator), as
+        vLLM places them. With the instruction before the page the model mostly
+        loops (olmOCR-bench 33% against 75%).
         """
         text = "\n".join(p.text or "" for p in parts if p.modality == "text")
         if IMAGE_TOKEN in text:
+            if pages_at_one and num_images > 1 and text.count(IMAGE_TOKEN) == 1:
+                text = text.replace(IMAGE_TOKEN, IMAGE_TOKEN * num_images)
             return text.strip()
-        return (f"{IMAGE_TOKEN}\n" * num_images + text).strip()
+        return (f"{IMAGE_TOKEN}{separator}" * num_images + text).strip()
 
     def _prompt_ids(self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs) -> torch.Tensor:
-        text = self.render(parts, len(raw.get("image", ())))
+        text = self.render(
+            parts, len(raw.get("image", ())), "" if self.unlimited else "\n", pages_at_one=self.unlimited,
+        )
         if not text:
             # with no image, the decoder would generate from BOS alone
-            raise ValueError("DeepSeek-OCR needs an image or text")
+            raise ValueError(f"{self.NAME} needs an image or text")
         # One call: ``<image>`` is an added token, so the text around it
         # encodes as the reference's per-piece encode does.
         ids = [self.config.bos_token_id, *self.tokenizer.encode(text, add_special_tokens=False)]
         return torch.tensor(ids, dtype=torch.long)
 
+    def intake(self, prompt, input_modalities, tensors=None, prompt_parts=None, **kwargs):
+        """Unlimited-OCR reads a request of several images as its ``infer_multi``
+        reads a document: each page one view of ``page_mode``, no tiles."""
+        pages = len((tensors or {}).get("image_inputs") or ())
+        if self.page_mode is not None and pages > 1:
+            loaded = dict(kwargs.get("input_metadata") or {})
+            given = list(loaded.get("image_inputs") or ())
+            loaded["image_inputs"] = [
+                {**(given[i] if i < len(given) else {}), _PAGE_OF_MANY: True} for i in range(pages)
+            ]
+            kwargs["input_metadata"] = loaded
+        return super().intake(prompt, input_modalities, tensors, prompt_parts, **kwargs)
+
     def _image_intake(self, image: torch.Tensor, metadata: dict) -> PreparedMedia:
-        cut = image_views(to_pil(image), self.image_mode)
+        mode = self.page_mode if metadata.get(_PAGE_OF_MANY) else self.image_mode
+        cut = image_views(to_pil(image), mode)
         inputs = {"global_views": cut.global_view}
         if cut.crops is not None:
             inputs["tiles"] = cut.crops
-        tokens = num_image_tokens(self.image_mode, cut.cols, cut.rows)
+        tokens = num_image_tokens(mode, cut.cols, cut.rows)
         return PreparedMedia(inputs, [tokens], [(cut.cols, cut.rows)])
 
     def process_prompt(
         self, prompt, input_modalities, output_modalities, tensors=None, prompt_parts=None, **kwargs,
     ) -> ProcessPromptOutput:
         if output_modalities != ["text"]:
-            raise ValueError("DeepSeek-OCR produces text only")
+            raise ValueError(f"{self.NAME} produces text only")
         out = super().process_prompt(prompt, input_modalities, output_modalities, tensors, prompt_parts, **kwargs)
         length = out.new_input_tensors["text_inputs"][0].numel()
         max_output_tokens = self.get_max_output_tokens(**kwargs)

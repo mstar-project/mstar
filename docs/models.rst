@@ -30,6 +30,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``deepseek-ai/DeepSeek-OCR``
      - Document OCR from page images (text out): DeepEncoder (SAM-B + CLIP-L) over
        the model card's "gundam" views, a 3B MoE decoder. Greedy by default.
+   * - ``unlimited_ocr`` *(Experimental)*
+     - ``baidu/Unlimited-OCR``
+     - DeepSeek-OCR's network for long documents: R-SWA (the prompt plus a 128-token
+       window) in the decoder, up to 32 tiles a page, several pages a request. Greedy
+       by default.
    * - ``cosmos3``
      - ``nvidia/Cosmos3-Nano``
      - Cosmos3 world model: t2i/t2v/i2v/v2v diffusion, robot-action modes, opt-in sound.
@@ -1009,10 +1014,36 @@ which gives the same 2x3 grid on A4 and Letter pages). Decode, packed image
 prefills up to 5120 tokens and the encoder replay CUDA graphs (the encoder per view
 size and count, up to 8 views a call); decode loops its token back on the device.
 
-``baidu/Unlimited-OCR`` shares the architecture and weights layout but attends with
-R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens.
-No attention resource expresses a per-request prompt sink beside a window yet, so
-its checkpoint is refused rather than served with full attention.
+Unlimited-OCR (``unlimited_ocr``)
+---------------------------------
+
+``baidu/Unlimited-OCR`` is the same network and weights layout, trained further for
+long documents. Its decoder attends with R-SWA: each generated token sees the whole
+prompt plus the last 128 tokens, which the attention declares as a ``prompt_sink``
+beside its ``sliding_window`` (see :doc:`adding_models`)::
+
+    mstar serve unlimited_ocr --gpus 0
+    curl -s http://localhost:8000/generate -F 'text=document parsing.' -F 'files=@page.png'
+
+The prompts are the model card's: ``<image>`` with no newline after it, then
+``document parsing.`` for one page. A page is cut in gundam mode with up to 32 tiles,
+as the card's ``infer``. A request of several images is the card's ``infer_multi``:
+each page one 1024 px view (273 tokens), all ahead of the text (``Multi page
+parsing.``), and the reply separates the pages with ``<PAGE>``. A PDF is rendered to
+page images first (PyMuPDF at 200 dpi, say) and sent in page order::
+
+    curl -s http://localhost:8000/generate -F 'text=Multi page parsing.' \
+        -F 'files=@page1.png' -F 'files=@page2.png' -F 'files=@page3.png' \
+        -F 'model_kwargs={"max_output_tokens": 16384}'
+
+The deployment allows 32768 positions a request and a reply of 8192 tokens unless the
+request asks for another ``max_output_tokens``. The cache keeps every token, and a request is never
+dropped to make room, so it is admitted with room for its whole reply. There is no
+n-gram repetition ban (the card's ``no_repeat_ngram_size=35``) yet.
+``test/deepseek_ocr/parity_deepseek_ocr.py --repo baidu/Unlimited-OCR`` holds it to
+the remote code (transformers 4.57.1). ``baidu/Unlimited-OCR-2`` is refused at load:
+its sparse-reference window (a learned block router, YaRN and page-2D RoPE) is not
+ported.
 
 Kokoro notes
 ------------

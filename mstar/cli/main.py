@@ -40,6 +40,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "chatterbox_turbo": "chatterbox_turbo.yaml",
     "cosyvoice3": "cosyvoice3.yaml",
     "deepseek_ocr": "deepseek_ocr.yaml",
+    "unlimited_ocr": "unlimited_ocr.yaml",
     "voxcpm2": "voxcpm2.yaml",
     "orpheus": "orpheus_colocated.yaml",
     "qwen3_omni": "qwen3omni_2gpu.yaml",
@@ -160,6 +161,8 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
         lines.append("    print(client.chat(\"Hello!\").text)")
     if model == "deepseek_ocr":
         lines.append("    print(client.chat(\"Free OCR.\", images=[\"page.png\"]).text)")
+    if model == "unlimited_ocr":
+        lines.append("    print(client.chat(\"document parsing.\", images=[\"page.png\"]).text)")
     if model in ("bagel", "bagel_cfg_parallel"):
         lines.append("    open(\"out.png\",\"wb\").write(client.generate_image(\"a cat in a hat\"))")
     if model in ("cosmos3", "cosmos3_super"):
