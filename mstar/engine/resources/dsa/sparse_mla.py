@@ -33,7 +33,8 @@ def _split_kernel(
     s_qn_t, s_qn_h, s_qp_t, s_qp_h, s_kv, s_sl_t, s_po_t, s_po_h, s_po_s, s_ml_t, s_ml_h, s_ml_s,
     RANK: tl.constexpr, ROPE: tl.constexpr, BLOCK_H: tl.constexpr, BLOCK_N: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    # 64-bit row offsets: a long prefill's rows x heads x rank passes 2**31
+    t = tl.program_id(0).to(tl.int64)
     h0 = tl.program_id(1) * BLOCK_H
     split = tl.program_id(2)
     heads = h0 + tl.arange(0, BLOCK_H)
@@ -75,7 +76,7 @@ def _merge_kernel(
     s_po_t, s_po_h, s_po_s, s_ml_t, s_ml_h, s_ml_s, s_o_t, s_o_h,
     RANK: tl.constexpr, HAS_SINKS: tl.constexpr,
 ):
-    t = tl.program_id(0)
+    t = tl.program_id(0).to(tl.int64)
     h = tl.program_id(1)
     d = tl.arange(0, RANK)
     big = tl.full([1], -1.0e30, dtype=tl.float32)

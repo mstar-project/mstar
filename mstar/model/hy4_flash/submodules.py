@@ -99,8 +99,9 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(self, device: torch.device, tp_world_size: int = 1
                                       ) -> list[AcceleratorGraphConfig]:
         """Decode replays a CUDA graph per batch bucket: one token per row, the indexer's selection and the window
-        reads on the paged DSA resources' bucket buffers. Prefill runs eager."""
-        if not self.config.cuda_graphs:
+        reads on the paged DSA resources' bucket buffers. Prefill runs eager. The reference experts' per-expert loop
+        reads its experts on the host, so `kernels: reference` runs eager too."""
+        if not (self.config.cuda_graphs and self.config.tuned_kernels):
             return []
         return [BatchedAcceleratorGraphConfig(
             capture_graph_walk="decode",

@@ -306,6 +306,50 @@ def test_a_run_split_across_steps_and_requests_pools_once_complete_and_decode_ro
             torch.testing.assert_close(dsa.pooled[0, page, slot // group], _runs(k[rid][:n], w_pool, group)[run])
 
 
+def test_a_leased_decode_gives_what_the_eager_one_gives():
+    """The same decode step planned eagerly and under a graph lease (one more row, a padding row on the sink page, as a
+    replay pads its bucket): the real rows' picks, windows and attention agree, a row within the count picks every
+    position it reaches, and the padding row stays on the sink page."""
+    count, group, size = 8, 4, 4
+    tables = {"a": [3, 1, 7], "b": [6, 2]}
+    lengths = {"a": 10, "b": 3}
+    w_pool = torch.randn(DIM, DIM)
+    pool, _ = _pool_with(w_pool)
+    pages = _Pages()
+    keys_dsa, window_dsa = _paged("sparse_kv", count, group), _paged("sparse_kv", size)
+    k = {rid: torch.randn(10, DIM) for rid in tables}
+    _plan(keys_dsa, [SequenceView(rid, "main", tables[rid], length=n - 1, to_compute=n - 1)
+                     for rid, n in lengths.items()])
+    keys_dsa.store_keys(0, torch.cat([k[rid][:n - 1] for rid, n in lengths.items()]), pool=pool)
+    decode = [SequenceView(rid, "main", tables[rid], length=n, to_compute=1) for rid, n in lengths.items()]
+    padded = decode + [SequenceView("pad", "main", [0], length=1, to_compute=1)]
+    lease = SimpleNamespace(slot=0, bucket=BucketKey(graph_walk="decode", bs=3, num_tokens=3))
+    q, w = torch.randn(3, HEADS, DIM), torch.rand(3, HEADS)
+    q_lat, q_pe, sinks = torch.randn(3, HEADS, RANK), torch.randn(3, HEADS, ROPE), torch.randn(HEADS)
+    got = {}
+    for name, views, rows, how in (("eager", decode, 2, None), ("leased", padded, 3, lease)):
+        for dsa in (keys_dsa, window_dsa):
+            _plan(dsa, views, how)
+        new = torch.stack([k[rid][n - 1] for rid, n in lengths.items()] + [torch.zeros(DIM)] * (rows - 2))
+        keys_dsa.store_keys(0, new, pool=pool)
+        picks = keys_dsa.select(0, q[:rows], w[:rows])
+        window = window_dsa.window(size)
+        got[name] = (picks, window, keys_dsa.attend(picks, q_lat[:rows], q_pe[:rows], pages.pages[0], SCALE,
+                                                    sinks=sinks),
+                     window_dsa.attend(window, q_lat[:rows], q_pe[:rows], pages.pages[0], SCALE, sinks=sinks))
+        assert window_dsa.needs_selection("main") == (how is not None or max(lengths.values()) > size)
+    for i in range(4):
+        eager, leased = got["eager"][i], got["leased"][i][:2]
+        if i < 2:
+            for row in range(2):
+                assert sorted(eager[row].tolist()) == sorted(leased[row].tolist()), (i, row)
+        else:
+            torch.testing.assert_close(leased, eager, rtol=1e-5, atol=1e-5)
+    b = list(tables).index("b")
+    assert sorted(p for p in got["leased"][0][b].tolist() if p >= 0) == list(range(lengths["b"]))
+    assert keys_dsa._plans["main"].pages.view(3, -1)[2].unique().tolist() == [0], "the padding row's table"
+
+
 def test_a_captured_plan_selects_always_over_static_buffers():
     """Under a graph lease the plan turns selection and window reads on for every row, whatever they reach, stages
     into the bucket's own buffers (the same tensors every replay), and scores every run the window can hold."""

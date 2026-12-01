@@ -791,8 +791,8 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   per head, which the read takes as ``sinks`` (fp32, one per local head): the dense plan scales
   its output by ``sigmoid(lse - sink)`` from the kernel's natural log-sum-exp, and a gathered
   read puts it in the softmax. A latent read through ``Window(size)`` runs the dense plan while
-  no row of the step reaches past ``size`` and otherwise attends each row's window from the
-  pages, one window size per array. ``TopK(count=, heads=)`` is DSA's indexer over an
+  no row of an eager step reaches past ``size`` and otherwise (and in every captured step)
+  attends each row's window from the pages, one window size per array. ``TopK(count=, heads=)`` is DSA's indexer over an
   entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
   each query's ``count`` best positions. ``TopK(count=, heads=, group=g)`` scores runs of ``g``
   keys instead: an add passes ``pool(keys, first_positions)`` and pools each of its rows' runs,
@@ -1116,7 +1116,8 @@ The spec types are:
        (replicas included) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
-     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step declares
+     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache, for an ungrouped
+       ``TopK``. A step declares
        ``DSAStep()``, and the resource takes each request's rows from the KV plan. The
        model's indexer layers store their index keys (``store_keys``) and pick each query's
        top ``topk`` positions by the indexer's score (``select``); a layer that reuses an

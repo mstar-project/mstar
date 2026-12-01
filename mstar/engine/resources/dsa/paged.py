@@ -11,7 +11,7 @@ and window reads on for every row, so a capture records one path for every repla
 """
 
 import itertools
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 
 import torch
 
@@ -115,7 +115,6 @@ class _Plan:
     row_position: torch.Tensor | None = None
     # the most complete runs a row of the step reaches, the width a read scores (static under a lease)
     max_runs: int = 0
-    extra: dict = field(default_factory=dict)
 
 
 class PagedDSAManager(Resource):
@@ -125,8 +124,17 @@ class PagedDSAManager(Resource):
     @classmethod
     def build(cls, spec: PagedDSASpec, info: EngineResourceInfo):
         kv = info.dependency(spec.config.kv_cache).config
+        if spec.config.num_layers:
+            # keys sit on the pool's pages by page id: a pool whose arena pages differ from its pages (groups), or
+            # that moves a request's pages (host offload), would leave them behind
+            if len(kv.groups) > 1 or kv.num_units != kv.max_num_pages:
+                raise ValueError(f"PagedDSA keys over {spec.config.kv_cache!r}: a pool of {len(kv.groups)} page groups")
+            if kv.cpu_offload_pages:
+                raise ValueError(f"PagedDSA keys over {spec.config.kv_cache!r}: cpu_offload_pages moves a request's "
+                                 "pages, and the keys on them stay behind")
+        # an entry of dtype None holds the compute dtype, whatever the cache's
         return cls(spec.config, page_size=kv.tokens_per_page, num_pages=kv.max_num_pages, max_len=kv.max_seq_len,
-                   device=info.device, dtype=info.kv_dtype)
+                   device=info.device, dtype=info.compute_dtype or info.kv_dtype)
 
     def __init__(self, config: PagedDSAConfig, page_size: int, num_pages: int, max_len: int, device: torch.device,
                  dtype: torch.dtype = torch.bfloat16):
@@ -179,6 +187,10 @@ class PagedDSAManager(Resource):
             if self.config.num_layers and any(s.page_start % self.config.group for s in spans):
                 raise RuntimeError(f"PagedDSA over {self.config.kv_cache!r}: a request starts mid-run of "
                                    f"{self.config.group} in its first page")
+            if captured and not plan.per_row:
+                # the prefill layout's per-request loops and reach would be baked into the graph
+                raise RuntimeError(f"PagedDSA over {self.config.kv_cache!r}: a captured step of more than one row "
+                                   "per request")
             plan.max_runs = (self.max_len if captured else reach) // self.config.group if self.config.num_layers else 0
             self._stage(plan, CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else None)
             self._plans[label] = plan
@@ -209,6 +221,8 @@ class PagedDSAManager(Resource):
                 if staged is not None:
                     raise RuntimeError(f"PagedDSA: bucket {key} staged {staged.numel()} entries, now {len(host)}")
                 staged = self._static[key] = torch.zeros(len(host), dtype=torch.long, device=self._device)
+            # no double buffer needed (`force_double_buffer`): the source is a fresh pinned buffer, and the copy is a
+            # device-to-device one queued on the compute stream by this inline plan, after the previous replay
             staged.copy_(to_device_nonblocking(host, self._device, dtype=torch.long), non_blocking=True)
         n = len(pages)
         plan.pages = staged[:n]
@@ -269,7 +283,9 @@ class PagedDSAManager(Resource):
         out = []
         for s in plan.spans:
             reach = (s.ctx_start + s.q_len) // g
-            keys = self._run_keys(layer, plan, torch.tensor([s.q_start], device=q.device), max(1, reach))[0]
+            # the span's first row, made on the device (a host tensor would copy and sync per span and layer)
+            row = torch.full((1,), s.q_start, dtype=torch.long, device=q.device)
+            keys = self._run_keys(layer, plan, row, max(1, reach))[0]
             # the (rows, heads, runs) fp32 scores of one chunk stay under a fixed budget
             chunk = max(1, _CHUNK_BYTES // max(1, 4 * q.shape[1] * keys.shape[0]))
             for start in range(0, s.q_len, chunk):
@@ -280,6 +296,13 @@ class PagedDSAManager(Resource):
     def window(self, size: int, label: str = _MAIN) -> torch.Tensor:
         """Each row's `Window` of ``size`` as picks, ``(T, size)`` int32."""
         return window_positions(self._plans[label].row_position, size)
+
+    @staticmethod
+    def _triton(q_nope: torch.Tensor, q_pe: torch.Tensor, latent_layer: torch.Tensor) -> bool:
+        """Whether the Triton kernel serves these shapes: on the GPU, a 16-bit cache, power-of-two widths it tiles."""
+        rank, rope = q_nope.shape[-1], q_pe.shape[-1]
+        return (sparse_mla is not None and q_nope.is_cuda and latent_layer.dtype in (torch.bfloat16, torch.float16)
+                and rank >= 16 and rope >= 16 and rank & (rank - 1) == 0 and rope & (rope - 1) == 0)
 
     def attend(
         self, selection: torch.Tensor, q_nope: torch.Tensor, q_pe: torch.Tensor, latent_layer: torch.Tensor,
@@ -295,15 +318,21 @@ class PagedDSAManager(Resource):
         num_rows, picks = selection.shape
         if picks == 0:
             return q_nope.new_zeros(num_rows, q_nope.shape[1], rank)
-        if sparse_mla is not None and q_nope.is_cuda and latent_layer.dtype in (torch.bfloat16, torch.float16):
-            # the Triton kernel reads the picked latents in place: each row's flat slots, -1 for a dead pick
-            sel = selection.long()
-            live = (sel >= 0) & (sel <= plan.row_position[:num_rows, None])
-            rows = torch.arange(num_rows, device=sel.device).unsqueeze(1)
-            page, slot = self._page(plan, rows, torch.where(live, sel, 0))
-            slots = torch.where(live, page * self.page_size + slot, -1)
+        if self._triton(q_nope, q_pe, latent_layer):
+            # the Triton kernel reads the picked latents in place: each row's flat slots, -1 for a dead pick, in
+            # chunks of rows whose int64 addressing tensors stay under the budget
             flat = latent_layer.reshape(-1, latent_layer.shape[-1])
-            return sparse_mla(q_nope.to(flat.dtype), q_pe.to(flat.dtype), flat, slots, sm_scale, sinks)
+            out = q_nope.new_empty(num_rows, q_nope.shape[1], rank, dtype=flat.dtype)
+            chunk = max(1, _CHUNK_BYTES // (8 * 8 * picks))
+            for start in range(0, num_rows, chunk):
+                at = slice(start, min(num_rows, start + chunk))
+                sel = selection[at].long()
+                live = (sel >= 0) & (sel <= plan.row_position[at, None])
+                rows = torch.arange(at.start, at.stop, device=sel.device).unsqueeze(1)
+                page, slot = self._page(plan, rows, torch.where(live, sel, 0))
+                slots = torch.where(live, page * self.page_size + slot, -1)
+                out[at] = sparse_mla(q_nope[at].to(flat.dtype), q_pe[at].to(flat.dtype), flat, slots, sm_scale, sinks)
+            return out.to(q_nope.dtype)
         chunk = max(1, _CHUNK_BYTES // (4 * picks * (rank + q_pe.shape[-1])))
         out = q_nope.new_empty(num_rows, q_nope.shape[1], rank)
         for start in range(0, num_rows, chunk):
