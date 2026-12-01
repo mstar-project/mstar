@@ -17,7 +17,9 @@ positions the caller passes. ``mla_use_nope`` (optional) drops the decoupled dim
 (``qk_rope_head_dim`` 0), and an entry is then the latent alone. The absorbed path's fused prep is
 the state op `mla_prep_attend`. A model's sparse attention plugs in by overriding ``_select``
 (absorbed), whose picks go to the read as ``selected``, or ``_attend_naive`` (naive); the keyword
-arguments ``forward`` takes beyond its own reach them unchanged.
+arguments ``forward`` takes beyond its own reach them unchanged. Picks go through the fused prep
+where the layer sets ``fused_prep_selects``, and a layer whose read takes sinks returns them from
+``_sinks``.
 """
 from __future__ import annotations
 
@@ -43,7 +45,13 @@ from mstar.utils import mla_prep
 from mstar.utils.mla_latent_norm import mla_latent_norm, mla_latent_norm_available
 
 
-def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids):
+def _read(kv, layer, q_nope, q_pe, selected, sinks):
+    """The layer's read, with the picks and the sinks where the layer passes them."""
+    extra = {name: arg for name, arg in (("selected", selected), ("sinks", sinks)) if arg is not None}
+    return kv.read(layer, q_nope, q_pe=q_pe, **extra)
+
+
+def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, selected=None, sinks=None):
     rank, rope_dim = kv_norm_weight.shape[0], kv.array.entry.tensors["kpe"].shape[0]
     kv_a, k_pe = fused[:, fused.shape[1] - rank - rope_dim:].split([rank, rope_dim], dim=-1)
     # Clones, as in `MLAAttention._prep_and_attend`: FlashInfer's RMSNorm needs aligned input, and RoPE rotates in place
@@ -53,22 +61,23 @@ def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids):
         k_pe.reshape(-1, 1, rope_dim).clone(memory_format=torch.contiguous_format), at=pos_ids,
     )
     kv.add(layer, ckv=kv_c, kpe=k_pe.squeeze(1))
-    return kv.read(layer, q_nope, q_pe=q_pe)
+    return _read(kv, layer, q_nope, q_pe, selected, sinks)
 
 
 @state_op(
     adds=("kv",), reads=("kv",), formats=(PagedLatent(dtypes={torch.bfloat16}, devices={"cuda"}, rope_table=True),),
     reference=_prep_attend,
 )
-def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, target):
+def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, selected=None, sinks=None, *, target):
     """kv_a's RMSNorm, both RoPEs and this layer's latent write in one launch, then the layer's read. ``fused`` is
     ``(T, q_lora + rank + rope_dim)`` rows of ``[q_a | kv_a | k_pe]``, ``q`` q_b's ``(T, H, nope + rope_dim)`` and
-    ``q_nope`` its absorbed ``(T, H, rank)``."""
+    ``q_nope`` its absorbed ``(T, H, rank)``. ``selected`` (the positions each row attends) and ``sinks`` (a logit per
+    head) go to the read, where the layer's read takes them."""
     q_pe = mla_prep.kv_write_q_rope(
         fused, kv_norm_weight, eps, target.rope_table, pos_ids, q, target.cache, target.page_of_token,
         target.slot_of_token,
     )
-    return kv.read(layer, q_nope, q_pe=q_pe)
+    return _read(kv, layer, q_nope, q_pe, selected, sinks)
 
 
 class MLAAttention(nn.Module):
@@ -258,18 +267,30 @@ class MLAAttention(nn.Module):
         attn_latent = self._attend_state(fused, hidden_states, position_ids, **sparse)
         return self.o_proj(self._out(attn_latent))
 
+    # Whether a layer's picks may go through `mla_prep_attend`: its `_select` reads q_c and the hidden states alone,
+    # which the fused prep computes before the picks, and not the roped q_pe or the latent, which it computes after.
+    fused_prep_selects = False
+
     def _attend_state(self, fused, hidden_states, position_ids, **sparse) -> torch.Tensor:
-        """The absorbed path on the latent array's handle: `mla_prep_attend` on a layer that picks no positions, whose
-        fused kernel the handle takes or leaves, and the calls op by op otherwise."""
-        if not (self.mla_fused_prep and fused.is_cuda and fused.dtype == torch.bfloat16) or self._selects(**sparse):
+        """The absorbed path on the latent array's handle: `mla_prep_attend`, whose fused kernel the handle takes or
+        leaves, on a layer that picks no positions or picks them through it (``fused_prep_selects``), and the calls op
+        by op otherwise."""
+        selects = self._selects(**sparse)
+        if not (self.mla_fused_prep and fused.is_cuda and fused.dtype == torch.bfloat16) or (
+                selects and not self.fused_prep_selects):
             return self._prep_and_attend(fused, hidden_states, position_ids, **sparse)
         q_c = mla_prep.q_norm(fused, self.q_a_layernorm.weight, self.q_a_layernorm.variance_epsilon)
         q = self.q_b_proj(q_c).view(fused.shape[0], self.num_heads, self.qk_head_dim)
+        selection = self._select(hidden_states, q_c, position_ids, **sparse) if selects else None
         q_nope = torch.einsum("thd,hdl->thl", q[..., : self.qk_nope_head_dim], self.w_kc)
         return mla_prep_attend(
             self.state, self.layer, fused, q, q_nope, self.kv_a_layernorm.weight,
-            self.kv_a_layernorm.variance_epsilon, position_ids,
+            self.kv_a_layernorm.variance_epsilon, position_ids, selection, self._sinks(),
         )
+
+    def _sinks(self) -> torch.Tensor | None:
+        """The fp32 sink logit per local head that the layer's read counts in its softmax, or None for no sinks."""
+        return None
 
     def _out(self, attn_latent: torch.Tensor) -> torch.Tensor:
         """``attn_latent (T, H_local, L)`` through ``w_vc``: ``(T, H_local * Dv)``. Eager, bmm

@@ -115,17 +115,27 @@ class Hy4Attention(MLAAttention):
             self.index = handles.get(INDEX)
             self.compressed_indexer.kv = self.state
 
+    # the indexer queries from q_c, so the picks go through the fused prep
+    fused_prep_selects = True
+
     def forward(self, hidden_states: torch.Tensor, position_ids: torch.Tensor) -> torch.Tensor:
         if not self.mla_absorb:
             raise NotImplementedError("Hy4-flash runs the absorbed MLA only")
-        gate = torch.sigmoid(self.linear_gate(hidden_states))
+        gate = self.linear_gate(hidden_states)
         num_tokens = hidden_states.shape[0]
         fused = F.linear(hidden_states, self.fused_qkv_a_proj_weight)
-        attn_latent = self._prep_and_attend(fused, hidden_states, position_ids)
-        out = self._out(attn_latent) * gate
+        attn_latent = self._attend_state(fused, hidden_states, position_ids)
+        out = self.gated(self._out(attn_latent), gate)
         world = self.comm_group.world_size
         out = self.o_proj(out.view(num_tokens, -1))
         return self.post_proj_norm(out, self.comm_group if world > 1 else None)
+
+    def gated(self, out: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+        """Each head's output times the sigmoid of its gate: a region the engine may compile into one kernel."""
+        return out * torch.sigmoid(gate)
+
+    def _sinks(self) -> torch.Tensor:
+        return self.learnable_sink_param
 
     def _selects(self, **sparse) -> bool:
         return True
@@ -148,4 +158,4 @@ class Hy4Attention(MLAAttention):
     def _write_and_attend(self, q, k, v, q_pe=None, *, keep=None, selected=None):
         ckv, kpe = k[:, :self.kv_lora_rank], k[:, self.kv_lora_rank:]
         return add_read(self.state, self.layer, q, keep=keep, ckv=ckv, kpe=kpe, q_pe=q_pe, selected=selected,
-                        sinks=self.learnable_sink_param)
+                        sinks=self._sinks())
