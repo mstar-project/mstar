@@ -163,7 +163,7 @@ def test_an_attend_scale_is_the_attention_softmax_scale():
     assert _by_key(within_step)["vis_attn"].config.sm_scale == 0.5
 
 
-@pytest.mark.parametrize("scale", [0, -1.0, "1"])
+@pytest.mark.parametrize("scale", [0, -1.0, "1", float("inf"), float("nan")])
 def test_an_attend_scale_must_be_positive(scale):
     with pytest.raises(ValueError, match="scale must be a positive number"):
         build_specs([_kv(reads={"attn": _read(op=Attend(q_heads=8, scale=scale))})])

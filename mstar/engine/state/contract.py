@@ -151,7 +151,7 @@ class Attend(Op):
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
-        if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
+        if self.scale is not None and not (type(self.scale) in (int, float) and 0 < self.scale < float("inf")):
             raise ValueError(f"{where}.scale must be a positive number or None, got {self.scale!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
