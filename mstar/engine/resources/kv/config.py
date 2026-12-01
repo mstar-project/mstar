@@ -145,6 +145,9 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # Derived: the window every layer of the pool is read through, where no layer keeps every
+    # token for a window group to sit beside, so the pool keeps every token (`derive_kv_groups`)
+    whole_pool_window: int | None = field(default=None, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self._check_sizes()

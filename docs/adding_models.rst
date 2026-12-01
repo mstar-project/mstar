@@ -747,7 +747,9 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``prefill_vit``, is checked per request instead: an ids span, or a digest span that shares its
   step, on such a walk fails the request.
   ``Attend(q_heads=)`` is attention with the model's query heads, a multiple of
-  the entry's heads.
+  the entry's heads. ``Attend(..., scale=)`` sets the softmax scale (default ``head_dim ** -0.5``):
+  the paged and within-step (ragged) reads take it, and the bounded, SDPA and cross reads refuse
+  it. Gemma 4 attends at scale 1.
 - ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
   as a recurrent state. ``updates`` names the kernels that read and write one of its fields
   in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
@@ -1043,11 +1045,16 @@ The spec types are:
        refuses a layer it doesn't run. The cache works this out from its attentions
        before anything is built (``derive_kv_groups``); a window at least the cache's
        ``max_seq_len`` keeps every token, so it needs no ``layers`` and costs nothing.
+       A cache whose every layer is read through the window, and only through it (Gemma
+       4's sliding layers, in a cache of their own), keeps every token too, since a
+       window is kept only beside layers that keep every token; its attention still
+       masks to the window, and ``context_parallel`` is refused for it.
        Startup refuses a window over another kind of cache, a window without ``layers``,
        a layer declared twice, two different windows over one cache (one per cache for
-       now), a window over every layer of a cache, other layers that no attention
-       without a window reads, cross attention over such a cache, and a backend other
-       than FlashInfer; its kernel must be ``auto`` or ``fa2``, or ``fa3`` on SM90, and
+       now), a window over every layer of a cache that an attention without a window
+       also reads, other layers that no attention without a window reads, cross
+       attention over such a cache, and a backend other than FlashInfer; its kernel
+       must be ``auto`` or ``fa2``, or ``fa3`` on SM90, and
        from SM100 ``auto`` runs ``fa2``. The window's pages hold ``page_size × full
        layers / sliding layers`` tokens, which must be whole. Left unset, the page
        (``tokens_per_page``) is the smallest whole one whose pages of either group hold at least 64 tokens

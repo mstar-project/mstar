@@ -219,6 +219,7 @@ class FlashInferPrefillWrapper(PagedKernel):
         sm_scale: float | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
+        backend = flashinfer_kernel_for_head_dim(backend, head_dim)
         self.device = device
         self.accelerator_graph = accelerator_graph
         self.enable_nvtx = enable_nvtx
@@ -561,6 +562,7 @@ class FlashInferDecodeWrapper(PagedKernel):
         sm_scale: float | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
+        backend = flashinfer_kernel_for_head_dim(backend, head_dim)
         self.device = device
         self.accelerator_graph = accelerator_graph
         self.enable_nvtx = enable_nvtx
