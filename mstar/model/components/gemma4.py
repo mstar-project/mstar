@@ -28,12 +28,13 @@ def inv_freq_default(head_dim: int, theta: float) -> torch.Tensor:
     return 1.0 / (theta ** (torch.arange(0, head_dim, 2, dtype=torch.int64).float() / head_dim))
 
 
-def inv_freq_proportional(head_dim: int, theta: float, partial: float) -> torch.Tensor:
+def inv_freq_proportional(head_dim: int, theta: float, partial: float, device=None) -> torch.Tensor:
     """``_compute_proportional_rope_parameters``: the first ``partial`` of the angles
-    rotate at ``theta^(-2i / head_dim)``; the rest have frequency 0."""
+    rotate at ``theta^(-2i / head_dim)``; the rest have frequency 0. fp32."""
     angles = int(partial * head_dim // 2)
-    rotated = 1.0 / (theta ** (torch.arange(0, 2 * angles, 2, dtype=torch.int64).float() / head_dim))
-    return torch.cat([rotated, torch.zeros(head_dim // 2 - angles)])
+    exponents = torch.arange(0, 2 * angles, 2, dtype=torch.int64, device=device).float() / head_dim
+    rotated = 1.0 / (theta ** exponents)
+    return torch.cat([rotated, torch.zeros(head_dim // 2 - angles, dtype=torch.float32, device=device)])
 
 
 @dataclass(frozen=True)
@@ -113,4 +114,30 @@ class Gemma4TextConfig:
         if not kinds <= {SLIDING, FULL}:
             raise NotImplementedError(f"Gemma 4 layer kinds are {SLIDING} and {FULL}; got {sorted(kinds)}")
         names = cls.__dataclass_fields__
-        return cls(**{k: tuple(v) if isinstance(v, list) else v for k, v in tc.items() if k in names})
+        values = {k: tuple(v) if isinstance(v, list) else v for k, v in tc.items() if k in names}
+        values["global_head_dim"], values["num_global_key_value_heads"] = _global_geometry(tc)
+        return cls(**values)
+
+
+def _global_geometry(tc: dict) -> tuple[int, int]:
+    """The global layers' head dim and KV heads, as ``Gemma4TextConfig`` in transformers resolves
+    them: a ``per_layer_config`` (what transformers writes back when it saves a checkpoint) gives
+    them per layer; otherwise ``global_head_dim`` (512 when absent), and ``num_global_key_value_heads``
+    only under ``attention_k_eq_v``, the ordinary KV heads else."""
+    full = [i for i, kind in enumerate(tc["layer_types"]) if kind == FULL]
+    per_layer = {int(k): v for k, v in (tc.get("per_layer_config") or {}).items()}
+    if per_layer:
+        if set(per_layer) - set(full):
+            raise NotImplementedError(f"Gemma 4 overrides only global layers' geometry; got {sorted(per_layer)}")
+        found = {
+            (per_layer.get(i, {}).get("head_dim", tc["head_dim"]),
+             per_layer.get(i, {}).get("num_key_value_heads", tc["num_key_value_heads"]))
+            for i in full
+        }
+        if len(found) != 1:
+            raise NotImplementedError(f"Gemma 4's global layers differ in geometry: {sorted(found)}")
+        return found.pop()
+    heads = tc.get("num_global_key_value_heads")
+    if heads is None or not tc.get("attention_k_eq_v", True):
+        heads = tc["num_key_value_heads"]
+    return tc.get("global_head_dim") or 512, heads

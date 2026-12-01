@@ -748,8 +748,8 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   step, on such a walk fails the request.
   ``Attend(q_heads=)`` is attention with the model's query heads, a multiple of
   the entry's heads. ``Attend(..., scale=)`` sets the softmax scale (default ``head_dim ** -0.5``):
-  the paged and within-step (ragged) reads take it, and the bounded, SDPA and cross reads refuse
-  it. Gemma 4 attends at scale 1.
+  the paged and within-step (ragged, cross included) reads take it, and the bounded, SDPA and
+  paged cross reads refuse it. Gemma 4 attends at scale 1.
 - ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
   as a recurrent state. ``updates`` names the kernels that read and write one of its fields
   in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,

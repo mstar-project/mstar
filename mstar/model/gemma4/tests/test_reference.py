@@ -192,8 +192,57 @@ def test_the_global_rope_frequencies_stay_fp32_through_the_engines_cast():
     torch.testing.assert_close(model.model.global_inv_freq, want, rtol=0, atol=0)
 
 
+def test_meta_construction_and_to_empty_keep_the_frequencies_and_the_tie():
+    config = Gemma4TextConfig.from_dict(TINY)
+    with torch.device("meta"):
+        model = Gemma4ForCausalLM(config)
+    model = model.to_empty(device="cpu")
+    want = inv_freq_proportional(config.global_head_dim, config.global_rope_theta, 0.25)[:4]
+    torch.testing.assert_close(model.model.global_inv_freq, want, rtol=0, atol=0)
+    assert model.lm_head.weight is model.model.embed_tokens.weight
+
+
+def test_the_softcap_rounds_where_the_reference_does():
+    """HF caps bf16 logits in bf16: 10 -> 9.6875, where fp32 math gives 9.645."""
+    model = Gemma4ForCausalLM(Gemma4TextConfig.from_dict(TINY))
+    head = torch.zeros(TINY["vocab_size"], TINY["hidden_size"], dtype=torch.bfloat16)
+    head[0, 0] = 10.0
+    model.lm_head.weight = torch.nn.Parameter(head)
+    hidden = torch.zeros(1, TINY["hidden_size"], dtype=torch.bfloat16)
+    hidden[0, 0] = 1.0
+    assert model.logits(hidden)[0, 0].item() == 9.6875
+
+
+def _global_layer_config(**text) -> dict:
+    """``TINY`` as transformers writes it back: the global geometry in ``per_layer_config``."""
+    cfg = {k: v for k, v in TINY.items() if k not in ("global_head_dim", "num_global_key_value_heads")}
+    return {**cfg, **text}
+
+
+def test_the_global_geometry_resolves_as_transformers_resolves_it():
+    written_back = _global_layer_config(per_layer_config={"05": {"head_dim": 32, "num_key_value_heads": 1}})
+    config = Gemma4TextConfig.from_dict(written_back)
+    assert (config.global_head_dim, config.num_global_key_value_heads) == (32, 1)
+    # without K = V the global layers keep the ordinary KV heads
+    config = Gemma4TextConfig.from_dict({**TINY, "attention_k_eq_v": False})
+    assert (config.global_head_dim, config.num_global_key_value_heads) == (32, TINY["num_key_value_heads"])
+    # absent, the reference's defaults
+    config = Gemma4TextConfig.from_dict(_global_layer_config())
+    assert (config.global_head_dim, config.num_global_key_value_heads) == (512, TINY["num_key_value_heads"])
+
+
+def test_the_loader_refuses_a_projection_the_config_disagrees_with():
+    hf = _hf(TINY)
+    config = Gemma4TextConfig.from_dict({**TINY, "num_global_key_value_heads": 2})
+    state = {f"model.language_model.{k[len('model.'):]}": v for k, v in hf.state_dict().items()
+             if k.startswith("model.")}
+    with pytest.raises(ValueError, match="layers.5.self_attn.k_proj"):
+        load_text_tensors(Gemma4ForCausalLM(config), state.items(), config)
+
+
 @pytest.mark.parametrize("field, value", [
     ("hidden_size_per_layer_input", 256), ("use_bidirectional_attention", "all"), ("tie_word_embeddings", False),
+    ("attention_bias", True),
 ])
 def test_the_config_refuses_what_this_port_does_not_run(tmp_path, field, value):
     (tmp_path / "config.json").write_text(json.dumps({"text_config": {**TINY, field: value}}))

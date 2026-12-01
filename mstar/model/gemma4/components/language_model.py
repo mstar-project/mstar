@@ -59,12 +59,15 @@ class ProportionalRope:
     """
 
     def __init__(self, head_dim: int, theta: float, partial: float):
+        self._args = (head_dim, theta, partial)
         self.rotated = int(partial * head_dim // 2)
         self.half = head_dim // 2
-        # the rotated angles' frequencies, for the owner's buffer
-        self.inv_freq = inv_freq_proportional(head_dim, theta, partial)[:self.rotated].float()
         self.cos: torch.Tensor | None = None
         self.sin: torch.Tensor | None = None
+
+    def inv_freq(self, device=None) -> torch.Tensor:
+        """The rotated angles' frequencies in fp32 on ``device``, for the owner's buffer."""
+        return inv_freq_proportional(*self._args, device=device)[:self.rotated]
 
     def set(self, positions: torch.Tensor, inv_freq: torch.Tensor, dtype: torch.dtype) -> None:
         angles = positions[:, None].float() * inv_freq
@@ -169,15 +172,22 @@ class Gemma4Experts(FusedExperts):
     def _dispatch(self, hidden_states, routing_weights, selected_experts, skip_invalid, alignment=None, lora=None):
         if lora is not None:
             raise NotImplementedError("Gemma 4's experts take no LoRA")
-        if hidden_states.device.type != "cpu":
+        device = hidden_states.device.type
+        if device == "meta":
+            return torch.empty_like(hidden_states)
+        if device == "cuda":  # NVIDIA and ROCm
             if _fused_experts is None:
                 # the loop below syncs on every expert's token count, which a captured step can't
-                raise RuntimeError("Gemma 4's experts need the Triton fused MoE kernel off the CPU; install triton")
-            # the routing weights stay fp32, as the reference's: the kernel scales its fp32 accumulator
+                raise RuntimeError("Gemma 4's experts need the Triton fused MoE kernel on a GPU; install triton")
+            # The routing weights stay fp32, as the reference's. The kernel scales its fp32 accumulator
+            # by them where the reference rounds the expert's output to bf16 first: a rounding-level
+            # difference, like the fused residual add + norm's.
             return _fused_experts(
                 hidden_states, self.gate_up_proj, self.down_proj, routing_weights, selected_experts,
                 activation="gelu", skip_invalid=skip_invalid, alignment=alignment,
             )
+        if device != "cpu":
+            raise NotImplementedError(f"Gemma 4's experts run on CUDA, ROCm or the CPU, not {device}")
         return _experts_loop(
             hidden_states, self.gate_up_proj, self.down_proj, routing_weights, selected_experts,
             self.num_local_experts,
@@ -255,12 +265,14 @@ class Gemma4TextModel(nn.Module):
         self.config = config
         self.comm_group = comm_group
         self.embed_tokens = VocabParallelEmbedding(config.vocab_size, config.hidden_size, comm_group=comm_group)
-        # sqrt(hidden) rounded to the weights' dtype, which the reference scales by
-        self._embed_scale = float(torch.tensor(config.hidden_size ** 0.5).to(self.embed_tokens.weight.dtype))
+        # sqrt(hidden) rounded to the weights' dtype, which the reference scales by (on the CPU,
+        # whatever device the module is built on)
+        scale = torch.tensor(config.hidden_size ** 0.5, device="cpu")
+        self._embed_scale = float(scale.to(self.embed_tokens.weight.dtype))
         self.global_rope = ProportionalRope(
             config.global_head_dim, config.global_rope_theta, config.global_partial_rotary_factor,
         )
-        self.register_buffer("global_inv_freq", self.global_rope.inv_freq, persistent=False)
+        self.register_buffer("global_inv_freq", self.global_rope.inv_freq(), persistent=False)
         self.layers = nn.ModuleList(
             Gemma4DecoderLayer(config, i, comm_group, self.global_rope) for i in range(config.num_hidden_layers)
         )
@@ -271,7 +283,7 @@ class Gemma4TextModel(nn.Module):
         # global angle off by radians at a few thousand positions): rebuild them in fp32 wherever
         # the buffer moved.
         result = super()._apply(fn, recurse=recurse)
-        self.global_inv_freq = self.global_rope.inv_freq.to(self.global_inv_freq.device)
+        self.global_inv_freq = self.global_rope.inv_freq(self.global_inv_freq.device)
         return result
 
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
@@ -302,9 +314,18 @@ class Gemma4ForCausalLM(nn.Module):
             comm_group=self.model.comm_group, input_size=config.hidden_size,
             output_size=config.vocab_size, bias=False, gather_output=True,
         )
-        if config.tie_word_embeddings:
-            self.lm_head.weight = self.model.embed_tokens.weight
+        self._tie()
         self._cap = config.final_logit_softcapping
+
+    def _tie(self) -> None:
+        if self.config.tie_word_embeddings:
+            self.lm_head.weight = self.model.embed_tokens.weight
+
+    def _apply(self, fn, recurse=True):
+        # a move that replaces parameters (meta to a device, `to_empty`) unties them
+        result = super()._apply(fn, recurse=recurse)
+        self._tie()
+        return result
 
     # The decoder contract `SampledTokenDecoder` drives.
 
@@ -321,8 +342,17 @@ class Gemma4ForCausalLM(nn.Module):
         return self.model(input_embeds, positions)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
-        """``cap * tanh(lm_head(x) / cap)`` in the head's dtype, as the reference caps them, then fp32."""
+        """``cap * tanh(lm_head(x) / cap)`` as the reference caps them, then fp32."""
         x = self.lm_head(hidden)
-        if self._cap is not None:
-            x = torch.tanh(x / self._cap) * self._cap
-        return x.float()
+        return x.float() if self._cap is None else _softcap(x, self._cap)
+
+
+# Uncompiled: Inductor keeps a bf16 chain's intermediates in fp32 and drops even explicit
+# round trips, where the reference rounds each step (10 -> 9.6875; fused, 9.645).
+@torch.compiler.disable
+def _softcap(x: torch.Tensor, cap: float) -> torch.Tensor:
+    """``cap * tanh(x / cap)``, each step rounded to ``x``'s dtype, in fp32."""
+    dtype = x.dtype
+    x = (x.float() / cap).to(dtype)
+    x = torch.tanh(x.float()).to(dtype)
+    return (x.float() * cap).to(dtype).float()

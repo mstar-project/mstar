@@ -71,7 +71,7 @@ print(reply.choices[0].message.content)
 
 Each model keeps two KV pools: `kv_cache` for the sliding-window layers (head dim 256) and `kv_global` for the global layers (head dim 512). Both configs set `prefix_cache: false`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, copy the shipped YAML out of `mstar.default_configs` and pass its local path.
 
 ## Settings and defaults {#options}
 

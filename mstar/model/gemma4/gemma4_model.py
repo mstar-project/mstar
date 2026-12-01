@@ -68,7 +68,9 @@ class Gemma4Model(DeclaredDecoderModel):
                 KV_CACHE, nodes={"LLM"}, layers=t.sliding_layers,
                 entry=KVEntry(heads=t.num_key_value_heads, head_dim=t.head_dim),
                 max_len=t.max_position_embeddings,
-                # the reference rounds cos/sin to the activations' dtype before rotating
+                # The reference rounds cos/sin to the activations' dtype, as this table does. It also
+                # rounds each product before the add, which the rope kernel's fp32 rotation doesn't:
+                # a rounding-level difference, like the fused residual add + norm's.
                 positions=Positions(rope=Rope(theta=t.sliding_rope_theta, table_dtype=torch.bfloat16)),
                 reads={SLIDING_ATTN: Read(mask=Window(t.sliding_window), op=attend)},
             ),

@@ -1,17 +1,15 @@
-"""Loading a Gemma 4 checkpoint into this stack.
+"""Loading a Gemma 4 checkpoint's text stack into this one.
 
-The text stack sits under ``model.language_model``, the vision tower under
-``model.vision_tower`` and its projection under ``model.embed_vision``; the
-LM head is tied to the embedding, so the checkpoint has none. The separate
-q/k/v and gate/up load into their fused parameters (the global layers have
-no ``v_proj``). 26B-A4B stores each layer's experts fused,
-``experts.gate_up_proj`` ``(E, 2I, H)`` and ``experts.down_proj`` ``(E, H, I)``,
-which are split per expert here so `FusedExperts`' loaders take each
-expert's slice for this rank.
+The text stack sits under ``model.language_model`` (the vision and audio towers
+beside it aren't loaded); the LM head is tied to the embedding, so the
+checkpoint has none. The separate q/k/v and gate/up load into their fused
+parameters (the global layers have no ``v_proj``). 26B-A4B stores each layer's
+experts fused, ``experts.gate_up_proj`` ``(E, 2I, H)`` and ``experts.down_proj``
+``(E, H, I)``, which are split per expert here so `FusedExperts`' loaders take
+each expert's slice for this rank.
 """
 from __future__ import annotations
 
-import itertools
 from collections.abc import Callable, Iterable, Iterator
 from pathlib import Path
 
@@ -23,7 +21,6 @@ from mstar.model.loader.base import StackedParamRule, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
 
 _TEXT_PREFIX = "model.language_model."
-_VISION = {"model.vision_tower.": "tower.", "model.embed_vision.": "embed."}
 
 
 def _stacked(num_experts: int | None) -> list[StackedParamRule]:
@@ -83,13 +80,6 @@ def text_name_remapper(k_eq_v_layers: frozenset[int]) -> Callable[[str], str | N
     return remap
 
 
-def vision_name_remapper(name: str) -> str | None:
-    for prefix, ours in _VISION.items():
-        if name.startswith(prefix):
-            return ours + name[len(prefix):]
-    return None
-
-
 def load_text_weights(
     model: nn.Module, path: str | Path, config: Gemma4TextConfig, device: torch.device | str = "cpu",
 ) -> set[str]:
@@ -106,13 +96,29 @@ def load_text_tensors(
     """`load_text_weights` from ``(checkpoint name, tensor)`` pairs."""
     k_eq_v = config.global_layers if config.attention_k_eq_v else frozenset()
     return load_weights_into(
-        model, _split_experts(weights), stacked_params=_stacked(config.num_experts),
+        model, _split_experts(_checked(weights, config)), stacked_params=_stacked(config.num_experts),
         name_remapper=text_name_remapper(k_eq_v), strict=True,
     )
 
 
-def load_vision_weights(model: nn.Module, path: str | Path, device: torch.device | str = "cpu") -> set[str]:
-    weights = itertools.chain.from_iterable(
-        iter_safetensors_shards(Path(path), device=device, prefix=prefix) for prefix in _VISION
-    )
-    return load_weights_into(model, weights, name_remapper=vision_name_remapper, strict=True)
+def _checked(
+    weights: Iterable[tuple[str, torch.Tensor]], config: Gemma4TextConfig,
+) -> Iterator[tuple[str, torch.Tensor]]:
+    """Each attention projection checked whole against the config's geometry for its layer, before
+    a TP loader takes its rank's rows: a config that lost the global layers' geometry would
+    otherwise load a slice of each and run."""
+    for name, tensor in weights:
+        parts = name.split(".")
+        # model.language_model.layers.<i>.self_attn.<q|k|v>_proj.weight
+        if len(parts) == 7 and parts[4] == "self_attn" and parts[5] in ("q_proj", "k_proj", "v_proj"):
+            sliding = config.is_sliding[int(parts[3])]
+            head_dim = config.head_dim if sliding else config.global_head_dim
+            heads = config.num_attention_heads if parts[5] == "q_proj" else (
+                config.num_key_value_heads if sliding else config.num_global_key_value_heads
+            )
+            if tuple(tensor.shape) != (heads * head_dim, config.hidden_size):
+                raise ValueError(
+                    f"{name} is {tuple(tensor.shape)}, and the config gives layer {parts[3]} "
+                    f"{heads} heads of {head_dim}: ({heads * head_dim}, {config.hidden_size})"
+                )
+        yield name, tensor

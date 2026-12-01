@@ -14,12 +14,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from mstar.model.components.gemma4 import Gemma4TextConfig
-from mstar.model.keys import KV_CACHE, SAMPLER, VISION_ATTN  # noqa: F401 (re-exported)
+from mstar.model.keys import KV_CACHE, SAMPLER  # noqa: F401 (re-exported)
 
 GLOBAL_KV = "kv_global"
 SLIDING_ATTN = "attn_sliding"
 GLOBAL_ATTN = "attn_global"
-VISION_TOKENS = "vision_tokens"
 
 
 @dataclass(frozen=True)
@@ -54,6 +53,8 @@ class Gemma4Config:
         refused = [
             f"{flag}={getattr(text, flag)!r}" for flag, ok in (
                 ("hidden_size_per_layer_input", 0), ("num_kv_shared_layers", 0), ("use_double_wide_mlp", False),
+                # the output projection returns partial sums its post-norm reduces, so takes no bias
+                ("attention_bias", False),
             ) if getattr(text, flag) != ok
         ]
         if text.hidden_activation != "gelu_pytorch_tanh":
