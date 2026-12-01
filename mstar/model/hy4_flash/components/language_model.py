@@ -36,10 +36,25 @@ class Hy4DecoderLayer(nn.Module):
                 engram_mask: torch.Tensor | None) -> torch.Tensor:
         if self.engram_layer is not None:
             streams = streams + self.engram_layer(streams, ngrams, engram_mask)
+        post, x = self.attn_in(streams)
+        streams, post, x = self.mlp_in(post, self.self_attn(x, position_ids), streams)
+        return self.mlp_out(post, self.mlp(x), streams)
+
+    # the elementwise work between the blocks, each a region the engine may compile on its own
+    def attn_in(self, streams: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """The attention block's input: its hyper-connection's read of the streams, normed."""
         post, x = self.hc_attn_layer(streams)
-        streams = merge(post, self.self_attn(self.input_layernorm(x), position_ids), streams)
+        return post, self.input_layernorm(x)
+
+    def mlp_in(self, post: torch.Tensor, y: torch.Tensor, streams: torch.Tensor):
+        """The attention block's output written back, and the FFN block's normed input."""
+        streams = merge(post, y, streams)
         post, x = self.hc_mlp_layer(streams)
-        return merge(post, self.mlp(self.post_attention_layernorm(x)), streams)
+        return streams, post, self.post_attention_layernorm(x)
+
+    def mlp_out(self, post: torch.Tensor, y: torch.Tensor, streams: torch.Tensor) -> torch.Tensor:
+        """The FFN block's output written back."""
+        return merge(post, y, streams)
 
 
 class Hy4FlashLanguageModel(nn.Module):

@@ -313,6 +313,33 @@ def test_declared_state_validates_and_binds():
             "index"} <= keys
 
 
+@pytest.mark.parametrize("cuda_graphs, graph_compile", [(True, True), (False, False)])
+def test_decode_capture_and_compile_regions(cuda_graphs, graph_compile):
+    """Decode declares one batched capture, which compiles nothing whole; every compile region names a module or a
+    method of the submodule, the knobs turn each off."""
+    import dataclasses
+
+    from mstar.model.hy4_flash.components.language_model import Hy4FlashForCausalLM
+    from mstar.model.hy4_flash.submodules import Hy4FlashLLMSubmodule
+
+    cfg = dataclasses.replace(Hy4FlashConfig.reduced(), cuda_graphs=cuda_graphs, graph_compile=graph_compile)
+    sub = Hy4FlashLLMSubmodule(Hy4FlashForCausalLM(cfg), cfg)
+    configs = sub.get_accelerator_graph_configs(torch.device("cpu"))
+    assert [c.capture_graph_walk for c in configs] == (["decode"] if cuda_graphs else [])
+    assert not any(c.compile for c in configs)
+    regions = sub.compile_regions()
+    assert bool(regions) == graph_compile
+    for path in regions:
+        owner = sub
+        for part in path.split("."):
+            owner = getattr(owner, part)
+        assert isinstance(owner, torch.nn.Module) or callable(owner), path
+    if graph_compile:
+        # each layer's three stream regions, the indexer's two on sparse layers, the router on MoE layers
+        assert sum(path.endswith((".attn_in", ".mlp_in", ".mlp_out")) for path in regions) == 3 * cfg.num_hidden_layers
+        assert sum(path.endswith(".pool") for path in regions) == len(cfg.sparse_layers)
+
+
 def test_published_config_file_parses_when_cached():
     path = Path.home() / ".cache/huggingface/hub"
     configs = sorted(path.glob("models--tencent--Hy4-flash/snapshots/*/config.json"))

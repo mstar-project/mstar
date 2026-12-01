@@ -131,6 +131,10 @@ class Hy4FlashConfig:
     # routed experts split whole across the TP group (64 per rank at TP8) rather than by intermediate slice, whose
     # 192-wide shards at TP8 leave the grouped GEMMs mostly padding and the fp8 kernels' 128 alignment unmet
     expert_parallel: bool = True
+    # decode replays a CUDA graph per batch bucket; false runs every step eager
+    cuda_graphs: bool = True
+    # torch.compile each layer's elementwise regions (the submodule's `compile_regions`), which Inductor fuses
+    graph_compile: bool = True
 
     def __post_init__(self):
         n = self.num_hidden_layers

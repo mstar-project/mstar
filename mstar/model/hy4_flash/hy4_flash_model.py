@@ -103,10 +103,11 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
             if kwargs["kernels"] not in KERNELS:
                 raise ValueError(f"kernels must be one of {KERNELS}, got {kwargs['kernels']!r}")
             self.config.kernels = kwargs["kernels"]
-        if "expert_parallel" in kwargs:
-            if not isinstance(kwargs["expert_parallel"], bool):
-                raise ValueError(f"expert_parallel must be true or false, got {kwargs['expert_parallel']!r}")
-            self.config.expert_parallel = kwargs["expert_parallel"]
+        for flag in ("expert_parallel", "cuda_graphs", "graph_compile"):
+            if flag in kwargs:
+                if not isinstance(kwargs[flag], bool):
+                    raise ValueError(f"{flag} must be true or false, got {kwargs[flag]!r}")
+                setattr(self.config, flag, kwargs[flag])
         self._tokenizer_mode = kwargs.get("tokenizer_mode", "hf")
         self._tokenizer = None
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}

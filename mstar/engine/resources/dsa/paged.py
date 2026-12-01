@@ -21,6 +21,11 @@ from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutputs
 from mstar.engine.resources.step import StepContext
 from mstar.utils.h2d import to_device_nonblocking
 
+try:
+    from mstar.engine.resources.dsa.sparse_mla import sparse_mla
+except ImportError:  # pragma: no cover -- no Triton: the torch gather serves every device
+    sparse_mla = None
+
 _MAIN = "main"
 # fp32 bytes one chunk of `attend` may gather, (rows, picks, rank + rope), and one chunk of a prefill's scores
 _CHUNK_BYTES = 1 << 30
@@ -283,13 +288,22 @@ class PagedDSAManager(Resource):
         """Absorbed MLA of each row over its picked latents, ``(T, H, kv_lora_rank)``, with a value-less logit
         ``sinks[h]`` per head when given. ``latent_layer`` is the pool's layer view ``[pages, page_size, rank +
         rope]`` with this step's latents written; ``selection`` holds positions, -1 none, and a pick past its row's
-        position is masked before it addresses a page. Rows run in chunks whose gathered latents stay under a fixed
-        budget."""
+        position is masked before it addresses a page. On the GPU the Triton kernel (`sparse_mla`) reads the picks
+        in place; elsewhere rows run through an fp32 gather in chunks that stay under a fixed budget."""
         plan = self._plans[label]
         rank = q_nope.shape[-1]
         num_rows, picks = selection.shape
         if picks == 0:
             return q_nope.new_zeros(num_rows, q_nope.shape[1], rank)
+        if sparse_mla is not None and q_nope.is_cuda and latent_layer.dtype in (torch.bfloat16, torch.float16):
+            # the Triton kernel reads the picked latents in place: each row's flat slots, -1 for a dead pick
+            sel = selection.long()
+            live = (sel >= 0) & (sel <= plan.row_position[:num_rows, None])
+            rows = torch.arange(num_rows, device=sel.device).unsqueeze(1)
+            page, slot = self._page(plan, rows, torch.where(live, sel, 0))
+            slots = torch.where(live, page * self.page_size + slot, -1)
+            flat = latent_layer.reshape(-1, latent_layer.shape[-1])
+            return sparse_mla(q_nope.to(flat.dtype), q_pe.to(flat.dtype), flat, slots, sm_scale, sinks)
         chunk = max(1, _CHUNK_BYTES // (4 * picks * (rank + q_pe.shape[-1])))
         out = q_nope.new_empty(num_rows, q_nope.shape[1], rank)
         for start in range(0, num_rows, chunk):

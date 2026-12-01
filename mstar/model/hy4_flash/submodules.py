@@ -10,7 +10,7 @@ from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
+from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig, BatchedAcceleratorGraphConfig
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
     ArrayStep,
@@ -98,8 +98,38 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
 
     def get_accelerator_graph_configs(self, device: torch.device, tp_world_size: int = 1
                                       ) -> list[AcceleratorGraphConfig]:
-        # eager for now: the decode capture follows the paged keys
-        return []
+        """Decode replays a CUDA graph per batch bucket: one token per row, the indexer's selection and the window
+        reads on the paged DSA resources' bucket buffers. Prefill runs eager."""
+        if not self.config.cuda_graphs:
+            return []
+        return [BatchedAcceleratorGraphConfig(
+            capture_graph_walk="decode",
+            single_request_inputs=ARNodeInputs(input_ids=torch.zeros(1, dtype=torch.long, device=device),
+                                               input_seq_len=1),
+            # the forward isn't compiled whole: the regions below are, once each, for every bucket
+            compile=False,
+        )]
+
+    def compile_regions(self) -> dict[str, list[tuple]]:
+        """The elementwise-heavy parts between the state calls, each compiled on its own (`graph_compile`): every
+        layer's hyper-connection reads and writes with their norms, the router, the Engram block and the indexer's
+        key and pooling. One code object per kind, so Dynamo traces each once and the layers reuse it; they compile
+        in the decode capture's warm-up, or on first use without capture."""
+        if not self.config.graph_compile:
+            return {}
+        regions: dict[str, list[tuple]] = {"language_model.model.hc_head": []}
+        for i, layer in enumerate(self.language_model.model.layers):
+            at = f"language_model.model.layers.{i}"
+            for name in ("attn_in", "mlp_in", "mlp_out"):
+                regions[f"{at}.{name}"] = []
+            if hasattr(layer.mlp, "gate"):
+                regions[f"{at}.mlp.gate"] = []
+            if layer.engram_layer is not None:
+                regions[f"{at}.engram_layer"] = []
+            if layer.self_attn.compressed_indexer is not None:
+                for name in ("token_keys", "pool"):
+                    regions[f"{at}.self_attn.compressed_indexer.{name}"] = []
+        return regions
 
     @property
     def disable_torch_compile(self) -> bool:
