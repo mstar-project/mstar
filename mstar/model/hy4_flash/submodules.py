@@ -50,6 +50,10 @@ class Hy4FlashLLMSubmodule(ARNodeSubmodule):
     The compressed indexer's keys and the window reads past 512 tokens run on the paged DSA resources, which keep the
     keys on the sparse pool's pages."""
 
+    # the fp32 parts (the LM head, the hyper-connections' mixes, the indexer's pooling and scores) in full fp32, as
+    # the reference runs them, not the engine's TF32 default
+    float32_matmul_precision = "highest"
+
     def __init__(self, language_model: nn.Module, config: Hy4FlashConfig):
         super().__init__()
         self.language_model = language_model

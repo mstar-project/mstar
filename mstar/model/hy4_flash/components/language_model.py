@@ -3,10 +3,11 @@ Module names follow the checkpoint's, so the loader maps names one to one."""
 from __future__ import annotations
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.model.components import RMSNorm
+from mstar.model.components import RMSNorm, fp32_logits
 from mstar.model.components import hyper_connection_kernels as hck
 from mstar.model.components.distributed import ColumnParallelLinear, VocabParallelEmbedding
 from mstar.model.hy4_flash.components.attention import Hy4Attention
@@ -124,7 +125,8 @@ class Hy4FlashLanguageModel(nn.Module):
 
 
 class Hy4FlashForCausalLM(nn.Module):
-    """The text tower and its LM head, which runs in fp32 as the reference keeps it."""
+    """The text tower and its LM head, which runs in fp32 as the reference keeps it: the hidden states in fp32 against
+    the head's weights, which the checkpoint stores in bf16 and which stay so."""
 
     def __init__(self, config, comm_group: CommGroup | None = None):
         super().__init__()
@@ -134,8 +136,15 @@ class Hy4FlashForCausalLM(nn.Module):
                                             output_size=config.vocab_size, bias=False, gather_output=True)
 
     def logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        head = self.lm_head
         with torch.autocast(hidden.device.type, enabled=False):
-            return self.lm_head(hidden.float())
+            x = hidden.float()
+            if head.weight.dtype == torch.float32 or head._local_output_start:
+                return head(x.to(head.weight.dtype))
+            if fp32_logits.available(x, head.weight):
+                return head._gather(fp32_logits.fp32_logits(x, head.weight))
+            # no kernel here (the CPU): the weights widened for the call
+            return head._gather(F.linear(x, head.weight.float()))
 
     def forward(self, input_ids, position_ids, ngrams=None, engram_mask=None, rows=None) -> torch.Tensor:
         return self.logits(self.model(input_ids, position_ids, ngrams, engram_mask, rows))

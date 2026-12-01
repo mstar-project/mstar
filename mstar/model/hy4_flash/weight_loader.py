@@ -24,13 +24,13 @@ STACKED_PARAMS = [
     StackedParamRule(".gate_up_proj", ".up_proj", 1),
 ]
 
-# what the reference keeps in fp32 (`_keep_in_fp32_modules_strict` and the fp32 LM head); everything else follows the
-# engine's compute dtype
+# what the reference keeps in fp32 (`_keep_in_fp32_modules_strict`); everything else follows the engine's compute
+# dtype. The fp32 LM head's weights stay in the checkpoint's bf16, which the head's fp32 product reads exactly
+# (`Hy4FlashForCausalLM.logits`).
 FP32_PARAM_SUFFIXES = (
     "mlp.gate.weight", "e_score_correction_bias",
     "hc_fn", "hc_base", "hc_scale", "hc_head_fn", "hc_head_base", "hc_head_scale",
     "learnable_sink_param", "key_value_projection.weight", "key_gate_projection.weight", "intra_group_ape",
-    "lm_head.weight",
 )
 
 
