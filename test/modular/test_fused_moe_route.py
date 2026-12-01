@@ -109,6 +109,27 @@ def test_the_experts_output_matches_through_the_aligned_path(tokens):
 
 
 @cuda
+@pytest.mark.parametrize("experts", [128, 256])
+def test_a_nan_row_beside_real_ones_leaves_their_routing_and_output_alone(experts):
+    """A NaN row (a padding row) gets an expert id, so the alignment keeps the real rows' slots."""
+    from mstar.utils.fused_moe import fused_experts
+
+    router = _router(experts=experts, device="cuda")
+    torch.manual_seed(7)
+    x = torch.randn(4, 256, device="cuda", dtype=torch.bfloat16)
+    w1 = torch.randn(experts, 128, 256, device="cuda", dtype=torch.bfloat16) * 0.05
+    w2 = torch.randn(experts, 256, 64, device="cuda", dtype=torch.bfloat16) * 0.05
+    padded = torch.cat([x, torch.full_like(x[:1], float("nan"))])
+    weights, ids, alignment = router.route(padded, w1)
+    assert alignment is not None and int(ids.max()) < experts
+    alone = router.route(x, w1)
+    assert torch.equal(ids[:4], alone[1]) and torch.equal(weights[:4], alone[0])
+    out = fused_experts(padded, w1, w2, weights, ids, alignment=alignment)[:4]
+    ref = fused_experts(x, w1, w2, *alone[:2], alignment=alone[2])
+    assert torch.allclose(out.float(), ref.float(), atol=2e-2, rtol=1e-2)
+
+
+@cuda
 @pytest.mark.parametrize("tokens", [3, 5])
 def test_the_one_kernel_route_runs_under_a_symbolic_token_count(tokens):
     router = _router(device="cuda")
