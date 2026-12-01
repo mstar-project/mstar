@@ -360,6 +360,15 @@ class Resource(ResidentHooks, ABC):
         keeps no trail."""
         return None
 
+    def drop_weight_derived_state(self, salt: str) -> int:
+        """Forget whatever this resource keeps across requests that was computed
+        from the weights, which are about to be reloaded in place as version
+        ``salt``, or that lives in memory a sleep is about to release
+        (``releasable``; ``salt`` then names the sleep). Called on every rank, with
+        nothing in flight, so ranks stay in step even where a copy then fails.
+        Returns how much was dropped (pages, entries), for the log."""
+        return 0
+
     @classmethod
     def journals_resident_moves(cls) -> bool:
         """Whether rank 0 decides this resource's state for the other ranks of a lockstep

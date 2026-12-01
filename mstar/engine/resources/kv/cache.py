@@ -10,6 +10,7 @@ import torch
 import triton
 import triton.language as tl
 
+from mstar.engine.resources import releasable
 from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
 
 if TYPE_CHECKING:
@@ -181,19 +182,17 @@ class KVCache:
         if len(cfg.groups) > 1:
             self._allocate_groups(cfg, device, dtype)
         elif cfg.layout == KVLayout.NHD:
-            self.tensor = torch.zeros(
-                cfg.num_layers, cfg.max_num_pages, 2,
-                slots, cfg.num_kv_heads, cfg.head_dim,
-                dtype=dtype, device=device,
-            ).contiguous()
+            self.tensor = releasable.zeros(
+                (cfg.num_layers, cfg.max_num_pages, 2, slots, cfg.num_kv_heads, cfg.head_dim),
+                dtype, device,
+            )
         elif cfg.layout == KVLayout.MLA:
             # [layer, page, token, ckv | kpe]; the attention kernel takes the two
             # column slices as strided views (page/token strides are explicit
             # kernel params, only the last dim must be contiguous)
-            self.tensor = torch.zeros(
-                cfg.num_layers, cfg.max_num_pages, slots, cfg.latent_dim,
-                dtype=dtype, device=device,
-            ).contiguous()
+            self.tensor = releasable.zeros(
+                (cfg.num_layers, cfg.max_num_pages, slots, cfg.latent_dim), dtype, device,
+            )
         else:
             raise NotImplementedError(
                 f"KV layout {cfg.layout} is not recognized."
@@ -212,7 +211,7 @@ class KVCache:
         # FlashInfer's FA2 kernels take the page stride as a uint32
         if unit >= 2**32:
             raise ValueError(f"a KV page of {unit} elements is past the kernels' 32-bit page stride")
-        buf = torch.zeros(cfg.num_units, unit, dtype=dtype, device=device)
+        buf = releasable.zeros((cfg.num_units, unit), dtype, device)
         self.tensor = buf.unsqueeze(0)
         self._layers = [None] * cfg.num_layers
         for g, group in enumerate(cfg.groups):

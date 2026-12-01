@@ -4,6 +4,7 @@ import asyncio
 import base64
 import collections
 import contextlib
+import ipaddress
 import itertools
 import json
 import logging
@@ -44,6 +45,7 @@ from mstar.api_server.auth import (
 )
 from mstar.api_server.body_limit import BodyLimitMiddleware, max_body_bytes
 from mstar.api_server.data_worker import PreprocessWorker, unlink_files
+from mstar.api_server.generation_admin import GenerationAdmin, reload_roots
 from mstar.api_server.lora_admin import LoraAdmin
 from mstar.api_server.openpi import OpenpiPolicy, serve_connection
 from mstar.api_server.request_types import (
@@ -539,6 +541,7 @@ class APIServer:
     _process_cpus: frozenset[int] = frozenset()
     # set in __init__; None until then, which a server built without it (a test's) keeps
     lora_admin: LoraAdmin | None = None
+    generation_admin: GenerationAdmin | None = None
 
     def __init__(
         self,
@@ -634,6 +637,13 @@ class APIServer:
             lora, self.served_models,
             lambda message: self.preprocess_worker.send_to_conductor(message),  # noqa: PLW0108 - late-bound
             timeout_s=timeout_seconds,
+        )
+        self.generation_admin = GenerationAdmin(
+            self.preprocess_worker.send_to_conductor,
+            key_enabled=api_key_guard.enabled,
+            roots=reload_roots() if api_key_guard.enabled else (),
+            timeout_s=timeout_seconds,
+            sleep_enabled=knobs.sleep_mode(),
         )
 
         self._init_request_state()
@@ -1280,6 +1290,11 @@ class APIServer:
                     if message.message_type == "lora_adapter_result":
                         if self.lora_admin is not None:
                             self.lora_admin.on_result(message.body)
+                        continue
+
+                    if message.message_type == "generation_control_result":
+                        if self.generation_admin is not None:
+                            self.generation_admin.on_result(message.body)
                         continue
 
                     if message.message_type == "conductor_status":
@@ -3122,6 +3137,47 @@ def _set_preprocess_threads(model, config: dict) -> None:
     torch.set_num_threads(int(threads))
 
 
+def _include_sleep_routes(config: dict, host: str, api_key: str | None) -> None:
+    """``/sleep``, ``/wake_up`` and ``/is_sleeping`` with the ``sleep_mode`` knob on. They
+    take no path from the client, so unlike reload they need no checkpoint roots; but a
+    sleep in ``abort`` mode fails every request in flight, so with no API key the server
+    must bind a loopback address (as ART binds the server it starts), and refuses to start
+    otherwise. With a key they sit behind it like every route. Also
+    ``/art/capabilities`` for a server ART started (`mstar.integrations.art`)."""
+    try:
+        knobs.configure(config.get("knobs"))
+    except ValueError:
+        return  # the conductor's deployment check reports a bad knob
+    # the Rust frontend binds MSTAR_SERVER_HOST when it is already set (see `main`)
+    hosts = {host, os.environ.get("MSTAR_SERVER_HOST") or host}
+    exposed = sorted(h for h in hosts if not _is_loopback(h))
+    if knobs.sleep_mode() and not api_key and exposed:
+        raise SystemExit(
+            f"mstar: knobs: sleep_mode serves /sleep and /wake_up, which pause the server and can "
+            f"fail requests in flight; with no API key it binds only a loopback address, not "
+            f"{', '.join(exposed)}. Set --api-key (or MSTAR_API_KEY), or bind 127.0.0.1."
+        )
+    if knobs.sleep_mode():
+        from mstar.api_server.generation_routes import sleep_router
+
+        app.include_router(sleep_router)
+    from mstar.integrations.art import art_runtime
+
+    if art_runtime():
+        from mstar.integrations.art.routes import router as art_router
+
+        app.include_router(art_router)
+
+
+def _is_loopback(host: str) -> bool:
+    if host == "localhost":
+        return True
+    try:
+        return ipaddress.ip_address(host.strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
 def main(argv: list[str] | None = None):
     import argparse
 
@@ -3218,6 +3274,12 @@ def main(argv: list[str] | None = None):
     log_off_thread()
     api_key = resolve_api_key(args.api_key)
     api_key_guard.set(api_key)
+    # These routes read deployment checkpoint paths; leave them absent unless
+    # both HTTP authentication and a trusted checkpoint root are configured.
+    if api_key and reload_roots():
+        from mstar.api_server.generation_routes import router as generation_router
+
+        app.include_router(generation_router)
     # The Rust frontend gets the key explicitly.
     keep_api_key_from_children(api_key)
 
@@ -3252,6 +3314,7 @@ def main(argv: list[str] | None = None):
     )
     install_deployment_cpus(config)
     _set_preprocess_threads(model, config)
+    _include_sleep_routes(config, args.host, api_key)
 
     global api_server
     log_stats = args.log_stats or args.log_stats_file is not None

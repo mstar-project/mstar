@@ -68,6 +68,9 @@ logger = logging.getLogger(__name__)
 
 # TODO: implement MoE variants
 class Qwen3_5DenseModel(DeclaredDecoderModel):
+    # its paged KV cache, GDN state pool and FlashInfer workspaces are releasable (`releasable`)
+    SUPPORTS_SLEEP = True
+
     NAME = "Qwen3.5"
     METADATA_FILES = (
         "config.json",
@@ -88,7 +91,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         cache_dir: str | None = None,
         **kwargs: Any,
     ):
-        super().__init__(model_path_hf, cache_dir)
+        super().__init__(model_path_hf, cache_dir, sampling_defaults=kwargs.get("sampling_defaults"))
         self.config = Qwen3_5Config.from_hf(self.local_dir)
         # None on a text-only checkpoint (`_create_submodule` then refuses a
         # vision_encoder node)

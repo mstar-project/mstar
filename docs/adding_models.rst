@@ -146,7 +146,10 @@ You must implement these abstract methods:
    after raw media tensors are loaded. It can therefore read ``tensors`` (for example
    ``image_inputs``, ``audio_inputs`` or ``video_inputs``) to compute derived tensors
    such as ``pixel_values``. The returned dict is merged into the request's tensors.
-   See `Layouts`_ for what it returns about the request's state.
+   See `Layouts`_ for what it returns about the request's state. A request that sets
+   ``return_token_ids`` gets the prompt's ids from ``Model.prompt_token_ids``: by default
+   the ids in ``text_inputs``, and None for a model that overrides ``prompt_tokens``.
+   Override it when ``text_inputs`` is not the prompt one id per position.
 
    ``input_modalities`` is the request layout: one entry per prompt element in the
    order written, so ``["image", "text", "image"]`` is a distinct request from
@@ -2259,6 +2262,15 @@ and evict other requests. Without a declaration, the same situation raises a
 
 Returning ``None`` means that the submodule manages its own resources. This is the legacy
 path, kept for submodules that have not been migrated.
+
+Declare ``SUPPORTS_SLEEP = True`` on the model class to let a deployment turn on
+``knobs: sleep_mode`` (``/sleep`` and ``/wake_up``, for an RL trainer sharing the GPU;
+see :doc:`serving`). Do so only once every large buffer its resources keep beside the
+weights is allocated through ``mstar.engine.resources.releasable`` (the paged KV cache,
+the recurrent state pool and FlashInfer's workspaces already are), every such buffer may
+read as zeros after a wake (its contents are lost), and a served check showed the same
+tokens and log-probs before and after sleep/wake cycles. Any other model with the knob on
+refuses to start.
 
 A walk named in ``resident_walks()`` runs its captured steps off per-request tables on the
 device instead of a plan rebuilt per step (``mstar/engine/resources/resident.py``). The

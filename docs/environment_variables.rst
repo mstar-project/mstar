@@ -320,6 +320,34 @@ frontend's (``--python-frontend``); ``mstar-server``'s rows are under
        workers do not inherit it), and
        :class:`mstar.client.MStarClient` sends it when not given
        ``api_key``. See :ref:`api-key`.
+   * - ``MSTAR_WEIGHT_RELOAD_ROOTS``
+     - unset
+     - Path-separated absolute directories from which
+       ``/update_weights_from_disk`` may load checkpoints. Together with an
+       API key, enables ``/pause_generation``, ``/update_weights_from_disk``,
+       ``/continue_generation`` and ``/is_paused`` on either frontend. An
+       empty value leaves those routes off. A requested checkpoint must be
+       an existing directory whose resolved path stays under one listed root;
+       symlinks outside it are refused. Only the deployment operator should
+       be able to change files in these directories.
+   * - ``MSTAR_ART_RUNTIME``
+     - unset
+     - Set to ``1`` by ``python -m mstar.integrations.art``, the program ART
+       starts as its inference server (``ART_VLLM_RUNTIME_BIN``): the server
+       then answers ``GET /art/capabilities`` (an OpenAI-compatible server),
+       and a chat that says nothing about log-probs returns them, as ART's own
+       runtime does. Read by ``mstar.integrations.art.art_runtime`` and, in
+       ``mstar-server``, ``art::art_runtime``. Not meant to be set by hand.
+   * - ``MSTAR_ART_MODEL``
+     - unset
+     - The M* model ``python -m mstar.integrations.art`` serves, by registry
+       name (``qwen3_5_0.8b``). Unset, it is the model whose checkpoint repo
+       is ART's ``--model``. Read by ``mstar.integrations.art.runtime.model_name``.
+   * - ``MSTAR_ART_CONFIG``
+     - unset
+     - A serving config ``python -m mstar.integrations.art`` starts from instead
+       of the model's shipped one; ART's flags still turn on ``sleep_mode``,
+       log-probs and LoRA in it. Read by ``mstar.integrations.art.runtime.main``.
    * - ``MSTAR_SILERO_VAD_PATH``
      - unset
      - Silero VAD ONNX file (``silero_vad.onnx``) for ``/v1/realtime``
@@ -364,6 +392,13 @@ and its bridge (see :doc:`installation`).
        once at startup): every route except ``/health`` and ``/metrics`` needs
        ``Authorization: Bearer <key>``. ``mstar-serve``
        sets it from ``--api-key`` / its own environment.
+   * - ``MSTAR_WEIGHT_RELOAD_ROOTS``
+     - unset
+     - Same checkpoint directory allowlist as the Python API server.
+       ``mstar-server`` registers generation-control routes only when this
+       variable has an entry and ``MSTAR_API_KEY`` is set; the shared API
+       server checks each resolved checkpoint path before sending it to the
+       conductor.
    * - ``MSTAR_REQUEST_TIMEOUT_S``
      - ``600``
      - Per-request budget in the Rust frontend, in seconds; on expiry the
@@ -754,6 +789,19 @@ Worker scheduling
        allocating. ``50000`` removed them on Qwen3.5 0.8B at c=128 (an 8%
        shorter decode step), at the cost of holding at most that many young
        objects between collections. Read by ``knobs.gc_gen0_threshold``.
+   * - ``MSTAR_SLEEP_MODE``
+     - config's ``knobs: sleep_mode``, else off
+     - ``1`` serves ``POST /sleep?level=1&mode=wait|abort``, ``POST /wake_up`` and
+       ``GET /is_sleeping`` on either frontend, for an RL trainer that shares the
+       GPU (`mstar.integrations.art`). Sleep pauses as ``/pause_generation``
+       does, then gives back the GPU memory of the paged KV cache, the
+       recurrent state pool and the FlashInfer workspaces; the weights stay.
+       Wake maps it back at the same addresses (captured graphs keep working)
+       and serves again. Those buffers are then allocated through CUDA's
+       virtual memory calls (``mstar.engine.resources.releasable``). Only a
+       model that declares ``Model.SUPPORTS_SLEEP`` (Qwen3.5 so far) starts
+       with it on, and only on NVIDIA GPUs. With no API key the server must bind
+       a loopback address. Read by ``knobs.sleep_mode``.
    * - ``MSTAR_RESIDENT_PLANNING``
      - config's ``knobs: resident_planning``, else ``auto``
      - ``auto`` runs a node's captured decode steps off per-request tables on

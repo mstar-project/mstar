@@ -7,6 +7,8 @@ from collections.abc import Callable
 
 import torch
 
+from mstar.engine.resources import releasable
+
 logger = logging.getLogger(__name__)
 
 _MIB = 1024 * 1024
@@ -92,14 +94,16 @@ class Workspace:
             # any kernel still reading it is done before its memory goes back to the allocator
             torch.cuda.synchronize(device)
         # the old buffer goes first, which leaves room on a GPU that fits one but not both
-        self.tensor.data = self.tensor.new_empty(0)
+        old, self.tensor.data = self.tensor.data, self.tensor.new_empty(0)
+        releasable.free(old)
+        del old
         try:
-            self.tensor.data = torch.empty(size, dtype=torch.uint8, device=device)
+            self.tensor.data = releasable.empty(size, torch.uint8, device)
         except torch.cuda.OutOfMemoryError as oom:
             why = f"the GPU has no room to grow it: {oom}"
             try:
                 # back to what it held, which every plan made on it so far fitted
-                self.tensor.data = torch.empty(have, dtype=torch.uint8, device=device)
+                self.tensor.data = releasable.empty(have, torch.uint8, device)
             except torch.cuda.OutOfMemoryError:
                 why += f"; nor to take back the {have} bytes it held"
             raise RuntimeError(self._short(asked, why)) from cause
@@ -148,7 +152,7 @@ class WorkspacePool:
             # Past the seal a key's first wrapper may still be captured, and a growth for a
             # second one on the key would free what that graph reads: so it starts sealed.
             workspace = self._workspaces[key] = Workspace(
-                torch.empty(self._size, dtype=torch.uint8, device=self._device), f"{self._owner}/{key}",
+                releasable.empty(self._size, torch.uint8, self._device), f"{self._owner}/{key}",
                 sealed=self._sealed, floor=self._floor,
             )
         return workspace

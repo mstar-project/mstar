@@ -42,6 +42,7 @@ from mstar.graph.special_destinations import EMPTY_DESTINATION
 from mstar.model.media_limits import VideoBudget, decoding_upload, read_image, video_decode_threads
 from mstar.model.multimodal import TEXT, PromptPart
 from mstar.model.rebuild import RebuildPolicy
+from mstar.model.reload_errors import WeightReloadRefusedError
 from mstar.model.submodule_base import (
     CHUNK_LOOP_END,
     ChunkingPolicy,
@@ -720,6 +721,13 @@ class Model(ABC):
     AUDIO_INPUT_RATE: int = 16_000
     MAX_AUDIO_SECONDS: float = media_io.MAX_AUDIO_SECONDS
 
+    # Whether the server may give this model's per-request GPU memory to another process
+    # while asleep (the ``sleep_mode`` knob, ``/sleep`` and ``/wake_up``). Declare it once
+    # every large buffer its resources keep beside the weights is allocated through
+    # `mstar.engine.resources.releasable` and is safe to read as zeros after a wake, and a
+    # served check showed the same outputs before and after sleep/wake cycles.
+    SUPPORTS_SLEEP: bool = False
+
     def _get_worker_graphs_for_graph_walk(
         self,
         graph_walk: str,
@@ -870,6 +878,17 @@ class Model(ABC):
         override alone (``names_checkpoint``).
         """
         return None
+
+    def reload_weights(
+        self, path: str, submodules: dict[str, torch.nn.Module], *, check_only: bool = False,
+    ) -> None:
+        """Copy compatible checkpoint weights into existing modules when supported.
+
+        A model opts in by overriding this method. The engine calls the check
+        before any copy and keeps module storage stable for captured graphs.
+        """
+        del path, submodules, check_only
+        raise WeightReloadRefusedError(f"{type(self).__name__} does not support reloading weights in place")
 
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.
@@ -1123,6 +1142,16 @@ class Model(ABC):
         ``text_inputs``, which hold each attachment's pads in place; a model
         that splits ``text_inputs`` around its attachments adds theirs."""
         return sum(ids.numel() for ids in tensors.get("text_inputs", ()))
+
+    def prompt_token_ids(self, tensors: NameToTensorList) -> list[int] | None:
+        """The prompt's token ids, one per position ``prompt_tokens`` counts, for a
+        request that set ``return_token_ids``. By default the ids in ``text_inputs``,
+        attachments as their placeholder tokens. A model that overrides
+        ``prompt_tokens`` lays its prompt out otherwise, so it gets None unless it
+        overrides this too."""
+        if type(self).prompt_tokens is not Model.prompt_tokens:
+            return None
+        return [i for ids in tensors.get("text_inputs", ()) for i in ids.reshape(-1).tolist()]
 
     def prompt_lora_adapters(self) -> frozenset[str]:
         """The LoRA adapters ``process_prompt`` may run a prompt on

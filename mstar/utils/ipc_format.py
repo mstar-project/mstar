@@ -48,6 +48,7 @@ class WorkerMessageType(Enum):
     CLIENT_STREAM_ROUTE = "client_stream_route"
     LOAD_LORA_ADAPTER = "load_lora_adapter"
     UNLOAD_LORA_ADAPTER = "unload_lora_adapter"
+    WEIGHT_CONTROL = "weight_control"
 
 
 @dataclass
@@ -339,6 +340,27 @@ class TPNoSpeculation(MessageBody):
     graph_walk: str
     spec_from_seq: int
 
+
+class WeightOp(str, Enum):
+    QUIESCE = "quiesce"
+    PREPARE = "prepare"
+    APPLY = "apply"
+    VERIFY = "verify"
+    # sleep and wake: give back the releasable GPU buffers, and map them again
+    RELEASE = "release"
+    RESTORE = "restore"
+
+
+@dataclass
+class WeightControl(MessageBody):
+    op: str
+    epoch: int
+    model_path: str = ""
+    weight_version: str | None = None
+    # sleep and wake: the sleep a release or restore belongs to. Each rank drops its
+    # prefix cache once per cycle, at whichever of the two it runs first.
+    sleep_cycle: int = 0
+
 @dataclass
 class WorkerMessage:
     message_type: WorkerMessageType
@@ -361,6 +383,13 @@ class ConductorMessageType(Enum):
     LOAD_LORA_ADAPTER = "load_lora_adapter"
     UNLOAD_LORA_ADAPTER = "unload_lora_adapter"
     LORA_ADAPTER_ACK = "lora_adapter_ack"
+    PAUSE_GENERATION = "pause_generation"
+    CONTINUE_GENERATION = "continue_generation"
+    UPDATE_WEIGHTS_FROM_DISK = "update_weights_from_disk"
+    GET_GENERATION_STATE = "get_generation_state"
+    WEIGHT_CONTROL_ACK = "weight_control_ack"
+    SLEEP_ENGINE = "sleep_engine"
+    WAKE_ENGINE = "wake_engine"
 
 
 @dataclass
@@ -480,6 +509,53 @@ class LoraAdapterAck(MessageBody):
     op_id: str
     worker_id: str
     error: str | None = None
+
+
+@dataclass
+class PauseGeneration(MessageBody):
+    op_id: str
+    mode: str = "abort"
+
+
+@dataclass
+class ContinueGeneration(MessageBody):
+    op_id: str
+
+
+@dataclass
+class UpdateWeightsFromDisk(MessageBody):
+    op_id: str
+    model_path: str
+    weight_version: str
+
+
+@dataclass
+class GetGenerationState(MessageBody):
+    op_id: str
+
+
+@dataclass
+class SleepEngine(MessageBody):
+    """Pause (``mode`` as in `PauseGeneration`), then give back the releasable GPU memory."""
+    op_id: str
+    mode: str = "abort"
+
+
+@dataclass
+class WakeEngine(MessageBody):
+    """Map the released GPU memory again, then continue generation."""
+    op_id: str
+
+
+@dataclass
+class WeightControlAck(MessageBody):
+    epoch: int
+    worker_id: str
+    op: str
+    error: str | None = None
+    weight_version: str | None = None
+    weight_epoch: int = 0
+    dirty: bool = False
 
 
 @dataclass

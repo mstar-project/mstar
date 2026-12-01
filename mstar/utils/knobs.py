@@ -23,6 +23,7 @@ KNOBS: dict[str, str] = {
     "compile_deterministic": "MSTAR_COMPILE_DETERMINISTIC",
     "idle_hold": "MSTAR_IDLE_HOLD",
     "resident_planning": "MSTAR_RESIDENT_PLANNING",
+    "sleep_mode": "MSTAR_SLEEP_MODE",
 }
 
 # this process's ``knobs:`` block, as strings in the env vars' format
@@ -255,3 +256,14 @@ def resident_planning() -> str:
     resident-capable, and says why at startup when one is not; ``off`` keeps
     the host plan everywhere."""
     return _resident_planning_value(_setting("resident_planning", "auto"))
+
+
+def sleep_mode() -> bool:
+    """``sleep_mode`` / ``MSTAR_SLEEP_MODE`` (default off): the server serves
+    ``/sleep`` and ``/wake_up``, which give an RL trainer sharing the GPU the
+    memory the KV cache, the recurrent state and the attention workspaces hold,
+    and take it back (`mstar.engine.resources.releasable`). Those buffers are
+    then allocated so their memory can be released and mapped again at the same
+    addresses, which captured graphs keep pointing at. Only models that declare
+    ``Model.SUPPORTS_SLEEP`` start with it on, and only on NVIDIA GPUs."""
+    return _setting("sleep_mode", "0") == "1"
