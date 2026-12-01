@@ -1268,10 +1268,10 @@ class PagedByWalkHandle(PagedArrayHandle):
             self._walk = step.ctx.graph_walk
             self._covered = self.walk_reads.covers[self.walk_reads.key(self._walk)]
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, sinks: torch.Tensor | None = None) -> torch.Tensor:
         if layer not in self._covered:
             raise self._refusal(f"a read on layer {layer}, which no read covers on walk {self._walk!r}")
-        return super()._run(layer, q)
+        return super()._run(layer, q, sinks)
 
     def _last_token_read(self) -> Any:
         # a walk plans only the resources of its own reads
@@ -1327,7 +1327,10 @@ class PagedCrossHandle(PagedArrayHandle):
         """Never: a cross read attends the pages alone, and its resource has no ``reads_step_kv``."""
         return False
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, sinks: torch.Tensor | None = None) -> torch.Tensor:
+        if sinks is not None:
+            # a cross read's `Attend` declares no sinks (`PagedCrossAttend.check`)
+            raise self._no_layout("sinks on a cross-attention read")
         return self._cross[layer].run(q, label=self._query_label, kv_cache_layer=self._views[layer])
 
     def at_last_token(self, x: torch.Tensor, *, label: str | None = None) -> torch.Tensor:

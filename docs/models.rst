@@ -615,10 +615,14 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
     mstar serve gpt_oss_120b --gpus 0
 
 - Each size runs on one GPU from its MXFP4 checkpoint (13 GB and 61 GB). On Hopper the experts
-  stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations); its module is
-  compiled on a node's first start, then cached under ``~/.cache/flashinfer``. Set ``MAX_JOBS``
-  to the cores the server may use: without it FlashInfer's build runs ninja at the machine's
-  core count plus two, about 250 heavy CUDA compiles at once on a large shared host. Elsewhere they are dequantized to bf16 at load and run on the Triton
+  stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations). FlashInfer ships
+  that module prebuilt in ``flashinfer-jit-cache`` (for FlashInfer 0.7.2 a CUDA 12.9 build,
+  which served with a CUDA 12.8 torch: ``pip install flashinfer-jit-cache==0.7.2 --index-url
+  https://flashinfer.ai/whl/cu129``). Without it the module is compiled on a node's first start,
+  about 250 CUDA units that take most of an hour on 16 cores, then cached under
+  ``~/.cache/flashinfer``. Set ``MAX_JOBS`` to the cores the server may use: without it
+  FlashInfer's build runs ninja at the machine's core count plus two, all at once on a large
+  shared host. Elsewhere they are dequantized to bf16 at load and run on the Triton
   fused MoE, about 41 GB for the 20b; the 120b needs Hopper today, since tensor and expert
   parallelism of the MXFP4 experts aren't implemented. The serving config's
   ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.

@@ -7,7 +7,11 @@ gpt-oss-20b and gpt-oss-120b are OpenAI's open-weight MoE text models. Their exp
 
 ## Install and start {#serve}
 
-Each size runs on one GPU. On Hopper the experts stay MXFP4 under FlashInfer's MoE kernel, which compiles on a node's first start and is cached after that. Set `MAX_JOBS` to the cores you can spare for that build; without it, ninja runs as many compiles as the machine has cores plus two.
+Each size runs on one GPU. On Hopper the experts stay MXFP4 under FlashInfer's MoE kernel. Install its prebuilt module, or the first start compiles it (most of an hour on 16 cores; set `MAX_JOBS` to the cores you can spare, since otherwise ninja runs as many compiles as the machine has cores plus two):
+
+```bash
+uv pip install "flashinfer-jit-cache==0.7.2" --index-url https://flashinfer.ai/whl/cu129
+```
 
 ### `gpt_oss_20b` {#run-gpt-oss-20b}
 

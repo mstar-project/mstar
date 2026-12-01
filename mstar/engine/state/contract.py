@@ -149,6 +149,7 @@ class Attend(Op):
 
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
+    _: KW_ONLY
     sinks: bool = False
 
     def check(self, where: str, entry: Entry) -> None:

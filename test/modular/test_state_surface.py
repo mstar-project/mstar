@@ -54,6 +54,7 @@ SNAPSHOT = {
     ],
     "Attend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
+        ["sinks", "KEYWORD_ONLY", 'False'],
     ],
     "Bidirectional": [],
     "Block": [],
@@ -131,6 +132,7 @@ SNAPSHOT = {
         ["dtype", "KEYWORD_ONLY", 'None'],
         ["table_dtype", "KEYWORD_ONLY", 'None'],
         ["longrope", "KEYWORD_ONLY", 'None'],
+        ["yarn", "KEYWORD_ONLY", 'None'],
     ],
     "SampleSettings": [
         ["temperature", "KEYWORD_ONLY", '0.6'],
@@ -202,6 +204,16 @@ SNAPSHOT = {
     ],
     "Window": [
         ["size", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "YaRN": [
+        ["factor", "KEYWORD_ONLY", None],
+        ["original_max_position_embeddings", "KEYWORD_ONLY", None],
+        ["beta_fast", "KEYWORD_ONLY", '32.0'],
+        ["beta_slow", "KEYWORD_ONLY", '1.0'],
+        ["mscale", "KEYWORD_ONLY", 'None'],
+        ["mscale_all_dim", "KEYWORD_ONLY", 'None'],
+        ["attention_factor", "KEYWORD_ONLY", 'None'],
+        ["truncate", "KEYWORD_ONLY", 'True'],
     ],
     "add_read": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
