@@ -23,6 +23,7 @@ pytestmark = pytest.mark.skipif(not current_platform.is_rocm(), reason="ROCm ker
 DEV = torch.device("cuda")
 THINKER = (128, 768, 2048, 8)  # E, inter, hidden, top_k
 TALKER = (128, 384, 1024, 6)
+QWEN35_35B = (256, 512, 2048, 8)  # Qwen3.5-35B-A3B's experts, tabled for the MI300X only
 
 
 @pytest.fixture(autouse=True)
@@ -163,12 +164,13 @@ def _table_entry(dims):
 
 
 def _shipped_tables():
-    """(dims, M, get_config's pick) for each row of this GPU's tables at Qwen3-Omni's sizes:
-    M is the row's upper bound (the last row is read at twice the bound before it)."""
+    """(dims, M, get_config's pick) for each row of this GPU's tables at Qwen3-Omni's and
+    Qwen3.5-35B-A3B's sizes: M is the row's upper bound (the last row is read at twice the
+    bound before it)."""
     from mstar.utils.fused_moe import kernels
 
     out = []
-    for dims in (THINKER, TALKER):
+    for dims in (THINKER, TALKER, QWEN35_35B):
         entry = _table_entry(dims)
         if entry is None:
             continue
