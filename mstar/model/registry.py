@@ -36,6 +36,8 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "ltx2_5": ("mstar.model.ltx2_5.ltx2_5_model", "LTX25Model"),
     "minimax_h3": ("mstar.model.minimax_h3.minimax_h3_model", "H3Model"),
     "muse_glimmer": ("mstar.model.muse.glimmer_model", "MuseGlimmerModel"),
+    "gemma4_31b": ("mstar.model.gemma4.gemma4_model", "Gemma4Model"),
+    "gemma4_26b_a4b": ("mstar.model.gemma4.gemma4_model", "Gemma4Model"),
     "lingbot_world_1_3b": ("mstar.model.lingbot_world.lingbot_world_model", "LingBotWorldModel"),
     "nemotron_asr": ("mstar.model.parakeet.parakeet_model", "ParakeetModel"),
     "orpheus": ("mstar.model.orpheus.orpheus_model", "OrpheusModel"),
@@ -117,6 +119,10 @@ HF_MODELS: dict[str, dict] = {
     "minimax_h3": {"model_path_hf": "MiniMaxAI/MiniMax-H3"},
     # Meta's 30B dense agentic VLM (text + image in). Apache-2.0.
     "muse_glimmer": {"model_path_hf": "meta-models/Muse-Glimmer-30B"},
+    # Google's Gemma 4 (Apache-2.0), text in and out: 31B dense, and 26B with 4B active
+    # (128 experts, top 8, beside a dense MLP)
+    "gemma4_31b": {"model_path_hf": "google/gemma-4-31B-it"},
+    "gemma4_26b_a4b": {"model_path_hf": "google/gemma-4-26B-A4B-it"},
     "ripple_65b": {"model_path_hf": "ricursiveAI/Ripple-65B-Preview"},
     "flux2_klein_9b": {"model_path_hf": "black-forest-labs/FLUX.2-klein-9B"},
     # Fish Audio S2-Pro: dual-AR TTS (Qwen3-4B Slow AR + 4-layer Fast AR over

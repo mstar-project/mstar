@@ -1,0 +1,22 @@
+model: gemma4_26b_a4b
+max_seq_len: 32768
+
+resources:
+  # The 25 sliding layers: 8 KV heads x 256 dims x 2 (k, v) x bf16 = 200 KiB a token, so a
+  # 128-token page is 25 MiB. A pool whose every layer reads through the 1024-token window
+  # keeps every token for now, so this holds about 256K tokens in flight (50 GiB).
+  kv_cache:
+    max_num_pages: 2000
+    max_seq_len: 32768
+    prefix_cache: false
+  # The 5 global layers: 2 KV heads x 512 dims x 2 x bf16 = 20 KiB a token, 2.5 MiB a page
+  # (4.9 GiB).
+  kv_global:
+    max_num_pages: 2000
+    max_seq_len: 32768
+    prefix_cache: false
+
+node_groups:
+  # ~52 GB of bf16 weights: one 141 GB GPU (H200)
+  - node_names: [LLM]
+    ranks: [0]

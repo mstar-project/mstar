@@ -1782,6 +1782,9 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "glm5_next": TextChatAdapter(),
     # chat with images; reasoning_effort and the sampling defaults are the model's
     "muse_glimmer": Qwen3_5Adapter(),
+    # chat; enable_thinking and the sampling defaults are the model's
+    "gemma4_31b": Qwen3_5Adapter(),
+    "gemma4_26b_a4b": Qwen3_5Adapter(),
     # chat with images and audio (image_url, audio_url and input_audio parts)
     "phi4mm": Qwen3_5Adapter(),
     "ripple_65b": TextChatAdapter(),
