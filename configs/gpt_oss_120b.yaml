@@ -8,8 +8,8 @@ resources:
     # 36 layers x 8 KV heads x 64 dims x 2 (k, v) x bf16 = 72 KiB a token, so 36 GiB (pages of
     # 128 tokens of every layer, whatever page the window derives). A request holds every token
     # of the 18 full layers but only the last ~128 of the 18 sliding ones (all of a prompt's
-    # until its prefill commits). With ~61 GB of weights this fills a 141 GB GPU (H200); on an
-    # 80 GB one (H100), 1024 pages (9 GiB) leave room for the activations.
+    # until its prefill commits). With ~64 GiB of weights and layouts this leaves ~27 GiB of a
+    # 141 GB GPU (H200) free after the graph captures.
     max_num_pages: 4096
     # a pool that keeps a window doesn't prefix cache yet
     prefix_cache: false

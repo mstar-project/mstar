@@ -78,7 +78,7 @@ print(text.decode())
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
 | `configs/gpt_oss_20b.yaml` | 1 | none | The 20b on one Hopper GPU; elsewhere its experts are dequantized to bf16 (about 41 GB). |
-| `configs/gpt_oss_120b.yaml` | 1 | none | The 120b on one 141 GB Hopper GPU (H200). On an 80 GB H100, copy it and set `resources.kv_cache.max_num_pages: 1024`. |
+| `configs/gpt_oss_120b.yaml` | 1 | none | The 120b on one 141 GB Hopper GPU (H200). It doesn't fit an 80 GB H100 yet, even with a smaller KV pool. |
 
 Both serve 131072 tokens a request and keep 4096 KV pages. Tensor and expert parallelism of the MXFP4 experts aren't implemented, so neither size splits over GPUs yet.
 

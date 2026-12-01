@@ -630,8 +630,9 @@ gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
   the node runs, up to its 2048-token budget: about 1 minute of the 20b's start and 3 of the
   120b's. A deployment that raises ``max_batch_tokens`` runs its larger steps on the 2048
   tactic.
-  ``configs/gpt_oss_120b.yaml`` fills a 141 GB GPU; on an 80 GB one, set
-  ``resources.kv_cache.max_num_pages: 1024``.
+  ``configs/gpt_oss_120b.yaml`` needs a 141 GB GPU (H200). On an emulated 80 GB GPU it ran
+  out of memory sizing its graph captures, at 1024 and at 512 KV pages alike: the 120b
+  doesn't serve on 80 GB GPUs yet.
 - The chat is OpenAI's harmony format, rendered by the checkpoint's template.
   ``reasoning_effort`` (``low``, ``medium``, ``high``; the template's default is ``medium``)
   is a request field on ``/generate`` and the chat route. The reply is the harmony text as the
