@@ -757,8 +757,8 @@ class ParallelSparseMoeBlock(nn.Module):
     slice of every expert, and :func:`_sync_routing` first makes every rank use rank 0's
     top-k.
 
-    With a ``shared_expert`` (a ``ParallelGatedMLP`` on the same group, which reduces its
-    own output unless :meth:`defer_reduction` turns that off) the output is::
+    With a ``shared_expert`` (a ``ParallelGatedMLP`` on the TP group, which EP spans too;
+    it reduces its own output unless :meth:`defer_reduction` turns that off) the output is::
 
         out = routed(x) + sigmoid(shared_expert_gate(x)) * shared_expert(x)
 

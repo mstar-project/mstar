@@ -102,9 +102,11 @@ def _write(path: Path, data) -> None:
 
 def reference(args) -> None:
     if os.environ.get("_PARITY_CHILD") != "1":
-        env = {**os.environ, "_PARITY_CHILD": "1"}
+        # the caller's directory, so a relative --out means the same place in both processes
+        path = os.pathsep.join(p for p in (str(REPO), os.environ.get("PYTHONPATH")) if p)
+        env = {**os.environ, "_PARITY_CHILD": "1", "PYTHONPATH": path}
         subprocess.run([sys.executable, "-m", "benchmark.qwen3_5_moe.parity", "reference", *sys.argv[2:]],
-                       env=env, check=True, cwd=REPO)
+                       env=env, check=True)
         return
     import torch
     from PIL import Image

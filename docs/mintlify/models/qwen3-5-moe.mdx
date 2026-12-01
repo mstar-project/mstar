@@ -140,6 +140,6 @@ Deployment keys in the YAML:
 - The MTP head is not loaded, so there is no speculative decoding.
 - The FP8 checkpoints (`Qwen/Qwen3.5-*-FP8`) are not served; use the bf16 ones.
 - The 397B-A17B has no launcher name yet.
-- Prefix caching is off when the LLM spans more than one rank, as in the 122B-A10B and 27B configs.
+- Prefix caching is off by default when the LLM spans more than one rank, as in the 122B-A10B and 27B configs (`prefix_cache_tp` opts in).
 - The 122B-A10B's configs are sized for two H200s; there is no four-GPU config yet.
 - The chat route returns one choice of plain text, with the same refusals as the dense models.

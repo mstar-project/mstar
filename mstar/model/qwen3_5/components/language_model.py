@@ -247,7 +247,9 @@ class Qwen3_5LanguageModel(nn.Module):
         )
         self.register_buffer(
             "inv_freq",
-            compute_inv_freq(config.rotary_dim, config.rope_theta),
+            # on the host whatever device the stack is built on: the same fp32 values as the
+            # reference's, which a device `pow` may round differently
+            compute_inv_freq(config.rotary_dim, config.rope_theta, device=torch.device("cpu")),
             persistent=False,
         )
         self.norm = _norm(config)
@@ -260,6 +262,10 @@ class Qwen3_5LanguageModel(nn.Module):
             out = mixer.o_proj if hasattr(mixer, "o_proj") else mixer.out_proj
             out.reduce_results = False
             if isinstance(layer.mlp, ParallelSparseMoeBlock):
+                # the norm reduces over this stack's group, so the experts' partial sums
+                # must be over the same ranks (EP spans the TP group today)
+                if layer.mlp.comm_group.group_members != comm_group.group_members:
+                    raise ValueError("the MoE layers' expert group must be the stack's TP group")
                 layer.mlp.defer_reduction()  # routed and shared partial sums, one reduction
             else:
                 layer.mlp.down_proj.reduce_results = False
