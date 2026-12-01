@@ -338,8 +338,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         host values, so a mismatch fails this request rather than splicing the wrong rows.
 
         This node is not a `SampledTokenDecoder`, whose ``_media_inputs`` and ``_pack_media`` do this for the VLM
-        scaffold's models; it keeps their one-encoder, uncaptured case, on the same `media_rows` and
-        `splice_media`."""
+        scaffold's models: its KDA state, MTP verify blocks and prefill graphs have their own engine seam. It keeps
+        their one-encoder, uncaptured case, on the same `media_rows` and `splice_media`."""
         mask, runs = media_rows(fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}, seq_len)
         pads = sum(r.tokens for r in runs if r.output == self._media.output)
         rows = inputs[self._media.output][0] if inputs.get(self._media.output) else None

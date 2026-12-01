@@ -59,10 +59,10 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
    * - ``glm5_next``
      - ``zai-org/GLM-5.3-Flash``
      - GLM-5.3-Flash (320B/18B): hybrid KDA linear-attention + MLA MoE causal
-       LM with a ViT; text, image and video in, text out; fp8 checkpoint, TP8.
-       ``configs/glm5_next_tp8_mtp.yaml`` drafts with MTP k=3 (greedy only);
-       ``configs/glm5_next_tp2_vision.yaml`` takes images and videos on 2 GPUs of
-       288 GB.
+       LM with a ViT; text, image and video in, text out; fp8 checkpoint. The TP8
+       configs serve text, and ``configs/glm5_next_tp8_mtp.yaml`` drafts with MTP
+       k=3 (greedy only); ``configs/glm5_next_tp2_vision.yaml`` takes images and
+       videos too, on 2 GPUs of 288 GB.
    * - ``kokoro``
      - ``hexgrad/Kokoro-82M``
      - TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet
@@ -617,7 +617,9 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   the config caps one image at ``max_image_tokens`` and one whole video at
   ``max_video_tokens`` (1024 each; the checkpoint's own budgets are 8000 and 240000),
   and a prompt past the window is a 400. A video under half a second, from which the
-  processor samples no frame, is a 400 too.
+  processor samples no frame, is a 400 too. On a slice of a host's GPUs where NCCL's NVLS
+  setup fails (CUDA error 401 at startup, as on a 2-GPU slice of a B300 host), set
+  ``NCCL_NVLS_ENABLE=0``.
 - ``model_kwargs.num_hidden_layers: N`` serves only the checkpoint's first N text layers
   (no MTP), for a test of the whole serving path on fewer GPUs; its replies are not the
   model's.

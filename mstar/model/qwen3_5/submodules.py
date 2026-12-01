@@ -275,7 +275,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(
         self, model: torch.nn.Module, config: Qwen3_5VisionConfig, output: str,
-        pixel_normalizer: tuple[torch.Tensor, torch.Tensor],
+        pixel_normalizer: BytePatchNormalizer,
     ):
         super().__init__(model, config, output)
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`

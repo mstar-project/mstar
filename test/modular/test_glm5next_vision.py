@@ -144,15 +144,20 @@ def test_the_vision_node_packs_two_requests_as_transformers_reads_them():
         node.prepare_inputs(VISION_WALK, _media_step(GRID[:2]), {"pixel_values": [pixels[:31]]})
 
 
-def test_the_vision_node_loads_the_towers_weights(tmp_path):
+def test_the_vision_node_loads_the_towers_weights(tmp_path, monkeypatch):
     """`_create_vision_submodule` reads the checkpoint's ``model.visual.*`` into the tower (its rope recomputed on
-    the device after ``to_empty``), and refuses a checkpoint missing any of them."""
+    the device after ``to_empty``), moves the normalizer to the node's device, and refuses a checkpoint missing any
+    of the tower's weights."""
     from safetensors.torch import save_file
 
     reference, _ = _towers()
     weights = {f"model.visual.{k}": v.contiguous() for k, v in reference.state_dict().items()}
     save_file(weights, tmp_path / "model.safetensors")
+    moved_to = []
+    to = BytePatchNormalizer.to
+    monkeypatch.setattr(BytePatchNormalizer, "to", lambda self, device: moved_to.append(device) or to(self, device))
     node = _model()._create_vision_submodule(str(tmp_path), "cpu", torch.float32)
+    assert moved_to == ["cpu"]
     for block in node.model.blocks:
         block.attn.bind_resources({VISION_ATTN: FrameSDPA(vision_seq_lengths(GRID))})
     pixels = _patches(torch.float32)
@@ -160,7 +165,6 @@ def test_the_vision_node_loads_the_towers_weights(tmp_path):
         want = reference(pixels, grid_thw=torch.tensor(GRID)).pooler_output
         got = node.model(pixels, vision_position_ids(GRID, 2))
     torch.testing.assert_close(got, want, rtol=1e-5, atol=1e-5)
-    assert node._pixel_normalizer.mean.device == torch.device("cpu")
     missing = sorted(weights)[0]
     del weights[missing]
     save_file(weights, tmp_path / "model.safetensors")
@@ -683,6 +687,8 @@ def test_media_prefill_refuses_rows_that_miss_the_pads(_engine):
     )
     engine.prepare_inputs(batch)
     assert set(batch.failed_requests) == {"r"}
+    # refused before the request's state took the prompt
+    assert sub.request_states["r"].get("prompt_len") is None
     engine.remove_request("r")
 
 

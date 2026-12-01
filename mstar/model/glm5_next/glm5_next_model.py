@@ -651,7 +651,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         frames = len(metadata["frames_indices"])
         if frames == 0:
             # `load_video` refuses such a video first (`sample_video`)
-            raise ValueError(f"{NAME} got a video with no sampled frame; one under half a second has none")
+            raise ValueError(
+                f"{NAME} got a video with no sampled frame; one under {1 / self.video_processor.fps:g} s has none")
         t = self.vision_config.temporal_patch_size
         return (frames + t - 1) // t
 
@@ -832,7 +833,6 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             raise RuntimeError(f"{source} has no weights for {len(missing)} vision parameters, e.g. {missing[:3]}")
         tower.requires_grad_(False).eval()
         logger.info("Loaded GLM-5.3-Flash's vision tower onto %s", device)
-        # on the device now, so no step copies it there
         normalizer = BytePatchNormalizer.from_processor(self.image_processor).to(device)
         return Glm5NextVisionEncoderSubmodule(tower, self.vision_config, VISION.output, normalizer)
 

@@ -46,10 +46,11 @@ def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVi
 
     The same call transformers makes for a video path: torchcodec on the host
     (``seek_mode="exact"``), indices from the processor's own
-    ``sample_frames`` (``fps`` per second, clamped to ``[min_frames,
-    max_frames]``), and only those frames decoded. Not on the GPU: NVDEC's
-    colour conversion need not match FFmpeg's, and there is no fallback
-    decoder for the same reason. ``name`` names the model in errors.
+    ``sample_frames`` (``fps`` per second; Qwen's clamped to ``[min_frames,
+    max_frames]``, GLM-5.3-Flash's with no floor), and only those frames
+    decoded; a video it samples no frame from is refused first. Not on the
+    GPU: NVDEC's colour conversion need not match FFmpeg's, and there is no
+    fallback decoder for the same reason. ``name`` names the model in errors.
     """
     # transformers' loader fetches URLs itself; the API server has already
     # resolved every attachment to a local file
@@ -78,7 +79,8 @@ def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVi
         if not (metadata.height and metadata.width):
             raise ValueError(f"{name} video {path!r} has no frame size in its header")
         if len(indices) == 0:
-            # GLM-5.3-Flash's sampler takes none from a video under half a second; Qwen's floor at min_frames
+            # a processor may sample none: GLM-5.3-Flash's from a video under 1 / fps seconds, any
+            # processor's from a header of zero frames
             raise ValueError(f"{name} video {path!r} is too short: the processor samples no frame from it")
         budget.add(metadata.height, metadata.width, len(indices))
         return indices

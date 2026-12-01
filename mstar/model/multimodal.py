@@ -368,9 +368,9 @@ class BytePatchNormalizer(NamedTuple):
         return BytePatchNormalizer(self.mean.to(device), self.std.to(device))
 
 
-def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: tuple[torch.Tensor, torch.Tensor]) -> torch.Tensor:
-    """Byte patches to the processor's float pixels, by ``normalizer`` (a `BytePatchNormalizer` on their device).
-    Eager, not in a compiled embed, so the arithmetic (a subtract, a true divide) is the processor's exactly."""
+def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: BytePatchNormalizer) -> torch.Tensor:
+    """Byte patches to the processor's float pixels, by ``normalizer`` on their device. Eager, not in a compiled
+    embed, so the arithmetic (a subtract, a true divide) is the processor's exactly."""
     if pixel_values.dtype != torch.uint8:
         # the intake ships bytes; anything else would skip normalization
         raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")

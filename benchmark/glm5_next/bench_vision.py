@@ -13,6 +13,9 @@ Workloads:
 Every image is its own, from ``--offset`` on: vLLM caches processed media and prefixes across requests, and would
 otherwise serve repeats from its cache. The Food-101 shard comes from the HF Hub (``ethz/food101``), or its cache.
 
+The server takes images only in a deployment with vision on, e.g.
+``mstar serve glm5_next --config configs/glm5_next_tp2_vision.yaml --port 8000``; the default TP8 config serves text.
+
 usage: python benchmark/glm5_next/bench_vision.py --url http://127.0.0.1:8000 --engine mstar \
     --model glm5_next --workload image --concurrency 16 --requests 96 --out results.jsonl
 """

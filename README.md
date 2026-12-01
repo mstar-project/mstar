@@ -122,7 +122,7 @@ _Note_: The **first request(s) on a fresh environment can be slow** — often te
 | [Command A+](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) *(Experimental)* | Vision-language model | text, image → text (218B MoE, 25B active) | `/generate` |
 | [Phi-4-multimodal](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) *(Beta)* | Multimodal LM | text, image, audio → text | `/v1/chat/completions`, `/generate` |
 | [MiniCPM-o 4.5](https://huggingface.co/openbmb/MiniCPM-o-4_5) *(Beta)* | Omni | text, image, audio → text, speech (half-duplex) | `/generate` |
-| [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) / [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | Language model | text → text (fp8 MoE, TP8, MTP drafting) | `/v1/chat/completions`, `/generate` |
+| [GLM-5.2](https://huggingface.co/zai-org/GLM-5.2-FP8) / [GLM-5.3-Flash](https://huggingface.co/zai-org/GLM-5.3-Flash) | Language model | text → text (fp8 MoE, TP8, MTP drafting); GLM-5.3-Flash also text, image, video → text (TP2 on 288 GB GPUs) | `/v1/chat/completions`, `/generate` |
 | [Ripple-65B Preview](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) *(Experimental)* | Language model | text → text (sliding-window and NoPE attention layers 4:1) | `/v1/chat/completions`, `/generate` |
 | [Nemotron VoiceChat](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) *(Beta)* | Full-duplex speech LM | speech → text, speech (streamed) | `/generate` |
 | [Orpheus](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) | Speech LM | text → speech | `/v1/audio/speech` |

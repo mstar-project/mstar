@@ -1,11 +1,9 @@
 model: "glm5_next"
 # GLM-5.3-Flash with image and video input, on 2 GPUs of 288 GB: the 306 GB fp8
 # checkpoint is ~153 GB/rank at TP2, plus the vision tower on rank 0. Tested on
-# 2x B300 (RunPod, 2026-12-01): parity against transformers and the image-prompt
-# benchmark. On that host's 2-GPU slice NCCL's NVLS setup failed (CUDA error 401)
-# until NCCL_NVLS_ENABLE=0. Otherwise glm5_next_tp8.yaml at TP2; its comments
-# cover the settings. Resolve the checkpoint through the HF cache (HF_HOME) or
-# pass model_kwargs.checkpoint_path.
+# 2x B300: parity against transformers and the image-prompt benchmark. Otherwise
+# glm5_next_tp8.yaml at TP2; its comments cover the settings. Resolve the
+# checkpoint through the HF cache (HF_HOME) or pass model_kwargs.checkpoint_path.
 max_seq_len: 2048
 max_concurrent_requests: 64
 tp_allreduce: "flashinfer"
