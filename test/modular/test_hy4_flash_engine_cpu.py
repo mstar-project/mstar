@@ -1,9 +1,10 @@
 """Hy4-flash through the engine's per-step cycle on CPU, reduced config, fp32: the real submodule, handles and
 resources (two MLA latent pools, the MLA resource on its torch fallback with the sinks from its log-sum-exp, the
 window read's DSA resource, the index's DSA resource, both position resources, the Engram history's pool), against
-a recompute of the whole sequence each token with the engine replaced by explicit attention. A prompt long enough
-for the window (8) to cut and the indexer (top 16, groups of 4) to select, prefilled in one step and decoded one
-token a step, then two requests batched, must emit what the recompute emits."""
+a recompute of the whole sequence each token with the engine replaced by explicit attention and the indexer's picks
+ranked one row at a time. A prompt long enough for the window (8) to cut and the indexer (top 16, groups of 4) to
+select in the prefill, prefilled in one step and decoded one token a step, then two requests batched, must give the
+recompute's logits (fp32 tolerance) and tokens."""
 from __future__ import annotations
 
 import contextlib
@@ -14,7 +15,6 @@ import pytest
 import torch
 
 from mstar.engine.resources import StepContext
-from mstar.engine.resources.dsa.manager import IndexKeyStore, index_topk_grouped
 from mstar.model.hy4_flash.components import attention as hattn
 from mstar.model.hy4_flash.components.engram import ngram_ids
 from mstar.model.hy4_flash.components.language_model import Hy4FlashForCausalLM
@@ -36,6 +36,20 @@ from mstar.model.utils import process_weights_after_loading
 flashinfer_testing = pytest.importorskip("mstar.model.glm52.tests.testing")
 
 PAGE, PAGES = 8, 32
+# fp32 on both sides; the engine sums attention in another order (pages, gathered picks, the sink from the LSE)
+TOL = dict(rtol=1e-4, atol=1e-4)
+
+
+class _Recording(flashinfer_testing.GreedySampler):
+    """Greedy, keeping the logits of each step it samples."""
+
+    def __init__(self):
+        super().__init__()
+        self.logits = []
+
+    def sample(self, request_ids, logits, **kwargs):
+        self.logits.append(logits.detach().clone())
+        return super().sample(request_ids, logits, **kwargs)
 
 
 @pytest.fixture(autouse=True)
@@ -118,7 +132,7 @@ def _resources(cfg: Hy4FlashConfig, rids: list[str]):
     resources[INDEX] = DSAManager(DSAConfig(kv_cache=KV_SPARSE, topk=cfg.index_topk), page_size=PAGE, device=device)
     resources[ENGRAM_HIST] = RecurrentStatePool(device=device, config=specs[ENGRAM_HIST].config, name=ENGRAM_HIST,
                                                 kv_dtype=torch.float32)
-    resources[SAMPLER] = flashinfer_testing.GreedySampler()
+    resources[SAMPLER] = _Recording()
     runner = StepRunner(resources, node_resources={"LLM": list(resources)})
     for rid in rids:
         runner.ingest_request(rid)
@@ -136,7 +150,8 @@ class _Driver:
         bind_state_ops(handles)
         sub.bind_node_state(handles)
 
-    def step(self, walk: str, batch: dict[str, torch.Tensor]) -> dict[str, int]:
+    def step(self, walk: str, batch: dict[str, torch.Tensor]) -> dict[str, tuple[int, torch.Tensor]]:
+        """Each request's token and the logits it was drawn from."""
         rids = list(batch)
         infos = {rid: SimpleNamespace(request_id=rid, graph_walk=walk, max_tokens=64,
                                       dynamic_loop_iter_counts={}) for rid in rids}
@@ -150,14 +165,16 @@ class _Driver:
         out = self.sub.forward_batched(walk, engine_inputs, **kw)
         flashinfer_testing.close_step(self.runner, step)
         tokens = out.row_outputs["new_token"].reshape(-1).tolist()
-        return dict(zip(rids, tokens, strict=True))
+        logits = self.resources[SAMPLER].logits[-1]
+        return {rid: (tok, logits[i]) for i, (rid, tok) in enumerate(zip(rids, tokens, strict=True))}
 
 
 @contextlib.contextmanager
 def _explicit_attention(cfg: Hy4FlashConfig, n: int):
     """The model's handle calls answered by explicit attention over everything written this forward: one
-    prefill of the whole sequence, causal, window or selected, with the sinks; GPT-J RoPE in fp32."""
-    rows, store = {}, IndexKeyStore()
+    prefill of the whole sequence, causal, window or selected, with the sinks; GPT-J RoPE in fp32; the indexer's
+    picks ranked row by row, without the DSA resource's code."""
+    rows = {}
 
     def rope_fn(h, q, k, at=None):
         def rot(x):
@@ -190,12 +207,26 @@ def _explicit_attention(cfg: Hy4FlashConfig, n: int):
         return torch.einsum("thk,kd->thd", p, lat[:, :q.shape[-1]])
 
     class _Index:
+        def __init__(self):
+            self.keys = {}
+
         def add(self, layer, k):
-            store.append("r", int(layer), k, 0)
+            self.keys[int(layer)] = k
 
         def read(self, layer, q, weights, pool):
-            runs = store.pooled("r", int(layer), cfg.index_group, pool, n)
-            return index_topk_grouped(q, weights, runs, torch.arange(n), cfg.index_topk, cfg.index_group)
+            """Row r: its ``count/g - 1`` best complete runs before its own (a tie to the earlier run), then its own
+            run up to r; a run's score is ``sum_h w[r, h] * relu(q[r, h] . pooled run)``."""
+            g, count = cfg.index_group, cfg.index_topk
+            runs = n // g
+            pooled = pool(self.keys[int(layer)][:runs * g].view(runs, g, -1), torch.arange(runs) * g).float()
+            picks = torch.full((n, count), -1, dtype=torch.long)
+            for r in range(n):
+                own = r // g
+                score = [float((weights[r].float() * (q[r].float() @ pooled[j]).relu()).sum()) for j in range(own)]
+                best = sorted(range(own), key=lambda j: (-score[j], j))[:count // g - 1]
+                row = [j * g + o for j in best for o in range(g)] + [p for p in range(own * g, own * g + g) if p <= r]
+                picks[r, :len(row)] = torch.tensor(row)
+            return picks
 
     saved = (hattn.rope, hattn.add_read, hattn.selects)
     from mstar.model.components import mla
@@ -211,8 +242,9 @@ def _explicit_attention(cfg: Hy4FlashConfig, n: int):
         mla.rope = saved_mla
 
 
-def _recompute(model: Hy4FlashForCausalLM, cfg: Hy4FlashConfig, prompt: list[int], steps: int) -> list[int]:
-    """Greedy tokens by recomputing the whole sequence for each one."""
+def _recompute(model: Hy4FlashForCausalLM, cfg: Hy4FlashConfig, prompt: list[int], steps: int
+               ) -> list[tuple[int, torch.Tensor]]:
+    """Greedy tokens, each with its logits, by recomputing the whole sequence for each one."""
     seq = list(prompt)
     out = []
     for _ in range(steps):
@@ -238,42 +270,48 @@ def _recompute(model: Hy4FlashForCausalLM, cfg: Hy4FlashConfig, prompt: list[int
                     layer.self_attn.state, layer.self_attn.index = state, index
                     if layer.self_attn.compressed_indexer is not None:
                         layer.self_attn.compressed_indexer.kv = state
-        tok = int(logits[-1].argmax())
-        out.append(tok)
-        seq.append(tok)
+        out.append((int(logits[-1].argmax()), logits[-1]))
+        seq.append(out[-1][0])
     return out
 
 
-def _engine(model, cfg, prompts: dict[str, list[int]], steps: int) -> dict[str, list[int]]:
+def _engine(model, cfg, prompts: dict[str, list[int]], steps: int) -> dict[str, list[tuple[int, torch.Tensor]]]:
     sub = Hy4FlashLLMSubmodule(model, cfg)
     driver = _Driver(sub, cfg, list(prompts))
     emitted = {rid: [] for rid in prompts}
     last = driver.step("prefill", {rid: torch.tensor(p) for rid, p in prompts.items()})
-    for rid, tok in last.items():
-        emitted[rid].append(tok)
+    for rid, got in last.items():
+        emitted[rid].append(got)
     for _ in range(steps - 1):
-        last = driver.step("decode", {rid: torch.tensor([emitted[rid][-1]]) for rid in prompts})
-        for rid, tok in last.items():
-            emitted[rid].append(tok)
+        last = driver.step("decode", {rid: torch.tensor([emitted[rid][-1][0]]) for rid in prompts})
+        for rid, got in last.items():
+            emitted[rid].append(got)
     return emitted
 
 
-def test_the_engine_emits_what_a_whole_sequence_recompute_emits():
-    """A 14-token prompt decoded to 24 tokens: the window cuts from position 8 and the indexer selects from 16, in
-    the prefill's last rows and in decode."""
+def _same(got: list[tuple[int, torch.Tensor]], want: list[tuple[int, torch.Tensor]]) -> None:
+    assert [tok for tok, _ in got] == [tok for tok, _ in want]
+    torch.testing.assert_close(torch.stack([lg for _, lg in got]), torch.stack([lg for _, lg in want]), **TOL)
+
+
+def test_the_engine_gives_what_a_whole_sequence_recompute_gives():
+    """A 20-token prompt decoded to 30 tokens: the window cuts from position 8, and the indexer selects from 16, in
+    the prefill's rows past it and in every decode step."""
     cfg = _cfg()
     model = _model(cfg)
-    prompt = (torch.arange(14) * 7 % 400 + 5).tolist()
+    prompt = (torch.arange(20) * 7 % 400 + 5).tolist()
     want = _recompute(model, cfg, prompt, 10)
-    assert len(set(want)) > 3, "a degenerate stream compares nothing"
-    got = _engine(model, cfg, {"r0": prompt}, 10)["r0"]
-    assert got == want
+    assert len({tok for tok, _ in want}) > 3, "a degenerate stream compares nothing"
+    _same(_engine(model, cfg, {"r0": prompt}, 10)["r0"], want)
 
 
-def test_a_batch_emits_what_each_request_emits_alone():
+def test_a_batch_gives_what_each_request_gives_alone():
+    """One request past the indexer's count and one short of the window, prefilled together: the short one's rows
+    take the selected and gathered paths too."""
     cfg = _cfg()
     model = _model(cfg)
-    prompts = {"a": (torch.arange(14) * 7 % 400 + 5).tolist(), "b": (torch.arange(5) * 11 % 400 + 9).tolist()}
+    prompts = {"a": (torch.arange(20) * 7 % 400 + 5).tolist(), "b": (torch.arange(5) * 11 % 400 + 9).tolist()}
     alone = {rid: _engine(model, cfg, {rid: p}, 8)[rid] for rid, p in prompts.items()}
     together = _engine(model, cfg, prompts, 8)
-    assert together == alone
+    for rid in prompts:
+        _same(together[rid], alone[rid])
