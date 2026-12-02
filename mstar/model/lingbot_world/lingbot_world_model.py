@@ -37,7 +37,7 @@ from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVReqConfi
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import Model, ProcessPromptOutput, TensorAndMetadata, WalkStep
-from mstar.model.components import wan_vae
+from mstar.model.components.diffusion.decode_utils import wan_vae_decode_dtype
 from mstar.model.lingbot_world.components.camera import latent_camera_poses, scale_intrinsics
 from mstar.model.lingbot_world.config import (
     LINGBOT_CONFIGS,
@@ -383,7 +383,7 @@ class LingBotWorldModel(Model):
         """The dtype the dit node decodes in: fp32 under ``reference_numerics``,
         else what the live cuDNN runs fastest (``LingBotDitSubmodule`` casts its
         decode VAE to it)."""
-        return torch.float32 if self.config.reference_numerics else wan_vae.decode_dtype()
+        return torch.float32 if self.config.reference_numerics else wan_vae_decode_dtype()
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
