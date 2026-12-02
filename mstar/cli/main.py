@@ -137,8 +137,11 @@ def _resolve_config(model: str, override: str | None) -> str:
 
 
 def _client_host(host: str) -> str:
-    # 0.0.0.0 binds all interfaces but isn't a connectable address for clients.
-    return "localhost" if host in ("0.0.0.0", "") else host
+    """``host`` as a client puts it in a URL: a wildcard bind isn't connectable, and an IPv6 address goes in
+    brackets."""
+    if host in ("0.0.0.0", "", "::"):
+        return "localhost"
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
 def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> str:
@@ -146,9 +149,11 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     # Never echo the key itself; the SDK reads MSTAR_API_KEY when not passed one.
     sdk_key = ", api_key=\"<your key>\"" if api_key_set else ""
     oai_key = "<your key>" if api_key_set else "none"
+    # Printed at launch, before the server has bound, so it says how to tell when it serves.
     lines = [
         "",
-        f"  ✓ mstar serving '{model}' on {base}",
+        f"  mstar is starting '{model}' on {base}; it serves once GET {base}/health returns 200",
+        "  (a first start compiles and can take several minutes).",
         "",
         "  Python SDK:",
         "    from mstar import MStarClient",
