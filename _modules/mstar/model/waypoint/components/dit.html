@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -1040,6 +1040,7 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch.nn.functional</span><span class="w"> </span><span class="k">as</span><span class="w"> </span><span class="nn">F</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">nn</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.precision</span><span class="w"> </span><span class="kn">import</span> <span class="n">NodePrecision</span><span class="p">,</span> <span class="n">apply_precision</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.waypoint.components.attention</span><span class="w"> </span><span class="kn">import</span> <span class="n">WaypointAttention</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.waypoint.components.layers</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
     <span class="n">FP32_MODULE_PATHS</span><span class="p">,</span>
@@ -1056,6 +1057,10 @@ window.runMermaid = runMermaid;</script>
 <span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.waypoint.components.rope</span><span class="w"> </span><span class="kn">import</span> <span class="n">OrthoRoPEAngles</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.waypoint.config</span><span class="w"> </span><span class="kn">import</span> <span class="n">WaypointConfig</span>
+
+<span class="c1"># The DiT's serving dtypes, relative to its own root. The dit node's policy is</span>
+<span class="c1"># this with the paths under the node's ``dit`` attribute.</span>
+<span class="n">DIT_PRECISION</span> <span class="o">=</span> <span class="n">NodePrecision</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">fp32_modules</span><span class="o">=</span><span class="n">FP32_MODULE_PATHS</span><span class="p">,</span> <span class="n">autocast</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span>
 
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"WaypointDiT"</span><span class="p">,</span> <span class="s2">"WaypointDiTBlock"</span><span class="p">,</span> <span class="s2">"WaypointPosIds"</span><span class="p">]</span>
 
@@ -1215,17 +1220,14 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="WaypointDiT.cast_serving_dtypes">
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.model.waypoint.components.dit.html#mstar.model.waypoint.components.WaypointDiT.cast_serving_dtypes">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">cast_serving_dtypes</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"WaypointDiT"</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""bf16 everywhere, then the fp32 islands back to fp32.</span>
+<span class="w">        </span><span class="sd">"""Apply ``DIT_PRECISION``: bf16 everywhere but the fp32 islands.</span>
 
 <span class="sd">        Called on the **meta** module before ``to_empty(device)`` so storage is</span>
-<span class="sd">        allocated directly in the serving dtype. ``.to(dtype)`` on meta</span>
-<span class="sd">        preserves the ``cond_proj`` aliasing (``to_empty`` does not), so no</span>
-<span class="sd">        retie is needed here.</span>
+<span class="sd">        allocated directly in the serving dtype. The cast keeps each param's</span>
+<span class="sd">        identity, so the ``cond_proj`` aliasing survives it (``to_empty`` does</span>
+<span class="sd">        not), and no retie is needed here.</span>
 <span class="sd">        """</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
-        <span class="k">for</span> <span class="n">path</span> <span class="ow">in</span> <span class="n">FP32_MODULE_PATHS</span><span class="p">:</span>
-            <span class="bp">self</span><span class="o">.</span><span class="n">get_submodule</span><span class="p">(</span><span class="n">path</span><span class="p">)</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">self</span></div>
+        <span class="k">return</span> <span class="n">apply_precision</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">DIT_PRECISION</span><span class="p">)</span></div>
 
 
 <div class="viewcode-block" id="WaypointDiT.retie_cond_proj">

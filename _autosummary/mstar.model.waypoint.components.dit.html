@@ -255,7 +255,7 @@
 <li class="toctree-l3"><a class="reference internal" href="mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -839,11 +839,11 @@ nothing to clone. Returned unchanged for the caller to decode.</p>
 <dl class="py method">
 <dt class="sig sig-object py" id="mstar.model.waypoint.components.dit.WaypointDiT.cast_serving_dtypes">
 <span class="sig-name descname"><span class="pre">cast_serving_dtypes</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/dit.html#WaypointDiT.cast_serving_dtypes"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.dit.WaypointDiT.cast_serving_dtypes" title="Link to this definition">#</a></dt>
-<dd><p>bf16 everywhere, then the fp32 islands back to fp32.</p>
+<dd><p>Apply <code class="docutils literal notranslate"><span class="pre">DIT_PRECISION</span></code>: bf16 everywhere but the fp32 islands.</p>
 <p>Called on the <strong>meta</strong> module before <code class="docutils literal notranslate"><span class="pre">to_empty(device)</span></code> so storage is
-allocated directly in the serving dtype. <code class="docutils literal notranslate"><span class="pre">.to(dtype)</span></code> on meta
-preserves the <code class="docutils literal notranslate"><span class="pre">cond_proj</span></code> aliasing (<code class="docutils literal notranslate"><span class="pre">to_empty</span></code> does not), so no
-retie is needed here.</p>
+allocated directly in the serving dtype. The cast keeps each param’s
+identity, so the <code class="docutils literal notranslate"><span class="pre">cond_proj</span></code> aliasing survives it (<code class="docutils literal notranslate"><span class="pre">to_empty</span></code> does
+not), and no retie is needed here.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p><a class="reference internal" href="#mstar.model.waypoint.components.dit.WaypointDiT" title="mstar.model.waypoint.components.dit.WaypointDiT"><em>WaypointDiT</em></a></p>

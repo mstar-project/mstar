@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -1041,8 +1041,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.waypoint.config</span><span class="w"> </span><span class="kn">import</span> <span class="n">WaypointConfig</span>
 
-<span class="c1"># Submodule paths, relative to the WaypointDiT root, whose parameters must be</span>
-<span class="c1"># restored to fp32 after a global .to(torch.bfloat16). The reference's</span>
+<span class="c1"># Submodule paths, relative to the WaypointDiT root, that stay fp32 while the</span>
+<span class="c1"># rest serves in bf16 (the dit's precision policy). The reference's</span>
 <span class="c1"># NoCastModule set has three members; the other two (OrthoRoPEAngles, OrthoRoPE)</span>
 <span class="c1"># carry no parameters or buffers for a cast to corrupt.</span>
 <span class="n">FP32_MODULE_PATHS</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"denoise_step_emb"</span><span class="p">,)</span>
@@ -1208,7 +1208,7 @@ window.runMermaid = runMermaid;</script>
 <span class="k">class</span><span class="w"> </span><span class="nc">NoiseConditioner</span><span class="p">(</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""sigma -&gt; Fourier features -&gt; MLP, the DiT's only noise-level input.</span>
 
-<span class="sd">    fp32 island: ``FP32_MODULE_PATHS`` pins ``self.mlp`` back to fp32 after the</span>
+<span class="sd">    fp32 island: ``FP32_MODULE_PATHS`` keeps ``self.mlp`` fp32 under the</span>
 <span class="sd">    serving bf16 cast, and the body runs under ``autocast(enabled=False)`` on a</span>
 <span class="sd">    ``.float()`` sigma and, eagerly, under ``fp32_matmul_highest`` (a batched</span>
 <span class="sd">    call rounds through TF32 at ``'high'``, and cuBLAS 13 on a B200 rounds</span>

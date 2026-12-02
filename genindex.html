@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -1399,8 +1399,6 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.WaypointDiT.append_frame">(mstar.model.waypoint.components.WaypointDiT method)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.model.utils.html#mstar.model.utils.KeysAndConverter.append_key">append_key() (mstar.model.utils.KeysAndConverter method)</a>
 </li>
       <li><a href="_autosummary/mstar.api_server.openai.serving_realtime.html#mstar.api_server.openai.serving_realtime.RealtimeTranscription.apply">apply() (mstar.api_server.openai.serving_realtime.RealtimeTranscription method)</a>
@@ -1411,6 +1409,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.whisper.components.timestamps.html#mstar.model.whisper.components.timestamps.TimestampRules.apply">(mstar.model.whisper.components.timestamps.TimestampRules method)</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.engine.resources.lora.backend.html#mstar.engine.resources.lora.backend.LoraBackend.apply_">apply_() (mstar.engine.resources.lora.backend.LoraBackend method)</a>
 </li>
       <li><a href="_autosummary/mstar.engine.resources.base.html#mstar.engine.resources.base.Resource.apply_cached_prefix">apply_cached_prefix() (mstar.engine.resources.base.Resource method)</a>
@@ -1457,6 +1457,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.engine.resources.lora.ops.html#mstar.engine.resources.lora.ops.LoraOpsBackend.apply_linear_">(mstar.engine.resources.lora.ops.LoraOpsBackend method)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_loaded_precision">apply_loaded_precision() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.model.vjepa2.components.vit_encoder.html#mstar.model.vjepa2.components.vit_encoder.apply_masks">apply_masks() (in module mstar.model.vjepa2.components.vit_encoder)</a>
 </li>
       <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.apply_ortho_rope">apply_ortho_rope() (in module mstar.model.waypoint.components)</a>
@@ -1473,6 +1475,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.engine.resources.html#mstar.engine.resources.SamplerStep.apply_penalty">(mstar.engine.resources.SamplerStep attribute)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_precision">apply_precision() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.model.vjepa2.components.rope_utils.html#mstar.model.vjepa2.components.rope_utils.apply_rope_BNHD">apply_rope_BNHD() (in module mstar.model.vjepa2.components.rope_utils)</a>
 </li>
       <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.VJEPA2RopeAttention.apply_rotary_embeddings">apply_rotary_embeddings() (mstar.model.vjepa2.components.layers.VJEPA2RopeAttention method)</a>
@@ -1533,6 +1537,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.engine.resources.spec.html#mstar.engine.resources.spec.NodeResourceSpec.apply_yaml_overrides">(mstar.engine.resources.spec.NodeResourceSpec method)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_yaml_precision">apply_yaml_precision() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.StopKind.AR">AR (mstar.model.submodule_base.StopKind attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.communication.arena.html#mstar.communication.arena.ARENA_PLAN_ENV">ARENA_PLAN_ENV (in module mstar.communication.arena)</a>
@@ -1706,6 +1712,10 @@ window.runMermaid = runMermaid;</script>
       <li><a href="_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.auto_aspect_ratio">auto_aspect_ratio (mstar.model.waypoint.config.WaypointConfig attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.communication.wire.html#mstar.communication.wire.AUTO_PREFIX">AUTO_PREFIX (in module mstar.communication.wire)</a>
+</li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision.autocast">autocast (mstar.engine.precision.NodePrecision attribute)</a>
+</li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision.autocast_dtype">autocast_dtype (mstar.engine.precision.NodePrecision property)</a>
 </li>
       <li><a href="_autosummary/mstar.model.kokoro.g2p.html#mstar.model.kokoro.g2p.G2PFrontend.available">available() (mstar.model.kokoro.g2p.G2PFrontend method)</a>
 </li>
@@ -2215,6 +2225,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.WaypointDiT.cast_serving_dtypes">(mstar.model.waypoint.components.WaypointDiT method)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.CastLinear">CastLinear (class in mstar.model.vjepa2.components.layers)</a>
+</li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.StackingMethod.CAT">CAT (mstar.model.submodule_base.StackingMethod attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.engine.resources.html#mstar.engine.resources.AttentionStep.causal">causal (mstar.engine.resources.AttentionStep attribute)</a>
@@ -2839,8 +2851,12 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.conductor.request_info.html#mstar.conductor.request_info.PartitionState.completed_worker_graph_ids">completed_worker_graph_ids (mstar.conductor.request_info.PartitionState attribute)</a>
 </li>
-      <li><a href="_autosummary/mstar.engine.resources.base.html#mstar.engine.resources.base.EngineResourceInfo.compute_dtype">compute_dtype (mstar.engine.resources.base.EngineResourceInfo attribute)</a>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision.compute_dtype">compute_dtype (mstar.engine.precision.NodePrecision property)</a>
+
+      <ul>
+        <li><a href="_autosummary/mstar.engine.resources.base.html#mstar.engine.resources.base.EngineResourceInfo.compute_dtype">(mstar.engine.resources.base.EngineResourceInfo attribute)</a>
 </li>
+      </ul></li>
       <li><a href="_autosummary/mstar.model.glm52.components.indexer.html#mstar.model.glm52.components.indexer.Glm52Indexer.compute_k">compute_k() (mstar.model.glm52.components.indexer.Glm52Indexer method)</a>
 </li>
       <li><a href="_autosummary/mstar.model.glm52.components.indexer.html#mstar.model.glm52.components.indexer.Glm52Indexer.compute_query">compute_query() (mstar.model.glm52.components.indexer.Glm52Indexer method)</a>
@@ -3543,6 +3559,8 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.utils.cpus.html#mstar.utils.cpus.deployment_plan">deployment_plan() (in module mstar.utils.cpus)</a>
 </li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.deployment_precisions">deployment_precisions() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.conductor.workers.html#mstar.conductor.workers.deployment_workers">deployment_workers() (in module mstar.conductor.workers)</a>
 </li>
       <li><a href="_autosummary/mstar.conductor.workers.html#mstar.conductor.workers.DeploymentWorkers">DeploymentWorkers (class in mstar.conductor.workers)</a>
@@ -3709,8 +3727,6 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.utils.ipc_format.html#mstar.utils.ipc_format.EdgeItems.dims_flat">(mstar.utils.ipc_format.EdgeItems attribute)</a>
 </li>
       </ul></li>
-      <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.disable_autocast">disable_autocast (mstar.model.submodule_base.NodeSubmodule attribute)</a>
-</li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.disable_torch_compile">disable_torch_compile (mstar.model.submodule_base.NodeSubmodule attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.PerRequestState.disag_shared_keys">disag_shared_keys (mstar.model.submodule_base.PerRequestState attribute)</a>
@@ -4677,8 +4693,6 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
       <li><a href="_autosummary/mstar.engine.resources.base.html#mstar.engine.resources.base.MoveKind.FORGET">FORGET (mstar.engine.resources.base.MoveKind attribute)</a>
 </li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.worker.rebuild.html#mstar.worker.rebuild.Rebuilds.forget">forget() (mstar.worker.rebuild.Rebuilds method)</a>
 </li>
       <li><a href="_autosummary/mstar.engine.resources.context_parallel.html#mstar.engine.resources.context_parallel.ContextParallelWrapper.forget_plan">forget_plan() (mstar.engine.resources.context_parallel.ContextParallelWrapper method)</a>
@@ -4691,6 +4705,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.engine.resources.context_parallel.html#mstar.engine.resources.context_parallel.ZigzagWrapper.forget_plan">(mstar.engine.resources.context_parallel.ZigzagWrapper method)</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.engine.chunking.html#mstar.engine.chunking.ChunkingManagement.forget_request">forget_request() (mstar.engine.chunking.ChunkingManagement method)</a>
 </li>
       <li><a href="_autosummary/mstar.communication.tensor_store.html#mstar.communication.tensor_store.PythonTensorBookkeeping.forget_tensor">forget_tensor() (mstar.communication.tensor_store.PythonTensorBookkeeping method)</a>
@@ -4741,6 +4757,10 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.glm5_next.mhc.html#mstar.model.glm5_next.mhc.UnweightedRMSNorm.forward">(mstar.model.glm5_next.mhc.UnweightedRMSNorm method)</a>
 </li>
         <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.forward">(mstar.model.submodule_base.NodeSubmodule method)</a>
+</li>
+        <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.CastLinear.forward">(mstar.model.vjepa2.components.layers.CastLinear method)</a>
+</li>
+        <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.FP32LayerNorm.forward">(mstar.model.vjepa2.components.layers.FP32LayerNorm method)</a>
 </li>
         <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.VJEPA2Layer.forward">(mstar.model.vjepa2.components.layers.VJEPA2Layer method)</a>
 </li>
@@ -4811,7 +4831,13 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.model.waypoint.components.layers.html#mstar.model.waypoint.components.layers.fp32_matmul_highest">fp32_matmul_highest() (in module mstar.model.waypoint.components.layers)</a>
 </li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision.fp32_modules">fp32_modules (mstar.engine.precision.NodePrecision attribute)</a>
+</li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.fp32_names">fp32_names() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.engine.fp32_precision.html#mstar.engine.fp32_precision.fp32_precision_scope">fp32_precision_scope() (in module mstar.engine.fp32_precision)</a>
+</li>
+      <li><a href="_autosummary/mstar.model.vjepa2.components.layers.html#mstar.model.vjepa2.components.layers.FP32LayerNorm">FP32LayerNorm (class in mstar.model.vjepa2.components.layers)</a>
 </li>
       <li><a href="_autosummary/mstar.engine.fp32_precision.html#mstar.engine.fp32_precision.Fp32Precision">Fp32Precision (class in mstar.engine.fp32_precision)</a>
 </li>
@@ -5136,8 +5162,6 @@ window.runMermaid = runMermaid;</script>
 </li>
       </ul></li>
       <li><a href="_autosummary/mstar.model.cosmos3.components.sound_tokenizer.html#mstar.model.cosmos3.components.sound_tokenizer.Cosmos3SoundTokenizer.get_audio_num_samples">get_audio_num_samples() (mstar.model.cosmos3.components.sound_tokenizer.Cosmos3SoundTokenizer method)</a>
-</li>
-      <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.get_autocast_dtype">get_autocast_dtype() (mstar.model.submodule_base.NodeSubmodule method)</a>
 </li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.BatchedModelOutput.get_check_stop_input">get_check_stop_input() (mstar.model.submodule_base.BatchedModelOutput method)</a>
 </li>
@@ -7295,9 +7319,11 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.utils.h2d.html#mstar.utils.h2d.H2DMirror.matches">matches() (mstar.utils.h2d.H2DMirror method)</a>
 </li>
-      <li><a href="_autosummary/mstar.model.waypoint.components.layers.html#mstar.model.waypoint.components.layers.NoiseConditioner.materialize">materialize() (mstar.model.waypoint.components.layers.NoiseConditioner method)</a>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.materialize">materialize() (in module mstar.engine.precision)</a>
 
       <ul>
+        <li><a href="_autosummary/mstar.model.waypoint.components.layers.html#mstar.model.waypoint.components.layers.NoiseConditioner.materialize">(mstar.model.waypoint.components.layers.NoiseConditioner method)</a>
+</li>
         <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.NoiseConditioner.materialize">(mstar.model.waypoint.components.NoiseConditioner method)</a>
 </li>
         <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.OrthoRoPEAngles.materialize">(mstar.model.waypoint.components.OrthoRoPEAngles method)</a>
@@ -8015,7 +8041,7 @@ window.runMermaid = runMermaid;</script>
 </li>
         <li><a href="_autosummary/mstar.engine.fp32_precision.html#module-mstar.engine.fp32_precision">mstar.engine.fp32_precision</a>
 </li>
-        <li><a href="_autosummary/mstar.engine.node_dtype.html#module-mstar.engine.node_dtype">mstar.engine.node_dtype</a>
+        <li><a href="_autosummary/mstar.engine.precision.html#module-mstar.engine.precision">mstar.engine.precision</a>
 </li>
         <li><a href="_autosummary/mstar.engine.resources.html#module-mstar.engine.resources">mstar.engine.resources</a>
 </li>
@@ -8836,10 +8862,10 @@ window.runMermaid = runMermaid;</script>
 </li>
       </ul></li>
       <li>
-    mstar.engine.node_dtype
+    mstar.engine.precision
 
       <ul>
-        <li><a href="_autosummary/mstar.engine.node_dtype.html#module-mstar.engine.node_dtype">module</a>
+        <li><a href="_autosummary/mstar.engine.precision.html#module-mstar.engine.precision">module</a>
 </li>
       </ul></li>
       <li>
@@ -10908,8 +10934,6 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.node_resources">node_resources (mstar.model.submodule_base.NodeSubmodule attribute)</a>
 </li>
-      <li><a href="_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.node_scope">node_scope() (in module mstar.engine.node_dtype)</a>
-</li>
       <li><a href="_autosummary/mstar.worker.node_manager_utils.html#mstar.worker.node_manager_utils.RequestStateManager.node_to_partition">node_to_partition (mstar.worker.node_manager_utils.RequestStateManager attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.worker.rebuild.html#mstar.worker.rebuild.node_writes">node_writes() (in module mstar.worker.rebuild)</a>
@@ -10921,6 +10945,8 @@ window.runMermaid = runMermaid;</script>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeInputs">NodeInputs (class in mstar.model.submodule_base)</a>
 </li>
       <li><a href="_autosummary/mstar.graph.base.html#mstar.graph.base.NodeInputsOutputs">NodeInputsOutputs (class in mstar.graph.base)</a>
+</li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision">NodePrecision (class in mstar.engine.precision)</a>
 </li>
       <li><a href="_autosummary/mstar.engine.resources.html#mstar.engine.resources.NodeResourceSpec">NodeResourceSpec (class in mstar.engine.resources)</a>
 
@@ -11822,6 +11848,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.engine.resources.lora.html#mstar.engine.resources.lora.LoraModuleRef.param">(mstar.engine.resources.lora.LoraModuleRef attribute)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision.param_dtype">param_dtype (mstar.engine.precision.NodePrecision attribute)</a>
+</li>
       <li><a href="_autosummary/mstar.engine.resources.kv.config.html#mstar.engine.resources.kv.config.Span.params">params (mstar.engine.resources.kv.config.Span attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.api_server.openai.protocol.html#mstar.api_server.openai.protocol.ModelCard.parent">parent (mstar.api_server.openai.protocol.ModelCard attribute)</a>
@@ -12186,6 +12214,8 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.cosmos3.html#mstar.model.cosmos3.Cosmos3Config.policy_domain_name">(mstar.model.cosmos3.Cosmos3Config attribute)</a>
 </li>
       </ul></li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.policy_dtypes">policy_dtypes() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.worker.stream_buffers.html#mstar.worker.stream_buffers.StreamBufferManager.poll">poll() (mstar.worker.stream_buffers.StreamBufferManager method)</a>
 </li>
       <li><a href="_autosummary/mstar.worker.stream_buffers.html#mstar.worker.stream_buffers.StreamBufferManager.poll_for">poll_for() (mstar.worker.stream_buffers.StreamBufferManager method)</a>
@@ -12204,14 +12234,14 @@ window.runMermaid = runMermaid;</script>
       </ul></li>
       <li><a href="_autosummary/mstar.engine.accelerator_graph_backend.html#mstar.engine.accelerator_graph_backend.CapturedGraph.pool">pool() (mstar.engine.accelerator_graph_backend.CapturedGraph method)</a>
 </li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.engine.resources.kv.rolling.config.html#mstar.engine.resources.kv.rolling.config.RollingKVConfig.pool_tokens">pool_tokens (mstar.engine.resources.kv.rolling.config.RollingKVConfig attribute)</a>
 
       <ul>
         <li><a href="_autosummary/mstar.engine.resources.kv.rolling.html#mstar.engine.resources.kv.rolling.RollingKVConfig.pool_tokens">(mstar.engine.resources.kv.rolling.RollingKVConfig attribute)</a>
 </li>
       </ul></li>
-  </ul></td>
-  <td style="width: 33%; vertical-align: top;"><ul>
       <li><a href="_autosummary/mstar.utils.ipc_format.html#mstar.utils.ipc_format.OffloadDelta.pools">pools (mstar.utils.ipc_format.OffloadDelta attribute)</a>
 </li>
       <li><a href="_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.BatchedModelOutput.pop">pop() (mstar.model.submodule_base.BatchedModelOutput method)</a>
@@ -13264,6 +13294,8 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.worker.preemption.html#mstar.worker.preemption.Preemption.refuse_drops">refuse_drops() (mstar.worker.preemption.Preemption method)</a>
 </li>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.refuse_legacy_autocast_yaml">refuse_legacy_autocast_yaml() (in module mstar.engine.precision)</a>
+</li>
       <li><a href="_autosummary/mstar.engine.resources.lora.checkpoint.html#mstar.engine.resources.lora.checkpoint.refuse_non_adapter">refuse_non_adapter() (in module mstar.engine.resources.lora.checkpoint)</a>
 </li>
       <li><a href="_autosummary/mstar.conductor.lora_ops.html#mstar.conductor.lora_ops.LoraAdapterOps.refuse_request">refuse_request() (mstar.conductor.lora_ops.LoraAdapterOps method)</a>
@@ -13897,10 +13929,6 @@ window.runMermaid = runMermaid;</script>
       <li><a href="_autosummary/mstar.api_server.media_io.html#mstar.api_server.media_io.resolve_media_ref">resolve_media_ref() (in module mstar.api_server.media_io)</a>
 </li>
       <li><a href="_autosummary/mstar.model.command_a_plus.assets.html#mstar.model.command_a_plus.assets.resolve_metadata">resolve_metadata() (in module mstar.model.command_a_plus.assets)</a>
-</li>
-      <li><a href="_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.resolve_model_dtype">resolve_model_dtype() (in module mstar.engine.node_dtype)</a>
-</li>
-      <li><a href="_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.resolve_node_dtype">resolve_node_dtype() (in module mstar.engine.node_dtype)</a>
 </li>
       <li><a href="_autosummary/mstar.utils.hf_snapshot.html#mstar.utils.hf_snapshot.resolve_snapshot_dir">resolve_snapshot_dir() (in module mstar.utils.hf_snapshot)</a>
 </li>
@@ -17538,8 +17566,6 @@ window.runMermaid = runMermaid;</script>
 </li>
       <li><a href="_autosummary/mstar.api_server.auth.html#mstar.api_server.auth.warn_if_no_api_key">warn_if_no_api_key() (in module mstar.api_server.auth)</a>
 </li>
-      <li><a href="_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.warn_implicit_downcast">warn_implicit_downcast() (in module mstar.engine.node_dtype)</a>
-</li>
       <li><a href="_autosummary/mstar.model.utils.html#mstar.model.utils.warn_retired_ladder_env">warn_retired_ladder_env() (in module mstar.model.utils)</a>
 </li>
       <li><a href="_autosummary/mstar.utils.orphan.html#mstar.utils.orphan.watch_parent">watch_parent() (in module mstar.utils.orphan)</a>
@@ -17882,6 +17908,10 @@ window.runMermaid = runMermaid;</script>
         <li><a href="_autosummary/mstar.model.waypoint.components.html#mstar.model.waypoint.components.WaypointPosIds.y_pos">(mstar.model.waypoint.components.WaypointPosIds attribute)</a>
 </li>
       </ul></li>
+  </ul></td>
+  <td style="width: 33%; vertical-align: top;"><ul>
+      <li><a href="_autosummary/mstar.engine.precision.html#mstar.engine.precision.yaml_precision_blocks">yaml_precision_blocks() (in module mstar.engine.precision)</a>
+</li>
   </ul></td>
 </tr></table>
 

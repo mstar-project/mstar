@@ -254,7 +254,7 @@
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -773,6 +773,7 @@
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#step-6-write-a-config-yaml">Step 6 — Write a config YAML</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-resources-per-deployment">Tuning resources per deployment</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#routing-across-data-parallel-replicas">Routing across data-parallel replicas</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-a-node-s-precision">Tuning a node’s precision</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#preprocessing-threads">Preprocessing threads</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensor-parallelism-sharding">Tensor parallelism (sharding)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#guidance-cfg-parallelism">Guidance (CFG) parallelism</a></li>
@@ -977,7 +978,7 @@ the plan doesn’t run fails the request.
 Qwen3.5 (through <code class="docutils literal notranslate"><span class="pre">MultimodalDecoderModel</span></code>), Z-Image, Orpheus and Chatterbox are
 references.</p>
 </dd>
-<dt><code class="docutils literal notranslate"><span class="pre">get_submodule(self,</span> <span class="pre">node_name,</span> <span class="pre">device=&quot;cpu&quot;,</span> <span class="pre">tp_group=None,</span> <span class="pre">autocast_dtype=None,</span> <span class="pre">moe_parallel=None,</span> <span class="pre">cfg_group=None)</span> <span class="pre">-&gt;</span> <span class="pre">NodeSubmodule</span> <span class="pre">|</span> <span class="pre">None</span></code></dt><dd><p>Build and return the <code class="docutils literal notranslate"><span class="pre">NodeSubmodule</span></code> for <code class="docutils literal notranslate"><span class="pre">node_name</span></code>, and cache the result. Load
+<dt><code class="docutils literal notranslate"><span class="pre">get_submodule(self,</span> <span class="pre">node_name,</span> <span class="pre">device=&quot;cpu&quot;,</span> <span class="pre">tp_group=None,</span> <span class="pre">precision=NodePrecision(None),</span> <span class="pre">moe_parallel=None,</span> <span class="pre">cfg_group=None)</span> <span class="pre">-&gt;</span> <span class="pre">NodeSubmodule</span> <span class="pre">|</span> <span class="pre">None</span></code></dt><dd><p>Build and return the <code class="docutils literal notranslate"><span class="pre">NodeSubmodule</span></code> for <code class="docutils literal notranslate"><span class="pre">node_name</span></code>, and cache the result. Load
 weights here, on <code class="docutils literal notranslate"><span class="pre">device</span></code>. Return <code class="docutils literal notranslate"><span class="pre">None</span></code> for dummy mode.</p>
 <p><code class="docutils literal notranslate"><span class="pre">tp_group</span></code> is the node’s tensor-parallel communicator when the node is sharded. Pass
 it to the parallel-linear constructors. See <a class="reference internal" href="#tensor-parallelism"><span class="std std-ref">Step 6</span></a>. A node on
@@ -988,11 +989,47 @@ sequence-parallel ranks gets no communicator: its resources run the exchanges (s
 <p><code class="docutils literal notranslate"><span class="pre">moe_parallel</span></code> is the node group’s <code class="docutils literal notranslate"><span class="pre">ep_config</span></code>, parsed into a
 <code class="docutils literal notranslate"><span class="pre">MoeParallelConfig</span></code>. It is passed only to an EP-enabled node whose group sets one,
 so a model without MoE layers never receives it. See <a class="reference internal" href="#expert-parallelism-moe">Expert parallelism (MoE)</a>.</p>
-<p><code class="docutils literal notranslate"><span class="pre">autocast_dtype</span></code> is the dtype in which the node’s parameters must be allocated. If
-you build the module on the <code class="docutils literal notranslate"><span class="pre">meta</span></code> device, cast it to this dtype before calling
-<code class="docutils literal notranslate"><span class="pre">to_empty(device)</span></code>. Casting after <code class="docutils literal notranslate"><span class="pre">to_empty</span></code> allocates every parameter in float32
-first, which doubles the peak VRAM during loading.</p>
+<p><code class="docutils literal notranslate"><span class="pre">precision</span></code> is the node’s policy as the deployment resolved it: <code class="docutils literal notranslate"><span class="pre">get_node_precision</span></code>
+with the YAML’s <code class="docutils literal notranslate"><span class="pre">nodes.&lt;name&gt;.precision</span></code> over it. Allocate each parameter in its
+final dtype before the checkpoint loads, so it loads unrounded, usually by building
+the module on the <code class="docutils literal notranslate"><span class="pre">meta</span></code> device and calling <code class="docutils literal notranslate"><span class="pre">materialize(module,</span> <span class="pre">precision,</span> <span class="pre">device)</span></code>
+(from <code class="docutils literal notranslate"><span class="pre">mstar.engine.precision</span></code>) in place of <code class="docutils literal notranslate"><span class="pre">to_empty(device)</span></code>. When the
+module is only a part of the node, pass its path in the submodule as <code class="docutils literal notranslate"><span class="pre">at</span></code>
+(<code class="docutils literal notranslate"><span class="pre">at=&quot;model&quot;</span></code>), since the policy’s globs name paths in the submodule. The engine
+applies the policy to the module you return and refuses a tensor loaded narrower than
+the policy gives it, such as an fp32 island loaded in bfloat16.</p>
 <p>See <a class="reference internal" href="#step-4-implement-the-submodules">Step 4 — Implement the submodules</a>.</p>
+</dd>
+<dt><code class="docutils literal notranslate"><span class="pre">get_node_precision(self,</span> <span class="pre">node_name)</span> <span class="pre">-&gt;</span> <span class="pre">NodePrecision</span></code></dt><dd><p>How the node’s numbers are stored and computed. <code class="docutils literal notranslate"><span class="pre">NodePrecision</span></code> has three fields:</p>
+<ul class="simple">
+<li><p><code class="docutils literal notranslate"><span class="pre">param_dtype</span></code> is the dtype the node’s floating parameters and buffers are cast to:
+float32, bfloat16 or float16. <code class="docutils literal notranslate"><span class="pre">None</span></code> keeps the dtype the node was built in. An fp8
+or fp4 dtype is refused: it needs scales and a kernel that reads them, not a cast. A
+tensor already in such a format (from a pre-quantized checkpoint) is left as it is.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">fp32_modules</span></code> is a tuple of <code class="docutils literal notranslate"><span class="pre">fnmatch</span></code> globs over the node’s module, parameter
+and buffer names. Whatever they match stays fp32, a module with everything under it.
+A glob that matches nothing is a load error.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">autocast</span></code> wraps every forward, warm-up and capture in
+<code class="docutils literal notranslate"><span class="pre">torch.amp.autocast(param_dtype)</span></code>. It defaults to <code class="docutils literal notranslate"><span class="pre">False</span></code>: every op runs in its
+inputs’ dtypes, so where the model needs fp32 (a softmax, a norm, a timestep
+embedding) it says so in <code class="docutils literal notranslate"><span class="pre">fp32_modules</span></code> or with an explicit <code class="docutils literal notranslate"><span class="pre">.float()</span></code>. Keep
+<code class="docutils literal notranslate"><span class="pre">autocast=True</span></code> only for a node whose reference numerics depend on autocast’s
+implicit fp32 ops and that has not been checked without them. <code class="docutils literal notranslate"><span class="pre">autocast</span></code> may also
+name a dtype, for a node that keeps the dtypes it builds itself in
+(<code class="docutils literal notranslate"><span class="pre">param_dtype=None</span></code>) but runs under autocast. Under autocast, <code class="docutils literal notranslate"><span class="pre">rms_norm</span></code> and
+RoPE take the autocast dtype, as other ops do.</p></li>
+</ul>
+<p>The policy is known before the submodule exists, so <code class="docutils literal notranslate"><span class="pre">get_submodule</span></code> can build in
+it. The default is <code class="docutils literal notranslate"><span class="pre">NodePrecision(torch.bfloat16)</span></code>. Nodes that share a module must
+agree on its dtypes; the engine refuses to load otherwise. A deployment can tighten
+a node’s policy in YAML (see <a class="reference internal" href="#config-yaml"><span class="std std-ref">Step 6</span></a>). Orpheus runs its LLM in
+bf16 and its vocoder in fp32:</p>
+<div class="highlight-default notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">get_node_precision</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">node_name</span><span class="p">):</span>
+    <span class="k">if</span> <span class="n">node_name</span> <span class="o">==</span> <span class="s2">"LLM"</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">NodePrecision</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">NodePrecision</span><span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">)</span>   <span class="c1"># snac_decoder, as the reference</span>
+</pre></div>
+</div>
 </dd>
 </dl>
 <div class="admonition note">
@@ -1036,7 +1073,7 @@ workers prime the stream with it (Qwen3-TTS, VoxCPM2).</p>
 <p>The following methods have defaults and are optional to override:
 <code class="docutils literal notranslate"><span class="pre">text_output</span></code>, <code class="docutils literal notranslate"><span class="pre">postprocess</span></code> and <code class="docutils literal notranslate"><span class="pre">postprocess_inline</span></code> (described next),
 <code class="docutils literal notranslate"><span class="pre">get_request_resource_configs</span></code> (described below), <code class="docutils literal notranslate"><span class="pre">get_sampling_config</span></code>,
-<code class="docutils literal notranslate"><span class="pre">get_max_output_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">get_autocast_dtype</span></code>, <code class="docutils literal notranslate"><span class="pre">load_image</span></code>, <code class="docutils literal notranslate"><span class="pre">load_audio</span></code>,
+<code class="docutils literal notranslate"><span class="pre">get_max_output_tokens</span></code>, <code class="docutils literal notranslate"><span class="pre">get_node_precision</span></code>, <code class="docutils literal notranslate"><span class="pre">load_image</span></code>, <code class="docutils literal notranslate"><span class="pre">load_audio</span></code>,
 <code class="docutils literal notranslate"><span class="pre">load_video</span></code>, <code class="docutils literal notranslate"><span class="pre">load_decoded_image</span></code>, and the partition methods described at the end
 of this page. The default <code class="docutils literal notranslate"><span class="pre">load_audio</span></code> decodes an upload to mono at the class attribute
 <code class="docutils literal notranslate"><span class="pre">AUDIO_INPUT_RATE</span></code> (16 kHz) and refuses one longer than <code class="docutils literal notranslate"><span class="pre">MAX_AUDIO_SECONDS</span></code> (30
@@ -2008,15 +2045,15 @@ kernel is planned in. The engine resolves each resource’s dtype once, at load:
 <li><p>the spec’s own <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, if set;</p></li>
 <li><p>for <code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code> and <code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec</span></code> only, the <code class="docutils literal notranslate"><span class="pre">dtype</span></code> of the KV cache
 they read, because the kernel is planned against those pages;</p></li>
-<li><p>otherwise, the dtype that every local node of the resource resolved to.</p></li>
+<li><p>otherwise, the dtype that every local node of the resource computes in: its autocast
+dtype if it runs under autocast, else its <code class="docutils literal notranslate"><span class="pre">param_dtype</span></code>.</p></li>
 </ol>
-<p>If none of these gives a dtype, loading fails. This happens when the resource’s nodes run
-without autocast (<code class="docutils literal notranslate"><span class="pre">disable_autocast</span></code>, or a model whose <code class="docutils literal notranslate"><span class="pre">get_autocast_dtype</span></code> returns
-<code class="docutils literal notranslate"><span class="pre">None</span></code>), or when they run in different dtypes. The engine never falls back to the
-model-wide dtype, and never silently allocates fp32. Declare the dtype on the spec in
-those cases. For example, Waypoint’s DiT runs without autocast, so its ring declares
-<code class="docutils literal notranslate"><span class="pre">RingKVConfig(...,</span> <span class="pre">dtype=torch.bfloat16)</span></code>. Its attention, which declares nothing, then
-follows the ring.</p>
+<p>If none of these gives a dtype, loading fails. This happens when one of the resource’s
+nodes keeps its build dtypes without autocast (<code class="docutils literal notranslate"><span class="pre">param_dtype=None</span></code>, <code class="docutils literal notranslate"><span class="pre">autocast=False</span></code>),
+or when the nodes compute in different dtypes. The engine never silently allocates fp32.
+Declare the dtype on the spec in those cases. A node that keeps its build dtypes but runs
+under autocast, as GLM-5.2 does (<code class="docutils literal notranslate"><span class="pre">NodePrecision(None,</span> <span class="pre">autocast=torch.bfloat16)</span></code>), gives
+its resources the autocast dtype.</p>
 <p>A resource can also store in a different dtype from the one its nodes compute in. A node
 in fp32 whose KV declares <code class="docutils literal notranslate"><span class="pre">KVEntry(...,</span> <span class="pre">dtype=torch.bfloat16)</span></code> gets bf16 pages, and its
 attention is planned in bf16. <code class="docutils literal notranslate"><span class="pre">dtype</span></code> is a plain storage dtype (float16, bfloat16,
@@ -2562,9 +2599,8 @@ an adapter replays that twin (or runs its deltas as <code class="docutils litera
 LoRA capture when the twin was not captured. The choice reads only which adapter each
 request named, the same on every rank, and the pool checks it again at plan;
 <code class="docutils literal notranslate"><span class="pre">cg_key_info</span></code> and <code class="docutils literal notranslate"><span class="pre">declare_step</span></code> still state only the node’s own key.</p></li>
-<li><p><strong>dtype.</strong> The slot weights take the nodes’ compute dtype (the serving config’s
-<code class="docutils literal notranslate"><span class="pre">autocast_dtype</span></code>, e.g. <code class="docutils literal notranslate"><span class="pre">float16</span></code>). A node that runs outside autocast sets
-<code class="docutils literal notranslate"><span class="pre">LoraSpec.dtype</span></code> to its weights’ dtype.</p></li>
+<li><p><strong>dtype.</strong> The slot weights take the dtype their nodes compute in. A node that keeps
+its build dtypes without autocast sets <code class="docutils literal notranslate"><span class="pre">LoraSpec.dtype</span></code> to its weights’ dtype.</p></li>
 </ul>
 <p>A request takes its adapter’s slot on its first admit and holds it until it is removed.
 Slot 0 is a zero adapter (rank 0) that base-model rows and capture padding rows address,
@@ -2796,13 +2832,11 @@ shapes and before capture, on an accelerator only; prefer it to calling
 torch.compile’s default mode), so a part that needs static shapes, a mode or
 <code class="docutils literal notranslate"><span class="pre">fullgraph</span></code> still compiles in model code. Qwen3.5’s vision encoder and
 Omnilingual ASR are examples.</p>
-<p>Some submodules must run in their own parameter dtype. One example is an fp32 vocoder
-that is numerically sensitive. Such a submodule sets <code class="docutils literal notranslate"><span class="pre">disable_autocast</span> <span class="pre">=</span> <span class="pre">True</span></code>. The
-engine then does not cast its parameters to the autocast dtype, does not wrap its
-forward in autocast, and explicitly disables any enclosing autocast. These two class
-attributes replace the removed <code class="docutils literal notranslate"><span class="pre">get_stateless_flavor</span></code> method. Such a node has no
-dtype for its resources to inherit, so every resource it uses must declare one (see
-<span class="xref std std-ref">Step 2a</span>).</p>
+<p>A submodule’s dtypes are not its own attribute: the model declares them for its node
+with <code class="docutils literal notranslate"><span class="pre">get_node_precision</span></code> (see <cite>Step 2 — Implement the ``Model`</cite> class`_). A numerically
+sensitive fp32 vocoder, for example, is a node with <code class="docutils literal notranslate"><span class="pre">NodePrecision(torch.float32)</span></code>.
+With autocast off, the engine also shuts out any enclosing autocast, so the forward
+runs in exactly the dtypes it was given.</p>
 <p>The engine runs float32 matmuls as TF32 in every process
 (<code class="docutils literal notranslate"><span class="pre">torch.set_float32_matmul_precision(&quot;high&quot;)</span></code>). A node that needs full fp32, for
 example a flow solve that amplifies TF32 rounding, sets
@@ -3331,11 +3365,11 @@ so they can change until a second model draws in place.</p>
 can the same code load both a single-GPU checkpoint and a tensor-parallel shard. See
 <a class="reference internal" href="#tensor-parallelism"><span class="std std-ref">Step 6</span></a>. There are three layers:</p>
 <ol class="arabic simple">
-<li><p>In <code class="docutils literal notranslate"><span class="pre">get_submodule</span></code>, build the <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> on the <code class="docutils literal notranslate"><span class="pre">meta</span></code> device, materialize it
-with <code class="docutils literal notranslate"><span class="pre">to_empty(device=...)</span></code>, then call <code class="docutils literal notranslate"><span class="pre">load_weights(module,</span> <span class="pre">source,</span> <span class="pre">device=...)</span></code>
-from <code class="docutils literal notranslate"><span class="pre">mstar.model.loader</span></code>. This function selects the correct safetensors iterator,
-for a single file or for a sharded Hugging Face directory, and then calls
-<code class="docutils literal notranslate"><span class="pre">module.load_weights(weights)</span></code>.</p></li>
+<li><p>In <code class="docutils literal notranslate"><span class="pre">get_submodule</span></code>, build the <code class="docutils literal notranslate"><span class="pre">nn.Module</span></code> on the <code class="docutils literal notranslate"><span class="pre">meta</span></code> device, allocate it
+with <code class="docutils literal notranslate"><span class="pre">materialize(module,</span> <span class="pre">precision,</span> <span class="pre">device)</span></code>, then call
+<code class="docutils literal notranslate"><span class="pre">load_weights(module,</span> <span class="pre">source,</span> <span class="pre">device=...)</span></code> from <code class="docutils literal notranslate"><span class="pre">mstar.model.loader</span></code>. This
+function selects the correct safetensors iterator, for a single file or for a
+sharded Hugging Face directory, and then calls <code class="docutils literal notranslate"><span class="pre">module.load_weights(weights)</span></code>.</p></li>
 <li><p>Your module implements <code class="docutils literal notranslate"><span class="pre">load_weights(self,</span> <span class="pre">weights)</span></code> and delegates to
 <code class="docutils literal notranslate"><span class="pre">load_hf_weights(self,</span> <span class="pre">weights,</span> <span class="pre">stacked_params=...,</span> <span class="pre">name_remapper=...)</span></code>. That
 function streams the <code class="docutils literal notranslate"><span class="pre">(name,</span> <span class="pre">tensor)</span></code> pairs and dispatches each pair to the
@@ -3347,11 +3381,11 @@ checkpoint keys into one fused parameter, for example the Hugging Face <code cla
 rewrites or drops checkpoint keys that do not match your parameter paths.</p></li>
 </ol>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="c1"># in the Model: build on meta, materialize, hand off to the driver</span>
-<span class="k">def</span><span class="w"> </span><span class="nf">_create_llm_submodule</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">tp_group</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_create_llm_submodule</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">precision</span><span class="p">,</span> <span class="n">tp_group</span><span class="o">=</span><span class="kc">None</span><span class="p">):</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.loader</span><span class="w"> </span><span class="kn">import</span> <span class="n">load_weights</span>
     <span class="k">with</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span><span class="p">(</span><span class="s2">"meta"</span><span class="p">):</span>
         <span class="n">language_model</span> <span class="o">=</span> <span class="n">OrpheusForCausalLM</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="p">,</span> <span class="n">comm_group</span><span class="o">=</span><span class="n">tp_group</span><span class="p">)</span>
-    <span class="n">language_model</span><span class="o">.</span><span class="n">to_empty</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
+    <span class="n">language_model</span> <span class="o">=</span> <span class="n">materialize</span><span class="p">(</span><span class="n">language_model</span><span class="p">,</span> <span class="n">precision</span><span class="p">,</span> <span class="n">device</span><span class="p">,</span> <span class="n">at</span><span class="o">=</span><span class="s2">"model"</span><span class="p">)</span>
     <span class="n">load_weights</span><span class="p">(</span><span class="n">language_model</span><span class="p">,</span> <span class="n">local_dir</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>  <span class="c1"># → module.load_weights(...)</span>
     <span class="o">...</span>
 
@@ -3634,11 +3668,11 @@ buffers that the captured region reads. The runner owns these buffers. Before ea
 replay, it copies your real tensors into them by name. <code class="docutils literal notranslate"><span class="pre">shape</span></code> provides <code class="docutils literal notranslate"><span class="pre">bs</span></code>,
 <code class="docutils literal notranslate"><span class="pre">seq_lens</span></code> and <code class="docutils literal notranslate"><span class="pre">total_tokens</span></code> for the bucket being built. Allocate each buffer in the
 dtype of the tensor you pass for it, which for a hidden state is usually
-<code class="docutils literal notranslate"><span class="pre">autocast_dtype</span></code>. The copy before replay casts a value into a wider dtype of its kind
-(int32 token ids into an int64 buffer, a bf16 table into an fp32 one). A value the
-buffer may round (a narrower dtype, such as an fp32 hidden state into a bf16 buffer, or
-an integer into a floating-point or complex buffer) is refused with a <code class="docutils literal notranslate"><span class="pre">ValueError</span></code>
-naming the buffer.</p></li>
+<code class="docutils literal notranslate"><span class="pre">autocast_dtype</span></code> (the node’s param dtype, float32 for a node that keeps its build
+dtype). The copy before replay casts a value into a wider dtype of its kind (int32 token
+ids into an int64 buffer, a bf16 table into an fp32 one). A value the buffer may round (a
+narrower dtype, such as an fp32 hidden state into a bf16 buffer, or an integer into a
+floating-point or complex buffer) is refused with a <code class="docutils literal notranslate"><span class="pre">ValueError</span></code> naming the buffer.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">forward_kwargs</span></code> holds static keyword arguments that are passed to <code class="docutils literal notranslate"><span class="pre">capture_fn</span></code> on
 every call, for example a layer count or an <code class="docutils literal notranslate"><span class="pre">is_causal</span></code> flag.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">required</span></code> refuses to start the worker when any of the region’s shapes is left out of
@@ -4322,6 +4356,24 @@ request’s lease, pages and index entries at dispatch, an item’s end inside a
 them, and exists only where a walk keying the cache runs and <code class="docutils literal notranslate"><span class="pre">opening_prefix_caches</span></code>
 says the workers open it.</p>
 </section>
+<section id="tuning-a-node-s-precision">
+<h3>Tuning a node’s precision<a class="headerlink" href="#tuning-a-node-s-precision" title="Link to this heading">#</a></h3>
+<p>A <code class="docutils literal notranslate"><span class="pre">nodes:</span></code> block, keyed by node name, overrides the model’s <code class="docutils literal notranslate"><span class="pre">get_node_precision</span></code> for
+one deployment:</p>
+<div class="highlight-yaml notranslate"><div class="highlight"><pre><span></span><span class="nt">nodes</span><span class="p">:</span>
+<span class="w">  </span><span class="nt">LLM</span><span class="p">:</span>
+<span class="w">    </span><span class="nt">precision</span><span class="p">:</span>
+<span class="w">      </span><span class="nt">param_dtype</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">float32</span><span class="w">          </span><span class="c1"># or bfloat16 / float16</span>
+<span class="w">      </span><span class="nt">fp32_modules</span><span class="p">:</span><span class="w"> </span><span class="p p-Indicator">[</span><span class="s">"*.norm"</span><span class="p p-Indicator">]</span><span class="w">       </span><span class="c1"># added to the model's islands</span>
+<span class="w">      </span><span class="nt">autocast</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">false</span>
+</pre></div>
+</div>
+<p>A deployment may tighten a policy but not loosen it: it may turn autocast off but never
+on, add fp32 modules but not drop the model’s, and change <code class="docutils literal notranslate"><span class="pre">param_dtype</span></code> only on a node
+that has one (<code class="docutils literal notranslate"><span class="pre">None</span></code> pins the dtype the node is built in). A node the deployment does
+not place, or an unknown key, is a load error. The model-wide <code class="docutils literal notranslate"><span class="pre">autocast_dtype:</span></code> key is
+no longer read; it raises an error naming this block.</p>
+</section>
 <section id="preprocessing-threads">
 <h3>Preprocessing threads<a class="headerlink" href="#preprocessing-threads" title="Link to this heading">#</a></h3>
 <p>The API server runs <code class="docutils literal notranslate"><span class="pre">load_image</span></code> / <code class="docutils literal notranslate"><span class="pre">process_prompt</span></code> and output encoding with torch’s
@@ -4548,10 +4600,10 @@ each against a reference output, and writes the winners with where they were mea
 Llama 3.2 3B LLM emits audio tokens, and a SNAC decoder converts them into 24 kHz PCM.</p>
 <p>The two nodes have different needs. The LLM declares a paged array and a sampler, shown under
 <a class="reference internal" href="#resource-specs">Resource specs</a>. No declaration names <code class="docutils literal notranslate"><span class="pre">snac_decoder</span></code>, so that node receives no state. The
-SNAC decoder instead declares how it must be run, using two class attributes on the submodule:</p>
+SNAC decoder runs in fp32 (its policy, shown under <code class="docutils literal notranslate"><span class="pre">get_node_precision</span></code> above) and without
+compilation, a class attribute on the submodule:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">class</span><span class="w"> </span><span class="nc">SNACDecoderSubmodule</span><span class="p">(</span><span class="n">NodeSubmodule</span><span class="p">):</span>
-    <span class="n">disable_torch_compile</span> <span class="o">=</span> <span class="kc">True</span>   <span class="c1"># runs in fp32, without compilation</span>
-    <span class="n">disable_autocast</span> <span class="o">=</span> <span class="kc">True</span>
+    <span class="n">disable_torch_compile</span> <span class="o">=</span> <span class="kc">True</span>
 </pre></div>
 </div>
 <p>There are three graph walks: <code class="docutils literal notranslate"><span class="pre">prefill</span></code> and a <code class="docutils literal notranslate"><span class="pre">decode</span></code> <code class="docutils literal notranslate"><span class="pre">Loop</span></code> on the LLM, plus a
@@ -5381,6 +5433,7 @@ for a full omni-modal model.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#step-6-write-a-config-yaml">Step 6 — Write a config YAML</a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-resources-per-deployment">Tuning resources per deployment</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#routing-across-data-parallel-replicas">Routing across data-parallel replicas</a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tuning-a-node-s-precision">Tuning a node’s precision</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#preprocessing-threads">Preprocessing threads</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#tensor-parallelism-sharding">Tensor parallelism (sharding)</a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#guidance-cfg-parallelism">Guidance (CFG) parallelism</a></li>

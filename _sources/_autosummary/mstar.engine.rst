@@ -42,7 +42,7 @@
    chunking
    engine
    fp32_precision
-   node_dtype
+   precision
    resources
    state
    windowing

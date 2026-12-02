@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../../_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -1115,10 +1115,10 @@ window.runMermaid = runMermaid;</script>
     <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span>
     <span class="n">joint_comm_group</span><span class="p">:</span> <span class="n">JointGroups</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">transfer_engine_info</span><span class="p">:</span> <span class="s2">"TransferEngineInfo | None"</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="c1"># the dtype this resource's local nodes were cast to and run in; None when they</span>
-    <span class="c1"># disagree or one keeps its own (``disable_autocast``)</span>
+    <span class="c1"># the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:</span>
+    <span class="c1"># autocast's, else the params'), on every worker; None when they disagree or one has none</span>
     <span class="n">compute_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="c1"># each local node's resolved dtype, to name them when there is no common one</span>
+    <span class="c1"># each of its nodes' resolved dtype, to name them when there is no common one</span>
     <span class="n">node_dtypes</span><span class="p">:</span> <span class="s2">"Mapping[str, torch.dtype | None]"</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="nb">dict</span><span class="p">)</span>
     <span class="c1"># Whether this logical resource has consumers in another worker instance.</span>
     <span class="n">needs_remote_transfer</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
@@ -1167,7 +1167,7 @@ window.runMermaid = runMermaid;</script>
         <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="nb">set</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">node_dtypes</span><span class="o">.</span><span class="n">values</span><span class="p">()))</span> <span class="o">&gt;</span> <span class="mi">1</span><span class="p">:</span>
             <span class="n">reason</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"its nodes run in different dtypes </span><span class="si">{</span><span class="n">dtypes</span><span class="si">}</span><span class="s2">"</span>
         <span class="k">else</span><span class="p">:</span>
-            <span class="n">reason</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"its nodes </span><span class="si">{</span><span class="n">dtypes</span><span class="si">}</span><span class="s2"> run without a dtype (autocast off)"</span>
+            <span class="n">reason</span> <span class="o">=</span> <span class="sa">f</span><span class="s2">"its nodes </span><span class="si">{</span><span class="n">dtypes</span><span class="si">}</span><span class="s2"> keep their build dtypes without autocast"</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
             <span class="sa">f</span><span class="s2">"resource </span><span class="si">{</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> declares no dtype and </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s2">; set "</span>
             <span class="s2">"`dtype` on its config, or `resources.&lt;key&gt;.dtype` in YAML"</span>

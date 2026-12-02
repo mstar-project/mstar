@@ -7,7 +7,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
-    <title>mstar.engine.node_dtype &#8212; M* v0.3.0 Documentation</title>
+    <title>mstar.engine.precision &#8212; M* v0.3.0 Documentation</title>
   
   
   
@@ -403,7 +403,7 @@ mermaid.initialize(
 
 window.addEventListener("load", load);
 window.runMermaid = runMermaid;</script>
-    <script>DOCUMENTATION_OPTIONS.pagename = '_modules/mstar/engine/node_dtype';</script>
+    <script>DOCUMENTATION_OPTIONS.pagename = '_modules/mstar/engine/precision';</script>
     <script>DOCUMENTATION_OPTIONS.search_as_you_type = false;</script>
     <link rel="index" title="Index" href="../../../genindex.html" />
     <link rel="search" title="Search" href="../../../search.html" />
@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -947,7 +947,7 @@ window.runMermaid = runMermaid;</script>
       
       
       
-      <li><a href="https://github.com/mstar-project/mstar/issues/new?title=Issue%20on%20page%20%2F_modules/mstar/engine/node_dtype.html&body=Your%20issue%20content%20here." target="_blank"
+      <li><a href="https://github.com/mstar-project/mstar/issues/new?title=Issue%20on%20page%20%2F_modules/mstar/engine/precision.html&body=Your%20issue%20content%20here." target="_blank"
    class="btn btn-sm btn-source-issues-button dropdown-item"
    title="Open an issue"
    data-bs-placement="left" data-bs-toggle="tooltip"
@@ -1024,101 +1024,292 @@ window.runMermaid = runMermaid;</script>
 <div id="searchbox"></div>
                 <article class="bd-article">
                   
-  <h1>Source code for mstar.engine.node_dtype</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""Which dtype each node runs in, resolved once at load.</span>
+  <h1>Source code for mstar.engine.precision</h1><div class="highlight"><pre>
+<span></span><span class="sd">"""Each node's precision policy, declared by the model and fixed at load.</span>
 
-<span class="sd">A node's dtype is its param dtype and its autocast dtype both: the engine</span>
-<span class="sd">manager casts the node to it, and every forward, warm-up and capture runs</span>
-<span class="sd">under autocast in it. ``None`` is a node that keeps the dtype it was built in</span>
-<span class="sd">and runs without autocast (``NodeSubmodule.disable_autocast``).</span>
+<span class="sd">``NodePrecision`` says how a node's numbers are stored and computed: the dtype</span>
+<span class="sd">its params are cast to, which of its modules stay fp32, and whether its forward</span>
+<span class="sd">runs under autocast. The engine applies it at load and in every forward,</span>
+<span class="sd">warm-up and capture; there is no model-wide dtype.</span>
 <span class="sd">"""</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">contextvars</span>
-<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">contextlib</span><span class="w"> </span><span class="kn">import</span> <span class="n">contextmanager</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Iterator</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">__future__</span><span class="w"> </span><span class="kn">import</span> <span class="n">annotations</span>
+
+<span class="kn">import</span><span class="w"> </span><span class="nn">fnmatch</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">collections.abc</span><span class="w"> </span><span class="kn">import</span> <span class="n">Collection</span><span class="p">,</span> <span class="n">Mapping</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">replace</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Any</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
+<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.spec</span><span class="w"> </span><span class="kn">import</span> <span class="n">parse_yaml_dtype</span><span class="p">,</span> <span class="n">require_unscaled_dtype</span>
+
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">Model</span>
-    <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.model.submodule_base</span><span class="w"> </span><span class="kn">import</span> <span class="n">NodeSubmodule</span>
-
-<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
 
 
-<div class="viewcode-block" id="resolve_model_dtype">
-<a class="viewcode-back" href="../../../_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.resolve_model_dtype">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">resolve_model_dtype</span><span class="p">(</span><span class="n">model</span><span class="p">:</span> <span class="s2">"Model"</span><span class="p">,</span> <span class="n">model_config</span><span class="p">:</span> <span class="nb">dict</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""The model-wide dtype: YAML ``autocast_dtype`` over ``get_autocast_dtype``.</span>
+<div class="viewcode-block" id="NodePrecision">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.NodePrecision">[docs]</a>
+<span class="nd">@dataclass</span><span class="p">(</span><span class="n">frozen</span><span class="o">=</span><span class="kc">True</span><span class="p">)</span>
+<span class="k">class</span><span class="w"> </span><span class="nc">NodePrecision</span><span class="p">:</span>
+    <span class="c1"># None keeps the dtype the node was built in</span>
+    <span class="n">param_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span>
+    <span class="c1"># fnmatch globs on the node's module, param or buffer names; a matched</span>
+    <span class="c1"># module stays fp32 with everything under it</span>
+    <span class="n">fp32_modules</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">]</span> <span class="o">=</span> <span class="p">()</span>
+    <span class="c1"># wrap the forward in torch.amp.autocast(param_dtype), or in the dtype given</span>
+    <span class="c1"># (a node that keeps its build dtypes but autocasts); off, every op runs in</span>
+    <span class="c1"># its inputs' dtypes and any fp32 the model needs is explicit</span>
+    <span class="n">autocast</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="kc">False</span>
 
-<span class="sd">    A model returning ``None`` pinned its numerics, so YAML may only agree.</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">__post_init__</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">fp32_modules</span><span class="p">,</span> <span class="nb">str</span><span class="p">):</span>
+            <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"fp32_modules is a tuple of globs, not the string </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">fp32_modules</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
+        <span class="nb">object</span><span class="o">.</span><span class="fm">__setattr__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="s2">"fp32_modules"</span><span class="p">,</span> <span class="nb">tuple</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">fp32_modules</span><span class="p">))</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">autocast</span> <span class="ow">is</span> <span class="kc">True</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">param_dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="s2">"autocast needs a param_dtype, or a dtype of its own, to autocast in"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">autocast</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">):</span>
+            <span class="n">require_unscaled_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">autocast</span><span class="p">,</span> <span class="s2">"autocast"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">param_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">require_unscaled_dtype</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">param_dtype</span><span class="p">,</span> <span class="s2">"param_dtype"</span><span class="p">)</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">autocast_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""What the forward's autocast scope runs in; None runs it without one."""</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">autocast</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">):</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">autocast</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">param_dtype</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">autocast</span> <span class="k">else</span> <span class="kc">None</span>
+
+    <span class="nd">@property</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">compute_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The dtype the node computes in: its autocast dtype, else its param</span>
+<span class="sd">        dtype; None for a node that keeps its build dtypes without autocast."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">autocast_dtype</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">param_dtype</span></div>
+
+
+
+<div class="viewcode-block" id="fp32_names">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.fp32_names">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">fp32_names</span><span class="p">(</span><span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">globs</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="n">at</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Names of the modules, params and buffers ``globs`` match. A glob that</span>
+<span class="sd">    matches nothing is an error: it would otherwise be a silently ineffective</span>
+<span class="sd">    setting. With ``at``, ``module`` is the part of a node at that path: names are</span>
+<span class="sd">    matched under it, and a glob that matches another part is no error here."""</span>
+    <span class="n">names</span> <span class="o">=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_modules</span><span class="p">()</span> <span class="k">if</span> <span class="n">name</span><span class="p">]</span>
+    <span class="n">names</span> <span class="o">+=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_parameters</span><span class="p">()]</span>
+    <span class="n">names</span> <span class="o">+=</span> <span class="p">[</span><span class="n">name</span> <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">_</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_buffers</span><span class="p">()]</span>
+    <span class="k">if</span> <span class="n">at</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="n">names</span> <span class="o">=</span> <span class="p">[</span><span class="n">at</span><span class="p">]</span> <span class="o">+</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">at</span><span class="si">}</span><span class="s2">.</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">"</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">names</span><span class="p">]</span>
+    <span class="n">matched</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
+    <span class="k">for</span> <span class="n">glob</span> <span class="ow">in</span> <span class="n">globs</span><span class="p">:</span>
+        <span class="n">hits</span> <span class="o">=</span> <span class="n">fnmatch</span><span class="o">.</span><span class="n">filter</span><span class="p">(</span><span class="n">names</span><span class="p">,</span> <span class="n">glob</span><span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">hits</span> <span class="ow">and</span> <span class="n">at</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"fp32_modules glob </span><span class="si">{</span><span class="n">glob</span><span class="si">!r}</span><span class="s2"> matches no module, param or buffer of "</span>
+                <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">module</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">"</span>
+            <span class="p">)</span>
+        <span class="n">matched</span><span class="o">.</span><span class="n">update</span><span class="p">(</span><span class="n">hits</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">matched</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_target_dtypes</span><span class="p">(</span><span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">,</span> <span class="n">at</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">):</span>
+<span class="w">    </span><span class="sd">"""Each floating param and buffer with its owner, its name in the owner,</span>
+<span class="sd">    its full name, and the dtype ``precision`` gives it (None: keep it).</span>
+
+<span class="sd">    A tensor already in a quantized dtype (fp8, fp4: below 16 bits) is left out:</span>
+<span class="sd">    a quant pass or a pre-quantized checkpoint put it there with its scales, and</span>
+<span class="sd">    a cast would undo it."""</span>
+    <span class="n">islands</span> <span class="o">=</span> <span class="n">fp32_names</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">precision</span><span class="o">.</span><span class="n">fp32_modules</span><span class="p">,</span> <span class="n">at</span><span class="p">)</span>
+
+    <span class="k">def</span><span class="w"> </span><span class="nf">pinned</span><span class="p">(</span><span class="n">name</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="k">return</span> <span class="nb">any</span><span class="p">(</span><span class="n">name</span> <span class="o">==</span> <span class="n">top</span> <span class="ow">or</span> <span class="n">name</span><span class="o">.</span><span class="n">startswith</span><span class="p">(</span><span class="n">top</span> <span class="o">+</span> <span class="s2">"."</span><span class="p">)</span> <span class="k">for</span> <span class="n">top</span> <span class="ow">in</span> <span class="n">islands</span><span class="p">)</span>
+
+    <span class="k">for</span> <span class="n">prefix</span><span class="p">,</span> <span class="n">child</span> <span class="ow">in</span> <span class="n">module</span><span class="o">.</span><span class="n">named_modules</span><span class="p">():</span>
+        <span class="k">for</span> <span class="n">kind</span> <span class="ow">in</span> <span class="p">(</span><span class="n">child</span><span class="o">.</span><span class="n">_parameters</span><span class="p">,</span> <span class="n">child</span><span class="o">.</span><span class="n">_buffers</span><span class="p">):</span>
+            <span class="k">for</span> <span class="n">local</span><span class="p">,</span> <span class="n">tensor</span> <span class="ow">in</span> <span class="n">kind</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+                <span class="k">if</span> <span class="n">tensor</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="n">tensor</span><span class="o">.</span><span class="n">is_floating_point</span><span class="p">()</span> <span class="ow">or</span> <span class="n">tensor</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">itemsize</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="p">:</span>
+                    <span class="k">continue</span>
+                <span class="n">full</span> <span class="o">=</span> <span class="s2">"."</span><span class="o">.</span><span class="n">join</span><span class="p">(</span><span class="n">part</span> <span class="k">for</span> <span class="n">part</span> <span class="ow">in</span> <span class="p">(</span><span class="n">at</span><span class="p">,</span> <span class="n">prefix</span><span class="p">,</span> <span class="n">local</span><span class="p">)</span> <span class="k">if</span> <span class="n">part</span><span class="p">)</span>
+                <span class="k">yield</span> <span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">full</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span> <span class="k">if</span> <span class="n">pinned</span><span class="p">(</span><span class="n">full</span><span class="p">)</span> <span class="k">else</span> <span class="n">precision</span><span class="o">.</span><span class="n">param_dtype</span>
+
+
+<div class="viewcode-block" id="apply_precision">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_precision">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">apply_precision</span><span class="p">(</span><span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">,</span> <span class="n">at</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Cast ``module``'s floating params and buffers to ``precision``, in place.</span>
+
+<span class="sd">    Call it before the weights load, or use `materialize` on a meta module, so</span>
+<span class="sd">    each param is allocated in its final dtype. ``at`` is as in `materialize`. A</span>
+<span class="sd">    param keeps its identity (``.data`` is swapped), so attributes a loader hung</span>
+<span class="sd">    on it survive, and a module's own ``_apply`` is not consulted.</span>
 <span class="sd">    """</span>
-    <span class="n">model_dtype</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">get_autocast_dtype</span><span class="p">()</span>
-    <span class="k">if</span> <span class="s2">"autocast_dtype"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">model_config</span><span class="p">:</span>
-        <span class="k">return</span> <span class="n">model_dtype</span>
-    <span class="n">yaml_dtype</span> <span class="o">=</span> <span class="n">model_config</span><span class="p">[</span><span class="s2">"autocast_dtype"</span><span class="p">]</span>
-    <span class="k">if</span> <span class="n">model_dtype</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">yaml_dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="k">for</span> <span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">dtype</span> <span class="ow">in</span> <span class="nb">list</span><span class="p">(</span><span class="n">_target_dtypes</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">precision</span><span class="p">,</span> <span class="n">at</span><span class="p">)):</span>
+        <span class="n">_cast</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">module</span></div>
+
+
+
+<div class="viewcode-block" id="materialize">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.materialize">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">materialize</span><span class="p">(</span>
+    <span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">,</span> <span class="n">device</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">device</span> <span class="o">|</span> <span class="nb">str</span><span class="p">,</span> <span class="n">at</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Allocate ``module``, built on the meta device, on ``device`` in the dtypes</span>
+<span class="sd">    ``precision`` gives it, so the checkpoint loads into each param in its final</span>
+<span class="sd">    dtype. ``at`` is ``module``'s path in the node when it is only a part of it,</span>
+<span class="sd">    since the policy's globs name paths in the node."""</span>
+    <span class="k">return</span> <span class="n">apply_precision</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">precision</span><span class="p">,</span> <span class="n">at</span><span class="p">)</span><span class="o">.</span><span class="n">to_empty</span><span class="p">(</span><span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="apply_loaded_precision">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_loaded_precision">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">apply_loaded_precision</span><span class="p">(</span><span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""`apply_precision` on a node whose weights have loaded. It only narrows."""</span>
+    <span class="n">targets</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">_target_dtypes</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">precision</span><span class="p">))</span>
+    <span class="n">widened</span> <span class="o">=</span> <span class="p">[</span>
+        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">full</span><span class="si">}</span><span class="s2"> (</span><span class="si">{</span><span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, policy </span><span class="si">{</span><span class="n">dtype</span><span class="si">}</span><span class="s2">)"</span>
+        <span class="k">for</span> <span class="n">_</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">full</span><span class="p">,</span> <span class="n">dtype</span> <span class="ow">in</span> <span class="n">targets</span>
+        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]</span><span class="o">.</span><span class="n">dtype</span> <span class="o">!=</span> <span class="n">dtype</span> <span class="ow">and</span> <span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]</span><span class="o">.</span><span class="n">dtype</span><span class="o">.</span><span class="n">itemsize</span> <span class="o">&lt;=</span> <span class="n">dtype</span><span class="o">.</span><span class="n">itemsize</span>
+    <span class="p">]</span>
+    <span class="k">if</span> <span class="n">widened</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">model</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2"> runs without autocast (get_autocast_dtype "</span>
-            <span class="sa">f</span><span class="s2">"is None), so YAML autocast_dtype=</span><span class="si">{</span><span class="n">yaml_dtype</span><span class="si">!r}</span><span class="s2"> cannot turn it on; "</span>
-            <span class="s2">"drop the key or set it to null"</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">module</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2"> loaded tensors narrower than its precision gives them, and widening "</span>
+            <span class="sa">f</span><span class="s2">"them would keep their rounded values: </span><span class="si">{</span><span class="n">widened</span><span class="p">[:</span><span class="mi">5</span><span class="p">]</span><span class="si">}{</span><span class="s1">' ...'</span><span class="w"> </span><span class="k">if</span><span class="w"> </span><span class="nb">len</span><span class="p">(</span><span class="n">widened</span><span class="p">)</span><span class="w"> </span><span class="o">&gt;</span><span class="w"> </span><span class="mi">5</span><span class="w"> </span><span class="k">else</span><span class="w"> </span><span class="s1">''</span><span class="si">}</span><span class="s2">. "</span>
+            <span class="s2">"The model has to allocate them in that dtype before the weights load (`materialize`), "</span>
+            <span class="s2">"or the deployment's `nodes.&lt;name&gt;.precision` block must not widen them"</span>
         <span class="p">)</span>
-    <span class="k">return</span> <span class="n">yaml_dtype</span></div>
+    <span class="k">for</span> <span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">_</span><span class="p">,</span> <span class="n">dtype</span> <span class="ow">in</span> <span class="n">targets</span><span class="p">:</span>
+        <span class="n">_cast</span><span class="p">(</span><span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">module</span></div>
 
 
 
-<div class="viewcode-block" id="resolve_node_dtype">
-<a class="viewcode-back" href="../../../_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.resolve_node_dtype">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">resolve_node_dtype</span><span class="p">(</span>
-    <span class="n">submodule</span><span class="p">:</span> <span class="s2">"NodeSubmodule"</span><span class="p">,</span> <span class="n">model_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""One node's dtype: ``None`` if it opted out, else its own override, else the model's."""</span>
-    <span class="k">if</span> <span class="n">submodule</span><span class="o">.</span><span class="n">disable_autocast</span><span class="p">:</span>
-        <span class="k">return</span> <span class="kc">None</span>
-    <span class="k">return</span> <span class="n">submodule</span><span class="o">.</span><span class="n">get_autocast_dtype</span><span class="p">()</span> <span class="ow">or</span> <span class="n">model_dtype</span></div>
-
-
-
-<span class="n">_current_node</span><span class="p">:</span> <span class="n">contextvars</span><span class="o">.</span><span class="n">ContextVar</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">]]</span> <span class="o">=</span> <span class="p">(</span>
-    <span class="n">contextvars</span><span class="o">.</span><span class="n">ContextVar</span><span class="p">(</span><span class="s2">"mstar_current_node"</span><span class="p">,</span> <span class="n">default</span><span class="o">=</span><span class="p">(</span><span class="kc">None</span><span class="p">,</span> <span class="kc">None</span><span class="p">))</span>
-<span class="p">)</span>
-<span class="n">_warned</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
-
-
-<div class="viewcode-block" id="node_scope">
-<a class="viewcode-back" href="../../../_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.node_scope">[docs]</a>
-<span class="nd">@contextmanager</span>
-<span class="k">def</span><span class="w"> </span><span class="nf">node_scope</span><span class="p">(</span><span class="n">node_name</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">Iterator</span><span class="p">[</span><span class="kc">None</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""Name the node whose forward runs inside, and its resolved dtype, for</span>
-<span class="sd">    ``warn_implicit_downcast``."""</span>
-    <span class="n">token</span> <span class="o">=</span> <span class="n">_current_node</span><span class="o">.</span><span class="n">set</span><span class="p">((</span><span class="n">node_name</span><span class="p">,</span> <span class="n">dtype</span><span class="p">))</span>
-    <span class="k">try</span><span class="p">:</span>
-        <span class="k">yield</span>
-    <span class="k">finally</span><span class="p">:</span>
-        <span class="n">_current_node</span><span class="o">.</span><span class="n">reset</span><span class="p">(</span><span class="n">token</span><span class="p">)</span></div>
-
-
-
-<div class="viewcode-block" id="warn_implicit_downcast">
-<a class="viewcode-back" href="../../../_autosummary/mstar.engine.node_dtype.html#mstar.engine.node_dtype.warn_implicit_downcast">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">warn_implicit_downcast</span><span class="p">(</span><span class="n">op</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">src</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">dst</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""Warn once per node and op that ``op`` ran a node's ``src`` input in ``dst``</span>
-<span class="sd">    rather than the node's dtype. Silent while dynamo traces, which would</span>
-<span class="sd">    graph-break on it; an eager or custom-op caller still reports.</span>
-
-<span class="sd">    A custom op inside a compiled forward sees no autocast, so a node that</span>
-<span class="sd">    autocasts in ``dst`` lands here too; that is the dtype it asked for."""</span>
-    <span class="k">if</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">_cast</span><span class="p">(</span><span class="n">child</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">kind</span><span class="p">:</span> <span class="nb">dict</span><span class="p">,</span> <span class="n">local</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+    <span class="n">tensor</span> <span class="o">=</span> <span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]</span>
+    <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">tensor</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">dtype</span><span class="p">:</span>
         <span class="k">return</span>
-    <span class="n">node</span><span class="p">,</span> <span class="n">node_dtype</span> <span class="o">=</span> <span class="n">_current_node</span><span class="o">.</span><span class="n">get</span><span class="p">()</span>
-    <span class="k">if</span> <span class="n">node_dtype</span> <span class="o">==</span> <span class="n">dst</span> <span class="ow">or</span> <span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="n">op</span><span class="p">)</span> <span class="ow">in</span> <span class="n">_warned</span><span class="p">:</span>
-        <span class="k">return</span>
-    <span class="n">_warned</span><span class="o">.</span><span class="n">add</span><span class="p">((</span><span class="n">node</span><span class="p">,</span> <span class="n">op</span><span class="p">))</span>
-    <span class="n">reason</span> <span class="o">=</span> <span class="s2">"the node has autocast off"</span> <span class="k">if</span> <span class="n">node_dtype</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="sa">f</span><span class="s2">"the node runs in </span><span class="si">{</span><span class="n">node_dtype</span><span class="si">}</span><span class="s2">"</span>
-    <span class="n">logger</span><span class="o">.</span><span class="n">warning</span><span class="p">(</span>
-        <span class="s2">"</span><span class="si">%s</span><span class="s2"> runs node </span><span class="si">%s</span><span class="s2">'s </span><span class="si">%s</span><span class="s2"> input in </span><span class="si">%s</span><span class="s2">: </span><span class="si">%s</span><span class="s2">, and the kernel takes no </span><span class="si">%s</span><span class="s2">"</span><span class="p">,</span>
-        <span class="n">op</span><span class="p">,</span> <span class="n">node</span> <span class="ow">or</span> <span class="s2">"&lt;unknown&gt;"</span><span class="p">,</span> <span class="n">src</span><span class="p">,</span> <span class="n">dst</span><span class="p">,</span> <span class="n">reason</span><span class="p">,</span> <span class="n">src</span><span class="p">,</span>
-    <span class="p">)</span></div>
+    <span class="k">if</span> <span class="n">kind</span> <span class="ow">is</span> <span class="n">child</span><span class="o">.</span><span class="n">_parameters</span><span class="p">:</span>
+        <span class="n">tensor</span><span class="o">.</span><span class="n">data</span> <span class="o">=</span> <span class="n">tensor</span><span class="o">.</span><span class="n">data</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]</span> <span class="o">=</span> <span class="n">tensor</span><span class="o">.</span><span class="n">to</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="policy_dtypes">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.policy_dtypes">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">policy_dtypes</span><span class="p">(</span>
+    <span class="n">module</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="o">...</span><span class="p">],</span> <span class="nb">str</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""Each floating param and buffer of ``module`` that ``precision`` casts, as</span>
+<span class="sd">    a key for the tensor, its full name and its dtype. A param is keyed by its</span>
+<span class="sd">    identity, which a cast keeps, and a buffer by its owner and its name there,</span>
+<span class="sd">    so a tensor gives the same key under every name and in every node."""</span>
+    <span class="k">return</span> <span class="p">[</span>
+        <span class="p">((</span><span class="nb">id</span><span class="p">(</span><span class="n">kind</span><span class="p">[</span><span class="n">local</span><span class="p">]),)</span> <span class="k">if</span> <span class="n">kind</span> <span class="ow">is</span> <span class="n">child</span><span class="o">.</span><span class="n">_parameters</span> <span class="k">else</span> <span class="p">(</span><span class="nb">id</span><span class="p">(</span><span class="n">child</span><span class="p">),</span> <span class="n">local</span><span class="p">),</span> <span class="n">full</span><span class="p">,</span> <span class="n">dtype</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">child</span><span class="p">,</span> <span class="n">kind</span><span class="p">,</span> <span class="n">local</span><span class="p">,</span> <span class="n">full</span><span class="p">,</span> <span class="n">dtype</span> <span class="ow">in</span> <span class="n">_target_dtypes</span><span class="p">(</span><span class="n">module</span><span class="p">,</span> <span class="n">precision</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
+    <span class="p">]</span></div>
+
+
+
+<div class="viewcode-block" id="refuse_legacy_autocast_yaml">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.refuse_legacy_autocast_yaml">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">refuse_legacy_autocast_yaml</span><span class="p">(</span><span class="n">model_config</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">])</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""The model-wide ``autocast_dtype`` key is gone; say what replaced it."""</span>
+    <span class="k">if</span> <span class="s2">"autocast_dtype"</span> <span class="ow">in</span> <span class="n">model_config</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="s2">"top-level `autocast_dtype:` in the serving config is no longer read; "</span>
+            <span class="s2">"set a node's precision instead, e.g.</span><span class="se">\n</span><span class="s2">"</span>
+            <span class="s2">"nodes:</span><span class="se">\n</span><span class="s2">  LLM:</span><span class="se">\n</span><span class="s2">    precision:</span><span class="se">\n</span><span class="s2">      param_dtype: float32"</span>
+        <span class="p">)</span></div>
+
+
+
+<span class="n">_YAML_KEYS</span> <span class="o">=</span> <span class="p">{</span><span class="s2">"param_dtype"</span><span class="p">,</span> <span class="s2">"fp32_modules"</span><span class="p">,</span> <span class="s2">"autocast"</span><span class="p">}</span>
+
+
+<div class="viewcode-block" id="apply_yaml_precision">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.apply_yaml_precision">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">apply_yaml_precision</span><span class="p">(</span>
+    <span class="n">precision</span><span class="p">:</span> <span class="n">NodePrecision</span><span class="p">,</span> <span class="n">node_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">block</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="n">NodePrecision</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""A deployment's ``nodes.&lt;name&gt;.precision`` block over the model's policy.</span>
+
+<span class="sd">    YAML may tighten but not loosen: it may turn autocast off but never on, add</span>
+<span class="sd">    fp32 modules but not drop the model's, and change the param dtype only of a</span>
+<span class="sd">    node that has one (None pins the dtype the node was built in).</span>
+<span class="sd">    """</span>
+    <span class="n">unknown</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">block</span><span class="o">.</span><span class="n">keys</span><span class="p">()</span> <span class="o">-</span> <span class="n">_YAML_KEYS</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">unknown</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"nodes.</span><span class="si">{</span><span class="n">node_name</span><span class="si">}</span><span class="s2">.precision: unknown key(s) </span><span class="si">{</span><span class="n">unknown</span><span class="si">}</span><span class="s2">; accepted: </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">_YAML_KEYS</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span>
+        <span class="p">)</span>
+    <span class="n">updates</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">if</span> <span class="n">block</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"autocast"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">block</span><span class="p">[</span><span class="s2">"autocast"</span><span class="p">]</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">precision</span><span class="o">.</span><span class="n">autocast</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"node </span><span class="si">{</span><span class="n">node_name</span><span class="si">!r}</span><span class="s2"> runs without autocast, so nodes.</span><span class="si">{</span><span class="n">node_name</span><span class="si">}</span><span class="s2">.precision "</span>
+                <span class="s2">"cannot turn it on"</span>
+            <span class="p">)</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">block</span><span class="p">[</span><span class="s2">"autocast"</span><span class="p">]:</span>
+            <span class="n">updates</span><span class="p">[</span><span class="s2">"autocast"</span><span class="p">]</span> <span class="o">=</span> <span class="kc">False</span>
+    <span class="k">if</span> <span class="n">block</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"param_dtype"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">if</span> <span class="n">precision</span><span class="o">.</span><span class="n">param_dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+                <span class="sa">f</span><span class="s2">"node </span><span class="si">{</span><span class="n">node_name</span><span class="si">!r}</span><span class="s2"> keeps the dtype it was built in (param_dtype None), "</span>
+                <span class="sa">f</span><span class="s2">"so nodes.</span><span class="si">{</span><span class="n">node_name</span><span class="si">}</span><span class="s2">.precision cannot set param_dtype"</span>
+            <span class="p">)</span>
+        <span class="n">updates</span><span class="p">[</span><span class="s2">"param_dtype"</span><span class="p">]</span> <span class="o">=</span> <span class="n">parse_yaml_dtype</span><span class="p">(</span><span class="n">block</span><span class="p">[</span><span class="s2">"param_dtype"</span><span class="p">])</span>
+    <span class="k">if</span> <span class="n">block</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"fp32_modules"</span><span class="p">):</span>
+        <span class="n">extra</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">g</span> <span class="k">for</span> <span class="n">g</span> <span class="ow">in</span> <span class="n">block</span><span class="p">[</span><span class="s2">"fp32_modules"</span><span class="p">]</span> <span class="k">if</span> <span class="n">g</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">precision</span><span class="o">.</span><span class="n">fp32_modules</span><span class="p">)</span>
+        <span class="n">updates</span><span class="p">[</span><span class="s2">"fp32_modules"</span><span class="p">]</span> <span class="o">=</span> <span class="n">precision</span><span class="o">.</span><span class="n">fp32_modules</span> <span class="o">+</span> <span class="n">extra</span>
+    <span class="k">return</span> <span class="n">replace</span><span class="p">(</span><span class="n">precision</span><span class="p">,</span> <span class="o">**</span><span class="n">updates</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="yaml_precision_blocks">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.yaml_precision_blocks">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">yaml_precision_blocks</span><span class="p">(</span>
+    <span class="n">model_config</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="n">node_names</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">],</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]:</span>
+<span class="w">    </span><span class="sd">"""``nodes.&lt;name&gt;.precision`` per node, checking names and keys against</span>
+<span class="sd">    ``node_names``, every node the deployment places."""</span>
+    <span class="n">nodes</span> <span class="o">=</span> <span class="n">model_config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"nodes"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">{}</span>
+    <span class="n">unknown</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">nodes</span><span class="o">.</span><span class="n">keys</span><span class="p">()</span> <span class="o">-</span> <span class="n">node_names</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">unknown</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"nodes: unknown node(s) </span><span class="si">{</span><span class="n">unknown</span><span class="si">}</span><span class="s2">; the deployment places </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">node_names</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+    <span class="n">blocks</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">]]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">node_block</span> <span class="ow">in</span> <span class="n">nodes</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+        <span class="n">extra</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">((</span><span class="n">node_block</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">keys</span><span class="p">()</span> <span class="o">-</span> <span class="p">{</span><span class="s2">"precision"</span><span class="p">})</span>
+        <span class="k">if</span> <span class="n">extra</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"nodes.</span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2">: unknown key(s) </span><span class="si">{</span><span class="n">extra</span><span class="si">}</span><span class="s2">; accepted: ['precision']"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="p">(</span><span class="n">node_block</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"precision"</span><span class="p">):</span>
+            <span class="n">blocks</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">node_block</span><span class="p">[</span><span class="s2">"precision"</span><span class="p">]</span>
+    <span class="k">return</span> <span class="n">blocks</span></div>
+
+
+
+<div class="viewcode-block" id="deployment_precisions">
+<a class="viewcode-back" href="../../../_autosummary/mstar.engine.precision.html#mstar.engine.precision.deployment_precisions">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">deployment_precisions</span><span class="p">(</span>
+    <span class="n">model</span><span class="p">:</span> <span class="n">Model</span><span class="p">,</span> <span class="n">model_config</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">Any</span><span class="p">],</span> <span class="n">node_names</span><span class="p">:</span> <span class="n">Collection</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="p">(),</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">NodePrecision</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""Every node the deployment places (its ``node_groups``, plus ``node_names``):</span>
+<span class="sd">    the model's policy with the deployment's ``nodes.&lt;name&gt;.precision`` over it.</span>
+
+<span class="sd">    Every node, not only a worker's own: a prefix-cache root names the precision</span>
+<span class="sd">    its pages were written under, alike on every worker. The conductor runs this</span>
+<span class="sd">    too, so a bad block fails before any worker starts."""</span>
+    <span class="n">refuse_legacy_autocast_yaml</span><span class="p">(</span><span class="n">model_config</span><span class="p">)</span>
+    <span class="n">groups</span> <span class="o">=</span> <span class="n">model_config</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"node_groups"</span><span class="p">)</span> <span class="ow">or</span> <span class="p">[]</span>
+    <span class="n">placed</span> <span class="o">=</span> <span class="p">{</span><span class="n">name</span> <span class="k">for</span> <span class="n">group</span> <span class="ow">in</span> <span class="n">groups</span> <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">group</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"node_names"</span><span class="p">,</span> <span class="p">())}</span> <span class="o">|</span> <span class="nb">set</span><span class="p">(</span><span class="n">node_names</span><span class="p">)</span>
+    <span class="n">blocks</span> <span class="o">=</span> <span class="n">yaml_precision_blocks</span><span class="p">(</span><span class="n">model_config</span><span class="p">,</span> <span class="n">placed</span><span class="p">)</span>
+    <span class="n">policies</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">NodePrecision</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+    <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="nb">sorted</span><span class="p">(</span><span class="n">placed</span><span class="p">):</span>
+        <span class="n">policies</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">model</span><span class="o">.</span><span class="n">get_node_precision</span><span class="p">(</span><span class="n">name</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">name</span> <span class="ow">in</span> <span class="n">blocks</span><span class="p">:</span>
+            <span class="n">policies</span><span class="p">[</span><span class="n">name</span><span class="p">]</span> <span class="o">=</span> <span class="n">apply_yaml_precision</span><span class="p">(</span><span class="n">policies</span><span class="p">[</span><span class="n">name</span><span class="p">],</span> <span class="n">name</span><span class="p">,</span> <span class="n">blocks</span><span class="p">[</span><span class="n">name</span><span class="p">])</span>
+    <span class="k">return</span> <span class="n">policies</span></div>
 
 </pre></div>
 

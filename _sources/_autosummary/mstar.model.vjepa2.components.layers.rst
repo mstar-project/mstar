@@ -17,6 +17,8 @@ mstar.model.vjepa2.components.layers
 
    .. autosummary::
    
+      CastLinear
+      FP32LayerNorm
       VJEPA2Layer
       VJEPA2MLP
       VJEPA2RopeAttention

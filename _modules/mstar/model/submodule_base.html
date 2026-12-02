@@ -608,7 +608,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.accelerator_graph_backend.html">mstar.engine.accelerator_graph_backend</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.chunking.html">mstar.engine.chunking</a></li>
 <li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.fp32_precision.html">mstar.engine.fp32_precision</a></li>
-<li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.node_dtype.html">mstar.engine.node_dtype</a></li>
+<li class="toctree-l3"><a class="reference internal" href="../../../_autosummary/mstar.engine.precision.html">mstar.engine.precision</a></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.html">mstar.engine.resources</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.admission.html">mstar.engine.resources.admission</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.engine.resources.attn.html">mstar.engine.resources.attn</a></li>
@@ -2009,11 +2009,6 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># (`AcceleratorGraphRunner.recompile_limit`).</span>
     <span class="n">compiled_entries_per_shape</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1</span>
 
-    <span class="c1"># Set True on a submodule that must run in its own parameter dtype — e.g. a</span>
-    <span class="c1"># numerically sensitive fp32 vocoder. The engine then neither casts its</span>
-    <span class="c1"># params to the autocast dtype nor wraps its forward (or capture) in</span>
-    <span class="c1"># autocast, and explicitly disables any ambient one.</span>
-    <span class="n">disable_autocast</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="c1"># Walks whose steps may run beside the worker's main chain, on a second</span>
     <span class="c1"># stream (``StepPipeline._launch_side``); they do where the node's group in</span>
     <span class="c1"># the serving config sets ``side_stream: true``. For a stream-fed walk that</span>
@@ -2583,20 +2578,6 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">StepOrder</span><span class="o">.</span><span class="n">ARRIVAL</span></div>
 
 
-<div class="viewcode-block" id="NodeSubmodule.get_autocast_dtype">
-<a class="viewcode-back" href="../../../_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.get_autocast_dtype">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">get_autocast_dtype</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""This node's dtype in place of the model's: the engine manager casts</span>
-<span class="sd">        the node's params to it, and every forward, warm-up and capture runs</span>
-<span class="sd">        under autocast in it. Read once at load (``resolve_node_dtype``).</span>
-
-<span class="sd">        Default: ``None`` (inherit the model's dtype). Ignored when</span>
-<span class="sd">        ``disable_autocast`` is set; to run a node without autocast, in the</span>
-<span class="sd">        dtype it was built in, set that instead.</span>
-<span class="sd">        """</span>
-        <span class="k">return</span> <span class="kc">None</span></div>
-
-
     <span class="c1"># Note: do not import CudaGraphConfig; it causes a circular import situation</span>
 <div class="viewcode-block" id="NodeSubmodule.get_accelerator_graph_configs">
 <a class="viewcode-back" href="../../../_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.get_accelerator_graph_configs">[docs]</a>
@@ -2613,11 +2594,11 @@ window.runMermaid = runMermaid;</script>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PiecewiseAcceleratorGraphConfig</span><span class="p">]:</span>
 <span class="w">        </span><span class="sd">"""Return the piecewise CUDA graph configs this submodule opts into.</span>
 
-<span class="sd">        ``autocast_dtype`` is this node's resolved dtype, float32 for a node with</span>
-<span class="sd">        ``disable_autocast``, passed so a config's ``make_static_inputs`` can</span>
-<span class="sd">        allocate each input buffer in the dtype the eager path hands the region,</span>
-<span class="sd">        often that one. The replay copies into the buffer and refuses a value the</span>
-<span class="sd">        buffer may round.</span>
+<span class="sd">        ``autocast_dtype`` is this node's param dtype (``NodePrecision``),</span>
+<span class="sd">        float32 for a node that keeps its build dtype, passed so a config's</span>
+<span class="sd">        ``make_static_inputs`` can allocate each input buffer in the dtype the</span>
+<span class="sd">        eager path hands the region, often that one. The replay copies into the</span>
+<span class="sd">        buffer and refuses a value the buffer may round.</span>
 
 <span class="sd">        A piecewise CUDA graph captures ONE inner callable of this submodule's</span>
 <span class="sd">        forward (e.g. a transformer block loop) as a CUDA graph while the</span>
