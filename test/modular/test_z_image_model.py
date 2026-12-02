@@ -11,6 +11,7 @@ import torch
 sys.path.insert(0, ".")
 
 from mstar.conductor.conductor import Conductor  # noqa: E402
+from mstar.engine.precision import NodePrecision  # noqa: E402
 from mstar.engine.state.adapters import node_resources, state_setup  # noqa: E402
 from mstar.graph.base import GraphNode, Loop, Sequential, TensorPointerInfo  # noqa: E402
 from mstar.graph.special_destinations import EMIT_TO_CLIENT  # noqa: E402
@@ -76,7 +77,9 @@ def test_resources_and_dummy_mode():
     assert node_resources(model, setup=setup) == []
     model = _make_model()
     assert all(model.get_submodule(n) is None for n in model.nodes)
-    assert model.get_autocast_dtype() is None
+    assert all(model.get_node_precision(n) == NodePrecision(torch.bfloat16, autocast=False) for n in model.nodes)
+    # QuantLinears keep fp32 tensor scales, so a quantized DiT keeps its build dtypes
+    assert _make_model(linear_dtype="nvfp4").get_node_precision("dit") == NodePrecision(None)
 
 
 def test_process_prompt_and_validation():

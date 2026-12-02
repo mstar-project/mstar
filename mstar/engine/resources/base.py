@@ -77,10 +77,10 @@ class EngineResourceInfo:
     device: torch.device
     joint_comm_group: JointGroups | None = None
     transfer_engine_info: "TransferEngineInfo | None" = None
-    # the dtype this resource's local nodes were cast to and run in; None when they
-    # disagree or one keeps its own (``disable_autocast``)
+    # the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:
+    # autocast's, else the params'), on every worker; None when they disagree or one has none
     compute_dtype: torch.dtype | None = None
-    # each local node's resolved dtype, to name them when there is no common one
+    # each of its nodes' resolved dtype, to name them when there is no common one
     node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
@@ -127,7 +127,7 @@ class EngineResourceInfo:
         if len(set(self.node_dtypes.values())) > 1:
             reason = f"its nodes run in different dtypes {dtypes}"
         else:
-            reason = f"its nodes {dtypes} run without a dtype (autocast off)"
+            reason = f"its nodes {dtypes} keep their build dtypes without autocast"
         raise ValueError(
             f"resource {resource_key!r} declares no dtype and {reason}; set "
             "`dtype` on its config, or `resources.<key>.dtype` in YAML"

@@ -28,7 +28,7 @@ from test_gdn_tensor_parallel import tiny_config
 from mstar.distributed.communication import CommGroup
 from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
 from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
-from mstar.engine.node_dtype import resolve_model_dtype
+from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.base import EngineResourceInfo
@@ -70,7 +70,6 @@ from mstar.model.base import (
     LabelLayout,
     ProcessPromptOutput,
     enabled_resources,
-    parse_autocast_dtype,
     serving_resources,
 )
 from mstar.model.command_a_plus import config as command_a_plus_config
@@ -235,6 +234,14 @@ def _assert_steps_equal(step: SubmoduleStep, reference: SubmoduleStep) -> None:
         assert actual == expected, f"{key} differs from the hand-written step"
 
 
+def _compute_dtype(model, deployment, specs) -> torch.dtype | None:
+    """The dtype every node of ``specs`` computes in under ``deployment``, which stores a block that declares none,
+    or None when the nodes differ."""
+    nodes = {node for spec in specs for node in spec.nodes}
+    dtypes = {precision.compute_dtype for precision in deployment_precisions(model, deployment, nodes).values()}
+    return dtypes.pop() if len(dtypes) == 1 else None
+
+
 def _stored(spec, kv_dtype: torch.dtype | None):
     """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it."""
     if not isinstance(spec, RecurrentStateSpec):
@@ -295,7 +302,7 @@ def test_qwen3_5_specs_equal_the_hand_written_ones_on_every_published_config(pat
     model = _qwen3_5(**QWEN3_5[_QWEN3_5_GEOMETRY[deployment["model"]]])
     reference = _qwen3_5_reference(model.config)
     apply_yaml_overrides(reference, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, reference)
     _assert_equal_per_key(serving_resources(model, deployment), reference, kv_dtype)
 
 

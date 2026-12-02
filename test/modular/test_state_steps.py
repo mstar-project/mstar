@@ -813,7 +813,7 @@ def _load_engine(monkeypatch, nodes, model, handles=lambda model, name, resource
         get_joint_group_for_node=lambda name: joint, get_instance_world_size_for_node=lambda name: 1,
         get_instance_rank_for_node=lambda name: 0,
     )
-    engine = Engine(None, autocast_dtype=None)
+    engine = Engine(None)
     engine.load_model(
         submodules=nodes, specs=[], parallel_groups=groups, device=torch.device("cpu"),
         transfer_engine_info=None, model=model,

@@ -62,6 +62,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -152,6 +153,21 @@ from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
 
 logger = logging.getLogger(__name__)
+
+# The transformer's serving dtypes, relative to its root: bf16 but the timestep
+# embedder, which diffusers keeps fp32 (``_keep_in_fp32_modules``); the
+# multi-step video denoise scrambles when it runs in bf16.
+TRANSFORMER_PRECISION = NodePrecision(torch.bfloat16, fp32_modules=("time_embedder",), autocast=False)
+
+
+def _under(attr: str, precision: NodePrecision) -> NodePrecision:
+    """``precision`` for a module the node holds as ``attr``."""
+    return NodePrecision(
+        precision.param_dtype,
+        fp32_modules=tuple(f"{attr}.{glob}" for glob in precision.fp32_modules),
+        autocast=precision.autocast,
+    )
+
 
 DIT_NODE = "dit"
 VAE_ENCODER_NODE = "vae_encoder"
@@ -1915,26 +1931,44 @@ class Cosmos3Model(Model):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under autocast: the towers run native bf16, as the
+        reference pipeline does (autocast's fp32 norms perturb the velocity
+        ~1 ULP/step, amplified over the multi-step video denoise).
+
+        The dit and the reasoner share one transformer, so one policy, rooted
+        where each holds it. The encode VAE and the sound tokenizer are bf16, as
+        built. The decode VAEs keep the cuDNN-gated dtype
+        ``Cosmos3VAEDecoderSubmodule`` casts them to.
+        """
+        if node_name == DIT_NODE:
+            return _under("transformer", TRANSFORMER_PRECISION)
+        if node_name == REASONER_NODE:
+            return _under("model.transformer", TRANSFORMER_PRECISION)
+        if node_name == VISION_ENCODER_NODE:
+            # the tower is built bf16 and runs so, norms included: autocast's
+            # fp32 norm outputs cost ~18% of its block loop for the same rounding
+            return NodePrecision(None)
+        if node_name in (VAE_DECODER_NODE, VAE_DECODER_AR_NODE):
+            return NodePrecision(None)
+        return NodePrecision(torch.bfloat16)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # autocast_dtype is accepted for interface parity (the engine manager
-        # passes it to every model). Cosmos3 already casts the meta module to
-        # bf16 before to_empty in _build_transformer, so params are allocated
-        # directly in the checkpoint dtype and the hint is redundant here.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, tp_group)
+        submodule = self._create_submodule(node_name, device, precision, tp_group)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Cosmos3 submodule for %s", node_name)
         return submodule
 
-    def _create_submodule(self, node_name: str, device: str, tp_group=None):
+    def _create_submodule(self, node_name: str, device: str, precision: NodePrecision, tp_group=None):
         if node_name == DIT_NODE:
             return Cosmos3DiTSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group),
                 config=self.config,
                 scheduler=self._build_scheduler(),
                 # Chained windows re-encode the frames they continue from: the
@@ -1975,7 +2009,7 @@ class Cosmos3Model(Model):
             # The same transformer instance as the DiT node (built once, cached
             # below): one copy of the text weights, shared kv/attn resources.
             return Cosmos3ReasonerSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group),
                 config=self.config,
                 encoders=(self._vision_encoder(),),
             )
@@ -2003,14 +2037,14 @@ class Cosmos3Model(Model):
             return diffusers.UniPCMultistepScheduler
         raise ValueError(f"Unsupported Cosmos3 scheduler class {name!r}")
 
-    def _build_transformer(self, device: str, tp_group=None):
+    def _build_transformer(self, device: str, precision: NodePrecision, tp_group=None):
         # Built once per process: the DiT and the reasoner nodes share it.
         if self._transformer is not None:
             return self._transformer
-        self._transformer = self._build_transformer_uncached(device, tp_group=tp_group)
+        self._transformer = self._build_transformer_uncached(device, precision, tp_group=tp_group)
         return self._transformer
 
-    def _build_transformer_uncached(self, device: str, tp_group=None):
+    def _build_transformer_uncached(self, device: str, precision: NodePrecision, tp_group=None):
         from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
         from mstar.model.cosmos3.loader import load_transformer_weights
 
@@ -2019,25 +2053,19 @@ class Cosmos3Model(Model):
         # target device and overwrite with the checkpoint weights — the same
         # path the other model packages use. bf16 matches the published
         # checkpoint exactly and halves resident weight memory vs the float32
-        # meta default; the engine additionally runs the forward under a bf16
-        # autocast (a no-op here).
-        # Always meta: both branches below call ``to_empty``, which re-allocates
-        # uninitialized storage and drops whatever construction produced, so
-        # building on CPU only pays for allocation + parameter init that is then
-        # thrown away (seconds per billion params on the skip_weight_loading
-        # path). Same shape as the orpheus / higgs_audio builders.
+        # meta default.
+        # Always meta: ``materialize`` re-allocates uninitialized storage and
+        # drops whatever construction produced, so building on CPU only pays
+        # for allocation + parameter init that is then thrown away (seconds per
+        # billion params on the skip_weight_loading path). Same shape as the
+        # orpheus / higgs_audio builders.
         with torch.device("meta"):
             model = Cosmos3OmniTransformer(self.config, comm_group=tp_group)
-        model = model.to(torch.bfloat16)
+        model = materialize(model, precision, device, at="transformer")
         if self.skip_weight_loading:
-            return model.to_empty(device=device)
+            return model
 
-        model.to_empty(device=device)
         load_transformer_weights(model, self._ensure_repo(), device=device)
-        # Keep the timestep embedder in fp32, like diffusers'
-        # ``_keep_in_fp32_modules=["time_embedder"]`` (the upcast is lossless from
-        # the bf16 checkpoint and matches diffusers' numerics).
-        model.time_embedder.to(torch.float32)
         model.eval()
         return model
 
@@ -2103,7 +2131,8 @@ class Cosmos3Model(Model):
 
         with torch.device("meta"):
             model = Cosmos3VisionModel(self.config.reasoner)
-        model = model.to(torch.bfloat16)
+        # bf16 throughout, norms included; cast on meta so storage is allocated once
+        apply_precision(model, NodePrecision(torch.bfloat16, autocast=False))
         if self.skip_weight_loading:
             return model.to_empty(device=device)
         model.to_empty(device=device)

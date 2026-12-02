@@ -36,6 +36,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Causal, Entry, KVEntry, Layout, Positions, Read, Span, Value
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -554,12 +555,19 @@ class VoxCPM2Model(Model):
         self.local_dir = snapshot_download(repo_id=self.model_path_hf, cache_dir=self.cache_dir)
         return self.local_dir
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """Every node keeps the dtype it is built in and runs without autocast,
+        as the reference does: the Talker in the checkpoint's bf16 with fp32
+        LongRoPE tables, the AudioVAE in fp32."""
+        del node_name
+        return NodePrecision(None)
+
     def get_submodule(
         self,
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in ("Talker", "RefEncoder", "VAEDecoder"):
             raise ValueError(f"Unknown VoxCPM2 node: {node_name!r}")
@@ -569,7 +577,7 @@ class VoxCPM2Model(Model):
             checkpoint = self._checkpoint_dir()
             if node_name == "Talker":
                 submodule = submodules.TalkerSubmodule(
-                    load_generator(self.config, checkpoint, device, autocast_dtype or torch.bfloat16, tp_group),
+                    load_generator(self.config, checkpoint, device, precision.param_dtype or torch.bfloat16, tp_group),
                     self.config,
                     self.inference_timesteps,
                     compile_decode=self.compile_talker,

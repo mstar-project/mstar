@@ -118,6 +118,12 @@ def _rope_apply_qk_inplace_cuda(
     high_freq_factor: float | None = None,
     old_context_len: float | None = None,
 ) -> None:
+    """Rotate q and k in place with FlashInfer's kernel, its ROCm fork's on AMD GPUs."""
+    if q.dtype not in (torch.float16, torch.bfloat16):
+        raise TypeError(
+            f"FlashInfer's RoPE takes float16 or bfloat16 q and k, not {q.dtype}; "
+            "set PositionConfig.rope_dtype"
+        )
     _rope(
         q, k, pos_ids, cos_sin_cache, rotary_dim, interleave, rope_scale,
         rope_theta, low_freq_factor, high_freq_factor, old_context_len,

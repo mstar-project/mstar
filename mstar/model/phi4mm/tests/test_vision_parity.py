@@ -31,6 +31,7 @@ import pytest
 import torch
 import torch.nn.functional as F
 
+from mstar.engine.precision import NodePrecision
 from mstar.model.keys import VISION_ATTN
 from mstar.model.multimodal import MEDIA_LAYOUT
 from mstar.model.phi4mm import vision as vision_mod
@@ -110,7 +111,7 @@ def _served(dtype: torch.dtype) -> Served:
     from mstar.engine.resources.base import EngineResourceInfo, build_resource
     from mstar.engine.state.adapters import build_specs
 
-    node = create_vision_submodule(str(Path(SNAPSHOT).parent), "cuda", dtype)
+    node = create_vision_submodule(str(Path(SNAPSHOT).parent), "cuda", NodePrecision(dtype))
     if dtype == torch.float32:
         attn = SegmentSDPA()
     else:

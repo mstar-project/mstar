@@ -32,6 +32,7 @@ from mstar.engine import engine as engine_mod
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn import base as attn_base
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.base import AttentionManager
@@ -258,18 +259,18 @@ class _DependentSpec(NodeResourceSpec):
 
 
 class _Submodule:
-    # computes in the engine's model dtype, which its resources take
-    disable_autocast = False
     forward = forward_batched = None
-
-    def get_autocast_dtype(self):
-        return None
 
     def requires_grad_(self, flag):
         return self
 
     def bind_node_resources(self, resources):
         self.resources = resources
+
+
+def _bf16(*nodes: str) -> dict[str, NodePrecision]:
+    """Nodes that compute in bf16, the dtype their resources take."""
+    return {node: NodePrecision(torch.bfloat16) for node in nodes}
 
 
 @pytest.mark.parametrize("supports", [False, True])
@@ -288,6 +289,7 @@ def test_an_sp_placed_node_shards_heads_over_tp_and_refuses_a_dependent_without_
     engine = Engine(graph_runtime=None)
     load = lambda: engine.load_model(  # noqa: E731
         {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+        node_precisions=_bf16(NODE),
     )
     if not supports:
         with pytest.raises(ValueError, match=f"'dependent'.*does not support context parallelism.*'{KV_CACHE}'"):
@@ -333,6 +335,7 @@ def test_attention_over_a_placed_pool_that_cant_plan_it_is_refused_at_load(kv, a
     with pytest.raises(ValueError, match=f"'attn' .{manager}. does not support context parallelism.*'kv'"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            node_precisions=_bf16(NODE),
         )
 
 
@@ -356,6 +359,7 @@ def test_a_node_that_splits_its_steps_owns_its_recurrent_layers_and_refuses_what
     def load(specs):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            node_precisions=_bf16(NODE),
         )
 
     load(specs)
@@ -380,7 +384,7 @@ def test_a_node_that_splits_its_steps_refuses_block_causal_attention():
     with pytest.raises(ValueError, match="does not support steps split over SP ranks"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=_sp_groups(NODE), device=CPU,
-            transfer_engine_info=None,
+            transfer_engine_info=None, node_precisions=_bf16(NODE),
         )
 
 
@@ -403,6 +407,7 @@ def test_a_read_no_exchange_serves_on_a_node_that_splits_its_steps_is_refused_at
         engine.load_model(
             {NODE: _Submodule()}, specs=specs,
             parallel_groups=_sp_groups(NODE), device=CPU, transfer_engine_info=None, model=model,
+            node_precisions=_bf16(NODE),
         )
 
 
@@ -422,7 +427,7 @@ def test_a_resource_over_nodes_that_split_heads_differently_is_refused(monkeypat
     with pytest.raises(ValueError, match="'shared' serves nodes that split heads different ways"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule(), other: _Submodule()}, specs=[_SharedSpec(resource_key="shared", nodes={NODE, other})],
-            parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            parallel_groups=groups, device=CPU, transfer_engine_info=None, node_precisions=_bf16(NODE, other),
         )
 
 
@@ -1361,7 +1366,8 @@ def test_a_ring_deployment_loads_with_the_pool_it_stripes_by_planned_before_its_
     ]
     apply_yaml_overrides(specs, {"resources": {"kv": {"context_parallel": True}, "a_shard": {"exchange": "ring"}}})
     engine = Engine(graph_runtime=None)
-    engine.load_model({NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None)
+    engine.load_model({NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+                      node_precisions=_bf16(NODE))
     order = engine._runner.order
     assert order.index("kv") < order.index("a_shard") < order.index("attn"), order
 

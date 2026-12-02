@@ -72,7 +72,6 @@ class Token2WavSubmodule(NodeSubmodule):
     LAST_CAPTURE_BATCH_SIZES = [1]
 
     disable_torch_compile = True
-    disable_autocast = True
 
     def __init__(self, model, keys: Token2WavKeys, voices: dict, eos_code: int, dit_dtype: torch.dtype):
         """``keys``: the node's input signal and resource keys. ``voices``: the model's

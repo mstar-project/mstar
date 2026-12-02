@@ -86,7 +86,7 @@ def _load(tmp_path, monkeypatch, fp8: bool, cfg_overrides=None, **model_kwargs):
         monkeypatch.setattr(serve_e2e, "BLOCK", FP8_BLOCK)
         save_file(_hf_checkpoint(ref, cfg), str(tmp_path / "model.safetensors"))
         del ref
-        submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+        submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     else:
         for name, param in ref.named_parameters():
             if name.endswith("e_score_correction_bias"):
