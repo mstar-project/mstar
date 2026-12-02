@@ -23,12 +23,8 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCallInputs,
 )
 from mstar.engine.engine import ExecutingBatch
-from mstar.engine.input_spec import TensorSpec
-from mstar.engine.resources import AttentionStep, KVStep
-from mstar.engine.resources.step import ResourceStep
-from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
-from mstar.model.higgs_audio.config import ATTN, HiggsAudioModelConfig
-from mstar.model.keys import KV_CACHE
+from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.higgs_audio.config import HiggsAudioModelConfig
 from mstar.model.multimodal import MEDIA_LAYOUT, media_grids
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.utils.h2d import to_device_nonblocking
@@ -63,8 +59,6 @@ class HiggsAudioEncoderSubmodule(NodeSubmodule):
     CAPTURE_CHUNK_COUNTS = [1, 2, 4, 8, 16, 32, 64]
     TOWER = "tower"
     MASKED_TOWER = "tower_masked"
-    # the fp32 mel, taken in the tower's dtype
-    input_specs = {"audio_features": TensorSpec("param")}
 
     def __init__(
         self,
@@ -126,13 +120,14 @@ class HiggsAudioEncoderSubmodule(NodeSubmodule):
         engine_inputs: ModelInputsFromEngine,
         inputs: list[NodeInputs],
     ) -> dict[str, Any]:
+        dtype = next(self.audio_tower.parameters()).dtype
         features = [inp.tensor_inputs["audio_features"] for inp in inputs]
         widths = [f.shape[-1] for f in features]
         padded = self._padded(widths[0])
         if padded:
             features = [F.pad(f, (0, self.chunk_frames - f.shape[-1])) for f in features]
         out = {
-            "audio_features": torch.cat(features, dim=0).to(self.get_device()),
+            "audio_features": torch.cat(features, dim=0).to(device=self.get_device(), dtype=dtype),
             "valid_lengths": [inp.kwargs["valid_lengths"] for inp in inputs],
         }
         if padded:
@@ -225,8 +220,7 @@ class HiggsAudioEncoderSubmodule(NodeSubmodule):
         return self.forward_batched(graph_walk, engine_inputs, **kwargs)[rid]
 
 
-class HiggsAudioLLMSubmodule(SampledTokenDecoder):
-    ATTN_KEY = ATTN
+class HiggsAudioLLMSubmodule(DeclaredTokenDecoder):
     # the ladders higgs captured before moving onto the scaffold
     PREFILL_MEDIA_TOKEN_BUCKETS = [64, 128, 256, 512, 1024, 2048]
     PREFILL_MEDIA_CAPTURE_BATCH_SIZES = [1, 2, 4, 8]
@@ -235,6 +229,3 @@ class HiggsAudioLLMSubmodule(SampledTokenDecoder):
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # max-autotune until the default compile level (mstar serve -O) is measured on this model
         return "max-autotune-no-cudagraphs"
-
-    def layer_steps(self) -> dict[str, ResourceStep]:
-        return {KV_CACHE: KVStep(), ATTN: AttentionStep(causal=True)}

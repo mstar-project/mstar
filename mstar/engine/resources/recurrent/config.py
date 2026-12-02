@@ -6,16 +6,18 @@ layer, so capacity is a slot count and a fork is a fixed-size copy.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, check_sizes, parse_yaml_dtype
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import EngineResourceInfo, Resource
+    from mstar.engine.resources.spec import Storage
 
 
 @dataclass
@@ -344,12 +346,18 @@ class RecurrentStateConfig:
 
 
 # the blocks holding a pool's recurrent state, which ``state_dtype`` in YAML retypes
-_STATE_BLOCKS = ("state", "ssm")
+STATE_BLOCKS = ("state", "ssm")
 
 
 @dataclass
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
+
+    @property
+    def storage(self) -> "Storage":
+        # heads over TP, every SP rank the whole state: decode reads it with no collective, and a
+        # split step leaves every replica the same bytes (`linear_attn.base`)
+        return "copied"
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -367,6 +375,20 @@ class RecurrentStateSpec(NodeResourceSpec):
     @property
     def restores_prefix(self) -> bool:
         return True
+
+    def capacity_problem(
+        self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
+        state = self.config
+        need = requests * len(state.labels)
+        if need <= state.usable_slots:
+            return None
+        return (
+            f"{requests} concurrent requests (max_concurrent_requests) need {need} slots of resources."
+            f"{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of its "
+            f"{state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
+        )
 
     def apply_yaml_overrides(
         self, max_slots: int | None = None, state_dtype: str | None = None,
@@ -387,11 +409,11 @@ class RecurrentStateSpec(NodeResourceSpec):
         if state_dtype is not None:
             dtype = parse_yaml_dtype(state_dtype)
             # the recurrent state: DeltaNet's "state", Mamba2's "ssm"
-            name = next((n for n in _STATE_BLOCKS if n in self.config.blocks), None)
+            name = next((n for n in STATE_BLOCKS if n in self.config.blocks), None)
             if name is None:
                 raise ValueError(
                     "state_dtype was set but this pool has no state block "
-                    f"({' or '.join(map(repr, _STATE_BLOCKS))}); it has {sorted(self.config.blocks)}"
+                    f"({' or '.join(map(repr, STATE_BLOCKS))}); it has {sorted(self.config.blocks)}"
                 )
             self.config.blocks[name] = replace(self.config.blocks[name], dtype=dtype)
 

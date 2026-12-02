@@ -33,7 +33,6 @@ from mstar.engine.accelerator_graph_runner import (
 )
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS, ChunkingManagement, ChunkRange
 from mstar.engine.fp32_precision import Fp32Precision, cudnn_benchmark, fp32_precision_scope, node_fp32_precision
-from mstar.engine.input_spec import ResolvedSpec, apply_input_specs, resolve_input_specs
 from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
     AdmitFailedReason,
@@ -51,11 +50,20 @@ from mstar.engine.resources import (
     StepRunner,
     SubmoduleStep,
 )
-from mstar.engine.resources.base import CachedLease, EngineResourceInfo, KeyedWalks, StepAllowance, build_resource
+from mstar.engine.resources.base import (
+    CachedLease,
+    EngineResourceInfo,
+    KeyedWalks,
+    StepAllowance,
+    build_resource,
+    head_shards,
+)
+from mstar.engine.resources.context_parallel import position_pools
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.resident import ResidentPlanner, build_planner
+from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.spec import resolve_spec_dependencies
 from mstar.engine.resources.step import (
     ADMIT_OK,
@@ -63,8 +71,13 @@ from mstar.engine.resources.step import (
     FULL_ADMIT_REBUILD,
     AdmitOutcome,
     PerReqSetting,
+    StepHandle,
     lean_subsets,
 )
+from mstar.engine.state.adapters import StateSetup, node_handles
+from mstar.engine.state.analysis import host_field_holders, split_read_problems
+from mstar.engine.state.contract import Array
+from mstar.engine.state.state_op import bind_state_ops
 from mstar.graph.runtime.base import GraphRuntime
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
@@ -86,7 +99,7 @@ from mstar.model.submodule_base import (
     StopPolicy,
     engine_step,
 )
-from mstar.platforms.compile import with_inductor_overrides
+from mstar.platforms.compile import keep_split_scans_in_their_workspace, with_inductor_overrides
 from mstar.profile.worker import ExecTimings
 from mstar.utils import knobs
 from mstar.utils.client_errors import client_error_text
@@ -106,6 +119,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.admission import Refusal
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.model.base import Model
+    from mstar.model.components.moe_parallel import MoeParallelConfig
 
 logger = logging.getLogger(__name__)
 
@@ -164,16 +178,6 @@ def _outside_steps(submodule_mgmt) -> Iterator[None]:
         for key in submodule_mgmt.lean_keys:
             stack.enter_context(submodule_mgmt.resources[key].outside_step())
         yield
-
-
-def _row_inputs(
-    node_name: str, tensors: Mapping[int, NameToTensorList], rid: int,
-    specs: Mapping[str, ResolvedSpec],
-) -> NameToTensorList:
-    """A row's routed tensors as its node's ``input_specs`` take them; every
-    ``prepare_inputs`` call, whole or chunked, reads them through here."""
-    inputs = tensors.get(rid, {})
-    return apply_input_specs(node_name, inputs, specs) if specs else inputs
 
 
 def _common_dtype(dtypes: Iterable[torch.dtype | None]) -> torch.dtype | None:
@@ -244,16 +248,20 @@ class SubmoduleManagement:
     resources: dict[str, Resource]
     # param dtype, fp32 modules and autocast; resolved once at load
     precision: NodePrecision = field(default_factory=lambda: NodePrecision(None))
-    # the node's input_specs against its precision; applied per row before prepare_inputs
-    input_specs: Mapping[str, ResolvedSpec] = field(default_factory=dict)
     accelerator_graph_runner: AcceleratorGraphRunner | None = None
     # the runner capture ran with, graphs or none: a bucket it didn't capture
     # runs eager, and the floor covers eager steps only up to its largest
     capture_runner: AcceleratorGraphRunner | None = None
     # the submodule's declared float32 settings; None keeps the process default
     fp32_precision: Fp32Precision | None = None
+    # see `EngineResourceInfo.head_shards`
+    head_shards: int = field(kw_only=True)
     # the node's request slots and device tables, where it runs on them
     resident: ResidentPlanner | None = None
+    # a deployment asks a walk of this node to repeat (`Engine.enable_repeats`):
+    # only then does a step take the repeat path; every other node replays its
+    # captured graph and nothing more
+    may_repeat: bool = False
     # the serving config's prefill_token_buckets for the node: capture walk -> ladder,
     # and piecewise region label -> ladder
     token_ladders: Mapping[str, Any] = field(default_factory=dict)
@@ -517,7 +525,8 @@ class ExecutingBatch:
     failed_resource: str | None = None
 
     # Every output signal of this step stays on the device (the node's
-    # ``device_loopback_signals``): collect builds no per-request output
+    # ``device_loopback_signals``) or rides the step's inline column
+    # (``GpuStepBody.all_on_device``): collect builds no per-request output
     # dicts and the per-request ``postprocess`` is skipped; the stop check,
     # the inline emit and the speculation splice read the rows instead.
     rows_only: bool = False
@@ -684,14 +693,19 @@ class Engine:
         gpu_memory_fraction: float | None = None,
         device_capability: DeviceCapability | None = None,
         side_stream_nodes: Collection[str] = (),
+        state_setup: StateSetup | None = None,
     ):
         assert gpu_memory_fraction is None or 0 < gpu_memory_fraction <= 1, (
             f"gpu_memory_fraction is a fraction of the device, got {gpu_memory_fraction}"
         )
+        # before the first forward, which is when every engine- and model-owned torch.compile compiles and tunes
+        keep_split_scans_in_their_workspace()
         self._device = None
         self._device_capability = device_capability
         # nodes whose steps run beside the worker's chain (``EngineManager.build``)
         self._side_stream_nodes = frozenset(side_stream_nodes)
+        # the deployment's bindings and its host fields, which the handles of every node share
+        self._state_setup = state_setup or StateSetup()
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
@@ -743,18 +757,21 @@ class Engine:
         model: "Model | None" = None,
         token_ladders: Mapping[str, Any] | None = None,
         region_ladders: Mapping[str, Any] | None = None,
+        moe_parallel: "Mapping[str, MoeParallelConfig] | None" = None,
         node_precisions: Mapping[str, NodePrecision] | None = None,
     ):
         """``token_ladders`` and ``region_ladders``: the serving config's
         ``prefill_token_buckets``, node -> capture walk -> ladder and node ->
         piecewise region label -> ladder, which the node's captures take at warmup.
+        ``moe_parallel``: each node's ``ep_config``, which a node splitting its steps over SP
+        ranks can't take.
 
         ``node_precisions`` is each node's resolved policy, as the engine
         manager cast it, for every node the deployment places (a prefix-cache
         root names the policies of all of a cache's nodes, local or not); a
         local node missing from it keeps its dtypes and runs without autocast.
-        A resource's dtype is its spec's, else its local nodes' common param
-        dtype."""
+        A resource's dtype is its spec's, else the common dtype of every placed
+        node it serves, on this worker or another."""
         self._device = device
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
@@ -779,6 +796,32 @@ class Engine:
         prefix_caches = opening_prefix_caches(specs, instance, checkpoint_named=checkpoint is not None)
 
         self._classify_tp_roles(node_names, parallel_groups)
+        # node -> whether it runs replicated over its SP ranks, its pools placing positions over them,
+        # and how many ways its heads split then: TP alone where it does
+        over_sp, shards = {}, {}
+        # the nodes whose steps may split over their SP ranks
+        splitting = set()
+        for node in sorted(node_names):
+            group = parallel_groups.get_joint_group_for_node(node)
+            sp = group.sp_group.world_size
+            refusals = sequence_parallel_refusals(
+                specs, node, group.tp_group.world_size, sp, (moe_parallel or {}).get(node),
+            )
+            if refusals:
+                raise ValueError("; ".join(refusals))
+            over_sp[node] = sp > 1 and any(position_pools(specs, node).values())
+            shards[node] = head_shards(group, over_sp[node])
+            if sp > 1 and any(isinstance(spec, SeqShardSpec) and spec.splits and node in spec.nodes for spec in specs):
+                splitting.add(node)
+        if model is not None and splitting:
+            split = {
+                node: spec.labels for spec in specs if isinstance(spec, SeqShardSpec) and spec.splits
+                for node in spec.nodes & splitting
+            }
+            sdpa_reads = [read for read, binding in self._state_setup.by_read.items() if not binding.plans]
+            refusals = split_read_problems(model.declare_state(), sdpa_reads, split)
+            if refusals:
+                raise ValueError("; ".join(refusals))
 
         for spec in specs:
             relevant_nodes = spec.nodes & node_names
@@ -789,16 +832,37 @@ class Engine:
             # different workers (for example BAGEL's three CFG branches).
             # This Engine constructs only the local instance, whose consumers
             # validate_deployment checked share one parallel group.
-            joint_comm_group = parallel_groups.get_joint_group_for_node(min(relevant_nodes))
-            local_dtypes = {node: precisions[node].compute_dtype for node in relevant_nodes}
+            first_node = min(relevant_nodes)
+            # one resource is sized by one head-shard count over one parallel group, so its nodes
+            # all run replicated over SP or none do (validate_deployment checks this first);
+            # conservative for a resource that never reads it
+            if len({over_sp[node] for node in relevant_nodes}) > 1:
+                raise ValueError(
+                    f"resource {spec.resource_key!r} serves nodes that split heads different ways "
+                    f"({ {node: shards[node] for node in sorted(relevant_nodes)} }): one places its KV "
+                    "positions over its SP ranks and another keeps KV by head over them"
+                )
+            joint_comm_group = parallel_groups.get_joint_group_for_node(first_node)
+            # Every placed node of the spec, not only this worker's, so its replicas on other
+            # workers resolve the same dtype.
+            node_dtypes = {
+                node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions
+            }
+            # heads over TP alone on a node whose pools place positions, and for a pool every SP rank
+            # stores whole or a resource over such pools alone (`NodeResourceSpec.storage`)
+            storages = (
+                {spec.storage} if spec.storage is not None
+                else {specs_by_key[key].storage for key in spec.depends_on()} - {None}
+            )
+            replicated = over_sp[first_node] or storages == {"copied"}
             self._resources[spec.resource_key] = build_resource(
                 spec,
                 EngineResourceInfo(
                     device=device,
                     joint_comm_group=joint_comm_group,
                     transfer_engine_info=transfer_engine_info,
-                    compute_dtype=_common_dtype(local_dtypes.values()),
-                    node_dtypes=local_dtypes,
+                    compute_dtype=_common_dtype(node_dtypes.values()),
+                    node_dtypes=node_dtypes,
                     needs_remote_transfer=(
                         parallel_groups.resource_needs_remote_transfer(
                             spec.nodes, relevant_nodes
@@ -813,14 +877,27 @@ class Engine:
                     ),
                     host_allowance=self.host_allowance,
                     prefix_caches=prefix_caches,
+                    replicated_over_sp=replicated,
                 ),
             )
-
             for node in relevant_nodes:
                 node_to_resources.setdefault(node, []).append(spec.resource_key)
             self._resource_nodes[spec.resource_key] = frozenset(relevant_nodes)
             self._add_split_row_order(spec, relevant_nodes)
             declared_by[spec.resource_key] = frozenset(spec.nodes)
+        for key, resource in self._resources.items():
+            for dep in sorted(specs_by_key[key].depends_on() & self._resources.keys()):
+                if self._resources[dep].placement is not None and not resource.supports_context_parallel:
+                    raise ValueError(
+                        f"resource {key!r} ({type(resource).__name__}) does not support context "
+                        f"parallelism, and the pool {dep!r} it depends on sets context_parallel"
+                    )
+            split_nodes = sorted(self._resource_nodes[key] & splitting)
+            if split_nodes and not resource.supports_split_steps:
+                raise ValueError(
+                    f"resource {key!r} ({type(resource).__name__}) does not support steps split over SP "
+                    f"ranks, and node {split_nodes[0]!r} splits them (SeqShardSpec)"
+                )
 
         # rid -> (node, walk) of its last step here when that step was rows-only,
         # i.e. the sampler's slot master holds the token its next step reads
@@ -840,6 +917,7 @@ class Engine:
 
         self._open_prefix_caches(specs_by_key, model, instance, prefix_caches, checkpoint)
 
+        shared: dict[str, StepHandle] = {}
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
@@ -857,13 +935,18 @@ class Engine:
                 resources=resources,
                 precision=precisions[node_name],
                 fp32_precision=node_fp32_precision(node_name, submodule),
+                # the count its resources shard heads by
+                head_shards=shards[node_name],
                 token_ladders=(token_ladders or {}).get(node_name) or {},
                 region_ladders=(region_ladders or {}).get(node_name) or {},
-                input_specs=resolve_input_specs(
-                    node_name, submodule.input_specs, precisions[node_name],
-                ),
             )
             submodule.bind_node_resources(resources)
+            handles = {} if model is None else node_handles(
+                model, node_name, resources, setup=self._state_setup, built=shared,
+            )
+            if handles:
+                bind_state_ops(handles)
+                submodule.bind_node_state(handles)
             loopback = submodule.device_loopback if isinstance(submodule, ARNodeSubmodule) else None
             if loopback is not None:
                 # the sampler keeps its slot masters only for a node that
@@ -872,6 +955,7 @@ class Engine:
         share_slot_rotations(self._submodules.values())
         if model is not None:
             self._check_rebuild_policies(model)
+            self._check_host_fields(model)
 
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
@@ -893,6 +977,28 @@ class Engine:
                     f"{type(model).__name__}: {node!r} declares a rebuild policy, but splits steps of {split} by "
                     "capture key, which the scheduler reads from a request's forward-pass info, and that names "
                     "the decode walk while the request is rebuilt"
+                )
+
+    def _check_host_fields(self, model: "Model") -> None:
+        """Raise for a node here that holds host fields and reports `step_is_input_free` for one of its walks."""
+        held: dict[str, list[str]] = {}
+        for array in host_field_holders(declared for declared in model.declare_state() if isinstance(declared, Array)):
+            for node in array.nodes & self._submodules.keys():
+                held.setdefault(node, []).append(array.name)
+        if not held:
+            return
+        walks = {walk: graph.get_nodes() for walk, graph in model.get_graph_walk_graphs().items()}
+        combined = model.get_combined_graph_walks()
+        for node, names in held.items():
+            own = [walk for walk, nodes in walks.items() if node in nodes] + list(combined.get(node, ()))
+            free = sorted(walk for walk in own if self._submodules[node].submodule.step_is_input_free(walk))
+            if free:
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} holds the host fields of {sorted(names)} and reports "
+                    f"step_is_input_free for {free}. `_pre_plan_for_batch` hands exec the step it declared in two "
+                    "cases: over the prepared rows, when the batch has its inputs, and over the bucket's template "
+                    "rows, for an input-free walk. A step over the template rows would take its host writes from the "
+                    "template, not from the requests."
                 )
 
     def node_dtype(self, node_name: str) -> torch.dtype | None:
@@ -1057,6 +1163,7 @@ class Engine:
                 num_slots=submodule_mgmt.num_slots,
                 enable_nvtx=self._enable_nvtx,
                 device_capability=self.device_capability,
+                head_shards=submodule_mgmt.head_shards,
                 capture_stream=capture_stream,
                 token_ladders=submodule_mgmt.token_ladders,
                 step_tokens=functools.partial(self._chunking.max_step_tokens, node_name),
@@ -1066,6 +1173,10 @@ class Engine:
                 node_name, submodule_mgmt, capture_stream,
             )
         self._bind_foreign_planners()
+
+        for node_name, submodule_mgmt in self._submodules.items():
+            for resource in submodule_mgmt.resources.values():
+                resource.check_captures(node_name, ag_runners[node_name].capture_configs, piecewise[node_name])
 
         # Every runner claims its static buffers before any of them captures:
         # nodes share resources, so a build driven by a later node would move
@@ -1100,7 +1211,8 @@ class Engine:
                         pw_runner.warmup_and_capture(
                             None if planned is None else {bucket for region, bucket in planned if region == label}
                         )
-                    if pw_runner.any_graphs:
+                    # an eager-fallback region serves calls without graphs, so it is kept
+                    if pw_runner.any_graphs or pw_runner.eager_fallback:
                         captured[label] = pw_runner
             submodule_mgmt.piecewise_runners = captured
         if plan is not None:
@@ -1256,7 +1368,7 @@ class Engine:
             # the dtype the region's activations run in; a node that keeps its
             # build dtypes without autocast declares none, and gets float32
             compute_dtype or torch.float32,
-            submodule_mgmt.joint_comm_group.world_size,
+            submodule_mgmt.head_shards,
         )
         apply_region_ladders(
             node_name, configs, submodule_mgmt.region_ladders, submodule_mgmt.token_ladders,
@@ -1286,6 +1398,7 @@ class Engine:
                 device_capability=self.device_capability,
                 capture_stream=capture_stream,
                 segment_keys=getattr(submodule_mgmt.submodule, "segment_keys", ()),
+                state_handles=getattr(submodule_mgmt.submodule, "state_handles", {}),
             )
             runners[label] = runner
         return runners
@@ -1424,7 +1537,6 @@ class Engine:
         resources = mgmt.resources
         wrapped = batch.per_request_info_wrapped
         tensors = batch.per_request_input_tensors
-        specs = mgmt.input_specs
         metadata = batch.per_request_input_metadata
         final_rids = batch.final_stream_rids
         # only a keyed walk probes the prefix cache (see _skip_cached_prefix);
@@ -1471,7 +1583,7 @@ class Engine:
                 req_inputs = prepare(
                     graph_walk=row_walk,
                     fwd_info=wrapped[rid],
-                    inputs=_row_inputs(batch.node_name, tensors, rid, specs),
+                    inputs=tensors.get(rid, {}),
                     resources=resources,
                     # the step that ends the last of the node's streams: it must
                     # flush whatever it held back (a vocoder's crossfade tail, the
@@ -1541,14 +1653,15 @@ class Engine:
             for rid in rids:
                 steps.pop(rid, None)
 
-    def inline_client_signals(
+    def inline_signals(
         self, node_name: str, graph_walk: str,
     ) -> dict[str, str]:
-        """The node's client signals that can ride inline this walk."""
+        """The node's signals that can ride inline this walk
+        (``NodeSubmodule.inline_signals``)."""
         mgmt = self._submodules.get(node_name)
         if mgmt is None:
             return {}
-        return mgmt.submodule.inline_client_signals(graph_walk)
+        return mgmt.submodule.inline_signals(graph_walk)
 
     def _prepare_chunk(
         self, batch: ExecutingBatch, rid: int, walk: str, chunk: ChunkRange,
@@ -1569,10 +1682,7 @@ class Engine:
             full = submodule.prepare_inputs(
                 graph_walk=walk,
                 fwd_info=batch.per_request_info_wrapped[rid],
-                inputs=_row_inputs(
-                    batch.node_name, batch.per_request_input_tensors, rid,
-                    self._submodules[batch.node_name].input_specs,
-                ),
+                inputs=batch.per_request_input_tensors.get(rid, {}),
                 resources=self._submodules[batch.node_name].resources,
                 is_final_stream_chunk=rid in batch.final_stream_rids,
                 input_metadata=batch.per_request_input_metadata.get(rid, EMPTY_INPUT_METADATA),
@@ -2264,9 +2374,6 @@ class Engine:
         ``(raw_outputs, step)``; ``raw_outputs`` is None when admit failed.
         """
         nvtx = self._enable_nvtx
-        cg_runner = submodule_mgmt.accelerator_graph_runner
-        submodule = submodule_mgmt.submodule
-        rids = list(ctx.padded_request_ids)
 
         if step is not None:
             if lease is not None and step.cg_key_info != lease.bucket.cg_key_info:
@@ -2308,6 +2415,35 @@ class Engine:
                 )
                 if nvtx:
                     range_pop()
+
+        try:
+            if step is not None:
+                step.begin_calls()
+            return self._forward_and_commit(
+                batch, submodule_mgmt, request_ids, inputs, req_info, ctx, lease, running_batched, step, set_launch,
+            )
+        finally:
+            if step is not None:
+                step.end_calls()
+
+    def _forward_and_commit(
+        self,
+        batch: ExecutingBatch,
+        submodule_mgmt: SubmoduleManagement,
+        request_ids: list[str],
+        inputs: list[NodeInputs],
+        req_info: Mapping[str, CurrentForwardPassInfo],
+        ctx: StepContext,
+        lease: SlotLease | None,
+        running_batched: bool,
+        step: SubmoduleStep | None,
+        set_launch: bool,
+    ) -> tuple[dict | None, SubmoduleStep | None]:
+        """preprocess → forward → commit, with the step's handles open."""
+        nvtx = self._enable_nvtx
+        cg_runner = submodule_mgmt.accelerator_graph_runner
+        submodule = submodule_mgmt.submodule
+        rids = list(ctx.padded_request_ids)
 
         laps = PhaseLaps("engine.")
         engine_inputs = ModelInputsFromEngine(
@@ -2362,11 +2498,13 @@ class Engine:
                 range_pop()
 
         if step is not None:
+            step.check_calls()
             if nvtx:
                 range_push("engine.commit")
             t0 = phase_start()
             try:
                 self._runner.commit(step)
+                step.commit_calls()
                 batch.committed = step
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
@@ -2401,11 +2539,12 @@ class Engine:
             ctx = batch.step_context
             if ctx.resident is not None:
                 ctx.resident.flush(ctx.resident_plan)
-            return cg_runner.run_forward(
+            out = cg_runner.run_forward(
                 lease, preprocessed,
                 plan_done_event=batch.preplan_event,
                 launch_started_event=release_event,
             )
+            return cg_runner.repeat(lease, out, ctx.repeats) if submodule_mgmt.may_repeat or ctx.repeats != 1 else out
         if release_event is not None:
             release_event.set()
         if running_batched:
@@ -3011,6 +3150,37 @@ class Engine:
         capped = [cap for cap in caps if cap is not None]
         return min(capped) if capped else None
 
+    def enable_repeats(self, node_name: str, walks: Collection[str]) -> None:
+        """Before capture: the deployment asks these walks of the node to repeat,
+        which turns on what the node says they need (``enable_repeats``)."""
+        mgmt = self._submodules[node_name]
+        mgmt.may_repeat = True
+        mgmt.submodule.enable_repeats(walks)
+        if (loopback := getattr(mgmt.submodule, "device_loopback", None)) is not None:
+            mgmt.resources[loopback.sampler].enable_device_loopback_reader()
+
+    def record_tokens(self, batch: ExecutingBatch, host_rows: HostRows, info_of) -> None:
+        self._submodules[batch.node_name].submodule.record_tokens(batch.step_context.graph_walk, host_rows, info_of)
+
+    def repeat_refusal(self, node_name: str, graph_walk: str, loop_back: Collection[str]) -> str | None:
+        """Why no step of this walk can replay with no host work between, or
+        None. After capture: its node must run the walk on resident tables,
+        carry every loop-back signal, and every resource must allow it."""
+        mgmt = self._submodules[node_name]
+        if mgmt.resident is None or graph_walk not in mgmt.resident.walks:
+            return "it doesn't run on resident tables (resident_walks, resident_planning)"
+        carries = mgmt.submodule.repeat_carry(graph_walk, loop_back)
+        if carries is None:
+            return "node: it keeps no device loop-back to carry between replays"
+        refusal = mgmt.accelerator_graph_runner.carry_refusal(graph_walk, carries)
+        if refusal is None:
+            step = mgmt.resident.captured_steps[graph_walk]
+            step.ctx.resident = mgmt.resident  # the capture's context; its step is over
+            refusal = self._runner.repeat_refusal(step)
+        if refusal is None:
+            mgmt.accelerator_graph_runner.accept_repeats(graph_walk, carries)
+        return refusal
+
     def batch_cap_varies(self, node_name: str, graph_walk: str) -> bool:
         """Whether this walk's ``get_max_batch_size`` can move between passes."""
         return self._submodules[node_name].submodule.batch_cap_varies(graph_walk)
@@ -3444,6 +3614,10 @@ class Engine:
         """The requests the conductor numbered after the request, newest first; see `Admission.newer_than`."""
         return self._runner.newer_than(request_id)
 
+    def older_than(self, request_id: int) -> list[str]:
+        """The requests the conductor numbered before the request, newest first (`Admission.older_than`)."""
+        return self._runner.older_than(request_id)
+
     def refusals(self) -> "list[Refusal]":
         """The waiting requests that didn't fit, oldest first, as `Admission.refusals` gives them."""
         return self._runner.refusals()
@@ -3793,6 +3967,7 @@ class Engine:
         """Open the request on every resource, then tell each submodule. All or
         nothing: a raise leaves the request on none of them."""
         self._runner.ingest_request(request_id, overrides, None if request_info is None else request_info.arrival)
+        self._state_setup.host_fields.open(request_id)
         if request_info is None:
             return
         try:
@@ -3826,6 +4001,7 @@ class Engine:
             if resource.reclaimable(request_id)
         }
         self._runner.remove_request(request_id)
+        self._state_setup.host_fields.remove_request(request_id)
         self._chunking.forget_request(request_id)
         for submodule_mgmt in self._submodules.values():
             submodule_mgmt.submodule.cleanup_request(request_id)

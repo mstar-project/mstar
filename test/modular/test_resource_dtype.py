@@ -12,6 +12,7 @@ from mstar.engine.resources import AttentionConfig, AttentionSpec, KVSpec
 from mstar.engine.resources.attn.config import AttnBackend
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
+from mstar.engine.resources.sampler.config import SamplerSpec
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.testing_utils.model import StubModel
 from mstar.worker.engine_manager import EngineManager
@@ -46,7 +47,7 @@ class _Model(StubModel):
         dtype = {"inherit": self._dtype, "fp16": torch.float16, "opted_out": None}[node_name]
         return NodePrecision(dtype)
 
-    def get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
         return _Node()
 
     def get_node_resources(self):
@@ -71,6 +72,22 @@ def _build(model, model_config=None) -> EngineManager:
             "node_groups": [{"node_names": sorted(model._nodes), "ranks": [0]}],
             **(model_config or {}),
         },
+        parallel_groups=WorkerParallelGroups(num_workers=1, global_rank=0),
+        transfer_engine_info=TransferEngineInfo(
+            my_entity_id="test", my_session_id="test",
+            transfer_engine=LocalTransferEngine("test"),
+        ),
+        model=model,
+        graph_runtime=types.SimpleNamespace(),
+    )
+
+
+def _build_hosting(model, hosted, placed) -> EngineManager:
+    """This worker hosts ``hosted`` of the nodes the deployment places."""
+    return EngineManager.build(
+        node_names=set(hosted),
+        device=torch.device("cpu"),
+        model_config={"node_groups": [{"node_names": sorted(placed), "ranks": [0]}]},
         parallel_groups=WorkerParallelGroups(num_workers=1, global_rank=0),
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="test", my_session_id="test",
@@ -130,3 +147,28 @@ def test_shared_resource_with_mismatched_node_dtypes_errors():
     assert _dtypes(_Model(torch.bfloat16, {"inherit", "fp16"}, kv_dtype=torch.float16)) == (
         torch.float16, torch.float16,
     )
+
+
+def test_a_worker_resolves_a_shared_resource_from_nodes_it_does_not_host():
+    # This worker hosts only "inherit" (bf16). Read from its local nodes alone, the cache
+    # would be bf16 here and fp16 on the worker hosting "fp16", and pages would move between
+    # the two in different dtypes.
+    model = _Model(torch.bfloat16, {"inherit", "fp16"})
+    with pytest.raises(ValueError, match=r"'kv' declares no dtype .* different dtypes"):
+        _build_hosting(model, hosted={"inherit"}, placed={"fp16", "inherit"})
+
+
+class _Sampling(_Model):
+    """A sampler over ``nodes``: a resource no pages move between workers for."""
+
+    def get_node_resources(self):
+        return [SamplerSpec(resource_key="sampler", nodes=self._nodes, vocab_size=8)]
+
+
+def test_a_resource_naming_a_node_no_group_places_still_loads():
+    # the sampler names "fp16", which the deployment places nowhere, so it never runs
+    manager = _build_hosting(_Sampling(torch.bfloat16, {"inherit", "fp16"}), hosted={"inherit"}, placed={"inherit"})
+    try:
+        assert "sampler" in manager.engine._resources, "a node that never runs has no precision to read"
+    finally:
+        manager.shutdown()

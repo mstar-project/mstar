@@ -6,7 +6,7 @@ from mstar.engine.resources.position.manager import RopeManager
 
 def test_apply_qk_follows_the_node_autocast_else_the_input_dtype(monkeypatch):
     """Under a node whose policy autocasts, RoPE runs in its dtype; with autocast
-    off, fp32 q/k stay fp32 (the kernel's portable path); rope_dtype overrides."""
+    off, q/k reach the kernel in their own dtype; rope_dtype overrides."""
     from mstar.engine.accelerator_graph_runner import autocast_scope
 
     kernel_dtypes = []

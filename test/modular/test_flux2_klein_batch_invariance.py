@@ -73,7 +73,7 @@ DEVICE = torch.device("cuda")
 
 @pytest.fixture(scope="module")
 def model() -> Flux2KleinModel:
-    m = Flux2KleinModel(model_path_hf=MODEL_REPO, attention_backend="sdpa", compile=False, accelerator_graph=False)
+    m = Flux2KleinModel(model_path_hf=MODEL_REPO, compile=False, accelerator_graph=False)
     m.set_config(Flux2KleinConfig.from_snapshot(resolve_snapshot_dir(MODEL_REPO)))
     return m
 
@@ -176,8 +176,6 @@ def _decode(model, subs, latents: list[torch.Tensor], batched: bool) -> list[tor
         return [img for img in stacked]
 
     with torch.inference_mode():
-        # in the VAE's dtype, as the decoder's input spec has the engine cast them
-        latents = [lat.to(decoder.vae.dtype) for lat in latents]
         if batched:
             return rows(decoder.forward(IMAGE_GEN_WALK, _eng(rids), latents=torch.stack(latents), grid=grid))
         return [rows(decoder.forward(IMAGE_GEN_WALK, _eng([rid]), latents=lat[None], grid=grid))[0]

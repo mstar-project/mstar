@@ -22,9 +22,11 @@ import torch
 pytest.importorskip("diffusers")
 from diffusers import UniPCMultistepScheduler  # noqa: E402
 
+from mstar.engine.precision import apply_precision  # noqa: E402
 from mstar.model.cosmos3 import constants as C  # noqa: E402
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer  # noqa: E402
 from mstar.model.cosmos3.config import Cosmos3Config  # noqa: E402
+from mstar.model.cosmos3.cosmos3_model import TRANSFORMER_PRECISION  # noqa: E402
 from mstar.model.cosmos3.submodules import (  # noqa: E402
     ACTION_GEN_LOOP,
     ATTN,
@@ -272,7 +274,7 @@ def test_embed_action_takes_fp32_action_latents() -> None:
     latents, cast the way the vision band is in ``_patchify_and_pack_latents``."""
     from mstar.model.cosmos3.tests.test_action import _cfg
 
-    model = Cosmos3OmniTransformer(_cfg()).eval().to(torch.bfloat16)
+    model = apply_precision(Cosmos3OmniTransformer(_cfg()).eval(), TRANSFORMER_PRECISION)
     lat = torch.randn(1, CHUNK, model.action_dim)
     args = (torch.tensor([1]), torch.full((CHUNK,), 500.0), [(CHUNK, 1, 1)], [torch.arange(CHUNK)], torch.bfloat16)
     with torch.no_grad():

@@ -92,7 +92,7 @@ def main():
         for node in ("conformer_encoder", "nano_llm"):
             policy = model.get_node_precision(node) if args.precision == "bf16" else NodePrecision(None)
             sub = apply_precision(
-                model.get_submodule(node, device="cuda", autocast_dtype=policy.param_dtype), policy,
+                model.get_submodule(node, device="cuda", precision=policy), policy,
             )
             if policy.autocast:
                 # only the encoder autocasts, and encode_clip is its offline entry

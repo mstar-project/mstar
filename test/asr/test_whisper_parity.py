@@ -60,7 +60,7 @@ def models():
 
 def test_encoder_matches_hf_on_real_audio(models):
     model, hf = models
-    enc_sub = model.get_submodule("audio_encoder", device="cuda", autocast_dtype=torch.bfloat16)
+    enc_sub = model.get_submodule("audio_encoder", device="cuda", precision=model.get_node_precision("audio_encoder"))
     worst = 0.0
     for path in _served.utterances(4):
         wave = model.load_audio(str(path), "cpu").data
@@ -89,8 +89,8 @@ def test_word_timestamps_match_hf_token_timestamps(models):
     from mstar.model.whisper.components import alignment
 
     processor = WhisperProcessor.from_pretrained(_snapshot())
-    dec_sub = model.get_submodule("decoder", device="cuda", autocast_dtype=torch.bfloat16)
-    enc_sub = model.get_submodule("audio_encoder", device="cuda", autocast_dtype=torch.bfloat16)
+    dec_sub = model.get_submodule("decoder", device="cuda", precision=model.get_node_precision("decoder"))
+    enc_sub = model.get_submodule("audio_encoder", device="cuda", precision=model.get_node_precision("audio_encoder"))
     generation_config = hf.generation_config
     within, total = 0, 0
     for path in _served.utterances(4):

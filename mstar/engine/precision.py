@@ -57,17 +57,20 @@ class NodePrecision:
         return self.autocast_dtype or self.param_dtype
 
 
-def fp32_names(module: torch.nn.Module, globs: tuple[str, ...]) -> set[str]:
+def fp32_names(module: torch.nn.Module, globs: tuple[str, ...], at: str | None = None) -> set[str]:
     """Names of the modules, params and buffers ``globs`` match. A glob that
     matches nothing is an error: it would otherwise be a silently ineffective
-    setting."""
+    setting. With ``at``, ``module`` is the part of a node at that path: names are
+    matched under it, and a glob that matches another part is no error here."""
     names = [name for name, _ in module.named_modules() if name]
     names += [name for name, _ in module.named_parameters()]
     names += [name for name, _ in module.named_buffers()]
+    if at is not None:
+        names = [at] + [f"{at}.{name}" for name in names]
     matched: set[str] = set()
     for glob in globs:
         hits = fnmatch.filter(names, glob)
-        if not hits:
+        if not hits and at is None:
             raise ValueError(
                 f"fp32_modules glob {glob!r} matches no module, param or buffer of "
                 f"{type(module).__name__}"
@@ -76,14 +79,14 @@ def fp32_names(module: torch.nn.Module, globs: tuple[str, ...]) -> set[str]:
     return matched
 
 
-def _target_dtypes(module: torch.nn.Module, precision: NodePrecision):
+def _target_dtypes(module: torch.nn.Module, precision: NodePrecision, at: str | None = None):
     """Each floating param and buffer with its owner, its name in the owner,
     its full name, and the dtype ``precision`` gives it (None: keep it).
 
     A tensor already in a quantized dtype (fp8, fp4: below 16 bits) is left out:
     a quant pass or a pre-quantized checkpoint put it there with its scales, and
     a cast would undo it."""
-    islands = fp32_names(module, precision.fp32_modules)
+    islands = fp32_names(module, precision.fp32_modules, at)
 
     def pinned(name: str) -> bool:
         return any(name == top or name.startswith(top + ".") for top in islands)
@@ -93,37 +96,74 @@ def _target_dtypes(module: torch.nn.Module, precision: NodePrecision):
             for local, tensor in kind.items():
                 if tensor is None or not tensor.is_floating_point() or tensor.dtype.itemsize < 2:
                     continue
-                full = f"{prefix}.{local}" if prefix else local
+                full = ".".join(part for part in (at, prefix, local) if part)
                 yield child, kind, local, full, torch.float32 if pinned(full) else precision.param_dtype
 
 
-def apply_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:
+def apply_precision(module: torch.nn.Module, precision: NodePrecision, at: str | None = None) -> torch.nn.Module:
     """Cast ``module``'s floating params and buffers to ``precision``, in place.
 
-    Call it on the meta module before ``to_empty`` so storage is allocated in its
-    final dtype; on a loaded module it casts, and is a no-op once applied. A
+    Call it before the weights load, or use `materialize` on a meta module, so
+    each param is allocated in its final dtype. ``at`` is as in `materialize`. A
     param keeps its identity (``.data`` is swapped), so attributes a loader hung
     on it survive, and a module's own ``_apply`` is not consulted.
     """
-    for child, kind, local, _, dtype in list(_target_dtypes(module, precision)):
-        tensor = kind[local]
-        if dtype is None or tensor.dtype == dtype:
-            continue
-        if kind is child._parameters:
-            tensor.data = tensor.data.to(dtype)
-        else:
-            kind[local] = tensor.to(dtype)
+    for child, kind, local, _, dtype in list(_target_dtypes(module, precision, at)):
+        _cast(child, kind, local, dtype)
     return module
 
 
-def precision_mismatches(module: torch.nn.Module, precision: NodePrecision) -> list[str]:
-    """Floating params of ``module`` not in the dtype ``precision`` gives them.
-    After every node is cast, a mismatch is a module two nodes share under
-    policies that disagree: the later cast won."""
-    return [
+def materialize(
+    module: torch.nn.Module, precision: NodePrecision, device: torch.device | str, at: str | None = None,
+) -> torch.nn.Module:
+    """Allocate ``module``, built on the meta device, on ``device`` in the dtypes
+    ``precision`` gives it, so the checkpoint loads into each param in its final
+    dtype. ``at`` is ``module``'s path in the node when it is only a part of it,
+    since the policy's globs name paths in the node."""
+    return apply_precision(module, precision, at).to_empty(device=device)
+
+
+def apply_loaded_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:
+    """`apply_precision` on a node whose weights have loaded. It only narrows."""
+    targets = list(_target_dtypes(module, precision))
+    widened = [
         f"{full} ({kind[local].dtype}, policy {dtype})"
+        for _, kind, local, full, dtype in targets
+        if dtype is not None and kind[local].dtype != dtype and kind[local].dtype.itemsize <= dtype.itemsize
+    ]
+    if widened:
+        raise ValueError(
+            f"{type(module).__name__} loaded tensors narrower than its precision gives them, and widening "
+            f"them would keep their rounded values: {widened[:5]}{' ...' if len(widened) > 5 else ''}. "
+            "The model has to allocate them in that dtype before the weights load (`materialize`), "
+            "or the deployment's `nodes.<name>.precision` block must not widen them"
+        )
+    for child, kind, local, _, dtype in targets:
+        _cast(child, kind, local, dtype)
+    return module
+
+
+def _cast(child: torch.nn.Module, kind: dict, local: str, dtype: torch.dtype | None) -> None:
+    tensor = kind[local]
+    if dtype is None or tensor.dtype == dtype:
+        return
+    if kind is child._parameters:
+        tensor.data = tensor.data.to(dtype)
+    else:
+        kind[local] = tensor.to(dtype)
+
+
+def policy_dtypes(
+    module: torch.nn.Module, precision: NodePrecision,
+) -> list[tuple[tuple[int, ...], str, torch.dtype]]:
+    """Each floating param and buffer of ``module`` that ``precision`` casts, as
+    a key for the tensor, its full name and its dtype. A param is keyed by its
+    identity, which a cast keeps, and a buffer by its owner and its name there,
+    so a tensor gives the same key under every name and in every node."""
+    return [
+        ((id(kind[local]),) if kind is child._parameters else (id(child), local), full, dtype)
         for child, kind, local, full, dtype in _target_dtypes(module, precision)
-        if kind is child._parameters and dtype is not None and kind[local].dtype != dtype
+        if dtype is not None
     ]
 
 

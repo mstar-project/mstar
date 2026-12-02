@@ -35,7 +35,7 @@ from __future__ import annotations
 import itertools
 import logging
 from collections.abc import Mapping
-from dataclasses import asdict
+from dataclasses import asdict, replace
 from pathlib import Path
 from typing import Any
 
@@ -368,19 +368,6 @@ class CosyVoice3Model(Model):
                 raise ValueError(
                     f"{config_path}: {cap} concurrent requests need {self._flow_kv_pages(cap)} pages of "
                     f"resources.{FLOW_KV}: each keeps two streams of {self.config.flow_cache_frames} frames"
-                )
-        from mstar.model.base import serving_resources
-
-        try:
-            specs = serving_resources(self, config)
-        except ValueError:
-            return  # a `resources:` block the validation's resource checks report
-        for spec in specs:
-            if isinstance(spec, RecurrentStateSpec) and spec.config.usable_slots < cap:
-                raise ValueError(
-                    f"{config_path}: {cap} concurrent requests (max_concurrent_requests) need as many slots "
-                    f"in resources.{spec.resource_key}, which holds {spec.config.usable_slots}; raise its "
-                    "max_slots or lower max_concurrent_requests"
                 )
 
     def _flow_kv_pages(self, requests: int) -> int:
@@ -859,10 +846,8 @@ class CosyVoice3Model(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
-        sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
-        del sp_group
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         if node_name == SPEAKER_ENCODER_NODE:
@@ -870,7 +855,7 @@ class CosyVoice3Model(Model):
 
             submodule = SpeakerEncoderSubmodule(self._reference_encoder(device), self.config)
         elif node_name == LM_NODE:
-            submodule = self._create_lm_submodule(device, tp_group, autocast_dtype)
+            submodule = self._create_lm_submodule(device, tp_group, precision)
         elif node_name == FLOW_NODE:
             submodule = self._create_flow_submodule(device)
         elif node_name == HIFT_NODE:
@@ -911,14 +896,15 @@ class CosyVoice3Model(Model):
             self._shared[key] = ReferenceEncoder(tokenizer, mel, campplus)
         return self._shared[key]
 
-    def _create_lm_submodule(self, device: str, tp_group=None, autocast_dtype: torch.dtype | None = None):
-        from mstar.model.chatterbox.loader import materialize
+    def _create_lm_submodule(self, device: str, tp_group=None, precision: NodePrecision = NodePrecision(None)):
+        from mstar.model.chatterbox.loader import materialize_checkpointed
         from mstar.model.cosyvoice3.components.lm import CosyVoice3LM
         from mstar.model.cosyvoice3.submodules import LMSubmodule
 
         with torch.device("meta"):
             model = CosyVoice3LM(self.config.lm, comm_group=tp_group)
-        materialize(model, device, autocast_dtype or self._lm_dtype)
+        precision = replace(precision, param_dtype=precision.param_dtype or self._lm_dtype)
+        materialize_checkpointed(model, precision, device, at="model")
         model.keep_head_in_float32()  # before loading, so the checkpoint's head is not rounded through bfloat16
         model.load_weights((k, v.to(device)) for k, v in self._state_dict(self.config.llm_weights))
         return LMSubmodule(model.eval(), self.config)
