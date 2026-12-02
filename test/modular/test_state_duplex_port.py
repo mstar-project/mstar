@@ -381,7 +381,9 @@ def test_mamba2_and_causal_conv_on_the_device_equal_the_mixer_s_own_math():
     resources = {}
     for key in (MAMBA_STATE, MAMBA):
         resources[key] = build_resource(specs[key], EngineResourceInfo(
-            device=device, kv_dtype=torch.float32, dependencies={dep: specs[dep] for dep in specs[key].depends_on()}))
+            device=device, compute_dtype=torch.float32,
+            dependencies={dep: specs[dep] for dep in specs[key].depends_on()},
+        ))
     handle = build_handle(value, resources, _resolve([value], StateSetup()))
     layer.bind_state({MAMBA_STATE: handle})
     runner = StepRunner(resources)

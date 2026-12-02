@@ -31,6 +31,7 @@ from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunne
 from mstar.engine.node_dtype import resolve_model_dtype
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnConfig,
@@ -238,7 +239,11 @@ def _stored(spec, kv_dtype: torch.dtype | None):
     """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it."""
     if not isinstance(spec, RecurrentStateSpec):
         return spec
-    blocks = {name: replace(block, dtype=block.resolved_dtype(kv_dtype)) for name, block in spec.config.blocks.items()}
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)
+    blocks = {
+        name: replace(block, dtype=block.resolved_dtype(info, spec.resource_key))
+        for name, block in spec.config.blocks.items()
+    }
     return replace(spec, config=replace(spec.config, blocks=blocks))
 
 
@@ -311,8 +316,10 @@ def test_qwen3_5_stored_dtype_equals_the_hand_written_rule(ssm_dtype, head_k_dim
 
 def test_qwen3_5_conv_follows_the_engine_dtype_and_its_state_does_not():
     blocks = {spec.resource_key: spec for spec in node_resources(_qwen3_5(**QWEN3_5["9B"]))}[GDN_STATE].config.blocks
-    assert blocks["conv"].resolved_dtype(torch.float16) is torch.float16, "the conv would run on bf16 in an fp16 model"
-    assert blocks["state"].resolved_dtype(torch.float16) is torch.float32, "the state's dtype comes from the checkpoint"
+    fp16 = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float16)
+    conv, state = (blocks[name].resolved_dtype(fp16, GDN_STATE) for name in ("conv", "state"))
+    assert conv is torch.float16, "the conv would run on bf16 in an fp16 model"
+    assert state is torch.float32, "the state's dtype comes from the checkpoint"
 
 
 # Qwen/Qwen3.5-9B cut to 4 layers, all full attention, so no layer reads the GDN pool, whose axes may then be 0.

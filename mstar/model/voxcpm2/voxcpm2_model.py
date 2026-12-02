@@ -201,7 +201,9 @@ class VoxCPM2Model(Model):
         def lm(name: str, stack: MiniCPM4Config, read: str, positions: Positions | None = None) -> Array:
             return Array(
                 name, nodes={"Talker"}, layers=frozenset(range(stack.num_hidden_layers)),
-                entry=KVEntry(heads=stack.num_key_value_heads, head_dim=stack.head_dim),
+                # the Talker runs outside autocast, so its caches can't take its dtype; bf16 is what its weights
+                # load in
+                entry=KVEntry(heads=stack.num_key_value_heads, head_dim=stack.head_dim, dtype=torch.bfloat16),
                 max_len=self.config.max_length, positions=positions,
                 reads={read: Read(mask=Causal(), op=Attend(q_heads=stack.num_attention_heads))},
             )

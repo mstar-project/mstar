@@ -258,8 +258,12 @@ class _DependentSpec(NodeResourceSpec):
 
 
 class _Submodule:
-    disable_autocast = True
+    # computes in the engine's model dtype, which its resources take
+    disable_autocast = False
     forward = forward_batched = None
+
+    def get_autocast_dtype(self):
+        return None
 
     def requires_grad_(self, flag):
         return self
@@ -528,7 +532,7 @@ def _cp_attention(
         spec.shard_key = "shard"
         dependencies["shard"] = SeqShardSpec("shard", {NODE}, ("main",), 0, exchange=exchange)
     info = EngineResourceInfo(
-        device=device, joint_comm_group=joint, kv_dtype=dtype, dependencies=dependencies,
+        device=device, joint_comm_group=joint, compute_dtype=dtype, dependencies=dependencies,
         # SP placement replicates the node over the SP ranks, heads split over TP alone
         replicated_over_sp=joint.sp_group.world_size > 1,
     )
@@ -797,7 +801,7 @@ def _window_split(group: CommGroup) -> None:
         SeqShardSpec("shard", {NODE}, ("main",), 0, exchange="all_gather"),
     ])
     window = specs["window"]
-    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, replicated_over_sp=True)
+    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, replicated_over_sp=True)
     attn = AttentionManager.build(window, replace(info, dependencies={k: specs[k] for k in window.depends_on()}))
     assert attn._split_exchange == "kv_gather"
     shard = SequenceShard.build(specs["shard"], info)
@@ -1427,7 +1431,7 @@ def _cosmos3_resources(model, joint: JointGroups) -> dict:
     by_key = resolve_spec_dependencies(specs)
     res = {
         key: build_resource(spec, EngineResourceInfo(
-            device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, nodes=frozenset(spec.nodes),
+            device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, nodes=frozenset(spec.nodes),
             dependencies={dep: by_key[dep] for dep in spec.depends_on()},
         ))
         for key, spec in by_key.items()
@@ -1791,7 +1795,7 @@ def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, ba
         joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     with caplog.at_level(logging.WARNING, logger=fi_mod.logger.name):
         # nothing here touches the device but the check of its type, so no GPU is needed
-        _cp_attention(joint, torch.device("cuda", 0), torch.float32, flashinfer_backend=backend)
+        _cp_attention(joint, torch.device("cuda", 0), torch.bfloat16, flashinfer_backend=backend)
     assert any("fa2" in r.getMessage() for r in caplog.records) == (outcome == "warned")
 
 
@@ -1827,7 +1831,7 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     ])
     window = specs["window"]
     # nothing here touches the device but the check of its type, so no GPU is needed
-    info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, kv_dtype=torch.float32,
+    info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, compute_dtype=torch.bfloat16,
                               replicated_over_sp=over_sp, dependencies={"kv": kv})
     attn = AttentionManager.build(window, info)
     resources = {"kv": types.SimpleNamespace(placement=kv.config.place(joint, "kv"))}
@@ -1952,7 +1956,7 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
         def run(split: bool, compiled: bool) -> list[torch.Tensor]:
             res = {
                 key: build_resource(spec, EngineResourceInfo(
-                    device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, nodes=frozenset(spec.nodes),
+                    device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, nodes=frozenset(spec.nodes),
                     dependencies={dep: by_key[dep] for dep in spec.depends_on()},
                     replicated_over_sp=placed,
                 ))

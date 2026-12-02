@@ -116,7 +116,7 @@ def _served(dtype: torch.dtype) -> Served:
     else:
         config = node.vision_config
         (spec,) = build_specs([vision_array(config)], kernel_settings={VISION_ATTN: vision_kernel_settings(config)})
-        attn = build_resource(spec, EngineResourceInfo(device=torch.device("cuda"), kv_dtype=dtype))
+        attn = build_resource(spec, EngineResourceInfo(device=torch.device("cuda"), compute_dtype=dtype))
     bind_vision(node, attn)
     return Served(node, attn)
 
