@@ -1374,12 +1374,13 @@ them by that name:</p>
 <span class="w">  </span><span class="nt">kv_cache</span><span class="p">:</span>
 <span class="w">    </span><span class="nt">max_num_pages</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">1024</span><span class="w">      </span><span class="c1"># also: page_size, max_seq_len, cpu_offload_pages,</span>
 <span class="w">                             </span><span class="c1"># prefix_cache, prefix_cache_salt, prefix_cache_tp,</span>
-<span class="w">                             </span><span class="c1"># context_parallel</span>
+<span class="w">                             </span><span class="c1"># context_parallel, dtype</span>
 <span class="w">  </span><span class="nt">talker_attn</span><span class="p">:</span>
-<span class="w">    </span><span class="nt">flashinfer_backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fa2</span><span class="w">  </span><span class="c1"># also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha</span>
+<span class="w">    </span><span class="nt">flashinfer_backend</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">fa2</span><span class="w">  </span><span class="c1"># also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha,</span>
+<span class="w">                             </span><span class="c1"># dtype</span>
 <span class="w">  </span><span class="nt">vit_attn</span><span class="p">:</span><span class="w">                  </span><span class="c1"># a cacheless (ragged) attention resource</span>
 <span class="w">    </span><span class="nt">max_segments_per_request</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2</span><span class="w">  </span><span class="c1"># also: max_segments_per_step, max_tokens_per_request,</span>
-<span class="w">                                 </span><span class="c1"># flashinfer_backend</span>
+<span class="w">                                 </span><span class="c1"># flashinfer_backend, dtype</span>
 <span class="w">  </span><span class="nt">seq_shard</span><span class="p">:</span><span class="w">                 </span><span class="c1"># a node's sequence shard (SP ranks)</span>
 <span class="w">    </span><span class="nt">min_tokens</span><span class="p">:</span><span class="w"> </span><span class="l l-Scalar l-Scalar-Plain">2048</span><span class="w">         </span><span class="c1"># steps below this run copied on every SP rank; also: exchange</span>
 <span class="w">  </span><span class="nt">linear_attn</span><span class="p">:</span><span class="w">               </span><span class="c1"># a recurrent layer's resource (GDN, Mamba-2)</span>
@@ -1401,6 +1402,15 @@ argmax, and the engine from capturing a twin of each batched bucket for them. A 
 whose vocabulary is past 4096 has them by default (see <code class="docutils literal notranslate"><span class="pre">SamplerSpec</span></code> in
 <a class="reference internal" href="adding_models.html"><span class="doc">Adding a New Model</span></a>), so a deployment that never samples greedily can save their capture
 memory and time this way.</p>
+<p><code class="docutils literal notranslate"><span class="pre">dtype</span></code> (for example <code class="docutils literal notranslate"><span class="pre">dtype:</span> <span class="pre">bfloat16</span></code>) sets one resource’s storage dtype: a float
+of 16 bits or more. fp8 and fp4 are refused, since a quantized cache needs scales, not a
+cast. A paged KV cache in float32 is a load error too: the attention backends that read
+paged caches take float16 and bfloat16 only. Paged and ring KV caches,
+attention, cross-attention and ragged attention accept it. Without it, a resource takes
+the dtype its model declared for it, and otherwise the dtype of the nodes that use it. An
+attention resource takes its KV cache’s dtype before its nodes’. A resource whose nodes
+run without autocast, or in different dtypes, and that declares no dtype fails at load.
+The full resolution order is in <a class="reference internal" href="adding_models.html"><span class="doc">Adding a New Model</span></a>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">prefix_cache:</span> <span class="pre">false</span></code> turns cross-request prefix reuse off for that cache, and
 <code class="docutils literal notranslate"><span class="pre">prefix_cache_salt</span></code> keeps two otherwise identical deployments off each other’s
 cached pages. A single request opts out by sending <code class="docutils literal notranslate"><span class="pre">prefix_cache=False</span></code>, which

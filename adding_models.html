@@ -1999,6 +1999,35 @@ dropped bucket: its steps replay the plain bucket. Lean resources: the LoRA pool
 steps none of whose rows names an adapter, in every kind of capture; and a sampler (see
 <code class="docutils literal notranslate"><span class="pre">SamplingReqConfig</span></code>), for steps whose rows all sample greedily, in batched captures. A
 model declares nothing for these.</p>
+<p><strong>Resource dtype.</strong> <code class="docutils literal notranslate"><span class="pre">KVConfig</span></code> (paged and ring), <code class="docutils literal notranslate"><span class="pre">BoundedKVConfig</span></code>,
+<code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">CrossAttentionConfig</span></code> and <code class="docutils literal notranslate"><span class="pre">RaggedAttentionConfig</span></code> each take an
+optional <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, as does each <code class="docutils literal notranslate"><span class="pre">RecurrentBlockConfig</span></code> of a recurrent pool. For a cache
+or pool, <code class="docutils literal notranslate"><span class="pre">dtype</span></code> is the storage dtype. For an attention resource, it is the dtype the
+kernel is planned in. The engine resolves each resource’s dtype once, at load:</p>
+<ol class="arabic simple">
+<li><p>the spec’s own <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, if set;</p></li>
+<li><p>for <code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code> and <code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec</span></code> only, the <code class="docutils literal notranslate"><span class="pre">dtype</span></code> of the KV cache
+they read, because the kernel is planned against those pages;</p></li>
+<li><p>otherwise, the dtype that every local node of the resource resolved to.</p></li>
+</ol>
+<p>If none of these gives a dtype, loading fails. This happens when the resource’s nodes run
+without autocast (<code class="docutils literal notranslate"><span class="pre">disable_autocast</span></code>, or a model whose <code class="docutils literal notranslate"><span class="pre">get_autocast_dtype</span></code> returns
+<code class="docutils literal notranslate"><span class="pre">None</span></code>), or when they run in different dtypes. The engine never falls back to the
+model-wide dtype, and never silently allocates fp32. Declare the dtype on the spec in
+those cases. For example, Waypoint’s DiT runs without autocast, so its ring declares
+<code class="docutils literal notranslate"><span class="pre">RingKVConfig(...,</span> <span class="pre">dtype=torch.bfloat16)</span></code>. Its attention, which declares nothing, then
+follows the ring.</p>
+<p>A resource can also store in a different dtype from the one its nodes compute in. A node
+in fp32 whose KV declares <code class="docutils literal notranslate"><span class="pre">KVEntry(...,</span> <span class="pre">dtype=torch.bfloat16)</span></code> gets bf16 pages, and its
+attention is planned in bf16. <code class="docutils literal notranslate"><span class="pre">dtype</span></code> is a plain storage dtype (float16, bfloat16,
+float32, or float64 for a CPU reference run): an fp8 or fp4 cache needs scales and a kernel that reads them, so a quantized
+dtype is a load error here, as is an integer or bool one. The FlashInfer, FlashInfer MLA
+and dense attention backends have kernels for float16 and bfloat16 only, so an attention
+on one of them that resolves to float32 is a load error. Of the CUDA backends, only flex,
+which reads ring caches, takes float32.</p>
+<p>RoPE has no storage dtype on CUDA. Its <code class="docutils literal notranslate"><span class="pre">rope_dtype</span></code> and <code class="docutils literal notranslate"><span class="pre">rope_table_dtype</span></code> set the
+rotation’s math and table; on XPU, the cos/sin cache is stored in <code class="docutils literal notranslate"><span class="pre">rope_dtype</span></code>, else in
+the nodes’ dtype.</p>
 <p>Orpheus’s declarations build four specs for its one autoregressive node, a <code class="docutils literal notranslate"><span class="pre">KVSpec</span></code>, an
 <code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code>, a <code class="docutils literal notranslate"><span class="pre">PositionSpec</span></code> and a <code class="docutils literal notranslate"><span class="pre">SamplerSpec</span></code>. Its <code class="docutils literal notranslate"><span class="pre">snac_decoder</span></code> node appears
 in no declaration, so it receives no state:</p>
@@ -2771,7 +2800,9 @@ Omnilingual ASR are examples.</p>
 that is numerically sensitive. Such a submodule sets <code class="docutils literal notranslate"><span class="pre">disable_autocast</span> <span class="pre">=</span> <span class="pre">True</span></code>. The
 engine then does not cast its parameters to the autocast dtype, does not wrap its
 forward in autocast, and explicitly disables any enclosing autocast. These two class
-attributes replace the removed <code class="docutils literal notranslate"><span class="pre">get_stateless_flavor</span></code> method.</p>
+attributes replace the removed <code class="docutils literal notranslate"><span class="pre">get_stateless_flavor</span></code> method. Such a node has no
+dtype for its resources to inherit, so every resource it uses must declare one (see
+<span class="xref std std-ref">Step 2a</span>).</p>
 <p>The engine runs float32 matmuls as TF32 in every process
 (<code class="docutils literal notranslate"><span class="pre">torch.set_float32_matmul_precision(&quot;high&quot;)</span></code>). A node that needs full fp32, for
 example a flow solve that amplifies TF32 rounding, sets
@@ -3828,10 +3859,10 @@ that a misspelled setting is never silently ignored:</p>
 <tbody>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">KVSpec</span></code> with <code class="docutils literal notranslate"><span class="pre">PagedKVConfig</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">max_num_pages</span></code>, <code class="docutils literal notranslate"><span class="pre">page_size</span></code>, <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>, <code class="docutils literal notranslate"><span class="pre">cpu_offload_pages</span></code>,
-<code class="docutils literal notranslate"><span class="pre">prefix_cache</span></code>, <code class="docutils literal notranslate"><span class="pre">prefix_cache_salt</span></code>, <code class="docutils literal notranslate"><span class="pre">context_parallel</span></code> (see below)</p></td>
+<code class="docutils literal notranslate"><span class="pre">prefix_cache</span></code>, <code class="docutils literal notranslate"><span class="pre">prefix_cache_salt</span></code>, <code class="docutils literal notranslate"><span class="pre">context_parallel</span></code> (see below), <code class="docutils literal notranslate"><span class="pre">dtype</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">KVSpec</span></code> with <code class="docutils literal notranslate"><span class="pre">RingKVConfig</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">num_sessions</span></code></p></td>
+<td><p><code class="docutils literal notranslate"><span class="pre">num_sessions</span></code>, <code class="docutils literal notranslate"><span class="pre">dtype</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">BoundedKVSpec</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">max_slots</span></code></p></td>
@@ -3854,18 +3885,19 @@ slot for a request is refused at startup.</p></td>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">AttentionSpec</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">flex</span></code> /
 <code class="docutils literal notranslate"><span class="pre">xpu_paged</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>),
-<code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
+<code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>), <code class="docutils literal notranslate"><span class="pre">dtype</span></code></p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
-(<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>)</p></td>
+(<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code>), <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> (<code class="docutils literal notranslate"><span class="pre">true</span></code> / <code class="docutils literal notranslate"><span class="pre">false</span></code>),
+<code class="docutils literal notranslate"><span class="pre">dtype</span></code></p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">RaggedAttentionSpec</span></code></p></td>
 <td><p><code class="docutils literal notranslate"><span class="pre">backend</span></code> (<code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">flashinfer</span></code> / <code class="docutils literal notranslate"><span class="pre">aiter</span></code> / <code class="docutils literal notranslate"><span class="pre">dense</span></code> / <code class="docutils literal notranslate"><span class="pre">cudnn</span></code>), <code class="docutils literal notranslate"><span class="pre">flashinfer_backend</span></code>
 (unset by default: a self-attention reads the <code class="docutils literal notranslate"><span class="pre">ragged_attention</span></code> kernel table; any name,
 <code class="docutils literal notranslate"><span class="pre">auto</span></code> / <code class="docutils literal notranslate"><span class="pre">fa2</span></code> / <code class="docutils literal notranslate"><span class="pre">fa3</span></code> / <code class="docutils literal notranslate"><span class="pre">cudnn</span></code> / <code class="docutils literal notranslate"><span class="pre">cutlass</span></code>, runs that FlashInfer backend and no
 table), <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>,
-<code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>, <code class="docutils literal notranslate"><span class="pre">max_tokens_per_request</span></code>. The ceilings size CUDA-graph
+<code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>, <code class="docutils literal notranslate"><span class="pre">max_tokens_per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">dtype</span></code>. The ceilings size CUDA-graph
 buckets, which is a memory-against-coverage trade the deployment makes, not the model.
 A resource sized per step refuses <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>, which it would ignore.</p></td>
 </tr>
@@ -3891,6 +3923,10 @@ pool of every node the model’s spec reaches</p></td>
 </tbody>
 </table>
 </div>
+<p><code class="docutils literal notranslate"><span class="pre">dtype</span></code> takes a torch dtype name, such as <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> or <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code>, and sets
+the resource’s dtype as if the model had declared it on the spec (see
+<span class="xref std std-ref">Step 2a</span>). A name that is not a torch dtype, or a
+dtype that is not a float of 16 bits or more, is a load error.</p>
 <p>Tune the cache shape on the KV resource, not on the attention resource that reads it. For
 example, <code class="docutils literal notranslate"><span class="pre">configs/qwen3tts.yaml</span></code> selects FA2 under <code class="docutils literal notranslate"><span class="pre">talker_attn</span></code>,
 <code class="docutils literal notranslate"><span class="pre">configs/cosmos3_nano.yaml</span></code> sets the page count under its paged KV key, and

@@ -1079,8 +1079,8 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># the shortest source prefix a request may have: the slots also hold the part</span>
     <span class="c1"># of a sink its source doesn't cover, which is largest for the shortest source</span>
     <span class="n">min_source_len</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>
-    <span class="c1"># None is the engine's KV dtype (``EngineResourceInfo.kv_dtype``), settled when</span>
-    <span class="c1"># the resource is built</span>
+    <span class="c1"># None is its nodes' common dtype (``EngineResourceInfo.resolve_dtype``), settled</span>
+    <span class="c1"># when the resource is built</span>
     <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
     <span class="c1"># A step's tokens join the stream last-first. Only for attention that</span>
     <span class="c1"># ignores key order, where it decides which of the oldest step's tokens are</span>

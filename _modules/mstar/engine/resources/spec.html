@@ -1041,6 +1041,8 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">TYPE_CHECKING</span><span class="p">,</span> <span class="n">Any</span><span class="p">,</span> <span class="n">ClassVar</span><span class="p">,</span> <span class="n">Literal</span><span class="p">,</span> <span class="n">NamedTuple</span><span class="p">,</span> <span class="n">Protocol</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
+
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.attn.config</span><span class="w"> </span><span class="kn">import</span> <span class="n">SpExchange</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.base</span><span class="w"> </span><span class="kn">import</span> <span class="n">Resource</span>
@@ -1508,6 +1510,39 @@ window.runMermaid = runMermaid;</script>
     <span class="n">_derive</span><span class="p">(</span><span class="n">by_key</span><span class="p">)</span>
     <span class="k">if</span> <span class="n">overrides</span><span class="p">:</span>
         <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"Resource specs after YAML overrides: </span><span class="si">%s</span><span class="s2">"</span><span class="p">,</span> <span class="n">specs</span><span class="p">)</span></div>
+
+
+
+<span class="c1"># what a cast can store into: the floats of 16 bits or more (float64 for CPU reference runs)</span>
+<span class="n">PLAIN_STORAGE_DTYPES</span> <span class="o">=</span> <span class="p">(</span><span class="n">torch</span><span class="o">.</span><span class="n">float16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">bfloat16</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">float64</span><span class="p">)</span>
+
+
+<div class="viewcode-block" id="require_unscaled_dtype">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.spec.html#mstar.engine.resources.require_unscaled_dtype">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">require_unscaled_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">what</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Refuse a storage dtype a plain cast can't fill: a quantized float (fp8, fp4)</span>
+<span class="sd">    needs scales and a kernel that reads them, which a ``.to()`` would silently</span>
+<span class="sd">    saturate or underflow; an integer or bool would truncate."""</span>
+    <span class="k">if</span> <span class="n">dtype</span> <span class="ow">in</span> <span class="n">PLAIN_STORAGE_DTYPES</span><span class="p">:</span>
+        <span class="k">return</span> <span class="n">dtype</span>
+    <span class="k">if</span> <span class="n">dtype</span><span class="o">.</span><span class="n">is_floating_point</span> <span class="ow">and</span> <span class="n">dtype</span><span class="o">.</span><span class="n">itemsize</span> <span class="o">&lt;</span> <span class="mi">2</span><span class="p">:</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="s2">"a quantized dtype: it needs scales and a kernel that reads them, which a cast cannot give"</span>
+    <span class="k">else</span><span class="p">:</span>
+        <span class="n">reason</span> <span class="o">=</span> <span class="s2">"not a storage dtype a cast can fill"</span>
+    <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">what</span><span class="si">}</span><span class="s2"> is </span><span class="si">{</span><span class="n">dtype</span><span class="si">}</span><span class="s2">, </span><span class="si">{</span><span class="n">reason</span><span class="si">}</span><span class="s2">; use float16, bfloat16, float32 or float64"</span><span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="parse_yaml_dtype">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.spec.html#mstar.engine.resources.parse_yaml_dtype">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">parse_yaml_dtype</span><span class="p">(</span><span class="n">value</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""A YAML ``dtype:`` value, ``bfloat16`` or ``torch.bfloat16``, as a torch dtype."""</span>
+    <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">):</span>
+        <span class="k">return</span> <span class="n">value</span>
+    <span class="n">dtype</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">torch</span><span class="p">,</span> <span class="nb">str</span><span class="p">(</span><span class="n">value</span><span class="p">)</span><span class="o">.</span><span class="n">removeprefix</span><span class="p">(</span><span class="s2">"torch."</span><span class="p">),</span> <span class="kc">None</span><span class="p">)</span>
+    <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">dtype</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span><span class="p">):</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"dtype </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2"> is not a torch dtype"</span><span class="p">)</span>
+    <span class="k">return</span> <span class="n">dtype</span></div>
 
 </pre></div>
 

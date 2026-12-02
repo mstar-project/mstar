@@ -1038,7 +1038,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
-<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.spec</span><span class="w"> </span><span class="kn">import</span> <span class="n">NodeResourceSpec</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.spec</span><span class="w"> </span><span class="kn">import</span> <span class="n">NodeResourceSpec</span><span class="p">,</span> <span class="n">parse_yaml_dtype</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.step</span><span class="w"> </span><span class="kn">import</span> <span class="n">ResourceStep</span>
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
@@ -1150,9 +1150,8 @@ window.runMermaid = runMermaid;</script>
     <span class="n">compile_op</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
 
     <span class="c1"># Activation dtype of the q / k / v the node hands the kernel (and of its</span>
-    <span class="c1"># output). A cacheless attention doesn't need to adhere to the dtype of its</span>
-    <span class="c1"># KV cache, so it is free to declare a separate dtype here; when None, the</span>
-    <span class="c1"># engine's KV dtype (which is actually a misnamed autocast dtype) is used.</span>
+    <span class="c1"># output). There is no KV cache to inherit one from; when None, the nodes'</span>
+    <span class="c1"># resolved dtype is used.</span>
     <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
     <span class="c1"># Where each label's FlashInfer workspace starts, per slot; None takes</span>
@@ -1224,6 +1223,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">max_segments_per_request</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">max_segments_per_step</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">max_tokens_per_request</span><span class="p">:</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">dtype</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">):</span>
 <span class="w">        </span><span class="sd">"""Which kernel to run is the deployment's call as much as the model's —</span>
 <span class="sd">        an image that cannot build FA3 pins FA2 here.</span>
@@ -1249,6 +1249,8 @@ window.runMermaid = runMermaid;</script>
             <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_segments_per_step</span> <span class="o">=</span> <span class="n">max_segments_per_step</span>
         <span class="k">if</span> <span class="n">max_tokens_per_request</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_tokens_per_request</span> <span class="o">=</span> <span class="n">max_tokens_per_request</span>
+        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">parse_yaml_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="RaggedAttentionSpec">

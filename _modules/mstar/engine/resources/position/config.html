@@ -1175,7 +1175,7 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># about a bf16 ulp from a float32 table. CUDA needs a rotary_dim that is a</span>
     <span class="c1"># multiple of 32 for a table with NeoX pairing, of 16 with GPT-J pairing</span>
     <span class="c1"># (`check_table_rotary_dim`). XPU rotates from a table in rope_dtype or the</span>
-    <span class="c1"># KV dtype and refuses any other value.</span>
+    <span class="c1"># nodes' dtype and refuses any other value.</span>
     <span class="n">rope_table_dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
 
     <span class="n">low_freq_factor</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>

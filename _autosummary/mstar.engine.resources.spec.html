@@ -792,6 +792,8 @@
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.check_sizes"><code class="docutils literal notranslate"><span class="pre">check_sizes()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.derive_specs"><code class="docutils literal notranslate"><span class="pre">derive_specs()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.instance_key"><code class="docutils literal notranslate"><span class="pre">instance_key()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.parse_yaml_dtype"><code class="docutils literal notranslate"><span class="pre">parse_yaml_dtype()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.require_unscaled_dtype"><code class="docutils literal notranslate"><span class="pre">require_unscaled_dtype()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.resolve_spec_dependencies"><code class="docutils literal notranslate"><span class="pre">resolve_spec_dependencies()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.spec_dependency_problems"><code class="docutils literal notranslate"><span class="pre">spec_dependency_problems()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.unknown_overrides_message"><code class="docutils literal notranslate"><span class="pre">unknown_overrides_message()</span></code></a></li>
@@ -828,6 +830,12 @@ what those configs already describe.</p>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.spec.instance_key" title="mstar.engine.resources.spec.instance_key"><code class="xref py py-obj docutils literal notranslate"><span class="pre">instance_key</span></code></a>(resource_key, node)</p></td>
 <td><p>The key of a <code class="docutils literal notranslate"><span class="pre">per_node</span></code> spec's instance for <code class="docutils literal notranslate"><span class="pre">node</span></code>: the same on every rank, since it names the node rather than the worker.</p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#mstar.engine.resources.spec.parse_yaml_dtype" title="mstar.engine.resources.spec.parse_yaml_dtype"><code class="xref py py-obj docutils literal notranslate"><span class="pre">parse_yaml_dtype</span></code></a>(value)</p></td>
+<td><p>A YAML <code class="docutils literal notranslate"><span class="pre">dtype:</span></code> value, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> or <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code>, as a torch dtype.</p></td>
+</tr>
+<tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.spec.require_unscaled_dtype" title="mstar.engine.resources.spec.require_unscaled_dtype"><code class="xref py py-obj docutils literal notranslate"><span class="pre">require_unscaled_dtype</span></code></a>(dtype, what)</p></td>
+<td><p>Refuse a storage dtype a plain cast can't fill: a quantized float (fp8, fp4) needs scales and a kernel that reads them, which a <code class="docutils literal notranslate"><span class="pre">.to()</span></code> would silently saturate or underflow; an integer or bool would truncate.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.engine.resources.spec.resolve_spec_dependencies" title="mstar.engine.resources.spec.resolve_spec_dependencies"><code class="xref py py-obj docutils literal notranslate"><span class="pre">resolve_spec_dependencies</span></code></a>(specs)</p></td>
 <td><p>Index specs by resource key, checking uniqueness and <code class="docutils literal notranslate"><span class="pre">depends_on</span></code>, and derive what each takes from the others (<cite>NodeResourceSpec.derive</cite>).</p></td>
@@ -1464,6 +1472,39 @@ since it names the node rather than the worker.</p>
 </dd></dl>
 
 <dl class="py function">
+<dt class="sig sig-object py" id="mstar.engine.resources.spec.parse_yaml_dtype">
+<span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.spec.</span></span><span class="sig-name descname"><span class="pre">parse_yaml_dtype</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">value</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/spec.html#parse_yaml_dtype"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.spec.parse_yaml_dtype" title="Link to this definition">#</a></dt>
+<dd><p>A YAML <code class="docutils literal notranslate"><span class="pre">dtype:</span></code> value, <code class="docutils literal notranslate"><span class="pre">bfloat16</span></code> or <code class="docutils literal notranslate"><span class="pre">torch.bfloat16</span></code>, as a torch dtype.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>value</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a><em> | </em><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>dtype</em></a>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>dtype</em></a></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="mstar.engine.resources.spec.require_unscaled_dtype">
+<span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.spec.</span></span><span class="sig-name descname"><span class="pre">require_unscaled_dtype</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">dtype</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">what</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/spec.html#require_unscaled_dtype"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.spec.require_unscaled_dtype" title="Link to this definition">#</a></dt>
+<dd><p>Refuse a storage dtype a plain cast can’t fill: a quantized float (fp8, fp4)
+needs scales and a kernel that reads them, which a <code class="docutils literal notranslate"><span class="pre">.to()</span></code> would silently
+saturate or underflow; an integer or bool would truncate.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>dtype</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>dtype</em></a>)</p></li>
+<li><p><strong>what</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a>)</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>dtype</em></a></p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
 <dt class="sig sig-object py" id="mstar.engine.resources.spec.resolve_spec_dependencies">
 <span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.spec.</span></span><span class="sig-name descname"><span class="pre">resolve_spec_dependencies</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">specs</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/spec.html#resolve_spec_dependencies"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.spec.resolve_spec_dependencies" title="Link to this definition">#</a></dt>
 <dd><p>Index specs by resource key, checking uniqueness and <code class="docutils literal notranslate"><span class="pre">depends_on</span></code>, and derive what each
@@ -1615,6 +1656,8 @@ takes from the others (<cite>NodeResourceSpec.derive</cite>).</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.check_sizes"><code class="docutils literal notranslate"><span class="pre">check_sizes()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.derive_specs"><code class="docutils literal notranslate"><span class="pre">derive_specs()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.instance_key"><code class="docutils literal notranslate"><span class="pre">instance_key()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.parse_yaml_dtype"><code class="docutils literal notranslate"><span class="pre">parse_yaml_dtype()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.require_unscaled_dtype"><code class="docutils literal notranslate"><span class="pre">require_unscaled_dtype()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.resolve_spec_dependencies"><code class="docutils literal notranslate"><span class="pre">resolve_spec_dependencies()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.spec_dependency_problems"><code class="docutils literal notranslate"><span class="pre">spec_dependency_problems()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.spec.unknown_overrides_message"><code class="docutils literal notranslate"><span class="pre">unknown_overrides_message()</span></code></a></li>

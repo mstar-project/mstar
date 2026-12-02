@@ -17,6 +17,8 @@ mstar.engine.resources.spec
       check_sizes
       derive_specs
       instance_key
+      parse_yaml_dtype
+      require_unscaled_dtype
       resolve_spec_dependencies
       spec_dependency_problems
       unknown_overrides_message
