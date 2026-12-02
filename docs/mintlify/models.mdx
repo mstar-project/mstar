@@ -15,6 +15,7 @@ Registered model families
 | `chatterbox` / `chatterbox_multilingual` / `chatterbox_turbo` | `ResembleAI/chatterbox`, `ResembleAI/chatterbox-turbo` | Zero-shot voice-cloning TTS: T3 speech-token LM (Llama-520M, or GPT-2-medium for Turbo) with CFG and exaggeration control, S3Gen flow-matching decoder, HiFT vocoder, PerTh watermark. 24 kHz. Multilingual covers 23 languages. |
 | `command_a_plus` *(Experimental)* | `CohereLabs/command-a-plus-05-2026-bf16` | Command A+ text and image chat: a 218B-parameter MoE (25B active) with sliding-window attention. Tested on 4x GB200 at TP4; see the notes below. |
 | `deepseek_ocr` *(Experimental)* | `deepseek-ai/DeepSeek-OCR` | Document OCR from page images (text out): DeepEncoder (SAM-B + CLIP-L) over the model card's "gundam" views, a 3B MoE decoder. Greedy by default. |
+| `unlimited_ocr` *(Experimental)* | `baidu/Unlimited-OCR` | DeepSeek-OCR's network for long documents: R-SWA (the prompt plus a 128-token window) in the decoder, up to 32 tiles a page, several pages a request. Greedy by default. |
 | `cosmos3` | `nvidia/Cosmos3-Nano` | Cosmos3 world model: t2i/t2v/i2v/v2v diffusion, robot-action modes, opt-in sound. |
 | `cosmos3_droid` | `nvidia/Cosmos3-Nano-Policy-DROID` | Cosmos3 action-policy fine-tune for the DROID platform (`domain_name` `droid_lerobot`, 8-dim raw actions); no sound pathway. The config serves the released policy sampling defaults (4 steps, guidance 3.0). |
 | `cosmos3_edge` | `nvidia/Cosmos3-Edge` | Cosmos3-Edge (4B): dense Nemotron backbone, 480p-native t2i/t2v/i2v and robot-action modes, plus the reasoner (image/video chat through `/v1/chat/completions`) on the shared understanding tower. |
@@ -319,7 +320,24 @@ curl -s http://localhost:8000/generate -F 'text=Free OCR.' -F 'files=@page.png'
 
 Views are cut on the API server with PIL, as the model card's `infer` cuts them: `model_kwargs.image_mode` is one of the card's modes (`tiny`, `small`, `base`, `large`, or `gundam`, the default: a 1024 px padded global view plus 640 px tiles), and `max_crops` caps the tiles (9, as `infer`; vLLM caps at 6, which gives the same 2x3 grid on A4 and Letter pages). Decode, packed image prefills up to 5120 tokens and the encoder replay CUDA graphs (the encoder per view size and count, up to 8 views a call); decode loops its token back on the device.
 
-`baidu/Unlimited-OCR` shares the architecture and weights layout but attends with R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens. No attention resource expresses a per-request prompt sink beside a window yet, so its checkpoint is refused rather than served with full attention.
+## Unlimited-OCR (`unlimited_ocr`) {#unlimited-ocr-unlimited-ocr}
+
+`baidu/Unlimited-OCR` is the same network and weights layout, trained further for long documents. Its decoder attends with R-SWA: each generated token sees the whole prompt plus the last 128 tokens, which the attention declares as a `prompt_sink` beside its `sliding_window` (see [Adding models](/adding_models)):
+
+```bash
+mstar serve unlimited_ocr --gpus 0
+curl -s http://localhost:8000/generate -F 'text=document parsing.' -F 'files=@page.png'
+```
+
+The prompts are the model card's: `<image>` with no newline after it, then `document parsing.` for one page. A page is cut in gundam mode with up to 32 tiles, as the card's `infer`. A request of several images is the card's `infer_multi`: each page one 1024 px view (273 tokens), all ahead of the text (`Multi page parsing.`), and the reply separates the pages with `<PAGE>`. A PDF is rendered to page images first (PyMuPDF at 200 dpi, say) and sent in page order:
+
+```bash
+curl -s http://localhost:8000/generate -F 'text=Multi page parsing.' \
+    -F 'files=@page1.png' -F 'files=@page2.png' -F 'files=@page3.png' \
+    -F 'model_kwargs={"max_output_tokens": 16384}'
+```
+
+The deployment allows 32768 positions a request and a reply of 8192 tokens unless the request asks for another `max_output_tokens`. The cache keeps every token, and a request is never dropped to make room, so it is admitted with room for its whole reply. There is no n-gram repetition ban (the card's `no_repeat_ngram_size=35`) yet. `test/deepseek_ocr/parity_deepseek_ocr.py --repo baidu/Unlimited-OCR` holds it to the remote code (transformers 4.57.1). `baidu/Unlimited-OCR-2` is refused at load: its sparse-reference window (a learned block router, YaRN and page-2D RoPE) is not ported.
 
 ## Kokoro notes {#kokoro-notes}
 

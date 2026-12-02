@@ -15,6 +15,7 @@ planner call prices the step as ``plan()`` does (``_paged.py``).
 
 from . import (
     activation,
+    cascade,
     comm,
     decode,
     gdn_decode,
@@ -29,6 +30,7 @@ from . import (
     utils,
 )
 from .activation import silu_and_mul
+from .cascade import merge_state
 from .decode import BatchDecodeWithPagedKVCacheWrapper
 from .gdn_prefill import chunk_gated_delta_rule
 from .mla import BatchMLAPagedAttentionWrapper
@@ -62,6 +64,7 @@ __all__ = [
     "apply_llama31_rope_pos_ids_inplace",
     "apply_rope_pos_ids_inplace",
     "apply_rope_with_cos_sin_cache_inplace",
+    "cascade",
     "chunk_gated_delta_rule",
     "comm",
     "decode",
@@ -71,6 +74,7 @@ __all__ = [
     "gemm",
     "gemma_fused_add_rmsnorm",
     "gemma_rmsnorm",
+    "merge_state",
     "mla",
     "norm",
     "prefill",
