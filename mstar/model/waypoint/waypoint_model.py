@@ -587,9 +587,9 @@ class WaypointModel(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        precision: NodePrecision = NodePrecision(None), sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # precision/tp_group/sp_group exist for interface parity only: the dit
+        # precision/tp_group exist for interface parity only: the dit
         # allocates in ``DIT_PRECISION`` and nothing shards yet.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]

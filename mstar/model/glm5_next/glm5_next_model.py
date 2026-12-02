@@ -467,7 +467,6 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
         precision: NodePrecision = NodePrecision(None),
-        sp_group=None,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]

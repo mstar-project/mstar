@@ -24,6 +24,7 @@ its own.
 """
 from __future__ import annotations
 
+import functools
 from typing import Any, Callable, NamedTuple
 
 import torch
@@ -49,6 +50,24 @@ _ROW_TILE = 64
 STREAM_TILE = 16
 # the chunk ``cp_embed_accumulate`` records a row partial per
 EMBED_BLOCK = 256
+
+
+@functools.cache
+def _shared_memory_per_block(device: torch.device) -> int:
+    """The shared memory limit Triton compiles against: the opt-in per-block
+    limit on NVIDIA (torch's ``shared_memory_per_block`` is the 48 KB default),
+    the per-block LDS on AMD."""
+    return triton.runtime.driver.active.utils.get_device_properties(device.index)["max_shared_mem"]
+
+
+def _stages_that_fit(
+    block_m: int, block_n: int, block_k: int, operands: int, element_size: int, stages: int, device: torch.device,
+) -> int:
+    """``stages`` cut to what the device's shared memory holds: the pipeline keeps
+    ``stages - 1`` tiles of ``x`` and of each weight operand resident (an H200
+    has 227 KB of it, an MI325X 64 KB)."""
+    per_stage = (block_m + operands * block_n) * block_k * element_size
+    return min(stages, _shared_memory_per_block(device) // per_stage + 1)
 
 
 @triton.jit(do_not_specialize=["cache_pos"])
@@ -361,6 +380,7 @@ def cp_linear(
         block_n = STREAM_TILE if epi in (1, 3) else 32 if epi == 2 or (n >= 4096 and block_m >= 32) else 16
         block_k, warps, stages = (128, 4, 5) if block_m >= 64 else (256, 2, 4)
         norm = 0 if norm_eps is None else (2 if n_part else 1)
+    stages = _stages_that_fit(block_m, block_n, block_k, 2 if up is not None else 1, x.element_size(), stages, x.device)
     assert rows <= _MAX_ROWS and n % block_n == 0 and k % block_k == 0 and w.stride(1) == 1 and x.stride(1) == 1
     if epi in (1, 3) and block_m >= 16:
         assert n // block_n <= _MAX_PARTIALS and partials is not None
@@ -403,10 +423,10 @@ class DepthKV:
 
     The cache, ``[layers, max_batch_size, 2, max_depth, kv_heads, head_dim]``,
     and ``cp_linear``'s row partials are small model-held scratch rather than
-    engine resources. They are made at the first step, the cache in the
-    activations' dtype, and sliced to each batch, so every captured step reads
-    the same buffers. Nothing clears them: every position a step reads was
-    written earlier in the same frame.
+    engine resources. They are made at load, the cache in the activations' dtype,
+    and sliced to each batch, so every captured step reads the same buffers.
+    Nothing clears them: every position a step reads was written earlier in the
+    same frame.
     """
 
     def __init__(self, shape: tuple[int, ...]) -> None:
@@ -415,13 +435,9 @@ class DepthKV:
         self.partials: torch.Tensor | None = None
         self._fresh = False
 
-    @torch.compiler.disable
-    def scratch(self, like: torch.Tensor) -> torch.Tensor:
-        """Make the buffers on ``like``'s device on first use; returns the partials."""
-        if self.kv_cache is None:
-            self.kv_cache = torch.zeros(self.shape, dtype=like.dtype, device=like.device)
-            self.partials = torch.zeros(_MAX_PARTIALS, _MAX_ROWS, dtype=torch.float32, device=like.device)
-        return self.partials
+    def make(self, dtype: torch.dtype, device: torch.device | str) -> None:
+        self.kv_cache = torch.zeros(self.shape, dtype=dtype, device=device)
+        self.partials = torch.zeros(_MAX_PARTIALS, _MAX_ROWS, dtype=torch.float32, device=device)
 
     @torch.compiler.disable
     def bind_step(self, cache_pos: int) -> None:
@@ -625,7 +641,7 @@ class ResidualCodePredictor(nn.Module):
         codes[:, 0] = layer0_codes
         # a copy even when the dtypes match: the sum is updated in place
         embed_sum = layer0_embed.to(self.embed_sum_dtype or layer0_embed.dtype, copy=True)
-        partials = self.depth.scratch(last_hidden)
+        partials = self.depth.partials
         tables = self.input_tables
         # position 0 only fills the cache: group 0's code is the Talker's
         self.depth.bind_step(0)

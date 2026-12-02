@@ -6,11 +6,8 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import AcceleratorGraphConfig
-from mstar.engine.resources import AttentionStep, KVStep
-from mstar.engine.resources.step import ResourceStep
 from mstar.model.command_a_plus.components.vision import CommandAPlusVisionEncoder
-from mstar.model.command_a_plus.config import GLOBAL_ATTN, KV_CACHE, LOCAL_ATTN
-from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
 from mstar.model.submodule_base import NodeInputs, NodeSubmodule
 
 
@@ -53,15 +50,13 @@ class CommandAPlusVisionSubmodule(NodeSubmodule):
         }
 
 
-class CommandAPlusLLMSubmodule(SampledTokenDecoder):
+class CommandAPlusLLMSubmodule(DeclaredTokenDecoder):
     """The Command A+ text stack; image rows are spliced in at their pads."""
 
     # Decode replays CUDA graphs of the same eager kernels; torch.compile stays
     # off until compiled numerics get their own parity checks.
     disable_torch_compile = True
     PREFILL_WALK = "prefill"
-    # both attention resources plan the same packing
-    ATTN_KEY = LOCAL_ATTN
     # the ladder it captured before moving onto the scaffold: wider decode
     # steps are unmeasured on this MoE (graph memory, fused-MoE tiles)
     DECODE_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64]
@@ -74,14 +69,6 @@ class CommandAPlusLLMSubmodule(SampledTokenDecoder):
     def max_batch_size(self, graph_walk: str) -> int | None:
         # no prefill is captured, so nothing sizes an image step: uncapped, as before
         return None
-
-    def layer_steps(self) -> dict[str, ResourceStep]:
-        # one KV cache, read through a windowed and an unwindowed resource
-        return {
-            KV_CACHE: KVStep(),
-            LOCAL_ATTN: AttentionStep(causal=True),
-            GLOBAL_ATTN: AttentionStep(causal=True),
-        }
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
