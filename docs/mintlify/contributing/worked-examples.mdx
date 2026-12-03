@@ -9,7 +9,7 @@ Choose the example by what must cross a node boundary or survive a step. Each li
 
 Orpheus turns `{voice}: {text}` into 24 kHz speech. Its [model](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py) declares a paged KV cache and sampler for the LLM. The LLM prefills, then runs a decode loop that sends audio tokens across a streaming edge to a second partition. That partition decodes a sliding window of tokens while the LLM generates the next ones.
 
-The [SNAC decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/submodules.py) needs no declared state. It runs in fp32 with compilation and autocast disabled, and emits int16 PCM. The [streaming tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) exercise chunk boundaries and the final flush.
+The [SNAC decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/submodules.py) needs no declared state. The model’s `get_node_precision` keeps it in fp32 without autocast, the submodule sets `disable_torch_compile`, and it emits int16 PCM. The [streaming tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) exercise chunk boundaries and the final flush.
 
 ## BAGEL switches between text and image generation {#worked-example-bagel}
 
