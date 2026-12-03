@@ -11,47 +11,47 @@ Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B`
 
 ### `canary` {#run-canary}
 
-Audio → text. The default `canary.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-1b-v2) use CC-BY-4.0.
+**Audio → text** · one GPU with the default `canary.yaml` · [weights](https://huggingface.co/nvidia/canary-1b-v2) under CC-BY-4.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve canary
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `canary_qwen` {#run-canary-qwen}
 
-Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-qwen-2.5b) use CC-BY-4.0.
+**Audio → text** · one GPU with the default `canary_qwen.yaml` · [weights](https://huggingface.co/nvidia/canary-qwen-2.5b) under CC-BY-4.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve canary_qwen
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `parakeet` {#run-parakeet}
 
-Audio → text. The default `parakeet.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) use CC-BY-4.0.
+**Audio → text** · one GPU with the default `parakeet.yaml` · [weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) under CC-BY-4.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve parakeet
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `nemotron_asr` {#run-nemotron-asr}
 
-Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) use OpenMDW-1.1.
+**Audio → text** · one GPU with the default `nemotron_asr.yaml` · [weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve nemotron_asr
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ## Send a request {#request}
 
@@ -115,8 +115,8 @@ Deployment `model_kwargs`:
 ## Limits {#limits}
 
 - One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip; the transcription route windows it.
-- No timestamps: `timestamp_granularities` is a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
+- No timestamps: `timestamp_granularities` gets a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
 - Canary-Qwen refuses any `language` other than English.
-- Request fields must have their documented types, or the request is a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
+- Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
 - One GPU per deployment: both nodes share a rank, and there is no tensor parallelism.
 - Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec`, which needs FFmpeg.

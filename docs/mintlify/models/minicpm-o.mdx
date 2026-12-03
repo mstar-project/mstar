@@ -11,14 +11,14 @@ The default runs three workers on one NVIDIA GPU with MPS. An offline cache must
 
 ### `minicpm_o` {#run-minicpm-o}
 
-Text, image, audio → text, audio. The default `minicpm_o.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/openbmb/MiniCPM-o-4_5) use Apache-2.0.
+**Text, image, audio → text, audio** · one GPU with the default `minicpm_o.yaml` · [weights](https://huggingface.co/openbmb/MiniCPM-o-4_5) under Apache-2.0 · Beta
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[minicpm_o]"
 mstar serve minicpm_o
 ```
 
-[Send the request](#spoken-reply).
+Then [send a request](#spoken-reply).
 
 ## Send a request {#request}
 
@@ -89,6 +89,6 @@ Deployment keys: each spoken reply holds a slot of each `t2w_*` resource while i
 ## Limits {#limits}
 
 - No OpenAI routes; see [No OpenAI adapter](/models#no-openai-adapter).
-- A spoken request with a system prompt of its own is a 400 unless it sets `voice_prompt: false`.
+- A spoken request with a system prompt of its own gets a 400 unless it sets `voice_prompt: false`.
 - Video input, upstream's `streaming_generate` and full duplex are not supported.
 - `mps: true` is refused off NVIDIA.

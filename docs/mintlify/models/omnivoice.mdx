@@ -11,7 +11,7 @@ The PyPI release lacks the required `omnivoice_flashinfer` module. Install the g
 
 ### `omnivoice` {#run-omnivoice}
 
-Text, audio → audio. The default `omnivoice.yaml` uses 1 GPU. The [weights](https://huggingface.co/k2-fsa/OmniVoice) use CC-BY-NC.
+**Text, audio → audio** · one GPU with the default `omnivoice.yaml` · [weights](https://huggingface.co/k2-fsa/OmniVoice) under CC-BY-NC
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[omnivoice]"
@@ -19,7 +19,7 @@ uv pip install --torch-backend=auto "git+https://github.com/k2-fsa/OmniVoice.git
 mstar serve omnivoice
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 
@@ -88,7 +88,7 @@ Deployment settings:
 ## Limits {#limits}
 
 - No built-in speakers.
-- A request whose estimated speech is over 30 s is a 400. Split the text or pass a shorter `duration`.
+- A request whose estimated speech is over 30 s gets a 400. Split the text or pass a shorter `duration`.
 - `num_step` may be at most 64.
 - `temperature` and `top_p` are not mapped: OmniVoice ranks the whole canvas by confidence instead of sampling one token per position.
 - Logits match the reference to half-precision rounding, not bit for bit.

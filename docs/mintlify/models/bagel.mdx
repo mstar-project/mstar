@@ -11,25 +11,25 @@ Start with the single-GPU default. To place the three guidance branches on separ
 
 ### `bagel` {#run-bagel}
 
-Text, image → text, image. The default `bagel_single_gpu.yaml` uses 1 GPU. The [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) use Apache-2.0.
+**Text, image → text, image** · one GPU with the default `bagel_single_gpu.yaml` · [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve bagel
 ```
 
-[Send the request](#generate-image).
+Then [send a request](#generate-image).
 
 ### `bagel_cfg_parallel` {#run-bagel-cfg-parallel}
 
-Text, image → text, image. The default `bagel_cfg_parallel.yaml` uses 3 GPUs. The [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) use Apache-2.0.
+**Text, image → text, image** · three GPUs with the default `bagel_cfg_parallel.yaml` · [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve bagel_cfg_parallel
 ```
 
-[Send the request](#generate-image).
+Then [send a request](#generate-image).
 
 ## Send a request {#request}
 

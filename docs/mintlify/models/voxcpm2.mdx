@@ -11,14 +11,14 @@ A partial Hugging Face cache can contain the model weights but omit `audiovae.pt
 
 ### `voxcpm2` {#run-voxcpm2}
 
-Text, audio → audio. The default `voxcpm2.yaml` uses 1 GPU. The [weights](https://huggingface.co/openbmb/VoxCPM2) use Apache-2.0.
+**Text, audio → audio** · one GPU with the default `voxcpm2.yaml` · [weights](https://huggingface.co/openbmb/VoxCPM2) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[voxcpm2]"
 mstar serve voxcpm2
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 
@@ -73,7 +73,7 @@ Deployment `model_kwargs`:
 |---|---|---|
 | `compile_talker` | `true` | `false` captures the eager decode step: fast startup, lower throughput. |
 | `compile_vae` | `true` | `false` decodes the streaming VAE eagerly. |
-| `max_text_tokens` | 1365 | Longest text per request; longer text is a 400. |
+| `max_text_tokens` | 1365 | Longest text per request; longer text gets a 400. |
 | `inference_timesteps` | 10 | Diffusion steps, at least 2. A request may only repeat this value. |
 
 Each language model's KV cache defaults to 2,049 pages, enough for 32 requests at the full 8,192 positions and the sink page. Startup refuses a `max_concurrent_requests` the caches cannot hold, so raise `resources.base_kv.max_num_pages` and `resources.res_kv.max_num_pages` with it.
@@ -82,5 +82,5 @@ Each language model's KV cache defaults to 2,049 pages, enough for 32 requests a
 
 - Nothing preempts a request once a KV cache is full, which is why the shipped cap is 32; the conductor queues the rest.
 - One request with long text can stop early, as the official `voxcpm` package does. Split long text into several requests.
-- `min_len`, `max_len` and `inference_timesteps` must be integers (a whole float such as `16.0` is accepted); `cfg_value` outside 0 to 10 is a 400.
+- `min_len`, `max_len` and `inference_timesteps` must be integers (a whole float such as `16.0` is accepted); `cfg_value` outside 0 to 10 gets a 400.
 - VoxCPM2 has no named voices: `voice` is dropped, and `speed` is logged as ignored.

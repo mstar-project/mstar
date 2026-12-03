@@ -11,14 +11,14 @@ Obtain access to both gated Hugging Face repositories, [the fine-tuned weights](
 
 ### `orpheus` {#run-orpheus}
 
-Text → audio. The default `orpheus_colocated.yaml` uses 1 GPU. The [weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) use Apache-2.0.
+**Text → audio** · one GPU with the default `orpheus_colocated.yaml` · [weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[orpheus]"
 mstar serve orpheus
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 
@@ -81,7 +81,7 @@ Deployment `model_kwargs`: `snac_chunk_schedule` (default `[4, 2, 2, 2]`) and `s
 ## Limits {#limits}
 
 - Text input only.
-- An unknown `voice` is a 400 that lists the voices.
-- `/v1/audio/speech` input that splits into more than 32 sentence chunks, about 6,400 characters, is a 400.
+- An unknown `voice` gets a 400 that lists the voices.
+- `/v1/audio/speech` input that splits into more than 32 sentence chunks, about 6,400 characters, gets a 400.
 - `speed` is not an Orpheus control and is logged as ignored.
 - The LM head computes only the audio-token rows, so sampling renormalizes over them; sampled output is not identical to the reference's.

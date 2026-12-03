@@ -11,14 +11,14 @@ The default runs on one GPU. The [Fish Audio Research License](https://huggingfa
 
 ### `fish_s2_pro` {#run-fish-s2-pro}
 
-Text, audio → audio. The default `fish_s2_pro.yaml` uses 1 GPU. The [weights](https://huggingface.co/fishaudio/s2-pro) use Fish Audio Research License (non-commercial).
+**Text, audio → audio** · one GPU with the default `fish_s2_pro.yaml` · [weights](https://huggingface.co/fishaudio/s2-pro) under Fish Audio Research License (non-commercial)
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[fish_s2_pro]"
 mstar serve fish_s2_pro
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 

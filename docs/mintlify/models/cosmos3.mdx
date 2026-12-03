@@ -13,18 +13,18 @@ For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version
 
 ### `cosmos3` {#run-cosmos3}
 
-Text, image, video → image, video, audio, action. The default `cosmos3_nano.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Nano) use OpenMDW-1.1.
+**Text, image, video → image, video, audio, action** · one GPU with the default `cosmos3_nano.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Nano) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3
 ```
 
-[Send the request](#generate-video).
+Then [send a request](#generate-video).
 
 ### `cosmos3_droid` {#run-cosmos3-droid}
 
-Text, image → action, video. The default `cosmos3_droid.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) use OpenMDW-1.1.
+**Text, image → action, video** · one GPU with the default `cosmos3_droid.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -35,18 +35,18 @@ mstar serve cosmos3_droid
 
 ### `cosmos3_edge` {#run-cosmos3-edge}
 
-Text, image, video → text, image, video, action. The default `cosmos3_edge.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Edge) use OpenMDW-1.1.
+**Text, image, video → text, image, video, action** · one GPU with the default `cosmos3_edge.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Edge) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_edge
 ```
 
-[Send the request](#generate-video).
+Then [send a request](#generate-video).
 
 ### `cosmos3_edge_droid` {#run-cosmos3-edge-droid}
 
-Text, image → action, video. The default `cosmos3_edge_droid.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) use OpenMDW-1.1.
+**Text, image → action, video** · one GPU with the default `cosmos3_edge_droid.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -57,36 +57,36 @@ mstar serve cosmos3_edge_droid
 
 ### `cosmos3_super` {#run-cosmos3-super}
 
-Text, image, video → image, video, audio. The default `cosmos3_super_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super) use OpenMDW-1.1.
+**Text, image, video → image, video, audio** · two GPUs with the default `cosmos3_super_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super
 ```
 
-[Send the request](#generate-video).
+Then [send a request](#generate-video).
 
 ### `cosmos3_super_i2v_4step` {#run-cosmos3-super-i2v-4step}
 
-Text, image → video. The default `cosmos3_super_i2v_4step_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) use OpenMDW-1.1.
+**Text, image → video** · two GPUs with the default `cosmos3_super_i2v_4step_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super_i2v_4step
 ```
 
-[Send the request](#animate-image).
+Then [send a request](#animate-image).
 
 ### `cosmos3_super_t2i_4step` {#run-cosmos3-super-t2i-4step}
 
-Text → image. The default `cosmos3_super_t2i_4step_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) use OpenMDW-1.1.
+**Text → image** · two GPUs with the default `cosmos3_super_t2i_4step_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) under OpenMDW-1.1
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
 mstar serve cosmos3_super_t2i_4step
 ```
 
-[Send the request](#distilled-image).
+Then [send a request](#distilled-image).
 
 ## Send a request {#request}
 

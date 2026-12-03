@@ -11,40 +11,40 @@ Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcrip
 
 ### `whisper_large` {#run-whisper-large}
 
-Audio → text. The default `whisper_large.yaml` uses 1 GPU. The [weights](https://huggingface.co/openai/whisper-large-v3) use Apache-2.0.
+**Audio → text** · one GPU with the default `whisper_large.yaml` · [weights](https://huggingface.co/openai/whisper-large-v3) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve whisper_large
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `whisper_large_v3_turbo` {#run-whisper-large-v3-turbo}
 
-Audio → text. The default `whisper_large_v3_turbo.yaml` uses 1 GPU. The [weights](https://huggingface.co/openai/whisper-large-v3-turbo) use MIT.
+**Audio → text** · one GPU with the default `whisper_large_v3_turbo.yaml` · [weights](https://huggingface.co/openai/whisper-large-v3-turbo) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve whisper_large_v3_turbo
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `qwen3_asr` {#run-qwen3-asr}
 
-Audio → text. The default `qwen3_asr.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) use Apache-2.0.
+**Audio → text** · one GPU with the default `qwen3_asr.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve qwen3_asr
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ### `qwen3_asr_realtime` {#run-qwen3-asr-realtime}
 
-Audio → text. The default `qwen3_asr_realtime.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) use Apache-2.0.
+**Audio → text** · one GPU with the default `qwen3_asr_realtime.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"

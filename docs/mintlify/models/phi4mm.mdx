@@ -11,14 +11,14 @@ The default uses one GPU. The checkpoint includes vision and speech adapters, se
 
 ### `phi4mm` {#run-phi4mm}
 
-Text, image, audio → text. The default `phi4mm.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) use MIT.
+**Text, image, audio → text** · one GPU with the default `phi4mm.yaml` · [weights](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) under MIT · Beta
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve phi4mm
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ## Send a request {#request}
 

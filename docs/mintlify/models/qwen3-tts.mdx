@@ -11,7 +11,7 @@ Install `qwen-tts` with `--no-deps` to keep the serving environment’s Transfor
 
 ### `qwen3_tts` {#run-qwen3-tts}
 
-Text → audio. The default `qwen3tts.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) use Apache-2.0.
+**Text → audio** · one GPU with the default `qwen3tts.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
@@ -19,11 +19,11 @@ uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts
 ```
 
-[Send the request](#custom-voice).
+Then [send a request](#custom-voice).
 
 ### `qwen3_tts_1p7b` {#run-qwen3-tts-1p7b}
 
-Text → audio. The default `qwen3tts_1p7b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) use Apache-2.0.
+**Text → audio** · one GPU with the default `qwen3tts_1p7b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
@@ -31,11 +31,11 @@ uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_1p7b
 ```
 
-[Send the request](#custom-voice).
+Then [send a request](#custom-voice).
 
 ### `qwen3_tts_voicedesign` {#run-qwen3-tts-voicedesign}
 
-Text → audio. The default `qwen3tts_voicedesign.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) use Apache-2.0.
+**Text → audio** · one GPU with the default `qwen3tts_voicedesign.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
@@ -43,11 +43,11 @@ uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_voicedesign
 ```
 
-[Send the request](#design-voice).
+Then [send a request](#design-voice).
 
 ### `qwen3_tts_base` {#run-qwen3-tts-base}
 
-Text, audio → audio. The default `qwen3tts_base.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) use Apache-2.0.
+**Text, audio → audio** · one GPU with the default `qwen3tts_base.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
@@ -55,7 +55,7 @@ uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
 mstar serve qwen3_tts_base
 ```
 
-[Send the request](#clone-voice).
+Then [send a request](#clone-voice).
 
 ## Send a request {#request}
 
@@ -173,7 +173,7 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `instructions`, `tempera
 
 | Field | Default | Effect |
 |---|---|---|
-| `voice` | `vivian` | A CustomVoice speaker, case-insensitive; an unknown one is a 400 that lists them. Refused on VoiceDesign and Base. |
+| `voice` | `vivian` | A CustomVoice speaker, case-insensitive; an unknown one gets a 400 that lists them. Refused on VoiceDesign and Base. |
 | `language` | automatic | For example `English`. |
 | `instructions` | none | Style on the 1.7B CustomVoice, the voice description on VoiceDesign (required there). `instruct` on `/generate`. |
 | `ref_audio`, `ref_text`, `x_vector_only_mode` | none | Base cloning takes one 1–30 s clip. On `/v1/audio/speech`, send a data URL, bare base64 audio or an HTTP(S) URL with `MSTAR_ALLOW_REMOTE=1`. The server refuses server-side paths. The SDK uploads a local file with `reference_audio="ref.wav"`. |
@@ -205,9 +205,9 @@ python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 
 
 ## Limits {#limits}
 
-- `instructions` on the 0.6B CustomVoice are refused, since it was not trained with them. VoiceDesign without `instructions` is a 400.
+- `instructions` on the 0.6B CustomVoice are refused, since it was not trained with them. VoiceDesign without `instructions` gets a 400.
 - Base needs exactly one reference clip and `ref_text`, unless `x_vector_only_mode` is set.
-- A live `/generate/ws` opening is a 400 in `non_streaming_mode` and for an in-context clone; send those one-shot.
+- A live `/generate/ws` opening gets a 400 in `non_streaming_mode` and for an in-context clone; send those one-shot.
 - Every request reserves its prompt plus its length cap at admission. A request for the checkpoint's 8192 frames takes about 66 pages, so `qwen3tts_base.yaml` admits 34 of those at once; the rest wait.
 - A clone without `max_output_tokens` stops within a budget set by its text length, so a runaway clone does not decode to the 8192-frame cap. Live text has no budget.
 - `speed` is not a Qwen3-TTS control and is logged as ignored.

@@ -22,69 +22,69 @@ mstar serve qwen3_8b
 
 ### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
 
-Text, image, video → text. The default `qwen3_5_0.8b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-0.8B) use Apache-2.0.
+**Text, image, video → text** · one GPU with the default `qwen3_5_0.8b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-0.8B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_5_0.8b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ### `qwen3_5_2b` {#run-qwen3-5-2b}
 
-Text, image, video → text. The default `qwen3_5_2b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-2B) use Apache-2.0.
+**Text, image, video → text** · one GPU with the default `qwen3_5_2b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-2B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_5_2b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ### `qwen3_5_4b` {#run-qwen3-5-4b}
 
-Text, image, video → text. The default `qwen3_5_4b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-4B) use Apache-2.0.
+**Text, image, video → text** · one GPU with the default `qwen3_5_4b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-4B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_5_4b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ### `qwen3_5_9b` {#run-qwen3-5-9b}
 
-Text, image, video → text. The default `qwen3_5_9b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-9B) use Apache-2.0.
+**Text, image, video → text** · one GPU with the default `qwen3_5_9b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-9B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_5_9b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ### `qwen3_5_27b` {#run-qwen3-5-27b}
 
-Text, image, video → text. The default `qwen3_5_27b_tp4.yaml` uses 4 GPUs. The [weights](https://huggingface.co/Qwen/Qwen3.5-27B) use Apache-2.0.
+**Text, image, video → text** · four GPUs with the default `qwen3_5_27b_tp4.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-27B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_5_27b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ### `qwen3_8_27b` {#run-qwen3-8-27b}
 
-Text, image, video → text. The default `qwen3_8_27b_tp4.yaml` uses 4 GPUs. The [weights](https://huggingface.co/Qwen/Qwen3.8-27B) use Apache-2.0.
+**Text, image, video → text** · four GPUs with the default `qwen3_8_27b_tp4.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.8-27B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
 mstar serve qwen3_8_27b
 ```
 
-[Send the request](#describe-image).
+Then [send a request](#describe-image).
 
 ## Send a request {#request}
 
@@ -202,13 +202,12 @@ Deployment keys in the YAML:
 | `prefill_token_buckets` | | The captured prefill ladder per walk ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
 | `resources.lora` | | Per-request LoRA adapters; see [LoRA](/models/lora). |
 
-`MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap is a 400.
+`MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap gets a 400.
 
 ## Limits {#limits}
 
-- Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
-- Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
-- A video request without torchcodec and FFmpeg's shared libraries is a 400; there is no fallback decoder.
+- Qwen3.5 MoE checkpoints are not supported.
+- A video request without torchcodec and FFmpeg's shared libraries gets a 400; there is no fallback decoder.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one rank, as in the TP2 and TP4 configs.

@@ -11,14 +11,14 @@ The default runs the language model, flow model and vocoder on one GPU. The opti
 
 ### `cosyvoice3` {#run-cosyvoice3}
 
-Text, audio → audio. The default `cosyvoice3.yaml` uses 1 GPU. The [weights](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) use Apache-2.0.
+**Text, audio → audio** · one GPU with the default `cosyvoice3.yaml` · [weights](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosyvoice3]"
 mstar serve cosyvoice3
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 
@@ -99,9 +99,9 @@ Deployment `model_kwargs` (listed in `configs/cosyvoice3.yaml`):
 
 ## Limits {#limits}
 
-- A request with neither `ref_audio` nor a preset `voice` is a 400, and so is a reference clip over 30 s.
+- A request with neither `ref_audio` nor a preset `voice` gets a 400, and so does a reference clip over 30 s.
 - One request's prompt (transcript or instruction) and text may hold at most 512 tokens. `/v1/audio/speech` cuts long text into pieces under it; on `/generate`, split it yourself.
-- Request fields are strictly typed: `ras_window` and `n_cfm_timesteps` take a number, not a string or boolean, and an out-of-range value is a 400. `voice`, `instruct` and `ref_text` must be strings.
+- Request fields are strictly typed: `ras_window` and `n_cfm_timesteps` take a number, not a string or boolean, and an out-of-range value gets a 400. `voice`, `instruct` and `ref_text` must be strings.
 - `speed` has no effect and is logged as ignored.
 - `lm_dtype: float32` cannot be served; the paged attention runs in bfloat16 or float16.
 - Japanese written in kana only, with spaces between words, is read poorly, as it is by the official model.

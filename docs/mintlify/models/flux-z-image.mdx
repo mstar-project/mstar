@@ -11,36 +11,36 @@ Every default fits its stages on one GPU. Access to the 9B weights is gated. Che
 
 ### `flux2_klein` {#run-flux2-klein}
 
-Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) use Apache-2.0.
+**Text, image → image** · one GPU with the default `flux2_klein.yaml` · [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve flux2_klein
 ```
 
-[Send the request](#generate-image).
+Then [send a request](#generate-image).
 
 ### `flux2_klein_9b` {#run-flux2-klein-9b}
 
-Text, image → image. The default `flux2_klein_9b.yaml` uses 1 GPU. The [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) use FLUX Non-Commercial.
+**Text, image → image** · one GPU with the default `flux2_klein_9b.yaml` · [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) under FLUX Non-Commercial
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve flux2_klein_9b
 ```
 
-[Send the request](#generate-image).
+Then [send a request](#generate-image).
 
 ### `z_image_turbo` {#run-z-image-turbo}
 
-Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The [weights](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) use Apache-2.0.
+**Text → image** · one GPU with the default `z_image_turbo.yaml` · [weights](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) under Apache-2.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve z_image_turbo
 ```
 
-[Send the request](#generate-image).
+Then [send a request](#generate-image).
 
 ## Send a request {#request}
 

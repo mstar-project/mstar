@@ -11,14 +11,14 @@ The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a token
 
 ### `nemotron_duplex` {#run-nemotron-duplex}
 
-Audio → text, audio. The default `nemotron_duplex.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) use OpenMDW-1.1.
+**Audio → text, audio** · one GPU with the default `nemotron_duplex.yaml` · [weights](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) under OpenMDW-1.1 · Beta
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[all]"
 mstar serve nemotron_duplex
 ```
 
-[Send the request](#recorded-turn).
+Then [send a request](#recorded-turn).
 
 ## Send a request {#request}
 
@@ -78,7 +78,7 @@ To use an alternative, pass `--config configs/<file>` after the launcher name. F
 |---|---|---|---|
 | `temperature`, `top_p` | request | 0.7, 0.9 | Agent-text sampling. `temperature: 0` is greedy. The talker's sampling is stochastic by design, and every session draws the same seeded noise. |
 | `max_session_s` | deployment `model_kwargs` | 160 | Longest call, in seconds of audio. The talker KV pool grows with it. |
-| `max_prompt_tokens` | deployment `model_kwargs` | 512 | Longest system prompt; a longer one is a 400. |
+| `max_prompt_tokens` | deployment `model_kwargs` | 512 | Longest system prompt; a longer one gets a 400. |
 | `max_call_input_mb` | deployment config | 32 in both configs | A live call's input files over its whole life; past it the call ends with a 400. |
 
 ## Limits {#limits}

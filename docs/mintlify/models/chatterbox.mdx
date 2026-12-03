@@ -11,36 +11,36 @@ Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatt
 
 ### `chatterbox` {#run-chatterbox}
 
-Text, audio → audio. The default `chatterbox.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox) use MIT.
+**Text, audio → audio** · one GPU with the default `chatterbox.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
 mstar serve chatterbox
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ### `chatterbox_multilingual` {#run-chatterbox-multilingual}
 
-Text, audio → audio. The default `chatterbox_multilingual.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox) use MIT.
+**Text, audio → audio** · one GPU with the default `chatterbox_multilingual.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[chatterbox,chatterbox_multilingual]"
 mstar serve chatterbox_multilingual
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ### `chatterbox_turbo` {#run-chatterbox-turbo}
 
-Text, audio → audio. The default `chatterbox_turbo.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox-turbo) use MIT.
+**Text, audio → audio** · one GPU with the default `chatterbox_turbo.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox-turbo) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
 mstar serve chatterbox_turbo
 ```
 
-[Send the request](#synthesize).
+Then [send a request](#synthesize).
 
 ## Send a request {#request}
 

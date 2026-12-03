@@ -11,14 +11,14 @@ The audio encoder and language model share one GPU. Offline deployments need bot
 
 ### `higgs_audio` {#run-higgs-audio}
 
-Audio → text. The default `higgs_audio.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/bosonai/higgs-audio-v3-stt) use Apache-2.0.
+**Audio → text** · one GPU with the default `higgs_audio.yaml` · [weights](https://huggingface.co/bosonai/higgs-audio-v3-stt) under Apache-2.0 · Beta
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve higgs_audio
 ```
 
-[Send the request](#transcribe).
+Then [send a request](#transcribe).
 
 ## Send a request {#request}
 

@@ -11,25 +11,25 @@ The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights
 
 ### `glm52` {#run-glm52}
 
-Text → text. The default `glm52_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.2-FP8) use MIT.
+**Text → text** · eight GPUs with the default `glm52_tp8.yaml` · [weights](https://huggingface.co/zai-org/GLM-5.2-FP8) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[glm]"
 mstar serve glm52
 ```
 
-[Send the request](#reply).
+Then [send a request](#reply).
 
 ### `glm5_next` {#run-glm5-next}
 
-Text → text. The default `glm5_next_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.3-Flash) use MIT.
+**Text → text** · eight GPUs with the default `glm5_next_tp8.yaml` · [weights](https://huggingface.co/zai-org/GLM-5.3-Flash) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[glm]"
 mstar serve glm5_next
 ```
 
-[Send the request](#reply).
+Then [send a request](#reply).
 
 ## Send a request {#request}
 
@@ -96,7 +96,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 
 ## Limits {#limits}
 
-- Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 is a 400, and under MTP so is one past the room the prompt leaves.
+- Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 gets a 400, and under MTP so does one past the room the prompt leaves.
 - With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.

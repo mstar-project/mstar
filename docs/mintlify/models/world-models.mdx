@@ -19,7 +19,7 @@ The [Waypoint](#waypoint-install) and [LingBot](#lingbot-install) setup notes co
 
 ### `waypoint` {#run-waypoint}
 
-Image, actions → video frames. The default `waypoint.yaml` uses 1 GPU. The [weights](https://huggingface.co/Overworld/Waypoint-1.5-1B) use Apache-2.0.
+**Image, actions → video frames** · one GPU with the default `waypoint.yaml` · [weights](https://huggingface.co/Overworld/Waypoint-1.5-1B) under Apache-2.0
 
 Use pip 24.3 or newer (or uv 0.4.0 or newer) for the pinned TAEHV archive. Older installers can report success with an empty `UNKNOWN` wheel. See [Waypoint attention setup](#waypoint-install) for flash-attn-4.
 
@@ -29,24 +29,22 @@ uv pip install --torch-backend=auto --no-deps "taehv @ https://github.com/madeby
 mstar serve waypoint
 ```
 
-[Send the request](#waypoint-frames).
+Then [send a request](#waypoint-frames).
 
 ### `lingbot_world_1_3b` {#run-lingbot-world-1-3b}
 
-Text, image, camera poses → video frames. The default `lingbot_world_1_3b.yaml` uses 1 GPU. The [weights](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) use CC-BY-NC-SA-4.0.
+**Text, image, camera poses → video frames** · one GPU with the default `lingbot_world_1_3b.yaml` · [weights](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) under CC-BY-NC-SA-4.0
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[lingbot_world]"
 mstar serve lingbot_world_1_3b
 ```
 
-Before the server binds, both shipped configs run a two-chunk warm-up rollout at 464×832 on the model repo's teaser image, so the first client doesn't pay the DiT's compiles at that size. The GPU holds one rollout at the largest size, 720×1280: an 11.9 GB K/V pool reserved at startup, and 9.5 GB the engine keeps free for the rollout's VAE caches. A deployment that serves only 464×832 can shrink both ([settings](#options)). The VAE decode runs in bf16 on cuDNN 9.16 or later, and in fp32 before it.
-
-[Send the request](#lingbot-frames).
+Then [send a request](#lingbot-frames).
 
 ### `pi05` {#run-pi05}
 
-Text, image, robot state → action. The default `pi05.yaml` uses 1 GPU. The weight license for [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) is unverified.
+**Text, image, robot state → action** · one GPU with the default `pi05.yaml` · license of [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) not yet checked
 
 The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
 
@@ -55,29 +53,29 @@ uv pip install --torch-backend=auto "mstar-ai[pi05]"
 mstar serve pi05
 ```
 
-[Send the request](#pi05-action).
+Then [send a request](#pi05-action).
 
 ### `vjepa2` {#run-vjepa2}
 
-Video → embeddings. The default `vjepa2.yaml` uses 1 GPU. The [weights](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) use MIT.
+**Video → embeddings** · one GPU with the default `vjepa2.yaml` · [weights](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) under MIT
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[vjepa2]"
 mstar serve vjepa2
 ```
 
-[Send the request](#video-embeddings).
+Then [send a request](#video-embeddings).
 
 ### `vjepa2_ac` {#run-vjepa2-ac}
 
-Video, actions → embeddings. The default `vjepa2_ac.yaml` uses 1 GPU. The license for the separately hosted AC weights is unverified.
+**Video, actions → embeddings** · one GPU with the default `vjepa2_ac.yaml` · license of the separately hosted AC weights not yet checked
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[vjepa2_ac]"
 mstar serve vjepa2_ac
 ```
 
-[Send the request](#action-embeddings).
+Then [send a request](#action-embeddings).
 
 ### Waypoint attention {#waypoint-install}
 
