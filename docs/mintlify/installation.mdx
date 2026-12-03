@@ -176,6 +176,26 @@ python -c "import flashinfer.rocm"   # only the fork has this module
 
 Its kernels compile with `hipcc` on first use, into `~/.cache/flashinfer` (`FLASHINFER_WORKSPACE_BASE` moves it). The fork supports `gfx942` and `gfx950` GPUs only.
 
+## AMD GPUs (ROCm): AITER's all-reduce for tensor parallelism {#rocm-aiter-allreduce}
+
+On ROCm a TP group can run an all-reduce together with the residual add and RMSNorm in one AITER kernel (AITER `>=0.1.19.post1`), for the group sizes, hidden sizes and dtypes that kernel covers, once it passes a startup check on every rank; otherwise the group uses RCCL and a separate norm. The AITER 0.1.25 wheels we tested on `gfx942` round the residual toward zero on the way back to bf16, which drifts over a long decode, so they fail the check. Rebuilding AITER's all-reduce module with round-to-nearest fixes the rounding: on 8x MI325X the check then passed at TP2, TP4 and TP8, except at TP2 with hidden size 8192, where AITER's kernel leaves the output untouched and the check still refuses it.
+
+On `gfx942`, after installing AITER, run this with `hipcc` on `PATH` and the environment the server runs in. AITER installs the rebuilt module over the wheel's in the package's `aiter/jit/`, so the package has to be writable, as a venv's is. Where it isn't, AITER builds into `~/.aiter/jit` and the server still loads the wheel's module; set `AITER_JIT_DIR` for the build and the server alike instead (AITER then looks there for all its JIT modules and builds the missing ones on first use). The positional `build_module` call is AITER 0.1.25's:
+
+```bash
+GPU_ARCHS=gfx942 python - <<'EOF'
+from aiter.jit import core
+md = "module_custom_all_reduce"
+a = core.get_args_of_build(md)
+core.build_module(md, a["srcs"], a["flags_extra_cc"],
+                  a["flags_extra_hip"] + ["-DOPUS_FP32_to_BF16_DEFAULT=0"],
+                  a["blob_gen_cmd"], a["extra_include"], a["extra_ldflags"], a["verbose"],
+                  a["is_python_module"], a["is_standalone"], a["torch_exclude"], a["third_party"])
+EOF
+```
+
+Each TP rank's startup log says whether the fused kernel is available. `all-reduce fusion workspace: AITER CustomAllreduce, up to N tokens ...` means it is, for the all-reduces it takes (up to N tokens, of the checked hidden size and dtype); the rest run on RCCL. Otherwise the log says why, ending `using RCCL + separate norm`: `failed its startup check (..., residual rounds toward zero ...)` is the rounding this rebuild fixes, while `doesn't cover` (a group, hidden size or dtype the kernel doesn't take) and the other reasons are not.
+
 ## omnivoice (OmniVoice) {#omnivoice-omnivoice}
 
 `omnivoice` is only needed for **OmniVoice**, and it is **not** pulled in by `.[omnivoice]` or `.[all]` — you install it as a separate step:
