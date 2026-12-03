@@ -79,7 +79,6 @@ from mstar.engine.state.contract import (
     CausalConv,
     Entry,
     GatedDeltaNet,
-    KVEntry,
     Layout,
     Mamba2,
     Op,
@@ -234,20 +233,13 @@ def _no_layout(array: Array, missing: str) -> ValueError:
     return ValueError(f"Array {array.name!r}: no layout yet: {missing}")
 
 
-def _kv_shape(array: Array) -> tuple[int, ...]:
-    k = array.entry.tensors.get("k")
-    if k is None or len(k.shape) != 2 or array.entry != KVEntry(heads=k.shape[0], head_dim=k.shape[1]):
-        raise _no_layout(array, "entry must be a KVEntry, all PagedKVConfig holds: k and v of one shape, sharded on "
-                                "their heads, with no dtype")
-    return k.shape
-
-
 def _kv_entry(array: Array, config: str) -> tuple[int, int, torch.dtype | None]:
     """``array``'s heads, head dim and dtype, None for the compute dtype. Its entry must be a `KVEntry` with one dtype,
     all that the resource config named ``config`` holds."""
     k = array.entry.tensors.get("k")
     if k is None or len(k.shape) != 2 or k.shard != 0 or array.entry != Entry({"k": k, "v": k}):
-        raise _no_layout(array, f"entry must be a KVEntry, which may declare one dtype, all {config} holds")
+        raise _no_layout(array, f"entry must be a KVEntry, all {config} holds: k and v of one shape and dtype, "
+                                "sharded on their heads")
     return k.shape[0], k.shape[1], k.dtype
 
 
@@ -270,8 +262,9 @@ def _block(tensor: TensorType) -> RecurrentBlockConfig:
 
 
 def _position_spec(array: Array) -> PositionSpec:
-    config = PositionConfig(kv_cache=array.name)
     rope = array.positions.rope
+    # `rope()` rotates by the declared `Rope`; with none, the model reads only the positions
+    config = PositionConfig(kv_cache=array.name, rotates=rope is not None)
     if rope is not None:
         config = replace(
             config, rotary_dim=rope.rotary_dim, interleave=rope.interleave, rope_scale=rope.scale,
@@ -1911,7 +1904,7 @@ class PagedStorage(Storage):
         return len(array.nodes) > 1
 
     def _pool(self, array: Array, walks: "Walks") -> KVSpec:
-        heads, head_dim = _kv_shape(array)
+        heads, head_dim, dtype = _kv_entry(array, "PagedKVConfig")
         if not array.reads:
             raise _no_layout(array, "reads is empty, and PagedKVConfig needs num_qo_heads from an Attend read")
         joined = sorted(label for label in array.labels if "+" in label)
@@ -1926,7 +1919,7 @@ class PagedStorage(Storage):
             leader=_leader(array, walks) if self.takes_leader(array) else None,
             config=PagedKVConfig(
                 num_layers=len(array.layers), num_qo_heads=q_heads.pop(),
-                num_kv_heads=heads, head_dim=head_dim, max_seq_len=array.max_len,
+                num_kv_heads=heads, head_dim=head_dim, max_seq_len=array.max_len, dtype=dtype,
             ),
         )
 

@@ -46,6 +46,7 @@ from typing import Any
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -594,44 +595,43 @@ class WhisperModel(Model):
     # Model ABC: submodule loading
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast. The LayerNorms emit bf16 where autocast
+        emitted fp32, which every consumer rounded to bf16 at its next matmul.
+        The encoder's log-mel front end stays fp32 (filter bank, window and its
+        matmul, which autocast ran in bf16), as HF's feature extractor computes
+        it; the features are rounded to bf16 only for the first conv."""
+        if node_name == ENCODER_NODE:
+            return NodePrecision(torch.bfloat16, fp32_modules=("log_mel",), autocast=False)
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-        )
+        submodule = self._create_submodule(node_name, device, precision, tp_group=tp_group)
         logger.info("Successfully loaded Whisper submodule for %s", node_name)
         self._submodule_cache[node_name] = submodule
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group=None,
     ) -> NodeSubmodule | None:
         if node_name == ENCODER_NODE:
-            return self._create_encoder_submodule(device, autocast_dtype=autocast_dtype)
+            return self._create_encoder_submodule(device, precision)
         elif node_name == DECODER_NODE:
-            return self._create_decoder_submodule(
-                device, autocast_dtype=autocast_dtype, tp_group=tp_group,
-            )
+            return self._create_decoder_submodule(device, precision, tp_group=tp_group)
         return None
 
-    def _create_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.whisper.components.encoder import WhisperEncoderModel
 
         with torch.device("meta"):
             encoder = WhisperEncoderModel(self.config)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            encoder = encoder.to(autocast_dtype)
-        encoder.to_empty(device=device)
+        encoder = materialize(encoder, precision, device, at="encoder")
 
         prefix = "model.encoder."
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
@@ -647,20 +647,14 @@ class WhisperModel(Model):
         # ``o_proj``; the cross-attn module keeps HF's ``out_proj``.
         return name.replace("self_attn.out_proj", "self_attn.o_proj")
 
-    def _create_decoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None, tp_group=None
-    ) -> NodeSubmodule:
+    def _create_decoder_submodule(self, device: str, precision: NodePrecision, tp_group=None) -> NodeSubmodule:
         from mstar.model.loader import WHISPER_STACKED_PARAMS, load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.whisper.components.decoder import WhisperDecoderModel
 
         with torch.device("meta"):
             decoder = WhisperDecoderModel(self.config, comm_group=tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            decoder = decoder.to(autocast_dtype)
-        decoder.to_empty(device=device)
+        decoder = materialize(decoder, precision, device, at="decoder")
 
         weights = iter_safetensors_shards(
             self.local_dir, device=device, prefix="model.decoder.",

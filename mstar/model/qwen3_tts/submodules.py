@@ -937,7 +937,7 @@ class TalkerSubmodule(ARNodeSubmodule):
         """
         del tp_world_size
         hidden_size = self.talker_config.hidden_size
-        capture_dtype = autocast_dtype or self.model.model.codec_embedding.weight.dtype
+        capture_dtype = autocast_dtype
 
         def make_static_inputs(
             shape: PiecewiseCaptureShape,
@@ -1010,7 +1010,6 @@ class CodecSubmodule(ARNodeSubmodule):
     # stateless decode is compiled (``__init__``): the capture's read and
     # write stay outside it
     disable_torch_compile = True
-    disable_autocast = True
     # Nothing in the Talker reads the audio, so its decode steps need not queue
     # behind a window. The side lane refuses a node that holds resources, though,
     # and the windows read and write ``codec_state``, so no config turns it on.
@@ -1352,10 +1351,9 @@ class RefEncoderSubmodule(NodeSubmodule):
     Runs once per request, before the clone prefill, and owns no resources.
     The x-vector comes from the ECAPA-TDNN encoder over a log-mel spectrogram
     of the 24 kHz clip; for in-context cloning the codec encoder also turns
-    the clip into ``ref_frames`` 16-group frames. The node keeps the dtypes it
-    was built with (``disable_autocast``): the mel front end and the codec
-    encoder stay in float32, the speaker encoder runs in the Talker's dtype
-    as the reference does.
+    the clip into ``ref_frames`` 16-group frames. The mel front end and the
+    codec encoder stay in float32, the speaker encoder runs in the Talker's
+    dtype as the reference does (the model's precision policy for the node).
 
     Eager, a clip costs about two thousand kernel launches, so a clip of up to
     ``FRAME_BUCKETS[-1]`` frames replays the engine's capture of its bucket
@@ -1370,7 +1368,6 @@ class RefEncoderSubmodule(NodeSubmodule):
     """
 
     disable_torch_compile = True
-    disable_autocast = True
     CONDITIONING_CACHE_SIZE = 64
     # codec frames (12.5 Hz): clips of up to 2.6 to 20.5 s
     FRAME_BUCKETS = (32, 48, 64, 96, 128, 192, 256)

@@ -72,6 +72,10 @@ ALLOWED = {
         "MiniMax-H3's video decoder's sequence shard, written by hand: a contract SeqShard brackets a label an array "
         "opens, and the decoder has no arrays"
     ),
+} | {
+    ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
+    "in; it holds no state"
+    for name in ("NodePrecision", "apply_precision", "materialize")
 }
 _LORA = (
     "per-request LoRA, outside the contract for good: adapters are weights the bridge builds from `lora_roots` and "

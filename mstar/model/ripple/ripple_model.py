@@ -4,6 +4,7 @@ from pathlib import Path
 
 import torch
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec
@@ -53,6 +54,11 @@ class RippleModel(MultimodalDecoderModel):
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
         # not yet dropped: no drop and rebuild has run through its sliding-window KV pool
         return {}
+
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 under bf16 autocast, as the model has served."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
 
     def get_node_resources(self) -> list[NodeResourceSpec]:
         cfg = self.config
@@ -113,14 +119,14 @@ class RippleModel(MultimodalDecoderModel):
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.ripple.language_model import RippleForCausalLM
         from mstar.model.ripple.submodules import RippleLLMSubmodule
 
         if node_name != "LLM":
             return None
-        model = self._build(lambda: RippleForCausalLM(self.config, tp_group), dtype, device)
+        model = self._build(lambda: RippleForCausalLM(self.config, tp_group), precision, device, "model")
         load_weights_into(
             model, iter_safetensors_shards(Path(self._resolve_weights()), device=device),
             stacked_params=_STACKED_PARAMS, strict=True,
