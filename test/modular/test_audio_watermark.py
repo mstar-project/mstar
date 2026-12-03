@@ -27,7 +27,7 @@ from mstar.model.audio_watermark import (
     WatermarkStream,
     _watermark_precision,
     import_audioseal,
-    watermark_cache_size,
+    watermark_geometry,
 )
 
 # -- config -------------------------------------------------------------------
@@ -416,12 +416,14 @@ def test_marking_rows_of_caches_refuses_a_partial_frame():
         wmk.mark_pcm16([torch.zeros(wmk.hop + 1, dtype=torch.int16)], wmk.fresh_caches[None], [False])
 
 
-def test_the_cache_size_is_read_off_the_card_without_its_weights():
-    """Every process that declares the watermark's state sizes it from the card, the generator built on ``meta``."""
+def test_the_geometry_is_read_off_the_card_without_its_weights():
+    """Every process that declares the watermark's state sizes it from the card, the generator built on ``meta``, and
+    reads the frame it checks a codec against there too."""
     pytest.importorskip("audioseal")
-    assert watermark_cache_size(AudioWatermarkConfig(enabled=True)) == _watermarker().cache_size
+    built = _watermarker()
+    assert watermark_geometry(AudioWatermarkConfig(enabled=True)) == (built.cache_size, built.hop)
     with pytest.raises(ValueError, match="must name an AudioSeal card the package bundles"):
-        watermark_cache_size(AudioWatermarkConfig(enabled=True, generator="/checkpoints/generator.pth"))
+        watermark_geometry(AudioWatermarkConfig(enabled=True, generator="/checkpoints/generator.pth"))
 
 
 def test_pcm16_round_trip_matches_offline_within_one_step():

@@ -23,9 +23,6 @@
 #   3. RefEncoderSubmodule (no resources; Base voice clone only)
 #      - Turns one reference clip into the ECAPA x-vector that replaces the
 #        speaker tag and, for in-context cloning, into its codec frames.
-#   4. WatermarkSubmodule (opt-in ``audio_watermark`` only)
-#      - Marks each codec chunk with AudioSeal before it reaches the client,
-#        each stream's generator caches kept in a Value.
 #
 # Engine-facing lifecycle:
 #   prepare_inputs -> preprocess -> forward/forward_batched
@@ -33,7 +30,6 @@
 #
 # Streaming topology:
 #   Talker --[codec_tokens, ScheduledLeftContextChunkPolicy((1, 3, 8, 16), 25, 0)]--> Codec
-#   Codec --[audio_chunk, FixedChunkPolicy(1)]--> Watermark   (watermark on)
 # ---------------------------------------------------------------------------
 
 from __future__ import annotations
@@ -1004,6 +1000,10 @@ class CodecSubmodule(ARNodeSubmodule):
     chunks of any width and pads them to its widest, and each chunk's real
     length rides with it. A padded ramp chunk costs less than the step it
     would otherwise take on its own.
+
+    With the opt-in watermark, ``after_forward`` marks each row's chunk before
+    the step commits, each stream's AudioSeal generator caches kept in the
+    ``WATERMARK_STATE`` Value.
     """
 
     # the decoder runs in its own dtype (``codec_dtype``), and only the
@@ -1020,11 +1020,22 @@ class CodecSubmodule(ARNodeSubmodule):
     # costs a real row's decode: the buckets are dense.
     CAPTURE_BATCH_SIZES = [1, 2, 3, 4, 5, 6, 8, 10, 12, 16, 20, 24, 28, 32]
     MAX_BATCH_SIZE = CAPTURE_BATCH_SIZES[-1]
+    # The opt-in watermark's captures are per chunk length and cost far more
+    # memory each (see docs/models.rst), so they keep power-of-two buckets.
+    WATERMARK_BATCH_SIZES = [1, 2, 4, 8, 16, 32]
 
-    def __init__(self, decoder: torch.nn.Module, config: Qwen3TTSModelConfig):
+    def __init__(
+        self,
+        decoder: torch.nn.Module,
+        config: Qwen3TTSModelConfig,
+        watermarker: AudioSealWatermarker | None = None,
+    ):
         super().__init__()
         self.decoder = decoder
         self.config = config
+        # Opt-in (``audio_watermark`` in model_kwargs): marks each row's chunk in
+        # ``after_forward``, inside the step; None leaves it untouched.
+        self.watermarker = watermarker
         codec = config.codec
         widths = {*codec.chunk_schedule, codec.chunk_frames}
         if config.supports_reference_audio:
@@ -1045,6 +1056,9 @@ class CodecSubmodule(ARNodeSubmodule):
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
         self.state = handles[CODEC_STATE]
+        if self.watermarker is not None:
+            self.watermark_state = handles[WATERMARK_STATE]
+            self.watermark_state.set_start({"caches": self.watermarker.fresh_caches})
 
     def _bucket(self, frames: int) -> int:
         """Smallest captured width that holds ``frames``."""
@@ -1109,11 +1123,16 @@ class CodecSubmodule(ARNodeSubmodule):
         piecewise_leases: Mapping[str, SlotLease] | None = None,
         **kwargs,
     ) -> SubmoduleStep:
-        """Every row reads and writes its stream's decoder state."""
+        """Every row reads and writes its stream's decoder state, and with the
+        watermark on, its generator caches."""
         del graph_walk, slot_lease, piecewise_leases, kwargs
+        state = {CODEC_STATE: ArrayStep()}
+        if self.watermarker is not None:
+            # read and written in `after_forward`, after the replay
+            state[WATERMARK_STATE] = ArrayStep(eager_add=True)
         return SubmoduleStep(
             segments=[Segment(rid, "main", 1) for rid in request_ids],
-            state={CODEC_STATE: ArrayStep()},
+            state=state,
             # the widest bucket, as cg_key_info derives it before prepare_inputs
             cg_key_info=max(self._row_bucket(item) for item in inputs),
         )
@@ -1167,10 +1186,10 @@ class CodecSubmodule(ARNodeSubmodule):
         codec_tokens: torch.Tensor,
         lengths: torch.Tensor,
         **kwargs: Any,
-    ) -> NameToTensorList:
-        """One request's chunk (``[1, quantizers, frames]``) -> its ``[samples]`` audio."""
+    ) -> BatchedModelOutput:
+        """One request's chunk (``[1, quantizers, frames]``) -> its audio, a row as ``forward_batched`` gives."""
         del graph_walk, kwargs
-        return {"audio_chunk": [self._decode(codec_tokens, lengths)[0]]}
+        return BatchedModelOutput(row_outputs={"audio_chunk": self._decode(codec_tokens, lengths)})
 
     def forward_batched(
         self,
@@ -1202,15 +1221,59 @@ class CodecSubmodule(ARNodeSubmodule):
             return
         if inputs is None:
             raise ValueError("codec postprocess needs the pass's inputs for its chunk geometry")
-        start = int(inputs.kwargs["context"]) * self.total_upsample
-        end = int(inputs.kwargs["frames"]) * self.total_upsample
-        audio = outputs["audio_chunk"][0].reshape(-1)   # one request's samples, whatever the batch shape
+        audio = self._chunk_audio(outputs["audio_chunk"][0], inputs)
+        outputs["audio_chunk"][0] = audio
+        logger.debug("codec %s: emit %d samples", request_id, audio.numel())
+
+    def _chunk_audio(self, audio: torch.Tensor, item: ARNodeInputs) -> torch.Tensor:
+        """The samples of a row's decoded ``audio`` that are its chunk's: after a clone's reference tail, before the
+        padding."""
+        start = int(item.kwargs["context"]) * self.total_upsample
+        end = int(item.kwargs["frames"]) * self.total_upsample
+        audio = audio.reshape(-1)   # one request's samples, whatever the batch shape
         if audio.numel() < end:
             raise ValueError(
                 f"codec produced {audio.numel()} samples for a chunk of {end // self.total_upsample} frames"
             )
-        outputs["audio_chunk"][0] = audio[start:end]
-        logger.debug("codec %s: emit %d samples", request_id, max(end - start, 0))
+        return audio[start:end]
+
+    def after_forward(
+        self,
+        outputs: BatchedModelOutput,
+        request_infos: dict[str, CurrentForwardPassInfo],
+        inputs: list[ARNodeInputs],
+        piecewise_runners: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Watermark each row's chunk in place: one AudioSeal call per chunk
+        length, each a replay of its capture (``get_piecewise_accelerator_graph_configs``)
+        where there is one. Each stream's generator caches live in the
+        ``WATERMARK_STATE`` Value."""
+        del request_infos
+        if self.watermarker is None:
+            return
+        rows = outputs.row_outputs["audio_chunk"]
+        audios = [self._chunk_audio(rows[i], item) for i, item in enumerate(inputs)]
+        finals = [bool(item.kwargs.get("is_final", False)) for item in inputs]
+        caches = self.watermark_state.read(0).fields["caches"]
+        marked, after = self.watermarker.mark_pcm16(audios, caches[:len(audios)], finals, piecewise_runners)
+        for audio, chunk in zip(audios, marked, strict=True):
+            audio.copy_(chunk)
+        if caches.shape[0] > len(audios):
+            # padding rows keep what they read
+            after = torch.cat([after, caches[len(audios):]])
+        self.watermark_state.write(0, caches=after)
+
+    def get_piecewise_accelerator_graph_configs(
+        self, device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int = 1,
+    ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
+        """With the watermark on, its generator call per chunk length of the
+        schedule (a shorter final chunk pads into the next) and batch bucket."""
+        del device, autocast_dtype, tp_world_size
+        if self.watermarker is None:
+            return {}
+        codec = self.config.codec
+        lengths = [frames * self.total_upsample for frames in {*codec.chunk_schedule, codec.chunk_frames}]
+        return self.watermarker.piecewise_configs(lengths, self.WATERMARK_BATCH_SIZES)
 
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         """Any mix of chunks batches (``preprocess`` pads to the widest)."""
@@ -1578,117 +1641,3 @@ class RefEncoderSubmodule(NodeSubmodule):
             for frames in self.FRAME_BUCKETS
             for codes in (True, False)
         ]
-
-
-# ===========================================================================
-# 4. WatermarkSubmodule - opt-in AudioSeal watermark on the codec's chunks
-# ===========================================================================
-
-
-class WatermarkSubmodule(NodeSubmodule):
-    """Watermark each codec chunk before it leaves for the client, one AudioSeal
-    call per chunk length in a step, each a replay of its capture
-    (``get_piecewise_accelerator_graph_configs``) where there is one. Each
-    stream's generator caches live in the ``WATERMARK_STATE`` Value, which a
-    new stream reads as the watermarker's fresh caches."""
-
-    disable_torch_compile = True
-    disable_autocast = True
-    # The captures are per chunk length and cost far more memory each than the
-    # codec's (see docs/models.rst), so they keep power-of-two buckets.
-    CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32]
-    MAX_BATCH_SIZE = CAPTURE_BATCH_SIZES[-1]
-
-    def __init__(self, watermarker: AudioSealWatermarker, config: Qwen3TTSModelConfig):
-        super().__init__()
-        codec = config.codec
-        if codec.samples_per_frame % watermarker.hop:
-            raise ValueError(
-                f"the watermark generator marks whole frames of {watermarker.hop} samples, which don't divide the "
-                f"codec's {codec.samples_per_frame} samples per frame, so a stream would hold a partial frame between "
-                "chunks"
-            )
-        self.watermarker = watermarker
-        frames = {*codec.chunk_schedule, codec.chunk_frames}
-        self.capture_lengths = sorted(n * codec.samples_per_frame for n in frames)
-
-    def bind_state(self, handles: Mapping[str, Any]) -> None:
-        self.state = handles[WATERMARK_STATE]
-        self.state.set_start({"caches": self.watermarker.fresh_caches})
-
-    def prepare_inputs(
-        self,
-        graph_walk: str,
-        fwd_info: CurrentForwardPassInfo,
-        inputs: NameToTensorList,
-        input_metadata: InputMetadata = EMPTY_INPUT_METADATA,
-        **kwargs: Any,
-    ) -> NodeInputs | None:
-        """The chunk's PCM16 and whether it ends its stream.
-
-        A chunk usually reaches the node before the codec's producer-done does,
-        so its own stream rarely marks it final. The codec's schedule sizes
-        every chunk but the remainder it flushes at the end, so a chunk of
-        another length is that remainder, the stream's last audio."""
-        del graph_walk, fwd_info, kwargs
-        chunk = input_metadata.stream_chunks.get("audio_chunk")
-        if chunk is not None and chunk.num_items == 0:
-            # the producer-done flush of a drained stream: nothing to mark, and declined it still ends the stream
-            return None
-        pcm = inputs["audio_chunk"][0].reshape(-1)
-        final = (chunk is not None and chunk.is_final) or pcm.numel() not in self.capture_lengths
-        return NodeInputs(tensor_inputs={"audio_chunk": pcm}, kwargs={"final": final})
-
-    def declare_step(
-        self, graph_walk: str, request_ids: list[str], inputs: list[NodeInputs], **kwargs: Any,
-    ) -> SubmoduleStep:
-        """Every row reads and writes its stream's caches."""
-        del graph_walk, inputs, kwargs
-        return SubmoduleStep(
-            segments=[Segment(rid, "main", 1) for rid in request_ids], state={WATERMARK_STATE: ArrayStep()},
-        )
-
-    def preprocess(
-        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, inputs: list[NodeInputs],
-    ) -> dict[str, Any]:
-        del graph_walk, engine_inputs
-        return {
-            "chunks": [item.tensor_inputs["audio_chunk"] for item in inputs],
-            "finals": [item.kwargs["final"] for item in inputs],
-        }
-
-    def _mark(self, engine_inputs: ModelInputsFromEngine, chunks, finals) -> list[torch.Tensor]:
-        caches = self.state.read(0).fields["caches"]
-        marked, caches = self.watermarker.mark_pcm16(chunks, caches, finals, engine_inputs.piecewise_runners)
-        self.state.write(0, caches=caches)
-        return marked
-
-    def forward(
-        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, chunks, finals, **kwargs: Any,
-    ) -> NameToTensorList:
-        del graph_walk, kwargs
-        return {"audio_chunk": self._mark(engine_inputs, chunks, finals)}
-
-    def forward_batched(
-        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, chunks, finals, **kwargs: Any,
-    ) -> dict[str, NameToTensorList]:
-        del graph_walk, kwargs
-        marked = self._mark(engine_inputs, chunks, finals)
-        return {rid: {"audio_chunk": [chunk]} for rid, chunk in zip(engine_inputs.request_ids, marked, strict=True)}
-
-    def get_piecewise_accelerator_graph_configs(
-        self, device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int = 1,
-    ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
-        """The generator's call per chunk length of the codec's schedule (a
-        shorter final chunk pads into the next) and batch bucket."""
-        del device, autocast_dtype, tp_world_size
-        return self.watermarker.piecewise_configs(self.capture_lengths, self.CAPTURE_BATCH_SIZES)
-
-    def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
-        """Any mix of chunks batches (``mark_pcm16`` runs each length on its own)."""
-        del batch
-        return 0 < len(model_inputs) <= self.MAX_BATCH_SIZE
-
-    def max_batch_size(self, graph_walk: str) -> int:
-        del graph_walk
-        return self.MAX_BATCH_SIZE

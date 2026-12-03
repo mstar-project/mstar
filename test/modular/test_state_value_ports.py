@@ -558,7 +558,7 @@ def test_qwen3_tts_depth_regions_step_declares_the_sampler_through_state():
 
 
 def test_qwen3_tts_codec_step_equals_the_hand_written_one():
-    node = _bind(_node(TTSCodecSubmodule), _tts(), "Codec")
+    node = _bind(_node(TTSCodecSubmodule, watermarker=None), _tts(), "Codec")
     inputs = [ARNodeInputs(kwargs={"bucket": bucket}) for bucket in (3, 8)]
     step = engine_step(node, "codec_chunk", [1, 2], inputs)
     _assert_steps_equal(step, _reference_step({"codec_state": RecurrentStep()}, [1, 2], (1, 1), cg_key_info=8))

@@ -14,16 +14,13 @@ Architecture (two asynchronous partitions):
     Talker     - text/voice prefill, then autoregressive 16-group codec frames
     RefEncoder - (Base) reference clip -> x-vector + codec frames, feeds the prefill
     Codec      - speech-tokenizer decoder producing PCM chunks, its state kept per stream
-    Watermark  - (opt-in) AudioSeal watermark on each PCM chunk, in a third partition
 
 Streaming topology:
     Talker --[codec_tokens, ScheduledLeftContextChunkPolicy((1, 3, 8, 16), 25, 0)]--> Codec
-    Codec --[audio_chunk, FixedChunkPolicy(1)]--> Watermark   (watermark on)
 
 Request state machine:
     Talker: talker_prefill | talker_prefill_clone -> talker_decode loop -> done on EOS/token limit
     Codec:  waits for streamed frames -> codec_chunk -> emits audio -> waits
-    Watermark: waits for streamed chunks -> watermark_chunk -> emits audio -> waits
 
 This class runs in the API/conductor side. It owns request validation, graph
 and partition declarations, walk plans, sampling defaults, and
@@ -76,7 +73,7 @@ from mstar.model.audio_watermark import (
     AudioSealWatermarker,
     AudioWatermarkConfig,
     import_audioseal,
-    watermark_cache_size,
+    watermark_geometry,
 )
 from mstar.model.base import (
     ClientChunk,
@@ -477,13 +474,13 @@ class Qwen3TTSModel(Model):
         # several of its convs on a kernel without tensor cores.
         self.codec_dtype = codec_dtype(kwargs.get("codec_dtype", "float32"))
         # Server-init knob: opt-in AudioSeal watermark on the codec's output
-        # (``mstar.model.audio_watermark``), by a node of its own. Checked here
-        # so a missing package fails the server at startup, not at the first
-        # request; the stream state it declares is sized by its generator.
+        # (``mstar.model.audio_watermark``), marked inside the codec's step.
+        # Checked here so a missing package fails the server at startup, not at
+        # the first request. The stream state it declares is sized by its generator.
         self.audio_watermark = AudioWatermarkConfig.parse(kwargs.get("audio_watermark"))
         if self.audio_watermark.enabled:
             import_audioseal()
-            self.watermark_cache_size = watermark_cache_size(self.audio_watermark)
+            self.watermark_geometry = watermark_geometry(self.audio_watermark)
         # Server-init knob: the 1.7B CodePredictor's depth loop as one persistent kernel on Hopper
         # (``mstar.model.qwen3_tts.components.depth_frame``). Its codes can differ from the loop's in the last bits.
         self.depth_kernel = bool(kwargs.get("depth_kernel", False))
@@ -505,6 +502,12 @@ class Qwen3TTSModel(Model):
             raise ValueError(
                 f"codec_chunk_schedule {codec.chunk_schedule} and codec_chunk_frames {codec.chunk_frames} "
                 "must be positive frame counts"
+            )
+        if self.audio_watermark.enabled and codec.samples_per_frame % self.watermark_geometry.hop:
+            raise ValueError(
+                f"audio_watermark marks whole frames of {self.watermark_geometry.hop} samples, which don't divide "
+                f"the codec's {codec.samples_per_frame} samples per frame, so a stream would hold a partial frame "
+                "between chunks"
             )
 
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -571,8 +574,8 @@ class Qwen3TTSModel(Model):
             ),
         ]
         if self.audio_watermark.enabled:
-            caches = Entry({"caches": TensorType((self.watermark_cache_size,), dtype=torch.float32)})
-            states.append(Value(WATERMARK_STATE, nodes={"Watermark"}, layers=frozenset({0}), entry=caches))
+            caches = Entry({"caches": TensorType((self.watermark_geometry.cache_size,), dtype=torch.float32)})
+            states.append(Value(WATERMARK_STATE, nodes={"Codec"}, layers=frozenset({0}), entry=caches))
         return states
 
     def lora_roots(self) -> tuple[LoraRoot, ...]:
@@ -600,6 +603,22 @@ class Qwen3TTSModel(Model):
             settings[WATERMARK_STATE] = {"max_slots": self.MAX_CODEC_STREAMS + 1}
         return settings
 
+    def validate_config_yaml(self, config: dict, config_path: str) -> None:
+        """Refuse a watermark pool sized apart from the codec's: every codec step reads and writes both for each row,
+        so a stream without a watermark slot would wait while its codec slot sat idle."""
+        if not self.audio_watermark.enabled:
+            return
+        resources = config.get("resources") or {}
+        slots = {
+            label: int((resources.get(label) or {}).get("max_slots") or self.MAX_CODEC_STREAMS + 1)
+            for label in (CODEC_STATE, WATERMARK_STATE)
+        }
+        if slots[CODEC_STATE] != slots[WATERMARK_STATE]:
+            raise ValueError(
+                f"{config_path}: resources.{CODEC_STATE} holds {slots[CODEC_STATE]} slots and "
+                f"resources.{WATERMARK_STATE} {slots[WATERMARK_STATE]}, and with audio_watermark on they must match"
+            )
+
     # -----------------------------------------------------------------------
     # Model ABC: walk graph declaration
     # -----------------------------------------------------------------------
@@ -611,9 +630,7 @@ class Qwen3TTSModel(Model):
         crosses the asynchronous partition boundary and is buffered according
         to ``get_partition_topology`` before Codec is scheduled. Base
         checkpoints add a clone prefill (RefEncoder -> Talker) and a codec walk
-        that also receives the reference frame count to trim. With the
-        watermark on, the codec's chunks stream to the Watermark node, whose
-        walk emits them.
+        that also receives the reference frame count to trim.
         """
         def talker_prefill_node(input_names: list[str]) -> GraphNode:
             # Prefill seeds both recurrent paths: the embedding for the next
@@ -636,15 +653,20 @@ class Qwen3TTSModel(Model):
                 ],
             )
 
-        emit_audio = GraphEdge(next_node=EMIT_TO_CLIENT, name="audio_chunk", output_modality="audio")
-
         def codec_node(input_names: list[str]) -> GraphNode:
             # Codec is deliberately a separate walk/engine so waveform decoding
             # can overlap with subsequent Talker steps.
-            audio = emit_audio
-            if self.audio_watermark.enabled:
-                audio = StreamingGraphEdge(next_node="Watermark", name="audio_chunk", target_partition="Watermark")
-            return GraphNode(name="Codec", input_names=input_names, outputs=[audio])
+            return GraphNode(
+                name="Codec",
+                input_names=input_names,
+                outputs=[
+                    GraphEdge(
+                        next_node=EMIT_TO_CLIENT,
+                        name="audio_chunk",
+                        output_modality="audio",
+                    ),
+                ],
+            )
 
         # Each loop iteration predicts one complete 16-group codec frame and
         # feeds the summed codec embedding back into the next Talker step,
@@ -675,8 +697,6 @@ class Qwen3TTSModel(Model):
             "talker_decode": talker_decode,
             "codec_chunk": codec_node(["codec_tokens"]),
         }
-        if self.audio_watermark.enabled:
-            walks["watermark_chunk"] = GraphNode(name="Watermark", input_names=["audio_chunk"], outputs=[emit_audio])
         if self.config.supports_reference_audio:
             ref_encoder = GraphNode(
                 name="RefEncoder",
@@ -706,13 +726,12 @@ class Qwen3TTSModel(Model):
     # -----------------------------------------------------------------------
 
     def get_partitions(self) -> list[PartitionDefinition]:
-        """Split autoregressive generation from independently scheduled audio,
-        and with the watermark on, the watermark from the codec."""
+        """Split autoregressive generation from independently scheduled audio."""
         talker_walks = {"talker_prefill", "talker_decode"}
         codec_walks = {"codec_chunk"}
         if self.config.supports_reference_audio:
             talker_walks.add("talker_prefill_clone")
-        partitions = [
+        return [
             PartitionDefinition(
                 name="Talker",
                 graph_walks=talker_walks,
@@ -722,9 +741,6 @@ class Qwen3TTSModel(Model):
                 graph_walks=codec_walks,
             ),
         ]
-        if self.audio_watermark.enabled:
-            partitions.append(PartitionDefinition(name="Watermark", graph_walks={"watermark_chunk"}))
-        return partitions
 
     def get_partition_topology(self) -> PartitionTopology:
         """Feed the decode its text, and buffer codec frames in a ramp of
@@ -740,40 +756,30 @@ class Qwen3TTSModel(Model):
         chunk repeats earlier frames: the codec keeps its decoder state per
         stream (``CODEC_STATE``). Only an in-context clone's first chunk carries
         context, the reference tail primed into the stream.
-
-        With the watermark on, each codec chunk reaches the Watermark node as a
-        chunk of its own, so every chunk it marks is one the codec decoded.
         """
         codec = self.config.codec
-        partitions = ["Talker", "Codec"]
-        connections = [
-            Connection(
-                from_partition=CLIENT,
-                to_partition="Talker",
-                edge_name="text_in",
-                chunk_policy_factory=lambda: FixedChunkPolicy(chunk_size=1, continue_after_done=True),
-                limits=ClientStreamLimits(max_items=self.config.talker.max_position_embeddings),
-            ),
-            Connection(
-                from_partition="Talker",
-                to_partition="Codec",
-                edge_name="codec_tokens",
-                chunk_policy_factory=lambda: ScheduledLeftContextChunkPolicy(
-                    schedule=codec.chunk_schedule,
-                    chunk=codec.chunk_frames,
-                    left_context=0,
+        return PartitionTopology(
+            partitions=["Talker", "Codec"],
+            connections=[
+                Connection(
+                    from_partition=CLIENT,
+                    to_partition="Talker",
+                    edge_name="text_in",
+                    chunk_policy_factory=lambda: FixedChunkPolicy(chunk_size=1, continue_after_done=True),
+                    limits=ClientStreamLimits(max_items=self.config.talker.max_position_embeddings),
                 ),
-            ),
-        ]
-        if self.audio_watermark.enabled:
-            partitions.append("Watermark")
-            connections.append(Connection(
-                from_partition="Codec",
-                to_partition="Watermark",
-                edge_name="audio_chunk",
-                chunk_policy_factory=lambda: FixedChunkPolicy(chunk_size=1),
-            ))
-        return PartitionTopology(partitions=partitions, connections=connections)
+                Connection(
+                    from_partition="Talker",
+                    to_partition="Codec",
+                    edge_name="codec_tokens",
+                    chunk_policy_factory=lambda: ScheduledLeftContextChunkPolicy(
+                        schedule=codec.chunk_schedule,
+                        chunk=codec.chunk_frames,
+                        left_context=0,
+                    ),
+                ),
+            ],
+        )
 
     # -----------------------------------------------------------------------
     # API preprocessing
@@ -1088,9 +1094,8 @@ class Qwen3TTSModel(Model):
         model_kwargs: dict,
     ) -> list[WalkStep]:
         """Talker prefills (a request with a reference clip takes the clone
-        prefill, whose RefEncoder runs first), then decodes. Codec and Watermark
-        have no API inputs: each runs its chunk walk whenever its stream has a
-        chunk ready.
+        prefill, whose RefEncoder runs first), then decodes. Codec has no API
+        inputs: it runs its chunk walk whenever the stream has a chunk ready.
         """
         if partition_name == "Talker":
             clone = "audio" in input_modalities
@@ -1106,8 +1111,6 @@ class Qwen3TTSModel(Model):
             return [prefill, decode]
         if partition_name == "Codec":
             return [WalkStep("codec_chunk")] if "audio" in output_modalities else []
-        if partition_name == "Watermark":
-            return [WalkStep("watermark_chunk")] if "audio" in output_modalities else []
         raise ValueError(f"Unknown Qwen3-TTS partition: {partition_name!r}")
 
     # -----------------------------------------------------------------------
@@ -1225,14 +1228,12 @@ class Qwen3TTSModel(Model):
         autocast_dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
         """Build only the node assigned to this worker and cache the wrapper."""
-        if node_name not in ("Talker", "Codec", "RefEncoder", "Watermark"):
+        if node_name not in ("Talker", "Codec", "RefEncoder"):
             raise ValueError(f"Unknown Qwen3-TTS node: {node_name!r}")
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
 
-        if node_name != "Watermark":
-            # the watermark's weights are AudioSeal's, outside the checkpoint
-            self._ensure_full_snapshot()
+        self._ensure_full_snapshot()
         if node_name == "Talker":
             submodule = self._create_talker_submodule(
                 device=device,
@@ -1243,10 +1244,6 @@ class Qwen3TTSModel(Model):
             submodule = self._create_ref_encoder_submodule(
                 device=device, autocast_dtype=autocast_dtype
             )
-        elif node_name == "Watermark":
-            from mstar.model.qwen3_tts.submodules import WatermarkSubmodule
-
-            submodule = WatermarkSubmodule(AudioSealWatermarker.build(self.audio_watermark, device), self.config)
         else:
             submodule = self._create_codec_submodule(device=device)
         self._submodule_cache[node_name] = submodule
@@ -1355,7 +1352,9 @@ class Qwen3TTSModel(Model):
         decoder.eval()
         if self.codec_dtype != torch.float32:
             decoder.to(dtype=self.codec_dtype)
-        return CodecSubmodule(decoder, self.config)
+        watermark = self.audio_watermark
+        watermarker = AudioSealWatermarker.build(watermark, device) if watermark.enabled else None
+        return CodecSubmodule(decoder, self.config, watermarker=watermarker)
 
     def _create_ref_encoder_submodule(
         self, device: str, autocast_dtype: torch.dtype | None = None,

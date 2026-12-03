@@ -54,7 +54,7 @@ from collections.abc import Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from functools import partial
-from typing import Any
+from typing import Any, NamedTuple
 
 import torch
 
@@ -642,9 +642,14 @@ class AudioSealWatermarker:
         return self.apply([audio], [stream], [True])[0]
 
 
-def watermark_cache_size(config: AudioWatermarkConfig) -> int:
-    """``AudioSealWatermarker.cache_size`` for ``config``'s generator, read off its bundled card with no weights, so
-    every process that declares the watermark's state sizes it alike."""
+class WatermarkGeometry(NamedTuple):
+    cache_size: int    # `AudioSealWatermarker.cache_size`: the floats of generator caches a stream carries
+    hop: int           # the samples of one frame, which every chunk the generator marks is whole of
+
+
+def watermark_geometry(config: AudioWatermarkConfig) -> WatermarkGeometry:
+    """``config``'s generator geometry, read off its bundled card with no weights, so every process that declares the
+    watermark's state sizes it alike."""
     audioseal, _ = import_audioseal()
     from audioseal.builder import AudioSealWMConfig, create_generator
     from audioseal.loader import load_local_model_config
@@ -660,7 +665,7 @@ def watermark_cache_size(config: AudioWatermarkConfig) -> int:
     card.pop("checkpoint")
     with torch.device("meta"):
         generator = create_generator(audioseal.AudioSeal.parse_config(card, AudioSealWMConfig, nbits=MESSAGE_BITS))
-    return AudioSealWatermarker._programs(generator)[2].size
+    return WatermarkGeometry(AudioSealWatermarker._programs(generator)[2].size, int(generator.encoder.hop_length))
 
 
 class AudioSealDetector:

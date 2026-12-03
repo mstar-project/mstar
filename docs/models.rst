@@ -1391,9 +1391,7 @@ Qwen3-TTS notes
   there before switching. The decode is compiled (Inductor) twice per chunk
   width, batch 1 apart: its batch dimension is dynamic.
 - Opt-in AudioSeal watermark on the codec's output (off by default; install
-  ``pip install -e '.[audioseal]'``). Turn it on in the deployment YAML, and
-  place the ``Watermark`` node, which marks the codec's chunks in a partition of
-  its own before they reach the client::
+  ``pip install -e '.[audioseal]'``). Turn it on in the deployment YAML::
 
      model_kwargs:
        audio_watermark:
@@ -1401,19 +1399,15 @@ Qwen3-TTS notes
          message: 0xBEEF    # 16-bit payload: int 0..65535 or a 16-character 0/1 string (default 0)
          alpha: 1.0         # strength, in (0, 4] (default 1.0)
          generator: audioseal_wm_streaming   # an AudioSeal card the package bundles (default)
-     node_groups:
-       # the Talker and Codec groups, then
-       - node_names: [Watermark]
-         ranks: [0]
-         graph_walks: [watermark_chunk]
 
-  Unknown keys or out-of-range values fail startup, and so do ``enabled: true``
-  without the package and a config that doesn't place the node. Each request's PCM is
-  marked chunk by chunk with its own streaming state, so a streamed utterance carries
-  the same mark as a whole one. A stream's state takes about 63 KiB in the ``watermark_state``
-  pool, which holds as many streams as ``codec_state`` does by default. A config that
-  raises ``codec_state``'s ``max_slots`` should raise ``watermark_state``'s to match, or
-  new streams wait for a watermark slot.
+  Unknown keys or out-of-range values fail startup, and so does ``enabled: true``
+  without the package. The codec marks each request's chunk inside its own step, before
+  the step commits, with the stream's own generator state, so a streamed utterance
+  carries the same mark as a whole one. A stream's state takes about 63 KiB in the
+  ``watermark_state`` pool, which startup refuses to size apart from ``codec_state``:
+  a config that sets one's ``max_slots`` sets the other's to match. The generator marks
+  whole 320-sample frames, so a codec whose frame isn't a multiple of 320 samples fails
+  startup with the watermark on. Qwen3-TTS's frame is 1,920 samples, six of them.
   At startup the engine captures the generator per chunk length of the codec
   schedule (by default 1, 3, 8, 16 and 25 frames) and batch bucket, so marking a step's
   chunks costs one graph replay per distinct length. The captures hold GPU memory: about

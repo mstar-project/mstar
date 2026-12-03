@@ -35,7 +35,7 @@ TALKER_SAMPLER = "talker_sampler"
 CODE_PRED_SAMPLER = "code_predictor"
 # Codec node: each stream's incremental decoder state
 CODEC_STATE = "codec_state"
-# Watermark node (opt-in): each stream's AudioSeal generator caches
+# Codec node, with the opt-in watermark: each stream's AudioSeal generator caches
 WATERMARK_STATE = "watermark_state"
 # Talker node: whether a request's decode has added TTS EOS
 TALKER_TEXT = "talker_text"
