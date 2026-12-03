@@ -144,6 +144,15 @@ def _client_host(host: str) -> str:
     return f"[{host}]" if ":" in host and not host.startswith("[") else host
 
 
+def _adapter_supports_chat(model: str) -> bool:
+    """Whether the model's OpenAI adapter serves /v1/chat/completions. Imported here, so ``mstar --help`` and
+    ``--version`` don't load the adapters (and torch); ``mstar serve`` imports them right after the banner."""
+    from mstar.api_server.openai.adapters import get_adapter
+
+    adapter = get_adapter(model)
+    return adapter is not None and adapter.supports_chat
+
+
 def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> str:
     base = f"http://{_client_host(host)}:{port}"
     # Never echo the key itself; the SDK reads MSTAR_API_KEY when not passed one.
@@ -159,9 +168,9 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
         "    from mstar import MStarClient",
         f"    client = MStarClient(\"{base}\"{sdk_key})",
     ]
-    if model in (
-        "bagel", "bagel_cfg_parallel", "qwen3_omni", "command_a_plus", "minicpm_o", "muse_glimmer", "ripple_65b",
-    ):
+    chat = _adapter_supports_chat(model)
+    # These three also chat on /generate, with no OpenAI adapter.
+    if chat or model in ("bagel_cfg_parallel", "command_a_plus", "minicpm_o"):
         lines.append("    print(client.chat(\"Hello!\").text)")
     if model in ("bagel", "bagel_cfg_parallel"):
         lines.append("    open(\"out.png\",\"wb\").write(client.generate_image(\"a cat in a hat\"))")
@@ -224,14 +233,13 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
         lines.append("    print(res.text)  # transcript")
 
     # OpenAI-compatible snippet for the models that map to OpenAI semantics.
-    if model in ("bagel", "qwen3_omni", "orpheus", "kokoro", "cosmos3", "cosmos3_super",
-                 "whisper_large", "whisper_large_v3_turbo", "higgs_audio", "qwen3_asr", "qwen3_asr_realtime",
-                 "flux2_klein", "flux2_klein_9b", "z_image_turbo", "ltx2_5", "minimax_h3",
-                 "muse_glimmer", "ripple_65b", "phi4mm"):
+    if chat or model in ("orpheus", "kokoro", "cosmos3", "cosmos3_super", "whisper_large", "whisper_large_v3_turbo",
+                         "higgs_audio", "qwen3_asr", "qwen3_asr_realtime", "flux2_klein", "flux2_klein_9b",
+                         "z_image_turbo", "ltx2_5", "minimax_h3"):
         lines += ["", "  OpenAI-compatible:",
                   "    from openai import OpenAI",
                   f"    oai = OpenAI(base_url=\"{base}/v1\", api_key=\"{oai_key}\")"]
-        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b", "phi4mm"):
+        if chat:
             lines.append(f"    oai.chat.completions.create(model=\"{model}\", "
                          "messages=[{\"role\":\"user\",\"content\":\"hi\"}])")
         if model in ("orpheus", "qwen3_omni", "kokoro"):
