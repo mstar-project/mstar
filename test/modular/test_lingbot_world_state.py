@@ -199,7 +199,7 @@ def test_the_specs_are_main_s_resources_but_three():
     """`main` built a rolling store and one ragged resource for both pairs. The declaration builds the same store under
     the same key, of the same size, a ragged resource for the chunk's pair over it, and a second for the text pair, each
     with `main`'s attention geometry. `main` set each spec's dtype to bf16. Here the specs leave it unset, and the build
-    takes the model's, which is bf16. The fourth is the store of the VAE caches, which `main` kept in the request's
+    takes the dit node's, which is bf16. The fourth is the store of the VAE caches, which `main` kept in the request's
     state, outside any resource."""
     model = _model()
     kv, window, caches, text = serving_resources(model, {"resources": {}})
@@ -213,30 +213,7 @@ def test_the_specs_are_main_s_resources_but_three():
         assert spec.nodes == {"dit"}
         assert spec.config.dtype is None
         assert replace(spec.config, dtype=MAIN_ATTN.dtype) == MAIN_ATTN, f"{spec.resource_key}: main's geometry"
-    assert model.get_autocast_dtype() is torch.bfloat16
-
-
-def test_neither_node_runs_under_the_model_s_bf16(monkeypatch):
-    """The model's dtype sizes the pool and the kernels. The DiT enters the reference's autocast contexts itself and
-    the text encoder runs as it loads, so each node opts out and keeps `main`'s numerics."""
-    import transformers
-
-    from mstar.engine.node_dtype import resolve_node_dtype
-
-    monkeypatch.setattr(transformers.UMT5EncoderModel, "from_pretrained", lambda *args, **kwargs: torch.nn.Module())
-    model = LingBotWorldModel()
-    text_encoder = model.get_submodule("text_encoder")
-    for node in (text_encoder, LingBotDitSubmodule(None, None, model.config)):
-        assert resolve_node_dtype(node, model.get_autocast_dtype()) is None, type(node).__name__
-
-
-@pytest.mark.parametrize("dtype", ["float16", "float32", None])
-def test_a_config_can_t_change_the_pool_s_dtype(dtype):
-    """A YAML ``autocast_dtype`` sets the pool's dtype, and the DiT writes bf16 K/V into it."""
-    config = {"max_concurrent_requests": 1, "autocast_dtype": "bfloat16"}
-    _model().validate_config_yaml(config, "lingbot.yaml")
-    with pytest.raises(ValueError, match="takes no `autocast_dtype` but bfloat16"):
-        _model().validate_config_yaml({**config, "autocast_dtype": dtype}, "lingbot.yaml")
+    assert model.get_node_precision("dit").compute_dtype is torch.bfloat16
 
 
 def test_the_reference_numerics_read_with_no_op_and_declare_no_text():

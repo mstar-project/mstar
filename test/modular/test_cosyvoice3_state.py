@@ -173,7 +173,7 @@ def test_each_value_pool_takes_mains_bytes(key):
     (spec,) = [spec for spec in _reference_specs(model) if spec.resource_key == key]
     blocks = {name: replace(block, per_layer=False) for name, block in spec.config.blocks.items()}
     main = replace(spec, config=replace(spec.config, blocks=blocks))
-    info = EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16)
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16)
 
     def nbytes(spec) -> int:
         return sum(block.nbytes for block in build_resource(spec, info)._blocks.values())

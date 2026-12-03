@@ -110,7 +110,9 @@ def _mains_reasoner_specs(model: Cosmos3Model, walks) -> dict:
             resource_key=SAMPLER, nodes={REASONER_NODE}, vocab_size=c.vocab_size, enable_repetition_penalty=True,
             enable_min_p=False,
         ),
-        ROPE: PositionSpec(resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=C.KV_CACHE)),
+        ROPE: PositionSpec(
+            resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=C.KV_CACHE, rotates=False),
+        ),
     }
 
 

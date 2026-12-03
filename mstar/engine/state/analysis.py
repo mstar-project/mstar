@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, get_origin
 
 import torch
 
+from mstar.engine.resources.recurrent.config import STATE_BLOCKS
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
@@ -414,7 +415,7 @@ def deployment_problems(model: "Model", resources: Mapping[str, Mapping[str, obj
         if not isinstance(array, Array):
             continue
         # a pool with no state block refuses state_dtype itself
-        if "state_dtype" in resources.get(array.name, {}) and "state" in written_by_step(array):
+        if "state_dtype" in resources.get(array.name, {}) and written_by_step(array) & set(STATE_BLOCKS):
             problems.append(f"Array {array.name!r}: resources.{array.name}.state_dtype, and its step writes state "
                             "itself, where only a field an update op writes takes a stored dtype")
         longer = resources.get(array.name, {}).get("max_seq_len")

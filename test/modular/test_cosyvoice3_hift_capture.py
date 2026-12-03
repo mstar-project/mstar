@@ -113,7 +113,7 @@ def _rig(cfg, hift, monkeypatch=None, device=torch.device("cpu"), dtype=torch.fl
             monkeypatch.setattr(torch.accelerator, name, lambda *args, **kwargs: 0)
     value = _state(cfg, dtype)
     (spec,) = build_specs([value], kernel_settings={HIFT_STATE: _declaring(cfg).kernel_settings()[HIFT_STATE]})
-    pool = build_resource(spec, EngineResourceInfo(device=device, kv_dtype=dtype))
+    pool = build_resource(spec, EngineResourceInfo(device=device, compute_dtype=dtype))
     resources = {HIFT_STATE: pool}
     steps = StepRunner(resources, node_resources={"hift": [HIFT_STATE]})
     node = HiFTSubmodule(hift, cfg)
