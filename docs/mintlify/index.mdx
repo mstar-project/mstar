@@ -25,8 +25,8 @@ print(client.chat("Name one planet.").text)
 
 The same server can [generate an image](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). To start it, follow the [quickstart](/quickstart).
 
-## From request to result {#from-request-to-result}
+## When to use M\* {#from-request-to-result}
 
-For an image-and-text request, a vision encoder can run on one GPU and the language model on another. M\* calls these components *nodes*. A deployment YAML places the nodes on workers. The conductor follows each request through the graph, and each worker batches the work ready for its GPU. The client can read the reply as it arrives. [Follow a request through the runtime](/architecture).
+Use M\* when a model is more than one network, such as an encoder, a language model and an audio, image or action decoder. M\* places each component on its own GPUs, batches each one separately and streams results between them, so a speech model can return audio before it finishes the sentence. For text-only LLM serving, vLLM and SGLang cover more models and API features. [Follow a request through the runtime](/architecture).
 
 Already running a server? [Change its placement](/serving), [investigate slow startup](/cold-start), or [inspect its metrics](/metrics).
