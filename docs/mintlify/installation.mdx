@@ -68,24 +68,6 @@ Build the two [Rust components](#install-from-source) in the same environment. T
 
 <span id="attention-on-amd-gpus-rocm">AITER serves eligible paged, cross, and ragged attention.</span> AMD FlashInfer is required for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism, or sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention can first require it during warmup or the first such request.
 
-### Rebuild AITER’s fused all-reduce {#rocm-aiter-allreduce}
-
-AMD ROCm support is in progress. This rebuild applies to the [fused all-reduce development branch](https://github.com/mstar-project/mstar/pull/684). The AITER 0.1.25 wheel for gfx942 rounds the residual toward zero. That branch checks the fused result at startup and falls back to RCCL plus a separate norm if the check fails. For a writable AITER 0.1.25 environment on gfx942, put hipcc and the environment’s ninja on PATH, then run:
-
-```bash
-GPU_ARCHS=gfx942 python - <<'EOF'
-from aiter.jit import core
-md = "module_custom_all_reduce"
-a = core.get_args_of_build(md)
-core.build_module(md, a["srcs"], a["flags_extra_cc"],
-                  a["flags_extra_hip"] + ["-DOPUS_FP32_to_BF16_DEFAULT=0"],
-                  a["blob_gen_cmd"], a["extra_include"], a["extra_ldflags"], a["verbose"],
-                  a["is_python_module"], a["is_standalone"], a["torch_exclude"], a["third_party"])
-EOF
-```
-
-AITER installs the module in its package’s `aiter/jit/`. For a read-only package, copy its JIT shared libraries into a writable directory and set `AITER_JIT_DIR` to that directory for both build and runtime. On eight MI325X GPUs the rebuilt kernel passed the branch’s checks at TP2, TP4 and TP8 except TP2 with hidden size 8192.
-
 ## Model dependencies {#extras}
 
 Use the **Extra** column in the [model catalog](/models#matrix). <span id="optional-dependencies">Add extras together</span>, for example `'mstar-ai[qwen3_omni,audio]'`. Install `metrics` for Prometheus, `vad` for server-side turn detection, and `audio` for compressed audio formats. The `all` extra omits some model-specific dependencies. <span id="gpu-libraries">Install the extra for the family you serve.</span>
