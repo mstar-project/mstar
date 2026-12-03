@@ -71,9 +71,9 @@ class Entry:
         object.__setattr__(self, "host", FrozenMap(self.host))
 
 
-def KVEntry(*, heads: int, head_dim: int) -> Entry:
+def KVEntry(*, heads: int, head_dim: int, dtype: torch.dtype | None = None) -> Entry:
     """One token's keys and values, each of shape (``heads``, ``head_dim``) and sharded on its heads."""
-    t = TensorType((heads, head_dim), dtype=None, shard=0)
+    t = TensorType((heads, head_dim), dtype=dtype, shard=0)
     return Entry({"k": t, "v": t})
 
 

@@ -77,7 +77,7 @@ def _resources(cfg: LTX25Config, joint: JointGroups) -> dict:
     for spec in specs.values():
         if isinstance(getattr(spec, "config", None), RaggedAttentionConfig):
             spec.config.dtype, spec.config.workspace_mb = torch.float32, 1
-    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, kv_dtype=torch.float32)
+    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, compute_dtype=torch.float32)
     res = {
         key: build_resource(spec, dataclasses.replace(info, dependencies={k: specs[k] for k in spec.depends_on()}))
         for key, spec in specs.items()

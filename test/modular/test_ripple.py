@@ -12,6 +12,7 @@ import torch.nn.functional as F
 from safetensors.torch import save_file
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state import Array, ArrayStep, Segment, SubmoduleStep
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle, node_resources
@@ -256,7 +257,7 @@ def test_the_checkpoint_loads_into_this_rank_s_heads(model_dir, rank):
 
     group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=[0, 1])
     model = get_model_class("ripple_65b")(str(model_dir))
-    attn = model._create_submodule("LLM", "cpu", torch.float32, group).model.model.layers[0].self_attn
+    attn = model._create_submodule("LLM", "cpu", NodePrecision(torch.float32), group).model.model.layers[0].self_attn
 
     def rows(name, width):
         half = width // 2

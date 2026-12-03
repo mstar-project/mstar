@@ -28,9 +28,10 @@ from test_gdn_tensor_parallel import tiny_config
 from mstar.distributed.communication import CommGroup
 from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
 from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
-from mstar.engine.node_dtype import resolve_model_dtype
+from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnConfig,
@@ -69,7 +70,6 @@ from mstar.model.base import (
     LabelLayout,
     ProcessPromptOutput,
     enabled_resources,
-    parse_autocast_dtype,
     serving_resources,
 )
 from mstar.model.command_a_plus import config as command_a_plus_config
@@ -175,7 +175,8 @@ def _qwen3_5_reference(config, encoders=()) -> list:
             resource_key=ATTN, nodes={"LLM"},
             config=AttentionConfig(kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,), decode_fmha=True),
         ),
-        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE)),
+        # The layers apply their own MRoPE, so nothing rotates through the position resource.
+        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),
         RecurrentStateSpec(
             resource_key=GDN_STATE, nodes={"LLM"},
             config=RecurrentStateConfig(
@@ -243,11 +244,23 @@ def _assert_steps_equal(step: SubmoduleStep, reference: SubmoduleStep) -> None:
         assert actual == expected, f"{key} differs from the hand-written step"
 
 
+def _compute_dtype(model, deployment, specs) -> torch.dtype | None:
+    """The dtype every node of ``specs`` computes in under ``deployment``, which stores a block that declares none,
+    or None when the nodes differ."""
+    nodes = {node for spec in specs for node in spec.nodes}
+    dtypes = {precision.compute_dtype for precision in deployment_precisions(model, deployment, nodes).values()}
+    return dtypes.pop() if len(dtypes) == 1 else None
+
+
 def _stored(spec, kv_dtype: torch.dtype | None):
     """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it."""
     if not isinstance(spec, RecurrentStateSpec):
         return spec
-    blocks = {name: replace(block, dtype=block.resolved_dtype(kv_dtype)) for name, block in spec.config.blocks.items()}
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)
+    blocks = {
+        name: replace(block, dtype=block.resolved_dtype(info, spec.resource_key))
+        for name, block in spec.config.blocks.items()
+    }
     return replace(spec, config=replace(spec.config, blocks=blocks))
 
 
@@ -299,7 +312,7 @@ def test_qwen3_5_specs_equal_the_hand_written_ones_on_every_published_config(pat
     model = _qwen3_5(**QWEN3_5[_QWEN3_5_GEOMETRY[deployment["model"]]])
     reference = _qwen3_5_reference(model.config)
     apply_yaml_overrides(reference, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, reference)
     _assert_equal_per_key(serving_resources(model, deployment), reference, kv_dtype)
 
 
@@ -320,8 +333,10 @@ def test_qwen3_5_stored_dtype_equals_the_hand_written_rule(ssm_dtype, head_k_dim
 
 def test_qwen3_5_conv_follows_the_engine_dtype_and_its_state_does_not():
     blocks = {spec.resource_key: spec for spec in node_resources(_qwen3_5(**QWEN3_5["9B"]))}[GDN_STATE].config.blocks
-    assert blocks["conv"].resolved_dtype(torch.float16) is torch.float16, "the conv would run on bf16 in an fp16 model"
-    assert blocks["state"].resolved_dtype(torch.float16) is torch.float32, "the state's dtype comes from the checkpoint"
+    fp16 = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float16)
+    conv, state = (blocks[name].resolved_dtype(fp16, GDN_STATE) for name in ("conv", "state"))
+    assert conv is torch.float16, "the conv would run on bf16 in an fp16 model"
+    assert state is torch.float32, "the state's dtype comes from the checkpoint"
 
 
 # Qwen/Qwen3.5-9B cut to 4 layers, all full attention, so no layer reads the GDN pool, whose axes may then be 0.

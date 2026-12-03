@@ -374,13 +374,9 @@ Run it on an otherwise idle GPU: concurrent work on it moves these numbers by up
 
 ## Behaviour changes for non-LoRA deployments
 
-The LoRA stack changes three things a deployment without a `resources: lora:` block can
+The LoRA stack changes two things a deployment without a `resources: lora:` block can
 see. Each is deliberate:
 
-* **`autocast_dtype` is parsed.** A string in the serving config (`float16`,
-  `torch.bfloat16`) becomes the `torch.dtype` it names before any node is built; a value
-  that names no dtype fails at startup instead of reaching the engine as a string.
-  `autocast_dtype: null` is passed through as None, as before.
 * **The conductor validates requests against the deployment's specs.** It resolves
   resource specs as the workers do (`serving_resources`: the model's declaration with the
   YAML's `resources:` overrides applied), where it used to validate against the model's

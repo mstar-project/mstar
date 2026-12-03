@@ -362,6 +362,10 @@ def test_both_frontends_answer_a_chat_with_the_same_status_and_body(case, model,
     with _model_stack(model, _StubAPIServer()) as (port, _upload):
         rust = _post(port, "/v1/chat/completions", body, timeout=30)
     assert _normalized(*rust, stream) == _normalized(py.status_code, py.content, stream)
+    if (case, model) == ("remote-image", "qwen3_5_0.8b"):
+        # the refusal says what to send instead, and how the operator turns fetching on
+        assert py.status_code == 400
+        assert "send the media inline as a data: URL" in py.text and "MSTAR_ALLOW_REMOTE=1" in py.text
 
 
 # ── GET /v1/audio/voices ─────────────────────────────────────────────────────

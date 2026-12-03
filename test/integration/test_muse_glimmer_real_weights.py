@@ -56,7 +56,7 @@ def test_the_replayed_block_loop_matches_the_inline_one():
 
     bf16 = torch.bfloat16
     model = MuseGlimmerModel(_snapshot())
-    node = model._create_submodule("vision_encoder", str(DEVICE), bf16, None)
+    node = model._create_submodule("vision_encoder", str(DEVICE), model.get_node_precision("vision_encoder"), None)
     specs = [s for s in node_resources(model) if "vision_encoder" in s.nodes]
     resources = {s.resource_key: build_resource(s, EngineResourceInfo(device=DEVICE)) for s in specs}
     node.bind_node_resources(resources)

@@ -13,6 +13,7 @@ from typing import Any
 import torch
 from jinja2 import TemplateError
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
     Attend,
@@ -139,6 +140,12 @@ class MuseGlimmerModel(MultimodalDecoderModel):
         # not yet dropped: no drop and rebuild has run through its sliding-window KV pool
         return {}
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 under bf16 autocast, as the model has served; the vision
+        tower's rotary frequencies stay fp32 (``keep_fp32``)."""
+        fp32 = ("model.rotary_emb",) if node_name == "vision_encoder" else ()
+        return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=True)
+
     def declare_state(self) -> list[Array | Sampler]:
         cfg, vision = self.config, self.vision_config
         every = frozenset(range(cfg.num_hidden_layers))
@@ -255,7 +262,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
     # -----------------------------------------------------------------------
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.muse import weight_loader
         from mstar.model.muse.submodules import (
@@ -269,7 +276,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
         if node_name == "vision_encoder":
             from mstar.model.muse.components.vision import MuseGlimmerVisionModel
 
-            tower = self._build(lambda: MuseGlimmerVisionModel(self.vision_config), dtype, device)
+            tower = self._build(lambda: MuseGlimmerVisionModel(self.vision_config), precision, device, "model")
             weight_loader.load_vision_weights(tower, weights_dir, device=device)
             tower.requires_grad_(False).eval()
             logger.info("Loaded Muse Glimmer vision encoder onto %s", device)
@@ -279,7 +286,7 @@ class MuseGlimmerModel(MultimodalDecoderModel):
 
         from mstar.model.muse.components.text import MuseGlimmerForCausalLM
 
-        model = self._build(lambda: MuseGlimmerForCausalLM(self.config, tp_group), dtype, device)
+        model = self._build(lambda: MuseGlimmerForCausalLM(self.config, tp_group), precision, device, "model")
         weight_loader.load_text_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded Muse Glimmer LLM onto %s", device)

@@ -79,6 +79,7 @@ SNAPSHOT = {
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
         ["head_dim", "KEYWORD_ONLY", None],
+        ["dtype", "KEYWORD_ONLY", 'None'],
     ],
     "Layout": [
         ["spans", "KEYWORD_ONLY", '()'],
