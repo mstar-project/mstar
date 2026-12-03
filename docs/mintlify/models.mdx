@@ -5,17 +5,33 @@ description: "Look up a model by input and output, GPU count, serving config and
 
 <a id="notes"></a>
 
-Find the key for your task. For example, `mstar serve bagel` starts BAGEL with its single-GPU default. The last column links to the recipe for each launcher name, with install commands, client examples and model limits.
+Each model has a key, such as `bagel` or `kokoro`, and `mstar serve <key>` starts it with its default config. Each row of the matrix links to a recipe with the install command, an example request and the model's limits.
 
-Choose a family by input and output. Use [speech recognition](/asr) for recorded files and live transcripts, [Qwen3-Omni](/models/qwen3-omni) for a spoken answer about a picture, or [BAGEL](/models/bagel) to generate and edit images on one GPU.
+## Find a model by input and output {#by-modality}
+
+Starting points by input and output:
+
+| Input | Output | Start with |
+| --- | --- | --- |
+| Text | A chat reply | `qwen3_5_9b` on one GPU, or `qwen3_5_27b` on four |
+| An image or a video, and a question | A text answer | `qwen3_5_9b` |
+| Text | An image | `flux2_klein`, `z_image_turbo` or `bagel` |
+| An image and an instruction | An edited image | `flux2_klein` or `bagel` |
+| Text, or text and a first frame | A video | `wan22` for silent video from either, `ltx2_5` for video with sound from text |
+| Text | Speech in a preset voice | `kokoro`, a small 82M model, or `qwen3_tts` |
+| Text and a short clip of a speaker | Speech in that voice | `chatterbox`, `cosyvoice3` or `qwen3_tts_base` |
+| A recording | A transcript | `whisper_large_v3_turbo`, or `parakeet` for European languages |
+| A live audio stream | A live transcript | `qwen3_asr_realtime` |
+| Speech | A spoken reply | `qwen3_omni`, or `nemotron_duplex` to talk and listen at the same time |
+| Camera images and robot state | Robot actions | `pi05` or `cosmos3_droid` |
 
 ## Model matrix {#matrix}
 
-The GPU count is the number of devices in the default YAML. To change placement or memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra named in the table, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. See [manual installs](/installation#manual-installs) for Qwen3-TTS, OmniVoice and Waypoint.
+The GPU count is how many GPUs the default config uses, which is where it puts the model, not a tested minimum. To place a model differently or change its memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra from the Extra column, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. Qwen3-TTS, OmniVoice and Waypoint need a [manual install](/installation#manual-installs) on top.
 
-Status gives the project’s maturity label, Beta or Experimental, and the GPU and month where the recipe’s example last ran. A blank cell has neither. GPU counts describe placement, not validation.
+Status gives the model's maturity label, Beta or Experimental, and the GPU and month of the last run of its recipe. A blank cell means neither is recorded.
 
-Every key accepts native `/generate` requests. In the OpenAI column, `chat` means `/v1/chat/completions`, `speech` means `/v1/audio/speech`, and `transcriptions` means `/v1/audio/transcriptions`. See [clients](/clients) for the image, video and realtime payloads.
+Every model takes native `/generate` requests. The OpenAI column lists the OpenAI-style routes it also serves: `chat` is `/v1/chat/completions`, `speech` is `/v1/audio/speech` and `transcriptions` is `/v1/audio/transcriptions`. [Clients](/clients) has the image, video and realtime requests.
 
 <a id="qwen3-5-qwen3-8-qwen3-5-qwen3-8-27b"></a>
 <a id="muse-glimmer-muse-glimmer"></a>
