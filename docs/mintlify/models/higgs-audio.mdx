@@ -13,8 +13,6 @@ The audio encoder and language model share one GPU. Offline deployments need bot
 
 Audio → text. The default `higgs_audio.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
 
-The November 27, 2026 snippet run exercised transcription on one H200.
-
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve higgs_audio

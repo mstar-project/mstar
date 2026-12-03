@@ -13,8 +13,6 @@ Every default fits its stages on one GPU. Access to the 9B weights is gated. Che
 
 Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The weights use Apache-2.0.
 
-The November 27, 2026 snippet run exercised image generation and editing on one H200.
-
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
 mstar serve flux2_klein
@@ -36,8 +34,6 @@ mstar serve flux2_klein_9b
 ### `z_image_turbo` {#run-z-image-turbo}
 
 Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The weights use Apache-2.0.
-
-A 256 × 256 image was generated on one H200 on November 27, 2026.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"

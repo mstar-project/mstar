@@ -13,8 +13,6 @@ Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B`
 
 Audio → text. The default `canary.yaml` uses 1 GPU. The weights use CC-BY-4.0.
 
-The November 27, 2026 snippet run exercised transcription on one H200.
-
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve canary
@@ -37,8 +35,6 @@ mstar serve canary_qwen
 
 Audio → text. The default `parakeet.yaml` uses 1 GPU. The weights use CC-BY-4.0.
 
-The November 27, 2026 snippet run exercised transcription on one H200.
-
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
 mstar serve parakeet
@@ -49,8 +45,6 @@ mstar serve parakeet
 ### `nemotron_asr` {#run-nemotron-asr}
 
 Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
-
-File transcription ran on one H200 on November 27, 2026.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"

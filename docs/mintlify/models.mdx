@@ -13,7 +13,7 @@ Choose a family by input and output. Use [speech recognition](/asr) for recorded
 
 The GPU count is the number of devices in the default YAML. To change placement or memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra named in the table, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. See [manual installs](/installation#manual-installs) for Qwen3-TTS, OmniVoice and Waypoint.
 
-Beta and Experimental are the project’s maturity labels. Unlabelled entries carry no maturity rating. GPU counts describe placement, not validation.
+Status gives the project’s maturity label, Beta or Experimental, and the GPU and month where the recipe’s example last ran. A blank cell has neither. GPU counts describe placement, not validation.
 
 Every key accepts native `/generate` requests. In the OpenAI column, `chat` means `/v1/chat/completions`, `speech` means `/v1/audio/speech`, and `transcriptions` means `/v1/audio/transcriptions`. See [clients](/clients) for the image, video and realtime payloads.
 
@@ -28,24 +28,24 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 
 ### Text and multimodal chat {#text-and-multimodal-chat}
 
-| Key | Default config | GPUs | Extra | OpenAI routes | Maturity | Weight license | Input → output and guide |
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
-| `qwen3_5_0.8b` | `qwen3_5_0.8b.yaml` | 1 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-0-8b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-0.8B) |
-| `qwen3_5_2b` | `qwen3_5_2b.yaml` | 1 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-2b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-2B) |
-| `qwen3_5_4b` | `qwen3_5_4b.yaml` | 1 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-4b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-4B) |
-| `qwen3_5_9b` | `qwen3_5_9b.yaml` | 1 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-9b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-9B) |
-| `qwen3_5_27b` | `qwen3_5_27b_tp4.yaml` | 4 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-27b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-27B) |
-| `qwen3_8_27b` | `qwen3_8_27b_tp4.yaml` | 4 | `bagel` | chat | Unlabelled | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-8-27b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B) |
+| `qwen3_5_0.8b` | `qwen3_5_0.8b.yaml` | 1 | `bagel` | chat | Ran on H200, Nov 2026 | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-0-8b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-0.8B) |
+| `qwen3_5_2b` | `qwen3_5_2b.yaml` | 1 | `bagel` | chat |  | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-2b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-2B) |
+| `qwen3_5_4b` | `qwen3_5_4b.yaml` | 1 | `bagel` | chat | Ran on H200, Nov 2026 | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-4b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-4B) |
+| `qwen3_5_9b` | `qwen3_5_9b.yaml` | 1 | `bagel` | chat | Ran on H200, Nov 2026 | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-9b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-9B) |
+| `qwen3_5_27b` | `qwen3_5_27b_tp4.yaml` | 4 | `bagel` | chat |  | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-5-27b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.5-27B) |
+| `qwen3_8_27b` | `qwen3_8_27b_tp4.yaml` | 4 | `bagel` | chat |  | Apache-2.0 | [text, image, video → text](/models/qwen#run-qwen3-8-27b) · [checkpoint](https://huggingface.co/Qwen/Qwen3.8-27B) |
 | `muse_glimmer` | `muse_glimmer.yaml` | 1 | `bagel` | chat | Beta | Apache-2.0 | [text, image → text](/models/muse-glimmer#run-muse-glimmer) · [checkpoint](https://huggingface.co/meta-models/Muse-Glimmer-30B) |
-| `phi4mm` | `phi4mm.yaml` | 1 | `all` | chat | Beta | MIT | [text, image, audio → text](/models/phi4mm#run-phi4mm) · [checkpoint](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) |
+| `phi4mm` | `phi4mm.yaml` | 1 | `all` | chat | Beta, ran on H200, Nov 2026 | MIT | [text, image, audio → text](/models/phi4mm#run-phi4mm) · [checkpoint](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) |
 | `ripple_65b` | `ripple_65b_tp4.yaml` | 4 | `bagel` | chat | Experimental | Apache-2.0 | [text → text](/models/ripple#run-ripple-65b) · [checkpoint](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) |
 | `command_a_plus` | `command_a_plus_tp4.yaml` | 4 | `command_a_plus` | none | Experimental | Apache-2.0 | [text, image → text](/models/command-a-plus#run-command-a-plus) · [checkpoint](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) |
-| `glm52` | `glm52_tp8.yaml` | 8 | `glm` | chat | Unlabelled | MIT | [text → text](/models/glm#run-glm52) · [checkpoint](https://huggingface.co/zai-org/GLM-5.2-FP8) |
-| `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat | Unlabelled | MIT | [text → text](/models/glm#run-glm5-next) · [checkpoint](https://huggingface.co/zai-org/GLM-5.3-Flash) |
-| `qwen3_omni` | `qwen3omni_2gpu.yaml` | 2 | `qwen3_omni` | chat, speech | Unlabelled | Apache-2.0 | [text, image, audio, video → text, audio](/models/qwen3-omni#run-qwen3-omni) · [checkpoint](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) |
+| `glm52` | `glm52_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm52) · [checkpoint](https://huggingface.co/zai-org/GLM-5.2-FP8) |
+| `glm5_next` | `glm5_next_tp8.yaml` | 8 | `glm` | chat |  | MIT | [text → text](/models/glm#run-glm5-next) · [checkpoint](https://huggingface.co/zai-org/GLM-5.3-Flash) |
+| `qwen3_omni` | `qwen3omni_2gpu.yaml` | 2 | `qwen3_omni` | chat, speech | Ran on 2× H200, Nov 2026 | Apache-2.0 | [text, image, audio, video → text, audio](/models/qwen3-omni#run-qwen3-omni) · [checkpoint](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) |
 | `minicpm_o` | `minicpm_o.yaml` | 1 | `minicpm_o` | none | Beta | Apache-2.0 | [text, image, audio → text, audio](/models/minicpm-o#run-minicpm-o) · [checkpoint](https://huggingface.co/openbmb/MiniCPM-o-4_5) |
-| `bagel` | `bagel_single_gpu.yaml` | 1 | `bagel` | chat, images, edits | Unlabelled | Apache-2.0 | [text, image → text, image](/models/bagel#run-bagel) · [checkpoint](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) |
-| `bagel_cfg_parallel` | `bagel_cfg_parallel.yaml` | 3 | `bagel` | chat, images, edits | Unlabelled | Apache-2.0 | [text, image → text, image](/models/bagel#run-bagel-cfg-parallel) · [checkpoint](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) |
+| `bagel` | `bagel_single_gpu.yaml` | 1 | `bagel` | chat, images, edits | Ran on H200, Nov 2026 | Apache-2.0 | [text, image → text, image](/models/bagel#run-bagel) · [checkpoint](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) |
+| `bagel_cfg_parallel` | `bagel_cfg_parallel.yaml` | 3 | `bagel` | chat, images, edits |  | Apache-2.0 | [text, image → text, image](/models/bagel#run-bagel-cfg-parallel) · [checkpoint](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) |
 
 <a id="kokoro-notes"></a>
 <a id="orpheus-notes"></a>
@@ -59,21 +59,21 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 
 ### Speech generation and conversation {#speech-generation-and-conversation}
 
-| Key | Default config | GPUs | Extra | OpenAI routes | Maturity | Weight license | Input → output and guide |
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
-| `kokoro` | `kokoro.yaml` | 1 | `kokoro` | speech, voices | Unlabelled | Apache-2.0 | [text → audio](/models/kokoro#run-kokoro) · [checkpoint](https://huggingface.co/hexgrad/Kokoro-82M) |
-| `orpheus` | `orpheus_colocated.yaml` | 1 | `orpheus` | speech, voices | Unlabelled | Apache-2.0 | [text → audio](/models/orpheus#run-orpheus) · [checkpoint](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) |
-| `chatterbox` | `chatterbox.yaml` | 1 | `chatterbox` | speech | Unlabelled | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox) |
-| `chatterbox_multilingual` | `chatterbox_multilingual.yaml` | 1 | `chatterbox`, `chatterbox_multilingual` | speech | Unlabelled | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox-multilingual) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox) |
-| `chatterbox_turbo` | `chatterbox_turbo.yaml` | 1 | `chatterbox` | speech | Unlabelled | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox-turbo) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox-turbo) |
-| `cosyvoice3` | `cosyvoice3.yaml` | 1 | `cosyvoice3` | speech, configured voices | Unlabelled | Apache-2.0 | [text, audio → audio](/models/cosyvoice3#run-cosyvoice3) · [checkpoint](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) |
-| `qwen3_tts` | `qwen3tts.yaml` | 1 | `qwen3_tts` | speech | Unlabelled | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) |
-| `qwen3_tts_1p7b` | `qwen3tts_1p7b.yaml` | 1 | `qwen3_tts` | speech | Unlabelled | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts-1p7b) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) |
-| `qwen3_tts_voicedesign` | `qwen3tts_voicedesign.yaml` | 1 | `qwen3_tts` | speech | Unlabelled | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts-voicedesign) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) |
-| `qwen3_tts_base` | `qwen3tts_base.yaml` | 1 | `qwen3_tts` | speech | Unlabelled | Apache-2.0 | [text, audio → audio](/models/qwen3-tts#run-qwen3-tts-base) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) |
-| `fish_s2_pro` | `fish_s2_pro.yaml` | 1 | `fish_s2_pro` | speech | Unlabelled | Fish Audio Research License (non-commercial) | [text, audio → audio](/models/fish-s2-pro#run-fish-s2-pro) · [checkpoint](https://huggingface.co/fishaudio/s2-pro) |
-| `voxcpm2` | `voxcpm2.yaml` | 1 | `voxcpm2` | speech | Unlabelled | Apache-2.0 | [text, audio → audio](/models/voxcpm2#run-voxcpm2) · [checkpoint](https://huggingface.co/openbmb/VoxCPM2) |
-| `omnivoice` | `omnivoice.yaml` | 1 | `omnivoice` (empty) | speech | Unlabelled | CC-BY-NC | [text, audio → audio](/models/omnivoice#run-omnivoice) · [checkpoint](https://huggingface.co/k2-fsa/OmniVoice) |
+| `kokoro` | `kokoro.yaml` | 1 | `kokoro` | speech, voices | Ran on H200, Nov 2026 | Apache-2.0 | [text → audio](/models/kokoro#run-kokoro) · [checkpoint](https://huggingface.co/hexgrad/Kokoro-82M) |
+| `orpheus` | `orpheus_colocated.yaml` | 1 | `orpheus` | speech, voices |  | Apache-2.0 | [text → audio](/models/orpheus#run-orpheus) · [checkpoint](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) |
+| `chatterbox` | `chatterbox.yaml` | 1 | `chatterbox` | speech |  | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox) |
+| `chatterbox_multilingual` | `chatterbox_multilingual.yaml` | 1 | `chatterbox`, `chatterbox_multilingual` | speech |  | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox-multilingual) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox) |
+| `chatterbox_turbo` | `chatterbox_turbo.yaml` | 1 | `chatterbox` | speech |  | MIT | [text, audio → audio](/models/chatterbox#run-chatterbox-turbo) · [checkpoint](https://huggingface.co/ResembleAI/chatterbox-turbo) |
+| `cosyvoice3` | `cosyvoice3.yaml` | 1 | `cosyvoice3` | speech, configured voices |  | Apache-2.0 | [text, audio → audio](/models/cosyvoice3#run-cosyvoice3) · [checkpoint](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) |
+| `qwen3_tts` | `qwen3tts.yaml` | 1 | `qwen3_tts` | speech |  | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) |
+| `qwen3_tts_1p7b` | `qwen3tts_1p7b.yaml` | 1 | `qwen3_tts` | speech | Ran on H200, Nov 2026 | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts-1p7b) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) |
+| `qwen3_tts_voicedesign` | `qwen3tts_voicedesign.yaml` | 1 | `qwen3_tts` | speech |  | Apache-2.0 | [text → audio](/models/qwen3-tts#run-qwen3-tts-voicedesign) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) |
+| `qwen3_tts_base` | `qwen3tts_base.yaml` | 1 | `qwen3_tts` | speech |  | Apache-2.0 | [text, audio → audio](/models/qwen3-tts#run-qwen3-tts-base) · [checkpoint](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) |
+| `fish_s2_pro` | `fish_s2_pro.yaml` | 1 | `fish_s2_pro` | speech |  | Fish Audio Research License (non-commercial) | [text, audio → audio](/models/fish-s2-pro#run-fish-s2-pro) · [checkpoint](https://huggingface.co/fishaudio/s2-pro) |
+| `voxcpm2` | `voxcpm2.yaml` | 1 | `voxcpm2` | speech |  | Apache-2.0 | [text, audio → audio](/models/voxcpm2#run-voxcpm2) · [checkpoint](https://huggingface.co/openbmb/VoxCPM2) |
+| `omnivoice` | `omnivoice.yaml` | 1 | `omnivoice` (empty) | speech |  | CC-BY-NC | [text, audio → audio](/models/omnivoice#run-omnivoice) · [checkpoint](https://huggingface.co/k2-fsa/OmniVoice) |
 | `nemotron_duplex` | `nemotron_duplex.yaml` | 1 | `all` | realtime | Beta | OpenMDW-1.1 | [audio → text, audio](/models/nemotron-voicechat#run-nemotron-duplex) · [checkpoint](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B) |
 
 <a id="qwen3-asr-qwen3-asr-qwen3-asr-realtime-notes"></a>
@@ -83,21 +83,21 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 
 ### Speech recognition {#speech-recognition}
 
-| Key | Default config | GPUs | Extra | OpenAI routes | Maturity | Weight license | Input → output and guide |
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
-| `whisper_large` | `whisper_large.yaml` | 1 | `asr` | transcriptions | Unlabelled | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-whisper-large) · [checkpoint](https://huggingface.co/openai/whisper-large-v3) |
-| `whisper_large_v3_turbo` | `whisper_large_v3_turbo.yaml` | 1 | `asr` | transcriptions | Unlabelled | MIT | [audio → text](/models/whisper-qwen-asr#run-whisper-large-v3-turbo) · [checkpoint](https://huggingface.co/openai/whisper-large-v3-turbo) |
-| `qwen3_asr` | `qwen3_asr.yaml` | 1 | `asr` | transcriptions, realtime | Unlabelled | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-qwen3-asr) · [checkpoint](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) |
-| `qwen3_asr_realtime` | `qwen3_asr_realtime.yaml` | 1 | `asr` | transcriptions, realtime | Unlabelled | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-qwen3-asr-realtime) · [checkpoint](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) |
-| `canary` | `canary.yaml` | 1 | `asr` | transcriptions | Unlabelled | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-canary) · [checkpoint](https://huggingface.co/nvidia/canary-1b-v2) |
-| `canary_qwen` | `canary_qwen.yaml` | 1 | `asr` | transcriptions | Unlabelled | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-canary-qwen) · [checkpoint](https://huggingface.co/nvidia/canary-qwen-2.5b) |
-| `parakeet` | `parakeet.yaml` | 1 | `asr` | transcriptions | Unlabelled | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-parakeet) · [checkpoint](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) |
-| `nemotron_asr` | `nemotron_asr.yaml` | 1 | `asr` | transcriptions | Unlabelled | OpenMDW-1.1 | [audio → text](/models/fastconformer-asr#run-nemotron-asr) · [checkpoint](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) |
-| `higgs_audio` | `higgs_audio.yaml` | 1 | `asr` | transcriptions | Beta | Apache-2.0 | [audio → text](/models/higgs-audio#run-higgs-audio) · [checkpoint](https://huggingface.co/bosonai/higgs-audio-v3-stt) |
-| `omnilingual_asr_ctc_300m` | `omnilingual_asr_ctc_300m.yaml` | 1 | `audio` | transcriptions | Unlabelled | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-300m) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
-| `omnilingual_asr_ctc_1b` | `omnilingual_asr_ctc_1b.yaml` | 1 | `audio` | transcriptions | Unlabelled | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-1b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
-| `omnilingual_asr_ctc_3b` | `omnilingual_asr_ctc_3b.yaml` | 1 | `audio` | transcriptions | Unlabelled | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-3b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
-| `omnilingual_asr_ctc_7b` | `omnilingual_asr_ctc_7b.yaml` | 1 | `audio` | transcriptions | Unlabelled | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-7b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
+| `whisper_large` | `whisper_large.yaml` | 1 | `asr` | transcriptions |  | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-whisper-large) · [checkpoint](https://huggingface.co/openai/whisper-large-v3) |
+| `whisper_large_v3_turbo` | `whisper_large_v3_turbo.yaml` | 1 | `asr` | transcriptions | Ran on H200, Nov 2026 | MIT | [audio → text](/models/whisper-qwen-asr#run-whisper-large-v3-turbo) · [checkpoint](https://huggingface.co/openai/whisper-large-v3-turbo) |
+| `qwen3_asr` | `qwen3_asr.yaml` | 1 | `asr` | transcriptions, realtime | Ran on H200, Nov 2026 | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-qwen3-asr) · [checkpoint](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) |
+| `qwen3_asr_realtime` | `qwen3_asr_realtime.yaml` | 1 | `asr` | transcriptions, realtime | Ran on H200, Nov 2026 | Apache-2.0 | [audio → text](/models/whisper-qwen-asr#run-qwen3-asr-realtime) · [checkpoint](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) |
+| `canary` | `canary.yaml` | 1 | `asr` | transcriptions | Ran on H200, Nov 2026 | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-canary) · [checkpoint](https://huggingface.co/nvidia/canary-1b-v2) |
+| `canary_qwen` | `canary_qwen.yaml` | 1 | `asr` | transcriptions |  | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-canary-qwen) · [checkpoint](https://huggingface.co/nvidia/canary-qwen-2.5b) |
+| `parakeet` | `parakeet.yaml` | 1 | `asr` | transcriptions | Ran on H200, Nov 2026 | CC-BY-4.0 | [audio → text](/models/fastconformer-asr#run-parakeet) · [checkpoint](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) |
+| `nemotron_asr` | `nemotron_asr.yaml` | 1 | `asr` | transcriptions | Ran on H200, Nov 2026 | OpenMDW-1.1 | [audio → text](/models/fastconformer-asr#run-nemotron-asr) · [checkpoint](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) |
+| `higgs_audio` | `higgs_audio.yaml` | 1 | `asr` | transcriptions | Beta, ran on H200, Nov 2026 | Apache-2.0 | [audio → text](/models/higgs-audio#run-higgs-audio) · [checkpoint](https://huggingface.co/bosonai/higgs-audio-v3-stt) |
+| `omnilingual_asr_ctc_300m` | `omnilingual_asr_ctc_300m.yaml` | 1 | `audio` | transcriptions |  | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-300m) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
+| `omnilingual_asr_ctc_1b` | `omnilingual_asr_ctc_1b.yaml` | 1 | `audio` | transcriptions |  | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-1b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
+| `omnilingual_asr_ctc_3b` | `omnilingual_asr_ctc_3b.yaml` | 1 | `audio` | transcriptions |  | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-3b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
+| `omnilingual_asr_ctc_7b` | `omnilingual_asr_ctc_7b.yaml` | 1 | `audio` | transcriptions |  | Apache-2.0 | [audio → text](/models/omnilingual-asr#run-omnilingual-asr-ctc-7b) · [checkpoint](https://github.com/facebookresearch/omnilingual-asr) |
 
 <a id="flux-2-klein-flux2-klein-flux2-klein-9b"></a>
 <a id="wan2-2-wan22"></a>
@@ -110,26 +110,26 @@ Every key accepts native `/generate` requests. In the OpenAI column, `chat` mean
 
 ### Images, video and world models {#images-video-and-world-models}
 
-| Key | Default config | GPUs | Extra | OpenAI routes | Maturity | Weight license | Input → output and guide |
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
-| `flux2_klein` | `flux2_klein.yaml` | 1 | `flux2_klein` | images, edits | Unlabelled | Apache-2.0 | [text, image → image](/models/flux-z-image#run-flux2-klein) · [checkpoint](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) |
-| `flux2_klein_9b` | `flux2_klein_9b.yaml` | 1 | `flux2_klein` | images, edits | Unlabelled | FLUX Non-Commercial | [text, image → image](/models/flux-z-image#run-flux2-klein-9b) · [checkpoint](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) |
-| `z_image_turbo` | `z_image_turbo.yaml` | 1 | `flux2_klein` | images | Unlabelled | Apache-2.0 | [text → image](/models/flux-z-image#run-z-image-turbo) · [checkpoint](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) |
-| `wan22` | `wan22.yaml` | 1 | `wan22` | videos | Unlabelled | Apache-2.0 | [text, image → video](/models/wan22#run-wan22) · [checkpoint](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) |
+| `flux2_klein` | `flux2_klein.yaml` | 1 | `flux2_klein` | images, edits | Ran on H200, Nov 2026 | Apache-2.0 | [text, image → image](/models/flux-z-image#run-flux2-klein) · [checkpoint](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) |
+| `flux2_klein_9b` | `flux2_klein_9b.yaml` | 1 | `flux2_klein` | images, edits |  | FLUX Non-Commercial | [text, image → image](/models/flux-z-image#run-flux2-klein-9b) · [checkpoint](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) |
+| `z_image_turbo` | `z_image_turbo.yaml` | 1 | `flux2_klein` | images | Ran at a reduced size on H200, Nov 2026 | Apache-2.0 | [text → image](/models/flux-z-image#run-z-image-turbo) · [checkpoint](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) |
+| `wan22` | `wan22.yaml` | 1 | `wan22` | videos | Ran at a reduced size on H200, Nov 2026 | Apache-2.0 | [text, image → video](/models/wan22#run-wan22) · [checkpoint](https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers) |
 | `ltx2_5` | `ltx2_5.yaml` | 2 | `all` | videos | Beta | LTX-2.x Community License | [text → video, audio](/models/ltx2-5#run-ltx2-5) · [checkpoint](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) |
 | `minimax_h3` | `minimax_h3.yaml` | 4 | `all` | videos | Beta | MiniMax H3 Community License | [text, image → video, audio](/models/minimax-h3#run-minimax-h3) · [checkpoint](https://huggingface.co/MiniMaxAI/MiniMax-H3) |
-| `cosmos3` | `cosmos3_nano.yaml` | 1 | `cosmos3` | images, videos | Unlabelled | OpenMDW-1.1 | [text, image, video → image, video, audio, action](/models/cosmos3#run-cosmos3) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano)  · [Runtime requirements](/models/cosmos3#serve)  · [Image conditioning](/models/cosmos3#animate-image) |
-| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos | Unlabelled | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) |
-| `cosmos3_edge` | `cosmos3_edge.yaml` | 1 | `cosmos3` | chat, images, videos | Unlabelled | OpenMDW-1.1 | [text, image, video → text, image, video, action](/models/cosmos3#run-cosmos3-edge) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Edge)  · [Edge reasoner](/models/cosmos3#chat)  · [Windowed video](/models/cosmos3#windowed-video) |
-| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos | Unlabelled | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) |
-| `cosmos3_super` | `cosmos3_super_tp2.yaml` | 2 | `cosmos3` | images, videos | Unlabelled | OpenMDW-1.1 | [text, image, video → image, video, audio](/models/cosmos3#run-cosmos3-super) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super) |
-| `cosmos3_super_i2v_4step` | `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `cosmos3` | images, videos | Unlabelled | OpenMDW-1.1 | [text, image → video](/models/cosmos3#run-cosmos3-super-i2v-4step) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) |
-| `cosmos3_super_t2i_4step` | `cosmos3_super_t2i_4step_tp2.yaml` | 2 | `cosmos3` | images, videos | Unlabelled | OpenMDW-1.1 | [text → image](/models/cosmos3#run-cosmos3-super-t2i-4step) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) |
-| `waypoint` | `waypoint.yaml` | 1 | `waypoint` | none | Unlabelled | Apache-2.0 | [image, actions → video frames](/models/world-models#run-waypoint) · [checkpoint](https://huggingface.co/Overworld/Waypoint-1.5-1B) |
-| `lingbot_world_1_3b` | `lingbot_world_1_3b.yaml` | 1 | `lingbot_world` | none | Unlabelled | CC-BY-NC-SA-4.0 | [text, image, camera poses → video frames](/models/world-models#run-lingbot-world-1-3b) · [checkpoint](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) |
-| `pi05` | `pi05.yaml` | 1 | `pi05` | none | Unlabelled | Unverified | [text, image, robot state → action](/models/world-models#run-pi05) · [checkpoint](https://huggingface.co/lerobot/pi05_base) |
-| `vjepa2` | `vjepa2.yaml` | 1 | `vjepa2` | none | Unlabelled | MIT | [video → embeddings](/models/world-models#run-vjepa2) · [checkpoint](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) |
-| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none | Unlabelled | Unverified for the separately hosted AC weights | [video, actions → embeddings](/models/world-models#run-vjepa2-ac) |
+| `cosmos3` | `cosmos3_nano.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio, action](/models/cosmos3#run-cosmos3) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano)  · [Runtime requirements](/models/cosmos3#serve)  · [Image conditioning](/models/cosmos3#animate-image) |
+| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) |
+| `cosmos3_edge` | `cosmos3_edge.yaml` | 1 | `cosmos3` | chat, images, videos | Ran at a reduced size on H200, Nov 2026 | OpenMDW-1.1 | [text, image, video → text, image, video, action](/models/cosmos3#run-cosmos3-edge) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Edge)  · [Edge reasoner](/models/cosmos3#chat)  · [Windowed video](/models/cosmos3#windowed-video) |
+| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) |
+| `cosmos3_super` | `cosmos3_super_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio](/models/cosmos3#run-cosmos3-super) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super) |
+| `cosmos3_super_i2v_4step` | `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → video](/models/cosmos3#run-cosmos3-super-i2v-4step) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) |
+| `cosmos3_super_t2i_4step` | `cosmos3_super_t2i_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text → image](/models/cosmos3#run-cosmos3-super-t2i-4step) · [checkpoint](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) |
+| `waypoint` | `waypoint.yaml` | 1 | `waypoint` | none |  | Apache-2.0 | [image, actions → video frames](/models/world-models#run-waypoint) · [checkpoint](https://huggingface.co/Overworld/Waypoint-1.5-1B) |
+| `lingbot_world_1_3b` | `lingbot_world_1_3b.yaml` | 1 | `lingbot_world` | none | Ran on H200, Nov 2026 | CC-BY-NC-SA-4.0 | [text, image, camera poses → video frames](/models/world-models#run-lingbot-world-1-3b) · [checkpoint](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) |
+| `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Unverified | [text, image, robot state → action](/models/world-models#run-pi05) · [checkpoint](https://huggingface.co/lerobot/pi05_base) |
+| `vjepa2` | `vjepa2.yaml` | 1 | `vjepa2` | none |  | MIT | [video → embeddings](/models/world-models#run-vjepa2) · [checkpoint](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) |
+| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none |  | Unverified for the separately hosted AC weights | [video, actions → embeddings](/models/world-models#run-vjepa2-ac) |
 
 ¹ Edge DROID registers the Edge chat route, but its checkpoint has no chat reasoner. Use the [Edge checkpoint](/models/cosmos3#chat) for visual chat.
 

@@ -13,8 +13,6 @@ The default uses one GPU. `wan22_dp2.yaml` runs two replicas, while `wan22_cfg_p
 
 Text, image → video. The default `wan22.yaml` uses 1 GPU. The weights use Apache-2.0.
 
-On November 27, 2026, the docs example at `d0e1028f10` produced 33 frames at 832×480 on one H200. A separate main run at `2c8ffde8f` produced five frames at 256×256 in four denoising steps on one H200. The recipe below uses the current default of 81 frames at 1280×704.
-
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[wan22]"
 mstar serve wan22
