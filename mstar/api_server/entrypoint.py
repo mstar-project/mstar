@@ -540,8 +540,8 @@ class APIServer:
     _process_cpus: frozenset[int] = frozenset()
     # set in __init__; None until then, which a server built without it (a test's) keeps
     lora_admin: LoraAdmin | None = None
-    # each node's data-parallel replicas, which the serve entrypoint counts at start; a server without them refuses no
-    # session (`Model.session_node`)
+    # each node's data-parallel replicas, which the native and Dynamo serve paths count at start; a server without them
+    # refuses no session (`Model.session_node`)
     node_replicas: Mapping[str, int] = MappingProxyType({})
 
     def __init__(
