@@ -1026,6 +1026,32 @@ def test_a_captured_step_with_eager_adds_needs_no_add_in_its_forward():
     h.check_step(_begin(h, ctx=_ctx(capture=True, leased=True), kv=ArrayStep(eager_add=True)))
 
 
+def _plain_value_handle() -> ArrayHandle:
+    """A Value of one field no update op writes, as the Qwen3-TTS codec's watermark caches are."""
+    array = Value("wm", nodes={"LLM"}, layers={0}, entry=Entry({"caches": TensorType((4,), dtype=torch.float32)}))
+    return build_handle(array, {"wm": _StubPool({"caches": torch.zeros(1, SLOTS, 4)})}, _resolve([array], StateSetup()))
+
+
+def test_a_captured_value_step_with_eager_calls_needs_no_write_in_its_forward():
+    h = _plain_value_handle()
+    h.check_step(_begin(h, ctx=_ctx(capture=True, leased=True), wm=ArrayStep(eager_add=True)))
+
+
+@pytest.mark.parametrize("leased", [False, True], ids=["eager", "replay"])
+def test_a_value_step_with_eager_calls_still_needs_its_write(leased):
+    """Its write runs in Python after the forward, on a replay too, so every step but a capture checks it."""
+    h = _plain_value_handle()
+    step = _begin(h, ctx=_ctx(leased=leased), wm=ArrayStep(eager_add=True))
+    _refused(r"Array 'wm': layer 0's fields \['caches'\] are unwritten in a kept step", lambda: h.check_step(step))
+    h.write(0, caches=torch.ones(1, 4))
+    h.check_step(step)
+
+
+def test_a_replay_checks_no_value_write_its_graph_made():
+    h = _plain_value_handle()
+    h.check_step(_begin(h, ctx=_ctx(leased=True)))
+
+
 def test_an_eager_step_with_eager_adds_still_needs_its_adds():
     h = _kv_handle()
     step = _begin(h, kv=ArrayStep(eager_add=True))
