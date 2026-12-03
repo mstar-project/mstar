@@ -49,7 +49,7 @@ Register the module and class name in MODEL_REGISTRY, the checkpoint in HF_MODEL
 
 Implement the four abstract model hooks. See the [model hook reference](#model-hooks) for arguments, results and call order.
 
-### Per request settings {#per-request-settings}
+### Per-request settings {#per-request-settings}
 
 Return resource-specific settings keyed by declaration name. Construct each sampler’s settings from the checkpoint defaults and request overrides.
 
@@ -116,7 +116,7 @@ audio_output = GraphNode(
 )
 ```
 
-### Advanced async partitions and streaming {#advanced-async-partitions-and-streaming}
+### Advanced: async partitions and streaming {#advanced-async-partitions-and-streaming}
 
 A producer and consumer in different partitions can advance independently. Connect them with a streaming edge and choose a chunk policy for the consumer.
 
@@ -173,7 +173,7 @@ A node may return named sets of compatible walks. The worker can then batch rows
 
 For a one-token decode loop, declare the signal the sampler holds on device. The next iteration consumes the token from that slot.
 
-### Piecewise cuda graphs capturing an inner loop {#piecewise-cuda-graphs-capturing-an-inner-loop}
+### Piecewise CUDA graphs (capturing an inner loop) {#piecewise-cuda-graphs-capturing-an-inner-loop}
 
 Return one capture config per inner region. With lease_before_step, replay exactly when the region has a lease in engine_inputs.piecewise_leases. The region owns its own declaration, planning and commit. Exclude its resources from the outer declaration when leased. If can_lease refuses a batch, the outer step declares the eager work.
 
@@ -198,7 +198,7 @@ Set capacities under `resources` using the keys in the [override table](/contrib
 
 A deployment can tighten a node’s policy under `nodes.<name>.precision` but cannot loosen it. The [deployment guide](/serving#node-precision) lists the keys. Build in the `precision` that `get_submodule` receives. A block that asks for fp32 on a tensor the model already allocated in bf16 fails at load, because its weights would load rounded.
 
-### Routing across data parallel replicas {#routing-across-data-parallel-replicas}
+### Routing across data-parallel replicas {#routing-across-data-parallel-replicas}
 
 A routing mirror estimates the admission cost on each replica, including any reusable prefix. Actual capacity is checked on the chosen worker.
 
@@ -210,11 +210,11 @@ For a model with stateless intake, set `PREPROCESS_PARALLEL = True` on the model
 
 Set tp_size on the node group and name the sharded node in tp_enabled_nodes. The group’s declared ranks determine the process group passed to the layers.
 
-### Guidance cfg parallelism {#guidance-cfg-parallelism}
+### Guidance (CFG) parallelism {#guidance-cfg-parallelism}
 
 Declare eligible nodes in cfg_enabled_nodes. Set cfg_size on their node group and gather the branch results before combining guidance.
 
-### Expert parallelism moe {#expert-parallelism-moe}
+### Expert parallelism (MoE) {#expert-parallelism-moe}
 
 For a routed MoE, declare eligible nodes and pass the deployment’s moe_parallel argument to the MoE layers. All participants must use the same routing and collective order.
 
