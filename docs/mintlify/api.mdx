@@ -36,7 +36,7 @@ client = MStarClient("http://localhost:8000", timeout=600)
 | `voices()` | Preset voice IDs from `/v1/audio/voices`, when available. |
 | `health()` | Boolean readiness result. |
 
-Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/clients#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
+Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/reference/generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
 
 ## Read results {#result-types}
 

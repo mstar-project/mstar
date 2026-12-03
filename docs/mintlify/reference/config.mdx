@@ -115,7 +115,7 @@ prefill_token_buckets:
 | `client_streams` | the model's | Per client stream, by edge name such as `audio_in`: `max_items`, to set or lower the limit the model declares. |
 | `ws_max_message_mb` | the HTTP body limit, `MSTAR_MAX_BODY_MB` | Largest WebSocket message read, in MiB. A larger one closes the socket with code `1009`. |
 | `ws_per_message_deflate` | `true` | Offer per-message deflate on WebSocket routes. Applies only under `--python-frontend`; `mstar-server` never offers it. |
-| `openpi` | none | For a robot policy (Pi0.5): serve openpi's policy WebSocket at `/`. Keys: `images`, `state`, `action_dims`, `metadata` ([openpi WebSocket](/clients#openpi-websocket)). |
+| `openpi` | none | For a robot policy (Pi0.5): serve openpi's policy WebSocket at `/`. Keys: `images`, `state`, `action_dims`, `metadata` ([openpi WebSocket](/reference/websocket#openpi-websocket)). |
 
 ## knobs {#knobs}
 

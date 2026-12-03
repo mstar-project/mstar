@@ -10,8 +10,8 @@ Start with `GET /v1/models` to identify the deployed base model and any LoRA ada
 | Method | Path | Serves | Guide |
 |---|---|---|---|
 | `POST` | `/generate` | A native request from form fields; JSON or NDJSON reply. Every model. | [Native /generate](/clients#native-generate) |
-| `WS` | `/generate/ws` | `/generate` requests over one socket, JSON or msgpack frames, with live input. Every model. | [WebSocket](/clients#websocket-generatews) |
-| `WS` | `/` | openpi's policy protocol, on a deployment whose config has an `openpi:` block. | [openpi](/clients#openpi-websocket) |
+| `WS` | `/generate/ws` | `/generate` requests over one socket, JSON or msgpack frames, with live input. Every model. | [WebSocket](/reference/websocket#websocket-generatews) |
+| `WS` | `/` | openpi's policy protocol, on a deployment whose config has an `openpi:` block. | [openpi](/reference/websocket#openpi-websocket) |
 | `GET` | `/healthz` | openpi's health probe, plain `OK`; 404 without an `openpi:` block. | [Health](#health) |
 | `GET` | `/health` | Health check. | [Health](#health) |
 | `GET` | `/metrics` | Prometheus metrics with `--enable-metrics`; 404 without it. | [Metrics](/metrics) |

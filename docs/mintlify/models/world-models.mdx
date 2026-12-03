@@ -46,7 +46,7 @@ Then [send a request](#lingbot-frames).
 
 **Text, image, robot state → action** · one GPU with the default `pi05.yaml` · license of [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) not yet checked
 
-The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
+The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/reference/websocket#openpi-websocket).
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[pi05]"

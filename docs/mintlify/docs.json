@@ -122,6 +122,8 @@
           "reference/cli",
           "reference/config",
           "reference/http-api",
+          "reference/websocket",
+          "reference/generation-parameters",
           "environment_variables",
           "api"
         ]
