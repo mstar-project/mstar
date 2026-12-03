@@ -55,7 +55,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 02, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 03, 2026"/>
   
     
     <script src="../_static/searchtools.js"></script>
@@ -807,7 +807,7 @@ need that padding finite (<code class="docutils literal notranslate"><span class
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.engine.resources.lora.store.LoadedAdapter" title="mstar.engine.resources.lora.store.LoadedAdapter"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LoadedAdapter</span></code></a>(name, digest, rank, scaling, ...)</p></td>
 <td><p>One adapter, ready to copy into a slot.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.lora.store.LoraAdapterStore" title="mstar.engine.resources.lora.store.LoraAdapterStore"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LoraAdapterStore</span></code></a>(spec[, rank, world_size, ...])</p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.lora.store.LoraAdapterStore" title="mstar.engine.resources.lora.store.LoraAdapterStore"><code class="xref py py-obj docutils literal notranslate"><span class="pre">LoraAdapterStore</span></code></a>(spec, dtype[, rank, ...])</p></td>
 <td><p>Adapters held in pinned host memory.</p></td>
 </tr>
 </tbody>
@@ -878,7 +878,7 @@ the one it roots the adapter’s prefix-cache keys in.</p>
 
 <dl class="py class">
 <dt class="sig sig-object py" id="mstar.engine.resources.lora.store.LoraAdapterStore">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.lora.store.</span></span><span class="sig-name descname"><span class="pre">LoraAdapterStore</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">spec</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rank</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">world_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pin</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/lora/store.html#LoraAdapterStore"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.lora.store.LoraAdapterStore" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.lora.store.</span></span><span class="sig-name descname"><span class="pre">LoraAdapterStore</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">spec</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">dtype</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rank</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">0</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">world_size</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">1</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pin</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/lora/store.html#LoraAdapterStore"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.lora.store.LoraAdapterStore" title="Link to this definition">#</a></dt>
 <dd><p>Bases: <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#object" title="(in Python v3.12)"><code class="xref py py-class docutils literal notranslate"><span class="pre">object</span></code></a></p>
 <p>Adapters held in pinned host memory.</p>
 <p>Which adapters it holds follows from the <code class="docutils literal notranslate"><span class="pre">hold</span></code> calls alone, in their order: each
@@ -890,10 +890,10 @@ calls hold the same set.</p>
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>spec</strong> (<a class="reference internal" href="mstar.engine.resources.lora.html#mstar.engine.resources.lora.LoraSpec" title="mstar.engine.resources.lora.LoraSpec"><em>LoraSpec</em></a>)</p></li>
+<li><p><strong>dtype</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>torch.dtype</em></a>)</p></li>
 <li><p><strong>rank</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>world_size</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>pin</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a><em> | </em><em>None</em>)</p></li>
-<li><p><strong>dtype</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensor_attributes.html#torch.dtype" title="(in PyTorch v2.15)"><em>torch.dtype</em></a><em> | </em><em>None</em>)</p></li>
 </ul>
 </dd>
 </dl>
@@ -1226,7 +1226,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 02, 2026.
+  Last updated on Dec 03, 2026.
   <br/>
 </p>
   </div>

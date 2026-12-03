@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 02, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 03, 2026"/>
   
     
     <script src="../../../../../_static/searchtools.js"></script>
@@ -1425,7 +1425,8 @@ window.runMermaid = runMermaid;</script>
                 <span class="c1"># the instance's leader picks every batch; the others run what it picked</span>
                 <span class="n">decides</span> <span class="o">=</span> <span class="n">joint</span><span class="o">.</span><span class="n">rank</span> <span class="o">==</span> <span class="mi">0</span>
         <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span>
-            <span class="n">spec</span><span class="p">,</span> <span class="n">info</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">rank</span><span class="o">=</span><span class="n">rank</span><span class="p">,</span> <span class="n">world_size</span><span class="o">=</span><span class="n">world_size</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">info</span><span class="o">.</span><span class="n">compute_dtype</span><span class="p">,</span>
+            <span class="n">spec</span><span class="p">,</span> <span class="n">info</span><span class="o">.</span><span class="n">device</span><span class="p">,</span> <span class="n">rank</span><span class="o">=</span><span class="n">rank</span><span class="p">,</span> <span class="n">world_size</span><span class="o">=</span><span class="n">world_size</span><span class="p">,</span>
+            <span class="n">dtype</span><span class="o">=</span><span class="n">info</span><span class="o">.</span><span class="n">resolve_dtype</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="p">),</span>
             <span class="n">agree</span><span class="o">=</span><span class="n">agree</span><span class="p">,</span> <span class="n">decides</span><span class="o">=</span><span class="n">decides</span><span class="p">,</span>
         <span class="p">)</span></div>
 
@@ -1441,8 +1442,8 @@ window.runMermaid = runMermaid;</script>
         <span class="n">agree</span><span class="p">:</span> <span class="n">Callable</span><span class="p">[[</span><span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]],</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">decides</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
     <span class="p">):</span>
-<span class="w">        </span><span class="sd">"""``dtype`` is the nodes' compute dtype, which the slot weights take unless the</span>
-<span class="sd">        spec names one. ``agree`` takes the lowest of each value across the pool's lockstep</span>
+<span class="w">        </span><span class="sd">"""``dtype`` is the slot weights' dtype, as ``build`` resolves it: the spec's,</span>
+<span class="sd">        else the nodes' compute dtype. ``agree`` takes the lowest of each value across the pool's lockstep</span>
 <span class="sd">        instance (a collective); None on a single rank. ``decides`` says whether this rank</span>
 <span class="sd">        chooses batches, and so admits requests (``ask``): False on a lockstep instance's</span>
 <span class="sd">        followers."""</span>
@@ -1452,8 +1453,8 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">spec</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">or</span> <span class="n">dtype</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"LoRA resource </span><span class="si">{</span><span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> has no dtype: its nodes run outside "</span>
-                <span class="s2">"autocast, so the spec must name the dtype of their weights"</span>
+                <span class="sa">f</span><span class="s2">"LoRA resource </span><span class="si">{</span><span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> has no dtype: name it on the spec, or "</span>
+                <span class="s2">"pass the nodes' compute dtype"</span>
             <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">backend</span> <span class="o">=</span> <span class="n">backend</span> <span class="k">if</span> <span class="n">backend</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">make_backend</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">backend</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_agree</span> <span class="o">=</span> <span class="n">agree</span>
@@ -2401,7 +2402,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 02, 2026.
+  Last updated on Dec 03, 2026.
   <br/>
 </p>
   </div>

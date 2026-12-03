@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 02, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 03, 2026"/>
   
     
     <script src="../../../../../_static/searchtools.js"></script>
@@ -1045,7 +1045,14 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.distributed.utils</span><span class="w"> </span><span class="kn">import</span> <span class="n">kv_head_replicas</span>
-<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.spec</span><span class="w"> </span><span class="kn">import</span> <span class="n">NodeResourceSpec</span><span class="p">,</span> <span class="n">ResourceReqConfig</span><span class="p">,</span> <span class="n">check_sizes</span><span class="p">,</span> <span class="n">instance_key</span>
+<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.spec</span><span class="w"> </span><span class="kn">import</span> <span class="p">(</span>
+    <span class="n">NodeResourceSpec</span><span class="p">,</span>
+    <span class="n">ResourceReqConfig</span><span class="p">,</span>
+    <span class="n">check_sizes</span><span class="p">,</span>
+    <span class="n">instance_key</span><span class="p">,</span>
+    <span class="n">parse_yaml_dtype</span><span class="p">,</span>
+    <span class="n">require_unscaled_dtype</span><span class="p">,</span>
+<span class="p">)</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.utils.client_errors</span><span class="w"> </span><span class="kn">import</span> <span class="n">scrub_paths</span>
 
 <span class="k">if</span> <span class="n">TYPE_CHECKING</span><span class="p">:</span>
@@ -1452,8 +1459,8 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># and prefix-keyed under; every read must match it. The API server fills these in for</span>
     <span class="c1"># the serving config's adapters, and a runtime load carries its own.</span>
     <span class="n">adapter_digests</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">bytes</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="nb">dict</span><span class="p">)</span>
-    <span class="c1"># the slot weights' dtype; None takes the nodes' compute dtype (the serving config's</span>
-    <span class="c1"># ``autocast_dtype``), which is what their base linears run in</span>
+    <span class="c1"># the slot weights' dtype; None takes the dtype its nodes compute in</span>
+    <span class="c1"># (``EngineResourceInfo.resolve_dtype``), which is what their base linears run in</span>
     <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="c1"># the kernels behind the custom ops: "auto" registers Triton's on CUDA and leaves the</span>
     <span class="c1"># torch reference elsewhere; "torch" registers none, so the reference runs unless</span>
@@ -1570,8 +1577,9 @@ window.runMermaid = runMermaid;</script>
         <span class="n">runtime_updates</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">runtime_update_timeout_s</span><span class="p">:</span> <span class="nb">float</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">targets</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
+        <span class="n">dtype</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">):</span>
-<span class="w">        </span><span class="sd">"""How many adapters stay resident, the largest rank served, and which adapters</span>
+<span class="w">        </span><span class="sd">"""The slot weights' ``dtype``, how many adapters stay resident, the largest rank served, and which adapters</span>
 <span class="sd">        this deployment serves. ``targets`` serves just those of the model's declared</span>
 <span class="sd">        targets, the experts targets included (served only when named,</span>
 <span class="sd">        ``dropped_targets``): dropping the LM head and embedding saves their</span>
@@ -1587,6 +1595,8 @@ window.runMermaid = runMermaid;</script>
             <span class="k">if</span> <span class="n">value</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span>
         <span class="p">}</span>
         <span class="n">check_sizes</span><span class="p">(</span><span class="n">sizes</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">dtype</span> <span class="o">=</span> <span class="n">require_unscaled_dtype</span><span class="p">(</span><span class="n">parse_yaml_dtype</span><span class="p">(</span><span class="n">dtype</span><span class="p">),</span> <span class="sa">f</span><span class="s2">"resources.</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">resource_key</span><span class="si">}</span><span class="s2">.dtype"</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">runtime_updates</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">runtime_updates</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"runtime_updates must be true or false; got </span><span class="si">{</span><span class="n">runtime_updates</span><span class="si">!r}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">runtime_update_timeout_s</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="p">(</span>
@@ -1632,6 +1642,8 @@ window.runMermaid = runMermaid;</script>
 
         <span class="k">for</span> <span class="n">name</span><span class="p">,</span> <span class="n">value</span> <span class="ow">in</span> <span class="n">sizes</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
             <span class="nb">setattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">,</span> <span class="n">value</span><span class="p">)</span>
+        <span class="k">if</span> <span class="n">dtype</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">dtype</span> <span class="o">=</span> <span class="n">dtype</span>
         <span class="k">if</span> <span class="n">runtime_updates</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">runtime_updates</span> <span class="o">=</span> <span class="n">runtime_updates</span>
         <span class="k">if</span> <span class="n">runtime_update_timeout_s</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
@@ -1805,7 +1817,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 02, 2026.
+  Last updated on Dec 03, 2026.
   <br/>
 </p>
   </div>

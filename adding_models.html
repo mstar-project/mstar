@@ -54,7 +54,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 02, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 03, 2026"/>
   
     
     <script src="_static/searchtools.js"></script>
@@ -2037,9 +2037,9 @@ steps none of whose rows names an adapter, in every kind of capture; and a sampl
 <code class="docutils literal notranslate"><span class="pre">SamplingReqConfig</span></code>), for steps whose rows all sample greedily, in batched captures. A
 model declares nothing for these.</p>
 <p><strong>Resource dtype.</strong> <code class="docutils literal notranslate"><span class="pre">KVConfig</span></code> (paged and ring), <code class="docutils literal notranslate"><span class="pre">BoundedKVConfig</span></code>,
-<code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">CrossAttentionConfig</span></code> and <code class="docutils literal notranslate"><span class="pre">RaggedAttentionConfig</span></code> each take an
-optional <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, as does each <code class="docutils literal notranslate"><span class="pre">RecurrentBlockConfig</span></code> of a recurrent pool. For a cache
-or pool, <code class="docutils literal notranslate"><span class="pre">dtype</span></code> is the storage dtype. For an attention resource, it is the dtype the
+<code class="docutils literal notranslate"><span class="pre">AttentionConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">CrossAttentionConfig</span></code>, <code class="docutils literal notranslate"><span class="pre">RaggedAttentionConfig</span></code> and <code class="docutils literal notranslate"><span class="pre">LoraSpec</span></code>
+each take an optional <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, as does each <code class="docutils literal notranslate"><span class="pre">RecurrentBlockConfig</span></code> of a recurrent pool.
+For a cache or pool, <code class="docutils literal notranslate"><span class="pre">dtype</span></code> is the storage dtype; for a LoRA pool, its slot weights’. For an attention resource, it is the dtype the
 kernel is planned in. The engine resolves each resource’s dtype once, at load:</p>
 <ol class="arabic simple">
 <li><p>the spec’s own <code class="docutils literal notranslate"><span class="pre">dtype</span></code>, if set;</p></li>
@@ -3911,7 +3911,8 @@ draw takes each row’s argmax in a step whose rows all sample greedily, in a tw
 each batched capture)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RecurrentStateSpec</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">max_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">state_dtype</span></code> (on a <code class="docutils literal notranslate"><span class="pre">Value</span></code>, only with a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code>),
+<td><p><code class="docutils literal notranslate"><span class="pre">max_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">state_dtype</span></code> (on a <code class="docutils literal notranslate"><span class="pre">Value</span></code> with a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code> or <code class="docutils literal notranslate"><span class="pre">Mamba2</span></code>: DeltaNet’s
+<code class="docutils literal notranslate"><span class="pre">state</span></code> or Mamba2’s <code class="docutils literal notranslate"><span class="pre">ssm</span></code>),
 <code class="docutils literal notranslate"><span class="pre">prefix_slots</span></code> (see <strong>Cross-request prefix reuse</strong>).
 <code class="docutils literal notranslate"><span class="pre">max_slots</span></code> counts the sink unless <code class="docutils literal notranslate"><span class="pre">disable_sink_slot</span></code>; a value that leaves no
 slot for a request is refused at startup.</p></td>
@@ -3951,8 +3952,9 @@ declared targets, so a later one may name a target an earlier one left out; a no
 left with none gets no pool, while a YAML list keeping none at all is an error), <code class="docutils literal notranslate"><span class="pre">runtime_updates</span></code> (default false: serve
 <code class="docutils literal notranslate"><span class="pre">/v1/load_lora_adapter</span></code> and <code class="docutils literal notranslate"><span class="pre">/v1/unload_lora_adapter</span></code>),
 <code class="docutils literal notranslate"><span class="pre">runtime_update_timeout_s</span></code> (default 120: how long the conductor waits for every
-worker to answer one before giving up on it). The one <code class="docutils literal notranslate"><span class="pre">lora:</span></code> block sizes the
-pool of every node the model’s spec reaches</p></td>
+worker to answer one before giving up on it), <code class="docutils literal notranslate"><span class="pre">dtype</span></code> (the slot weights’; by
+default the dtype the nodes compute in). The one <code class="docutils literal notranslate"><span class="pre">lora:</span></code> block sizes the pool of
+every node the model’s spec reaches</p></td>
 </tr>
 </tbody>
 </table>
@@ -5485,7 +5487,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 02, 2026.
+  Last updated on Dec 03, 2026.
   <br/>
 </p>
   </div>
