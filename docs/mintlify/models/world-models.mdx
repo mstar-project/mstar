@@ -19,7 +19,7 @@ The [Waypoint](#waypoint-install) and [LingBot](#lingbot-install) setup notes co
 
 ### `waypoint` {#run-waypoint}
 
-Image, actions → video frames. The default `waypoint.yaml` uses 1 GPU. The weights use Apache-2.0.
+Image, actions → video frames. The default `waypoint.yaml` uses 1 GPU. The [weights](https://huggingface.co/Overworld/Waypoint-1.5-1B) use Apache-2.0.
 
 Use pip 24.3 or newer (or uv 0.4.0 or newer) for the pinned TAEHV archive. Older installers can report success with an empty `UNKNOWN` wheel. See [Waypoint attention setup](#waypoint-install) for flash-attn-4.
 
@@ -33,7 +33,7 @@ mstar serve waypoint
 
 ### `lingbot_world_1_3b` {#run-lingbot-world-1-3b}
 
-Text, image, camera poses → video frames. The default `lingbot_world_1_3b.yaml` uses 1 GPU. The weights use CC-BY-NC-SA-4.0.
+Text, image, camera poses → video frames. The default `lingbot_world_1_3b.yaml` uses 1 GPU. The [weights](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) use CC-BY-NC-SA-4.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[lingbot_world]"
@@ -44,7 +44,7 @@ mstar serve lingbot_world_1_3b
 
 ### `pi05` {#run-pi05}
 
-Text, image, robot state → action. The default `pi05.yaml` uses 1 GPU. The weight license for `lerobot/pi05_base` is unverified.
+Text, image, robot state → action. The default `pi05.yaml` uses 1 GPU. The weight license for [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) is unverified.
 
 The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/clients#openpi-websocket).
 
@@ -57,7 +57,7 @@ mstar serve pi05
 
 ### `vjepa2` {#run-vjepa2}
 
-Video → embeddings. The default `vjepa2.yaml` uses 1 GPU. The weights use MIT.
+Video → embeddings. The default `vjepa2.yaml` uses 1 GPU. The [weights](https://huggingface.co/facebook/vjepa2-vitl-fpc64-256) use MIT.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[vjepa2]"
