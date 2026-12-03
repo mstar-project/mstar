@@ -403,6 +403,8 @@ class CosyVoice3Model(Model):
             return []
         dit = cfg.flow.dit
         steps = cfg.flow.cfm.n_timesteps
+        # The flow node keeps the dtypes it was built in and gives its resources no dtype, so they take the estimator's.
+        dtype = _parse_dtype(cfg.flow_estimator_dtype)
         return [
             # one layer per DiT block per Euler step: each sees its own K/V of the frames before it
             KVSpec(
@@ -417,6 +419,7 @@ class CosyVoice3Model(Model):
                     max_num_pages=self._flow_kv_pages(DEFAULT_FLOW_REQUESTS),
                     page_size=FLOW_KV_PAGE_FRAMES,
                     prefix_cache=False,
+                    dtype=dtype,
                 ),
             ),
             BlockCausalAttentionSpec(
@@ -433,7 +436,7 @@ class CosyVoice3Model(Model):
                     # Euler step, CFG branch, convolution: the kernel's left context
                     blocks={
                         TAILS_BLOCK: RecurrentBlockConfig(
-                            shape=(4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=None, per_layer=False,
+                            shape=(4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=dtype, per_layer=False,
                         )
                     },
                     max_slots=2 * DEFAULT_FLOW_REQUESTS,
