@@ -872,6 +872,9 @@ class EagerDenseAttend(PagedAttend):
         if not isinstance(read.mask, Bidirectional):
             raise _no_layout(array, f"reads[{key!r}].mask must be Bidirectional to take eager_backend dense, since the "
                                     "dense kernel has no causal plan and no window")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None to take eager_backend dense, since the "
+                                    "dense kernel attends at head_dim ** -0.5 and the paged one at the scale")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         dense = AttentionSpec(
@@ -901,7 +904,8 @@ class PagedBlockCausal(PagedAttend):
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         return [BlockCausalAttentionSpec(
-            resource_key=key, nodes=array.nodes, config=AttentionConfig(kv_cache=array.name), block_size=read.mask.size,
+            resource_key=key, nodes=array.nodes, config=AttentionConfig(kv_cache=array.name, sm_scale=read.op.scale),
+            block_size=read.mask.size,
         )]
 
     def steps(

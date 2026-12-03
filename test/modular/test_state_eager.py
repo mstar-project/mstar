@@ -193,6 +193,21 @@ def test_an_eager_kernel_runs_only_a_bidirectional_read():
     assert "attn_gen" not in setup.by_read, "a causal read would attend past its mask on the dense kernel"
 
 
+def test_an_eager_kernel_runs_only_a_read_at_the_default_scale():
+    attend = Attend(q_heads=HEADS, scale=0.5)
+    scaled = _eager(
+        attn=Read(mask=Causal(), op=attend, walks=frozenset({"prefill"})),
+        attn_gen=Read(mask=Bidirectional(), op=attend, walks=frozenset({"gen"})),
+    )
+    setup, problems = state_setup({}, [scaled], EAGER)
+    assert problems == [
+        "kernel_settings['attn_gen']: eager_backend dense: Array 'kv': no layout yet: reads['attn_gen'].op.scale must "
+        "be None to take eager_backend dense, since the dense kernel attends at head_dim ** -0.5 and the paged one at "
+        "the scale"
+    ]
+    assert "attn_gen" not in setup.by_read, "the eager steps would attend at another scale than the leased ones"
+
+
 def _windowed_pool(page_size: int, sink: int, window: int, exact: bool = True) -> KVManager:
     """A CPU pool of one layer of one head of one value, whose entries hold their log positions, with request ``a``
     under a retention of ``sink`` and ``window``, exact or of whole pages."""
