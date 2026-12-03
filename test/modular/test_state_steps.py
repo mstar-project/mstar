@@ -510,7 +510,11 @@ def test_a_piecewise_capture_opens_its_handles_for_each_forward():
 
 def test_positions_become_a_position_spec_under_rope_with_todays_defaults():
     specs = build_specs([_kv(positions=Positions())])
-    assert specs[-1] == PositionSpec(resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv"))
+    # no Rope declared: the model reads the positions and rotates nothing through the resource
+    assert specs[-1] == PositionSpec(
+        resource_key="rope", nodes={"LLM"}, config=PositionConfig(kv_cache="kv", rotates=False),
+    )
+    assert build_specs([_kv(positions=Positions(rope=Rope()))])[-1].config.rotates
 
 
 @pytest.mark.parametrize("name, key", [("kv", "rope"), ("kv_cache", "rope"), ("thinker_kv", "thinker_pos")])
@@ -811,7 +815,7 @@ def _load_engine(monkeypatch, nodes, model, handles=lambda model, name, resource
         get_joint_group_for_node=lambda name: joint, get_instance_world_size_for_node=lambda name: 1,
         get_instance_rank_for_node=lambda name: 0,
     )
-    engine = Engine(None, autocast_dtype=None)
+    engine = Engine(None)
     engine.load_model(
         submodules=nodes, specs=[], parallel_groups=groups, device=torch.device("cpu"),
         transfer_engine_info=None, model=model,
@@ -874,8 +878,9 @@ class _Declares:
         return self.declarations
 
 
-def test_state_dtype_on_a_plain_value_is_refused_by_the_deployment():
-    plain = Value("plain", nodes={"LLM"}, layers={0}, entry=Entry({"state": TensorType((2,), dtype=torch.float32)}))
+@pytest.mark.parametrize("field", ["state", "ssm"])
+def test_state_dtype_on_a_plain_value_is_refused_by_the_deployment(field):
+    plain = Value("plain", nodes={"LLM"}, layers={0}, entry=Entry({field: TensorType((2,), dtype=torch.float32)}))
     (problem,) = deployment_problems(_Declares(plain), {"plain": {"state_dtype": "bfloat16"}})
     assert problem.startswith("Array 'plain': resources.plain.state_dtype"), (
         "only a field an update op writes takes a stored dtype"

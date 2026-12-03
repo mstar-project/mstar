@@ -493,7 +493,7 @@ class _Encoder:
     def __init__(self, **featurizer):
         self.node = _stream_node(**featurizer)
         arrays = _stream_state(self.node.encoder.config, self.node.log_mel.hop_length)
-        info = EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.float32)
+        info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32)
         settings = {name: {"max_slots": 8} for name in (KV, CONV, FRONT)}
         self.resources = {spec.resource_key: build_resource(spec, info)
                           for spec in build_specs(arrays, kernel_settings=settings)}

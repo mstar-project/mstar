@@ -127,6 +127,7 @@ def _dit_like(rows: int, heads: int, device: str) -> BoundedKVManager:
     return BoundedKVManager(BoundedKVConfig(
         num_layers=1, num_heads=heads, head_dim=DIM, rows_per_request=rows, max_source_len=SOURCE,
         min_source_len=SOURCE, retention=lambda n: SinkWindow(4, n), max_slots=2, reverse_step_order=True,
+        dtype=torch.float32,
     ), torch.device(device))
 
 

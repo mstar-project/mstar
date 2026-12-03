@@ -123,7 +123,7 @@ def build(config: WaypointConfig, *, seed: int = 0, num_sessions: int = 1):
     model.config = config
     ring, flex, decoder = node_resources(model)
     ring.apply_yaml_overrides(num_sessions=num_sessions)
-    info = EngineResourceInfo(device=DEVICE, kv_dtype=DTYPE, dependencies={"kv": ring})
+    info = EngineResourceInfo(device=DEVICE, compute_dtype=DTYPE, dependencies={"kv": ring})
     resources = {spec.resource_key: build_resource(spec, info) for spec in (ring, flex, decoder)}
     handles = node_handles(model, "dit", resources)
     _DitNode(dit).bind_node_state(handles)

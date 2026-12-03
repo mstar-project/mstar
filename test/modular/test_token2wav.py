@@ -199,7 +199,7 @@ class _Served:
 
     def __init__(self, model, voices: dict, slots: int, device="cpu", dit_dtype: torch.dtype = torch.float32):
         arrays = _declared(voices, dit_dtype)
-        info = EngineResourceInfo(device=torch.device(device), kv_dtype=torch.float32)
+        info = EngineResourceInfo(device=torch.device(device), compute_dtype=torch.float32)
         specs = build_specs(arrays, kernel_settings=token2wav_kernel_settings(T2W_KEYS, slots + 1))
         self.resources = {spec.resource_key: build_resource(spec, info) for spec in specs}
         self.setup = StateSetup()

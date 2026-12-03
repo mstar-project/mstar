@@ -30,6 +30,7 @@ from typing import Any
 
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler
 from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
 from mstar.model.components.request_kwargs import GREEDY_SAMPLING, sampler_flags, sampling_defaults
@@ -216,13 +217,20 @@ class HiggsAudioModel(DeclaredDecoderModel):
     # Submodules
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast. The audio tower's LayerNorms emit bf16
+        where autocast emitted fp32, which the next conv or linear rounded to
+        bf16 anyway."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         if node_name == "audio_encoder":
             submodule = self._create_encoder_submodule(device)
         elif node_name == "LLM":
-            submodule = self._create_llm_submodule(device, tp_group, dtype)
+            submodule = self._create_llm_submodule(device, tp_group, precision)
         else:
             return None
         logger.info("Loaded Higgs-Audio %s onto %s", node_name, device)
@@ -278,17 +286,14 @@ class HiggsAudioModel(DeclaredDecoderModel):
         return Qwen3DenseLM(Qwen3LMConfig.from_hf(asdict(self.config)), array=KV_CACHE, comm_group=comm_group)
 
     def _create_llm_submodule(
-        self, device: str, tp_group, dtype: torch.dtype,
+        self, device: str, tp_group, precision: NodePrecision,
     ) -> NodeSubmodule:
         from mstar.model.higgs_audio.submodules import HiggsAudioLLMSubmodule
         from mstar.model.loader.iterators import iter_safetensors_shards
 
         with torch.device("meta"):
             llm = self.build_llm(tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        llm = llm.to(dtype)
-        llm.to_empty(device=device)
+        llm = materialize(llm, precision, device, at="model")
         weights = iter_safetensors_shards(self._resolve_weights(), device=device)
         llm.load_weights(
             (mapped, v) for k, v in weights if (mapped := self._llm_remap(k)) is not None

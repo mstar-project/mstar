@@ -20,6 +20,7 @@ from torch._dynamo.testing import CompileCounter
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.distributed.communication import CommGroup, JointGroups, WorkerParallelGroups
 from mstar.engine.engine import Engine
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
 from mstar.engine.resources.attn.kept_window import KeptWindowAttention
 from mstar.engine.resources.base import EngineResourceInfo
@@ -221,7 +222,7 @@ def _ring(array=None) -> tuple[RingHandle, RingKVManager, _StubFlex]:
     """``array``'s handle through `node_handles`, over its real ring and a flex stub."""
     array = array or _ring_array()
     kv_spec, flex_spec = build_specs([array])
-    ring = RingKVManager.build(kv_spec, EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.float32))
+    ring = RingKVManager.build(kv_spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32))
     flex = _StubFlex()
     model = SimpleNamespace(declare_state=lambda: [array])
     handles = node_handles(model, "dit", {"kv": ring, flex_spec.resource_key: flex})
@@ -336,8 +337,8 @@ def test_a_compiled_region_traces_the_ring_calls_once():
                 "global": Read(mask=FrameWindow(TPF, frames=2), op=Attend(q_heads=2 * HEADS), layers={1},
                                packed=False)}},
      r"reads have q_heads \[2, 4\], and RingKVConfig has one num_qo_heads"),
-    ({"entry": Entry({"k": TensorType((HEADS, DIM), dtype=torch.bfloat16, shard=0),
-                      "v": TensorType((HEADS, DIM), dtype=torch.bfloat16, shard=0)})},
+    ({"entry": Entry({"k": TensorType((HEADS, DIM), dtype=torch.bfloat16),
+                      "v": TensorType((HEADS, DIM), dtype=torch.bfloat16)})},
      "entry must be a KVEntry"),
     ({"labels": {"main", "cfg"}}, r"labels \['cfg', 'main'\], and a ring holds one session per request"),
     ({"max_len": TPF - 1}, "max_len 127 holds no frame of 128 entries"),
@@ -358,7 +359,6 @@ def test_a_ring_takes_no_kernel_settings():
 class _Submodule:
     """What the engine's build asks of a node's submodule."""
 
-    disable_autocast = True
     forward = forward_batched = None
 
     def requires_grad_(self, flag):
@@ -378,6 +378,7 @@ def _load_on_sp_ranks(specs) -> Engine:
     engine.load_model(
         {"dit": _Submodule()}, specs=specs, parallel_groups=groups, device=torch.device("cpu"),
         transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+        node_precisions={"dit": NodePrecision(torch.bfloat16)},
     )
     return engine
 

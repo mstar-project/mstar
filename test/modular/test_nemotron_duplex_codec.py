@@ -97,7 +97,7 @@ class _Talker:
                   entry=Entry({"codes": TensorType((TINY.num_quantizers,), dtype=torch.long)})),
             Value(CODEC_STATE, nodes={"eartts_talker"}, layers={0}, entry=codec_entry(self.real.config)),
         ]
-        info = EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.float32)
+        info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32)
         settings = {array.name: {"max_slots": max_slots} for array in arrays}
         self.pools = {spec.resource_key: RecurrentStatePool.build(spec, info)
                       for spec in build_specs(arrays, kernel_settings=settings)}

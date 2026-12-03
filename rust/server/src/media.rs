@@ -343,6 +343,10 @@ pub fn save_base64(
 const REMOTE_MAX_BYTES: u64 = 64 << 20;
 const REMOTE_MAX_REDIRECTS: usize = 3;
 const REMOTE_USER_AGENT: &str = "mstar";
+/// The Python server (`media_io.REMOTE_MEDIA_DISABLED`) refuses with the same words (test_rust_openai_adapters'
+/// parity cases). Every route that takes a media reference takes a data URL in its place.
+pub const REMOTE_MEDIA_DISABLED: &str = "Remote media fetch is disabled on this server: send the media inline \
+    as a data: URL (MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)";
 
 // Refused unless the host is allowlisted: loopback, private, link-local (cloud
 // metadata at 169.254.169.254), shared/CGNAT, multicast, reserved. The same
@@ -870,7 +874,7 @@ pub fn resolve_media_ref(
     let scheme = reference.split(':').next().unwrap_or("").to_ascii_lowercase();
     if scheme == "http" || scheme == "https" {
         if !allow_remote {
-            return Err("Remote media fetch is disabled on this server".to_string());
+            return Err(REMOTE_MEDIA_DISABLED.to_string());
         }
         return save_remote_url(reference, upload_dir, RemotePolicy::from_env());
     }

@@ -47,9 +47,9 @@ class BoundedKVConfig:
     # the shortest source prefix a request may have: the slots also hold the part
     # of a sink its source doesn't cover, which is largest for the shortest source
     min_source_len: int = 0
-    # None is the engine's KV dtype (``EngineResourceInfo.kv_dtype``), settled when
-    # the resource is built
-    dtype: torch.dtype | None = torch.float32
+    # None is its nodes' common dtype (``EngineResourceInfo.resolve_dtype``), settled
+    # when the resource is built
+    dtype: torch.dtype | None = None
     # attention on a float32 cache in IEEE fp32 rather than TF32, where ``attend`` is given no ``ieee``
     ieee: bool = False
     # A step's tokens join the stream last-first. Only for attention that

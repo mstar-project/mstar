@@ -117,8 +117,8 @@ def _reference(model: WhisperModel) -> list:
             ),
         ),
         # Keyed `positions` by the model. `position_key` names an array's counter, and gives `rope` to this one. No
-        # published config names either key, which the per-config test would refuse.
-        PositionSpec(resource_key=ROPE, nodes=nodes, config=PositionConfig(kv_cache=KV_CACHE)),
+        # published config names either key, which the per-config test would refuse. Learned positions: nothing rotates.
+        PositionSpec(resource_key=ROPE, nodes=nodes, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),
         # The model also declared `loopback_state={"ts_rules": ...}`, the decode loop's rule state kept by sampler
         # slot, which is a field of the decoder state now.
         SamplerSpec(resource_key=SAMPLER, nodes=nodes, vocab_size=c.vocab_size, enable_repetition_penalty=False),

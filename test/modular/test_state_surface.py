@@ -58,6 +58,7 @@ SNAPSHOT = {
     ],
     "Attend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
+        ["scale", "KEYWORD_ONLY", 'None'],
     ],
     "Bidirectional": [
         ["kept_window", "KEYWORD_ONLY", 'False'],
@@ -93,6 +94,7 @@ SNAPSHOT = {
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
         ["head_dim", "KEYWORD_ONLY", None],
+        ["dtype", "KEYWORD_ONLY", 'None'],
     ],
     "KeptWindow": [
         ["sink", "POSITIONAL_OR_KEYWORD", None],

@@ -27,6 +27,7 @@ from __future__ import annotations
 
 import logging
 import math
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -36,6 +37,7 @@ from transformers import Qwen2Tokenizer
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources.kv.config import DEFAULT_PAGE_SIZE
 from mstar.engine.state import (
     Array,
@@ -717,16 +719,25 @@ class MiniCPMOModel(Model):
     # Submodules
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 under bf16 autocast, as the model has served; the resampler's
+        sincos frequencies stay fp32, as upstream builds them. Token2wav keeps
+        the dtypes its loader builds and runs without autocast."""
+        if node_name == TOKEN2WAV:
+            return NodePrecision(None)
+        fp32 = ("model.resampler.omega",) if node_name == VISION else ()
+        return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=True)
+
     def get_default_sharding_config(self) -> ShardingConfig:
         return ShardingConfig(groups=[], tp_enabled_nodes={LLM}, shard_dim={})
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
             self._submodule_cache[node_name] = self._create_submodule(
-                node_name, device, tp_group, autocast_dtype or torch.bfloat16,
+                node_name, device, tp_group, replace(precision, param_dtype=precision.param_dtype or torch.bfloat16),
             )
         return self._submodule_cache[node_name]
 
@@ -753,27 +764,30 @@ class MiniCPMOModel(Model):
             t2w.requires_grad_(False), T2W_KEYS, voices, self.tts_config.eos_code, dit_dtype=DIT_COMPUTE_DTYPE)
 
     @staticmethod
-    def _build(make, dtype: torch.dtype, device: str) -> torch.nn.Module:
-        """Construct on ``meta``, then give it uninitialized ``dtype`` storage on
-        ``device`` for the loader to fill (it raises on any parameter left
-        unfilled); fp32-only buffers restore themselves in ``_apply``."""
+    def _build(make, precision: NodePrecision, device: str) -> torch.nn.Module:
+        """Construct on ``meta``, then give it uninitialized storage on ``device``
+        for the loader to fill (it raises on any parameter left unfilled);
+        fp32-only buffers restore themselves in ``_apply``. Each node holds the
+        module as ``model``."""
         with torch.device("meta"):
             module = make()
-        return module.to(dtype).to_empty(device=device)
+        return materialize(module, precision, device, at="model")
 
-    def _create_submodule(self, node_name: str, device: str, tp_group, dtype: torch.dtype) -> NodeSubmodule | None:
+    def _create_submodule(
+        self, node_name: str, device: str, tp_group, precision: NodePrecision,
+    ) -> NodeSubmodule | None:
 
         if node_name not in (LLM, VISION, AUDIO, TTS, TOKEN2WAV):
             return None
         weights = self._weights_dir()
         if node_name == VISION:
 
-            tower = self._build(lambda: MiniCPMOVision(self.config.vision, self.config.resampler), dtype, device)
+            tower = self._build(lambda: MiniCPMOVision(self.config.vision, self.config.resampler), precision, device)
             weight_loader.load_vision_weights(tower, weights, device)
             return VisionEncoderSubmodule(tower.requires_grad_(False).eval(), self.config)
         if node_name == AUDIO:
 
-            tower = self._build(lambda: MiniCPMOAudio(self.config.audio), dtype, device)
+            tower = self._build(lambda: MiniCPMOAudio(self.config.audio), precision, device)
             weight_loader.load_audio_weights(tower, weights, device)
             return AudioEncoderSubmodule(tower.requires_grad_(False).eval(), self.config)
 
@@ -784,7 +798,7 @@ class MiniCPMOModel(Model):
 
             tts = self._build(
                 lambda: MiniCPMTTS(self.tts_config, array=TTS_KV),
-                dtype, device,
+                precision, device,
             )
             tts.load_weights(
                 (name.removeprefix("tts."), tensor)
@@ -796,7 +810,7 @@ class MiniCPMOModel(Model):
 
         lm = self._build(
             lambda: Qwen3DenseLM(self.config.llm, array=LLM_KV, comm_group=tp_group),
-            dtype, device,
+            precision, device,
         )
         weight_loader.load_llm_weights(lm, weights, device)
         logger.info("Loaded MiniCPM-o LLM onto %s", device)
