@@ -163,7 +163,8 @@ def _canary_reference(model: CanaryModel) -> list:
             config=CrossAttentionConfig(kv_cache=CROSS_KV_CACHE, query_kv_cache=KV_CACHE, context_label=CONTEXT_LABEL),
         ),
         # Keyed `positions` by the model. `position_key` names an array's counter, and gives `rope` to this one.
-        PositionSpec(resource_key=ROPE, nodes={"decoder"}, config=PositionConfig(kv_cache=KV_CACHE)),
+        # Absolute sinusoids, added at the input: nothing rotates.
+        PositionSpec(resource_key=ROPE, nodes={"decoder"}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),
         SamplerSpec(
             resource_key=SAMPLER, nodes={"decoder"}, vocab_size=config.vocab_size,
             **sampler_capabilities(model.sampling_defaults),

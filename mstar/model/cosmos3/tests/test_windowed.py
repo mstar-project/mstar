@@ -16,6 +16,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.kv.config import RetentionPolicy
 from mstar.engine.windowing import WindowSchedule
 from mstar.model.cosmos3 import constants as C
@@ -143,7 +144,8 @@ def test_windowed_walks_partitions_and_topology() -> None:
     topo = model.get_partition_topology()
     (conn,) = topo.connections
     assert conn.edge_name == "window_latents" and conn.chunk_policy_factory().next_chunk_size(3) == 1
-    assert isinstance(model._create_submodule("vae_decoder_ar", "cpu"), Cosmos3VAEDecoderARSubmodule)
+    decoder = model._create_submodule("vae_decoder_ar", "cpu", NodePrecision(None))
+    assert isinstance(decoder, Cosmos3VAEDecoderARSubmodule)
 
     plain = Cosmos3Model(model_path_hf="unused", skip_weight_loading=True)
     assert C.VIDEO_GEN_AR_WALK not in plain.get_graph_walk_graphs()

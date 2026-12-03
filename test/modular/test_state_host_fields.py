@@ -207,7 +207,7 @@ def test_loading_a_model_runs_the_host_field_check(monkeypatch):
         get_instance_rank_for_node=lambda name: 0,
     )
     with pytest.raises(ValueError, match=r"'talker' holds the host fields of \['flags'\]"):
-        Engine(None, autocast_dtype=None).load_model(
+        Engine(None).load_model(
             submodules={"talker": _InputFreeNode()}, specs=[], parallel_groups=groups, device=torch.device("cpu"),
             transfer_engine_info=None, model=model,
         )

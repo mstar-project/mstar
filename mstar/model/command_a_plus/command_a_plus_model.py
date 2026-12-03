@@ -9,6 +9,7 @@ import torch
 
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -161,7 +162,12 @@ class CommandAPlusModel(Model):
     def get_default_sharding_config(self):
         return ShardingConfig(groups=[], tp_enabled_nodes={"LLM"}, shard_dim={})
 
-    def get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_node_precision(self, node_name):
+        """bf16 params under bf16 autocast, for the LLM and the vision encoder."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
+
+    def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name not in ("LLM", "vision_encoder"):
             raise ValueError(f"Unknown Command A+ node: {node_name!r}")
         from mstar.model.command_a_plus.components.language_model import CommandAPlusForCausalLM
@@ -184,20 +190,19 @@ class CommandAPlusModel(Model):
                 f"before starting workers. Missing shards: {missing[:3]}"
             )
 
-        dtype = autocast_dtype if autocast_dtype is not None else torch.float32
         # Stream source tensors through CPU; loaders copy just this rank's slice.
         weights = chain.from_iterable(
             iter_safetensors_shards(self.local_dir, device="cpu", prefix=prefix) for prefix in prefixes
         )
         if node_name == "vision_encoder":
             with torch.device("meta"):
-                encoder = CommandAPlusVisionEncoder(self.vision_config, self.config.hidden_size).to(dtype=dtype)
-            encoder.to_empty(device=device)
+                encoder = CommandAPlusVisionEncoder(self.vision_config, self.config.hidden_size)
+            encoder = materialize(encoder, precision, device, at="encoder")
             encoder.load_weights(weights)
             return CommandAPlusVisionSubmodule(encoder).eval()
         with torch.device("meta"):
-            language_model = CommandAPlusForCausalLM(self.config, tp_group).to(dtype=dtype)
-        language_model.to_empty(device=device)
+            language_model = CommandAPlusForCausalLM(self.config, tp_group)
+        language_model = materialize(language_model, precision, device, at="model")
         language_model.load_weights(weights)
         language_model.eval()
         if torch.device(device).type == "cuda":

@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.precision import NodePrecision
 from mstar.model.qwen3_5.components.rope import compute_3d_cos_sin, compute_inv_freq, compute_text_cos_sin
 
 
@@ -101,7 +102,7 @@ def _captured_engine(monkeypatch, root):
     monkeypatch.setattr(LLMSubmodule, "MIXED_TOKEN_BUCKETS", [64, 256])
     model = qwen3_5_model.Qwen3_5DenseModel(model_path_hf=str(root))
 
-    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), torch.float32, "cpu")
+    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), NodePrecision(torch.float32), "cpu", "model")
     gen = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for name, p in lm.named_parameters():

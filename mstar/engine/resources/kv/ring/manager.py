@@ -103,7 +103,7 @@ class RingKVManager(AttentionResource):
             config=config,
             name=spec.resource_key,
             device=info.device,
-            dtype=info.kv_dtype,
+            dtype=info.resolve_dtype(config.dtype, spec.resource_key),
         )
         # allocated once, for every session, so a deployment sees the cost of its num_sessions here
         logger.info("ring KV %r holds %.1f MiB for %d sessions and the padding session", manager.name,

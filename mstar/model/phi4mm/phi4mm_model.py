@@ -24,6 +24,7 @@ from typing import Any
 import torch
 from transformers import GPT2TokenizerFast
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     MAX_POSITION_KWARG,
     Array,
@@ -220,32 +221,43 @@ class Phi4MMModel(MultimodalDecoderModel):
     # Submodules
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """The LLM in bf16 under bf16 autocast, as the model has served. The
+        encoders run in their own bf16 without autocast, as the reference does:
+        their LayerNorms and softmax accumulate in fp32 regardless, and
+        autocast would run every LayerNorm in fp32 behind a cast copy each way."""
+        if node_name == "LLM":
+            return NodePrecision(torch.bfloat16, autocast=True)
+        return NodePrecision(torch.bfloat16)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         if node_name == "LLM":
-            return self._create_llm(device, dtype, tp_group)
+            return self._create_llm(device, precision, tp_group)
         if node_name == "vision_encoder":
             from mstar.model.phi4mm.vision import create_vision_submodule
 
-            submodule = create_vision_submodule(self._resolve_weights(), device, dtype, self.vision_config)
+            submodule = create_vision_submodule(self._resolve_weights(), device, precision, self.vision_config)
             logger.info("Loaded Phi-4-multimodal vision tower onto %s", device)
             return submodule
         if node_name == "audio_encoder":
             from mstar.model.phi4mm.audio import Phi4MMAudioEncoderSubmodule
             from mstar.model.phi4mm.components.audio import Phi4MMAudioTower
 
-            tower = Phi4MMAudioTower.load(self.audio_config, self._resolve_weights(), device=device, dtype=dtype)
+            tower = Phi4MMAudioTower.load(
+                self.audio_config, self._resolve_weights(), device=device, dtype=precision.param_dtype,
+            )
             logger.info("Loaded Phi-4-multimodal audio tower onto %s", device)
             return Phi4MMAudioEncoderSubmodule(tower)
         return None
 
-    def _create_llm(self, device: str, dtype: torch.dtype, tp_group) -> NodeSubmodule:
+    def _create_llm(self, device: str, precision: NodePrecision, tp_group) -> NodeSubmodule:
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.phi4mm.components.language_model import Phi4MiniLM
         from mstar.model.phi4mm.submodules import Phi4MMLLMSubmodule
 
-        llm = self._build(lambda: Phi4MiniLM(self.config, tp_group), dtype, device)
+        llm = self._build(lambda: Phi4MiniLM(self.config, tp_group), precision, device, "model")
         llm.load_weights(iter_safetensors_shards(self._resolve_weights(), device=device))
         llm.requires_grad_(False).eval()
         logger.info("Loaded Phi-4-mini onto %s", device)

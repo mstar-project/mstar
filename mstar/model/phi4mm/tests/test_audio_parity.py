@@ -34,6 +34,7 @@ from mstar.model.phi4mm.audio import (
     audio_intake,
 )
 from mstar.model.phi4mm.components.audio import SPEECH, VISION, Phi4MMAudioConfig, Phi4MMAudioTower, audio_batch
+from mstar.model.phi4mm.phi4mm_model import Phi4MMModel
 from mstar.model.phi4mm.tests.test_audio_intake import _info, _snapshot
 from mstar.model.submodule_base import ModelInputsFromEngine
 
@@ -140,7 +141,7 @@ def test_fp32_port_is_exact(towers, ref, case):
 def test_served_path_matches_full_model_run(towers, ref, case, wav, walk, mode, spread_case):
     """From the wav, through M*'s decoder, the intake and the node on the
     walk's projection, in the tower's own bf16 as the engine runs it
-    (``disable_autocast``), against what the reference model's own forward
+    (its policy has autocast off), against what the reference model's own forward
     recorded."""
     from mstar.model.components.audio_features import load_speech_file
 
@@ -156,7 +157,7 @@ def test_served_path_matches_full_model_run(towers, ref, case, wav, walk, mode, 
     info = _info("r", walk, [clip.shape[0]])
     inputs = [node.prepare_inputs(walk, info, {AUDIO_FEATURES: [clip]})]
     engine_inputs = ModelInputsFromEngine(request_ids=["r"], per_request_info={"r": info})
-    assert node.disable_autocast
+    assert not object.__new__(Phi4MMModel).get_node_precision("audio_encoder").autocast
     with torch.no_grad():
         embeds = node.forward_batched(walk, engine_inputs, **node.preprocess(walk, engine_inputs, inputs))
         encoded = _run(tower, [clip])["encoded"]

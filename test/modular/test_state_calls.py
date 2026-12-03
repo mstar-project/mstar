@@ -23,6 +23,7 @@ from torch._dynamo.utils import counters
 
 from mstar.engine import state
 from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.recurrent.config import RecurrentStep
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
@@ -1369,7 +1370,8 @@ def test_a_write_is_visible_to_the_next_steps_read():
 
 def _gdn_over_a_pool(array: Array) -> tuple[RecurrentStatePool, ArrayHandle]:
     specs = {spec.resource_key: spec for spec in build_specs([_array(), array])}
-    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, kv_dtype=torch.float32)
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32)
+    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, info=info)
     pool.ingest_request(1)
     return pool, build_handle(array, {"gdn": pool, "d": _StubLinear()}, _resolve([_array(), array], StateSetup()))
 

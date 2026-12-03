@@ -91,7 +91,7 @@ class _Node:
         )
         self.resources = {
             spec.resource_key: build_resource(spec, EngineResourceInfo(
-                device=DEVICE, joint_comm_group=groups, transfer_engine_info=transfer, kv_dtype=DTYPE,
+                device=DEVICE, joint_comm_group=groups, transfer_engine_info=transfer, compute_dtype=DTYPE,
                 dependencies={key: by_key[key] for key in spec.depends_on()},
             ))
             for spec in specs
@@ -105,11 +105,13 @@ class _Node:
         self.sub.bind_node_state(node_handles(model, NODE, self.resources))
         self.hidden: torch.Tensor | None = None
         self.sub.model.register_forward_hook(self._keep_hidden)
+        # the forward's autocast as serving runs it (the Talker's policy: none)
+        self.autocast = model.get_node_precision(NODE).autocast_dtype
         self.cg = None
         if capture:
             self.cg = AcceleratorGraphRunner(
                 submodule_name=NODE, submodule=self.sub, resources=self.resources, step_runner=self.runner,
-                device=DEVICE, autocast_dtype=DTYPE, joint_comm_group=groups, num_slots=1,
+                device=DEVICE, autocast_dtype=self.autocast, joint_comm_group=groups, num_slots=1,
                 head_shards=groups.world_size,
             )
             with torch.no_grad():
@@ -152,7 +154,7 @@ class _Node:
         step = engine_step(self.sub, WALK, list(step_ids), inputs, slot_lease=lease)
         step.set_ctx(ctx)
         try:
-            with torch.no_grad(), autocast_scope(DTYPE, device_type=DEVICE.type):
+            with torch.no_grad(), autocast_scope(self.autocast, device_type=DEVICE.type):
                 assert self.runner.admit(step).ok
                 self.runner.plan(step)
                 engine_inputs = ModelInputsFromEngine(
