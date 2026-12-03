@@ -36,6 +36,7 @@ from mstar.engine.state import (
     ArrayStep,
     Attend,
     Block,
+    BlockCausal,
     Causal,
     CausalConv,
     Entry,
@@ -215,6 +216,19 @@ def test_a_value_fork_copies_its_entry():
 def test_an_array_with_max_len_zero_has_no_pool_and_a_non_causal_read():
     assert _expanded({"vision": ArrayStep()}, _within(), node="vit") == {
         "vision_attn": AttentionStep(segments=SEGMENTS, causal=False),
+    }
+
+
+def test_a_block_causal_read_of_blocks_of_one_plans_causal_on_a_resource_apart_from_a_block_reads():
+    """The flag is planned once per resource, so a shared one would run both reads with the first read's flag."""
+    causal = Array("audio", nodes={"vit"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
+                   reads={"audio_attn": Read(mask=BlockCausal(1), op=Attend(q_heads=4))})
+    ragged = SimpleNamespace(run=lambda *args, **kwargs: None)
+    handles = node_handles(_StubModel(_within(), causal), "vit", {"vision_attn": ragged, "audio_attn": ragged})
+    step = SubmoduleStep(segments=SEGMENTS, state={"vision": ArrayStep(), "audio": ArrayStep()})
+    assert state_steps(step, handles).steps == {
+        "vision_attn": AttentionStep(segments=SEGMENTS, causal=False),
+        "audio_attn": AttentionStep(segments=SEGMENTS, causal=True),
     }
 
 

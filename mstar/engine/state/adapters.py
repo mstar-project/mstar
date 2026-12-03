@@ -1156,6 +1156,8 @@ class WithinStepAttend(OpBinding, ABC):
     plans: ClassVar[bool]
     # the one mask the binding runs
     mask: ClassVar[type[Mask]] = Block
+    # whether the step plans the read causal
+    causal: ClassVar[bool] = False
 
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, self.mask):
@@ -1182,7 +1184,10 @@ class RaggedAttend(WithinStepAttend):
     plans = True
 
     def for_mask(self, mask: Mask) -> OpBinding:
-        return RAGGED_BLOCK_CAUSAL_ATTEND if isinstance(mask, BlockCausal) else super().for_mask(mask)
+        if isinstance(mask, BlockCausal):
+            # blocks of one entry are causal attention, which the ragged kernel runs as a flag
+            return RAGGED_CAUSAL_ATTEND if mask.size == 1 else RAGGED_BLOCK_CAUSAL_ATTEND
+        return super().for_mask(mask)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """``backend`` goes through the spec's own YAML path, so it takes the names `resources:` takes."""
@@ -1206,6 +1211,16 @@ class RaggedBlockCausalAttend(RaggedAttend):
 
 
 RAGGED_BLOCK_CAUSAL_ATTEND = RaggedBlockCausalAttend()
+
+
+class RaggedCausalAttend(RaggedAttend):
+    """`Attend` within a step through `BlockCausal(1)`, on the ragged resource a `Block` read takes, planned causal."""
+
+    mask = BlockCausal
+    causal = True
+
+
+RAGGED_CAUSAL_ATTEND = RaggedCausalAttend()
 
 
 class SdpaAttend(WithinStepAttend):
@@ -2264,6 +2279,11 @@ class OwnQueries(Queries):
 
     spec_class = RaggedAttentionSpec
 
+    def __init__(self, array: Array, causal: bool):
+        super().__init__(array)
+        # whether the read's binding is causal, which the step plans once for every read on the resource
+        self.causal = causal
+
     def plan_label(self, keys: Array) -> str:
         return _plan_label(keys, keys)
 
@@ -2271,7 +2291,7 @@ class OwnQueries(Queries):
         steps._label(handle.resource_key, handle.array, segments)
 
     def step(self, segments, pairs: Sequence[tuple[str, str]], fixed: bool) -> Any:
-        return AttentionStep(segments=segments, causal=False, fixed_layout=fixed)
+        return AttentionStep(segments=segments, causal=self.causal, fixed_layout=fixed)
 
 
 class CrossQueries(OtherArrayQueries, Queries):
@@ -2978,8 +2998,9 @@ class WithinStepStorage(Storage):
             bound, heads, head_dim, dtype = _within_step_read(array, setup)
             resolved.bound[array.name] = (bound,)
             key, read = bound.key, bound.declared
-            queries = resolved.queries[key] = (OwnQueries if read.queries is None else CrossQueries)(
-                query_array(array, read, by_name),
+            queries = resolved.queries[key] = (
+                OwnQueries(array, bound.binding.causal) if read.queries is None
+                else CrossQueries(query_array(array, read, by_name))
             )
             # refuses either side's second label at resolve, which validation and `build_specs` run before any handle
             queries.plan_label(array)

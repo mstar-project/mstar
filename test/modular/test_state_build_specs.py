@@ -21,7 +21,7 @@ from test_startup_graph_validation import _prefill_decode, _ToyModel, _validate
 from test_state_ports import QWEN3_5, _qwen3_5
 
 from mstar.engine.resources.attn.config import AttentionSpec
-from mstar.engine.resources.attn.ragged.config import RaggedBlockCausalAttentionSpec
+from mstar.engine.resources.attn.ragged.config import RaggedAttentionSpec, RaggedBlockCausalAttentionSpec
 from mstar.engine.resources.kv.bounded.config import BoundedKVSpec, SinkWindow
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.kv.config import KVSpec
@@ -872,6 +872,12 @@ def test_a_block_causal_read_within_a_step_builds_a_ragged_block_causal_spec():
     assert spec.config.max_segments_per_request == 4, "the ragged kernel's settings reach the block-causal spec too"
 
 
+def test_a_block_causal_read_of_blocks_of_one_builds_the_spec_a_block_read_builds():
+    """Blocks of one entry are causal attention, which the ragged kernel runs as a flag on its plain spec."""
+    (spec,) = build_specs([_within(reads={"vision_attn": _read(mask=BlockCausal(1))})])
+    assert type(spec) is RaggedAttentionSpec and [spec] == build_specs([_within()]), spec
+
+
 def test_block_causal_reads_of_two_sizes_keep_two_specs():
     audio = Array("audio", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
                   reads={"audio_attn": _read(mask=BlockCausal(25))})
@@ -879,8 +885,9 @@ def test_block_causal_reads_of_two_sizes_keep_two_specs():
     assert sorted(spec.block_size for spec in specs) == [25, 50], "one shared spec would plan one block size for both"
 
 
-def test_sdpa_refuses_a_block_causal_read():
-    array = _within(reads={"vision_attn": _read(mask=BlockCausal(4), packed=False)})
+@pytest.mark.parametrize("size", [4, 1])
+def test_sdpa_refuses_a_block_causal_read(size):
+    array = _within(reads={"vision_attn": _read(mask=BlockCausal(size), packed=False)})
     setup, problems = state_setup({"resources": {"vision_attn": {"backend": "sdpa"}}}, [array])
     assert "vision_attn" not in setup.by_read, "a worker would attend each row whole"
     assert len(problems) == 1 and "mask must be Block, the mask SdpaAttend runs within a step" in problems[0], problems
