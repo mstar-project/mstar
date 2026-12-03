@@ -1,18 +1,18 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "M*",
+  "name": "M-star",
   "description": "Serve a multimodal model, connect a client, and build a deployment.",
   "colors": {
-    "primary": "#7B61FF",
-    "light": "#A78BFA",
-    "dark": "#7B61FF"
+    "primary": "#12284C",
+    "light": "#A9BCE0",
+    "dark": "#12284C"
   },
   "logo": {
     "light": "/images/mstar-logo.svg",
-    "dark": "/images/mstar-logo.svg"
+    "dark": "/images/mstar-logo-dark.svg"
   },
-  "favicon": "/images/mstar-logo.svg",
+  "favicon": "/images/favicon.svg",
   "banner": {
     "content": "These docs describe `main`. The latest release is [0.3.0](https://github.com/mstar-project/mstar/releases/tag/v0.3.0).",
     "dismissible": false
@@ -136,12 +136,17 @@
       {
         "label": "GitHub",
         "href": "https://github.com/mstar-project/mstar"
+      },
+      {
+        "label": "Discord",
+        "href": "https://discord.gg/9J2NgcHGPq"
       }
     ]
   },
   "footer": {
     "socials": {
-      "github": "https://github.com/mstar-project/mstar"
+      "github": "https://github.com/mstar-project/mstar",
+      "discord": "https://discord.gg/9J2NgcHGPq"
     }
   }
 }
