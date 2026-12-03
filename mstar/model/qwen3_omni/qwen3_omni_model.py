@@ -40,6 +40,7 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL, PartitionDefinition
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -121,6 +122,8 @@ logger = logging.getLogger(__name__)
 
 # In a prefill schedule entry: how many of the step's text tensors lead its attachment
 TEXT_BEFORE = "text_before"
+# the vision tower's rotary frequencies, as the vision_encoder node holds the tower
+VISION_ROTARY_FREQS = "model.rotary_pos_emb.inv_freq"
 
 # Code2Wav streaming knobs a deployment YAML's ``model_kwargs`` may set; the
 # rest of the Code2Wav config comes from the checkpoint.
@@ -1256,16 +1259,28 @@ class Qwen3OmniModel(Model):
     # Model ABC: submodule loading
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast. Code2Wav keeps the checkpoint's dtypes.
+        Routing softmax and the norms pin fp32 themselves, and the encoders'
+        LayerNorms emit bf16 where autocast emitted fp32 for the next matmul
+        to round."""
+        if node_name == "Code2Wav":
+            return NodePrecision(None, autocast=False)
+        if node_name == "vision_encoder":
+            # the rotary frequencies stay fp32, as the reference keeps them: in
+            # bf16 the far patches of a large image rotate by visibly wrong angles
+            return NodePrecision(torch.bfloat16, fp32_modules=(VISION_ROTARY_FREQS,), autocast=False)
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-            moe_parallel=moe_parallel,
+            node_name, device, precision, tp_group=tp_group, moe_parallel=moe_parallel,
         )
         logger.info("Successfully loaded Qwen3-Omni submodule for %s", node_name)
         self._submodule_cache[node_name] = submodule
@@ -1291,30 +1306,23 @@ class Qwen3OmniModel(Model):
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule | None:
         if node_name == "Thinker":
-            return self._create_thinker_submodule(
-                device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-                moe_parallel=moe_parallel,
-            )
+            return self._create_thinker_submodule(device, precision, tp_group=tp_group, moe_parallel=moe_parallel)
         elif node_name == "Talker":
-            return self._create_talker_submodule(
-                device, tp_group=tp_group, autocast_dtype=autocast_dtype,
-            )
+            return self._create_talker_submodule(device, precision, tp_group=tp_group)
         elif node_name == "Code2Wav":
             return self._create_code2wav_submodule(device)
         elif node_name == "audio_encoder":
-            return self._create_audio_encoder_submodule(device, autocast_dtype)
+            return self._create_audio_encoder_submodule(device, precision)
         elif node_name == "vision_encoder":
-            return self._create_vision_encoder_submodule(device, autocast_dtype)
+            return self._create_vision_encoder_submodule(device, precision)
         return None
 
     def _create_thinker_submodule(
-        self, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        self, device: str, precision: NodePrecision, tp_group=None,
         moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule:
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -1324,11 +1332,7 @@ class Qwen3OmniModel(Model):
             thinker_model = Qwen3OmniThinkerModel(
                 self.config, comm_group=tp_group, moe_parallel=moe_parallel,
             )
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            thinker_model = thinker_model.to(autocast_dtype)
-        thinker_model.to_empty(device=device)
+        thinker_model = materialize(thinker_model, precision, device, at="model")
 
         weights = iter_safetensors_shards(
             self.local_dir, device=device,
@@ -1344,10 +1348,7 @@ class Qwen3OmniModel(Model):
         from mstar.model.qwen3_omni.submodules import ThinkerSubmodule
         return ThinkerSubmodule(thinker_model=thinker_model, config=self.config)
 
-    def _create_talker_submodule(
-        self, device: str, tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_talker_submodule(self, device: str, precision: NodePrecision, tp_group=None) -> NodeSubmodule:
         from mstar.model.loader import load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3_omni.components.talker import (
@@ -1363,11 +1364,7 @@ class Qwen3OmniModel(Model):
             # replication is cheaper than 150+ NCCL all-reduces per
             # decode step (5 layers x 15 unrolled iterations).
             talker_model = Qwen3OmniTalkerModel(self.config, comm_group=tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            talker_model = talker_model.to(autocast_dtype)
-        talker_model.to_empty(device=device)
+        talker_model = materialize(talker_model, precision, device, at="model")
 
         # Talker and CodePredictor share the "talker." prefix. We stream
         # once and split: code_predictor keys go to the CodePredictor,
@@ -1415,11 +1412,7 @@ class Qwen3OmniModel(Model):
                 self.config.code_predictor, self.config.code_predictor.hidden_size, TalkerSubmodule.MAX_BATCH_SIZE,
                 embed_sum_dtype=torch.float32,
             )
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            code_predictor = code_predictor.to(autocast_dtype)
-        code_predictor.to_empty(device=device)
+        code_predictor = materialize(code_predictor, precision, device, at="code_predictor")
         load_hf_weights(
             code_predictor, iter(code_pred_weights),
             stacked_params=stacked,
@@ -1469,9 +1462,7 @@ class Qwen3OmniModel(Model):
             config=self.config,
         )
 
-    def _create_audio_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None,
-    ) -> NodeSubmodule:
+    def _create_audio_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         """The AuT audio encoder (``thinker.audio_tower``)."""
         from mstar.model.components.aut_encoder import AuTEncoder
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -1479,17 +1470,13 @@ class Qwen3OmniModel(Model):
 
         with torch.device("meta"):
             encoder = AuTEncoder(self.config.audio_encoder, array=AUDIO_TOKENS)
-        if autocast_dtype is not None:
-            encoder = encoder.to(autocast_dtype)
-        encoder.to_empty(device=device)
+        encoder = materialize(encoder, precision, device, at="encoder")
         prefix = "thinker.audio_tower."
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         encoder.load_weights((k.removeprefix(prefix), v) for k, v in weights)
         return AudioEncoderSubmodule(encoder.eval(), self.config)
 
-    def _create_vision_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None,
-    ) -> NodeSubmodule:
+    def _create_vision_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         """The ViT (``thinker.visual``) with its deepstack mergers."""
         from mstar.model.loader import load_hf_weights
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -1500,8 +1487,8 @@ class Qwen3OmniModel(Model):
         # built on the device, not on meta: the rotary table is a computed buffer
         with torch.device(device):
             tower = Qwen3OmniVisionTower(self.config.vision, attn_key=VISION_ATTN, array=VISION_TOKENS)
-        if autocast_dtype is not None:
-            tower = tower.to(autocast_dtype)
+        # before the weights load, so the fp32 rotary table is never rounded
+        tower = apply_precision(tower, precision, at="model")
         prefix = "thinker.visual."
         weights = iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
         loaded = load_hf_weights(tower, ((k.removeprefix(prefix), v) for k, v in weights))

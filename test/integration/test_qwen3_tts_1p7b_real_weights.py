@@ -68,7 +68,7 @@ def loaded(request):
     if snapshot is None:
         pytest.skip(f"{VARIANTS[variant]} is not in the local Hugging Face cache")
     model = Qwen3TTSModel(model_path_hf=str(snapshot))
-    talker = model.get_submodule("Talker", device="cuda:0", autocast_dtype=torch.bfloat16)
+    talker = model.get_submodule("Talker", device="cuda:0", precision=model.get_node_precision("Talker"))
     codec = model.get_submodule("Codec", device="cuda:0")
     yield variant, model, talker, codec
     del talker, codec
@@ -172,7 +172,7 @@ def test_base_reference_clip_becomes_xvector_frames_and_clone_prefill(loaded):
     )
     assert result.metadata[PROMPT_LAYOUT_KEY][4] == frames
 
-    ref_encoder = model.get_submodule("RefEncoder", device="cuda:0", autocast_dtype=torch.bfloat16)
+    ref_encoder = model.get_submodule("RefEncoder", device="cuda:0", precision=model.get_node_precision("RefEncoder"))
     prepared = ref_encoder.prepare_inputs(
         "talker_prefill_clone", _prefill_info("clone", result.metadata), {"audio_inputs": [clip.data]},
     )

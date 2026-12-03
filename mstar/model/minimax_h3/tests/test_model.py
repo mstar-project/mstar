@@ -529,7 +529,7 @@ def _sp_resources(model: H3Model, keys, group) -> dict:
 
     specs = resolve_spec_dependencies(node_resources(model))
     info = EngineResourceInfo(
-        device=torch.device("cpu"), kv_dtype=torch.float32,
+        device=torch.device("cpu"), compute_dtype=torch.float32,
         joint_comm_group=JointGroups(tp_group=CommGroup.trivial(), sp_group=group, instance=group),
     )
     res = {}

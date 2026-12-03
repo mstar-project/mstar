@@ -80,7 +80,7 @@ def build_manager(window, device="cpu", backend=AttnBackend.FLASHINFER, kv_confi
     if kv_config is None:
         resolve_spec_dependencies([kv, spec])
     return AttentionManager.build(spec, EngineResourceInfo(
-        device=torch.device(device), dependencies={"kv": kv}, kv_dtype=torch.bfloat16,
+        device=torch.device(device), dependencies={"kv": kv}, compute_dtype=torch.bfloat16,
     ))
 
 
@@ -410,7 +410,7 @@ class SlidingWindowTests(unittest.TestCase):
 
     def test_default_auto_plans_fa2_from_sm100(self):
         """From SM100 FlashInfer's auto can send short rows to cuDNN, and its fa3 is SM90's only."""
-        blackwell = SimpleNamespace(cuda_capability=lambda device=None: (10, 0))
+        blackwell = SimpleNamespace(cuda_capability=lambda device=None: (10, 0), is_rocm=lambda: False)
         with patch("mstar.engine.resources.attn.base.current_platform", blackwell):
             ctx = context([7, 5], [7, 5])
             plans = KVPlanOutputs(ctx.plan_results["kv"], later_groups=(ctx.plan_results["kv"],))
@@ -622,7 +622,7 @@ class _Stack:
             device=torch.device("cuda"), dtype=torch.bfloat16,
         )
         info = EngineResourceInfo(
-            device=torch.device("cuda"), kv_dtype=torch.bfloat16, dependencies={"kv": specs["kv"]},
+            device=torch.device("cuda"), compute_dtype=torch.bfloat16, dependencies={"kv": specs["kv"]},
         )
         self.pool = pool
         if grouped:
@@ -634,7 +634,7 @@ class _Stack:
             # the window as a mask alone, over a pool that keeps every token
             self.attn = {
                 window: FlashInferManager(
-                    kv_cache="kv", device=info.device, dtype=info.kv_dtype, kv_config=cfg,
+                    kv_cache="kv", device=info.device, dtype=info.compute_dtype, kv_config=cfg,
                     backend=backend, splits=splits, sliding_window=window,
                 )
                 for window in pool.windows()
