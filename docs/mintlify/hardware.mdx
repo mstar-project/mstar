@@ -8,12 +8,12 @@ Linux with NVIDIA GPUs is the supported serving platform. AMD ROCm support is in
 
 ## Platform support {#platforms}
 
-| Platform | Evidence and scope | Installation |
+| Platform | Support | Installation |
 | --- | --- | --- |
-| NVIDIA H100/H200 and Blackwell B200/GB200/B300 | The repository includes runs, configs, or tuned kernels for these GPUs. The model guide gives workload-specific evidence. | [Linux wheel](/installation#install-from-pypi) |
-| NVIDIA Ampere, Ada and RTX Blackwell | Support varies by model and kernel. The project records a Wan2.2 VAE memory check on an RTX 5090. | [CUDA toolkit](/installation#cuda-toolkit) |
-| AMD Instinct | ROCm support is in progress. End-to-end serving on AMD is unverified here. The AMD FlashInfer fork used by autoregressive models targets `gfx942` and `gfx950`. | [ROCm from source](/installation#rocm-flashinfer) |
-| Intel XPU | BAGEL has configurations for three and seven Intel GPUs. | [XPU container](/installation#docker) |
+| NVIDIA H100/H200 and Blackwell B200/GB200/B300 | Supported | [Linux wheel](/installation#install-from-pypi) |
+| NVIDIA Ampere, Ada and RTX Blackwell | Varies by model and kernel | [CUDA toolkit](/installation#cuda-toolkit) |
+| AMD Instinct `gfx942` and `gfx950` | In progress | [ROCm from source](/installation#rocm-flashinfer) |
+| Intel XPU | BAGEL only | [XPU container](/installation#docker) |
 
 CPU-only machines can run the CPU tests. Serving requires an accelerator.
 
