@@ -2347,13 +2347,16 @@ form in parentheses:
   append-only array and copies a Value's entry.
 - ``placeholders`` (``sink``): ``(row, label)`` pairs that hold a place but read and keep
   nothing.
-- ``eager_add=True`` (``eager_write``): the step's adds run outside any captured graph, for
-  example in ``preprocess`` before the replay. Their addressing stays an ordinary plan rather
-  than the slot's static buffers, which are sized for the bucket's in-graph tokens. Whisper's
-  prefill uses it to write its 1500-token encoder context while replaying a graph sized by
-  its few prompt tokens. The reads of such a step attend the pages alone, so one that needs the
-  step's own k and v (an attention through an exchange, a context-parallel pool on a multi-token
-  step, the dense backend) is refused at the first add.
+- ``eager_add=True`` (``eager_write``): the step's calls on the array run outside any
+  captured graph. A paged array's adds run before the replay, for example in ``preprocess``.
+  Their addressing stays an ordinary plan rather than the slot's static buffers, which are
+  sized for the bucket's in-graph tokens. Whisper's prefill uses it to write its 1500-token
+  encoder context while replaying a graph sized by its few prompt tokens. The reads of such a
+  step attend the pages alone, so one that needs the step's own k and v (an attention through
+  an exchange, a context-parallel pool on a multi-token step, the dense backend) is refused at
+  the first add. A Value's read and write run after the forward, before the step commits. A
+  capture then needs no write, and every other step, replays included, checks that the step
+  wrote the fields no update op writes. A Value whose update ops write every field is refused.
 - ``fixed_layout=True`` (``fixed_layout``): every replay of the step's capture bucket lays its
   rows out as the capture did, so a ragged self-attention may capture a kernel that bakes the
   layout in (cuDNN). A resource's step takes it only if every read on the resource declares it.

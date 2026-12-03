@@ -771,8 +771,8 @@ def test_an_add_outside_the_graph_is_refused_where_its_read_needs_the_steps_kv(a
 @pytest.mark.parametrize("make, declared, cause", [
     (_kv_handle, ArrayStep(advance=(1,)), "advance or position_ids"),
     (_kv_handle, ArrayStep(position_ids=torch.zeros(1)), "advance or position_ids"),
-    (_value_handle, ArrayStep(placeholders=frozenset({(1, "main")})), "placeholders or eager_add"),
-    (_value_handle, ArrayStep(eager_add=True), "placeholders or eager_add"),
+    (_value_handle, ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders, and the array has no"),
+    (_value_handle, ArrayStep(eager_add=True), "eager_add on a Value whose update ops write every field"),
     (_within_handle, ArrayStep(forks=(Fork(src="main", dst="main", at="start"),)), "forks an array with max_len 0"),
 ], ids=["advance", "position_ids", "placeholders", "eager_add", "forks"])
 def test_a_step_field_the_array_cannot_use_is_refused(make, declared, cause):
@@ -1837,8 +1837,8 @@ def test_a_bounded_step_sets_no_advance_or_position_ids():
 @pytest.mark.parametrize("declared, refusal", [
     (ArrayStep(keep=False), "no layout yet: keep=False on an unbounded array"),
     (ArrayStep(forks=(Fork(src="main", dst="main", at="start"),)), "no layout yet: a fork of an unbounded array"),
-    (ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders or eager_add"),
-    (ArrayStep(eager_add=True), "a step sets placeholders or eager_add"),
+    (ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders, and the array has no paged entries"),
+    (ArrayStep(eager_add=True), "a step sets eager_add, and this array's calls run only in the forward"),
 ], ids=["keep=False", "fork", "placeholders", "eager_add"])
 def test_a_bounded_step_keeps_its_adds_and_forks_nothing(declared, refusal):
     h, _ = _bounded()
