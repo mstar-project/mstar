@@ -18,8 +18,9 @@ Install from PyPI
 -----------------
 
 Released versions are on PyPI as ``mstar-ai`` (``mstar-project`` and ``mstar-serve`` are
-alias packages that install the same thing). The import package and the console scripts
-are still ``mstar``. We recommend `uv <https://docs.astral.sh/uv/>`_ to create the
+alias packages that install the same thing). 0.3.0 has Linux wheels for CPython 3.12 to
+3.14 (x86_64 and aarch64), which carry the Rust extension and ``mstar-server``. The import
+package and the console scripts are still ``mstar``. We recommend `uv <https://docs.astral.sh/uv/>`_ to create the
 Python 3.12 environment:
 
 .. code-block:: bash
@@ -108,6 +109,21 @@ one for the encoders and decoder, and two for the LLM.
    cd /mstar-workspace/mstar
    mstar serve bagel --config configs/bagel_xpu_tp2.yaml
 
+Attention on AMD GPUs (ROCm)
+----------------------------
+
+On a ROCm build of PyTorch, attention runs on AMD's libraries, which are not mstar
+dependencies. Install ``amd-aiter`` (AITER) for the default paged, cross and ragged
+attention, and ``amd-flashinfer`` (AMD's FlashInfer build) for what AITER's kernels do
+not cover. ``AUTO`` builds AMD's FlashInfer at a power-of-two page size up to 64, and for an
+attention with a sliding window (declared, or kept by its cache), an ``sm_scale``, a
+``context_parallel`` cache or a node whose steps split over SP ranks; for these the server
+stops at startup with an error naming ``amd-flashinfer`` when it is missing. Two cases need
+it only once they run, so a missing build stops them at capture warmup if their walk is
+captured, and otherwise at the first request that reaches them: a non-causal step with
+several queries per row (a DiT denoise, a prefix-LM prompt), which AITER's paged attention
+hands to AMD's FlashInfer build, and block-causal ragged attention.
+
 Optional dependencies
 ---------------------
 
@@ -149,6 +165,11 @@ Model families and some output formats need extra packages, exposed as pip *extr
    * - ``.[fish_s2_pro]``
      - Fish Audio S2-Pro runtime: ``transformers``, ``flashinfer-python``, ``safetensors``,
        ``soundfile`` (reference-clip decoding), ``huggingface-hub``, ``mooncake-transfer-engine``.
+   * - ``.[kokoro]``
+     - Kokoro runtime: ``misaki`` (the G2P), ``spacy``, ``num2words``, ``huggingface-hub``,
+       ``transformers``. Kokoro needs Python 3.12: misaki declares support only below 3.13,
+       so on 3.13 and 3.14 the extra leaves it out, and Kokoro serves only requests that pass
+       ``phonemes``.
    * - ``.[omnivoice]``
      - OmniVoice TTS. The extra is empty on purpose: the runtime is the
        ``omnivoice`` package, installed separately from git —
@@ -167,7 +188,8 @@ Model families and some output formats need extra packages, exposed as pip *extr
        (speeds up the JIT build of the vendored MoE align kernel).
    * - ``.[waypoint]``
      - Index-hosted Waypoint dependencies: ``huggingface-hub``, ``safetensors``,
-       and ``tensordict`` for reference validation. The pinned TAEHV implementation
+       and ``tensordict`` for reference validation (left out on Python 3.14, where its
+       pinned 0.10.0 has no wheel; serving doesn't use it). The pinned TAEHV implementation
        must be installed separately as shown below; keeping its direct URL out of
        package metadata allows ``m-star`` to be published on PyPI. **Also needs**
        ``flash-attn-4``, which is installed separately —
@@ -198,7 +220,9 @@ Model families and some output formats need extra packages, exposed as pip *extr
        Convenient for a machine that serves multiple models; heavier and slower to
        install than a single family's extra. It excludes the separately installed
        TAEHV, ``flash-attn`` and ``qwen-tts`` packages; see below,
-       `flash-attn (LingBot-World)`_ and `qwen-tts (Qwen3-TTS)`_.
+       `flash-attn (LingBot-World)`_ and `qwen-tts (Qwen3-TTS)`_. On Python 3.13 and
+       3.14 it also leaves out misaki, so Kokoro needs Python 3.12, and on 3.14
+       ``tensordict``.
 
 Combine extras as needed (keep ``--torch-backend=auto`` on every install):
 
@@ -275,6 +299,33 @@ The GPU model families depend on:
 Apart from ``flash-attn`` and ``flash-attn-4``, these are installed by the extras above. Your
 installed ``torch`` must match your system CUDA toolkit — ``--torch-backend=auto`` handles
 that for you (next section).
+
+.. _rocm-flashinfer:
+
+AMD GPUs (ROCm): amd-flashinfer
+-------------------------------
+
+On AMD GPUs M* runs RMSNorm, the fused add and RMSNorm, RoPE and sampling on
+``amd-flashinfer``, AMD's FlashInfer fork, so every autoregressive model needs it there. It
+installs as the same ``flashinfer`` package as ``flashinfer-python``, which several extras pin
+(``bagel`` and others at 0.7.2), so it goes in place of ``flashinfer-python``: install the
+extras with that one left out (a uv overrides file whose never-true marker drops it from the
+resolution), or the extras replace the fork. The fork is Python plus HIP sources and compiles
+nothing at install time:
+
+.. code-block:: bash
+
+   echo 'flashinfer-python; sys_platform == "never"' > rocm-overrides.txt
+   # <extras>: the extras of the models you serve
+   uv pip install --overrides rocm-overrides.txt -e ".[<extras>]"
+   git clone --branch "v0.6.18+amd.2" https://github.com/ROCm/flashinfer.git amd-flashinfer
+   # the version override skips a slow walk over every git tag
+   SETUPTOOLS_SCM_PRETEND_VERSION_FOR_AMD_FLASHINFER=0.6.18+amd.2 uv pip install ./amd-flashinfer
+   python -c "import flashinfer.rocm"   # only the fork has this module
+
+Its kernels compile with ``hipcc`` on first use, into ``~/.cache/flashinfer``
+(``FLASHINFER_WORKSPACE_BASE`` moves it). The fork supports ``gfx942`` and ``gfx950`` GPUs
+only.
 
 omnivoice (OmniVoice)
 ---------------------

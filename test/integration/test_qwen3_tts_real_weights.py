@@ -60,11 +60,7 @@ def model() -> Qwen3TTSModel:
 
 @pytest.fixture(scope="module")
 def talker(model):
-    submodule = model.get_submodule(
-        "Talker",
-        device="cuda:0",
-        autocast_dtype=torch.bfloat16,
-    )
+    submodule = model.get_submodule("Talker", device="cuda:0", precision=model.get_node_precision("Talker"))
     assert submodule is not None
     return submodule
 

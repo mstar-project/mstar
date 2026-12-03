@@ -79,7 +79,7 @@ def test_aut_encoder_matches_hf_on_real_audio(model):
     state = {k.removeprefix(prefix): v for k, v in iter_safetensors_shards(model.local_dir, prefix=prefix)}
     hf.load_state_dict(state, strict=True)
     hf = hf.to("cuda", torch.bfloat16).eval()
-    sub = model.get_submodule("audio_encoder", device="cuda", autocast_dtype=torch.bfloat16)
+    sub = model.get_submodule("audio_encoder", device="cuda", precision=model.get_node_precision("audio_encoder"))
     for layer in sub.encoder.layers:
         layer.self_attn.ragged = None  # SDPA per window, like the oracle for <= 1 window
 

@@ -7,7 +7,7 @@ import itertools
 import torch
 
 from mstar.engine.resources import SubmoduleStep
-from mstar.engine.resources.base import AttentionResource, Resource
+from mstar.engine.resources.base import AttentionResource, EngineResourceInfo, Resource
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.state import ArrayStep
 from mstar.engine.state.adapters import node_handles, node_resources, state_steps
@@ -317,7 +317,8 @@ def build_cpu_resources(
         )
     if config.mtp_num_draft_tokens > 0:
         resources[MTP_SEED] = RecurrentStatePool(
-            device=device, config=_spec(config, MTP_SEED).config, name=MTP_SEED, kv_dtype=torch.float32,
+            device=device, config=_spec(config, MTP_SEED).config, name=MTP_SEED,
+            info=EngineResourceInfo(device=torch.device(device), compute_dtype=torch.float32),
         )
     runner = StepRunner(resources, node_resources={"LLM": list(resources)})
     for rid in request_ids:

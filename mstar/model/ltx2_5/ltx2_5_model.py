@@ -38,6 +38,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -117,6 +118,17 @@ REFINE_WALKS = {
     frozenset({"audio"}): REFINE_AUDIO_WALK,
 }
 RECIPES = ("single", "two_stage")
+
+
+_NODE_PRECISION = {
+    # built on meta and materialized bf16 throughout
+    TEXT_ENCODER_NODE: NodePrecision(torch.bfloat16, autocast=False),
+    DIT_NODE: NodePrecision(torch.bfloat16, autocast=False),
+    # diffusers from_pretrained(torch_dtype=bfloat16): None keeps what it loads
+    VAE_DECODER_NODE: NodePrecision(None, autocast=False),
+    UPSAMPLER_NODE: NodePrecision(None, autocast=False),
+    AUDIO_DECODER_NODE: NodePrecision(None, autocast=False),
+}
 
 
 class LTX25Model(Model):
@@ -461,10 +473,10 @@ class LTX25Model(Model):
         return self.resolve_request(request_kwargs or {})["fps"]
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        # None: no engine autocast or blanket cast; numerics follow the checkpoint
-        # dtypes (bf16 weights, fp32 latents and step math), as the parity tests pin.
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under autocast: numerics follow the load-time dtypes (bf16
+        weights, fp32 latents and step math), as the parity tests pin."""
+        return _NODE_PRECISION[node_name]
 
     def capture_buckets(self) -> list[tuple[str, LTXShape]]:
         if not self.accelerator_graph:
@@ -497,7 +509,7 @@ class LTX25Model(Model):
         # nothing needs a shard_dim.
         return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, tp_group)
@@ -513,14 +525,17 @@ class LTX25Model(Model):
 
         snapshot = self.snapshot
         if node_name == TEXT_ENCODER_NODE:
+            dtype = _NODE_PRECISION[TEXT_ENCODER_NODE].param_dtype
             return LTXTextEncoderSubmodule(
-                weight_loader.build_text_encoder(self.config, snapshot, device),
-                weight_loader.build_connectors(self.config, snapshot, device),
+                weight_loader.build_text_encoder(self.config, snapshot, device, dtype=dtype),
+                weight_loader.build_connectors(self.config, snapshot, device, dtype=dtype),
                 self.config, max_batch_size=self.max_batch_size,
             )
         if node_name == DIT_NODE:
             return LTXDenoiseSubmodule(
-                weight_loader.build_transformer(self.config, snapshot, device, comm_group=tp_group),
+                weight_loader.build_transformer(
+                    self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
+                ),
                 self.config,
                 loop_name=DENOISE_LOOP,
                 refine_walks=frozenset(REFINE_WALKS.values()),

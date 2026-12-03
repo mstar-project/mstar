@@ -21,6 +21,7 @@ from test_startup_graph_validation import _prefill_decode, _ToyModel, _validate
 from test_state_ports import QWEN3_5, _qwen3_5
 
 from mstar.engine.resources.attn.config import AttentionSpec
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.bounded.config import BoundedKVSpec, SinkWindow
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.kv.config import KVSpec
@@ -130,6 +131,12 @@ def test_a_pool_takes_its_geometry_from_the_entry_and_its_query_heads_from_the_r
     )
 
 
+@pytest.mark.parametrize("declared", [None, torch.float32])
+def test_a_pool_takes_the_entry_dtype_and_none_for_the_compute_dtype(declared):
+    config = _by_key(_kv(entry=KVEntry(heads=4, head_dim=16, dtype=declared)))["kv"].config
+    assert config.dtype is declared, "a declared KV dtype should reach PagedKVConfig"
+
+
 def test_an_attention_names_the_array_as_its_cache():
     assert _by_key(_kv())["attn"].config.kv_cache == "kv"
 
@@ -150,6 +157,14 @@ def test_a_window_read_counts_its_layers_among_the_array_layers():
 
 def test_a_window_read_of_every_layer_lists_them_all():
     assert _by_key(_kv(reads={"attn": _read(mask=Window(6))}))["attn"].config.layers == (0, 1, 2, 3)
+
+
+def test_a_read_s_scale_is_its_attention_s_softmax_scale():
+    specs = _by_key(_kv(reads={
+        "local": _read(mask=Window(6), op=Attend(q_heads=8, scale=0.25), layers={2}), "global": _read(layers={5, 7, 9}),
+    }))
+    assert specs["local"].config.sm_scale == 0.25, "the backend would attend at head_dim ** -0.5"
+    assert specs["global"].config.sm_scale is None
 
 
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
@@ -173,7 +188,8 @@ def test_a_value_with_no_layers_builds_a_pool_of_no_layers_and_its_linear_attent
 def test_a_pool_with_no_layers_fingerprints_as_one_with_layers_does():
     def fingerprint(layers) -> bytes:
         config = replace(_by_key(_kv(), _gdn(layers=layers))["gdn"].config, max_slots=4)
-        return RecurrentStatePool(torch.device("cpu"), config, kv_dtype=torch.bfloat16).fingerprint()
+        info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16)
+        return RecurrentStatePool(torch.device("cpu"), config, info=info).fingerprint()
 
     assert fingerprint(set()) == fingerprint({0, 1}), "the fingerprint names only each block's shape and stored dtype"
 
@@ -230,11 +246,11 @@ def test_a_block_with_no_declared_dtype_keeps_none_for_the_pool_to_resolve():
 @pytest.mark.parametrize("kv_dtype, stored", [
     (torch.bfloat16, torch.bfloat16),
     (torch.float16, torch.float16),
-    (None, torch.get_default_dtype()),    # autocast off
 ])
 def test_the_pool_stores_a_none_block_in_the_engine_dtype(kv_dtype, stored):
     config = replace(_by_key(_kv(), _gdn())["gdn"].config, max_slots=4)
-    assert RecurrentStatePool(torch.device("cpu"), config, kv_dtype=kv_dtype)._blocks["conv"].dtype is stored
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)
+    assert RecurrentStatePool(torch.device("cpu"), config, info=info)._blocks["conv"].dtype is stored
 
 
 def test_a_block_with_a_declared_dtype_is_stored_in_it():
@@ -311,6 +327,10 @@ NO_LAYOUT = {
         reads={"x": _read(mask=Bidirectional(), queries="kv", walks={"decode"})},
     )], "reads['x'].walks"),
     "a mask of no known name": ("kv", lambda: [_kv(reads={"r": _read(mask=_OtherMask())})], "reads['r'].mask"),
+    "a scale on a cross read": ("ctx", lambda: [_kv(), Array(
+        "ctx", nodes={"llm"}, layers={2, 5, 7, 9}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
+        reads={"x": _read(mask=Bidirectional(), queries="kv", op=Attend(q_heads=8, scale=0.5))},
+    )], "reads['x'].op.scale"),
     "two query head counts": ("kv", lambda: [_kv(reads={"a": _read(layers={2}), "b": _MIXED})], "q_heads"),
     "no reads": ("kv", lambda: [_kv(reads={})], "reads is empty"),
     "an entry of other fields": (
@@ -330,14 +350,6 @@ NO_LAYOUT = {
             "k": TensorType((4, 16), dtype=None, shard=0), "v": TensorType((4, 32), dtype=None, shard=0),
         }))],
         "one shape",
-    ),
-    "a declared dtype": (
-        "kv",
-        lambda: [_kv(entry=Entry({
-            "k": TensorType((4, 16), dtype=torch.bfloat16, shard=0),
-            "v": TensorType((4, 16), dtype=torch.bfloat16, shard=0),
-        }))],
-        "no dtype",
     ),
     "replicated heads": (
         "kv",
@@ -965,13 +977,19 @@ def test_a_bounded_read_takes_padded_rows_and_no_walks(read, refusal):
 
 def test_an_unbounded_array_s_entry_is_a_kv_entry():
     entry = Entry({"k": TensorType((4, 16), dtype=None), "v": TensorType((4, 16), dtype=None)})
-    _no_layout("entry must be a KVEntry, which may declare one dtype, all BoundedKVConfig holds",
+    _no_layout("entry must be a KVEntry, all BoundedKVConfig holds: k and v of one shape and dtype, sharded on their "
+               "heads",
                _unbounded(entry=entry))
 
 
 def test_a_bounded_read_has_as_many_query_heads_as_its_entry():
     _no_layout("reads['enc_attn'].op.q_heads is 8, and the bounded kernels run one query head per head of the "
                "entry's 4", _unbounded(reads={"enc_attn": _window(op=Attend(q_heads=8))}))
+
+
+def test_a_bounded_read_takes_no_scale():
+    _no_layout("reads['enc_attn'].op.scale must be None, since the bounded kernels attend at head_dim ** -0.5",
+               _unbounded(reads={"enc_attn": _window(op=Attend(q_heads=4, scale=0.25))}))
 
 
 def test_a_bounded_read_takes_a_head_dim_the_kernels_tile():

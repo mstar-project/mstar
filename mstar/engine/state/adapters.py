@@ -99,7 +99,6 @@ from mstar.engine.state.contract import (
     Entry,
     FrameWindow,
     GatedDeltaNet,
-    KVEntry,
     LatentAttend,
     LatentEntry,
     Layout,
@@ -272,20 +271,13 @@ def _no_layout(array: Array, missing: str) -> ValueError:
     return ValueError(f"Array {array.name!r}: no layout yet: {missing}")
 
 
-def _kv_shape(array: Array) -> tuple[int, ...]:
-    k = array.entry.tensors.get("k")
-    if k is None or len(k.shape) != 2 or array.entry != KVEntry(heads=k.shape[0], head_dim=k.shape[1]):
-        raise _no_layout(array, "entry must be a KVEntry, all PagedKVConfig holds: k and v of one shape, sharded on "
-                                "their heads, with no dtype")
-    return k.shape
-
-
 def _kv_entry(array: Array, config: str) -> tuple[int, int, torch.dtype | None]:
     """``array``'s heads, head dim and dtype, None for the compute dtype. Its entry must be a `KVEntry` with one dtype,
     all that the resource config named ``config`` holds."""
     k = array.entry.tensors.get("k")
     if k is None or len(k.shape) != 2 or k.shard != 0 or array.entry != Entry({"k": k, "v": k}):
-        raise _no_layout(array, f"entry must be a KVEntry, which may declare one dtype, all {config} holds")
+        raise _no_layout(array, f"entry must be a KVEntry, all {config} holds: k and v of one shape and dtype, "
+                                "sharded on their heads")
     return k.shape[0], k.shape[1], k.dtype
 
 
@@ -308,8 +300,9 @@ def _block(tensor: TensorType) -> RecurrentBlockConfig:
 
 
 def _position_spec(array: Array) -> PositionSpec:
-    config = PositionConfig(kv_cache=array.name)
     rope = array.positions.rope
+    # `rope()` rotates by the declared `Rope`; with none, the model reads only the positions
+    config = PositionConfig(kv_cache=array.name, rotates=rope is not None)
     if rope is not None:
         config = replace(
             config, rotary_dim=rope.rotary_dim, interleave=rope.interleave, rope_scale=rope.scale,
@@ -813,6 +806,7 @@ class PagedAttend(OpBinding):
                 kv_cache=array.name,
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                sm_scale=read.op.scale,
             ),
         )]
 
@@ -839,6 +833,8 @@ class PagedCrossAttend(PagedAttend):
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Bidirectional):
             raise _no_layout(array, f"reads[{key!r}].mask must be Bidirectional, the mask CrossAttentionConfig has")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since CrossAttentionConfig has no scale")
         super().check(array, key, read)
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since CrossAttentionConfig has no walk")
@@ -871,6 +867,9 @@ class FlexAttend(OpBinding):
         if read.packed:
             raise _no_layout(array, f"reads[{key!r}] takes packed queries, and flex attends rows of one frame; declare "
                                     "packed=False")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since the ring's flex attention attends at "
+                                    "head_dim ** -0.5")
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.reads[key] = run
@@ -913,11 +912,11 @@ class KeptWindowAttend(KeptWindowBinding):
                                     "queries")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        heads, head_dim = _kv_shape(array)
+        heads, head_dim, dtype = _kv_entry(array, "RaggedAttentionConfig")
         return [KeptWindowAttentionSpec(
             resource_key=key, nodes=array.nodes, kv_cache=array.name, config=RaggedAttentionConfig(
-                num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim,
-                dtype=array.entry.tensors["k"].dtype,
+                num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype,
+                sm_scale=read.op.scale,
             ),
         )]
 
@@ -1385,6 +1384,9 @@ class BoundedAttend(OpBinding):
                                     "the step's longest span; declare packed=False")
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since BoundedKVConfig has no walk")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since the bounded kernels attend at "
+                                    "head_dim ** -0.5")
         if read.layers is not None and read.layers != array.layers:
             raise _no_layout(array, f"reads[{key!r}].layers must be the array's, since the bounded kernel stores a "
                                     "layer's add at its read")
@@ -1463,6 +1465,9 @@ class SdpaAttend(WithinStepAttend):
         if read.packed:
             raise _no_layout(array, f"reads[{key!r}] runs SDPA, which can't tell one segment of packed queries from "
                                     "the next, and a read of rows of one length declares packed=False")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since sdpa_attention attends at "
+                                    "head_dim ** -0.5")
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """Nothing: SDPA builds no resource to set."""
@@ -2911,15 +2916,16 @@ class PagedStorage(Storage):
             config=self._pool_config(array, geometry, q_heads.pop() if q_heads else None),
         )
 
-    def _geometry(self, array: Array) -> tuple[int, int]:
-        """The two sizes the pool takes from ``array``'s entry, refused where the entry holds anything else."""
-        return _kv_shape(array)
+    def _geometry(self, array: Array) -> tuple:
+        """What the pool takes from ``array``'s entry, refused where the entry holds anything else: its heads, head dim
+        and dtype."""
+        return _kv_entry(array, "PagedKVConfig")
 
-    def _pool_config(self, array: Array, geometry: tuple[int, int], q_heads: int | None) -> PagedKVConfig:
-        heads, head_dim = geometry
+    def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
+        heads, head_dim, dtype = geometry
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len,
+            max_seq_len=array.max_len, dtype=dtype,
         )
 
     def _read_specs(self, array: Array, bound: Sequence[BoundOp]) -> tuple[list[NodeResourceSpec], dict[str, str]]:
@@ -3072,18 +3078,19 @@ class LatentStorage(PagedStorage):
         ckv, kpe = array.entry.tensors["ckv"], array.entry.tensors.get("kpe")
         rank = ckv.shape[0] if len(ckv.shape) == 1 else 0
         rope_dim = kpe.shape[0] if kpe is not None and len(kpe.shape) == 1 else 0
-        if not rank or array.entry != LatentEntry(rank=rank, rope_dim=rope_dim):
+        if not rank or array.entry != LatentEntry(rank=rank, rope_dim=rope_dim, dtype=ckv.dtype):
             raise _no_layout(array, "entry must be a LatentEntry, all the MLA layout holds")
         return rank, rope_dim
 
-    def _geometry(self, array: Array) -> tuple[int, int]:
-        return self._latent(array)
+    def _geometry(self, array: Array) -> tuple:
+        return *self._latent(array), array.entry.tensors["ckv"].dtype
 
-    def _pool_config(self, array: Array, geometry: tuple[int, int], q_heads: int | None) -> PagedKVConfig:
-        rank, rope_dim = geometry
+    def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
+        rank, rope_dim, dtype = geometry
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_dim,
             max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_dim,
+            dtype=dtype,
         )
 
 
@@ -3133,7 +3140,7 @@ class RingStorage(Storage):
         resolved = Resolved({}, {}, {}, {})
         for array in arrays:
             bound = resolved.bound[array.name] = _bindings(self, array, setup.by_read)
-            heads, head_dim = _kv_shape(array)
+            heads, head_dim, dtype = _kv_entry(array, "RingKVConfig")
             masks = {layer: read.mask for read in array.reads.values() for layer in read_layers(array, read)}
             uncovered = sorted(array.layers - masks.keys())
             if uncovered:
@@ -3153,7 +3160,7 @@ class RingStorage(Storage):
             resolved.specs[array.name] = [
                 KVSpec(resource_key=array.name, nodes=array.nodes, config=RingKVConfig(
                     num_layers=len(array.layers), num_kv_heads=heads, num_qo_heads=q_heads.pop(), head_dim=head_dim,
-                    tokens_per_frame=frame, max_frames=array.max_len // frame, layers=tuple(
+                    tokens_per_frame=frame, max_frames=array.max_len // frame, dtype=dtype, layers=tuple(
                         RingKVLayerConfig(
                             ring_frames=masks[layer].frames // masks[layer].stride,
                             ring_buckets=masks[layer].frames // masks[layer].stride,
@@ -3190,11 +3197,11 @@ class RollingStorage(Storage):
         resolved = Resolved({}, {}, {}, {})
         for array in arrays:
             bound = resolved.bound[array.name] = _bindings(self, array, setup.by_read)
-            heads, head_dim = _kv_shape(array)
+            heads, head_dim, dtype = _kv_entry(array, "RollingKVConfig")
             resolved.specs[array.name] = [
                 RollingKVSpec(resource_key=array.name, nodes=array.nodes, config=RollingKVConfig(
                     num_layers=len(array.layers), num_heads=heads, head_dim=head_dim, pool_tokens=array.max_len,
-                    dtype=array.entry.tensors["k"].dtype,
+                    dtype=dtype,
                 )),
                 *_op_specs(array, bound),
             ]
@@ -3345,6 +3352,7 @@ class WithinStepStorage(Storage):
             queries.plan_label(array)
             config = RaggedAttentionConfig(
                 num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype,
+                sm_scale=read.op.scale,
             )
             spec = queries.spec_class(resource_key=key, nodes=array.nodes, config=config)
             spec = shared.setdefault((queries.spec_class, array.nodes, astuple(config)), spec)

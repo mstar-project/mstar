@@ -66,7 +66,9 @@ def _kv():
 
 def _info(kv):
     spec = KVSpec(resource_key="kv", nodes={"n"}, config=kv)
-    return EngineResourceInfo(device=torch.device("cpu"), dependencies={"kv": spec, "ctx": spec})
+    return EngineResourceInfo(
+        device=torch.device("cpu"), compute_dtype=torch.bfloat16, dependencies={"kv": spec, "ctx": spec},
+    )
 
 
 @pytest.mark.parametrize("flag", [None, False, True])
