@@ -1,0 +1,41 @@
+---
+title: "Why M*"
+description: "How M* serves multimodal models, and its measured results against other serving systems."
+---
+
+LLM servers are built around one network that reads and writes tokens. A multimodal model is several networks. BAGEL encodes an image with a vision encoder, reasons with a language model, and runs the same transformer for 50 denoising steps to generate an image. Qwen3-Omni's Thinker writes text while its Talker turns that text into speech. M\* serves each of these networks as a separate node.
+
+## Models are graphs of nodes {#graph}
+
+A model declares its nodes and the paths a request can take through them, called walks. Describing an image and editing an image are different walks through BAGEL's nodes, and both run on the same server with the same weights.
+
+## Each node has its own GPUs, batch and caches {#placement}
+
+The deployment YAML maps nodes to GPUs. The same model can run on one GPU, with its encoder on a second GPU, with prefill and decode on separate GPUs, or with each classifier-free guidance branch on its own GPU, without changes to model code. Each worker batches the work that is ready for its GPU.
+
+A model declares its caches, and the engine manages them. Paging, offloading to host memory and prefix reuse come from the engine for every model that declares its caches, rather than from cache code in each model.
+
+## Nodes stream to each other {#streaming}
+
+A node can send its output to the next node while it is still producing it. Orpheus's language model passes audio tokens to its decoder in small windows, so the first audio returns before generation finishes.
+
+## Results {#results}
+
+These numbers are from the [M\* paper](https://arxiv.org/abs/2606.12688), which has the full setups and plots.
+
+| Workload | GPUs | Result |
+| --- | --- | --- |
+| BAGEL text-to-image, one request at a time, one GPU per guidance branch | 3× H100 | 1.25× lower median latency than vLLM-Omni's single-stage config |
+| BAGEL image editing, same setup | 3× H100 | 1.22× lower median latency than vLLM-Omni's single-stage config, 2.64× lower than its default config |
+| BAGEL image questions | 1× H100 | On par with vLLM-Omni at low concurrency, 32.7% more throughput at 16 concurrent requests |
+| Qwen3-Omni text-to-speech at 16 concurrent requests | 2× H200 | 2.7× the audio throughput of vLLM-Omni, 4.0× that of SGLang-Omni |
+| Orpheus text-to-speech | 1× H200 | 20% to 52% more audio throughput than VoxServe |
+| V-JEPA 2-AC rollout, one request at a time | 1× H100 | 2.08× faster than the reference implementation over 4 actions, 3.76× over 15, 12.5× over 30 |
+
+The paper attributes these results to a few mechanisms. BAGEL's three guidance branches share one paged KV cache, where vLLM-Omni keeps a dense cache per branch. Qwen3-Omni's whole Talker, including its multi-token predictor loop, replays as one CUDA graph, and the Talker and its audio decoder share one worker process, so their outputs never cross a process boundary. V-JEPA 2-AC keeps its KV cache across rollout steps, where the reference implementation reprocesses the growing sequence at every step. And one BAGEL config serves image generation, editing and image questions, while each of vLLM-Omni's two configs is slow on one of the three.
+
+These were measured on the paper's workloads. To measure your own, the [evaluation tools](/evaluation) send the same requests to M\*, vLLM-Omni and SGLang-Omni.
+
+## Limits {#not-for}
+
+On text-only LLMs, M\* is on par with vLLM and SGLang for the models it serves, and faster in some configurations. vLLM and SGLang support more models and more of the OpenAI API, including tool calling. M\* runs on Linux with a GPU. AMD support is in progress, and Intel GPUs run BAGEL only. See [hardware](/hardware).

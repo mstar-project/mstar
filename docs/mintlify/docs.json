@@ -23,6 +23,7 @@
         "group": "Get started",
         "pages": [
           "index",
+          "why-mstar",
           "quickstart",
           "installation",
           "hardware",
