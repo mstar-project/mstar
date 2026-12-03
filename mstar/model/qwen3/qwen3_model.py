@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from jinja2 import TemplateError
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler
 from mstar.model.keys import KV_CACHE, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
@@ -110,8 +111,14 @@ class Qwen3Model(DeclaredDecoderModel):
         # single-threaded encode would hold up the data worker
         return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params under bf16 autocast, as the model has served and as its
+        parity gate ran."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         if node_name != LLM_NODE:
             return None
@@ -122,7 +129,7 @@ class Qwen3Model(DeclaredDecoderModel):
         from mstar.model.loader.iterators import iter_safetensors_shards
         from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 
-        lm = self.build_lm(device, tp_group, dtype)
+        lm = self.build_lm(device, tp_group, precision)
         lm.load_weights(
             (key.removeprefix("model."), tensor) for key, tensor in iter_safetensors_shards(weights, device=device)
             if key.startswith(("model.", "lm_head."))
@@ -130,10 +137,11 @@ class Qwen3Model(DeclaredDecoderModel):
         lm.requires_grad_(False).eval()
         return Qwen3LMSubmodule(lm, self.config)
 
-    def build_lm(self, device, tp_group=None, dtype: torch.dtype = torch.bfloat16):
-        """The decoder on ``device``, weights unset."""
+    def build_lm(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
+        """The decoder on ``device`` in ``precision``'s dtypes, weights unset."""
         from mstar.model.components.qwen3_lm import Qwen3DenseLM
 
         with torch.device("meta"):
             lm = Qwen3DenseLM(self.config, array=KV_CACHE, comm_group=tp_group)
-        return lm.to(dtype).to_empty(device=device)
+        # the node holds it as `model`, the path the policy's globs name
+        return materialize(lm, precision, device, at="model")

@@ -196,3 +196,24 @@ def test_sampling_defaults_come_from_generation_config_and_min_p_turns_its_filte
     greedy = _model(tmp_path)
     assert greedy.get_request_resource_configs(["text"], ["text"], {})["sampler"].temperature == 0
     assert not _sampler_spec(greedy).enable_min_p
+
+
+def test_the_llm_node_loads_its_checkpoint_into_bf16_params_and_runs_under_bf16_autocast(tmp_path):
+    """Through `get_submodule` with the node's own policy, as the engine manager calls it: every param
+    is allocated bf16 before the checkpoint loads into it."""
+    import torch
+    from safetensors.torch import save_file
+    from transformers import Qwen3Config, Qwen3ForCausalLM
+
+    from mstar.engine.precision import NodePrecision
+
+    hf = {k: v for k, v in CONFIG.items() if k not in ("architectures", "model_type", "torch_dtype")}
+    torch.manual_seed(0)
+    state = Qwen3ForCausalLM(Qwen3Config(**hf)).state_dict()
+    save_file({k: v.contiguous() for k, v in state.items()}, str(tmp_path / "model.safetensors"))
+    model = _model(tmp_path)
+    precision = model.get_node_precision("LLM")
+    assert precision == NodePrecision(torch.bfloat16, autocast=True)
+    lm = model.get_submodule("LLM", "cpu", precision=precision).model
+    assert {p.dtype for p in lm.parameters()} == {torch.bfloat16}
+    assert torch.equal(lm.embed_tokens.weight, state["model.embed_tokens.weight"].to(torch.bfloat16))
