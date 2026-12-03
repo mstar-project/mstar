@@ -20,6 +20,7 @@ from test_cosyvoice3_model import _info, _lm, _lm_request, _lm_run, _random_flow
 from test_startup_graph_validation import _FACTORIES, _bare
 from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _published, _stored
 
+from mstar.engine.engine import _common_dtype
 from mstar.engine.resources import BlockCausalAttentionSpec
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
@@ -109,6 +110,9 @@ def _reference_specs(model: CosyVoice3Model) -> list:
                 # Named: main set False, and the pool keeps its default. The engine opens no cache on the flow's
                 # node (test_the_flow_pool_opens_no_prefix_index).
                 prefix_cache=True,
+                # Named: main left it to the flow node, which gives none (no autocast), so main's configs fail at
+                # load since #1240 and #1241.
+                dtype=torch.bfloat16,
             )),
             BlockCausalAttentionSpec(
                 resource_key=FLOW_ATTN, nodes={FLOW_NODE}, config=AttentionConfig(kv_cache=FLOW_KV),
@@ -164,6 +168,24 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     expected = _reference_specs(model)
     apply_yaml_overrides(expected, deployment)
     _assert_equal_to_main(serving_resources(model, deployment), expected, kv_dtype)
+
+
+@pytest.mark.parametrize("path", _published("CosyVoice3Model"), ids=lambda path: path.stem)
+def test_every_store_has_a_dtype_on_the_nodes_it_serves(path, tmp_path, monkeypatch):
+    """The flow and vocoder nodes keep their build dtypes without autocast, so the engine has no compute dtype for a
+    store on them that declares none, and the worker fails at load, as main's flow_kv has since #1240 and #1241."""
+    deployment = yaml.safe_load(path.read_text())
+    model = _FACTORIES["CosyVoice3Model"](deployment["model"], deployment.get("model_kwargs"), tmp_path, monkeypatch)
+    for spec in serving_resources(model, deployment):
+        dtypes = {node: model.get_node_precision(node).compute_dtype for node in spec.nodes}
+        info = EngineResourceInfo(
+            device=torch.device("cpu"), compute_dtype=_common_dtype(dtypes.values()), node_dtypes=dtypes,
+        )
+        if isinstance(spec, KVSpec):
+            info.resolve_dtype(spec.config.dtype, spec.resource_key)
+        elif isinstance(spec, RecurrentStateSpec):
+            for block in spec.config.blocks.values():
+                block.resolved_dtype(info, spec.resource_key)
 
 
 @pytest.mark.parametrize("key", [FLOW_TAILS, HIFT_STATE])
