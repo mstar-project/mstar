@@ -206,19 +206,18 @@ Questions, ideas or something you built? Come say hi on [Discord](https://discor
 
 ## Citation
 
-If you use M\* in your research, please cite the NeurIPS 2026 paper:
+If you use M\* in your research, please cite:
 
 ```bibtex
-@inproceedings{mstar2026,
-  title         = {{M*}: A Modular, Extensible, Serving System for Multimodal Models},
-  author        = {Jha, Atindra and Sagan, Naomi and Kamahori, Keisuke and Sivgin, Irmak and
-                   Sanda, Rohan and Gao, Steven and Horowitz, Mark and Zettlemoyer, Luke and
-                   Hsu, Olivia and Leskovec, Jure and Wang, Stephanie and Kasikci, Baris},
-  booktitle     = {Advances in Neural Information Processing Systems},
-  year          = {2026},
-  eprint        = {2606.12688},
+@article{mstar2026,
+  title  = {M*: A Modular, Extensible, Serving System for Multimodal Models},
+  author = {Jha, Atindra and Sagan, Naomi and Kamahori, Keisuke and Sivgin, Irmak and
+            Sanda, Rohan and Gao, Steven and Horowitz, Mark and Zettlemoyer, Luke and
+            Hsu, Olivia and Leskovec, Jure and Kasikci, Baris and Wang, Stephanie},
+  year   = {2026},
+  eprint = {2606.12688},
   archivePrefix = {arXiv},
-  primaryClass  = {cs.LG}
+  primaryClass = {cs.LG}
 }
 ```
 
