@@ -44,7 +44,7 @@ Then [send a request](#generate-image).
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
+Once `/health` returns 200, run either example from a second terminal.
 
 ### Generate an image {#generate-image}
 
@@ -81,7 +81,7 @@ curl -fsS http://localhost:8000/v1/images/generations \
 
 Each captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

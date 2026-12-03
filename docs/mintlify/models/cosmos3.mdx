@@ -90,7 +90,7 @@ Then [send a request](#distilled-image).
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
+Once `/health` returns 200, run either example from a second terminal.
 
 ### Generate a clip {#generate-video}
 
@@ -326,7 +326,7 @@ The code fixes no DROID action width. `raw_action_dim` sets it, from 1 to the ch
 | `cosmos3_super_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Super on four GPUs. |
 | `cosmos3_super_t2i_4step_tp2.yaml`, `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `tp_size: 2` | The distilled Super checkpoints. |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

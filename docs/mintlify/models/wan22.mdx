@@ -22,7 +22,7 @@ Then [send a request](#generate-video).
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
+Once `/health` returns 200, run either example from a second terminal.
 
 ### Generate a clip {#generate-video}
 
@@ -74,7 +74,7 @@ with open("clip.mp4", "wb") as file:
 
 `sp_size` must divide the DiT's 24 attention heads.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 
