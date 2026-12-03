@@ -352,6 +352,7 @@ def _drive(step, forward, committed: list) -> None:
     engine._foreign_planners = {}
     mgmt = SimpleNamespace(
         accelerator_graph_runner=None, resident=None, resources={}, piecewise_runners={}, fp32_precision=None,
+        after_forward=None,
         submodule=SimpleNamespace(preprocess=lambda *args, **kwargs: {}),
     )
     batch = SimpleNamespace(

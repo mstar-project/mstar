@@ -1868,10 +1868,11 @@ class AcceleratorGraphRunner:
 
 
 # Piecewise buckets share the resources' (bucket, slot, label) buffer space
-# with the full-forward captures. They never coexist on one node — a forward
-# either replays whole or runs eager around captured regions — so the walk name
-# (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label is
-# enough to keep the keys apart.
+# with the full-forward captures. A forward either replays whole or runs eager
+# around captured regions, and a region replayed after a whole replay, from
+# `after_forward`, declares no step and so takes none of that space. The walk
+# name (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label
+# is enough to keep the keys apart.
 
 
 @dataclass
