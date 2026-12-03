@@ -5,6 +5,8 @@ description: "Transcribe a recording, request word times or display live caption
 
 Use the file upload endpoint for a complete recording. Use Qwen3-ASR over a WebSocket when an application needs partial transcripts while someone is speaking.
 
+<a id="whisper"></a>
+
 ## Choose a recognizer {#models}
 
 | Need | Choose | What you get |
@@ -16,7 +18,10 @@ Use the file upload endpoint for a complete recording. Use Qwen3-ASR over a WebS
 | Broad language coverage | [Omnilingual CTC](/models/omnilingual-asr) | Transcription across more than 1,600 languages without a language label. |
 | Higgs Audio checkpoint | [Higgs Audio v3 STT](/models/higgs-audio) | Text transcription in 30-second windows. |
 
-<a id="whisper" href="/models/whisper-qwen-asr#options">Whisper file transcription and settings</a>.
+[Whisper file transcription and settings](/models/whisper-qwen-asr#options).
+
+<a id="serving-notes"></a>
+<a id="qwen3-asr"></a>
 
 ## Transcribe a file with word times {#transcribe-a-file}
 
@@ -35,11 +40,11 @@ curl --fail http://localhost:8000/v1/audio/transcriptions \
 
 Read `text` for the transcript and `words` for start and end times in seconds. Other recognizers can return one segment per audio window in a timed response format. Those segment boundaries describe chunking rather than word alignment.
 
-<a id="serving-notes" href="/models/whisper-qwen-asr#options">Long recordings and window settings</a>.
+[Long recordings and window settings](/models/whisper-qwen-asr#options).
 
 Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points. The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM need TorchCodec and FFmpeg’s shared libraries.
 
-<a id="qwen3-asr" href="/models/whisper-qwen-asr#options">Live Qwen3-ASR sessions and settings</a>.
+[Live Qwen3-ASR sessions and settings](/models/whisper-qwen-asr#options).
 
 ## Read a live transcript {#realtime}
 

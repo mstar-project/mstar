@@ -78,6 +78,8 @@ The request kinds `compare` needs beyond speech (`--kind`): greedy chat with tex
 
 [Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is non-commercial only; see [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
 
+<a id="judges-and-agreement"></a>
+
 ## Datasets {#datasets}
 
 A dataset is a JSONL manifest, one item per line, with paths relative to the manifest. A `.txt` file of sentences also works for `tts`.
@@ -108,7 +110,7 @@ python -m benchmark.eval run asr --url http://127.0.0.1:8000 \
 
 Downloads go to the Hugging Face cache, so set `HF_HOME` to a large disk on GPU hosts and reuse it across runs.
 
-<a id="judges-and-agreement" href="#quality-judges">Judge inputs and agreement metrics</a>.
+[Judge inputs and agreement metrics](#quality-judges).
 
 ## Quality judges {#quality-judges}
 

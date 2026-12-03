@@ -37,11 +37,15 @@ maturin develop --release -m rust/Cargo.toml
 cargo build --release --manifest-path rust/server/Cargo.toml
 ```
 
+<a id="the-rust-http-frontend"></a>
+<a id="rust-extension"></a>
+<a id="optional-rust-support"></a>
+
 ### Rebuild the Rust components {#rust}
 
-<span id="the-rust-http-frontend">Rebuild both components when their sources change.</span> A source-hash mismatch at startup identifies the stale build. If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the binary in its `release` directory. See [server flags](/reference/cli) for an explicit binary override.
+Rebuild both components when their sources change. A source-hash mismatch at startup identifies the stale build. If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the binary in its `release` directory. See [server flags](/reference/cli) for an explicit binary override.
 
-From the repository root, `rust/server/target/release/mstar-server --source-hash` prints the hash of the built frontend. <span id="rust-extension">A separately installed</span> `mstar-rust` can shadow the wheel’s extension. For a source build, run the Rust tests after building the extension and HTTP server:
+From the repository root, `rust/server/target/release/mstar-server --source-hash` prints the hash of the built frontend. A separately installed `mstar-rust` can shadow the wheel’s extension. For a source build, run the Rust tests after building the extension and HTTP server:
 
 ```bash
 (cd rust && cargo test --release --no-default-features --features python)
@@ -49,7 +53,9 @@ cargo test --release --manifest-path rust/server/Cargo.toml
 python -m pytest test/rust
 ```
 
-<span id="optional-rust-support">Without the extension</span> the Python Rust integration tests skip.
+Without the extension the Python Rust integration tests skip.
+
+<a id="attention-on-amd-gpus-rocm"></a>
 
 ## Install on AMD ROCm {#rocm-flashinfer}
 
@@ -66,29 +72,40 @@ python -c 'import aiter; import flashinfer.rocm'
 
 Build the two [Rust components](#install-from-source) in the same environment. The AMD fork builds its HIP kernels with `hipcc` on first use. Its cache defaults to `~/.cache/flashinfer`. Keep using the override when changing extras.
 
-<span id="attention-on-amd-gpus-rocm">AITER serves eligible paged, cross, and ragged attention.</span> AMD FlashInfer is required for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism, or sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention can first require it during warmup or the first such request.
+AITER serves eligible paged, cross, and ragged attention. AMD FlashInfer is required for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism, or sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention can first require it during warmup or the first such request.
+
+<a id="optional-dependencies"></a>
+<a id="gpu-libraries"></a>
 
 ## Model dependencies {#extras}
 
-Use the **Extra** column in the [model catalog](/models#matrix). <span id="optional-dependencies">Add extras together</span>, for example `'mstar-ai[qwen3_omni,audio]'`. Install `metrics` for Prometheus, `vad` for server-side turn detection, and `audio` for compressed audio formats. The `all` extra omits some model-specific dependencies. <span id="gpu-libraries">Install the extra for the family you serve.</span>
+Use the **Extra** column in the [model catalog](/models#matrix). Add extras together, for example `'mstar-ai[qwen3_omni,audio]'`. Install `metrics` for Prometheus, `vad` for server-side turn detection, and `audio` for compressed audio formats. The `all` extra omits some model-specific dependencies. Install the extra for the family you serve.
 
 On Python 3.13 and later, Kokoro accepts phonemes supplied by the caller but lacks the text-to-phoneme package used for plain text. Use Python 3.12 for text input. Waypoint’s serving path works on Python 3.14, where its parity-test dependency `tensordict` is excluded. The `all` extra includes AudioSeal. M\* requires `torch>=2.10,<2.13`. The ASR extra pins its PyTorch stack to 2.10.
 
+<a id="omnivoice-omnivoice"></a>
+<a id="qwen-tts-qwen3-tts"></a>
+<a id="flash-attn-lingbot-world"></a>
+<a id="flash-attn-4-waypoint-fa3-sm90-kernel"></a>
+<a id="no-matching-wheel-build-from-source"></a>
+
 ### Additional packages {#manual-installs}
 
-- <a id="omnivoice-omnivoice" href="/models/omnivoice#serve">OmniVoice</a> requires `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`.
-- <a id="qwen-tts-qwen3-tts" href="/models/qwen3-tts#serve">Qwen3-TTS</a> requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
-- <a id="flash-attn-lingbot-world" href="/models/world-models#serve">LingBot-World</a> requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
-- <a id="flash-attn-4-waypoint-fa3-sm90-kernel" href="/models/world-models#waypoint-install">Waypoint</a> requires a pinned TAEHV decoder and can use FlashAttention-4.
+- [OmniVoice](/models/omnivoice#serve) requires `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`.
+- [Qwen3-TTS](/models/qwen3-tts#serve) requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
+- [LingBot-World](/models/world-models#serve) requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
+- [Waypoint](/models/world-models#waypoint-install) requires a pinned TAEHV decoder and can use FlashAttention-4.
 
 On torch 2.10/CUDA 13, install the matching [FlashAttention wheel by direct URL](/models/world-models#lingbot-install). With `--find-links`, the resolver can prefer a CUDA 13 build on CUDA 12. An undefined-symbol import failure usually indicates a PyTorch or CUDA ABI mismatch. The 2.8.3 kernels for Blackwell do not build with nvcc 13. When compiling for Hopper, exclude those targets.
 
-<span id="no-matching-wheel-build-from-source">A FlashAttention wheel must match Python, PyTorch, CUDA, and the platform.</span> For a source build on Hopper, use the local PyTorch environment and target Hopper explicitly.
+A FlashAttention wheel must match Python, PyTorch, CUDA, and the platform. For a source build on Hopper, use the local PyTorch environment and target Hopper explicitly.
 
 ```bash
 uv pip install psutil
 FLASH_ATTN_CUDA_ARCHS=90 uv pip install flash-attn==2.8.3.post1 --no-build-isolation
 ```
+
+<a id="matching-your-cuda-toolkit"></a>
 
 ## Match the CUDA toolkit {#cuda-toolkit}
 
@@ -97,7 +114,7 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 nvcc --version
 ```
 
-`--torch-backend=auto` selects PyTorch using the driver. <span id="matching-your-cuda-toolkit">Source builds such as the MoE align kernel also check the major version of the installed toolkit.</span> If the driver supports CUDA 13 but `nvcc` reports CUDA 12.9, install into a fresh environment with an explicit backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. Set `CUDA_HOME` if you have multiple toolkits. PyPI’s torch 2.12 wheel uses CUDA 13.0. With torch 2.10, install a matching torchvision and torchaudio from the same PyTorch wheel index, then `uv pip install "torchcodec==0.10.*"` for media decoding.
+`--torch-backend=auto` selects PyTorch using the driver. Source builds such as the MoE align kernel also check the major version of the installed toolkit. If the driver supports CUDA 13 but `nvcc` reports CUDA 12.9, install into a fresh environment with an explicit backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. Set `CUDA_HOME` if you have multiple toolkits. PyPI’s torch 2.12 wheel uses CUDA 13.0. With torch 2.10, install a matching torchvision and torchaudio from the same PyTorch wheel index, then `uv pip install "torchcodec==0.10.*"` for media decoding.
 
 ## Containers {#docker}
 
@@ -128,6 +145,8 @@ cd /mstar-workspace/mstar
 mstar serve bagel --config configs/bagel_xpu_tp2.yaml
 ```
 
+<a id="verify-the-install"></a>
+
 ## Verify the install {#verify}
 
 ```bash
@@ -135,7 +154,7 @@ python -c 'import mstar_rust; print(mstar_rust.__version__)'
 python -c 'from mstar.api_server.rust_frontend import find_server_binary; print(find_server_binary())'
 ```
 
-<span id="verify-the-install">The first command prints the extension version.</span> The second prints the binary that M\* will launch. A wheel install should resolve it inside the active environment. Then [start the server and send a request](/quickstart).
+The first command prints the extension version. The second prints the binary that M\* will launch. A wheel install should resolve it inside the active environment. Then [start the server and send a request](/quickstart).
 
 ## Troubleshooting {#troubleshooting}
 

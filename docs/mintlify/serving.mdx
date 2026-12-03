@@ -5,6 +5,8 @@ description: "Choose a model configuration, place workers on GPUs, and set limit
 
 Start with a shipped configuration that fits your hardware. Each entry in the [model catalog](/models#matrix) gives the launch key, default YAML and GPU count. Use a copy of that YAML to change placement or memory limits.
 
+<a id="mstar-serve-1"></a>
+
 ## Start a server {#mstar-serve}
 
 For Qwen3-Omni’s default two-GPU configuration, run:
@@ -17,7 +19,7 @@ In another terminal, wait for `curl -fsS http://127.0.0.1:8000/health` to return
 
 To run a second deployment, give it its own GPUs and port. The launcher derives a separate socket directory from the port.
 
-<a id="mstar-serve-1" href="/reference/cli#mstar-serve">Launch from a YAML file with <code>mstar-serve</code></a>.
+[Launch from a YAML file with `mstar-serve`](/reference/cli#mstar-serve).
 
 ## Use a custom YAML {#custom-configs}
 
@@ -148,17 +150,21 @@ For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`. Mooncake does
 
 Before 0.3.12.post1, a host that could reach the TCP data port could read or write worker memory (CVE-2026-103764). Two denial-of-service issues on the handshake port remain open at the minimum version, 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761).
 
+<a id="restarts-and-the-compile-cache"></a>
+
 ## Select the HTTP frontend {#frontends}
 
 The launcher normally starts `mstar-server` after worker setup and warmup. If a source checkout reports a missing or stale binary, follow the build command in the error. The Linux wheel installs the binary into the environment’s scripts directory. `--rust-frontend-bin` selects an explicit build. `--python-frontend` selects the deprecated FastAPI frontend. [CLI options](/reference/cli#serve)
 
-<a id="restarts-and-the-compile-cache" href="/cold-start#compile-cache">Reuse compiled kernels</a>.
+[Reuse compiled kernels](/cold-start#compile-cache).
+
+<a id="serving-metrics"></a>
 
 ## Profile one request {#request-profiling}
 
 Start with `--log-stats` for a per-request timeline or `--log-stats-file stats.txt` to save it. The timeline measures wall time from input to delivery. Graph timings measure CPU work and launch time. Postprocessing may overlap the next step. For GPU waits and batch-wide costs, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). For continuous monitoring, [enable metrics](/metrics#enable).
 
-<a id="serving-metrics" href="/metrics#enable">Scrape serving metrics</a>.
+[Scrape serving metrics](/metrics#enable).
 
 For example, this excerpt from a `--log-stats` timeline shows when the first output arrived and how long streaming continued.
 

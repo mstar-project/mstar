@@ -5,6 +5,8 @@ description: "Follow a request through the frontend, conductor, workers, and eng
 
 A model declares a graph of nodes. A request takes one or more paths through that graph, called *walks*. A deployment config places the nodes on GPU ranks. BAGEL can answer a question about an image or generate an image from text using the same model and different walks.
 
+<a id="high-level-components"></a>
+
 ## Follow a request {#processes}
 
 ```mermaid
@@ -18,18 +20,22 @@ flowchart LR
   http -->|response| client
 ```
 
-1. **Receive.** <span id="high-level-components">The Rust frontend accepts HTTP and WebSocket requests.</span> A data-worker thread in the Python API server loads media and calls the model’s `process_prompt`. The API process holds the tokenizer and configuration. GPU workers load the model weights. [Frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/main.rs) · [Data worker](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/data_worker.py)
+1. **Receive.** The Rust frontend accepts HTTP and WebSocket requests. A data-worker thread in the Python API server loads media and calls the model’s `process_prompt`. The API process holds the tokenizer and configuration. GPU workers load the model weights. [Frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/main.rs) · [Data worker](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/data_worker.py)
 2. **Dispatch.** The conductor chooses a replica, admits the request for dispatch, and starts the next walk in its plan. Control messages name the inputs. The workers read the tensor bytes from their producer over SHM, TCP, or RDMA. Bulk tensors bypass the conductor. [Conductor](https://github.com/mstar-project/mstar/blob/main/mstar/conductor/conductor.py) · [Transport choices](/serving)
 3. **Execute.** Each GPU worker’s graph runtime identifies which nodes have their inputs. Its scheduler groups compatible rows. The engine executes the selected submodule and its declared resources. Nodes can pass results to another worker, loop back locally, or emit to the client. [Worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/worker.py) · [Engine](https://github.com/mstar-project/mstar/blob/main/mstar/engine/engine.py)
 4. **Return.** The data worker applies the model’s `postprocess`. The frontend sends the result as a response or a stream. The conductor advances to the next walk until the request’s partitions finish.
 
+<a id="execution-flow-simplified"></a>
+
 ## Walks and partitions {#graph-walks}
 
-<span id="execution-flow-simplified">A text decoder usually runs prefill once and decode in a loop.</span> A diffusion model knows the denoising step count at intake and can cap its loop then. Orpheus has two independent partitions. Its LLM generates tokens while the audio decoder consumes windows over a streaming edge. A chunk policy controls when a window is ready. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py) · [Orpheus walk plan](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py)
+A text decoder usually runs prefill once and decode in a loop. A diffusion model knows the denoising step count at intake and can cap its loop then. Orpheus has two independent partitions. Its LLM generates tokens while the audio decoder consumes windows over a streaming edge. A chunk policy controls when a window is ready. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py) · [Orpheus walk plan](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py)
+
+<a id="core-design-principles"></a>
 
 ## State belongs to nodes {#state}
 
-<span id="core-design-principles">An LLM can declare a paged KV array and a sampler.</span> A codec decoder may need no persistent state. The engine builds resources and binds their handles only to the nodes that requested them. Each step declares what it will read, append, update, or sample. This lets the engine check capacity before the forward and release or offload resources when needed. [State contract](/contributing/state-contract)
+An LLM can declare a paged KV array and a sampler. A codec decoder may need no persistent state. The engine builds resources and binds their handles only to the nodes that requested them. Each step declares what it will read, append, update, or sample. This lets the engine check capacity before the forward and release or offload resources when needed. [State contract](/contributing/state-contract)
 
 ## Batching and replay {#accelerator-graphs}
 

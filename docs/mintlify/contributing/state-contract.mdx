@@ -132,13 +132,17 @@ When the conductor chooses among data-parallel replicas, a resource’s `routing
 
 A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
 
+<a id="sequence-shard"></a>
+
 ## Distribute attention {#sequence-parallelism}
 
-A `SeqShard` <span id="sequence-shard">names the computations and walks</span> that can split a step over sequence ranks. Pass its handle to the free functions `scatter`, `gather` and `split_range`. Specify the global token dimension before dividing work. Every rank in the instance must use the same group, shapes, and collective order. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
+A `SeqShard` names the computations and walks that can split a step over sequence ranks. Pass its handle to the free functions `scatter`, `gather` and `split_range`. Specify the global token dimension before dividing work. Every rank in the instance must use the same group, shapes, and collective order. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
+
+<a id="ring"></a>
 
 ### Choose the exchange {#choosing-the-exchange}
 
-Choose the exchange for the model’s head geometry and layout. With KV stored by head, Ulysses uses all-to-all to redistribute tokens and heads. With KV stored by position, `auto` leaves the step copied on the ranks. Opt into `all_gather` or `ring` to split its tokens: all-gather collects Q, K, and V before attention, while <span id="ring">ring keeps K and V in place, rotates the queries and combines partial results.</span>
+Choose the exchange for the model’s head geometry and layout. With KV stored by head, Ulysses uses all-to-all to redistribute tokens and heads. With KV stored by position, `auto` leaves the step copied on the ranks. Opt into `all_gather` or `ring` to split its tokens: all-gather collects Q, K, and V before attention, while ring keeps K and V in place, rotates the queries and combines partial results.
 
 ### Context-parallel KV {#context-parallelism}
 
