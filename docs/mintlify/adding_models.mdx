@@ -53,7 +53,7 @@ Implement the four abstract model hooks. See the [model hook reference](#model-h
 
 Return resource-specific settings keyed by declaration name. Construct each sampler’s settings from the checkpoint defaults and request overrides.
 
-## Step 2a. Declare state {#step-2a-declare-your-state}
+## Declare state {#step-2a-declare-your-state}
 
 In `declare_state`, name each resource and list all the nodes that share it. Orpheus’s LLM needs a KV cache and a sampler. Its SNAC decoder needs neither. Describe each step’s reads and writes in `declare_step`, then use the bound handles in the forward. [Trace an array from declaration to forward](/contributing/state-contract#example).
 
@@ -65,57 +65,37 @@ A host-only `Value` stays on the host. A paged array uses its name for the KV po
 
 A label names a logical cache stream. A span counts positions written or read in one step. At intake, describe each label’s prompt spans, decode growth and bounds in the request state layout. The engine uses that layout to size admission and index reusable prefixes.
 
-### Cross request prefix reuse {#cross-request-prefix-reuse}
-
-For reusable KV, include the checkpoint, adapters and all media that change the prefix in its identity. Only reuse a boundary that every relevant state resource can restore.
-
-### Two samplers on one node {#two-samplers-on-one-node}
-
-Declare one named Sampler per independent draw. Give each a request config and a step under its own name, then call the corresponding handle.
-
-### Cross attention encoder decoder models {#cross-attention-encoder-decoder-models}
-
-Use separate arrays for decoder self-attention and encoder output. Write the encoder context once at prefill and declare zero growth on decode. [Whisper example](/contributing/worked-examples#worked-example-whisper).
-
-### Cacheless attention encoder towers {#cacheless-attention-encoder-towers}
-
-Declare temporary arrays with max_len=0. One segment per image or audio item keeps packed rows from attending to their neighbors.
-
-### Cross attention between spans {#cross-attention-between-spans}
-
-Declare a Block read on the key/value array with queries naming the query array. Supply aligned segment lengths for each stream. The number of queries can differ from the number of keys.
-
-### Block causal attention within spans {#block-causal-attention-within-spans}
-
-For a block-causal read, tokens within a block can attend to each other. Later blocks are masked. Count positions in tokens when declaring the segments.
-
-### Key padding within spans {#key-padding-within-spans}
-
-For a key-prefix read, declare each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment.
-
-### Block causal attention over a kv cache {#block-causal-attention-over-a-kv-cache}
-
-For persistent block-causal attention, declare the position of each block boundary with the KV span. Query rows can attend to the current block and earlier committed blocks.
-
-### Bounded sink window caches {#bounded-sink-window-caches}
-
-An unbounded stream with a fixed Window read holds a slot for its lifetime. The bounded cache retains the trailing context for the next chunk.
-
-### Rolling compacted caches {#rolling-compacted-caches}
-
-The rolling layout compacts a fixed sink plus the trailing window into contiguous storage for the model’s own attention. [Legacy layout reference](/contributing/legacy-resources).
-
 For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). For a port with block-causal masking, key padding, or a compaction step, see the [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs).
 
-### Per request lora adapters {#per-request-lora-adapters}
+<a id="cross-request-prefix-reuse"></a>
+<a id="two-samplers-on-one-node"></a>
+<a id="cross-attention-encoder-decoder-models"></a>
+<a id="cacheless-attention-encoder-towers"></a>
+<a id="cross-attention-between-spans"></a>
+<a id="block-causal-attention-within-spans"></a>
+<a id="key-padding-within-spans"></a>
+<a id="block-causal-attention-over-a-kv-cache"></a>
+<a id="bounded-sink-window-caches"></a>
+<a id="rolling-compacted-caches"></a>
+<a id="per-request-lora-adapters"></a>
+<a id="admission-capacity-a-request-holds-until-it-is-removed"></a>
 
-Return the supported node weight roots from lora_roots. The deployment allocates slots and names the adapters under resources.lora. [Adapter configuration](/models/lora#configure).
+### Common needs {#common-needs}
 
-### Admission capacity a request holds until it is removed {#admission-capacity-a-request-holds-until-it-is-removed}
-
-A lifetime resource reports demand before a request runs, reserves capacity at admission and releases it on teardown. [Admission hooks](/contributing/state-contract#admission-hooks).
-
-Use the contract reference for [multiple samplers](/contributing/state-contract#sampler), [reusable prefixes](/contributing/state-contract#prefix-cache), [LoRA weights](/contributing/state-contract#lora-pool), and [request admission](/contributing/state-contract#admission-hooks).
+| If the model needs | Declare | Reference |
+| --- | --- | --- |
+| Prefix reuse across requests | An identity that includes the checkpoint, the adapters and all media that change the prefix. Reuse only a boundary that every relevant state resource can restore. | [Reuse a prefix](/contributing/state-contract#prefix-cache) |
+| Two independent draws on one node | One named `Sampler` per draw, each with a request config and a step under its own name. Call the corresponding handle. | [Samplers](/contributing/state-contract#sampler) |
+| Decoder self-attention over a fixed encoder output | Separate arrays for the two. Write the encoder context once at prefill and declare zero growth on decode. | [Whisper example](/contributing/worked-examples#worked-example-whisper) |
+| Attention inside an encoder tower, with nothing kept | Temporary arrays with `max_len=0`. One segment per image or audio item keeps packed rows from attending to their neighbors. | [Keep attention within one step](/contributing/state-contract#ragged-attention) |
+| Queries in one span attending to another | A `Block` read on the key/value array with queries naming the query array, and aligned segment lengths for each stream. The number of queries can differ from the number of keys. | [Pick an attention read](/contributing/state-contract#attention) |
+| Block-causal attention within a span | A block-causal read, with segments counted in tokens. Tokens within a block attend to each other, and later blocks are masked. | [Pick an attention read](/contributing/state-contract#attention) |
+| Padded keys in a packed segment | A key-prefix read with each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment. | [Pick an attention read](/contributing/state-contract#attention) |
+| Block-causal attention over a KV cache | The position of each block boundary with the KV span. Query rows attend to the current block and earlier committed blocks. | [Pick an attention read](/contributing/state-contract#attention) |
+| A long stream read through a fixed window | A bounded cache, which keeps the trailing context for the next chunk. An unbounded stream with a fixed `Window` read holds a slot for its lifetime. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
+| A fixed sink plus the trailing window in contiguous storage | The rolling layout, which compacts both for the model’s own attention. | [Legacy layout reference](/contributing/legacy-resources) |
+| Per-request LoRA adapters | The supported node weight roots, returned from `lora_roots`. The deployment allocates slots and names the adapters under `resources.lora`. | [LoRA weights](/contributing/state-contract#lora-pool) · [Adapter configuration](/models/lora#configure) |
+| Capacity a request holds until it is removed | A lifetime resource that reports demand before the request runs, reserves capacity at admission and releases it on teardown. | [Admission and routing](/contributing/state-contract#admission-hooks) |
 
 ## Connect the graph {#step-3-declare-the-computation-graph}
 
