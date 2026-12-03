@@ -24,10 +24,9 @@ encoder's and decoder's causal-conv caches are ``VAE_CACHES``, a sized Value:
 the engine admits a rollout by their bytes at its latent size and holds them
 from one chunk to the next.
 
-Numerics are the model's, not the engine's: ``LingBotWorldModel.get_autocast_dtype``
-is bf16, which sizes the K/V pool and the attention kernels, and no node runs
-under autocast. The DiT enters the reference's bf16 autocast itself, and the VAE
-encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
+Numerics are the model's, not the engine's: ``LingBotWorldModel.get_node_precision``
+runs no node under autocast, the DiT enters the reference's bf16 autocast itself,
+and the VAE encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
 unless ``reference_numerics``.
 """
 
@@ -208,8 +207,6 @@ class LingBotDitSubmodule(NodeSubmodule):
     """
 
     disable_torch_compile = True
-    # the DiT enters the reference's autocast contexts itself, and the VAE runs in the dtype it was cast to
-    disable_autocast = True
 
     def __init__(self, dit: LingBotCausalDiT, vae: nn.Module, config: LingBotWorldConfig,
                  encoder_vae: nn.Module | None = None, warmup_latent_sizes: list[tuple[int, int]] = ()):
@@ -224,6 +221,7 @@ class LingBotDitSubmodule(NodeSubmodule):
         if encoder_vae is not None and fast:
             wan_vae.encoder_to_channels_last(encoder_vae)
         if vae is not None and fast:
+            # as LingBotWorldModel.vae_decode_dtype, whose fp32_modules keep the choice
             self._decode_dtype = wan_vae_decode_dtype()
             if self._decode_dtype != torch.bfloat16:
                 raise RuntimeError(

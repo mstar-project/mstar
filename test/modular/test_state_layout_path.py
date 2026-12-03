@@ -43,9 +43,6 @@ class _Declaring(_Model):
     def declare_state(self):
         return [_ARRAY]
 
-    def get_autocast_dtype(self):
-        return torch.bfloat16
-
     def get_node_resources(self):
         return []
 

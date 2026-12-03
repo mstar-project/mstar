@@ -634,7 +634,9 @@ def _submodule(model, node: str):
 
     from mstar.distributed.communication import CommGroup
 
-    sub = model.get_submodule(node, device="cuda", tp_group=CommGroup.trivial(), autocast_dtype=torch.bfloat16)
+    sub = model.get_submodule(
+        node, device="cuda", tp_group=CommGroup.trivial(), precision=model.get_node_precision(node),
+    )
     return sub.to(torch.bfloat16).requires_grad_(False).eval()
 
 

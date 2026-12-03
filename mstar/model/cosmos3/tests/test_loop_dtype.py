@@ -4,8 +4,9 @@ diffusers 0.41's Cosmos3OmniPipeline keeps the denoise state of every band in
 fp32 (the noise, the latents between steps, the guidance combine and the
 scheduler step) and casts to bf16 only for the transformer input. The served
 loop does the same for image, video, sound and action requests (windowed
-rollouts keep bf16), and the DiT's forwards run with the engine's CUDA autocast
-off so the fp32 step is not cast back down. The stand-in returns fixed bf16
+rollouts keep bf16), and the DiT's forwards run with CUDA autocast off (the
+node's policy, and the forwards' own guard against an ambient autocast) so the
+fp32 step is not cast back down. The stand-in returns fixed bf16
 velocities per guidance branch, so a guidance combine or a scheduler step run
 in bf16 shows in the result.
 """
@@ -21,9 +22,11 @@ import torch
 pytest.importorskip("diffusers")
 from diffusers import UniPCMultistepScheduler  # noqa: E402
 
+from mstar.engine.precision import apply_precision  # noqa: E402
 from mstar.model.cosmos3 import constants as C  # noqa: E402
 from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer  # noqa: E402
 from mstar.model.cosmos3.config import Cosmos3Config  # noqa: E402
+from mstar.model.cosmos3.cosmos3_model import TRANSFORMER_PRECISION  # noqa: E402
 from mstar.model.cosmos3.submodules import (  # noqa: E402
     ACTION_GEN_LOOP,
     ATTN,
@@ -271,7 +274,7 @@ def test_embed_action_takes_fp32_action_latents() -> None:
     latents, cast the way the vision band is in ``_patchify_and_pack_latents``."""
     from mstar.model.cosmos3.tests.test_action import _cfg
 
-    model = Cosmos3OmniTransformer(_cfg()).eval().to(torch.bfloat16)
+    model = apply_precision(Cosmos3OmniTransformer(_cfg()).eval(), TRANSFORMER_PRECISION)
     lat = torch.randn(1, CHUNK, model.action_dim)
     args = (torch.tensor([1]), torch.full((CHUNK,), 500.0), [(CHUNK, 1, 1)], [torch.arange(CHUNK)], torch.bfloat16)
     with torch.no_grad():
@@ -313,9 +316,8 @@ def _record_autocast(seen):
 
 @pytest.mark.parametrize("walk", [C.PREFILL_WALK, C.IMAGE_GEN_WALK, C.VIDEO_SOUND_GEN_WALK, C.ACTION_GEN_WALK])
 def test_forwards_run_with_the_engine_autocast_off(walk, monkeypatch) -> None:
-    """The engine runs a node's forward under its bf16 autocast; the DiT's eager
-    and batched forwards turn it off for everything they call (on a CPU host
-    the flag is set by hand, which is what the engine's scope does on a GPU)."""
+    """Under an ambient bf16 autocast, the DiT's eager and batched forwards turn
+    it off for everything they call (on a CPU host the flag is set by hand)."""
     sub = _dit()
     seen: list[bool] = []
     for name in (
