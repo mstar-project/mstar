@@ -35,7 +35,7 @@ PORTED = (
     "mstar/model/pi05", "mstar/model/vjepa2", "mstar/model/canary", "mstar/model/components/encoder_decoder.py",
     "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
-    "mstar/model/components/fastconformer_stream.py",
+    "mstar/model/components/fastconformer_stream.py", "mstar/model/personaplex",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
@@ -141,6 +141,7 @@ ADAPTER_IMPORTERS = {
     "benchmark/command_a_plus/validate_checkpoint.py": _BY_HAND,
     "benchmark/lora/module_parity.py": _BY_HAND,
     "benchmark/ltx2_5/profile_step.py": _BY_HAND,
+    "benchmark/personaplex/resources.py": _BY_HAND,
 }
 # the source directories, apart from test/
 SOURCE_ROOTS = ("mstar", "mstar_sim", "benchmark", "examples", "scripts")
