@@ -1058,6 +1058,10 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># the tower's two ragged layouts: 32x32-patch windows, and whole frames</span>
 <span class="n">VISION_WINDOW</span> <span class="o">=</span> <span class="s2">"window"</span>
 <span class="n">VISION_FULL</span> <span class="o">=</span> <span class="s2">"full"</span>
+<span class="c1"># an array per layout, whose reads share the one resource under `VISION_ATTN`</span>
+<span class="n">VISION_WINDOW_TOKENS</span> <span class="o">=</span> <span class="s2">"vision_window_tokens"</span>
+<span class="n">VISION_FRAME_TOKENS</span> <span class="o">=</span> <span class="s2">"vision_frame_tokens"</span>
+<span class="n">VISION_FRAME_ATTN</span> <span class="o">=</span> <span class="s2">"vision_frame_attn"</span>
 
 
 <span class="c1"># a mixture-of-experts text config, which this dense port would load wrong</span>

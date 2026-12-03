@@ -1537,8 +1537,8 @@ policy runs it again, since each regroups a row’s adds across steps and would 
 tokens see. A keyed walk whose node doesn’t take <code class="docutils literal notranslate"><span class="pre">PrefixKeys.tensor</span></code>, as BAGEL’s <code class="docutils literal notranslate"><span class="pre">LLM</span></code> on
 <code class="docutils literal notranslate"><span class="pre">prefill_vit</span></code>, is checked per request instead: an ids span, or a digest span that shares its
 step, on such a walk fails the request.
-<code class="docutils literal notranslate"><span class="pre">Attend(q_heads=)</span></code> is attention with the model’s query heads, a multiple of
-the entry’s heads.</p></li>
+<code class="docutils literal notranslate"><span class="pre">Attend(q_heads=,</span> <span class="pre">scale=)</span></code> is attention with the model’s query heads, a multiple of
+the entry’s heads, at softmax scale <code class="docutils literal notranslate"><span class="pre">scale</span></code>, <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code> when None.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">Value(name,</span> <span class="pre">nodes=,</span> <span class="pre">layers=,</span> <span class="pre">entry=,</span> <span class="pre">updates=)</span></code>: a rewritable array of one entry, such
 as a recurrent state. <code class="docutils literal notranslate"><span class="pre">updates</span></code> names the kernels that read and write one of its fields
 in place: <code class="docutils literal notranslate"><span class="pre">CausalConv()</span></code> needs a field <code class="docutils literal notranslate"><span class="pre">conv</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(channels,</span> <span class="pre">kernel</span> <span class="pre">-</span> <span class="pre">1)</span></code>,
@@ -5099,8 +5099,9 @@ A tower builds on the pieces in <code class="docutils literal notranslate"><span
 <code class="docutils literal notranslate"><span class="pre">bilinear_table_taps</span></code> (the learned position table resampled onto a patch grid),
 <code class="docutils literal notranslate"><span class="pre">VisionRotaryEmbedding</span></code> (axial 2D rope; <code class="docutils literal notranslate"><span class="pre">keep_fp32</span></code> keeps its frequencies fp32
 through the node’s dtype cast) and <code class="docutils literal notranslate"><span class="pre">VisionBlock</span></code>, whose attention runs over the packed
-patches through the ragged resource under the block’s <code class="docutils literal notranslate"><span class="pre">label</span></code> (Qwen3.5’s frames;
-Muse Glimmer’s windows and frames), q, k and v as one projection a split checkpoint
+patches, adding to the block’s <code class="docutils literal notranslate"><span class="pre">array</span></code> at its <code class="docutils literal notranslate"><span class="pre">layer</span></code> and reading it there (Qwen3.5’s
+frames; Muse Glimmer’s windows and frames, two arrays on one ragged resource), q, k and v
+as one projection a split checkpoint
 loads by stacked-param rules. An encoder of another medium need only send its <code class="docutils literal notranslate"><span class="pre">MediaEncoder.output</span></code>,
 a row per pad in prompt order: Higgs-Audio’s audio tower and Qwen3-ASR’s packed AuT
 encoder are plain <code class="docutils literal notranslate"><span class="pre">NodeSubmodule</span></code> s on the audio walk. That walk is <code class="docutils literal notranslate"><span class="pre">prefill_audio</span></code>
