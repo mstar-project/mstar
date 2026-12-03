@@ -61,7 +61,7 @@ Use your own representative prompts. Pin sampling settings if you depended on th
 | `MSTAR_RUST_ZMQ`, `MSTAR_SHM_ARENA` | Remove the selectors. Rust control messages and the shared-memory arena are standard. Arena sizing variables still apply. |
 | Cosmos3 `cuda_graph`, `COSMOS3_DISABLE_CUDA_GRAPH`, `COSMOS3_DISABLE_PREFILL_CUDA_GRAPH` | Use `accelerator_graph`, `COSMOS3_DISABLE_ACCELERATOR_GRAPH`, and `COSMOS3_DISABLE_PREFILL_ACCELERATOR_GRAPH`. |
 | `MSTAR_VIT_CUDA_GRAPH`, `MSTAR_VIT_CG_BATCH_SIZES` | Use `MSTAR_VIT_ACCELERATOR_GRAPH` and `MSTAR_VIT_ACCELERATOR_GRAPH_BATCH_SIZES`. |
-| Per-model prefill bucket lists, `MSTAR_VIT_CG_TOKEN_BUCKETS`, `COSMOS3_PREFILL_CAPTURE_TOKENS` | Move the sizes to the top-level [prefill token buckets](/reference/config#prefill-token-buckets) for the node and region. |
+| Per-model prefill bucket lists, `MSTAR_VIT_CG_TOKEN_BUCKETS`, `MSTAR_VIT_ACCELERATOR_GRAPH_TOKEN_BUCKETS`, `MSTAR_QWEN35_PREFILL_TOKEN_BUCKETS`, `COSMOS3_PREFILL_CAPTURE_TOKENS` | Move the sizes to the top-level [prefill token buckets](/reference/config#prefill-token-buckets) for the node and region. |
 | `COSMOS3_VAE_DECODE_FP32`, `WAN22_VAE_DECODE_FP32` | Remove them. The VAE selects its decoding dtype. |
 | INFO-level per-request logs | Enable `MSTAR_LOG_REQUESTS=1` or DEBUG for `mstar.requests` if a dashboard consumes these lines. |
 
