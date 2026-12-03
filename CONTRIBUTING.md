@@ -188,7 +188,7 @@ and recent operations to a failure; rerun one with the node id pytest prints.
 
 ## Adding a model
 
-Start with the [Adding a New Model](https://mstar-project.github.io/mstar/adding_models.html)
+Start with the [Adding a New Model](https://docs.m-star.org/adding_models)
 guide — it walks through the component graph, Walks, and the submodule pattern.
 
 By contributing, you agree that your contributions are licensed under the repository's

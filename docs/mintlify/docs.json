@@ -1,18 +1,18 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "M*",
+  "name": "M-star",
   "description": "A disaggregated, any-to-any multimodal inference engine.",
   "colors": {
-    "primary": "#7B61FF",
-    "light": "#A78BFA",
-    "dark": "#7B61FF"
+    "primary": "#12284C",
+    "light": "#A9BCE0",
+    "dark": "#12284C"
   },
   "logo": {
     "light": "/images/mstar-logo.svg",
-    "dark": "/images/mstar-logo.svg"
+    "dark": "/images/mstar-logo-dark.svg"
   },
-  "favicon": "/images/mstar-logo.svg",
+  "favicon": "/images/favicon.svg",
   "navigation": {
     "groups": [
       {
@@ -35,12 +35,14 @@
   },
   "navbar": {
     "links": [
-      { "label": "GitHub", "href": "https://github.com/mstar-project/mstar" }
+      { "label": "GitHub", "href": "https://github.com/mstar-project/mstar" },
+      { "label": "Discord", "href": "https://discord.gg/9J2NgcHGPq" }
     ]
   },
   "footer": {
     "socials": {
-      "github": "https://github.com/mstar-project/mstar"
+      "github": "https://github.com/mstar-project/mstar",
+      "discord": "https://discord.gg/9J2NgcHGPq"
     }
   }
 }
