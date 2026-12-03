@@ -170,7 +170,7 @@ fn a_qwen3_tts_voice_clone_saves_its_clip_for_the_loader_to_check() {
     for (body, want) in [
         (r#"{"input":"x","ref_audio":"/etc/passwd!"}"#, (400, crate::media::BARE_REF_AUDIO_REFUSAL.to_string())),
         (r#"{"input":"x","ref_audio":7}"#, (400, "ref_audio must be a data URL or base64 string, got int".into())),
-        (r#"{"input":"x","ref_audio":"http://h/a.wav"}"#, (400, "Remote media fetch is disabled on this server".into())),
+        (r#"{"input":"x","ref_audio":"http://h/a.wav"}"#, (400, crate::media::REMOTE_MEDIA_DISABLED.into())),
     ] {
         assert_eq!(clone(body).unwrap_err(), want, "{body}");
     }

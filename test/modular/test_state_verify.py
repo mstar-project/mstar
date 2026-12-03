@@ -29,6 +29,7 @@ from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
 from mstar.engine.resources import Residency, Segment, StepContext
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
@@ -775,7 +776,9 @@ def _value_handle(span=2):
     arrays = [_array(span=1), _value({"a": _Recurrence()}, span)]
     (config,) = (spec.config for spec in build_specs(arrays) if spec.resource_key == "v")
     run = object()
-    resources = {"v": RecurrentStatePool(torch.device("cpu"), config, kv_dtype=torch.float32), "a": run}
+    resources = {"v": RecurrentStatePool(
+        torch.device("cpu"), config, info=EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32),
+    ), "a": run}
     return build_handle(arrays[1], resources, _resolve(arrays, StateSetup())), run
 
 

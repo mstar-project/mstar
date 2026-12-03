@@ -69,7 +69,7 @@ def bind(model: LingBotWorldModel, sub, overrides: dict) -> tuple[StepRunner, St
     transfer = TransferEngineInfo("local", "local", LocalTransferEngine("local"))
     resources = {
         key: build_resource(spec, EngineResourceInfo(
-            device=DEVICE, transfer_engine_info=transfer, kv_dtype=torch.bfloat16, needs_remote_transfer=False,
+            device=DEVICE, transfer_engine_info=transfer, compute_dtype=torch.bfloat16, needs_remote_transfer=False,
             nodes=frozenset(spec.nodes), dependencies={dep: specs[dep] for dep in spec.depends_on()},
         ))
         for key, spec in specs.items()

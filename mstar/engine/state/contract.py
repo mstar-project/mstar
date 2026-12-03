@@ -84,22 +84,22 @@ class Entry:
         object.__setattr__(self, "host", FrozenMap(self.host))
 
 
-def KVEntry(*, heads: int, head_dim: int) -> Entry:
+def KVEntry(*, heads: int, head_dim: int, dtype: torch.dtype | None = None) -> Entry:
     """One token's keys and values, each of shape (``heads``, ``head_dim``) and sharded on its heads."""
-    t = TensorType((heads, head_dim), dtype=None, shard=0)
+    t = TensorType((heads, head_dim), dtype=dtype, shard=0)
     return Entry({"k": t, "v": t})
 
 
-def LatentEntry(*, rank: int, rope_dim: int) -> Entry:
+def LatentEntry(*, rank: int, rope_dim: int, dtype: torch.dtype | None = None) -> Entry:
     """One token's MLA latent: ``ckv`` of ``rank`` entries and, with ``rope_dim`` above 0, the decoupled RoPE key
-    ``kpe``. Every query head reads both, so neither is sharded."""
+    ``kpe``, both in ``dtype``. Every query head reads both, so neither is sharded."""
     if not _is_positive(rank):
         raise ValueError(f"LatentEntry.rank must be a positive int, got {rank!r}")
     if not (type(rope_dim) is int and rope_dim >= 0):
         raise ValueError(f"LatentEntry.rope_dim must be an int >= 0, got {rope_dim!r}")
-    tensors = {"ckv": TensorType((rank,), dtype=None)}
+    tensors = {"ckv": TensorType((rank,), dtype=dtype)}
     if rope_dim:
-        tensors["kpe"] = TensorType((rope_dim,), dtype=None)
+        tensors["kpe"] = TensorType((rope_dim,), dtype=dtype)
     return Entry(tensors)
 
 
@@ -225,10 +225,14 @@ class Op:
 class Attend(Op):
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
+    _: KW_ONLY
+    scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
+        if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
+            raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")

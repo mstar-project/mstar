@@ -16,15 +16,16 @@ name: Publish to PyPI
 # mstar-ai ships an sdist, a pure-Python wheel, and Linux wheels per CPython
 # version and architecture that also carry the mstar_rust extension (setup.py
 # compiles rust/ only under cibuildwheel). pip prefers the Linux wheel where
-# one matches and falls back to the pure one elsewhere, which then runs on the
-# Python transport and graph runtime. The Linux wheels publish in their own
-# job, so a failure in `wheels` holds back only them.
+# one matches and falls back to the pure one elsewhere, which can import mstar
+# but cannot serve until the extension is built. So nothing publishes until
+# every Linux wheel has built and passed its checks: a release of only the
+# sdist and the pure wheel would upgrade a Linux install to one that can't serve.
 
 on:
   release:
     types: [published]
   # Build and check the Linux wheels without publishing: by hand, or on a PR
-  # that touches what goes into them. Only a release runs the pypi jobs.
+  # that touches what goes into them. Only a release runs the pypi job.
   workflow_dispatch:
   pull_request:
     paths:
@@ -36,7 +37,7 @@ on:
       - MANIFEST.in
       - .github/workflows/release.yml
 
-# Read-only by default: PR runs build PR code. The publish jobs add id-token.
+# Read-only by default: PR runs build PR code. The publish job adds id-token.
 permissions:
   contents: read
 
@@ -151,6 +152,8 @@ jobs:
           path: wheelhouse/*.whl
 
   pypi:
+    # Every Linux wheel first (see the top of this file).
+    needs: wheels
     if: github.event_name == 'release'
     runs-on: ubuntu-latest
     environment: pypi
@@ -180,6 +183,23 @@ jobs:
           for alias in packaging/aliases/*/; do
             python -m build --outdir "dist-$(basename "$alias")" "$alias"
           done
+      # In this job, under the one approval of the pypi environment, and before
+      # the sdist and the pure wheel, so a Linux install never meets a release
+      # whose only wheel can't serve. Each architecture's artifact by name, so a
+      # missing one fails the job before anything is uploaded.
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-ubuntu-latest
+          path: dist-linux
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-ubuntu-24.04-arm
+          path: dist-linux
+      - name: Publish the mstar-ai Linux wheels
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-linux
+          skip-existing: true
       - name: Publish mstar-ai
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
@@ -193,24 +213,4 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           packages-dir: dist-mstar-serve
-          skip-existing: true
-
-  # After pypi, which checked the tag, so these upload only for a release whose
-  # sdist and pure wheel went up.
-  pypi-wheels:
-    needs: [wheels, pypi]
-    if: github.event_name == 'release'
-    runs-on: ubuntu-latest
-    environment: pypi
-    permissions:
-      id-token: write
-    steps:
-      - uses: actions/download-artifact@v4
-        with:
-          pattern: wheels-*
-          path: dist
-          merge-multiple: true
-      - name: Publish the mstar-ai Linux wheels
-        uses: pypa/gh-action-pypi-publish@release/v1
-        with:
           skip-existing: true

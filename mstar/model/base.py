@@ -25,6 +25,7 @@ from mstar.distributed.base import (
     mesh_groups,
     node_group_axis_sizes,
 )
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import NodeResourceSpec, ResourceReqConfig
 from mstar.engine.resources.kv.config import RetentionPolicy, Span, SpanKind
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
@@ -625,17 +626,6 @@ def built_resources(specs: list[NodeResourceSpec]) -> list[NodeResourceSpec]:
         instances = (spec.for_node(node) for node in sorted(spec.nodes))
         built.extend(instance for instance in instances if instance is not None)
     return built
-
-
-def parse_autocast_dtype(value) -> torch.dtype | None:
-    """The serving YAML's ``autocast_dtype``, spelled as a string (``float16``). ``null``
-    stays None, as the serving config passed it before dtypes were parsed."""
-    if value is None or isinstance(value, torch.dtype):
-        return value
-    dtype = getattr(torch, str(value).removeprefix("torch."), None)
-    if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"autocast_dtype {value!r} is not a torch dtype (e.g. bfloat16, float16)")
-    return dtype
 
 
 def deployment_setup(model: "Model", model_config: dict) -> "StateSetup":
@@ -1285,7 +1275,7 @@ class Model(ABC):
     @abstractmethod
     def get_submodule(
         self, node_name: str, device="cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         moe_parallel: "MoeParallelConfig | None" = None, cfg_group=None,
     ) -> torch.nn.Module | None:
         """Return the nn.Module for this node, or None for dummy mode.
@@ -1306,17 +1296,13 @@ class Model(ABC):
         node's routed experts. Passed only for a node in ``ep_enabled_nodes``
         whose group sets one; build MoE layers with ``instantiate_moe_block``.
 
-        ``autocast_dtype`` is the dtype this node's params should be
-        allocated in. Models that build on the meta device must cast the
-        meta module to this dtype *before* ``to_empty(device)`` so storage
-        is allocated directly in the target dtype — casting after
-        ``to_empty`` first materialises every param in the meta default
-        (float32), doubling the load-time VRAM peak. It is always the
-        model-wide dtype (``get_autocast_dtype``, or YAML ``autocast_dtype``):
-        the submodule does not exist yet, so a node with ``disable_autocast``
-        gets it too. The engine manager's cast afterwards keeps such a node in
-        whatever dtype it was built in, and moves a node with its own
-        ``get_autocast_dtype`` to that dtype.
+        ``precision`` is the node's policy as the deployment resolved it
+        (``get_node_precision`` with ``nodes.<name>.precision`` over it).
+        Allocate each param in its final dtype before the checkpoint loads into
+        it, usually by building on the meta device and calling
+        `materialize(module, precision, device)` in place of ``to_empty``. The
+        engine manager then applies the policy to the returned module
+        (`apply_loaded_precision`).
         """
         pass
 
@@ -1349,11 +1335,17 @@ class Model(ABC):
         """
         return None
 
-    def get_autocast_dtype(self):
-        """The model-wide dtype nodes are cast to and autocast in. ``None``
-        runs every node without autocast, in the dtype it was built in; YAML
-        ``autocast_dtype`` may then only be ``null``."""
-        return torch.bfloat16
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """``node_name``'s precision policy: its param dtype, the modules kept
+        fp32, and whether its forward runs under autocast. Known before the
+        submodule exists, so ``get_submodule`` can build in it. A deployment may
+        tighten it under ``nodes.<name>.precision``.
+
+        Default: bf16 params, no autocast. Override it per node; a node that
+        needs fp32 somewhere says so in ``fp32_modules`` or in its own code.
+        """
+        del node_name
+        return NodePrecision(torch.bfloat16)
 
     def get_output_sample_rate(self, modality: str = "audio") -> int:
         """Sample rate (Hz) of audio output produced by ``postprocess``.

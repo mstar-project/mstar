@@ -91,7 +91,7 @@ def build_resources(config: WaypointConfig, dtype: torch.dtype = torch.float32) 
     resources = {}
     for spec in specs:
         info = EngineResourceInfo(
-            device=torch.device("cpu"), kv_dtype=dtype,
+            device=torch.device("cpu"), compute_dtype=dtype,
             dependencies={key: by_key[key] for key in spec.depends_on()},
         )
         builder = RecordingRingKV if isinstance(spec, KVSpec) else spec.resource_class

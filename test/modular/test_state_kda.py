@@ -12,6 +12,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep, LinearAttnVariant
 from mstar.engine.resources.linear_attn.kda import KDAManager, KDAParams
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStep
@@ -76,7 +77,7 @@ def _kda_value(op: KimiDelta | None = None, entry: Entry | None = None, span: in
 def _handle(array: Array, kda) -> tuple:
     specs = build_specs([_kv(), array], kernel_settings={"kda_state": {"max_slots": 4}})
     (config,) = (spec.config for spec in specs if spec.resource_key == "kda_state")
-    pool = RecurrentStatePool(CPU, config, kv_dtype=torch.float32)
+    pool = RecurrentStatePool(CPU, config, info=EngineResourceInfo(device=CPU, compute_dtype=torch.float32))
     return build_handle(array, {"kda_state": pool, "kda": kda}, _resolve([_kv(), array], StateSetup())), pool
 
 

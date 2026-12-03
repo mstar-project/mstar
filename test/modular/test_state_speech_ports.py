@@ -182,7 +182,7 @@ def _voxcpm2_reference(model) -> list:
     def kv(stack) -> PagedKVConfig:
         config = PagedKVConfig(
             num_layers=stack.num_hidden_layers, num_kv_heads=stack.num_key_value_heads, head_dim=stack.head_dim,
-            num_qo_heads=stack.num_attention_heads, max_seq_len=model.config.max_length,
+            num_qo_heads=stack.num_attention_heads, max_seq_len=model.config.max_length, dtype=torch.bfloat16,
         )
         config.max_num_pages = 1 + model.DEFAULT_MAX_CONCURRENT * -(-config.max_seq_len // config.tokens_per_page)
         return config
@@ -191,7 +191,8 @@ def _voxcpm2_reference(model) -> list:
     return [
         KVSpec(resource_key=BASE_KV, nodes=nodes, config=kv(model.config.lm)),
         AttentionSpec(resource_key=BASE_ATTN, nodes=nodes, config=AttentionConfig(kv_cache=BASE_KV)),
-        PositionSpec(resource_key=BASE_POS, nodes=nodes, config=PositionConfig(kv_cache=BASE_KV)),
+        # positions only: the layers apply LongRoPE from the model's own table
+        PositionSpec(resource_key=BASE_POS, nodes=nodes, config=PositionConfig(kv_cache=BASE_KV, rotates=False)),
         KVSpec(resource_key=RES_KV, nodes=nodes, config=kv(model.config.residual)),
         AttentionSpec(resource_key=RES_ATTN, nodes=nodes, config=AttentionConfig(kv_cache=RES_KV)),
     ]
