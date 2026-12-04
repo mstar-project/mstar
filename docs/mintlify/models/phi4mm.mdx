@@ -6,10 +6,25 @@ description: "Transcribe and summarize a recording or ask a question about a pic
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/phi4mm" />
 
 Phi-4-multimodal-instruct reads text, audio or still images and returns text. Use it when the question needs both recognition and an answer, such as a summary of a recording.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }, { name: "prefill_vision_audio" }] },
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }, { name: "prefill_vision_audio" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "prefill_audio" }, { name: "prefill_vision_audio" },
+        { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[
+    { from: "vision_encoder", to: "LLM" },
+    { from: "audio_encoder", to: "LLM" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

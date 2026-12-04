@@ -5,10 +5,20 @@ description: "Prepare local BF16 weights and send an image question to a four- o
 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/command-a-plus" />
 
 Command A+ serves the Cohere BF16 mixture-of-experts checkpoint over the native API. Text and still images can share a request.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_image" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "prefill_image" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
 
 ## Install and start {#serve}
 

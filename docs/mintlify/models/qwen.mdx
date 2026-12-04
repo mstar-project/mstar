@@ -6,12 +6,22 @@ description: "Serve a dense Qwen3.5 or Qwen3.8 checkpoint and ask it about an im
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/qwen" />
 
 The dense Qwen3.5 and Qwen3.8 checkpoints answer in text from text, images or video. A vision encoder turns images and video frames into tokens for the language model. The language model mixes DeltaNet layers, which keep a fixed-size state per request (`gdn_state`), with full-attention layers, which keep KV pages (`kv_cache`).
 
 For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints shard over four GPUs.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
 
 ## Deploy {#serve}
 
