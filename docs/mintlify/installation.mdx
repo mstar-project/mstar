@@ -71,8 +71,8 @@ Four models need a package that their extra can't pull in. Install it after the 
 
 - [OmniVoice](/models/omnivoice#serve): `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`
 - [Qwen3-TTS](/models/qwen3-tts#serve): `uv pip install --no-deps "qwen-tts==0.1.1"`
-- [LingBot-World](/models/world-models#lingbot-install): FlashAttention, for `reference_numerics: true`
-- [Waypoint](/models/world-models#waypoint-install): a pinned TAEHV decoder, and FlashAttention-4 if you want it
+- [LingBot-World](/models/lingbot-world#lingbot-install): FlashAttention, for `reference_numerics: true`
+- [Waypoint](/models/waypoint#waypoint-install): a pinned TAEHV decoder, and FlashAttention-4 if you want it
 
 BAGEL's vision encoder uses FlashAttention when it's installed and PyTorch's SDPA when it isn't. If FlashAttention won't install or import, see [FlashAttention](#flash-attention) below.
 
@@ -185,7 +185,7 @@ The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driv
 
 <a id="flash-attention"></a>
 <Accordion title="FlashAttention won't install or import">
-A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/world-models#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
+A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/lingbot-world#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
 
 To build it from source on Hopper, build against your local PyTorch and for Hopper only, since the Blackwell kernels in 2.8.3 don't build with nvcc 13:
 

@@ -240,7 +240,7 @@ export const modelCards = [
   {
     name: "V-JEPA 2",
     vendor: "Meta",
-    href: "/models/world-models#run-vjepa2",
+    href: "/models/vjepa2#run-vjepa2",
     blurb: "Video embeddings, with an action-conditioned variant.",
     inputs: ["video", "action"],
     outputs: ["embedding"],
@@ -248,7 +248,7 @@ export const modelCards = [
   {
     name: "Waypoint",
     vendor: "Overworld",
-    href: "/models/world-models#run-waypoint",
+    href: "/models/waypoint#run-waypoint",
     blurb: "Video frames from an image and the actions that follow.",
     inputs: ["image", "action"],
     outputs: ["video"],
@@ -256,7 +256,7 @@ export const modelCards = [
   {
     name: "LingBot-World",
     vendor: "Robbyant",
-    href: "/models/world-models#run-lingbot-world-1-3b",
+    href: "/models/lingbot-world#run-lingbot-world-1-3b",
     blurb: "Video frames from text, an image and camera poses.",
     inputs: ["text", "image", "camera"],
     outputs: ["video"],

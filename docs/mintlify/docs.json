@@ -102,7 +102,9 @@
             "group": "World models",
             "pages": [
               "models/cosmos3",
-              "models/world-models"
+              "models/waypoint",
+              "models/lingbot-world",
+              "models/vjepa2"
             ]
           },
           {
@@ -159,5 +161,11 @@
       "github": "https://github.com/mstar-project/mstar",
       "discord": "https://discord.gg/9J2NgcHGPq"
     }
-  }
+  },
+  "redirects": [
+    {
+      "source": "/models/world-models",
+      "destination": "/models#world-models"
+    }
+  ]
 }

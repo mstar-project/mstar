@@ -1,0 +1,106 @@
+---
+title: "LingBot-World"
+description: "Roll out video frames from a scene description, a first image and a camera trajectory."
+---
+
+LingBot-World generates video frames that follow a camera path through a scene. You give it a description, a first image and the camera poses. It uses the native M\* API and has a one-GPU default.
+
+## Install and start {#serve}
+
+### `lingbot_world_1_3b` {#run-lingbot-world-1-3b}
+
+**Text, image, camera poses → video frames** · one GPU with the default `lingbot_world_1_3b.yaml` · [weights](https://huggingface.co/robbyant/lingbot-world-v2-1.3b-causal-fast) under CC-BY-NC-SA-4.0
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[lingbot_world]"
+mstar serve lingbot_world_1_3b
+```
+
+Then [send a request](#lingbot-frames).
+
+### Install flash-attn {#lingbot-install}
+
+flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No extra installs it. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
+
+```bash
+python -c "import torch; print(torch.__version__, torch.version.cuda)"
+uv pip install \
+  "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
+```
+
+On any other torch or CUDA build, build it against the installed torch, limited to your GPU's compute capability (`90` for H100):
+
+```bash
+uv pip install psutil
+FLASH_ATTN_CUDA_ARCHS="90" uv pip install flash-attn==2.8.3.post1 --no-build-isolation
+python -c "import flash_attn; print(flash_attn.__version__)"
+```
+
+## Send a request {#request}
+
+Once `/health` returns 200, run either example from a second terminal.
+
+### Roll out a camera trajectory {#lingbot-frames}
+
+Use `scene.png` as the first frame. This stationary-camera example repeats the identity camera-to-world transform for 13 frames. Supply at least 13 OpenCV camera-to-world poses as 4×4 or 3×4 matrices, and intrinsics `[fx, fy, cx, cy]` at 832×480. The server caps `model_kwargs` at 1 MiB. curl saves the per-chunk NDJSON.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient, VideoFrameChunk
+
+client = MStarClient("http://localhost:8000")
+pose = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+frames = client.generate(
+    text='A quiet street in daylight.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('video_frame',),
+    stream=True,
+    camera_poses=[pose] * 13,
+    intrinsics=[500, 500, 416, 240],
+    num_frames=13,
+)
+with open("frames.rgb", "wb") as file:
+    for frame in frames:
+        if isinstance(frame, VideoFrameChunk):
+            file.write(frame.data)
+```
+
+**curl**
+
+```bash
+python3 - <<'PY'
+import json
+pose = [[1, 0, 0, 0], [0, 1, 0, 0], [0, 0, 1, 0], [0, 0, 0, 1]]
+with open("settings.json", "w") as file:
+    json.dump({'camera_poses': [pose] * 13, 'intrinsics': [500, 500, 416, 240], 'num_frames': 13}, file)
+PY
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=A quiet street in daylight.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=video_frame \
+  --form-string streaming=true \
+  -F 'model_kwargs=<settings.json' > frames.ndjson
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | When to use |
+|---|---|---|
+| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile. |
+| `lingbot_world_1_3b_fast.yaml` | 1 | Autotuned DiT kernels. A seed's rollout differs between server processes. |
+
+To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+
+## Settings and defaults {#options}
+
+| Key | Knob | Effect |
+|---|---|---|
+| `lingbot_world_1_3b` | `reference_numerics` | `true` runs the reference's numerics (needs flash-attn). |
+
+## Limits {#limits}
+
+- LingBot-World runs one rollout at a time and refuses any other `max_concurrent_requests`.
+- The OpenAI generation routes return 404. Per-request LoRA is not served.
