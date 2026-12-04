@@ -57,8 +57,6 @@ python -c "import flash_attn; print(flash_attn.__version__)"
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Roll out a camera trajectory {#lingbot-frames}
 
 Use `scene.png` as the first frame. This stationary-camera example repeats the identity camera-to-world transform for 13 frames. Supply at least 13 OpenCV camera-to-world poses as 4×4 or 3×4 matrices, and intrinsics `[fx, fy, cx, cy]` at 832×480. The server caps `model_kwargs` at 1 MiB. curl saves the per-chunk NDJSON.

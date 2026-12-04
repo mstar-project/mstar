@@ -41,8 +41,6 @@ The default loads v2 weights from Meta’s CDN. All four keys use one GPU. Start
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Transcribe without a language code {#transcribe}
 
 Provide a recording as `speech.wav`. These CTC checkpoints do not need a language hint. The SDK example sends the clip as one `/generate` request without windowing, so a clip over 40 seconds is refused. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.

@@ -51,8 +51,6 @@ Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Listen to a recorded turn {#recorded-turn}
 
 Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](/clients#realtime-conversation). The SDK writes a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 22.05 kHz.

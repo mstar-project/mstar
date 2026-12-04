@@ -43,8 +43,6 @@ The DROID config also serves the [openpi policy protocol](/reference/websocket#o
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Get a pi0.5 action chunk {#pi05-action}
 
 Use the base policy with a camera view in `scene.png` and the robot state. `pi05.yaml` sets no `norm_stats`, so send the state already normalized to \[-1, 1\], and the actions come back normalized too. The base policy returns a 50×32 float32 action chunk.

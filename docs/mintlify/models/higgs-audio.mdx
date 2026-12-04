@@ -35,8 +35,6 @@ The audio encoder and language model share one GPU. Offline deployments need bot
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Transcribe a recording {#transcribe}
 
 Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, and the model can drop or repeat text on long audio. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.

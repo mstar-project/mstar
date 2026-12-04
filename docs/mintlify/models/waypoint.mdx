@@ -57,8 +57,6 @@ Its kernels compile on first use, which slows the first startup. `MSTAR_FLEX_BAC
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Stream Waypoint frames {#waypoint-frames}
 
 Supply a 16:9 seed image as `scene.png` and 1 to 512 controller actions. Each action returns one chunk of four RGB24 frames. The SDK writes the frames to disk. curl saves NDJSON with the frame dimensions. To append actions during a rollout, open `/generate/ws` with a `request_id` and `"end_input": false`, then send `{"request_id": ..., "append": {"model_kwargs": {"actions": [...]}}}`.

@@ -68,8 +68,6 @@ For `qwen3_asr_realtime`, you can also [connect a live caption client](/asr#real
 
 ## Send a request {#request}
 
-Once `/health` returns 200, run either example from a second terminal.
-
 ### Transcribe a recording {#transcribe}
 
 Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, so Whisper hears only its first 30 seconds. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
