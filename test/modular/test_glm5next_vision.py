@@ -571,7 +571,6 @@ def _build_engine(k: int = 0, std: float = 0.02):
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost"),
         ),
-        kv_cache_type=torch.float32,
     )
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
