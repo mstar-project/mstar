@@ -6,12 +6,27 @@ description: "Synthesize 44.1 kHz speech with a reference voice and inline proso
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/fish-s2-pro" />
 
 Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to clone the voice, or send text alone to generate speech without a reference. For prosody, put tags in square brackets inline, such as `[laugh]`. They reach the model with the text.
 
 S2-Pro has two autoregressive (AR) models. The Slow AR writes one token per codec frame, and the Fast AR fills in the frame's other nine codebooks. A DAC codec decodes the frames to audio, and the RefEncoder encodes a reference clip.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "RefEncoder", role: "enc", walks: [{ name: "ar_prefill_clone" }] },
+    { name: "AR", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "ar_prefill" }, { name: "ar_prefill_clone" }, { name: "ar_decode", loop: "once per frame" }] },
+    { name: "Codec", role: "dec", keeps: ["sliding-window KV", "convolution tails"],
+      walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "RefEncoder", to: "AR" },
+    { from: "AR", to: "Codec", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

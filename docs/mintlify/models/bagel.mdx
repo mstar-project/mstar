@@ -6,10 +6,29 @@ description: "Ask about an image, generate one from a prompt, or edit an existin
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/bagel" />
 
 BAGEL can answer questions about an image, generate an image from text, or edit an existing image. All three tasks use the same checkpoint.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vit_encoder", role: "enc", walks: [{ name: "prefill_vit" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_vae" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vit" }, { name: "prefill_vae" },
+        { name: "decode", loop: "once per token", out: "text" }, { name: "image_gen", loop: "once per step" },
+        { text: "3 more for guidance" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { text: "1 more for guidance" }] },
+  ]}
+  edges={[
+    { from: "vit_encoder", to: "LLM" },
+    { from: "vae_encoder", to: "LLM" },
+    { from: "LLM", to: "vae_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

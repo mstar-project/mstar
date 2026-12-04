@@ -6,12 +6,27 @@ description: "Choose the English, multilingual or Turbo checkpoint and clone a s
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/chatterbox" />
 
 Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Choose `chatterbox` for the English model, `chatterbox_multilingual` for a target language or `chatterbox_turbo` for the Turbo checkpoint.
 
 Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a second, and S3Gen turns them into audio with flow matching and a HiFT vocoder.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "voice_encoder", role: "enc", walks: [{ name: "prefill_voice" }] },
+    { name: "T3", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "prefill_voice" }, { name: "decode", loop: "once per token" }] },
+    { name: "s3gen", role: "dec", keeps: ["vocoder tail", "reference features"],
+      walks: [{ name: "s3gen_chunk", note: "once per chunk", out: "audio" }, { name: "s3gen_chunk_voice", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "voice_encoder", to: "T3" },
+    { from: "T3", to: "s3gen", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

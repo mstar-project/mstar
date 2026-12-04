@@ -6,12 +6,19 @@ description: "Install the spaCy tagger for English, choose a voice and save a WA
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/kokoro" />
 
 Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
 
 The `misaki` G2P (grapheme-to-phoneme) package turns text into phonemes. One GPU model then predicts their timing and pitch, and its vocoder renders the audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "kokoro", role: "dec", walks: [{ name: "synth", loop: "once per chunk", out: "audio" }] },
+  ]}
+/>
 
 ## Deploy {#serve}
 

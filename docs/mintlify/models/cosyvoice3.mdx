@@ -6,12 +6,30 @@ description: "Clone a speaker from a clip and transcript or serve a directory of
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/cosyvoice3" />
 
 CosyVoice3 needs either a reference clip or a voice preset supplied by the deployment. Use a transcript of the clip for zero-shot prompting.
 
 CosyVoice3 has three stages. A language model (LM) writes speech tokens at 25 a second, a flow-matching model turns them into mel frames, and a HiFT vocoder turns those into audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "speaker_encoder", role: "enc", walks: [{ name: "prefill_voice" }] },
+    { name: "llm", role: "llm", keeps: ["KV pages"],
+      walks: [{ name: "prefill" }, { name: "prefill_voice" }, { name: "decode", loop: "once per token" }] },
+    { name: "flow", role: "dec", keeps: ["KV pages", "convolution tails"],
+      walks: [{ name: "token2wav", note: "once per hop" }] },
+    { name: "hift", role: "dec", keeps: ["mel tail", "phase carry"],
+      walks: [{ name: "token2wav", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "speaker_encoder", to: "llm" },
+    { from: "llm", to: "flow", kind: "stream" },
+    { from: "flow", to: "hift" },
+  ]}
+/>
 
 ## Deploy {#serve}
 
