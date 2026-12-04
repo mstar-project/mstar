@@ -975,6 +975,19 @@ class KVSpec(NodeResourceSpec):
         return derive_kv_groups(self.resource_key, self.config, specs)
 
 
+def quantized_pools(specs: Iterable[NodeResourceSpec]) -> list[KVSpec]:
+    """The paged KV pools in ``specs`` that the deployment quantized (``PagedKVConfig.quant``)."""
+    return [
+        spec for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig) and spec.config.quant is not None
+    ]
+
+
+def quant_digests(specs: Iterable[NodeResourceSpec]) -> dict[str, str]:
+    """Each quantized pool's `KVQuant.digest` in ``specs``, as hex, by resource key."""
+    return {pool.resource_key: pool.config.quant.digest.hex() for pool in quantized_pools(specs)}
+
+
 @dataclass(frozen=True)
 class RetentionPolicy:
     """FIFO retention for a stream that keeps committing (windowed / rolling

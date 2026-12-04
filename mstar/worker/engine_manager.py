@@ -19,7 +19,7 @@ from mstar.engine.precision import (
 )
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
-from mstar.engine.state.analysis import declaration_digests, digest_mismatch
+from mstar.engine.state.analysis import declaration_digests, digest_mismatch, quant_mismatch
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -438,6 +438,7 @@ class EngineManager:
         enable_prof: bool=False,
         device_capability: DeviceCapability | None = None,
         conductor_digests: Mapping[str, str] | None = None,
+        conductor_quant_digests: Mapping[str, str] | None = None,
     ) -> "EngineManager":
         """Build the engine and load this worker's nodes into it.
 
@@ -446,7 +447,7 @@ class EngineManager:
         shape rides on those, so there is no separate cache config. The conductor's
         ``validate_deployment`` has already checked the specs and overrides.
         ``conductor_digests`` are the conductor's `declaration_digests`, which this
-        worker's must equal.
+        worker's must equal, and ``conductor_quant_digests`` its `quant_digests`.
         """
         if conductor_digests is not None:
             mismatch = digest_mismatch(
@@ -470,6 +471,12 @@ class EngineManager:
         walk_ladders, region_ladders = _split_token_ladders(ladders, model)
         setup = deployment_setup(model, model_config)
         specs = serving_resources(model, model_config, setup)
+        if conductor_quant_digests is not None:
+            mismatch = quant_mismatch(
+                specs, conductor_quant_digests, here=f"worker {transfer_engine_info.my_entity_id}", there="conductor",
+            )
+            if mismatch is not None:
+                raise RuntimeError(mismatch)
 
         # every placed node's policy, this worker's or not (see deployment_precisions)
         policies = deployment_precisions(model, model_config, node_names)

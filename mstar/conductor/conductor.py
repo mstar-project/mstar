@@ -42,6 +42,7 @@ from mstar.engine.resources.kv.config import (
     KVSpec,
     PagedKVConfig,
     mark_unpausable,
+    quant_digests,
     refuse_undeclared_labels,
     without_layouts,
 )
@@ -303,6 +304,7 @@ def _worker_process_target(
     local_worker_devices: list[str] | None = None,
     all_worker_graph_ids_to_instances: dict[int, list[list[str]]] | None = None,
     declaration_digests: dict[str, str] | None = None,
+    quant_digests: dict[str, str] | None = None,
 ):
     """Top-level target for spawned worker processes. Must be module-level for
     picklability. ``status_interval_s`` turns on the worker's metrics;
@@ -363,6 +365,7 @@ def _worker_process_target(
             status_interval_s=status_interval_s,
             local_worker_devices=local_worker_devices,
             declaration_digests=declaration_digests,
+            quant_digests=quant_digests,
         )
     except SystemExit:
         raise  # the graceful exit above (SIGTERM, or the watchdog), not a failure
@@ -551,8 +554,10 @@ class Conductor:
         # before any worker exists; raises listing every problem found.
         deployment = validate_deployment(model, self.model_config, model_config_file)
         # Computed after the placement is read, since a declaration may read it. Each worker and the API server
-        # compare their own digests against these.
+        # compare their own digests against these, and each worker also compares the digests of its quantized
+        # pools' scales.
         self._declaration_digests = declaration_digests(self._declarations(), model.kernel_settings())
+        self._quant_digests = quant_digests(self._node_resources())
         self.device_type = accelerator_type()
         self.enable_nvtx = nvtx_enabled(enable_nvtx, torch.device(self.device_type))
         logger.info("Detected worker device type: %s", self.device_type)
@@ -975,6 +980,7 @@ class Conductor:
                     "status_interval_s": self._status_interval_s,
                     "env": self._mps.client_env if self._mps is not None else None,
                     "declaration_digests": self._declaration_digests,
+                    "quant_digests": self._quant_digests,
                 },
                 daemon=False,
             )
