@@ -1,20 +1,21 @@
 ---
 title: "Per-request LoRA adapters"
 description: "Load a named PEFT adapter and select it for an individual request."
+sidebarTitle: "Serve LoRA adapters"
 ---
 
 Load several PEFT LoRA adapters into one deployment and choose an adapter per request. Different adapters and the base model can share a batch.
 
 ## Choose a supported model {#models}
 
-| Family | Adapter targets | GPU validation |
+| Family | Adapter targets | Checked on GPU |
 | --- | --- | --- |
-| Qwen3.5 and Qwen3.8 | Text stack, LM head, embeddings, vision blocks, merger and patch embed | Qwen3.5 text targets measured. Other combinations unverified |
-| Orpheus | Language model projections, head and embeddings | Unverified |
-| Higgs Audio | Language model projections and head | Unverified |
-| Qwen3-Omni | Thinker projections and head, optional per-expert targets | CPU comparisons only |
-| Qwen3-TTS | Talker projections and codec head | CPU comparisons only |
-| Chatterbox and Chatterbox Multilingual | T3 projections and speech head | Unvalidated. The comparison against merged weights fails on some rows. |
+| Qwen3.5 and Qwen3.8 | Text stack, LM head, embeddings, vision blocks, merger and patch embed | Text targets only |
+| Orpheus | Language model projections, head and embeddings | No |
+| Higgs Audio | Language model projections and head | No |
+| Qwen3-Omni | Thinker projections and head, optional per-expert targets | No, CPU comparisons only |
+| Qwen3-TTS | Talker projections and codec head | No, CPU comparisons only |
+| Chatterbox and Chatterbox Multilingual | T3 projections and speech head | No. The comparison against merged weights fails on some rows. |
 
 Phi-4 uses its built-in vision and speech adapters for media requests. Extra slots can serve a user adapter on text-only requests. See [GPU checks by model](https://github.com/mstar-project/mstar/blob/main/benchmark/lora/README.md).
 

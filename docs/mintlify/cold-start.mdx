@@ -1,9 +1,10 @@
 ---
 title: "Server startup"
 description: "Recognize readiness, reuse compilation caches and diagnose a server that has not opened its port."
+sidebarTitle: "Speed up startup"
 ---
 
-`mstar serve` prints its banner before the server can accept a request. Run this in another terminal. When the deployment is ready, it prints `{"status":"healthy"}`.
+`mstar serve` prints its banner before the server accepts requests. To check readiness, run this in another terminal. It prints `{"status":"healthy"}` once the deployment is ready.
 
 ```bash
 curl -fsS http://localhost:8000/health
@@ -16,7 +17,7 @@ curl -fsS http://localhost:8000/health
 3. Workers load model weights, compile forwards and capture graphs for the configured shapes. `All workers ready` marks completion of worker setup.
 4. The server runs any `warmup_requests`, then starts the HTTP frontend. Look for its listening address.
 
-A refused connection is expected before the frontend binds. After binding, a 503 from `/health` indicates a problem with the serving process or its backend. Check the launcher and worker logs. [Health response details](/reference/http-api#health)
+A refused connection is expected before the frontend binds. After binding, a 503 from `/health` indicates a problem with the serving process or its backend. Check the launcher and worker logs. [Health](/reference/http-api#health) has the response details.
 
 ## Estimate startup time {#first-start-time}
 
@@ -24,7 +25,7 @@ On one H200, BAGEL at `-O1` took 516 seconds from launch to the first successful
 
 ## Choose a compile level {#compile-levels}
 
-For a development restart, use `mstar serve qwen3_5_0.8b -O0`. `-O0` uses the default compiler mode, `-O1` enables coordinate-descent tuning, and `-O2` adds GEMM autotuning. A model can select its own compile mode for specific forwards. Each level has separate cache entries. With `mstar-serve`, set `MSTAR_COMPILE_LEVEL`. [CLI reference](/reference/cli#serve)
+For a development restart, use `mstar serve qwen3_5_0.8b -O0`. `-O0` uses the default compiler mode, `-O1` enables coordinate-descent tuning, and `-O2` adds GEMM autotuning. A model can select its own compile mode for specific forwards. Each level has separate cache entries. With `mstar-serve`, set `MSTAR_COMPILE_LEVEL` instead. The [CLI reference](/reference/cli#serve) has the flag.
 
 ### Warm the request shapes clients will use {#warmup-requests}
 
