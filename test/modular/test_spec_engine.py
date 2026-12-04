@@ -563,8 +563,10 @@ def test_teardown_purges_the_ledger_before_the_streams():
 
 def test_another_drafter_checkpoint_roots_the_prefix_cache_elsewhere(tmp_path):
     """A prompt page holds the drafter's KV layers beside the target's, so pages cached under one drafter must not
-    be reused under another: the drafter's checkpoint is in the cache's root, by content as the target's is. The
-    same files give the same root; another drafter's, or a shard rewritten in place, another."""
+    be reused under another: the drafter's checkpoint directory is in the cache's root, read as the target's is
+    (`checkpoint_identity`: the index and config, or without an index the shard names and sizes). The same files
+    give the same root; another drafter's, or a shard resized, another. A rewrite that keeps every size keeps the
+    root, the limit `checkpoint_identity` has for the target too."""
     def write(name, shard):
         path = tmp_path / name
         path.mkdir(exist_ok=True)
@@ -573,14 +575,23 @@ def test_another_drafter_checkpoint_roots_the_prefix_cache_elsewhere(tmp_path):
         return str(path)
 
     def root(path):
-        return engine(3, oracle, checkpoint=path)._resources["kv"]._prefix_root
+        return engine(3, oracle, checkpoint_dir=path)._resources["kv"]._prefix_root
 
     a, b = write("a", b"x" * 8), write("b", b"y" * 16)
     first = root(a)
     assert first is not None and root(a) == first, "the same drafter files gave another root"
     assert root(b) != first, "another drafter's pages would be reused"
-    write("a", b"x" * 9)  # same path, other weights
-    assert root(a) != first, "a rewritten shard kept its root"
+    write("a", b"z" * 8)  # same path and size, other bytes
+    assert root(a) == first
+    write("a", b"x" * 9)  # resized
+    assert root(a) != first, "a resized shard kept its root"
+
+
+def test_two_drafters_named_apart_with_no_checkpoint_dir_root_apart():
+    """A model that resolves no directory for its drafter still names it apart by the draft block's ``model``: two
+    drafters of one method get different roots."""
+    roots = [engine(3, oracle, drafter=name)._resources["kv"]._prefix_root for name in ("org/a", "org/a", "org/b")]
+    assert roots[0] is not None and roots[0] == roots[1] and roots[0] != roots[2]
 
 
 def test_a_request_decodes_to_exactly_the_client_limit():

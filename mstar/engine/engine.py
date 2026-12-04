@@ -219,11 +219,20 @@ def checkpoint_identity(path: str | Path) -> bytes:
 
 
 def drafter_identity(decl: "VerifyNode") -> bytes:
-    """A verifying node's drafter as a prefix-cache root names it: its method, and its checkpoint by content, as
-    `checkpoint_identity` names the target's. A prompt page holds the drafter's KV layers beside the target's,
-    so a page cached under one drafter must not be reused under another."""
-    weights = checkpoint_identity(decl.checkpoint) if decl.checkpoint is not None else b""
-    return fingerprint(decl.config.method, weights)
+    """A verifying node's drafter as a prefix-cache root names it. A prompt page holds the drafter's KV layers beside
+    the target's, so a page cached under one drafter must not be reused under another. Its method and the draft
+    block's ``model`` (the same YAML on every rank), and what `checkpoint_identity` reads of its local
+    ``checkpoint_dir``, as of the target's: the safetensors index and ``config.json``, or without an index the
+    shard names and sizes. A ``checkpoint_dir`` that is not a directory reads as nothing; it is logged, not
+    raised, since a raise on one rank would leave the others waiting."""
+    path = decl.checkpoint_dir
+    if path is not None and not Path(path).is_dir():
+        logger.warning(
+            "speculative decoding on %s: the drafter's checkpoint_dir %r is not a directory, so the prefix cache "
+            "names the drafter by its method and model name alone", decl.node, path,
+        )
+    files = checkpoint_identity(path) if path is not None else b""
+    return fingerprint(decl.config.method, decl.config.model or "", files)
 
 
 class PagedKVCache(NamedTuple):
