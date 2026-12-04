@@ -73,6 +73,36 @@ def test_write_kv_writes_what_forward_writes(cls):
     assert torch.equal(k_fwd, k_w) and torch.equal(v_fwd, v_w)
 
 
+@pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
+def test_write_kv_goes_through_the_exchange_on_a_split_step(cls, monkeypatch):
+    """On a step split over SP ranks, the attention's exchange hands the write the tokens and heads this rank
+    stores. `write_kv` writes through it (`AttentionCallable.write`), as `forward` does: writing to the pool
+    directly would store this rank's own split. The stand-in exchange marks what it hands the write."""
+    from mstar.engine.resources.convenience import AttentionCallable
+
+    calls = []
+
+    class _Exchanging(_Attn):
+        def exchange(self, fn, q, k, v):
+            calls.append(q is None)
+            return fn(q, k + 1000, v + 1000)
+
+    monkeypatch.setattr(AttentionCallable, "_exchanges", lambda self: True)
+    kwargs = dict(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8, qk_norm=True,
+                  attn_key="attn", kv_key="kv", pos_key="rope")
+    layer = cls(**kwargs) if cls is Attention else cls(comm_group=None, **kwargs)
+    with torch.no_grad():
+        for p in layer.parameters():
+            torch.nn.init.normal_(p, std=0.02)
+    kv = _KV()
+    layer.bind_resources({"attn": _Exchanging(), "kv": kv, "rope": _Pos()})
+    with torch.no_grad():
+        layer.write_kv(torch.randn(5, 32))
+    assert calls == [True], "the write didn't go through the exchange"
+    ((k, v),) = kv.written
+    assert (k > 500).all() and (v > 500).all(), "the pool got the K/V the exchange didn't hand over"
+
+
 @pytest.mark.parametrize("write", ["stack", "dspark"])
 def test_a_stacks_write_kv_moves_each_layers_cursor_to_its_own_index_under_its_label(write):
     from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
