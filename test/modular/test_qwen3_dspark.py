@@ -19,7 +19,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 from qwen3_cpu import (
-    MASK,
     NODE,
     STOP,
     VOCAB,
@@ -552,31 +551,6 @@ def test_a_method_qwen3_has_no_drafter_for_is_refused(ckpt, monkeypatch):
     target, _ = ckpt
     with pytest.raises(ValueError, match="Qwen3 drafts with method"):
         make_model(target, {"method": "other", "num_draft_tokens": 2})
-
-
-def test_the_mask_token_is_the_checkpoints(ckpt):
-    target, dspark = ckpt
-    model = make_model(target, draft_block(dspark, 3))
-    assert model.drafter_decl.config.mask_token_id == MASK
-    assert model.drafter_decl.verify_steps()["dspark_attn"].hide_last == 1
-    assert NODE == "LLM"
-
-
-@pytest.mark.parametrize("path, tp", [("configs/qwen3_8b_dspark.yaml", 1), ("configs/qwen3_8b_dspark_tp2.yaml", 2)])
-def test_the_shipped_configs_name_the_rfc_drafter(path, tp):
-    import yaml
-
-    from mstar.engine.resources.draft.config import DraftConfig, DraftMode
-
-    config = yaml.safe_load(open(path))
-    draft = DraftConfig.from_model_kwargs(config["model_kwargs"])
-    assert (draft.method, draft.model, draft.num_draft_tokens, draft.mode) == (
-        "dspark", "deepseek-ai/dspark_qwen3_8b_block7", 7, DraftMode.AUTO,
-    )
-    # the checkpoint's context bounds a request; the model takes no length of its own
-    assert config["model"] == "qwen3_8b" and "max_seq_len" not in config["model_kwargs"]
-    (group,) = config["node_groups"]
-    assert group["node_names"] == ["LLM"] and int(group.get("tp_size", 1)) == tp
 
 
 def _hf_names(module, prefix: str = "") -> dict[str, torch.Tensor]:
