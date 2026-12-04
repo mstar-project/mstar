@@ -210,9 +210,9 @@ def test_an_eager_kernel_runs_only_a_read_at_the_default_scale():
     assert "attn_gen" not in setup.by_read, "the eager steps would attend at another scale than the leased ones"
 
 
-def _windowed_pool(page_size: int, sink: int, window: int, exact: bool = True) -> KVManager:
+def _windowed_pool(page_size: int, sink: int, window: int) -> KVManager:
     """A CPU pool of one layer of one head of one value, whose entries hold their log positions, with request ``a``
-    under a retention of ``sink`` and ``window``, exact or of whole pages."""
+    under a retention of ``sink`` and ``window``, which releases whole pages."""
     cfg = PagedKVConfig(
         num_layers=1, num_qo_heads=1, num_kv_heads=1, head_dim=1, max_seq_len=64 * page_size, max_num_pages=64,
         page_size=page_size,
@@ -222,7 +222,7 @@ def _windowed_pool(page_size: int, sink: int, window: int, exact: bool = True) -
         transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")), device=torch.device("cpu"),
         dtype=torch.float32,
     )
-    layout = LabelLayout(growth=(("rollout", 1),), retention=RetentionPolicy(window, sink, exact=exact))
+    layout = LabelLayout(growth=(("rollout", 1),), retention=RetentionPolicy(window, sink))
     request = KVReqConfig(needed_labels=["main"])
     request.apply_conductor_config(kv_layout={"main": layout.row()}, loop_caps={"rollout": 10_000})
     pool.ingest_request("a", overrides=request)
@@ -257,7 +257,7 @@ def test_a_window_of_whole_pages_attends_what_the_reference_keeps(page_size):
     """After a prompt that ends inside a page and each of 30 window commits, a denoise step on the dense kernel and a
     commit on the paged one both attend every entry the stream holds, which is the reference's context."""
     sink, window, frame = 2 * page_size + 5, 3 * page_size + 7, page_size // 2 + 3
-    pool = _windowed_pool(page_size, sink, window, exact=False)
+    pool = _windowed_pool(page_size, sink, window)
     dense = DenseAttentionManager(
         kv_cache="kv", device=torch.device("cpu"), dtype=torch.float32, kv_config=pool.config,
         wrapper_class=_CpuVarlenSdpa,
@@ -301,15 +301,15 @@ def _span(walk: str, length: int) -> Span:
 
 
 def _laid_out(layout: Layout):
-    return kv_layouts([_windowed()], {"kv": {"main": layout}}, {})["kv"]["main"]
+    return kv_layouts([_windowed(whole_pages=True)], {"kv": {"main": layout}}, {})["kv"]["main"]
 
 
 @pytest.mark.parametrize("settings", [{}, EAGER])
 def test_a_window_cut_by_entry_beside_a_prefill_read_has_no_layout(settings):
-    """The gathered kept-window kernel is a spec of its own, over the layers the prefill read's paged spec covers, and
-    the dense kernel has no pair for it."""
-    _refused(r"Array 'kv': no layout yet: reads\['attn'\] and reads\['attn_gen'\] build different specs and both "
-             "cover layer 0", lambda: state_setup({}, [_windowed()], settings))
+    """Only the rolling store cuts a window by entry, and it holds an array of one read, with or without an eager
+    kernel."""
+    _refused(r"Array 'kv': no layout yet: reads\['attn_gen'\] keeps a window, which only the rolling store holds",
+             lambda: state_setup({}, [_windowed()], settings))
 
 
 def test_a_window_of_whole_pages_runs_the_kernels_of_a_read_with_no_window():
@@ -343,7 +343,7 @@ def test_a_window_that_never_releases_keeps_the_commit_fast_path(monkeypatch, wi
     """Every Cosmos3 request on a windowed deployment keeps a window, the reasoner's of the array's whole length. One
     that releases nothing moves its counts in the arena's one call, as a request with no window does, so a reasoner
     decode step's commit doesn't walk its rows in Python."""
-    pool = _windowed_pool(page_size=16, sink=0, window=window, exact=False)
+    pool = _windowed_pool(page_size=16, sink=0, window=window)
     arena_calls = []
 
     class _Arena:
@@ -373,7 +373,7 @@ def test_a_window_of_max_len_never_releases():
     layout = Layout(spans=(_span("prefill", 10), _span("gen", 20)),
                     kept_windows={"attn_gen": KeptWindow(0, window=SLOTS)})
     retention = _laid_out(layout).retention
-    assert retention == RetentionPolicy(SLOTS, 0, exact=True) and not retention.can_release(SLOTS), (
+    assert retention == RetentionPolicy(SLOTS, 0) and not retention.can_release(SLOTS), (
         "a window of the array's length would release entries the prefill read reaches"
     )
 
@@ -385,7 +385,7 @@ def test_a_window_that_never_releases_keeps_the_intake_checks():
         num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, page_size=16, max_num_pages=64,
     ))
     resolve_spec_dependencies([spec, AttentionSpec(resource_key="attn", nodes={"dit"}, config=AttentionConfig("kv"))])
-    never = LabelLayout(growth=(("rollout", 1),), retention=RetentionPolicy(64, 0, exact=True))
+    never = LabelLayout(growth=(("rollout", 1),), retention=RetentionPolicy(64, 0))
     request = KVReqConfig(needed_labels=["main"])
     request.apply_conductor_config(kv_layout={"main": never.row()}, loop_caps={"rollout": 100})
     assert request.loop_room(spec) == {"rollout": 64}, "the loop would run past the pool's length"

@@ -1,4 +1,4 @@
-"""Partial KV release on a live request: the exact retention a request's
+"""Partial KV release on a live request: the retention a request's
 layout keeps (``LabelLayout.retention``) and the explicit ``KVManager.protect_prefix``
 / ``release_oldest`` pair (ported from #198's allocator-level tests onto the
 pool).
@@ -61,7 +61,7 @@ def _ctx(*rids: str) -> StepContext:
 
 
 def _open(mgr: KVManager, rid: str, policy: RetentionPolicy) -> None:
-    """Ingest ``rid`` with a layout whose exact retention on ``main`` is ``policy``, through the wire's rows."""
+    """Ingest ``rid`` with a layout whose retention on ``main`` is ``policy``, through the wire's rows."""
     request = KVReqConfig(needed_labels=["main"])
     layout = LabelLayout(growth=(("walk", 1),), retention=policy)
     request.apply_conductor_config(kv_layout={"main": layout.row()}, loop_caps={"walk": 10_000})
@@ -240,14 +240,14 @@ class _FakePool(CPUPagePool):
 
 
 def test_retention_releases_at_commit() -> None:
-    """A request whose layout keeps an exact retention sheds the oldest
+    """A request whose layout keeps a retention sheds the oldest
     unprotected pages as part of the commit that pushes it past the budget:
     the prefix stays, ``stored_len`` drops by whole pages, the generation
     moves, pages return to the arena. The commit that reaches the prefix
     adopts the policy; a step that commits nothing releases nothing."""
     m = _make_manager(max_num_pages=64)
     prefix = 3 * PS
-    policy = RetentionPolicy(context_budget=4 * PS, protected_prefix=prefix, exact=True)
+    policy = RetentionPolicy(context_budget=4 * PS, protected_prefix=prefix)
     _open(m, "r", policy)
     _grow(m, "r", "main", prefix)
     st = _stream(m, "r")
@@ -279,7 +279,7 @@ def test_retention_shortfall_carries_over() -> None:
     m = _make_manager(max_num_pages=64)
     prefix = PS
     budget = 3 * PS
-    _open(m, "r", RetentionPolicy(context_budget=budget, protected_prefix=prefix, exact=True))
+    _open(m, "r", RetentionPolicy(context_budget=budget, protected_prefix=prefix))
     _grow(m, "r", "main", prefix)
     st = _stream(m, "r")
     unit = 3  # tokens per unit, not page aligned
@@ -299,7 +299,7 @@ def test_retention_validation() -> None:
     with pytest.raises(ValueError):
         RetentionPolicy(context_budget=PS, protected_prefix=-1)
     m = _make_manager()
-    _open(m, "r", RetentionPolicy(context_budget=PS, protected_prefix=PS, exact=True))
+    _open(m, "r", RetentionPolicy(context_budget=PS, protected_prefix=PS))
     _grow(m, "r", "main", 2 * PS)
     # 32 committed against an 8-token prefix + 8-token budget: two pages go.
     _grow(m, "r", "main", 2 * PS)
@@ -319,7 +319,7 @@ def test_retention_survives_offload_and_reload() -> None:
     m = _make_manager(max_num_pages=64)
     m._cpu_pool = _FakePool()
     prefix = 2 * PS
-    _open(m, "r", RetentionPolicy(context_budget=2 * PS, protected_prefix=prefix, exact=True))
+    _open(m, "r", RetentionPolicy(context_budget=2 * PS, protected_prefix=prefix))
     _grow(m, "r", "main", prefix)
     for _ in range(4):
         _grow(m, "r", "main", PS)
@@ -359,7 +359,7 @@ def test_window_schedule_drives_the_manager() -> None:
     tpu = PS // 2
     policy = schedule.retention(tpu, prefix)
     assert policy.context_budget == 16 * tpu and policy.protected_prefix == prefix
-    _open(m, "r", dataclasses.replace(policy, exact=True))
+    _open(m, "r", policy)
     _grow(m, "r", "main", prefix)
     for w in schedule.windows():
         _grow(m, "r", "main", (w.commit_end - w.commit_start) * tpu)

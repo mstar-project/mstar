@@ -814,9 +814,6 @@ class KVManager(AttentionResource):
         self._empty_locations: torch.Tensor | None = None
         # (label, group) -> its write addressing
         self._current_plan_states: dict[tuple[str, int], KVPlanState] = {}
-        # The plan output of the step the forward runs, which a pre-plan of the next step leaves in place. Its commit
-        # drops it, so the plan goes with its last reference.
-        self._live_outputs: KVPlanOutputs | None = None
         self.reset_default_cursors()
 
         self._preplan_states: dict[tuple[str, int], KVPlanState] = {}
@@ -2504,7 +2501,6 @@ class KVManager(AttentionResource):
                 length=length,
                 to_compute=s.span,
                 generation=generation,
-                retention=self._exact(s.request_id, s.label),
             ))
         return views
 
@@ -2704,12 +2700,6 @@ class KVManager(AttentionResource):
             views=views,
         )
 
-    def _exact(self, rid: str, label: str) -> RetentionPolicy | None:
-        """The exact retention ``rid``'s layout keeps on ``label``, which a kept-window read reaches through. None
-        for a retention of whole pages, under which a read reaches every entry the stream holds."""
-        policy = self._retentions.get(rid, {}).get(label)
-        return policy if policy is not None and policy.exact else None
-
     def _plan_label(
         self, segments: list[Segment], pending: dict, ctx: StepContext,
         sink: frozenset[tuple[str, str]], ring: PinnedIndexRing | None, group: int = 0,
@@ -2769,7 +2759,7 @@ class KVManager(AttentionResource):
             return [
                 SequenceView(
                     s.request_id, s.label, indices[bounds[i]:bounds[i + 1]].tolist(),
-                    lens[i], s.span, 0, gens[i], self._exact(s.request_id, s.label),
+                    lens[i], s.span, 0, gens[i],
                 )
                 for i, s in enumerate(segments)
             ]
@@ -2814,7 +2804,7 @@ class KVManager(AttentionResource):
             return [
                 SequenceView(
                     s.request_id, s.label, indices[bounds[i]:bounds[i + 1]].tolist(),
-                    lg[i], s.span, 0, lg[n + i], self._exact(s.request_id, s.label),
+                    lg[i], s.span, 0, lg[n + i],
                 )
                 for i, s in enumerate(segments)
             ]
@@ -2874,8 +2864,6 @@ class KVManager(AttentionResource):
             for g, outputs in enumerate(res.groups):
                 self._setup_plan_states(outputs, ctx, lease, g, eager_write=step.eager_write)
         self._mark_preplanned(step, ctx, res)
-        if not ctx.is_preplan:
-            self._live_outputs = res
         return res
 
     def _drop_readonly_plans(self) -> None:
@@ -2993,7 +2981,6 @@ class KVManager(AttentionResource):
                 self._preplan_new_labels = []
                 # the promoted step runs, so no stream changed under the plans
                 self.clear_preplan(promoted=True)
-                self._live_outputs = res
                 laps.lap("promote")
                 return res
             # A different step reached the GPU thread before the one planned
@@ -3059,16 +3046,7 @@ class KVManager(AttentionResource):
         if readonly:
             self._readonly_plans[slot] = (key, epoch, res)
         self._mark_preplanned(step, ctx, res)
-        if not ctx.is_preplan:
-            self._live_outputs = res
         return res
-
-    def views(self, label: str) -> list[SequenceView]:
-        """The views of ``label`` in the step the forward runs, one per row: a pre-plan of the next step doesn't
-        replace them."""
-        if self._live_outputs is None:
-            raise RuntimeError(f"KV {self.name}: views of {label!r} outside a step's forward, where no plan is live")
-        return self._live_outputs[label].views
 
     def _mark_preplanned(self, step: KVStep, ctx: StepContext, res: "KVPlanOutputs") -> None:
         if ctx.is_preplan:
@@ -3194,7 +3172,6 @@ class KVManager(AttentionResource):
         self._recount(rid)
 
     def commit(self, step: KVStep, ctx: StepContext):
-        self._live_outputs = None
         streams = self._streams
         kept = self._retentions
         if not step.commit:
@@ -3386,8 +3363,7 @@ class KVManager(AttentionResource):
     ) -> int:
         """Release what ``policy`` no longer keeps of the stream's pages in group ``group``: the
         layout's policy, or a group's. ``touch`` runs `_touch_plan_cache`. Under the lock."""
-        kept = policy.kept_prefix(self._groups[group].page_size)
-        excess = stream.group(group).stored_len - kept - policy.context_budget
+        excess = stream.group(group).stored_len - policy.protected_prefix - policy.context_budget
         if excess <= 0:
             return 0
         if touch:

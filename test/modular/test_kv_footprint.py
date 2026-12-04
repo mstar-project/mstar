@@ -81,7 +81,7 @@ def test_scratch_counts_once_however_often_it_runs():
 def test_a_window_holds_its_peak_not_its_sum():
     for prefix, budget, window in [(13, 24, 9), (16, 16, 16), (5, 40, 7), (0, 3, 12)]:
         kv = _manager()
-        policy = RetentionPolicy(context_budget=budget, protected_prefix=prefix, exact=True)
+        policy = RetentionPolicy(context_budget=budget, protected_prefix=prefix)
         layout = StreamLayout(
             spans=_spans(*([prefix] if prefix else []), *[window] * 12),
             scratch=window, retention=policy,

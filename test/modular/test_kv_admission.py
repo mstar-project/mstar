@@ -967,7 +967,7 @@ def _drive(kv, rng: random.Random, ops: int) -> list[str]:
             tokens = rng.choice(prompts)[:rng.randrange(20, 90)] + [i] * rng.randrange(0, 20)
             # a window that keeps one page releases prompt pages as the request decodes, which leaves it
             # holding fewer pages than it was allotted
-            policy = RetentionPolicy(1, PAGE_SIZE, exact=True) if rng.random() < 0.3 else None
+            policy = RetentionPolicy(1, PAGE_SIZE) if rng.random() < 0.3 else None
             n = len(tokens)
             kv.ingest_request(rid, KVReqConfig(
                 prefix_keys={"main": _keys(tokens)} if rng.random() < 0.7 else None, loop_caps={"decode_loop": 40},
