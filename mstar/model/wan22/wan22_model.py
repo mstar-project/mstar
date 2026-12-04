@@ -35,7 +35,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, load_dtype
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import (
     GraphEdge,
@@ -635,18 +635,17 @@ class Wan22Model(Model):
         self, node_name: str, device: str = "cpu", tp_group=None,
         precision: NodePrecision = NodePrecision(None), cfg_group=None,
     ) -> torch.nn.Module | None:
-        # ``precision`` exists for interface parity only: each builder allocates in the
-        # dtypes ``_NODE_PRECISION`` gives its node. ``cfg_group`` reaches the dit only.
+        # ``cfg_group`` reaches the dit only
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, cfg_group=cfg_group)
+        submodule = self._create_submodule(node_name, device, precision, cfg_group=cfg_group)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Wan2.2 submodule for node %s", node_name)
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str = "cpu", cfg_group=None,
+        self, node_name: str, device: str, precision: NodePrecision, cfg_group=None,
     ) -> NodeSubmodule | None:
         """Construct one node's submodule from the checkpoint.
 
@@ -662,11 +661,11 @@ class Wan22Model(Model):
 
             text_encoder = UMT5EncoderModel.from_pretrained(
                 self.model_path_hf, subfolder="text_encoder",
-                torch_dtype=torch.bfloat16, cache_dir=self.cache_dir,
+                torch_dtype=load_dtype(precision), cache_dir=self.cache_dir,
             ).eval()
             return Wan22TextEncoderSubmodule(text_encoder, self.config)
         if node_name == "vae_encoder":
-            return Wan22VaeEncoderSubmodule(self._get_encode_vae(), self.config)
+            return Wan22VaeEncoderSubmodule(self._get_encode_vae(precision), self.config)
         if node_name == "vae_decoder":
             from diffusers import AutoencoderKLWan
 
@@ -683,22 +682,22 @@ class Wan22Model(Model):
             self._refresh_checkpoint_defaults()
             transformer = build_wan22_dit(
                 self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir,
-                dtype=_NODE_PRECISION["dit"].param_dtype,
+                precision=precision, at="transformer",
             )
             return Wan22DitSubmodule(transformer, self.config, cfg_group=cfg_group)
         logger.warning("Wan2.2 has no submodule for node %r; running it dummy.", node_name)
         return None
 
-    def _get_encode_vae(self) -> torch.nn.Module:
-        """The vae_encoder's bf16 Wan2.2-VAE instance — the exact loading the
-        I2V encode is equivalence-tested against; the decoder owns a separate
+    def _get_encode_vae(self, precision: NodePrecision) -> torch.nn.Module:
+        """The vae_encoder's Wan2.2-VAE instance, bf16 by default, as the I2V
+        encode's equivalence test loads it. The decoder owns a separate
         checkpoint-dtype instance (see ``_create_submodule``)."""
         if self._encode_vae is None:
             from diffusers import AutoencoderKLWan
 
             self._encode_vae = AutoencoderKLWan.from_pretrained(
                 self.model_path_hf, subfolder="vae",
-                torch_dtype=torch.bfloat16, cache_dir=self.cache_dir,
+                torch_dtype=load_dtype(precision), cache_dir=self.cache_dir,
             ).eval()
         return self._encode_vae
 

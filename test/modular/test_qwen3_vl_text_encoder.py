@@ -20,6 +20,7 @@ transformers = pytest.importorskip("transformers")
 if not hasattr(transformers, "Qwen3VLForConditionalGeneration"):
     pytest.skip("this transformers has no Qwen3-VL", allow_module_level=True)
 
+from mstar.engine.precision import NodePrecision, materialize  # noqa: E402
 from mstar.model.components.diffusion.attention import FrameSDPA  # noqa: E402
 from mstar.model.components.diffusion.qwen3.encoder import Qwen3EncoderConfig, qwen3_inv_freq  # noqa: E402
 from mstar.model.components.diffusion.qwen3.vl_prompt import qwen3_vl_prompt  # noqa: E402
@@ -29,11 +30,7 @@ from mstar.model.components.diffusion.qwen3.weight_loading import (  # noqa: E40
     qwen3_vl_text_skip,
     remap_qwen3_vl_text_key,
 )
-from mstar.model.components.diffusion.weight_loading import (  # noqa: E402
-    iter_transformers_component,
-    load_native,
-    materialize,
-)
+from mstar.model.components.diffusion.weight_loading import iter_transformers_component, load_native  # noqa: E402
 from mstar.model.components.qwen3_vit import (  # noqa: E402
     vision_interpolation,
     vision_position_ids,
@@ -86,7 +83,7 @@ def _encoder(path, fused_qkv):
     assert (config.num_hidden_layers, config.rope_theta) == (4, 5_000_000.0)
     with torch.device("meta"):
         encoder = make_text_encoder(config)
-    materialize(encoder, torch.float32, "cpu")
+    materialize(encoder, NodePrecision(torch.float32), "cpu")
     skip = qwen3_vl_text_skip(config)
     load_native(
         encoder, iter_transformers_component(path, "cpu", skip=skip), remap_qwen3_vl_text_key,

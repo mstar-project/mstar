@@ -103,7 +103,7 @@ def main():
     cond = torch.cat([first_frame_mask(lat_f, lat_h, lat_w, "cpu"), ref_in["vae_latent"]]).to(DEVICE)
     image = tensors["image_inputs"][0].to(DEVICE)
 
-    sub = model.get_submodule("dit", device="cuda").to(DEVICE)
+    sub = model.get_submodule("dit", device="cuda", precision=model.get_node_precision("dit")).to(DEVICE)
     sub.keep_chunk_outputs = True
     frame_seqlen = lat_h * lat_w // 4
     runner = bind_resources(model, sub)

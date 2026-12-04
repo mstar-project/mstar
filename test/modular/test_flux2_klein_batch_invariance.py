@@ -80,7 +80,7 @@ def model() -> Flux2KleinModel:
 
 @pytest.fixture(scope="module")
 def subs(model) -> dict:
-    return {name: model.get_submodule(name, device=DEVICE)
+    return {name: model.get_submodule(name, device=DEVICE, precision=model.get_node_precision(name))
             for name in ("text_encoder", "dit", "vae_encoder", "vae_decoder")}
 
 

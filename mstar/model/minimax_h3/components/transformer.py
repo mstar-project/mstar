@@ -304,10 +304,6 @@ class H3DiT(nn.Module):
     FP32_MODULES = ("video_patch_proj", "audio_patch_proj", "time_embedder", "final_layer.video_out",
                     "final_layer.audio_out")
 
-    def keep_fp32(self) -> None:
-        for name in self.FP32_MODULES:
-            self.get_submodule(name).float()
-
     @property
     def dtype(self) -> torch.dtype:
         return self.blocks[0].norm1.weight.dtype

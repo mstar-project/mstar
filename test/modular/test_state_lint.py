@@ -71,7 +71,7 @@ ALLOWED = {
 } | {
     ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
     "in; it holds no state"
-    for name in ("NodePrecision", "apply_precision", "materialize")
+    for name in ("NodePrecision", "apply_precision", "load_dtype", "materialize", "with_build_dtype")
 }
 _LORA = (
     "per-request LoRA, outside the contract for good: adapters are weights the bridge builds from `lora_roots` and "

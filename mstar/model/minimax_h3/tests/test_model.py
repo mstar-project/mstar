@@ -8,6 +8,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.sequence_shard import SequenceShard
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state.adapters import node_handles, state_setup
@@ -637,7 +638,7 @@ def _sp_dit(rank: int, world: int, store: str, snapshot: str, out: str) -> None:
         for name, sp in (("sp", group), ("one", None)):
             if sp is None and rank:
                 break
-            dit = weight_loader.build_transformer(config, snapshot, "cpu", dtype=torch.float32)
+            dit = weight_loader.build_transformer(config, snapshot, "cpu", precision=NodePrecision(torch.float32))
             node = H3DenoiseSubmodule(dit, config, loop_name=DENOISE_LOOP)
             shard = None
             if sp is None:

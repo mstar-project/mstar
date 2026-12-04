@@ -253,15 +253,12 @@ class H3VideoDecoder(nn.Module):
         self.ratio = cfg.spatial_compression
         self.walk = ClipWalk.of(cfg)
 
-    def keep_fp32(self) -> None:
-        """The modules the reference keeps fp32 under a bf16 load (diffusers matches its
-        ``_keep_in_fp32_modules`` per name component): the norms and the residual scales."""
-        for module in self.decoder.modules():
-            if isinstance(module, (nn.RMSNorm, nn.LayerNorm)):
-                module.float()
-        for block in self.decoder.transformer_blocks:
-            block.scale1 = nn.Parameter(block.scale1.float())
-            block.scale2 = nn.Parameter(block.scale2.float())
+    # the modules the reference keeps fp32 under a bf16 load: the norms and the residual scales.
+    # diffusers matches ``_keep_in_fp32_modules`` per name component.
+    FP32_MODULES = (
+        "decoder.transformer_blocks.*.norm1", "decoder.transformer_blocks.*.norm2", "decoder.norm_out",
+        "decoder.transformer_blocks.*.scale1", "decoder.transformer_blocks.*.scale2",
+    )
 
     def split_tiles(self, length: int) -> tuple[list[int], list[int], list[int]]:
         return split_tiles(length, self.cfg.tile_size, self.cfg.tile_overlap_min, self.ratio)

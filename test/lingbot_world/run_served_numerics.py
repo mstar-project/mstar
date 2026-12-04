@@ -123,7 +123,8 @@ def main():
 
     tensors_a, tensors_b = prompt_tensors(0.002), prompt_tensors(-0.004)
 
-    text_sub = model.get_submodule("text_encoder", device="cuda").to(DEVICE)
+    text_precision = model.get_node_precision("text_encoder")
+    text_sub = model.get_submodule("text_encoder", device="cuda", precision=text_precision).to(DEVICE)
     info = CurrentForwardPassInfo(request_id="text", graph_walk="encode_text", fwd_index=0, random_seed=0,
                                   max_tokens=0, step_metadata={"guidance_scale": 1.0}, rid_handle=0)
     text_out = drive(text_sub, "encode_text", info, {"text_inputs": tensors_a["text_inputs"]})
@@ -131,7 +132,7 @@ def main():
     del text_sub, model._submodule_cache["text_encoder"]
     torch.cuda.empty_cache()
 
-    sub = model.get_submodule("dit", device="cuda").to(DEVICE)
+    sub = model.get_submodule("dit", device="cuda", precision=model.get_node_precision("dit")).to(DEVICE)
     sub.keep_chunk_outputs = True
     runner = bind_resources(model, sub, json.loads(args.resource_overrides))
     torch.cuda.synchronize()

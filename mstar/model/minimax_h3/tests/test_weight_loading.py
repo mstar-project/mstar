@@ -7,6 +7,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from mstar.engine.precision import NodePrecision
 from mstar.model.minimax_h3 import weight_loader
 from mstar.model.minimax_h3.config import PARTITION, H3Config
 from mstar.model.minimax_h3.tests.tiny_checkpoint import CFG, random_checkpoint, write_snapshot_configs
@@ -18,7 +19,9 @@ def test_loader_refuses_a_partial_checkpoint(tmp_path):
     (tmp_path / PARTITION / "transformer").mkdir(parents=True)
     save_file(state, str(tmp_path / PARTITION / "transformer" / "model.safetensors"))
     with pytest.raises(RuntimeError, match="unloaded"):
-        weight_loader.build_transformer(H3Config(transformer=CFG), tmp_path, "cpu", dtype=torch.float32)
+        weight_loader.build_transformer(
+            H3Config(transformer=CFG), tmp_path, "cpu", precision=NodePrecision(torch.float32),
+        )
 
 
 def test_config_reads_the_checkpoint_json(tmp_path):

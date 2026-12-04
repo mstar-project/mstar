@@ -41,6 +41,7 @@ from pathlib import Path
 
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources.lora.checkpoint import LoraFile
 from mstar.model.components.diffusion.lora import apply_loras
 from mstar.model.components.diffusion.qwen3.encoder import Qwen3EncoderConfig, Qwen3HiddenStateEncoder
@@ -54,7 +55,6 @@ from mstar.model.components.diffusion.weight_loading import (
     iter_diffusers_component,
     iter_transformers_component,
     load_native,
-    materialize,
 )
 from mstar.model.flux2_klein.components.transformer import Flux2DiT
 from mstar.model.flux2_klein.components.vae import Flux2VAE, remap_flux2_vae_key
@@ -120,29 +120,33 @@ def remap_transformer_key(name: str) -> str:
 remap_vae_key = remap_flux2_vae_key
 
 
-def build_transformer(config: Flux2KleinConfig, snapshot: Path, device, dtype=torch.bfloat16) -> Flux2DiT:
+def build_transformer(
+    config: Flux2KleinConfig, snapshot: Path, device, precision=NodePrecision(torch.bfloat16), at=None,
+) -> Flux2DiT:
     with torch.device("meta"):
         dit = Flux2DiT(config.transformer)
-    materialize(dit, dtype, device)
+    materialize(dit, precision, device, at=at)
     return load_native(
         dit, iter_diffusers_component(snapshot / "transformer", device), remap_transformer_key,
         "FLUX.2 transformer", stacked_params=_QKV_RULES_DIT,
     )
 
 
-def build_vae(config: Flux2KleinConfig, snapshot: Path, device, dtype=torch.bfloat16) -> Flux2VAE:
+def build_vae(
+    config: Flux2KleinConfig, snapshot: Path, device, precision=NodePrecision(torch.bfloat16), at=None,
+) -> Flux2VAE:
     with torch.device("meta"):
         vae = Flux2VAE(config.vae)
-    materialize(vae, dtype, device)
+    materialize(vae, precision, device, at=at)
     return load_native(vae, iter_diffusers_component(snapshot / "vae", device), remap_vae_key, "FLUX.2 VAE")
 
 
 def build_text_encoder(
-    text_config: Qwen3EncoderConfig, snapshot: Path, device, dtype=torch.bfloat16,
+    text_config: Qwen3EncoderConfig, snapshot: Path, device, precision=NodePrecision(torch.bfloat16), at=None,
 ) -> Qwen3HiddenStateEncoder:
     with torch.device("meta"):
         encoder = make_text_encoder(text_config)
-    materialize(encoder, dtype, device)
+    materialize(encoder, precision, device, at=at)
     skip = text_encoder_skip(text_config)  # filtered before the read: unused LM layers never reach the device
     return load_native(
         encoder, iter_transformers_component(snapshot / "text_encoder", device, skip=skip), remap_text_encoder_key,

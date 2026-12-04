@@ -484,7 +484,8 @@ def test_the_text_encoder_runs_eager_attention_as_the_reference_t5(monkeypatch):
 
     monkeypatch.setattr(transformers.UMT5EncoderModel, "from_pretrained", from_pretrained)
     monkeypatch.setattr(wan22_submodules, "Wan22TextEncoderSubmodule", lambda encoder, cfg: encoder)
-    LingBotWorldModel().get_submodule("text_encoder")
+    model = LingBotWorldModel()
+    model.get_submodule("text_encoder", precision=model.get_node_precision("text_encoder"))
     assert seen["attn_implementation"] == "eager"
 
 
@@ -499,7 +500,8 @@ def test_the_reference_numerics_dit_fails_to_build_without_flash_attn(monkeypatc
     monkeypatch.setitem(sys.modules, "flash_attn", None)
     monkeypatch.setattr(weight_loader, "build_lingbot_dit", no_weights)
     with pytest.raises(ImportError, match="install flash-attn"):
-        LingBotWorldModel(reference_numerics=True).get_submodule("dit")
+        model = LingBotWorldModel(reference_numerics=True)
+        model.get_submodule("dit", precision=model.get_node_precision("dit"))
 
 
 def test_the_engine_attention_dit_builds_without_flash_attn(monkeypatch):
@@ -514,7 +516,8 @@ def test_the_engine_attention_dit_builds_without_flash_attn(monkeypatch):
     monkeypatch.setitem(sys.modules, "flash_attn", None)
     monkeypatch.setattr(weight_loader, "build_lingbot_dit", no_weights)
     with pytest.raises(BuiltError):
-        LingBotWorldModel().get_submodule("dit")
+        model = LingBotWorldModel()
+        model.get_submodule("dit", precision=model.get_node_precision("dit"))
 
 
 def test_the_dit_declares_the_rolling_kv_and_a_ragged_cross_attention(model):

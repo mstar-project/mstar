@@ -26,11 +26,11 @@ from pathlib import Path
 import torch
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.components.diffusion.gemma4 import weight_loading as gemma4_weights
 from mstar.model.components.diffusion.weight_loading import (
     iter_diffusers_component,
     load_native,
-    materialize,
 )
 from mstar.model.loader.base import StackedParamRule
 from mstar.model.ltx2_5.components.connectors import LTX2TextConnectors
@@ -67,30 +67,36 @@ def remap_ff_and_out(name: str) -> str:
 
 def build_transformer(
     config: LTX25Config, snapshot: Path, device, comm_group: CommGroup | None = None,
-    dtype: torch.dtype = torch.bfloat16,
+    precision: NodePrecision = NodePrecision(torch.bfloat16), at: str | None = None,
 ) -> LTX2DiT:
     with torch.device("meta"):
         module = LTX2DiT(config.transformer, comm_group)
-    materialize(module, dtype, device)
+    materialize(module, precision, device, at=at)
     return load_native(
         module, iter_diffusers_component(snapshot / "transformer", device), remap_ff_and_out, "LTX-2.5 transformer",
         stacked_params=_self_attn_rules(_SELF_ATTNS) + _cross_attn_rules(_CROSS_ATTNS),
     )
 
 
-def build_connectors(config: LTX25Config, snapshot: Path, device, dtype: torch.dtype = torch.bfloat16):
+def build_connectors(
+    config: LTX25Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    at: str | None = None,
+):
     with torch.device("meta"):
         module = LTX2TextConnectors(config.connectors)
-    materialize(module, dtype, device)
+    materialize(module, precision, device, at=at)
     return load_native(
         module, iter_diffusers_component(snapshot / "connectors", device), remap_ff_and_out, "LTX-2.5 connectors",
         stacked_params=_self_attn_rules(("attn1",)),
     )
 
 
-def build_text_encoder(config: LTX25Config, snapshot: Path, device, dtype: torch.dtype = torch.bfloat16):
+def build_text_encoder(
+    config: LTX25Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    at: str | None = None,
+):
     return gemma4_weights.build_text_encoder(
-        config.text, snapshot / "text_encoder", device, dtype, name="LTX-2.5 Gemma-4",
+        config.text, snapshot / "text_encoder", device, precision, at, name="LTX-2.5 Gemma-4",
     )
 
 

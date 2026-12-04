@@ -11,19 +11,22 @@ from pathlib import Path
 
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.components.diffusion.gemma4.encoder import Gemma4TextEncoder, GemmaTextConfig
-from mstar.model.components.diffusion.weight_loading import iter_transformers_component, load_native, materialize
+from mstar.model.components.diffusion.weight_loading import iter_transformers_component, load_native
 
 TEXT_TOWER_PREFIX = "model.language_model."
 
 
 def build_text_encoder(
-    cfg: GemmaTextConfig, component_dir: Path, device, dtype: torch.dtype = torch.bfloat16, *, name: str = "Gemma-4",
+    cfg: GemmaTextConfig, component_dir: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    at: str | None = None, *, name: str = "Gemma-4",
 ) -> Gemma4TextEncoder:
-    """Build the encoder on ``device`` and load its weights from ``component_dir``."""
+    """Build the encoder on ``device`` in ``precision`` and load its weights from
+    ``component_dir``. ``at`` is as in `materialize`."""
     with torch.device("meta"):
         module = Gemma4TextEncoder(cfg)
-    materialize(module, dtype, device)
+    materialize(module, precision, device, at=at)
 
     def skip(key: str) -> bool:
         return not key.startswith(TEXT_TOWER_PREFIX)

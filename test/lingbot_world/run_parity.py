@@ -240,7 +240,8 @@ def main():
     ]
 
     # ---- text encoder -----------------------------------------------------
-    text_sub = model.get_submodule("text_encoder", device="cuda").to(DEVICE)
+    text_precision = model.get_node_precision("text_encoder")
+    text_sub = model.get_submodule("text_encoder", device="cuda", precision=text_precision).to(DEVICE)
     text_out = drive(text_sub, "encode_text", fwd_info("encode_text", md, 1), {"text_inputs": tensors["text_inputs"]})
     ours_text = text_out["text_embeds_pos"][0]
     n_tok = ref_in["context"].shape[0]
@@ -250,7 +251,7 @@ def main():
     torch.cuda.empty_cache()
 
     # ---- condition, chunk by chunk ------------------------------------------
-    dit_sub = model.get_submodule("dit", device="cuda").to(DEVICE)
+    dit_sub = model.get_submodule("dit", device="cuda", precision=model.get_node_precision("dit")).to(DEVICE)
     dit_sub.keep_chunk_outputs = True
     runner = bind_resources(model, dit_sub)
     cache = submodules.EncoderStream(dit_sub.encoder_vae)

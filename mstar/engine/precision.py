@@ -123,6 +123,22 @@ def materialize(
     return apply_precision(module, precision, at).to_empty(device=device)
 
 
+def with_build_dtype(precision: NodePrecision, dtype: torch.dtype) -> NodePrecision:
+    """``precision``, with ``dtype`` as its param dtype if it names none. For a
+    builder that picks its own dtype and still keeps the policy's fp32 modules."""
+    return precision if precision.param_dtype is not None else replace(precision, param_dtype=dtype)
+
+
+def load_dtype(precision: NodePrecision) -> torch.dtype | None:
+    """The ``torch_dtype`` for `from_pretrained`, which loads every tensor in one
+    dtype. float32 when some modules stay fp32 and the param dtype is narrower,
+    else the param dtype, so the cast after the load only narrows. None for a
+    node that keeps its build dtypes."""
+    if precision.param_dtype is None:
+        return None
+    return torch.float32 if precision.fp32_modules and precision.param_dtype.itemsize < 4 else precision.param_dtype
+
+
 def apply_loaded_precision(module: torch.nn.Module, precision: NodePrecision) -> torch.nn.Module:
     """`apply_precision` on a node whose weights have loaded. It only narrows."""
     targets = list(_target_dtypes(module, precision))

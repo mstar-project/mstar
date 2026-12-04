@@ -19,11 +19,13 @@ from pathlib import Path
 import torch
 from torch import nn
 
+from mstar.engine.precision import NodePrecision
+
 # apply_stacked is imported rather than reimplemented: the remapper has to
 # resolve a key to the same target load_weights_into will.
 from mstar.model.loader.base import StackedParamRule, apply_stacked, load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_shards
-from mstar.model.waypoint.components.dit import WaypointDiT
+from mstar.model.waypoint.components.dit import DIT_PRECISION, WaypointDiT
 from mstar.model.waypoint.components.layers import CondHead
 from mstar.model.waypoint.config import WaypointConfig
 
@@ -591,6 +593,8 @@ def build_waypoint_dit(
     checkpoint_dir: str | Path | None = None,
     device: torch.device | str = "cpu",
     *,
+    precision: NodePrecision = DIT_PRECISION,
+    at: str | None = None,
     skip_weight_loading: bool = False,
     verify_cond_proj_tie: bool = True,
 ) -> WaypointDiT:
@@ -598,8 +602,9 @@ def build_waypoint_dit(
     ready-to-serve (eval-mode) native Waypoint DiT.
 
     ``checkpoint_dir`` is a local directory the caller has already resolved;
-    nothing here downloads. ``skip_weight_loading`` builds a randomly
-    initialized structure for shape/plumbing work instead.
+    nothing here downloads. ``precision`` is the node's policy, and ``at`` is as
+    in `materialize`. ``skip_weight_loading`` builds a randomly initialized
+    structure for shape/plumbing work instead.
 
     Raises ``RuntimeError`` on any completeness failure: an unexpected,
     missing, or duplicate-claimed key, or divergent ``cond_proj`` copies.
@@ -611,7 +616,7 @@ def build_waypoint_dit(
 
     with torch.device("meta"):
         dit = WaypointDiT(config)
-    dit.cast_serving_dtypes()
+    dit.cast_serving_dtypes(precision, at)
     dit.to_empty(device=device)
     # MUST follow to_empty, which un-aliases the shared cond_proj.
     dit.retie_cond_proj()

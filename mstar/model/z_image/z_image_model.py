@@ -25,7 +25,7 @@ from collections.abc import Hashable
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, with_build_dtype
 from mstar.engine.state import Array, Attend, Block, Read
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -290,34 +290,38 @@ class ZImageModel(Model):
             for cap_len in self.capture_caption_lengths
         ]
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
+    def get_submodule(
+        self, node_name: str, device="cpu", tp_group=None, precision: NodePrecision = NodePrecision(None),
+    ):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device)
+        submodule = self._create_submodule(node_name, device, precision)
         self._submodule_cache[node_name] = submodule
         return submodule
 
-    def _create_submodule(self, node_name: str, device) -> NodeSubmodule | None:
+    def _create_submodule(self, node_name: str, device, precision: NodePrecision) -> NodeSubmodule | None:
         if self.skip_weight_loading:
             return None
         from mstar.model.z_image.weight_loader import build_text_encoder, build_transformer, build_vae
 
         if node_name == "text_encoder":
             return ZImageTextEncoderSubmodule(
-                build_text_encoder(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype), self.config,
+                build_text_encoder(self.config, self.snapshot, device, precision, at="encoder"), self.config,
                 max_batch_size=self.max_batch_size,
                 capture_walk=ENCODE_TEXT_WALK if self.accelerator_graph else None,
             )
         if node_name == "vae_decoder":
             return ZImageVaeDecoderSubmodule(
-                build_vae(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype), self.config,
+                build_vae(self.config, self.snapshot, device, precision, at="vae"), self.config,
                 max_batch_size=self.max_batch_size,
                 compile_decode=self.vae_compile,
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.capture_sizes],
             )
         if node_name == "dit":
-            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
-            transformer = build_transformer(self.config, self.snapshot, device)
+            # a quantized dit keeps its build dtypes: bf16, with any fp32 modules its policy names
+            transformer = build_transformer(
+                self.config, self.snapshot, device, with_build_dtype(precision, torch.bfloat16), at="transformer",
+            )
             selection = select_linears(
                 transformer, self.linear_dtype, QUANTIZABLE_LINEARS, self.linear_keep_bf16, "Z-Image transformer",
             )

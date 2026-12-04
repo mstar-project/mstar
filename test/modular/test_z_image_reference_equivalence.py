@@ -79,9 +79,9 @@ def _psnr(a, b):
 
 def test_trajectory_and_image_match_oracle(model, meta):
     engine_inputs = ModelInputsFromEngine(request_ids=["oracle"], per_request_info={})
-    text = model.get_submodule("text_encoder", device=DEVICE)
-    dit = model.get_submodule("dit", device=DEVICE)
-    decoder = model.get_submodule("vae_decoder", device=DEVICE)
+    text = model.get_submodule("text_encoder", device=DEVICE, precision=model.get_node_precision("text_encoder"))
+    dit = model.get_submodule("dit", device=DEVICE, precision=model.get_node_precision("dit"))
+    decoder = model.get_submodule("vae_decoder", device=DEVICE, precision=model.get_node_precision("vae_decoder"))
     ids = model.tokenize(meta["prompt"])
     text_len = int(ids.shape[0])
     with torch.no_grad():

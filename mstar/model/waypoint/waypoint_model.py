@@ -41,7 +41,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import (
     DEFAULT_PARTITION,
 )
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -589,18 +589,17 @@ class WaypointModel(Model):
         self, node_name: str, device: str = "cpu", tp_group=None,
         precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # precision/tp_group exist for interface parity only: the dit
-        # allocates in ``DIT_PRECISION`` and nothing shards yet.
+        # tp_group exists for interface parity only: nothing shards yet
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device)
+        submodule = self._create_submodule(node_name, device, precision)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Waypoint submodule for node %s", node_name)
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str = "cpu",
+        self, node_name: str, device: str, precision: NodePrecision,
     ) -> NodeSubmodule | None:
         """Construct one node's submodule. None in dummy mode and for unknown
         nodes, which makes the engine run that node without real computation."""
@@ -612,11 +611,11 @@ class WaypointModel(Model):
             from mstar.model.waypoint.weight_loader import build_waypoint_dit
 
             dit = build_waypoint_dit(
-                self.config, self.checkpoint_dir, device=device,
+                self.config, self.checkpoint_dir, device=device, precision=precision, at="dit",
             )
-            return WaypointDitSubmodule(dit, self._taehv_weights(device), self.config)
+            return WaypointDitSubmodule(dit, self._taehv_weights(device, precision), self.config)
         if node_name == VAE_ENCODER_NODE:
-            return WaypointVaeEncoderSubmodule(self._taehv_weights(device), self.config)
+            return WaypointVaeEncoderSubmodule(self._taehv_weights(device, precision), self.config)
         logger.warning("Waypoint has no submodule for node %r; running it dummy.", node_name)
         return None
 
@@ -656,13 +655,14 @@ class WaypointModel(Model):
         ))
         self._checkpoints_resolved = True
 
-    def _taehv_weights(self, device: str) -> torch.nn.Module:
+    def _taehv_weights(self, device: str, precision: NodePrecision) -> torch.nn.Module:
         """The AE weights, built once and shared by both VAE nodes: they differ
-        only in per-request streaming state, not held here."""
+        only in per-request streaming state, not held here. The AE loads fp32 and
+        is cast to the policy of the node that builds it first. The engine refuses
+        the two nodes if their policies differ on the AE."""
         if self._taehv is None:
             from mstar.model.waypoint.components.taehv import load_taehv
 
-            self._taehv = load_taehv(self.ae_uri, cache_dir=self.cache_dir).to(
-                device=device, dtype=torch.bfloat16
-            )
+            taehv = load_taehv(self.ae_uri, cache_dir=self.cache_dir)
+            self._taehv = apply_precision(taehv, precision, at="taehv").to(device)
         return self._taehv

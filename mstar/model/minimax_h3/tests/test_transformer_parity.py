@@ -19,6 +19,7 @@ if not hasattr(diffusers, "MiniMaxH3Transformer3DModel"):
 
 from safetensors.torch import save_file  # noqa: E402
 
+from mstar.engine.precision import NodePrecision  # noqa: E402
 from mstar.model.minimax_h3 import weight_loader  # noqa: E402
 from mstar.model.minimax_h3.components.layout import (  # noqa: E402
     T_AUDIO,
@@ -85,8 +86,8 @@ def models(tmp_path_factory):
     (root / "FL2VA" / "transformer").mkdir(parents=True)
     save_file(state, str(root / "FL2VA" / "transformer" / "model.safetensors"))
     config = H3Config(transformer=CFG)
-    dit = weight_loader.build_transformer(config, root, "cpu", dtype=torch.float32)
-    conditioner = weight_loader.build_text_conditioner(config, root, "cpu", dtype=torch.float32)
+    dit = weight_loader.build_transformer(config, root, "cpu", precision=NodePrecision(torch.float32))
+    conditioner = weight_loader.build_text_conditioner(config, root, "cpu", precision=NodePrecision(torch.float32))
     return dit, conditioner, _diffusers_model(state, CFG)
 
 

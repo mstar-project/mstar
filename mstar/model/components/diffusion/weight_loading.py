@@ -115,7 +115,3 @@ def load_native(
         logger.info("%s: skipped %d checkpoint keys by design (%s...)", what, len(skipped), skipped[:2])
     return module.eval()
 
-
-def materialize(module: torch.nn.Module, dtype: torch.dtype, device) -> torch.nn.Module:
-    module.to(dtype)  # on meta: storage is allocated directly in the serving dtype below
-    return module.to_empty(device=device)

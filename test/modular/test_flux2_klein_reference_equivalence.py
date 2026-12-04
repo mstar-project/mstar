@@ -58,6 +58,11 @@ STEP_MAX_ABS = 0.0
 MIN_PSNR_DB = 40.0
 
 
+def _node(model, name):
+    """``name``'s submodule in its own policy, as the engine builds it."""
+    return model.get_submodule(name, device=DEVICE, precision=model.get_node_precision(name))
+
+
 def _hf_cache_has_checkpoint() -> bool:
     dirname = f"models--{MODEL_REPO.replace('/', '--')}"
     for env in ("HF_HUB_CACHE", "HF_HOME"):
@@ -150,7 +155,7 @@ def _load_png(path: Path) -> torch.Tensor:
 
 
 def test_text_encoder_matches_oracle(model, meta):
-    sub: Qwen3TextEncoderSubmodule = model.get_submodule("text_encoder", device=DEVICE)
+    sub: Qwen3TextEncoderSubmodule = _node(model, "text_encoder")
     with torch.no_grad():
         embeds = _text_embeds(sub, IMAGE_GEN_WALK, model.tokenize(meta["prompt"])).cpu()
     expected = torch.load(ORACLE_DIR / "t2i" / "prompt_embeds.pt")
@@ -161,7 +166,7 @@ def test_text_encoder_matches_oracle(model, meta):
 
 
 def test_initial_noise_matches_oracle(model, meta):
-    dit: KleinDenoiseSubmodule = model.get_submodule("dit", device=DEVICE)
+    dit: KleinDenoiseSubmodule = _node(model, "dit")
     node_inputs = dit.prepare_inputs(IMAGE_GEN_WALK, _fwd_info(meta, 0, meta["seed"], rid_handle=_NOISE_RID),
                                      {TEXT_EMBEDS: [torch.zeros(1, 512, model.config.transformer.joint_attention_dim)]})
     expected = torch.load(ORACLE_DIR / "t2i" / "latents_init.pt")[0]
@@ -172,9 +177,9 @@ def test_initial_noise_matches_oracle(model, meta):
 
 
 def test_denoise_trajectory_and_image_match_oracle(model, meta):
-    text: Qwen3TextEncoderSubmodule = model.get_submodule("text_encoder", device=DEVICE)
-    dit: KleinDenoiseSubmodule = model.get_submodule("dit", device=DEVICE)
-    decoder: KleinVaeDecoderSubmodule = model.get_submodule("vae_decoder", device=DEVICE)
+    text: Qwen3TextEncoderSubmodule = _node(model, "text_encoder")
+    dit: KleinDenoiseSubmodule = _node(model, "dit")
+    decoder: KleinVaeDecoderSubmodule = _node(model, "vae_decoder")
     with torch.no_grad():
         embeds = _text_embeds(text, IMAGE_GEN_WALK, model.tokenize(meta["prompt"]))
         inputs = {TEXT_EMBEDS: [embeds]}
@@ -206,10 +211,10 @@ def test_edit_trajectory_and_image_match_oracle(model, meta):
     oracle; reference latents, text embeddings, every Euler step and the final image must match."""
     if "edit_prompt" not in meta:
         pytest.skip("oracle recorded with --skip-edit")
-    text: Qwen3TextEncoderSubmodule = model.get_submodule("text_encoder", device=DEVICE)
-    encoder: KleinVaeEncoderSubmodule = model.get_submodule("vae_encoder", device=DEVICE)
-    dit: KleinDenoiseSubmodule = model.get_submodule("dit", device=DEVICE)
-    decoder: KleinVaeDecoderSubmodule = model.get_submodule("vae_decoder", device=DEVICE)
+    text: Qwen3TextEncoderSubmodule = _node(model, "text_encoder")
+    encoder: KleinVaeEncoderSubmodule = _node(model, "vae_encoder")
+    dit: KleinDenoiseSubmodule = _node(model, "dit")
+    decoder: KleinVaeDecoderSubmodule = _node(model, "vae_decoder")
     reference = model.load_image(str(ORACLE_DIR / meta["edit_reference"]), "cpu").data  # [3, H, W] in [0, 1]
     ref_grids = [model.config.latent_grid(reference.shape[1], reference.shape[2])]
     with torch.no_grad():
@@ -249,10 +254,10 @@ def test_multi_reference_edit_matches_oracle(model, meta):
     every reference's latents in request order, the ids ``(10(i+1), h, w, 0)`` per grid, every step and the image."""
     if "edit_multi_prompt" not in meta:
         pytest.skip("oracle recorded without --refs N")
-    text: Qwen3TextEncoderSubmodule = model.get_submodule("text_encoder", device=DEVICE)
-    encoder: KleinVaeEncoderSubmodule = model.get_submodule("vae_encoder", device=DEVICE)
-    dit: KleinDenoiseSubmodule = model.get_submodule("dit", device=DEVICE)
-    decoder: KleinVaeDecoderSubmodule = model.get_submodule("vae_decoder", device=DEVICE)
+    text: Qwen3TextEncoderSubmodule = _node(model, "text_encoder")
+    encoder: KleinVaeEncoderSubmodule = _node(model, "vae_encoder")
+    dit: KleinDenoiseSubmodule = _node(model, "dit")
+    decoder: KleinVaeDecoderSubmodule = _node(model, "vae_decoder")
     references = [model.load_image(str(ORACLE_DIR / rel), "cpu").data for rel in meta["edit_multi_references"]]
     ref_grids = [model.config.latent_grid(ref.shape[1], ref.shape[2]) for ref in references]
     assert len(ref_grids) >= 2 and len({tuple(g) for g in ref_grids}) >= 2, "expected references of different sizes"

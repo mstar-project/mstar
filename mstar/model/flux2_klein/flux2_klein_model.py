@@ -39,7 +39,7 @@ import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, with_build_dtype
 from mstar.engine.resources.lora.checkpoint import LoraFile
 from mstar.engine.state import Array, Attend, Block, Read
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
@@ -407,44 +407,51 @@ class Flux2KleinModel(Model):
         """Output sizes whose VAE decode is warmed at load: the generation and edit capture sizes."""
         return list(dict.fromkeys([*self.capture_sizes, *self.capture_edit_sizes]))
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
+    def get_submodule(
+        self, node_name: str, device="cpu", tp_group=None, precision: NodePrecision = NodePrecision(None),
+    ):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device)
+        submodule = self._create_submodule(node_name, device, precision)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("loaded FLUX.2 klein submodule for node %s", node_name)
         return submodule
 
-    def _vae_module(self, device):
+    def _vae_module(self, device, precision: NodePrecision):
+        """The VAE that vae_encoder and vae_decoder share, in the policy of the node
+        that builds it first. The engine refuses the two nodes if their policies
+        differ on the VAE."""
         if self._vae is None:
             from mstar.model.flux2_klein.weight_loader import build_vae
 
-            self._vae = build_vae(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype)
+            self._vae = build_vae(self.config, self.snapshot, device, precision, at="vae")
         return self._vae
 
-    def _create_submodule(self, node_name: str, device) -> NodeSubmodule | None:
+    def _create_submodule(self, node_name: str, device, precision: NodePrecision) -> NodeSubmodule | None:
         if self.skip_weight_loading:
             return None
         from mstar.model.flux2_klein.weight_loader import build_text_encoder, build_transformer
 
         if node_name == "text_encoder":
-            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device, dtype=_PRECISION.param_dtype)
+            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device, precision, at="encoder")
             return Qwen3TextEncoderSubmodule(
                 encoder, self.config.text_encoder, max_batch_size=self.max_batch_size,
                 capture_walk=ENCODE_TEXT_WALK if self.accelerator_graph else None,
             )
         if node_name == "vae_encoder":
-            return KleinVaeEncoderSubmodule(self._vae_module(device), self.config)
+            return KleinVaeEncoderSubmodule(self._vae_module(device, precision), self.config)
         if node_name == "vae_decoder":
             return KleinVaeDecoderSubmodule(
-                self._vae_module(device), self.config, max_batch_size=self.max_batch_size,
+                self._vae_module(device, precision), self.config, max_batch_size=self.max_batch_size,
                 compile_decode=self.vae_compile,
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.warmup_sizes()],
             )
         if node_name == "dit":
-            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
-            transformer = build_transformer(self.config, self.snapshot, device)
+            # a quantized dit keeps its build dtypes: bf16, with any fp32 modules its policy names
+            transformer = build_transformer(
+                self.config, self.snapshot, device, with_build_dtype(precision, torch.bfloat16), at="transformer",
+            )
             if self.loras:
                 from mstar.model.flux2_klein.weight_loader import apply_transformer_loras
 

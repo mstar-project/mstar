@@ -16,6 +16,7 @@ from pathlib import Path
 import torch
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.components.bigvgan import fold_weight_norm
 from mstar.model.components.diffusion.qwen3.encoder import Qwen3HiddenStateEncoder
 from mstar.model.components.diffusion.qwen3.weight_loading import (
@@ -24,11 +25,7 @@ from mstar.model.components.diffusion.qwen3.weight_loading import (
     qwen3_vl_text_skip,
     remap_qwen3_vl_text_key,
 )
-from mstar.model.components.diffusion.weight_loading import (
-    iter_transformers_component,
-    load_native,
-    materialize,
-)
+from mstar.model.components.diffusion.weight_loading import iter_transformers_component, load_native
 from mstar.model.components.qwen3_vit import VisionRotaryEmbedding
 from mstar.model.components.qwen_vision import QwenVisionConfig, QwenVisionModel
 from mstar.model.loader.base import StackedParamRule, load_weights_into
@@ -78,14 +75,12 @@ def _check_inv_freq(stored: torch.Tensor, config: H3Config) -> None:
 
 def build_transformer(
     config: H3Config, snapshot: Path, device, comm_group: CommGroup | None = None,
-    dtype: torch.dtype = torch.bfloat16,
+    precision: NodePrecision = NodePrecision(torch.bfloat16, fp32_modules=H3DiT.FP32_MODULES), at: str | None = None,
 ) -> H3DiT:
     cfg = config.transformer
     with torch.device("meta"):
         dit = H3DiT(cfg, comm_group)
-    dit.to(dtype)
-    dit.keep_fp32()  # on meta: the fp32 modules are allocated in fp32, never rounded
-    dit.to_empty(device=device)
+    materialize(dit, precision, device, at=at)
 
     def skip(name: str) -> bool:
         return name.startswith(_TEXT_PREFIXES) or name == "rope.inv_freq"
@@ -106,11 +101,14 @@ def build_transformer(
     )
 
 
-def build_text_conditioner(config: H3Config, snapshot: Path, device, dtype: torch.dtype = torch.bfloat16):
+def build_text_conditioner(
+    config: H3Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    at: str | None = None,
+):
     cfg = config.transformer
     with torch.device("meta"):
         module = H3TextConditioner(cfg)
-    materialize(module, dtype, device)
+    materialize(module, precision, device, at=at)
 
     def skip(name: str) -> bool:
         return not name.startswith(_TEXT_PREFIXES)
@@ -122,13 +120,15 @@ def build_text_conditioner(config: H3Config, snapshot: Path, device, dtype: torc
     )
 
 
-def build_text_encoder(config: H3Config, snapshot: Path, device, dtype: torch.dtype = torch.bfloat16
-                       ) -> Qwen3HiddenStateEncoder:
+def build_text_encoder(
+    config: H3Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    at: str | None = None,
+) -> Qwen3HiddenStateEncoder:
     """Qwen3-VL-32B's language model through layer 50; the vision tower, the 14 layers
     after the tap, the final norm and the LM head stay on disk."""
     with torch.device("meta"):
         encoder = make_text_encoder(config.text)
-    materialize(encoder, dtype, device)
+    materialize(encoder, precision, device, at=at)
     skip = qwen3_vl_text_skip(config.text)
     return load_native(
         encoder, iter_transformers_component(Path(snapshot) / PARTITION / "text_encoder", device, skip=skip),
@@ -137,7 +137,9 @@ def build_text_encoder(config: H3Config, snapshot: Path, device, dtype: torch.dt
     )
 
 
-def build_vision_tower(snapshot: Path, device, dtype: torch.dtype = torch.bfloat16) -> QwenVisionModel:
+def build_vision_tower(
+    snapshot: Path, device, precision: NodePrecision = NodePrecision(torch.bfloat16), at: str | None = None,
+) -> QwenVisionModel:
     """Qwen3-VL-32B's vision tower with its deepstack mergers (FL2VA keyframes), from the
     text encoder's shards (``model.visual.``). Its rotary ``inv_freq`` is derived, fp32 as
     the reference keeps it, so completeness is over the persistent state."""
@@ -145,7 +147,7 @@ def build_vision_tower(snapshot: Path, device, dtype: torch.dtype = torch.bfloat
     config = QwenVisionConfig.from_hf(source)
     with torch.device("meta"):
         tower = QwenVisionModel(config)
-    materialize(tower, dtype, device)
+    materialize(tower, precision, device, at=at)
     tower.rotary_pos_emb.register_buffer(
         "inv_freq", VisionRotaryEmbedding(config).inv_freq.to(device), persistent=False,
     )
@@ -157,13 +159,14 @@ def build_vision_tower(snapshot: Path, device, dtype: torch.dtype = torch.bfloat
     return tower.eval()
 
 
-def build_video_decoder(config: H3Config, snapshot: Path, device, dtype: torch.dtype = torch.bfloat16
-                        ) -> H3VideoDecoder:
+def build_video_decoder(
+    config: H3Config, snapshot: Path, device,
+    precision: NodePrecision = NodePrecision(torch.bfloat16, fp32_modules=H3VideoDecoder.FP32_MODULES),
+    at: str | None = None,
+) -> H3VideoDecoder:
     with torch.device("meta"):
         vae = H3VideoDecoder(config.video_vae)
-    vae.to(dtype)
-    vae.keep_fp32()
-    vae.to_empty(device=device)
+    materialize(vae, precision, device, at=at)
 
     def skip(name: str) -> bool:
         return name.startswith(("encoder.", "quant_conv.")) or name == "decoder.mask_token"
@@ -175,11 +178,13 @@ def build_video_decoder(config: H3Config, snapshot: Path, device, dtype: torch.d
     )
 
 
-def build_keyframe_encoder(config: H3Config, snapshot: Path, device) -> H3KeyframeEncoder:
+def build_keyframe_encoder(
+    config: H3Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(None), at: str | None = None,
+) -> H3KeyframeEncoder:
     """The video VAE's encoder half (FL2VA keyframes), fp32 as the reference pins it."""
     with torch.device("meta"):
         encoder = H3KeyframeEncoder(config.video_encoder, config.video_vae)
-    encoder.to_empty(device=device)
+    materialize(encoder, precision, device, at=at)
 
     def skip(name: str) -> bool:
         return not name.startswith(("encoder.", "quant_conv."))
@@ -191,13 +196,15 @@ def build_keyframe_encoder(config: H3Config, snapshot: Path, device) -> H3Keyfra
     )
 
 
-def build_audio_vae(config: H3Config, snapshot: Path, device) -> H3AudioDecoder:
+def build_audio_vae(
+    config: H3Config, snapshot: Path, device, precision: NodePrecision = NodePrecision(None), at: str | None = None,
+) -> H3AudioDecoder:
     """The audio VAE's decoder half, fp32 as the reference keeps it. The encoder and the
     posterior heads (``encoder.``, ``pre_block.``, ``mean_proj.``, ``logs_proj.``) stay on
     disk; weight-norm pairs are folded on ``device``, as the reference evaluates them."""
     with torch.device("meta"):
         vae = H3AudioDecoder(config.audio_vae)
-    vae.to_empty(device=device)
+    materialize(vae, precision, device, at=at)
 
     def skip(name: str) -> bool:
         return not name.startswith(("dec_in_proj.", "decoder."))

@@ -38,7 +38,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, apply_precision, load_dtype, with_build_dtype
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -509,32 +509,40 @@ class LTX25Model(Model):
         # nothing needs a shard_dim.
         return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
+    def get_submodule(
+        self, node_name: str, device="cpu", tp_group=None, precision: NodePrecision = NodePrecision(None),
+    ):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, tp_group)
+        submodule = self._create_submodule(node_name, device, tp_group, precision)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("loaded LTX-2.5 submodule for node %s", node_name)
         return submodule
 
-    def _create_submodule(self, node_name: str, device, tp_group=None) -> NodeSubmodule | None:
+    def _create_submodule(self, node_name: str, device, tp_group, precision: NodePrecision) -> NodeSubmodule | None:
         if self.skip_weight_loading:
             return None
         from mstar.model.ltx2_5 import weight_loader
 
         snapshot = self.snapshot
+        build_precision = with_build_dtype(precision, torch.bfloat16)
+
+        def load(cls, path: str, at: str):
+            return apply_precision(
+                cls.from_pretrained(path, torch_dtype=load_dtype(build_precision)), build_precision, at,
+            )
+
         if node_name == TEXT_ENCODER_NODE:
-            dtype = _NODE_PRECISION[TEXT_ENCODER_NODE].param_dtype
             return LTXTextEncoderSubmodule(
-                weight_loader.build_text_encoder(self.config, snapshot, device, dtype=dtype),
-                weight_loader.build_connectors(self.config, snapshot, device, dtype=dtype),
+                weight_loader.build_text_encoder(self.config, snapshot, device, precision, at="gemma"),
+                weight_loader.build_connectors(self.config, snapshot, device, precision, at="connectors"),
                 self.config, max_batch_size=self.max_batch_size,
             )
         if node_name == DIT_NODE:
             return LTXDenoiseSubmodule(
                 weight_loader.build_transformer(
-                    self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
+                    self.config, snapshot, device, comm_group=tp_group, precision=precision, at="transformer",
                 ),
                 self.config,
                 loop_name=DENOISE_LOOP,
@@ -551,7 +559,7 @@ class LTX25Model(Model):
         if node_name == VAE_DECODER_NODE:
             from diffusers import AutoencoderKLLTX2Video
 
-            vae = AutoencoderKLLTX2Video.from_pretrained(str(snapshot / "vae"), torch_dtype=torch.bfloat16)
+            vae = load(AutoencoderKLLTX2Video, str(snapshot / "vae"), "vae")
             warm = self._decode_shapes()
             return LTXVideoDecoderSubmodule(
                 vae.to(device).eval(), self.config, tile_min_pixels=self.vae_tile_min_pixels,
@@ -561,9 +569,7 @@ class LTX25Model(Model):
             from diffusers import AutoencoderKLLTX2Video
             from diffusers.pipelines.ltx2.latent_upsampler import LTX2LatentUpsamplerModel
 
-            upsampler = LTX2LatentUpsamplerModel.from_pretrained(
-                str(snapshot / "latent_upsampler"), torch_dtype=torch.bfloat16,
-            )
+            upsampler = load(LTX2LatentUpsamplerModel, str(snapshot / "latent_upsampler"), "upsampler")
             # the latent statistics only; the VAEs themselves live on the decoder nodes
             vae_cfg = AutoencoderKLLTX2Video.load_config(str(snapshot / "vae"))
             submodule = LTXLatentUpsamplerSubmodule(
@@ -578,8 +584,8 @@ class LTX25Model(Model):
             from diffusers import AutoencoderKLLTX2Audio
             from diffusers.pipelines.ltx2.vocoder import LTX2VocoderWithBWE
 
-            audio_vae = AutoencoderKLLTX2Audio.from_pretrained(str(snapshot / "audio_vae"), torch_dtype=torch.bfloat16)
-            vocoder = LTX2VocoderWithBWE.from_pretrained(str(snapshot / "vocoder"), torch_dtype=torch.bfloat16)
+            audio_vae = load(AutoencoderKLLTX2Audio, str(snapshot / "audio_vae"), "audio_vae")
+            vocoder = load(LTX2VocoderWithBWE, str(snapshot / "vocoder"), "vocoder")
             return LTXAudioDecoderSubmodule(audio_vae.to(device).eval(), vocoder.to(device).eval(), self.config)
         logger.warning("LTX-2.5 has no submodule for node %r; running it dummy", node_name)
         return None

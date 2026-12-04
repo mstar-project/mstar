@@ -144,7 +144,10 @@ def main():
     )
     model.set_config(Flux2KleinConfig.from_snapshot(resolve_snapshot_dir(args.repo)))
     t0 = time.perf_counter()
-    subs = {name: model.get_submodule(name, device=device) for name in ("text_encoder", "dit", "vae_decoder")}
+    subs = {
+        name: model.get_submodule(name, device=device, precision=model.get_node_precision(name))
+        for name in ("text_encoder", "dit", "vae_decoder")
+    }
     torch.cuda.synchronize()
     print(f"loaded in {time.perf_counter() - t0:.1f}s; peak alloc {torch.cuda.max_memory_allocated() / 2**30:.2f} GiB")
     oracle = Path(args.oracle_dir) if args.oracle_dir else None

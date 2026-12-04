@@ -316,7 +316,7 @@ def test_model_resolves_variant_artifacts_before_first_module_allocation(
         calls.append(("taehv", source, kwargs))
         return Path("/resolved/taehv1_5.pth")
 
-    def build_dit(config, checkpoint_dir, device):
+    def build_dit(config, checkpoint_dir, device, precision, at):
         calls.append(("allocate", checkpoint_dir, device))
         return torch.nn.Linear(1, 1)
 
@@ -362,7 +362,7 @@ def test_model_resolves_variant_artifacts_before_first_module_allocation(
         ae_revision="ae-rev",
     )
 
-    model.get_submodule(DIT_NODE)
+    model.get_submodule(DIT_NODE, precision=model.get_node_precision(DIT_NODE))
 
     # AE load trails allocation rather than gating it: ``_taehv_weights`` is
     # evaluated as part of the same return statement, after

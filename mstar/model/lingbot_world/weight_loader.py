@@ -1,8 +1,9 @@
 """Build the LingBot-World causal DiT from its safetensors shards.
 
-The checkpoint is fp32 in the original Wan layout; the module keeps those
-names, so loading is a strict key match plus a cast to bf16 (round to nearest,
-as the reference's ``model.to(dtype=torch.bfloat16)``).
+The checkpoint is fp32 in the original Wan layout, and the module keeps those
+names. Loading is a strict key match, and each tensor is cast to its param's
+dtype as it is copied in, bf16 by default (round to nearest, as the reference's
+``model.to(dtype=torch.bfloat16)``).
 """
 
 import json
@@ -10,6 +11,7 @@ import os
 
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.lingbot_world.components.dit import LingBotCausalDiT
 from mstar.model.lingbot_world.config import LingBotWorldConfig
 
@@ -26,7 +28,7 @@ def resolve_dit_dir(repo_or_dir: str, cache_dir: str | None = None) -> str:
 
 def build_lingbot_dit(
     config: LingBotWorldConfig, repo_or_dir: str, device: str = "cuda", cache_dir: str | None = None,
-    dtype: torch.dtype = torch.bfloat16,
+    precision: NodePrecision = NodePrecision(torch.bfloat16), at: str | None = None,
 ) -> LingBotCausalDiT:
     from safetensors import safe_open
 
@@ -40,7 +42,7 @@ def build_lingbot_dit(
 
     with torch.device("meta"):
         dit = LingBotCausalDiT(config)
-    dit = dit.to(dtype).to_empty(device=device).eval().requires_grad_(False)
+    dit = materialize(dit, precision, device, at=at).eval().requires_grad_(False)
     params = dict(dit.named_parameters())
     missing = set(params) - set(weight_map)
     unexpected = set(weight_map) - set(params)
@@ -62,7 +64,7 @@ def build_lingbot_dit(
                 tensor = f.get_tensor(name)
                 if tuple(tensor.shape) != tuple(params[name].shape):
                     raise ValueError(f"{name}: checkpoint {tuple(tensor.shape)} vs module {tuple(params[name].shape)}")
-                params[name].data.copy_(tensor.to(torch.bfloat16))
+                params[name].data.copy_(tensor)
                 loaded.add(name)
     # the index can list a tensor its shard lacks; ``to_empty`` left that one uninitialized
     if unloaded := set(params) - loaded:

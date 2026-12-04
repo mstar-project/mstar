@@ -560,7 +560,7 @@ def _tiny_klein(monkeypatch, available: bool, **kwargs):
     )
     from mstar.model.flux2_klein import weight_loader
 
-    def build(config, snapshot, device):
+    def build(config, snapshot, device, precision, at):
         torch.manual_seed(0)
         return Flux2DiT(config.transformer).to(torch.bfloat16)
 
@@ -580,7 +580,7 @@ def _tiny_klein(monkeypatch, available: bool, **kwargs):
         return real_deepcopy(x, memo)
 
     monkeypatch.setattr("mstar.model.flux2_klein.flux2_klein_model.copy.deepcopy", spy)
-    return model._create_submodule("dit", torch.device("cpu")), copies
+    return model._create_submodule("dit", torch.device("cpu"), model.get_node_precision("dit")), copies
 
 
 def test_the_twin_is_a_copy_taken_before_quantizing_and_only_when_something_was(monkeypatch):

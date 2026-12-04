@@ -261,7 +261,7 @@ _TEST_COMPILE_DIT = os.environ.get("WAN22_TEST_COMPILE_DIT", "0").lower() in ("1
 def dit_submodule() -> Wan22DitSubmodule:
     model = Wan22Model(model_path_hf=MODEL_REPO)
     model.config.compile_dit = _TEST_COMPILE_DIT
-    submodule = model.get_submodule("dit", device=str(DEVICE))
+    submodule = model.get_submodule("dit", device=str(DEVICE), precision=model.get_node_precision("dit"))
     return submodule.to(DEVICE)
 
 
@@ -674,7 +674,7 @@ def test_final_latents_and_decode_psnr(t2v_trajectory, oracle_meta, dit_submodul
     dit_submodule.to("cpu")  # make room for the decode workspace
     torch.cuda.empty_cache()
     model = Wan22Model(model_path_hf=MODEL_REPO)
-    decoder = model.get_submodule("vae_decoder").to(DEVICE)
+    decoder = model.get_submodule("vae_decoder", precision=model.get_node_precision("vae_decoder")).to(DEVICE)
     with torch.no_grad():
         outputs = _drive(
             decoder, "video_gen", t2v_trajectory["fwd_info"], {"latents": [final_latents]}
@@ -713,7 +713,7 @@ def test_tiled_decode_matches_untiled(oracle_meta):
     latent = torch.load(ORACLE_DIR / "final_latents.pt", map_location="cpu").to(DEVICE)
 
     model = Wan22Model(model_path_hf=MODEL_REPO)
-    decoder = model.get_submodule("vae_decoder").to(DEVICE)
+    decoder = model.get_submodule("vae_decoder", precision=model.get_node_precision("vae_decoder")).to(DEVICE)
     meta = _step_metadata(oracle_meta)
     fwd_info = _fwd_info("video_gen", meta, seed=oracle_meta["seed"])
     with torch.no_grad():

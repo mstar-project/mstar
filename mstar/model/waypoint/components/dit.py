@@ -179,15 +179,16 @@ class WaypointDiT(nn.Module):
         this."""
         return self.patchify.weight.dtype
 
-    def cast_serving_dtypes(self) -> "WaypointDiT":
-        """Apply ``DIT_PRECISION``: bf16 everywhere but the fp32 islands.
+    def cast_serving_dtypes(self, precision: NodePrecision = DIT_PRECISION, at: str | None = None) -> "WaypointDiT":
+        """Apply ``precision``, by default ``DIT_PRECISION``: bf16 everywhere but
+        the fp32 islands. ``at`` is as in `materialize`.
 
         Called on the **meta** module before ``to_empty(device)`` so storage is
         allocated directly in the serving dtype. The cast keeps each param's
         identity, so the ``cond_proj`` aliasing survives it (``to_empty`` does
         not), and no retie is needed here.
         """
-        return apply_precision(self, DIT_PRECISION)
+        return apply_precision(self, precision, at)
 
     def retie_cond_proj(self) -> "WaypointDiT":
         """Alias blocks 1..23's six ``cond_proj`` matrices onto block 0's.

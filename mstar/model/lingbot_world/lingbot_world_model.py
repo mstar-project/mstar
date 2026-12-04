@@ -31,7 +31,7 @@ import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, load_dtype
 from mstar.engine.resources import NodeResourceSpec, RaggedAttentionConfig, RaggedCrossAttentionSpec, ResourceReqConfig
 from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVReqConfig, RollingKVSpec
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
@@ -390,10 +390,10 @@ class LingBotWorldModel(Model):
         precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device)
+            self._submodule_cache[node_name] = self._create_submodule(node_name, device, precision)
         return self._submodule_cache[node_name]
 
-    def _create_submodule(self, node_name: str, device: str) -> NodeSubmodule | None:
+    def _create_submodule(self, node_name: str, device: str, precision: NodePrecision) -> NodeSubmodule | None:
         if self.skip_weight_loading:
             return None
         if node_name == "text_encoder":
@@ -404,7 +404,7 @@ class LingBotWorldModel(Model):
 
             # The reference T5 is eager attention; transformers 5 defaults UMT5 to SDPA.
             encoder = UMT5EncoderModel.from_pretrained(
-                UMT5_DIFFUSERS_REPO, subfolder="text_encoder", torch_dtype=torch.bfloat16,
+                UMT5_DIFFUSERS_REPO, subfolder="text_encoder", torch_dtype=load_dtype(precision),
                 cache_dir=self.cache_dir, attn_implementation="eager",
             ).eval()
             return Wan22TextEncoderSubmodule(encoder, Wan22Config(text_max_seq_len=self.config.text_len))
@@ -415,7 +415,8 @@ class LingBotWorldModel(Model):
             if self.config.reference_numerics:
                 require_flash_attn()
             dit = build_lingbot_dit(
-                self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir, dtype=_DIT_DTYPE,
+                self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir,
+                precision=precision, at="dit",
             )
             cfg = self.config
             return LingBotDitSubmodule(

@@ -26,7 +26,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.precision import NodePrecision
+from mstar.engine.precision import NodePrecision, with_build_dtype
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
@@ -35,6 +35,8 @@ from mstar.model.components.diffusion.attention import dit_entry, refuse_attenti
 from mstar.model.components.video_encode import encode_mp4
 from mstar.model.media_limits import PILLOW_IMAGE_FORMATS, check_image_size
 from mstar.model.minimax_h3.components.layout import H3Layout
+from mstar.model.minimax_h3.components.transformer import H3DiT
+from mstar.model.minimax_h3.components.video_vae import H3VideoDecoder
 from mstar.model.minimax_h3.config import (
     AUDIO_CHANNELS,
     AUDIO_DECODER_NODE,
@@ -157,6 +159,11 @@ MAX_KEYFRAMES = 2
 # A ceiling for the loop graph; a request runs its own step count (get_loop_caps).
 MAX_INFERENCE_STEPS = 200
 CANVAS_MULTIPLE = 32  # the VAE's 16 times the transformer's 2-wide patch
+# the modules the reference keeps fp32 in the parts it loads bf16
+_FP32_MODULES = {
+    DIT_NODE: tuple(f"transformer.{name}" for name in H3DiT.FP32_MODULES),
+    VAE_DECODER_NODE: tuple(f"vae.{name}" for name in H3VideoDecoder.FP32_MODULES),
+}
 
 
 class H3Model(Model):
@@ -598,49 +605,59 @@ class H3Model(Model):
 
     # ------------------------------------------------------------- loading
     def get_node_precision(self, node_name: str) -> NodePrecision:
-        """The checkpoint's dtypes, no autocast: bf16, with the reference's fp32
-        modules and step math."""
-        del node_name
-        return NodePrecision(None, autocast=False)
+        """The dtypes each part is built in, no autocast: bf16 with the
+        reference's fp32 modules, and fp32 for the keyframe encoder and the audio
+        VAE, as the reference keeps them."""
+        return NodePrecision(None, fp32_modules=_FP32_MODULES.get(node_name, ()), autocast=False)
 
     def get_default_sharding_config(self) -> ShardingConfig:
         # The dit shards its rows by rank (its sequence shard). No tensor parallelism: the
         # linears support it, but no config or test runs it.
         return ShardingConfig(groups=[], tp_enabled_nodes=set(), shard_dim={})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
+    def get_submodule(
+        self, node_name: str, device="cpu", tp_group=None, precision: NodePrecision = NodePrecision(None),
+    ):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, tp_group)
+        submodule = self._create_submodule(node_name, device, tp_group, precision)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("loaded MiniMax-H3 submodule for node %s", node_name)
         return submodule
 
-    def _create_submodule(self, node_name: str, device, tp_group=None) -> NodeSubmodule | None:
+    def _create_submodule(self, node_name: str, device, tp_group, precision: NodePrecision) -> NodeSubmodule | None:
         if self.skip_weight_loading:
             return None
         from mstar.model.minimax_h3 import weight_loader
 
         snapshot, config = self.snapshot, self.config
+        # the parts the reference loads bf16. The keyframe encoder and the audio VAE are built fp32.
+        build_precision = with_build_dtype(precision, torch.bfloat16)
         if node_name == TEXT_ENCODER_NODE:
             return H3TextEncoderSubmodule(
-                weight_loader.build_text_encoder(config, snapshot, device),
-                weight_loader.build_text_conditioner(config, snapshot, device),
-                vision=weight_loader.build_vision_tower(snapshot, device), config=config,
+                weight_loader.build_text_encoder(config, snapshot, device, build_precision, at="encoder"),
+                weight_loader.build_text_conditioner(config, snapshot, device, build_precision, at="conditioner"),
+                vision=weight_loader.build_vision_tower(snapshot, device, build_precision, at="vision"), config=config,
             )
         if node_name == VAE_ENCODER_NODE:
-            return H3VaeEncoderSubmodule(weight_loader.build_keyframe_encoder(config, snapshot, device))
+            return H3VaeEncoderSubmodule(
+                weight_loader.build_keyframe_encoder(config, snapshot, device, precision, at="encoder"),
+            )
         if node_name == DIT_NODE:
             return H3DenoiseSubmodule(
-                weight_loader.build_transformer(config, snapshot, device, comm_group=tp_group),
+                weight_loader.build_transformer(config, snapshot, device, tp_group, build_precision, at="transformer"),
                 config, loop_name=DENOISE_LOOP,
                 max_batch_size=1, compile_blocks=self.compile, row_bucket=self.row_bucket,
             )
         if node_name == VAE_DECODER_NODE:
-            return H3VideoDecoderSubmodule(weight_loader.build_video_decoder(config, snapshot, device), config,
-                                           tile_batch=self.vae_tile_batch, compile_blocks=self.vae_compile)
+            return H3VideoDecoderSubmodule(
+                weight_loader.build_video_decoder(config, snapshot, device, build_precision, at="vae"), config,
+                tile_batch=self.vae_tile_batch, compile_blocks=self.vae_compile,
+            )
         if node_name == AUDIO_DECODER_NODE:
-            return H3AudioDecoderSubmodule(weight_loader.build_audio_vae(config, snapshot, device), config)
+            return H3AudioDecoderSubmodule(
+                weight_loader.build_audio_vae(config, snapshot, device, precision, at="audio_vae"), config,
+            )
         logger.warning("MiniMax-H3 has no submodule for node %r; running it dummy", node_name)
         return None

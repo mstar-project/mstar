@@ -155,8 +155,8 @@ def check_decode(device="cuda:1"):
     model = LTX25Model()
     meta = {"height": 544, "width": 960, "num_frames": 121, "fps": 24.0}
     shape = shape_from_metadata(model.config, meta)
-    video_dec = model.get_submodule("vae_decoder", device)
-    audio_dec = model.get_submodule("audio_decoder", device)
+    video_dec = model.get_submodule("vae_decoder", device, precision=model.get_node_precision("vae_decoder"))
+    audio_dec = model.get_submodule("audio_decoder", device, precision=model.get_node_precision("audio_decoder"))
     frames = video_dec.run_batch(latents=load("latents_007").to(device), shape=shape)["video_output"][0]
     ref = load("video")  # [F, H, W, 3], the node's layout
     diff = (frames.cpu().float() - ref.float())
@@ -228,7 +228,7 @@ def check_two_stage_seed(device="cuda:0"):
     model = LTX25Model()
     config = model.config
     meta = {"height": 1088, "width": 1920, "num_frames": 121, "fps": 24.0}
-    up = model.get_submodule(UPSAMPLER_NODE, device).run_batch(
+    up = model.get_submodule(UPSAMPLER_NODE, device, precision=model.get_node_precision(UPSAMPLER_NODE)).run_batch(
         latents=torch.load(two / "s1_final_video.pt").to(device),
         audio_latents=torch.load(two / "s1_final_audio.pt").to(device),
         shape=shape_from_metadata(config, {**meta, "height": 544, "width": 960}),   # stage 1 runs at half size

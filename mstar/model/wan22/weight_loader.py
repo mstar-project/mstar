@@ -27,7 +27,7 @@ from pathlib import Path
 
 import torch
 
-from mstar.engine.precision import NodePrecision, apply_precision
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.model.loader.base import load_weights_into
 from mstar.model.loader.iterators import iter_safetensors_file
 from mstar.model.wan22.components.dit import FP32_ISLANDS, Wan22DiT
@@ -100,18 +100,17 @@ def build_wan22_dit(
     model_path_hf: str,
     device: torch.device | str = "cpu",
     cache_dir: str | None = None,
-    dtype: torch.dtype = torch.bfloat16,
+    precision: NodePrecision = NodePrecision(torch.bfloat16, fp32_modules=FP32_ISLANDS),
+    at: str | None = None,
 ) -> Wan22DiT:
-    """Meta-build, materialize on ``device``, and load the checkpoint into a
-    ready-to-serve (eval-mode) native DiT:
-    ``dtype`` with the fp32 islands, cast on meta so storage is allocated once,
-    in its final dtype."""
+    """Meta-build, materialize on ``device`` in ``precision``'s dtypes, and load
+    the checkpoint into a ready-to-serve (eval-mode) native DiT. ``at`` is as in
+    `materialize`."""
     transformer_dir = resolve_transformer_dir(model_path_hf, cache_dir)
 
     with torch.device("meta"):
         dit = Wan22DiT(config)
-    apply_precision(dit, NodePrecision(dtype, fp32_modules=FP32_ISLANDS, autocast=False))
-    dit.to_empty(device=device)
+    materialize(dit, precision, device, at=at)
 
     params = dict(dit.named_parameters())
     unexpected: list[str] = []

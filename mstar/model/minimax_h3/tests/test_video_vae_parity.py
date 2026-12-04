@@ -18,6 +18,7 @@ if not hasattr(diffusers, "AutoencoderKLMiniMaxH3"):
 
 from safetensors.torch import save_file  # noqa: E402
 
+from mstar.engine.precision import NodePrecision  # noqa: E402
 from mstar.model.components.diffusion.attention import sdpa_attention  # noqa: E402
 from mstar.model.minimax_h3 import weight_loader  # noqa: E402
 from mstar.model.minimax_h3.config import H3Config, H3VideoVAEConfig  # noqa: E402
@@ -79,7 +80,9 @@ def decoders(tmp_path_factory):
     state = _random_decoder()
     (root / "FL2VA" / "video_vae" / "source").mkdir(parents=True)
     save_file(state, str(root / "FL2VA" / "video_vae" / "source" / "model.safetensors"))
-    ours = weight_loader.build_video_decoder(H3Config(video_vae=VAE), root, "cpu", dtype=torch.float32)
+    ours = weight_loader.build_video_decoder(
+        H3Config(video_vae=VAE), root, "cpu", precision=NodePrecision(torch.float32),
+    )
     reference = diffusers.AutoencoderKLMiniMaxH3(
         latent_channels=LATENT, block_out_channels=(8, 8, 8, 8, 8, 16), norm_num_groups=4,
         decoder_num_layers=LAYERS, decoder_num_attention_heads=HEADS, decoder_attention_head_dim=HEAD_DIM,
