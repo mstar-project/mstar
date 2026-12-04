@@ -230,6 +230,9 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
+        if self.config.dsa_long_context:
+            # the DSA resource selects per request on the host, so long context runs eager
+            return []
         if self._moe_capture_blocked(tp_world_size):
             return []
         prefill_batch_sizes = (
