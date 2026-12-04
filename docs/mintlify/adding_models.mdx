@@ -222,10 +222,17 @@ The YAML's `model` field is the registered name. For a first deployment, follow 
 
 ```yaml
 model: orpheus
+max_seq_len: 131072
 node_groups:
-  - node_names: [LLM, snac_decoder]
+  - node_names: [LLM]
     ranks: [0]
+    graph_walks: [prefill, decode]
+  - node_names: [snac_decoder]
+    ranks: [0]
+    graph_walks: [snac_chunk]
 ```
+
+Each node gets its own group on rank 0, and `graph_walks` lists the walks that group runs.
 
 ### Tuning resources per deployment {#tuning-resources-per-deployment}
 
