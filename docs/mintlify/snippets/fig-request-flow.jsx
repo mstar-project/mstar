@@ -2,14 +2,17 @@
 //
 //   <RequestFlowFigure caption="..." />
 //
+// The conductor gets only control messages. The data worker stores a request's input
+// tensors in the API server, and the workers read them from there; results go back
+// the same way. Both tensor paths loop around the conductor, one on each side.
 // Mintlify evaluates each snippet on its own, so the geometry sits inside the
 // component. Styles are in style.css (.mfig).
 
 export const RequestFlowFigure = ({ caption }) => {
-  const W = 480, BW = 150, BH = 36, GAP = 44, TOP = 4;
+  const W = 470, BW = 150, BH = 36, GAP = 44, TOP = 4;
   const x0 = (W - BW) / 2, x1 = x0 + BW;
   const boxes = ["Client", "Rust frontend", "Python API server", "Conductor", "GPU workers"];
-  const down = ["HTTP or WebSocket", "local bridge", "request", "start a walk"];
+  const down = ["HTTP or WebSocket", "msgpack over ZMQ", "control message", "start a walk"];
   const up = ["response", "chunks", null, null];
   const top = (i) => TOP + i * (BH + GAP);
   const mid = (i) => top(i) + BH / 2;
@@ -24,12 +27,31 @@ export const RequestFlowFigure = ({ caption }) => {
       </g>
     );
   };
-  const xr = x1 + 34, r = 8, yg = mid(4), ya = mid(2);
+  // A loop from the API server to the GPU workers (side -1, input tensors) or back
+  // (side 1, result tensors), at distance D from the centre line, its label midway.
+  const D = 186, r = 8, ya = mid(2), yg = mid(4);
+  const loop = (side, label) => {
+    const xe = side < 0 ? x0 - pad : x1 + pad;
+    const xl = W / 2 + side * D;
+    const [yFrom, yTo] = side < 0 ? [ya, yg] : [yg, ya];
+    const dy = yTo > yFrom ? 1 : -1;
+    const base = xe + side * head;
+    return (
+      <g key={label}>
+        <path
+          d={`M${xe} ${yFrom} L${xl - side * r} ${yFrom} Q${xl} ${yFrom} ${xl} ${yFrom + dy * r} L${xl} ${yTo - dy * r} Q${xl} ${yTo} ${xl - side * r} ${yTo} L${base} ${yTo}`}
+          fill="none" stroke="var(--fig-wire)" strokeWidth="1.25"
+        />
+        <path d={`M${xe} ${yTo} L${base} ${yTo - 3.25} L${base} ${yTo + 3.25} Z`} fill="var(--fig-wire)" />
+        <text x={(xe + xl) / 2} y={mid(3) + 4.5} textAnchor="middle" fill="var(--fig-wire)" fontSize="12.5">{label}</text>
+      </g>
+    );
+  };
 
   return (
     <figure className="mfig-wrap">
       <div className="mfig">
-        <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="A request goes from the client to the Rust frontend, the Python API server, the conductor and the GPU workers. Result tensors go from the GPU workers back to the API server without passing through the conductor." style={{ display: "block", maxWidth: W, margin: "0 auto", fontSize: 14 }}>
+        <svg viewBox={`0 0 ${W} ${H}`} width="100%" role="img" aria-label="A request goes from the client to the Rust frontend, the Python API server, the conductor and the GPU workers. The conductor gets a control message. Input tensors go from the API server to the GPU workers, and result tensors come back, both without passing through the conductor." style={{ display: "block", maxWidth: W, margin: "0 auto", fontSize: 14 }}>
           {boxes.map((name, i) => {
             const gpu = name === "GPU workers";
             return (
@@ -52,11 +74,8 @@ export const RequestFlowFigure = ({ caption }) => {
               <text x={xu + 10} y={(top(i) + BH + top(i + 1)) / 2 + 4.5} fill="var(--fig-muted)" fontSize="12.5">{label}</text>
             </g>
           ))}
-          <path d={`M${x1 + pad} ${yg} L${xr - r} ${yg} Q${xr} ${yg} ${xr} ${yg - r} L${xr} ${ya + r} Q${xr} ${ya} ${xr - r} ${ya} L${x1 + pad + head} ${ya}`}
-            fill="none" stroke="var(--fig-wire)" strokeWidth="1.25" />
-          <path d={`M${x1 + pad} ${ya} L${x1 + pad + head} ${ya - 3.25} L${x1 + pad + head} ${ya + 3.25} Z`} fill="var(--fig-wire)" />
-          <text x={xr + 10} y={mid(3) - 3} fill="var(--fig-wire)" fontSize="12.5">result tensors</text>
-          <text x={xr + 10} y={mid(3) + 14} fill="var(--fig-wire)" fontSize="12.5">skip the conductor</text>
+          {loop(-1, "input tensors")}
+          {loop(1, "result tensors")}
         </svg>
       </div>
       {caption && <figcaption className="mfig-caption">{caption}</figcaption>}

@@ -3,15 +3,15 @@
 //   <StreamingFigure caption="..." />
 //
 // The LLM writes 28 frames of 7 audio tokens each. The SNAC decoder runs on Orpheus's
-// default schedule (OrpheusModelConfig.snac_chunk_schedule): after 4 frames, then every
-// 2 frames three times, then every 4, and once more after the last frame. Mintlify
-// evaluates each snippet on its own, so the pieces sit inside the component. Styles
-// are in style.css (.mfig).
+// default schedule (OrpheusModelConfig.snac_chunk_schedule, then snac_chunk_frames): after
+// 4 frames, then every 2 frames three times, then every 4. When the LLM stops, a final
+// flush decodes the 2 frames left after frame 26. Mintlify evaluates each snippet on
+// its own, so the pieces sit inside the component. Styles are in style.css (.mfig).
 
 export const StreamingFigure = ({ caption }) => {
   const FRAMES = 28;
   const RUNS = [4, 6, 8, 10, 14, 18, 22, 26, 28];
-  const SPANS = [[1, 4, "4 frames"], [5, 10, "then every 2"], [11, 28, "then every 4"]];
+  const SPANS = [[1, 4, "4 frames"], [5, 10, "then every 2"], [11, 26, "then every 4"], [27, 28, "flush"]];
   const CELL = 13, GAP = 3;
   const [t, setT] = useState(FRAMES);
   const [playing, setPlaying] = useState(false);

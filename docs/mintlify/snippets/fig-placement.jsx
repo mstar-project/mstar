@@ -1,10 +1,13 @@
-// Four BAGEL deployments from the configs directory, one at a time, for Why M*:
+// Four BAGEL deployments from the configs directory, one at a time, for Why M* and
+// Configure a deployment:
 //
 //   <PlacementFigure caption="..." />
 //
 // Each placement is the node_groups block of its YAML file, shown beside the GPUs it
-// fills. Mintlify evaluates each snippet on its own, so the data sits inside the
-// component. Styles are in style.css (.mfig).
+// fills. Rank n runs on GPU n when every GPU is visible, so each box names both.
+// graph_walks lists go one item per line so the longest fits the column. Mintlify
+// evaluates each snippet on its own, so the data sits inside the component. Styles
+// are in style.css (.mfig).
 
 export const PlacementFigure = ({ caption }) => {
   const encoders = [["vit_encoder", "enc"], ["vae_encoder", "enc"], ["vae_decoder", "dec"]];
@@ -55,10 +58,18 @@ export const PlacementFigure = ({ caption }) => {
         "    ranks: [0]",
         "  - node_names: [LLM]",
         "    ranks: [0]",
-        "    graph_walks: [prefill_text, prefill_vit, prefill_vae]",
+        "    graph_walks:",
+        "      - prefill_text",
+        "      - prefill_vit",
+        "      - prefill_vae",
         "  - node_names: [LLM]",
         "    ranks: [1]",
-        "    graph_walks: [decode, image_gen, image_gen_head, image_gen_guided2, image_gen_guided3]",
+        "    graph_walks:",
+        "      - decode",
+        "      - image_gen",
+        "      - image_gen_head",
+        "      - image_gen_guided2",
+        "      - image_gen_guided3",
       ],
     },
     {
@@ -77,10 +88,13 @@ export const PlacementFigure = ({ caption }) => {
         "    ranks: [0]",
         "  - node_names: [LLM_cfg_text]",
         "    ranks: [1]",
-        "    graph_walks: [image_gen_cfg2, image_gen_cfg3]",
+        "    graph_walks:",
+        "      - image_gen_cfg2",
+        "      - image_gen_cfg3",
         "  - node_names: [LLM_cfg_img]",
         "    ranks: [2]",
-        "    graph_walks: [image_gen_cfg3]",
+        "    graph_walks:",
+        "      - image_gen_cfg3",
       ],
     },
   ];
@@ -90,7 +104,7 @@ export const PlacementFigure = ({ caption }) => {
   return (
     <figure className="mfig-wrap">
       <div className="mfig">
-        <div className="mfig-controls" role="group" aria-label="Deployment">
+        <div className="mfig-controls" role="group" aria-label="Deployment" style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))" }}>
           {configs.map((c) => (
             <button
               key={c.key}
@@ -103,7 +117,7 @@ export const PlacementFigure = ({ caption }) => {
             </button>
           ))}
         </div>
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(150px, 1fr))", gap: 12 }}>
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 12 }}>
           {config.gpus.map((nodes, gpu) => (
             <div
               key={gpu}
@@ -115,7 +129,7 @@ export const PlacementFigure = ({ caption }) => {
               }}
             >
               <div className={nodes.length ? "" : "mfig-muted"} style={{ fontSize: 13, fontWeight: 600, marginBottom: 10 }}>
-                GPU {gpu}
+                rank {gpu}<span className="mfig-muted" style={{ fontWeight: 400 }}> · GPU {gpu}</span>
               </div>
               <div style={{ display: "flex", flexDirection: "column", alignItems: "flex-start", gap: 6 }}>
                 {nodes.map(([name, role]) => (

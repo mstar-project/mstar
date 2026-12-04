@@ -3,6 +3,8 @@ title: "Configure a deployment"
 description: "Choose a model configuration, place workers on GPUs, and set limits for concurrent requests."
 ---
 
+import { PlacementFigure } from "/snippets/fig-placement.jsx";
+
 Every model ships with a default config. The [model table](/models#matrix) lists each model's key, its default YAML and its GPU count. To change where the model runs or how much memory it gets, copy that YAML and edit the copy.
 
 <a id="mstar-serve-1"></a>
@@ -113,7 +115,11 @@ A node can also take a budget per walk. A walk is a path a request takes through
 
 ## Choose a layout {#placement}
 
-Each worker process has a rank, and rank *n* runs on the *n*th visible GPU unless `rank_devices` says otherwise, so with `--gpus 2,3`, rank 0 runs on GPU 2. Start with the default layout. Change it in these cases:
+Each worker process has a rank, and rank *n* runs on the *n*th visible GPU unless `rank_devices` says otherwise, so with `--gpus 2,3`, rank 0 runs on GPU 2.
+
+<PlacementFigure caption="Four BAGEL configs from the configs directory, with every GPU visible." />
+
+Start with the default layout. Change it in these cases:
 
 | If | Try | Example |
 | --- | --- | --- |

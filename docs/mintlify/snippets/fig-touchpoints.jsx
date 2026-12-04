@@ -2,25 +2,27 @@
 //
 //   <TouchpointsFigure caption="..." />
 //
-// Mintlify evaluates each snippet on its own, so the pieces sit inside the component.
-// Styles are in style.css (.mfig).
+// Titles are the page's section names, read left to right, then top to bottom.
+// state_layout is a metadata key that process_prompt returns, not a call, so its box
+// names both. Two columns give that box room on one line. Mintlify evaluates each
+// snippet on its own, so the pieces sit inside the component. Styles are in style.css
+// (.mfig).
 
 export const TouchpointsFigure = ({ caption }) => {
-  const cols = [
-    ["Load", "once per process", "declare_state", "Checks the declarations, builds the resources and binds the handles."],
-    ["Intake", "once per request", "state_layout", "Turns the layout into pages and refuses what can never fit."],
-    ["Step", "once per batch", "declare_step", "Admits and plans the step, runs the forward and commits what it kept."],
-    ["Forward", "in each layer", "add, read", "Runs the declared kernel on each row’s entries."],
+  const cells = [
+    ["At load", "declare_state", "Checks the declarations, builds the resources and binds the handles."],
+    ["When a request arrives", "process_prompt → state_layout", "Turns the layout into pages and refuses what can never fit."],
+    ["On each step", "declare_step", "Admits and plans the step, runs the forward and commits what it kept."],
+    ["In the forward", "add, read", "Runs the declared kernel on each row’s entries."],
   ];
 
   return (
     <figure className="mfig-wrap">
       <div className="mfig">
-        <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 12 }}>
-          {cols.map(([name, when, call, engine]) => (
+        <div style={{ display: "grid", gridTemplateColumns: "repeat(2, minmax(0, 1fr))", columnGap: 14, rowGap: 24 }}>
+          {cells.map(([name, call, engine]) => (
             <div key={name} style={{ display: "flex", flexDirection: "column" }}>
-              <div style={{ fontWeight: 600, fontSize: 14 }}>{name}</div>
-              <div className="mfig-muted" style={{ fontSize: 12.5, marginBottom: 10 }}>{when}</div>
+              <div style={{ fontWeight: 600, fontSize: 14, marginBottom: 10 }}>{name}</div>
               <span className="mfig-node" style={{ "--c": "var(--fig-wire)", "--t": "color-mix(in srgb, var(--fig-wire) 12%, transparent)", whiteSpace: "nowrap", padding: "6px 4px", fontSize: 12 }}>
                 {call}
               </span>

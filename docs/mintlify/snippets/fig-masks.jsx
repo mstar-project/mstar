@@ -3,21 +3,22 @@
 //   <MasksFigure caption="..." />
 //
 // Entries 0 to 4 were kept by earlier steps and 5 to 7 are this step's adds, so a
-// query sits at 5, 6 or 7. Mintlify evaluates each snippet on its own, so the pieces
-// sit inside the component. Styles are in style.css (.mfig).
+// query sits at 5, 6 or 7. Mask names are right-aligned so each sits the same distance
+// from the first cell. Mintlify evaluates each snippet on its own, so the pieces sit
+// inside the component. Styles are in style.css (.mfig).
 
 export const MasksFigure = ({ caption }) => {
   const N = 8, KEPT = 5, WINDOW = 3;
-  const CELL = 23, GAP = 4;
+  const CELL = 20, GAP = 3, PAD = 8;
   const [q, setQ] = useState(6);
   const all = Array.from({ length: N }, (_, k) => k);
   const rows = [
     ["Causal()", (k) => k <= q, () => false, "k ≤ q"],
     [`Window(${WINDOW})`, (k) => k > q - WINDOW && k <= q, () => false, `q − ${WINDOW} < k ≤ q`],
-    ["Bidirectional()", () => true, () => false, "every entry in the row"],
+    ["Bidirectional()", () => true, () => false, "every entry this request has"],
     ["Block()", (k) => k >= KEPT, (k) => k < KEPT, "this step’s segment"],
   ];
-  const cols = `110px repeat(${N}, ${CELL}px) max-content`;
+  const cols = `max-content repeat(${N}, ${CELL}px) max-content`;
   const span = (a, b) => (b - a + 1) * CELL + (b - a) * GAP;
 
   return (
@@ -54,7 +55,7 @@ export const MasksFigure = ({ caption }) => {
             ))}
             <div />
             {rows.flatMap(([name, sees, absent, rule]) => [
-              <div key={name} className="mfig-mono" style={{ fontSize: 12 }}>{name}</div>,
+              <div key={name} className="mfig-mono" style={{ fontSize: 12, textAlign: "right", paddingRight: PAD, whiteSpace: "nowrap" }}>{name}</div>,
               ...all.map((k) => (
                 <div
                   key={name + k}
@@ -67,7 +68,7 @@ export const MasksFigure = ({ caption }) => {
                   }}
                 />
               )),
-              <div key={name + "-rule"} className="mfig-muted" style={{ fontSize: 12.5, paddingLeft: 6, whiteSpace: "nowrap" }}>{rule}</div>,
+              <div key={name + "-rule"} className="mfig-muted" style={{ fontSize: 12, paddingLeft: PAD, whiteSpace: "nowrap" }}>{rule}</div>,
             ])}
           </div>
         </div>

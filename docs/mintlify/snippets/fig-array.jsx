@@ -2,16 +2,18 @@
 //
 //   <ArrayFigure caption="..." />
 //
-// Each step adds one entry to every layer, so all layers have the same length at the
-// end of every step. Mintlify evaluates each snippet on its own, so the pieces sit
+// Each decode step adds one entry to every layer, so all layers have the same length
+// at the end of every step. One entry is outlined, not recoloured, since it is the same
+// kind as the rest. Mintlify evaluates each snippet on its own, so the pieces sit
 // inside the component. Styles are in style.css (.mfig).
 
 export const ArrayFigure = ({ caption }) => {
   const LAYERS = 3, MAX = 10, START = 5;
-  const CELL = 30, GAP = 4;
+  const CELL = 30, GAP = 6;
   const [n, setN] = useState(START);
-  const cols = `64px repeat(${MAX}, ${CELL}px)`;
+  const cols = `80px repeat(${MAX}, ${CELL}px)`;
   const pick = { layer: 1, pos: 2 };
+  const ring = { outline: "1.5px solid var(--fig-ink)", outlineOffset: 1.5 };
 
   return (
     <figure className="mfig-wrap">
@@ -27,7 +29,7 @@ export const ArrayFigure = ({ caption }) => {
             <span className="mfig-muted" style={{ fontSize: 12.5, fontVariantNumeric: "tabular-nums" }}>n = {n}</span>
           </div>
           <div style={{ display: "grid", gridTemplateColumns: cols, columnGap: GAP, rowGap: 8, alignItems: "center" }}>
-            <div />
+            <div className="mfig-muted" style={{ fontSize: 12.5 }}>log position</div>
             {Array.from({ length: MAX }, (_, i) => (
               <div key={i} className="mfig-muted" style={{ textAlign: "center", fontSize: 12.5, fontVariantNumeric: "tabular-nums" }}>
                 {i < n ? i : ""}
@@ -43,9 +45,10 @@ export const ArrayFigure = ({ caption }) => {
                     style={{
                       height: 26,
                       borderRadius: 4,
-                      border: i < n ? `1px solid ${hi ? "var(--fig-wire)" : "var(--fig-llm)"}` : "1px dashed var(--fig-rule)",
-                      background: i < n ? (hi ? "color-mix(in srgb, var(--fig-wire) 18%, transparent)" : "var(--fig-llm-tint)") : "transparent",
+                      border: i < n ? "1px solid var(--fig-llm)" : "1px dashed var(--fig-rule)",
+                      background: i < n ? "var(--fig-llm-tint)" : "transparent",
                       transition: "background-color 0.15s ease, border-color 0.15s ease",
+                      ...(hi ? ring : {}),
                     }}
                   />
                 );
@@ -57,8 +60,8 @@ export const ArrayFigure = ({ caption }) => {
               <div className="mfig-muted" style={{ fontSize: 12.5, textAlign: "center", marginTop: 4 }}>up to max_len</div>
             </div>
           </div>
-          <div style={{ display: "flex", alignItems: "center", gap: 8, marginTop: 14, fontSize: 12.5 }}>
-            <span style={{ width: 14, height: 14, borderRadius: 3, border: "1px solid var(--fig-wire)", background: "color-mix(in srgb, var(--fig-wire) 18%, transparent)" }} />
+          <div style={{ display: "flex", alignItems: "center", gap: 10, marginTop: 14, fontSize: 12.5 }}>
+            <span style={{ width: 14, height: 14, borderRadius: 3, border: "1px solid var(--fig-llm)", background: "var(--fig-llm-tint)", ...ring }} />
             <span>one entry: one token’s keys and values at one layer</span>
           </div>
         </div>

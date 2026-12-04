@@ -27,7 +27,7 @@ From these, the engine picks the storage, the page size, the precision and which
 
 M\* stores state as a list of entries, which the API calls an `Array`. For a KV cache, an entry is one token's keys and values, declared as `KVEntry(heads=..., head_dim=...)`, and each layer has its own list. Each step adds entries to the end of the list.
 
-<ArrayFigure caption="One request’s KV cache. Each step adds one entry to every layer, so all layers have the same length at the end of every step." />
+<ArrayFigure caption="One request’s KV cache. Each decode step adds one entry to every layer, so all layers have the same length at the end of every step." />
 
 An entry's place in the list, counted from 0, is its **log position**: the order it was added in. It isn't the token's RoPE position, and it isn't where the entry sits in memory.
 

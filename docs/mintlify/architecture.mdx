@@ -11,7 +11,7 @@ A model declares a graph of nodes. A request takes one or more paths through tha
 
 ## Follow a request {#processes}
 
-<RequestFlowFigure caption="Result tensors go from the GPU workers to the API server without passing through the conductor." />
+<RequestFlowFigure caption="Tensors go straight between the API server and the GPU workers. The conductor handles only control messages." />
 
 1. **Receive.** The Rust frontend accepts HTTP and WebSocket requests. A data-worker thread in the Python API server loads media and calls the model’s `process_prompt`. The API server holds the tokenizer and configuration. GPU workers load the model weights. [Frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/main.rs) · [Data worker](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/data_worker.py)
 2. **Dispatch.** The conductor chooses a replica, admits the request for dispatch, and starts the next walk in its plan. Control messages name the inputs. The workers read the tensor bytes from their producer over SHM, TCP, or RDMA, so bulk tensors never pass through the conductor. [Conductor](https://github.com/mstar-project/mstar/blob/main/mstar/conductor/conductor.py) · [Transport choices](/serving#tensor-transport)

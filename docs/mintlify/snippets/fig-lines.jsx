@@ -6,8 +6,10 @@
 //   }]} />
 //
 // In each panel the first series is M* and takes the accent colour, and the others
-// are grays. Mintlify evaluates each snippet on its own, so the helpers sit inside the
-// component. Styles are in style.css (.mfig).
+// are grays. The third series is dashed, since its light gray is faint on white and it
+// can sit on top of the second. The x axis is log2, so each doubling of concurrency
+// gets the same width. Mintlify evaluates each snippet on its own, so the helpers sit
+// inside the component. Styles are in style.css (.mfig).
 
 export const LinesFigure = ({ caption, panels = [], yLabel, xLabel = "Concurrent requests" }) => {
   const [hover, setHover] = useState(null);
@@ -15,11 +17,13 @@ export const LinesFigure = ({ caption, panels = [], yLabel, xLabel = "Concurrent
   const left = 50, right = 46, top = 12, bottom = 44;
   const pw = W - left - right, ph = H - top - bottom;
   const colors = ["var(--fig-wire)", "var(--fig-s2)", "var(--fig-s3)"];
+  const dashes = [undefined, undefined, "5 3"];
   const fmt = (v) => (Number.isInteger(v) ? String(v) : v.toFixed(1));
 
   const Panel = ({ panel, p }) => {
     const { x, series, yMax, yTicks } = panel;
-    const xi = (i) => left + (i * pw) / (x.length - 1);
+    const lo = Math.log2(x[0]), span = Math.log2(x[x.length - 1]) - lo;
+    const xi = (i) => left + ((Math.log2(x[i]) - lo) * pw) / span;
     const yv = (v) => top + ph - (v / yMax) * ph;
     const hi = hover && hover.p === p ? hover.i : null;
     const onMove = (e) => {
@@ -36,7 +40,7 @@ export const LinesFigure = ({ caption, panels = [], yLabel, xLabel = "Concurrent
           {series.map((s, k) => (
             <span key={s.name} style={{ display: "inline-flex", alignItems: "center", gap: 7 }}>
               <svg width="18" height="8" aria-hidden="true" style={{ display: "block" }}>
-                <line x1="0" y1="4" x2="18" y2="4" stroke={colors[k]} strokeWidth={k === 0 ? 2 : 1.5} />
+                <line x1="0" y1="4" x2="18" y2="4" stroke={colors[k]} strokeWidth={k === 0 ? 2 : 1.5} strokeDasharray={dashes[k]} />
               </svg>
               <span className={k === 0 ? "" : "mfig-muted"}>{s.name}</span>
             </span>
@@ -64,12 +68,12 @@ export const LinesFigure = ({ caption, panels = [], yLabel, xLabel = "Concurrent
             <text x={left + pw / 2} y={H - 6} textAnchor="middle" fill="var(--fig-muted)">{xLabel}</text>
             <text x={12} y={top + ph / 2} textAnchor="middle" fill="var(--fig-muted)" transform={`rotate(-90 12 ${top + ph / 2})`}>{yLabel}</text>
             {hi !== null && <line x1={xi(hi)} x2={xi(hi)} y1={top} y2={top + ph} stroke="var(--fig-rule)" strokeWidth="1" />}
-            {series.map((s, k) => ({ s, k })).reverse().map(({ s, k }) => {
+            {[...series.map((s, k) => ({ s, k })).slice(1), { s: series[0], k: 0 }].map(({ s, k }) => {
               const d = s.values.map((v, i) => `${i ? "L" : "M"}${xi(i).toFixed(1)},${yv(v).toFixed(1)}`).join(" ");
               const last = s.values.length - 1;
               return (
                 <g key={s.name}>
-                  <path d={d} fill="none" stroke={colors[k]} strokeWidth={k === 0 ? 2 : 1.5} strokeLinejoin="round" />
+                  <path d={d} fill="none" stroke={colors[k]} strokeWidth={k === 0 ? 2 : 1.5} strokeDasharray={dashes[k]} strokeLinejoin="round" />
                   {s.values.map((v, i) => (
                     <circle key={i} cx={xi(i)} cy={yv(v)} r={hi === i ? 4 : 2.75} fill="var(--fig-bg)" stroke={colors[k]} strokeWidth="1.5" />
                   ))}
