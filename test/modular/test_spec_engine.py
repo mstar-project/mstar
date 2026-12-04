@@ -188,9 +188,8 @@ def test_a_row_offloaded_mid_verify_step_is_recorded_with_nothing_to_take_back(m
     recorded = []
     record = ledger.committed
 
-    def committed(rids, labels=None, counted=None):
-        if rids is not None:
-            recorded.append((list(rids), list(counted)))
+    def committed(rids, labels, counted):
+        recorded.append((list(rids), list(counted)))
         return record(rids, labels, counted)
 
     monkeypatch.setattr(ledger, "committed", committed)

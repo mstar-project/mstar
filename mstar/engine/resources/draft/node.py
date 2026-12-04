@@ -135,7 +135,7 @@ class NodeDraft:
         counted."""
         if graph_walk != self.walk or not rids or not self.take_back_keys:
             # a node no resource of which takes back records no rows: the step only counts
-            return self.ledger.committed(None)
+            return self.ledger.count_commit()
         labels: dict[str, str] = {}
         counted: list[int] | None = None
         for key in self.take_back_keys:

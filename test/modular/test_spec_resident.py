@@ -205,7 +205,7 @@ def test_random_acceptance_keeps_device_lengths_exact_and_the_host_catches_up(sy
         node.record(held)
     # two more admits apply everything; then the host holds the true lengths
     node.take_back(rids)
-    node.ledger.committed(None)
+    node.ledger.count_commit()
     node.take_back(rids)
     for rid in rids:
         assert node.stream(rid).stored_len == node.true_len[rid]
@@ -259,7 +259,7 @@ def test_an_unrecorded_row_is_never_displaced():
     # four request slots, all held; only the device knows rows 1 and 2's lengths
     node.planner.unrecorded = lambda rid: rid in (1, 2)
     slots = {rid: node.planner.slot_of(rid) for rid in (1, 2)}
-    node.ledger.committed(None)
+    node.ledger.count_commit()
     node.record(node.step([5], {5: 0}, slot=0, bs=1))
     assert {rid: node.planner.slot_of(rid) for rid in (1, 2)} == slots
     assert node.planner.slot_of(3) is None or node.planner.slot_of(4) is None
@@ -326,7 +326,7 @@ def test_a_victim_comes_back_at_its_true_length(marked, between):
     # the host still counts the rejected drafts: nothing was applied at the offload
     assert node.stream(2).stored_len > node.true_len[2]
     if between:
-        node.ledger.committed(None)
+        node.ledger.count_commit()
     if not marked and not between:
         with pytest.raises(RuntimeError, match="no slot"):
             node.step([1, 2], {1: 0, 2: 0}, slot=0, bs=2)

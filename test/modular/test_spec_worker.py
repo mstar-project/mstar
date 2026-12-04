@@ -115,7 +115,7 @@ def _setup():
 
 def _recorded(eng, seq) -> bool:
     entry = eng._drafts[NODE].ledger._entries.get(seq)
-    return entry is None or entry.accepted is not None
+    return entry is None or entry.recorded
 
 
 def test_the_normal_path_cuts_and_records_before_the_stop_check():
@@ -187,7 +187,7 @@ def test_without_the_early_record_the_next_admits_raise():
     worker.executor._record_verify = lambda batch_N, outputs: None
     worker.executor.postprocess(pending, outputs)
     assert not _recorded(eng, batch.verify_seq)
-    eng._drafts[NODE].ledger.committed(None)
+    eng._drafts[NODE].ledger.count_commit()
     with pytest.raises(RuntimeError, match="never recorded"):
         driver.step([1, 2])
 

@@ -114,8 +114,8 @@ def test_a_removed_request_takes_its_results_with_it_and_a_recycled_handle_start
     s3 = _commit(ledger, [1])
     ledger.record(s3, (1,), np.array([K]))
     # two steps of another walk of the node: counted, nothing to apply
-    ledger.committed(None)
-    ledger.committed(None)
+    ledger.count_commit()
+    ledger.count_commit()
     assert all(not rows for rows in _due(ledger, [1]).values())
 
 
@@ -123,7 +123,7 @@ def test_a_result_past_the_counted_span_raises():
     ledger = VerifyLedger("LLM", synchronous=True)
     s1 = _commit(ledger, [1], span=2)
     ledger.record(s1, (1,), np.array([K]))
-    with pytest.raises(RuntimeError, match="counted 2 and kept 4"):
+    with pytest.raises(RuntimeError, match=r"\[1\] kept more tokens than they counted"):
         _due(ledger, [1])
 
 

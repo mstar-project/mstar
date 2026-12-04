@@ -6,24 +6,22 @@ device. Postprocess records the result, and the runner applies it at the head
 of a later admit (`StepRunner._take_back`), lowering each resource by
 ``counted - (accepted + 1)``, exactly once.
 
+Results are applied only at admit, and only for the rows of the step being
+admitted, because those are the lengths that step reads. A row that isn't
+running keeps its results until it next runs or is torn down.
+
 Steps are numbered by the node's commits, which every rank of a lockstep
 instance runs in the same order, so the ranks apply the same results at the
-same step without a collective. Results are applied there alone. Only the
-admitted step's own rows are taken back: theirs are the lengths the step reads,
-and a row a step holds can't be torn down under the pass. A row that isn't
-running keeps its results until it next runs or is torn down. Postprocess of
-step S precedes the admit of step S + 2 on every worker path (the worker arms
-S + 2 only after S's postprocess), so a row's result is due two steps on
-(asynchronous mode); in synchronous mode the step's rows were post-processed
-before it was built, so their last result is due as well.
+same step without a collective. The worker arms step S + 2 only after step
+S's postprocess, so in asynchronous mode a row's result is due two steps on.
+In synchronous mode the step's rows were post-processed before it was built,
+so their last result is due as well.
 
-A row comes back from an offload with every step it holds recorded: rank 0
-offloads only such a row, and while offloaded it runs no steps. If its first
-admit back is the node's very next commit, the asynchronous two-step rule
-would leave its last result pending, though it gave up its resident slot and
-nothing on the device holds that length any more. So everything a returning
-row holds is due at its first admit after the offload (`mark_offloaded`),
-which every rank marks from the same journaled offload.
+An offloaded row gives up its resident slot, and nothing on the device holds
+its length any more. So everything it holds is due at its first admit back
+(`mark_offloaded`), even when that admit is the node's very next commit. Rank 0
+offloads only a row whose steps are all recorded, and every rank marks it from
+the same journaled offload.
 """
 from __future__ import annotations
 
@@ -34,17 +32,20 @@ import numpy as np
 
 
 class _Entry:
-    __slots__ = ("seq", "rids", "labels", "counted", "accepted")
+    """One committed verify step. ``rows`` maps each of its live rows to the
+    span every corrected resource counted for it (0 where one didn't, so
+    nothing is taken back), and, once postprocess has recorded the step
+    (``recorded``), to the tokens it gives back: ``span - (accepted + 1)``.
+    Dropping a row deletes its key, and the entry goes when ``rows`` is empty."""
 
-    def __init__(self, seq: int, rids: tuple[int, ...], labels: dict[str, str], counted: list[int]):
+    __slots__ = ("seq", "labels", "rows", "recorded")
+
+    def __init__(self, seq: int, labels: dict[str, str], rows: dict[int, int]):
         self.seq = seq
-        self.rids = rids
         # resource key -> the label of the stream it committed
         self.labels = labels
-        # the span every corrected resource counted per row, 0 where one didn't (`NodeDraft.committed`)
-        self.counted = counted
-        # rid -> drafts accepted, once postprocess recorded the step
-        self.accepted: dict[int, int] | None = None
+        self.rows = rows
+        self.recorded = False
 
 
 class TakeBack:
@@ -60,9 +61,18 @@ class TakeBack:
 
 class VerifyLedger:
     """One verifying node's committed verify steps whose results are not yet
-    applied. Touched from the GPU thread (commit), the main thread (record,
-    removal, offload) and the plan or GPU thread (the take-back pass), under
-    one lock.
+    applied. Written from the GPU thread (commit), the main thread (record,
+    removal, offload) and the plan or GPU thread (the take-back pass), each
+    under the lock.
+
+    `pending`, `returning` and `unrecorded` read without it, because the
+    resident planner asks them per row per step. Each is one membership test
+    of a dict or set keyed by an int handle, which runs atomically under the
+    GIL. The writers change those containers only by inserting, overwriting
+    or deleting one key at a time, so a reader sees a key either present or
+    absent, never a half-made container. (A ``_steps_of`` value is a set the
+    writers change in place, which a membership test of the dict doesn't
+    read.) `next_step` reads one int.
 
     Handle-keyed: a removed request's entries and offload mark go with it
     (`remove_request`), so a recycled handle never inherits one."""
@@ -106,19 +116,21 @@ class VerifyLedger:
         with self._lock:
             return sorted(self._unrecorded)
 
-    def committed(
-        self, rids: Sequence[int] | None, labels: Mapping[str, str] | None = None,
-        counted: Sequence[int] | None = None,
-    ) -> int:
-        """A step of the node committed: a verify step's real ``rids``, per
-        resource key with a take-back its stream's label, and the span they
-        counted per row. ``rids`` None for any other step of the node, which
-        only counts. Returns the step's number."""
+    def count_commit(self) -> int:
+        """A step of the node that holds no verify rows committed. Returns its number."""
+        with self._lock:
+            self._commits += 1
+            return self._commits
+
+    def committed(self, rids: Sequence[int], labels: Mapping[str, str], counted: Sequence[int]) -> int:
+        """A verify step of the node committed: its real ``rids``, per resource
+        key with a take-back its stream's label, and the span they counted per
+        row. Returns the step's number."""
         with self._lock:
             self._commits += 1
             seq = self._commits
             if rids:
-                self._entries[seq] = _Entry(seq, tuple(rids), dict(labels or {}), list(counted or ()))
+                self._entries[seq] = _Entry(seq, dict(labels), dict(zip(rids, counted, strict=True)))
                 steps_of, unrecorded = self._steps_of, self._unrecorded
                 for rid in rids:
                     steps_of.setdefault(rid, set()).add(seq)
@@ -133,49 +145,51 @@ class VerifyLedger:
             entry = self._entries.get(seq)
             if entry is None:
                 return  # every row of the step was removed, or the step voided
-            if entry.accepted is not None:
+            if entry.recorded:
                 raise RuntimeError(f"verify step {seq} on {self.node} recorded twice")
             of = dict(zip(request_ids, accepted[: len(request_ids)].tolist(), strict=True))
-            missing = [rid for rid in entry.rids if rid not in of]
+            rows = entry.rows
+            missing = [rid for rid in rows if rid not in of]
             if missing:
                 raise RuntimeError(f"verify step {seq} on {self.node}: no result for rows {missing}")
-            entry.accepted = {rid: of[rid] for rid in entry.rids}
-            for rid in entry.rids:
+            for rid, span in rows.items():
+                # a row commit didn't count (KV's, offloaded mid-step) gives back nothing; one that kept
+                # more than it counted is refused when it comes due (`_take`)
+                rows[rid] = span - (of[rid] + 1) if span else 0
                 self._decrement(self._unrecorded, rid)
+            entry.recorded = True
 
     def take_due(self, step: int, step_rids: Collection[int]) -> dict[str, TakeBack]:
         """Pop the results of ``step_rids`` due at the admit of ``step``, as each
-        resource's columns: ``counted - (accepted + 1)`` per row, rows that give
-        back nothing left out. A row back from an offload (`mark_offloaded`) has
-        everything it holds due. Raises when one of theirs is due but was never
-        recorded, which would mean postprocess no longer precedes that admit, or
-        a row was offloaded before its last step was recorded. Linear in the
-        step's rows: each due entry is walked and rebuilt once."""
+        resource's columns, rows that give back nothing left out. A row back
+        from an offload (`mark_offloaded`) has everything it holds due. Raises
+        when one of theirs is due but was never recorded, which would mean
+        postprocess no longer precedes that admit, or a row was offloaded
+        before its last step was recorded."""
         with self._lock:
             steps_of, returning = self._steps_of, self._returning
             through = step - 1 if self.synchronous else step - 2
-            due: set[int] = set()
+            due: dict[int, set[int]] = {}
             for rid in step_rids:
                 held = steps_of.get(rid)
-                if returning and rid in returning:
+                back = rid in returning
+                if back:
                     returning.discard(rid)
-                    if held:
-                        due.update(held)
-                elif held:
-                    due.update(seq for seq in held if seq <= through)
-            if not due:
-                return {}
-            rows = step_rids if isinstance(step_rids, (set, frozenset)) else set(step_rids)
+                for seq in held or ():
+                    if back or seq <= through:
+                        due.setdefault(seq, set()).add(rid)
             out: dict[str, TakeBack] = {}
             for seq in sorted(due):
                 entry = self._entries[seq]
-                if entry.accepted is None:
+                if not entry.recorded:
                     raise RuntimeError(
                         f"verify step {seq} on {self.node} is due at step {step}, but its result was never recorded"
                     )
-                popped = [i for i, rid in enumerate(entry.rids) if rid in rows]
-                self._take(entry, popped, out)
-                self._drop_rows(entry, popped)
+                # in the entry's row order, the same on every rank
+                rids = [rid for rid in entry.rows if rid in due[seq]]
+                self._take(entry, rids, out)
+                for rid in rids:
+                    self._drop_row(entry, rid)
             return out
 
     def mark_offloaded(self, rid: int) -> None:
@@ -190,69 +204,48 @@ class VerifyLedger:
         nothing is taken back for it."""
         with self._lock:
             entry = self._entries.get(seq)
-            if entry is None or entry.accepted is not None:
+            if entry is None or entry.recorded:
                 return
-            self._drop_rows(entry, range(len(entry.rids)))
+            for rid in list(entry.rows):
+                self._drop_row(entry, rid)
 
     def remove_request(self, rid: int) -> None:
         """``rid`` is gone: its unapplied results go with its pages."""
         with self._lock:
             self._returning.discard(rid)
-            for seq in sorted(self._steps_of.get(rid, ())):
-                entry = self._entries[seq]
-                self._drop_rows(entry, [entry.rids.index(rid)])
+            for seq in list(self._steps_of.get(rid, ())):
+                self._drop_row(self._entries[seq], rid)
 
     # under the lock
 
-    def _take(self, entry: _Entry, rows: Sequence[int], out: dict[str, TakeBack]) -> None:
-        """Add the take-back of ``entry``'s rows ``rows`` (recorded) to ``out``."""
-        rids, counts = [], []
-        for i in rows:
-            span = entry.counted[i]
-            if not span:
-                continue  # commit dropped it: nothing was counted
-            k = entry.accepted[entry.rids[i]] + 1
-            n = span - k
-            if not 0 <= n <= span:
-                raise RuntimeError(
-                    f"verify step {entry.seq} on {self.node}: {entry.rids[i]} counted {span} and kept {k}"
-                )
-            if n:
-                rids.append(entry.rids[i])
-                counts.append(n)
+    def _take(self, entry: _Entry, rids: Sequence[int], out: dict[str, TakeBack]) -> None:
+        """Add the give-backs of ``entry``'s rows ``rids`` (recorded) to each resource's columns in ``out``."""
+        rows = entry.rows
+        giving = [(rid, rows[rid]) for rid in rids if rows[rid]]
+        past = [rid for rid, count in giving if count < 0]
+        if past:
+            raise RuntimeError(f"verify step {entry.seq} on {self.node}: {past} kept more tokens than they counted")
         for key, label in entry.labels.items():
             take = out.get(key)
             if take is None:
                 take = out[key] = TakeBack(label)
             elif take.label != label:
                 raise RuntimeError(f"{key!r} took back on {take.label!r} and {label!r}")
-            take.rids.extend(rids)
-            take.counts.extend(counts)
+            for rid, count in giving:
+                take.rids.append(rid)
+                take.counts.append(count)
 
-    def _drop_rows(self, entry: _Entry, rows: Collection[int]) -> None:
-        """Take rows ``rows`` (indices) out of ``entry`` in one rebuild, and the
-        entry out once it is empty."""
-        if not rows:
-            return
-        recorded = entry.accepted is not None
-        for i in rows:
-            rid = entry.rids[i]
-            if not recorded:
-                self._decrement(self._unrecorded, rid)
-            held = self._steps_of[rid]
-            held.discard(entry.seq)
-            if not held:
-                del self._steps_of[rid]
-        if len(rows) == len(entry.rids):
+    def _drop_row(self, entry: _Entry, rid: int) -> None:
+        """Take ``rid`` out of ``entry``, and the entry out once it holds no row."""
+        if not entry.recorded:
+            self._decrement(self._unrecorded, rid)
+        held = self._steps_of[rid]
+        held.discard(entry.seq)
+        if not held:
+            del self._steps_of[rid]
+        del entry.rows[rid]
+        if not entry.rows:
             del self._entries[entry.seq]
-            return
-        gone = set(rows)
-        keep = [j for j in range(len(entry.rids)) if j not in gone]
-        if recorded:
-            for i in gone:
-                entry.accepted.pop(entry.rids[i], None)
-        entry.rids = tuple(entry.rids[j] for j in keep)
-        entry.counted = [entry.counted[j] for j in keep]
 
     @staticmethod
     def _decrement(counts: dict[int, int], rid: int) -> None:
