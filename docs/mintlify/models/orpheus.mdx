@@ -26,7 +26,7 @@ Orpheus is a Llama 3.2 3B LLM that writes audio tokens, seven per audio frame, a
 
 ## Deploy {#serve}
 
-Request access to both Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained). The default uses one GPU.
+Request access to both Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained).
 
 <a id="run-orpheus"></a>
 <a id="configs"></a>
@@ -88,5 +88,4 @@ Deployment `model_kwargs`: `snac_chunk_schedule` (default `[4, 2, 2, 2]`) and `s
 - Text input only.
 - An unknown `voice` gets a 400 that lists the voices.
 - `/v1/audio/speech` input that splits into more than 32 sentence chunks, about 6,400 characters, gets a 400.
-- `speed` is not an Orpheus control and is logged as ignored.
 - The LM head computes only the audio-token rows, so sampling renormalizes over them, and sampled output is not identical to the reference's.

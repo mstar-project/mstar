@@ -30,8 +30,6 @@ S2-Pro has two autoregressive (AR) models. The Slow AR writes one token per code
 
 ## Deploy {#serve}
 
-The default runs on one GPU.
-
 <a id="run-fish-s2-pro"></a>
 <a id="configs"></a>
 
@@ -99,12 +97,12 @@ Deployment knobs:
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.codec_exact_fp32` | `false` | The codec decodes with TF32. `true` runs it in fp32 with TF32 off, so streamed audio matches the whole-utterance decode to within one int16 step. |
-| `resources.codec_state.max_slots` | 65 (64 streams and one spare slot that padding rows use) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
+| `resources.codec_state.max_slots` | 65 (64 streams plus one spare) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
 | `resources.slow_ar_attn.flashinfer_backend` | `fa2` in the config | The attention backend for the Slow AR. |
 
 ## Limits {#limits}
 
-- `voice` and `speed` are not S2-Pro controls and are logged as ignored.
+- `voice` is not an S2-Pro control and is logged as ignored.
 - At the same sampling values, M\*'s sampler keeps a slightly different token set per step than the reference: it applies the temperature before top-k and top-p, and keeps the token that carries the running total past top-p.
 - `max_new_tokens` is at most 4096 frames.
 - A reference clip must be 0.5 to 30 s long.

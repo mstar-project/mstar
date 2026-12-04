@@ -101,7 +101,7 @@ Deployment knobs under `model_kwargs`:
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
-Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
+Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
 
 ## Limits {#limits}
 

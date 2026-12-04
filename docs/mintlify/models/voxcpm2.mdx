@@ -88,11 +88,11 @@ Deployment `model_kwargs`:
 | `max_text_tokens` | 1365 | Longest text per request. Longer text gets a 400. |
 | `inference_timesteps` | 10 | Diffusion steps, at least 2. A request that sets it must use the same value. |
 
-Each language model's KV cache defaults to 2,049 pages, enough for 32 requests at the full 8,192 positions and one spare page that padding rows use. Startup refuses a `max_concurrent_requests` the caches cannot hold, so raise `resources.base_kv.max_num_pages` and `resources.res_kv.max_num_pages` with it.
+Each language model's KV cache defaults to 2,049 pages, enough for 32 requests at the full 8,192 positions plus one spare page. Startup refuses a `max_concurrent_requests` the caches cannot hold, so raise `resources.base_kv.max_num_pages` and `resources.res_kv.max_num_pages` with it.
 
 ## Limits {#limits}
 
 - Nothing preempts a request once a KV cache is full, which is why the shipped cap is 32. The server queues the rest.
 - One request with long text can stop early, as the official `voxcpm` package does. Split long text into several requests.
 - `min_len`, `max_len` and `inference_timesteps` must be integers (a whole float such as `16.0` is accepted), and `cfg_value` outside 0 to 10 gets a 400.
-- VoxCPM2 has no named voices: `voice` is dropped, and `speed` is logged as ignored.
+- VoxCPM2 has no named voices, so `voice` is dropped.

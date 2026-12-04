@@ -37,7 +37,7 @@ The image and audio encoders feed the LLM, which writes the reply. For a spoken 
 
 ## Deploy {#serve}
 
-The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting. MiniCPM-o support is in beta.
+The default runs three workers on one NVIDIA GPU with MPS ([Share a GPU between workers](/serving#shared-gpu)). An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting.
 
 <a id="run-minicpm-o"></a>
 <a id="configs"></a>
@@ -104,7 +104,7 @@ Request knobs in `model_kwargs`:
 | `temperature`, `top_p`, `top_k`, `repetition_penalty` | 0.7, 0.8, 100, 1.02 | Upstream `chat()`'s recipe, kept over the checkpoint's file. |
 
 <Accordion title="Size the TTS and vocoder pools">
-Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_state` has one more slot than each `t2w_*_kv`, a spare slot that padding rows use, and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
+Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_state` has one spare slot more than each `t2w_*_kv`, and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
 </Accordion>
 
 ## Limits {#limits}
@@ -112,4 +112,3 @@ Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so thei
 - No OpenAI routes. See [Native-only models](/models#no-openai-adapter).
 - A spoken request with a system prompt of its own gets a 400 unless it sets `voice_prompt: false`.
 - Video input, upstream's `streaming_generate` and full duplex are not supported.
-- `mps: true` is refused off NVIDIA.

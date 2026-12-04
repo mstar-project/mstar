@@ -31,7 +31,7 @@ A speech encoder turns your audio into frames for the LLM, which writes the repl
 
 ## Deploy {#serve}
 
-The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment. Nemotron VoiceChat support is in beta.
+The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment.
 
 <a id="run-nemotron-duplex"></a>
 <a id="configs"></a>
@@ -46,7 +46,7 @@ The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a token
 Both configs set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. A live call that opens while the server is at the cap ends at once with a 503, while one-shot requests queue.
 
 <Accordion title="Serve more than 32 sessions">
-Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one spare slot that padding rows use), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold.
+Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one spare), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold.
 </Accordion>
 
 ## Send a request {#request}

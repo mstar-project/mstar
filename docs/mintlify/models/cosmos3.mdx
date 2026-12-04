@@ -309,7 +309,7 @@ curl -fsS http://localhost:8000/v1/images/generations \
 
 ### Image and video chat {#chat}
 
-`cosmos3_edge` serves `POST /v1/chat/completions` with image and video content parts, streamed. The Edge DROID checkpoint has no reasoner. `extra_body` takes `enable_thinking` (a `<think>` block opens by default), `top_k`, `repetition_penalty`, `penalize_prompt`, `video_fps` and `video_num_frames`. `max_tokens` defaults to 2048, and `min_p` is refused unless the checkpoint's `generation_config.json` sets one.
+`cosmos3_edge` serves `POST /v1/chat/completions` with image and video content parts, streamed. The Edge DROID checkpoint has no reasoner. `extra_body` takes `enable_thinking` (a `<think>` block opens by default), `top_k`, `repetition_penalty`, `penalize_prompt`, `video_fps` and `video_num_frames`. `max_tokens` defaults to 2048, and a `min_p` above 0 is refused, since the checkpoint sets none.
 
 ### Streaming rollout {#windowed-video}
 

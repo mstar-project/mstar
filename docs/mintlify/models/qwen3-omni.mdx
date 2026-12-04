@@ -133,4 +133,3 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 - An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
 - A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
 - The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.
-- The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.

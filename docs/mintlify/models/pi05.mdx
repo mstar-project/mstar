@@ -97,4 +97,4 @@ with open("actions.f32", "wb") as file:
 
 - pi0.5 refuses more images than `num_cameras` with a 400, and cameras left out are masked.
 - A custom config must list `LLM` and `action_expert` in the same `node_groups` entry, so the action expert runs where the prompt's KV cache is. Startup refuses any other layout.
-- The OpenAI generation routes return 404. Per-request LoRA is not served.
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).

@@ -23,7 +23,7 @@ Muse-Glimmer-30B accepts text and images. It always reasons before it answers, a
 
 ## Deploy {#serve}
 
-The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Pick TP2 for two 80 GB GPUs. Muse Glimmer support is in beta.
+The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Pick TP2 for two 80 GB GPUs.
 
 <a id="run-muse-glimmer"></a>
 <a id="configs"></a>
@@ -84,13 +84,12 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `reasoning_effort` | the template's | Reasoning strength: `low`, `medium`, `high` or `xhigh`. `reasoning_strength` is the same knob under the template's own name. |
 | `enable_thinking` | | `false` means `low`. The template has no off switch, so the model still reasons. |
 | `current_date` | | A date string passed to the chat template. |
-| `top_k`, `min_p`, `repetition_penalty` | the checkpoint's | Sampling defaults come from the checkpoint's `generation_config.json`. A `min_p` above 0 is refused unless that file sets one. |
+| `top_k`, `min_p`, `repetition_penalty` | the checkpoint's | Sampling defaults come from the checkpoint's `generation_config.json`. The checkpoint sets no `min_p`, so one above 0 is refused. |
 
 `chat_template_kwargs` may carry any of these too, and a flat key wins.
 
 ## Limits {#limits}
 
 - Video input is refused.
-- The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.
 - No prefix cache: a KV pool that keeps a sliding window does not prefix cache yet.
 - Images resize with torchvision's antialiased Lanczos, which needs torchvision 0.27 or newer. An older torchvision falls back to PIL's Lanczos with a warning, and its pixels differ slightly.

@@ -42,7 +42,7 @@ The PyPI release of OmniVoice lacks the `omnivoice_flashinfer` module M\* needs,
      {"file": "omnivoice_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec decode on a second worker on GPU 0, mps: true", "use": "The unmasking loop no longer stops for each finished request's decode."}]}
 ]} />
 
-`mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
+[Share a GPU between workers](/serving#shared-gpu) explains `mps: true`.
 
 ## Send a request {#request}
 

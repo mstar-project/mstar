@@ -21,7 +21,7 @@ Ripple-65B-Preview is a text-only reasoning model. Its BF16 weights occupy about
 
 ## Deploy {#serve}
 
-Use four 80 GB GPUs with the default config, or TP2 on two 141 GB GPUs. Ripple-65B support is experimental.
+Use four 80 GB GPUs with the default config, or TP2 on two 141 GB GPUs.
 
 <a id="run-ripple-65b"></a>
 <a id="configs"></a>
@@ -83,5 +83,4 @@ A prompt holds all 80 layers' K/V until its prefill commits, so the shipped pool
 ## Limits {#limits}
 
 - `enable_thinking` is ignored: the chat template always reasons.
-- A chat that asks for tool calls is refused.
 - Not supported: the NVFP4 checkpoint, prefix caching (a pool that keeps a sliding window does not prefix cache) and DP replicas (a window pool cannot span instances).

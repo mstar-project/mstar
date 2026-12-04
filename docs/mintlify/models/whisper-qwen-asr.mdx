@@ -34,8 +34,6 @@ Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcrip
 
 ## Deploy {#serve}
 
-Each key has a one-GPU default.
-
 <a id="run-whisper-large"></a>
 <a id="run-whisper-large-v3-turbo"></a>
 <a id="run-qwen3-asr"></a>
@@ -64,7 +62,7 @@ Each key has a one-GPU default.
 
 For `qwen3_asr_realtime`, you can also [connect a live caption client](/asr#realtime).
 
-`mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`, which ships with the NVIDIA driver.
+The two-worker configs share one GPU with MPS ([Share a GPU between workers](/serving#shared-gpu)).
 
 ## Send a request {#request}
 

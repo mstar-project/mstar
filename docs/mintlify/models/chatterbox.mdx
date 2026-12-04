@@ -30,7 +30,7 @@ Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a se
 
 ## Deploy {#serve}
 
-Each default runs on one GPU. The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
+The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
 <a id="run-chatterbox"></a>
 <a id="run-chatterbox-multilingual"></a>
@@ -52,7 +52,7 @@ Each default runs on one GPU. The multilingual extra installs the Japanese and C
      {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
 ]} />
 
-The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
+The split configs help only because CUDA MPS lets the two workers' kernels overlap ([Share a GPU between workers](/serving#shared-gpu)).
 
 ## Send a request {#request}
 
@@ -113,7 +113,7 @@ Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` an
 ## Limits {#limits}
 
 - Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops before that, as in the reference package. Use `sentence_chunking: true` for long text.
-- Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored, and so is `speed`.
+- Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored.
 - `ref_audio` clips over 60 s or below 8 kHz are refused, and paths on the server are never read. Only the first 30 s of a clip is used. Turbo refuses a reference clip shorter than 5 s.
 - Startup refuses a `max_concurrent_requests` whose requests at `max_new_tokens_limit` do not fit the T3 KV pool.
 - Streamed audio is not sample-identical to a whole-utterance decode.
