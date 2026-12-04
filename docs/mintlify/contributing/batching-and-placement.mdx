@@ -25,7 +25,7 @@ Capture inputs must exercise the same operations as a real replay. If two rows w
 
 Leave capture and resource allocation to the engine. The engine plans the next step on its own stream, so a buffer rewritten there can race with a forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
 
-<CaptureFigure caption="A batch replays the smallest captured bucket that fits it." />
+<CaptureFigure caption="Three rows replay the bucket of 4, and the padding row writes to the sink. A packed step of 2,600 tokens fits no bucket and runs eagerly." />
 
 ## Place nodes on ranks {#placement}
 
