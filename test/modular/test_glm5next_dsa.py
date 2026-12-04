@@ -411,7 +411,7 @@ def test_a_node_with_dsa_double_buffers_its_captures_without_pre_plan(monkeypatc
                             kv_config, torch.device("cpu"))
     mgmt = engine_mod.SubmoduleManagement(
         submodule=None, forward=None, forward_batched=None, joint_comm_group=None,
-        resources={"dsa": resource})
+        resources={"dsa": resource}, head_shards=1)
     assert mgmt.num_slots == 2 and mgmt.needs_slot_fence
 
 
