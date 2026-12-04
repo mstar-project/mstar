@@ -264,6 +264,8 @@ def test_a_verify_step_fits_its_array_s_span():
         ({"keep": False}, "keep=False, forks or placeholders"),
         ({"forks": (Fork(src="main", dst="main", at="end"),)}, "keep=False, forks or placeholders"),
         ({"placeholders": frozenset({(1, "main")})}, "keep=False, forks or placeholders"),
+        ({"advance": (0, 0)}, "a verify step with advance or position_ids"),
+        ({"position_ids": torch.arange(2 * SPAN)}, "a verify step with advance or position_ids"),
     ):
         h = _handle()
         _refused(cause, lambda h=h, declared=declared: h.begin_step(_step(h, **declared)))

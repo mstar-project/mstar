@@ -290,7 +290,8 @@ class DSAManager(Resource):
         rank = q_nope.shape[-1]  # the ckv width, after w_kc absorption
         query = torch.cat([q_nope, q_pe], dim=-1).float()  # (T, H, rank + rope)
         live = (selection >= 0) & (selection <= plan.row_position[:, None])
-        slots = selection.clamp_min(0).long() + plan.row_start[:, None]  # (T, topk)
+        # a masked pick gathers the row's first slot, since one past its position may lie past its pages
+        slots = torch.where(live, selection, 0).long() + plan.row_start[:, None]  # (T, topk)
         pages = plan.pages[plan.row_page_offset[:, None] + slots // self.page_size]
         picked = latent_layer[pages, slots % self.page_size].float()  # (T, topk, rank + rope)
         # fp32 outside the engine's bf16 autocast, which would run both einsums in bf16
