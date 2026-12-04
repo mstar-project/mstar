@@ -9,7 +9,7 @@ build-backend = "setuptools.build_meta"
 # `mstar` and the console scripts are unchanged, so `pip install mstar-ai`
 # then `import mstar` works as expected.
 name = "mstar-ai"
-version = "0.2.1"
+version = "0.3.0"
 description = "Multimodal inference engine"
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -185,7 +185,8 @@ bagel_xpu = [
 ]
 
 cosmos3 = [
-    # PyAV encodes the mp4 when torchcodec can't load (video_encode.encode_mp4,
+    # PyAV muxes torchcodec's chunked encode (video_encode.encode_mp4_chunked)
+    # and encodes the mp4 when torchcodec can't load (video_encode.encode_mp4,
     # whose frame conversion threads need 19).
     "av>=19",
     # The Cosmos3 reference pipeline (used by the parity tests) landed in
@@ -254,7 +255,10 @@ kokoro = [
     # misaki is the G2P (lexicon + spaCy tagger); `misaki[en]` additionally
     # bundles espeak-ng (GPL) for out-of-dictionary words and is optional.
     # The spaCy model is fetched on first use: `python -m spacy download en_core_web_sm`.
-    "misaki>=0.9.4",
+    # misaki 0.9.4 declares Requires-Python <3.13. Without the marker, pip on 3.13+
+    # backtracks to an mstar-ai whose extra it can satisfy (0.2.1). With it, the engine
+    # installs, and Kokoro serves only requests that pass `phonemes`.
+    "misaki>=0.9.4; python_version < '3.13'",
     "spacy>=3.8",
     "num2words",
     "huggingface-hub",
@@ -361,8 +365,10 @@ waypoint = [
     # metadata containing direct-URL dependencies; see docs/installation.rst.
     # Only the reference needs this: world_engine passes pos_ids as a TensorDict,
     # so the parity tests import it. Serving does not — components/dit.py uses a
-    # NamedTuple to keep tensordict out of the serving path.
-    "tensordict==0.10.0",
+    # NamedTuple to keep tensordict out of the serving path. world_engine pins 0.10.0, which
+    # has wheels only up to cp313, so on 3.14 the extra leaves it out instead of making pip
+    # backtrack to an older mstar-ai. Waypoint serves there; the parity tests need 3.12 or 3.13.
+    "tensordict==0.10.0; python_version < '3.14'",
     # flash-attn-4 (flash_attn.cute, the default flex attention backend) is not
     # on PyPI; install it separately, see docs/installation.rst.
 ]
@@ -469,7 +475,8 @@ all = [
     "accelerate",
     # waypoint. TAEHV is intentionally installed separately because PyPI rejects
     # direct-URL dependencies in project metadata; see docs/installation.rst.
-    "tensordict==0.10.0",
+    # The markers here are [waypoint]'s and [kokoro]'s, for the same reason.
+    "tensordict==0.10.0; python_version < '3.14'",
     # lingbot_world: camera trajectory resampling and prompt cleaning
     "scipy",
     "ftfy",
@@ -480,7 +487,7 @@ all = [
     "jiwer",
     # kokoro's G2P (see the [kokoro] extra). The Docker images also install the
     # spaCy tagger it loads, en_core_web_sm.
-    "misaki>=0.9.4",
+    "misaki>=0.9.4; python_version < '3.13'",
     "spacy>=3.8",
     "num2words",
     "audioseal>=0.2,<0.3",  # see the audioseal extra

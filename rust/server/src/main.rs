@@ -289,6 +289,7 @@ async fn main() {
         .with_graceful_shutdown(shutdown_signal())
         .await
         .unwrap();
+    transcription::remove_local_uploads();
 }
 
 /// Exits once the process that launched this one is gone (`mstar serve`
@@ -304,6 +305,7 @@ fn exit_with_launcher() {
                 every.tick().await;
                 if std::os::unix::process::parent_id() != launcher {
                     eprintln!("mstar-server: its launcher (pid {launcher}) exited; stopping");
+                    transcription::remove_local_uploads();
                     std::process::exit(1);
                 }
             }
@@ -331,6 +333,7 @@ async fn shutdown_signal() {
     tokio::spawn(async {
         tokio::time::sleep(std::time::Duration::from_secs(30)).await;
         eprintln!("mstar-server: drain deadline reached, exiting");
+        transcription::remove_local_uploads();
         std::process::exit(0);
     });
 }

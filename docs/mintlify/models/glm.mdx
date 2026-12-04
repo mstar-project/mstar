@@ -1,0 +1,167 @@
+---
+title: "GLM-5.2 and GLM-5.3-Flash"
+description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+---
+
+Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines MLA with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
+
+## Install and start {#serve}
+
+The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight 80 GB GPUs and roughly 306 GB of weights. For local weights set `model_kwargs.checkpoint_path`.
+
+### `glm52` {#run-glm52}
+
+Text → text. The default `glm52_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.2-FP8) use MIT.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[glm]"
+mstar serve glm52
+```
+
+[Send the request](#reply).
+
+### `glm5_next` {#run-glm5-next}
+
+Text → text. The default `glm5_next_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.3-Flash) use MIT.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[glm]"
+mstar serve glm5_next
+```
+
+[Send the request](#reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+### Chat {#chat}
+
+`POST /v1/chat/completions` renders each message in its role through the checkpoint's chat template: `system`, `developer` (as `system`), `user`, `assistant` with its `tool_calls`, and `tool`; another role is a 400. The reply splits into `reasoning_content`, `content` and `tool_calls` (`finish_reason: "tool_calls"`).
+
+- `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt, or `required` or a named function, which the prompt forces by opening the call, so that reply does not reason. `parallel_tool_calls: false` ends the reply at its first call. A call to a function the request did not offer stays text, and the deprecated `functions` and `function_call` are a 400.
+- `stop` takes up to 4 strings of up to 256 characters, matched on the answer.
+- `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, which drops any other key. GLM-5.3-Flash always reasons, so `enable_thinking: false` is a 400 there.
+
+## Coding agents {#coding-agents}
+
+Both GLMs serve the three APIs coding agents speak: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` (Claude Code), and OpenAI's `POST /v1/responses` (Codex). All three run one chat path, on `mstar-server` and the Python frontend alike: the messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole. Any `model` name gets the loaded model (with LoRA adapters served, `model` picks one, as on chat completions). `count_tokens` counts the prompt as the same request would render it, and responses are stateless. On `mstar-server`, a stream that fails after it started ends with an error event in its API's shape and no `[DONE]` or `message_stop`.
+
+- **Stop strings.** `stop` (chat completions, at most 4) and `stop_sequences` (Messages, at most 16 of at most 256 characters) match the answer only, not the reasoning or a call's arguments. The first to appear ends the reply before it (`finish_reason: "stop"`, `stop_reason: "stop_sequence"`) and stops the request in the engine.
+- **Forced calls.** `tool_choice` `"required"` or a named function (Messages: `any` or `tool`) ends the prompt with the opening of the call, so the reply is that call, without reasoning: asking for thinking as well is a 400. With several tools, `"required"` leaves the name to the model. Nothing constrains the arguments, and a `strict` tool on `/v1/responses` is a 400.
+- **One call.** `parallel_tool_calls: false` (Messages: `tool_choice` with `disable_parallel_tool_use`) ends the reply, and the request, at the end of its first call.
+- **Reasoning.** GLM-5.3 always reasons, so turning it off (`enable_thinking: false`, `thinking: {"type": "disabled"}`, `reasoning.effort: "none"`) is a 400. A Messages request without `thinking` gets the model's default, and `thinking.budget_tokens` is checked as Anthropic checks it but not enforced. `output_config.effort` (Messages) and `reasoning.effort` (Responses) pick the template's level by name: `high` (Claude Code's default) and `medium` are GLM's `high`, `max` and `xhigh` its `max`. `context_management` is served for keeping every thinking block; other edits are a 400. Claude Code's deferred tools (`defer_loading`) and its tool search's `tool_reference` results go to the template, which lists a deferred tool once a result references it. Thinking blocks carry an empty `signature`; a Responses reply carries its reasoning as a `reasoning` item's text.
+- **Refused, not dropped.** On `/v1/messages` and `/v1/responses`: fields the route does not know, images and documents (the model reads text), server tools, a reply prefilled with a final assistant turn, and what needs stored state (`previous_response_id`, `store: true`, `background`). Hints (`metadata`, `cache_control`, `prompt_cache_key`, `client_metadata`) are dropped.
+- **MTP** (`mtp_num_draft_tokens` above 0) verifies greedily: a `temperature` above 0 is a 400, and a request that sets none runs greedy. On GLM-5.3 with `dsa_long_context` each step books k + 1 cache rows, so `max_tokens` may be at most a (k + 1)th of what the prompt leaves of the window. Claude Code asks for 32,000; `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
+
+An agent's system prompt and tools alone outgrow the 2,048-token window of the plain GLM configs: serve them with a long-context one (`configs/glm5_next_tp8_longctx.yaml`, 1M tokens on GLM-5.3-Flash; `configs/glm52_tp8_longctx.yaml`, 256k on GLM-5.2).
+
+**Claude Code** sends the key as `x-api-key`, which the Anthropic routes take ([API key](/serving#api-key)):
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8000
+export ANTHROPIC_API_KEY=<the server's --api-key, or anything without one>
+export ANTHROPIC_MODEL=glm-5.3   # any name: the server answers with the model it loaded
+claude                           # or headless: claude -p "fix the failing test"
+```
+
+**Codex**, in `~/.codex/config.toml`. Its web search runs on OpenAI's side and its sub-agent tools come as a `namespace` tool, both of which `/v1/responses` refuses (it takes function tools), so turn them off:
+
+```toml
+model = "glm-5.3"                # any name, as for Claude Code
+model_provider = "mstar"
+model_context_window = 1048576   # the served max_seq_len
+web_search = "disabled"
+
+[features]
+multi_agent = false
+
+[model_providers.mstar]
+name = "M-star"
+base_url = "http://localhost:8000/v1"
+env_key = "MSTAR_API_KEY"        # read from the environment as the bearer token
+wire_api = "responses"
+```
+
+Then run `codex`, or `codex exec "fix the failing test"`.
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/glm52_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens, captured decode. |
+| `configs/glm52_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+| `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Contexts to 256k tokens through the paged DSA, with at most 64 concurrent requests. Decode and prefills to 4096 tokens are captured. |
+| `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
+| `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+| `configs/glm5_next_tp8_longctx.yaml` | 8 | TP8 | Contexts to 1M tokens through the k-pool DSA, with at most 64 concurrent requests. |
+| `configs/glm52_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm52_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. |
+| `configs/glm5_next_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm5_next_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. |
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+Deployment keys under `model_kwargs`:
+
+| Knob | Model | Default | Effect |
+|---|---|---|---|
+| `kernels` | `glm52` | `auto` | `auto` runs the tuned kernels, among them the fused fp8 MoE that lets decode capture. `reference` runs the numerics anchor, eager. |
+| `moe_quant_kernel` | `glm5_next` | `reference`; `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
+| `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
+| `dsa_long_context` | both | `false`; `true` in the `longctx` configs | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. Each query row attends the 2048 earlier tokens its indexer scores highest (on `glm5_next`, over pooled keys), with the index keys on the KV cache's pages. |
+| `prefill_window_tokens` | both | 8192 | With `dsa_long_context`, a prefill longer than the largest captured bucket runs eager, this many tokens at a time. |
+| `dsa_shard_prefill` | both | `false`; `true` in the `longctx` configs | With `dsa_long_context`, each TP rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
+| `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `checkpoint_path` | both | | A local checkpoint directory. |
+
+Deployment keys under `resources.dsa`, with `dsa_long_context`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `workspace_mb` | 128 | MiB each FlashInfer workspace of the sparse plans starts at: one per walk and capture slot, one for eager steps. |
+| `prefill_score_bytes` | 268435456 (256 MiB) | Bytes of fp32 scores an eager prefill's selection holds per launch. |
+| `shard_min_rows` | 64 | Rows per rank from which a prefill's selection splits across the TP ranks. |
+
+Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
+
+## Limits {#limits}
+
+- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window is a 400, and under MTP so is one past the room the prompt leaves.
+- With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens in `glm52_tp8_longctx.yaml`, 1M in `glm5_next_tp8_longctx.yaml`. The KV pool cannot offload or evict, so when live contexts outgrow it, decode holds requests until pages free up or they time out. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+- With `dsa_long_context` and MTP, a verify step's rejected rows are taken back or overwritten before the next step plans, and the MTP layer selects its tokens with its own indexer. On `glm52`, those prefills run eager.
+- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- A `min_p` above 0 is refused, since neither checkpoint sets one.
+- Neither model reports logprobs; a request that sets `return_logprobs` is refused.

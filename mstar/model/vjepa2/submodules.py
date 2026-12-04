@@ -37,14 +37,13 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCallInputs,
     PiecewiseCaptureShape,
 )
-from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
 from mstar.engine.engine import ExecutingBatch
-from mstar.engine.resources import AttentionStep, KVStep, Segment, SlotLease, SubmoduleStep
+from mstar.engine.state import ArrayStep, Segment, SlotLease, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule, ModelInputsFromEngine, NodeInputs, NodeSubmodule
 from mstar.model.vjepa2.components.ac_predictor import VisionTransformerPredictorAC
 from mstar.model.vjepa2.components.predictor import VJEPA2Predictor
 from mstar.model.vjepa2.components.vit_encoder import VJEPA2Encoder
-from mstar.model.vjepa2.config import AC_ROLLOUT_NUM_FRAMES, ATTN, KV_CACHE, VJepa2Config
+from mstar.model.vjepa2.config import AC_ROLLOUT_NUM_FRAMES, KV_CACHE, VJepa2Config
 
 # the AC predictor's transformer block loop, as a piecewise capture region
 BLOCK_LOOP_REGION = "block_loop"
@@ -270,7 +269,7 @@ class VJepa2EncoderSubmodule(NodeSubmodule):
         hidden = hidden.view(B, T, -1, D).flatten(1, 2)
         # Post-encoder LayerNorm — matches notebook Cell 5 forward_target
         # and WorldModel.encode (world_model_wrapper.py:50-51).
-        hidden = F.layer_norm(hidden, (D,))
+        hidden = F.layer_norm(hidden.float(), (D,))
         # Slice to the first frame's tokens — the rollout uses single-frame
         # context (notebook Cell 5: z_hat = z[:, :tokens_per_frame]).
         tokens_per_frame = hidden.size(1) // T
@@ -869,6 +868,10 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
     + shape + same-iter homogeneity) and per-request horizon.
     """
 
+    # Both forwards only call `_rollout_step`, so compiling them would compile only the glue around the region's replay
+    # and the eager predictor. The region's capture follows its own config, which doesn't compile.
+    disable_torch_compile = True
+
     def __init__(
         self,
         predictor: VisionTransformerPredictorAC,
@@ -892,7 +895,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
         it around each replay, outside the graph.
         """
         cond_tokens = inp.kwargs.get("cond_tokens")
-        fn = self.predictor.make_block_loop_fn("main", inp.static_inputs, cond_tokens)
+        fn = self.predictor.make_block_loop_fn(cached=True, static_pos_bufs=inp.static_inputs, cond_tokens=cond_tokens)
         return {"x": fn(inp.static_inputs["x"])}
 
     def get_piecewise_accelerator_graph_configs(
@@ -903,8 +906,8 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
 
         ``capture_seq_len = cond_tokens + N*N`` is the per-frame token count
         (one rollout step processes one frame). The block loop reads the KV
-        cache, so the region declares its own ``KVStep`` / ``AttentionStep``
-        and takes its slot with ``lease_before_step=True``.
+        cache, so the region declares its own state and takes its slot with
+        ``lease_before_step=True``.
         """
         ac = self.config.ac_predictor
         if ac is None:
@@ -937,10 +940,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
                     Segment(request_id=rid, label="main", span=seq_len)
                     for rid, seq_len in zip(request_ids, seq_lens, strict=True)
                 ],
-                steps={
-                    KV_CACHE: KVStep(),
-                    ATTN: AttentionStep(causal=False)
-                }
+                state={KV_CACHE: ArrayStep()},
             )
 
         return {
@@ -1019,7 +1019,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
                 Segment(request_id=rid, label="main", span=inp.input_seq_len)
                 for rid, inp in zip(request_ids, inputs, strict=True)
             ],
-            steps={KV_CACHE: KVStep(), ATTN: AttentionStep(causal=False)},
+            state={KV_CACHE: ArrayStep()},
         )
 
     # ------------------------------------------------------------------
@@ -1115,13 +1115,12 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
         return out
 
     @staticmethod
-    def _leased_runner(engine_inputs: ModelInputsFromEngine) -> PiecewiseAcceleratorGraphRunner | None:
+    def _leased_runner(engine_inputs: ModelInputsFromEngine):
         """The block loop's runner when this step leased it, else None."""
         if BLOCK_LOOP_REGION not in engine_inputs.piecewise_leases:
             return None
         return engine_inputs.piecewise_runners[BLOCK_LOOP_REGION]
 
-    @torch.compiler.disable
     def _rollout_step(
         self,
         encoder_hidden: torch.Tensor,            # [B, H*W, D]
@@ -1130,7 +1129,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
         t_0: int,
         extrinsics: torch.Tensor | None = None,  # [B, 1, action_embed_dim - 1] or None
         request_ids: list[str] | None = None,    # needed by PiecewiseCudaGraphRunner
-        runner: "PiecewiseAcceleratorGraphRunner | None" = None,
+        runner=None,
     ) -> torch.Tensor:
         """One AC rollout step using either the CUDA-graph or eager path.
 
@@ -1174,7 +1173,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
                 t_0=t_0,
                 # without this every block takes plain SDPA and writes no K/V,
                 # leaving a gap in `main` that the declared span counted
-                label="main",
+                cached=True,
             )
 
         # Per-step LayerNorm — matches the upstream notebook's step_predictor
@@ -1185,7 +1184,7 @@ class VJepa2ACRolloutPredictorSubmodule(ARNodeSubmodule):
         # published configs/train/vitg16/droid-256px-8f.yaml, so this
         # F.layer_norm puts each rollout step's output back in the
         # distribution the next step's predictor expects.
-        return F.layer_norm(new_tg, (new_tg.size(-1),))
+        return F.layer_norm(new_tg.float(), (new_tg.size(-1),))
 
     def forward(
         self,
@@ -1451,9 +1450,10 @@ class VJepa2MPCScorerSubmodule(NodeSubmodule):
         if fn == "l2":
             return ((p - g) ** 2).mean(dim=-1)
         if fn == "cosine":
-            # 1 - cosine_sim so argmin still picks best.
-            p_n = torch.nn.functional.normalize(p, dim=-1)
-            g_n = torch.nn.functional.normalize(g, dim=-1)
+            # 1 - cosine_sim so argmin still picks best; the norms in fp32
+            # (the predictor's output is bf16)
+            p_n = torch.nn.functional.normalize(p.float(), dim=-1)
+            g_n = torch.nn.functional.normalize(g.float(), dim=-1)
             return 1.0 - (p_n * g_n).sum(dim=-1)
         raise ValueError(
             f"Unknown mpc_cost_fn {fn!r}; expected one of 'l1', 'l2', 'cosine'."

@@ -25,25 +25,19 @@ boundaries (fixed 4 s chunks only) and the client-side n-gram loop fix
 
 import logging
 from collections.abc import Mapping
-from dataclasses import asdict, replace
+from dataclasses import asdict
+from typing import Any
 
 import torch
 
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-)
-from mstar.engine.resources.lora import LoraSpec
-from mstar.model.components.request_kwargs import GREEDY_SAMPLING, sampler_capabilities, sampling_defaults
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler
+from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot
+from mstar.model.components.request_kwargs import GREEDY_SAMPLING, sampler_flags, sampling_defaults
 from mstar.model.higgs_audio.config import ATTN, HiggsAudioModelConfig
-from mstar.model.keys import KV_CACHE, ROPE
+from mstar.model.keys import KV_CACHE, SAMPLER
 from mstar.model.multimodal import TEXT, MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
+from mstar.model.multimodal_decoder import DeclaredDecoderModel, MediaIntake, PreparedMedia
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import ByteLevelDetokenizer, TextOutput
 
@@ -62,7 +56,7 @@ def audio_encoder() -> MediaEncoder:
     return MediaEncoder("audio", "audio_encoder", ("audio_features",), "audio_embeds")
 
 
-class HiggsAudioModel(MultimodalDecoderModel):
+class HiggsAudioModel(DeclaredDecoderModel):
     """Higgs-Audio STT: audio_tower + projector + dense Qwen3 LLM."""
 
     NAME = "Higgs-Audio"
@@ -102,57 +96,43 @@ class HiggsAudioModel(MultimodalDecoderModel):
     # Resources
     # -------------------------------------------------------------------
 
-    def _lora_spec(self) -> LoraSpec:
+    def lora_roots(self) -> tuple[LoraRoot, ...]:
         """Per-request adapters on the LLM: every linear of the Qwen3 stack and the text
         head (one row per request: the last token's), placed as the weight loader places
         the checkpoint's own tensors. The embedding takes none (an adapter touching it is
         refused). Adapters saved on a ``Qwen3ForCausalLM`` layout (``model.layers.*``) are
         read as the flat checkpoint's."""
-        from mstar.model.components.lora.modules import PER_SEGMENT, module_lora_spec
         from mstar.model.loader import LLAMA_STACKED_PARAMS, CheckpointRules
 
-        return module_lora_spec(
-            self.build_llm, nodes={"LLM"}, root_path="model",
+        return (LoraRoot(
+            node="LLM", build=self.build_llm,
             # Qwen3DenseLM.load_weights' rules, over the names _llm_remap gives it
             rules=CheckpointRules(stacked_params=tuple(LLAMA_STACKED_PARAMS), remap=self._llm_remap),
             adapter_roots=[("model.", "")],
             rows={"lm_head": PER_SEGMENT},
-        )
+        ),)
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """LLM paged KV + attention/positions/sampler. audio_encoder is
-        stateless: it runs once per request and holds nothing."""
-        kv_config = PagedKVConfig(
-            num_layers=self.config.num_hidden_layers,
-            num_kv_heads=self.config.num_key_value_heads,
-            head_dim=self.config.head_dim,
-            max_seq_len=self.config.max_position_embeddings,
-            num_qo_heads=self.config.num_attention_heads,
-            # ~2k tokens per ASR request (prompt + 12.5 audio embeds/s +
-            # transcript); 256 pages = 32k tokens ≈ 16 concurrent
-            # requests at ~3.7 GB.
-            max_num_pages=256,
-        )
+    def declare_state(self) -> list[Array | Sampler]:
+        c = self.config
         return [
-            KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=kv_config),
-            AttentionSpec(
-                resource_key=ATTN, nodes={"LLM"},
-                config=AttentionConfig(kv_cache=KV_CACHE),
-            ),
-            PositionSpec(
-                resource_key=ROPE, nodes={"LLM"},
-                config=PositionConfig(
-                    kv_cache=KV_CACHE,
-                    rope_theta=self.config.rope_theta,
-                ),
+            Array(
+                KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_hidden_layers)),
+                entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
+                max_len=c.max_position_embeddings, positions=Positions(rope=Rope(theta=c.rope_theta)),
+                reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=c.num_attention_heads))},
             ),
             # ASR transcription: the reference decodes greedily and exposes no
             # penalty knob, so no seen-token buffers unless the checkpoint
             # defaults one; without the capability a request penalty or min_p
             # is refused.
-            replace(self._sampler_spec(self.config.vocab_size), **sampler_capabilities(self.sampling_defaults)),
-            self._lora_spec(),
+            Sampler(SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, **sampler_flags(self.sampling_defaults)),
         ]
+
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        # ~2k tokens per ASR request (prompt + 12.5 audio embeds/s +
+        # transcript); 256 pages = 32k tokens ≈ 16 concurrent
+        # requests at ~3.7 GB.
+        return {KV_CACHE: {"max_num_pages": 256}}
 
     def get_max_output_tokens(self, **model_kwargs):
         return model_kwargs.get("max_output_tokens", MAX_OUTPUT_TOKENS)
@@ -237,13 +217,20 @@ class HiggsAudioModel(MultimodalDecoderModel):
     # Submodules
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast. The audio tower's LayerNorms emit bf16
+        where autocast emitted fp32, which the next conv or linear rounded to
+        bf16 anyway."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         if node_name == "audio_encoder":
             submodule = self._create_encoder_submodule(device)
         elif node_name == "LLM":
-            submodule = self._create_llm_submodule(device, tp_group, dtype)
+            submodule = self._create_llm_submodule(device, tp_group, precision)
         else:
             return None
         logger.info("Loaded Higgs-Audio %s onto %s", node_name, device)
@@ -296,23 +283,17 @@ class HiggsAudioModel(MultimodalDecoderModel):
         (`_llm_remap`)."""
         from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
 
-        return Qwen3DenseLM(
-            Qwen3LMConfig.from_hf(asdict(self.config)),
-            attn_key=ATTN, kv_key=KV_CACHE, pos_key=ROPE, comm_group=comm_group,
-        )
+        return Qwen3DenseLM(Qwen3LMConfig.from_hf(asdict(self.config)), array=KV_CACHE, comm_group=comm_group)
 
     def _create_llm_submodule(
-        self, device: str, tp_group, dtype: torch.dtype,
+        self, device: str, tp_group, precision: NodePrecision,
     ) -> NodeSubmodule:
         from mstar.model.higgs_audio.submodules import HiggsAudioLLMSubmodule
         from mstar.model.loader.iterators import iter_safetensors_shards
 
         with torch.device("meta"):
             llm = self.build_llm(tp_group)
-        # Cast on meta (no allocation) so to_empty allocates directly in the
-        # target dtype instead of fp32-then-downcast.
-        llm = llm.to(dtype)
-        llm.to_empty(device=device)
+        llm = materialize(llm, precision, device, at="model")
         weights = iter_safetensors_shards(self._resolve_weights(), device=device)
         llm.load_weights(
             (mapped, v) for k, v in weights if (mapped := self._llm_remap(k)) is not None

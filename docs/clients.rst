@@ -372,7 +372,8 @@ rules; an unprefixed knob sets the primary stage (the thinker of Qwen3-Omni, the
 of Qwen3-TTS), and a prefixed one wins over it for its stage.
 
 A knob the model does not read is not an error: the request is served, and the server
-logs its name as ignored (check the server log for typos such as ``temprature``).
+logs its name as ignored, on the first request that sends that set of names (check the server log
+for typos such as ``temprature``).
 
 Python SDK
 ----------
@@ -621,7 +622,7 @@ Per-model notes:
   Whisper also reads ``task`` (``transcribe``, the default, or ``translate`` into
   English). Its ``max_output_tokens`` is at most 444, the 448-position table less the
   forced prompt; more is a 400. Higgs-Audio's default is 1024. A key the model does not
-  read is logged as ignored on each request that sends it.
+  read is logged as ignored, on the first request that sends that set of keys.
 - **Omnilingual ASR** (``omnilingual_asr_ctc_*``): no language code is needed for any of
   its 1,600+ languages, and ``language`` / ``prompt`` / ``temperature`` have no effect. A
   clip of up to 20 s is one request; a longer upload is cut into windows of about equal
@@ -766,11 +767,9 @@ stateless. On ``mstar-server``, a stream that fails after it started ends with a
 in its API's shape and no ``[DONE]`` or ``message_stop``.
 
 - **Stop strings.** ``stop`` (chat completions, at most 4) and ``stop_sequences`` (Messages,
-  at most 16), each of at most 256 characters, match the answer only, not the reasoning or a
-  call's arguments. The first to appear ends the reply before it (``finish_reason: "stop"``,
-  ``stop_reason: "stop_sequence"``) and stops the request in the engine.
-- **Tools.** ``tools`` and ``tool_choice``; the deprecated ``functions`` and
-  ``function_call`` are a ``400``.
+  at most 16 of at most 256 characters) match the answer only, not the reasoning or a call's arguments. The first to appear ends
+  the reply before it (``finish_reason: "stop"``, ``stop_reason: "stop_sequence"``) and stops
+  the request in the engine.
 - **Forced calls.** ``tool_choice`` ``"required"`` or a named function (Messages: ``any`` or
   ``tool``) ends the prompt with the opening of the call, so the reply is that call, without
   reasoning: asking for thinking as well is a ``400``. With several tools, ``"required"``

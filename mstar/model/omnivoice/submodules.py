@@ -28,7 +28,7 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseCaptureShape,
     PiecewisePackedConfig,
 )
-from mstar.engine.resources import AttentionStep, Segment, SlotLease, SubmoduleStep
+from mstar.engine.state import ArrayStep, Segment, SlotLease, SubmoduleStep
 from mstar.model.omnivoice.components.backbone import (
     CanvasItem,
     OmniVoiceBackbone,
@@ -48,7 +48,8 @@ logger = logging.getLogger(__name__)
 UNMASK_LOOP_NAME = "unmask_loop"
 # Step metadata: the canvas length, in frames
 TARGET_LEN = "target_len"
-# The backbone's ragged attention resource, and its captured layer stack.
+# The backbone's tokens within a step, its ragged attention over them, and its captured layer stack.
+BACKBONE_TOKENS = "backbone_tokens"
 BACKBONE_ATTN = "backbone_attn"
 BACKBONE_LAYERS = "backbone_layers"
 
@@ -93,7 +94,6 @@ class OmniVoiceRefEncoderSubmodule(NodeSubmodule):
     """
 
     disable_torch_compile = True
-    disable_autocast = True
 
     def __init__(self, codec: nn.Module, config: OmniVoiceConfig):
         super().__init__()
@@ -152,12 +152,12 @@ class OmniVoiceBackboneSubmodule(NodeSubmodule):
     disable_torch_compile = True
     # The fused flashinfer kernels this path runs on (RMSNorm, silu_and_mul,
     # ragged attention) require every tensor in a call to share one dtype --
-    # unlike ATen, which would quietly promote. Under the engine's autocast the
-    # activations arrive at a different dtype from the weights and the fused
-    # RMSNorm rejects the call outright:
+    # unlike ATen, which would quietly promote. Under autocast the activations
+    # arrive at a different dtype from the weights and the fused RMSNorm
+    # rejects the call outright:
     #   Mismatched Tensor on argument #1 ... expected dtype=float32
-    # So numerics here are governed by the load dtype, not by the engine.
-    disable_autocast = True
+    # So the model's precision policy runs this node in the load dtype, with
+    # autocast off.
     # Packed tokens per step (both CFG documents of every request); a step
     # above the largest bucket runs eagerly. Eager steps stay launch-bound well
     # past 4096 tokens: at 16 requests (~5-9k tokens) the eager layer loop took
@@ -173,6 +173,9 @@ class OmniVoiceBackboneSubmodule(NodeSubmodule):
         super().__init__()
         self.backbone = backbone
         self.config = config
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.tokens = handles[BACKBONE_TOKENS]
 
     # -- inputs -----------------------------------------------------------
 
@@ -277,7 +280,7 @@ class OmniVoiceBackboneSubmodule(NodeSubmodule):
                 Segment(request_id=request_ids[i // per_id], label="main", span=n)
                 for i, n in enumerate(doc_lens)
             ],
-            steps={BACKBONE_ATTN: AttentionStep(causal=False)},
+            state={BACKBONE_TOKENS: ArrayStep()},
         )
 
     def get_piecewise_accelerator_graph_configs(
@@ -311,11 +314,12 @@ class OmniVoiceBackboneSubmodule(NodeSubmodule):
     def _capture_layers(self, inp: PiecewiseCallInputs) -> dict[str, torch.Tensor]:
         s = inp.static_inputs
         return {
-            "hidden": self.backbone.encode(
-                s["input_ids"], s["audio_mask"], s["pos_ids"],
-                self.node_resources[BACKBONE_ATTN],
-            )
+            "hidden": self.backbone.encode(s["input_ids"], s["audio_mask"], s["pos_ids"], self._attend)
         }
+
+    def _attend(self, layer: int, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor) -> torch.Tensor:
+        self.tokens.add(layer, k=k, v=v)
+        return self.tokens.read(layer, q)
 
     @torch.inference_mode()
     def _logits(self, engine_inputs: ModelInputsFromEngine, canvas: PackedCanvas) -> torch.Tensor:
@@ -336,7 +340,7 @@ class OmniVoiceBackboneSubmodule(NodeSubmodule):
                 real_bs=num_requests,
             ).get_view("hidden")
         else:
-            hidden = self.backbone.encode(**static_inputs, attn=engine_inputs.resources[BACKBONE_ATTN])
+            hidden = self.backbone.encode(**static_inputs, attend=self._attend)
         return self.backbone.head(hidden, canvas.tgt_index)
 
     def preprocess(
@@ -496,7 +500,6 @@ class OmniVoiceCode2WavSubmodule(NodeSubmodule):
     """
 
     disable_torch_compile = True
-    disable_autocast = True
 
     def __init__(self, codec: nn.Module, config: OmniVoiceConfig):
         super().__init__()

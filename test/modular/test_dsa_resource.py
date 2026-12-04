@@ -43,8 +43,9 @@ def _manager(world_size: int = 1, kpool: int = 1, topk: int = TOPK, page_size: i
              device: str = "cpu", kv_dtype: torch.dtype = torch.bfloat16, rope: int = 16,
              **config) -> DSAManager:
     """The resource as the engine builds it, from its spec and its cache's spec."""
+    # the cache declares no dtype, so it takes its nodes'
     info = EngineResourceInfo(
-        device=torch.device(device), kv_dtype=kv_dtype,
+        device=torch.device(device), compute_dtype=kv_dtype,
         joint_comm_group=SimpleNamespace(world_size=world_size),
         dependencies={KV: _kv_spec(width=D if kpool == 1 else 3 * D, page_size=page_size,
                                    rope=rope)})
