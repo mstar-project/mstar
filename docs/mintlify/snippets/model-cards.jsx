@@ -47,23 +47,32 @@ export const ModelCards = ({ models = [] }) => {
       <div className="mstar-cards-grid" role="list">
         {shown.map((m) => (
           <a key={m.href} className="mstar-card" href={m.href} role="listitem">
-            <span className="mstar-card-vendor">{m.vendor}</span>
+            <span className="mstar-card-vendor">
+              {m.logo && (
+                <span className="mstar-card-logo" data-dark={m.logoDark ? "true" : undefined}>
+                  <img src={m.logo} alt="" loading="lazy" width="18" height="18" />
+                </span>
+              )}
+              {m.vendor}
+            </span>
             <span className="mstar-card-name">{m.name}</span>
             <span className="mstar-card-blurb">{m.blurb}</span>
             <span className="mstar-card-io">
               {m.inputs.map((t) => (
                 <span key={"i" + t} className="mstar-card-tag">{tagLabel[t] || t}</span>
               ))}
-              <span className="mstar-card-arrow" aria-label="to">→</span>
-              {m.outputs.map((t) => (
-                <span
-                  key={"o" + t}
-                  className="mstar-card-tag mstar-card-tag--out"
-                  data-current={t === output ? "true" : undefined}
-                >
-                  {tagLabel[t] || t}
-                </span>
-              ))}
+              <span className="mstar-card-out">
+                <span className="mstar-card-arrow" aria-label="to">→</span>
+                {m.outputs.map((t) => (
+                  <span
+                    key={"o" + t}
+                    className="mstar-card-tag mstar-card-tag--out"
+                    data-current={t === output ? "true" : undefined}
+                  >
+                    {tagLabel[t] || t}
+                  </span>
+                ))}
+              </span>
             </span>
           </a>
         ))}

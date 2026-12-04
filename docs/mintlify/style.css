@@ -86,10 +86,47 @@
 }
 
 .mstar-card-vendor {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 3px;
   color: rgb(100, 116, 139);
   font-size: 0.72rem;
   font-weight: 600;
   line-height: 1.4;
+}
+
+.mstar-card-logo {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  overflow: hidden;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.mstar-card-logo[data-dark="true"] {
+  background: #14161a;
+}
+
+.mstar-card-logo img {
+  display: block;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.mstar-card-out {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
 }
 
 .mstar-card-name {
@@ -147,6 +184,7 @@
 
 .dark .mstar-cards-filter,
 .dark .mstar-card,
+.dark .mstar-card-logo,
 .dark .mstar-card-tag {
   border-color: rgba(255, 255, 255, 0.1);
 }

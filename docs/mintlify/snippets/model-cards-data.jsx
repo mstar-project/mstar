@@ -8,6 +8,7 @@ export const modelCards = [
   {
     name: "Qwen3.5 and Qwen3.8",
     vendor: "Qwen",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",
     href: "/models/qwen",
     blurb: "Chat about text, images and video, from 0.8B on one GPU to 27B on four.",
     inputs: ["text", "image", "video"],
@@ -16,6 +17,7 @@ export const modelCards = [
   {
     name: "Muse Glimmer",
     vendor: "Meta",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
     href: "/models/muse-glimmer",
     blurb: "Answers questions about images on one or two GPUs.",
     inputs: ["text", "image"],
@@ -24,6 +26,7 @@ export const modelCards = [
   {
     name: "Phi-4-multimodal",
     vendor: "Microsoft",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/1583646260758-5e64858c87403103f9f1055d.png",
     href: "/models/phi4mm",
     blurb: "Transcribes recordings and answers questions about pictures.",
     inputs: ["text", "image", "audio"],
@@ -32,6 +35,7 @@ export const modelCards = [
   {
     name: "Ripple-65B",
     vendor: "ricursiveAI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6a050582fa92afcd53714245/NsbOPEPpqLuSzDIpl5Xm7.png",
     href: "/models/ripple",
     blurb: "A text reasoning model in BF16 on four GPUs.",
     inputs: ["text"],
@@ -40,6 +44,7 @@ export const modelCards = [
   {
     name: "Command A+",
     vendor: "Cohere Labs",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/1678549441248-5e70f6048ce3c604d78fe133.png",
     href: "/models/command-a-plus",
     blurb: "Image questions on four or eight GPUs, from local BF16 weights.",
     inputs: ["text", "image"],
@@ -48,14 +53,16 @@ export const modelCards = [
   {
     name: "GLM-5.2 and GLM-5.3-Flash",
     vendor: "Z.ai",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
     href: "/models/glm",
-    blurb: "Text models on eight GPUs, with long-context and speculative decoding configs.",
+    blurb: "Text models on eight GPUs, with long-context configs.",
     inputs: ["text"],
     outputs: ["text"],
   },
   {
     name: "Qwen3-Omni",
     vendor: "Qwen",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",
     href: "/models/qwen3-omni",
     blurb: "Answers in text and speech from the same chat turn, on two GPUs.",
     inputs: ["text", "image", "audio", "video"],
@@ -64,6 +71,7 @@ export const modelCards = [
   {
     name: "MiniCPM-o 4.5",
     vendor: "OpenBMB",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/1670387859384-633fe7784b362488336bbfad.png",
     href: "/models/minicpm-o",
     blurb: "Spoken answers about a picture or a recording, on one GPU.",
     inputs: ["text", "image", "audio"],
@@ -72,6 +80,7 @@ export const modelCards = [
   {
     name: "BAGEL",
     vendor: "ByteDance Seed",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6535c9e88bde2fae19b6fb25/flkDUqd_YEuFsjeNET3r-.png",
     href: "/models/bagel",
     blurb: "A unified multimodal model for image questions, generation and editing.",
     inputs: ["text", "image"],
@@ -80,6 +89,7 @@ export const modelCards = [
   {
     name: "Kokoro",
     vendor: "hexgrad",
+    logo: "https://avatars.githubusercontent.com/hexgrad?s=64",
     href: "/models/kokoro",
     blurb: "An 82M text-to-speech model with preset voices.",
     inputs: ["text"],
@@ -88,6 +98,7 @@ export const modelCards = [
   {
     name: "Orpheus",
     vendor: "Canopy Labs",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/61840329647c869d57b0c5b3/OAOpnZvDFkcaAmc2P2EkZ.png",
     href: "/models/orpheus",
     blurb: "Speech in a preset speaker's voice, on one or two GPUs.",
     inputs: ["text"],
@@ -96,6 +107,7 @@ export const modelCards = [
   {
     name: "Chatterbox",
     vendor: "Resemble AI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6000a0456a2a91af974298cf/qmxSbcVBCwUtVez918IkQ.png",
     href: "/models/chatterbox",
     blurb: "Clones a speaker, with English, multilingual and Turbo checkpoints.",
     inputs: ["text", "audio"],
@@ -104,6 +116,7 @@ export const modelCards = [
   {
     name: "CosyVoice3",
     vendor: "FunAudioLLM",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/66752d7273808d253c98401b/JhZ3CdBOcytO-5wWF9U4r.png",
     href: "/models/cosyvoice3",
     blurb: "Clones a speaker from a clip and its transcript, or serves preset voices.",
     inputs: ["text", "audio"],
@@ -112,6 +125,7 @@ export const modelCards = [
   {
     name: "Qwen3-TTS",
     vendor: "Qwen",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",
     href: "/models/qwen3-tts",
     blurb: "Built-in voices, voices designed from a description, and voice cloning.",
     inputs: ["text", "audio"],
@@ -120,6 +134,7 @@ export const modelCards = [
   {
     name: "Fish Audio S2-Pro",
     vendor: "Fish Audio",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/63124e13b843665ddc69837a/OwWIs3RNzXAdv4aSrV_xQ.png",
     href: "/models/fish-s2-pro",
     blurb: "44.1 kHz speech from a reference voice, with inline prosody control.",
     inputs: ["text", "audio"],
@@ -128,6 +143,7 @@ export const modelCards = [
   {
     name: "VoxCPM2",
     vendor: "OpenBMB",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/1670387859384-633fe7784b362488336bbfad.png",
     href: "/models/voxcpm2",
     blurb: "Designs a voice, clones a speaker or continues a recording, at 48 kHz.",
     inputs: ["text", "audio"],
@@ -136,6 +152,7 @@ export const modelCards = [
   {
     name: "OmniVoice",
     vendor: "k2-fsa",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/1678791856899-611e1cfd18b3577ad837362b.png",
     href: "/models/omnivoice",
     blurb: "Multilingual speech in a designed or cloned voice.",
     inputs: ["text", "audio"],
@@ -144,6 +161,7 @@ export const modelCards = [
   {
     name: "Nemotron VoiceChat",
     vendor: "NVIDIA",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
     href: "/models/nemotron-voicechat",
     blurb: "A spoken conversation that listens and talks at the same time.",
     inputs: ["audio"],
@@ -152,6 +170,7 @@ export const modelCards = [
   {
     name: "Whisper",
     vendor: "OpenAI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/68783facef79a05727260de3/UPX5RQxiPGA-ZbBmArIKq.png",
     href: "/models/whisper-qwen-asr#run-whisper-large",
     blurb: "Transcripts with word times.",
     inputs: ["audio"],
@@ -160,6 +179,7 @@ export const modelCards = [
   {
     name: "Qwen3-ASR",
     vendor: "Qwen",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",
     href: "/models/whisper-qwen-asr#run-qwen3-asr",
     blurb: "Transcripts, and live captions from an audio stream.",
     inputs: ["audio"],
@@ -168,6 +188,7 @@ export const modelCards = [
   {
     name: "FastConformer ASR",
     vendor: "NVIDIA",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
     href: "/models/fastconformer-asr",
     blurb: "Canary, Canary-Qwen, Parakeet and Nemotron ASR.",
     inputs: ["audio"],
@@ -176,6 +197,7 @@ export const modelCards = [
   {
     name: "Higgs Audio v3 STT",
     vendor: "Boson AI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/64fa072a52e82dd432460767/H6frSQWSUBjT9RfAsZwmU.png",
     href: "/models/higgs-audio",
     blurb: "Transcribes a recording in windows.",
     inputs: ["audio"],
@@ -184,6 +206,7 @@ export const modelCards = [
   {
     name: "Omnilingual ASR",
     vendor: "Meta",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
     href: "/models/omnilingual-asr",
     blurb: "Transcribes more than 1,600 languages without a language hint.",
     inputs: ["audio"],
@@ -192,6 +215,7 @@ export const modelCards = [
   {
     name: "FLUX.2 klein",
     vendor: "Black Forest Labs",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/633f7a8f4be90e06da248e0f/m5YoF33abJ09vcwFxt1Mj.png",
     href: "/models/flux-z-image#run-flux2-klein",
     blurb: "Generates images from a prompt and edits a reference image.",
     inputs: ["text", "image"],
@@ -200,6 +224,7 @@ export const modelCards = [
   {
     name: "Z-Image-Turbo",
     vendor: "Tongyi-MAI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/64379d79fac5ea753f1c10f3/fxHO6QoYjdv9_LTyiUD3g.jpeg",
     href: "/models/flux-z-image#run-z-image-turbo",
     blurb: "Generates images from a prompt.",
     inputs: ["text"],
@@ -208,6 +233,7 @@ export const modelCards = [
   {
     name: "Wan2.2",
     vendor: "Wan-AI",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/67b610677ea7952def8b29c6/N6jQbbeaa_FcUY-wI1dgG.png",
     href: "/models/wan22",
     blurb: "Silent video from a prompt or a first image.",
     inputs: ["text", "image"],
@@ -216,6 +242,7 @@ export const modelCards = [
   {
     name: "LTX-2.5",
     vendor: "Lightricks",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/669524bcbcd81f395e8f60f6/0ynfqKEWMh_dn3h4ff1K5.png",
     href: "/models/ltx2-5",
     blurb: "Video with synchronized stereo sound from a prompt, on two GPUs.",
     inputs: ["text"],
@@ -224,6 +251,7 @@ export const modelCards = [
   {
     name: "MiniMax-H3",
     vendor: "MiniMax",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/676e38ad04af5bec20bc9faf/dUd-LsZEX0H_d4qefO_g6.jpeg",
     href: "/models/minimax-h3",
     blurb: "Video with sound, with optional first and last keyframes, on four GPUs.",
     inputs: ["text", "image"],
@@ -232,6 +260,7 @@ export const modelCards = [
   {
     name: "Cosmos3",
     vendor: "NVIDIA",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65df9200dc3292a8983e5017/Vs5FPVCH-VZBipV3qKTuy.png",
     href: "/models/cosmos3",
     blurb: "Checkpoints for images, video, visual chat and DROID robot actions.",
     inputs: ["text", "image", "video"],
@@ -240,6 +269,7 @@ export const modelCards = [
   {
     name: "V-JEPA 2",
     vendor: "Meta",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
     href: "/models/vjepa2#run-vjepa2",
     blurb: "Video embeddings, with an action-conditioned variant.",
     inputs: ["video", "action"],
@@ -248,6 +278,7 @@ export const modelCards = [
   {
     name: "Waypoint",
     vendor: "Overworld",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/60d35a0307da9c17c7270909/ZNdRiSES_ycJsV4FG3AdS.jpeg",
     href: "/models/waypoint#run-waypoint",
     blurb: "Video frames from an image and the actions that follow.",
     inputs: ["image", "action"],
@@ -256,6 +287,7 @@ export const modelCards = [
   {
     name: "LingBot-World",
     vendor: "Robbyant",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/67aeffda7330db26f93cd62f/ZTuImney4XzRmBHyUL47F.png",
     href: "/models/lingbot-world#run-lingbot-world-1-3b",
     blurb: "Video frames from text, an image and camera poses.",
     inputs: ["text", "image", "camera"],
@@ -264,6 +296,8 @@ export const modelCards = [
   {
     name: "π0.5",
     vendor: "Physical Intelligence",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/65d4c1ff29b4ac81c265e6e6/j0U36IF0nsCjIAKwmz6wU.png",
+    logoDark: true,
     href: "/models/pi05",
     blurb: "A robot policy that turns camera images and robot state into actions.",
     inputs: ["text", "image", "state"],
