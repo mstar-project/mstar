@@ -17,6 +17,7 @@ from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import EngineResourceInfo, Resource
+    from mstar.engine.resources.kv.config import PagedKVConfig
     from mstar.engine.resources.spec import Storage
 
 
@@ -367,6 +368,10 @@ class RecurrentStateSpec(NodeResourceSpec):
 
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache} if self.config.kv_cache else set()
+
+    def kv_formats(self, pool: "PagedKVConfig") -> None:
+        # its snapshots are keyed by the pool's pages, whose values it never reads
+        return None
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         # snapshots are keyed by `kv_cache`'s pages, and kept at one rank only

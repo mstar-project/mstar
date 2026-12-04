@@ -2229,6 +2229,15 @@ def storage_of(array: Array) -> Storage:
     return PAGED_BY_WALK if reads_differ_by_walk(array) else PAGED
 
 
+def paged_pools(declarations: Sequence[Array | Sampler | SeqShard]) -> frozenset[str]:
+    """The keys of the KV pools ``declarations`` build, one per array kept in pages. Every write and read of these
+    pools goes through the contract's calls."""
+    return frozenset(
+        declared.name for declared in declarations
+        if isinstance(declared, Array) and isinstance(storage_of(declared), PagedStorage)
+    )
+
+
 # `Attend` is an `AttentionSpec` on a paged array, a `CrossAttentionSpec` on one read with another array's queries, the
 # bounded KV's own attention on an unbounded array and a `RaggedAttentionSpec` within a step, so a binding is per
 # storage and op type.

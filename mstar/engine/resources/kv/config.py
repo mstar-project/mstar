@@ -14,7 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
-from mstar.engine.resources.kv.format import KVQuant
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, KVQuant, require_format_names
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
@@ -383,6 +383,20 @@ class PagedKVConfig(KVConfig):
             except ValueError:
                 pass
         return placed
+
+    # the formats an NHD pool of one group stores, checked at import like every list of formats
+    _NHD_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "PagedKVConfig.storable_formats")
+
+    def storable_formats(self, sp: int) -> frozenset[str]:
+        """The formats this pool's pages can store on a node of ``sp`` SP ranks, once `derive` has set its groups.
+
+        A quantized format needs NHD pages of one group whose KV heads split over TP alone, since each rank takes its
+        TP rank's scale rows: a node of one SP rank, or a pool that places positions over the SP ranks
+        (``context_parallel``).
+        """
+        if self.layout == KVLayout.NHD and len(self.groups) == 1 and (sp == 1 or self.context_parallel):
+            return self._NHD_FORMATS
+        return frozenset(PLAIN_FORMATS)
 
     def _set_dtype(self, dtype: str | torch.dtype) -> None:
         dtype = parse_yaml_dtype(dtype)
