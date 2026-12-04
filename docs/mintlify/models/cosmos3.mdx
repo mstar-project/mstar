@@ -3,6 +3,12 @@ title: "Cosmos3"
 description: "Choose a checkpoint for images, video, visual chat or DROID policy actions."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/cosmos3" />
+
 Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nano.
 
 | Output | Key | GPUs |
@@ -14,7 +20,7 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
 | An image from text in four steps | `cosmos3_super_t2i_4step` | 2 |
 | Robot actions for a DROID arm | `cosmos3_droid` (Nano), `cosmos3_edge_droid` (Edge) | 1 |
 
-## Install and start {#serve}
+## Deploy {#serve}
 
 Video uploads require TorchCodec. Sound output also needs a checkpoint with a sound tokenizer and the `ffmpeg` and `ffprobe` binaries.
 
@@ -24,82 +30,47 @@ For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version
 
 </Accordion>
 
-### `cosmos3` {#run-cosmos3}
+<a id="run-cosmos3"></a>
+<a id="run-cosmos3-droid"></a>
+<a id="run-cosmos3-edge"></a>
+<a id="run-cosmos3-edge-droid"></a>
+<a id="run-cosmos3-super"></a>
+<a id="run-cosmos3-super-i2v-4step"></a>
+<a id="run-cosmos3-super-t2i-4step"></a>
+<a id="configs"></a>
 
-**Text, image, video → image, video, audio, action** · one GPU with the default `cosmos3_nano.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Nano) under OpenMDW-1.1
+<DeployCommand extra="cosmos3" request="generate-video" checkpoints={[
+  {"key": "cosmos3", "label": "Cosmos3-Nano", "anchor": "run-cosmos3", "weights": "https://huggingface.co/nvidia/Cosmos3-Nano",
+   "configs": [
+     {"file": "cosmos3_nano.yaml", "gpus": 1, "name": "One GPU"},
+     {"file": "cosmos3_nano_ar.yaml", "gpus": 1, "name": "Windowed video", "use": "Nano with windowed video turned on."},
+     {"file": "cosmos3_nano_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Throughput under concurrency."},
+     {"file": "cosmos3_nano_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Lower latency for one request."},
+     {"file": "cosmos3_nano_sp4.yaml", "gpus": 4, "name": "SP4", "use": "Lower latency for one request."},
+     {"file": "cosmos3_nano_tp2.yaml", "gpus": 2, "name": "TP2", "use": "The weights split across two GPUs."},
+     {"file": "cosmos3_nano_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The weights split across four GPUs."},
+     {"file": "cosmos3_nano_tp2_sp2.yaml", "gpus": 4, "name": "TP2 × SP2", "use": "The weights split over two GPUs, and each request's tokens over two."}]},
+  {"key": "cosmos3_droid", "label": "Cosmos3-Nano-Policy-DROID", "anchor": "run-cosmos3-droid", "weights": "https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID", "request": "droid-action", "note": "The policy request takes a plain caption.",
+   "configs": [{"file": "cosmos3_droid.yaml", "gpus": 1, "name": "One GPU", "use": "The observation encode warms up at startup."}]},
+  {"key": "cosmos3_edge", "label": "Cosmos3-Edge", "anchor": "run-cosmos3-edge", "weights": "https://huggingface.co/nvidia/Cosmos3-Edge",
+   "configs": [
+     {"file": "cosmos3_edge.yaml", "gpus": 1, "name": "One GPU", "use": "The generator, the reasoner and windowed video.", "tested": "H200 at a reduced size, Nov 2026"},
+     {"file": "cosmos3_edge_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Throughput, with chat kept."},
+     {"file": "cosmos3_edge_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Lower generation latency, with the reasoner off."}]},
+  {"key": "cosmos3_edge_droid", "label": "Cosmos3-Edge-Policy-DROID", "anchor": "run-cosmos3-edge-droid", "weights": "https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID", "request": "droid-action", "note": "The policy request takes a JSON caption.",
+   "configs": [{"file": "cosmos3_edge_droid.yaml", "gpus": 1, "name": "One GPU", "use": "The observation encode warms up at startup."}]},
+  {"key": "cosmos3_super", "label": "Cosmos3-Super", "anchor": "run-cosmos3-super", "weights": "https://huggingface.co/nvidia/Cosmos3-Super",
+   "configs": [
+     {"file": "cosmos3_super_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Super does not fit one GPU."},
+     {"file": "cosmos3_super_tp4.yaml", "gpus": 4, "name": "TP4"},
+     {"file": "cosmos3_super_tp2_sp2.yaml", "gpus": 4, "name": "TP2 × SP2"}]},
+  {"key": "cosmos3_super_i2v_4step", "label": "Cosmos3-Super-Image2Video-4Step", "anchor": "run-cosmos3-super-i2v-4step", "weights": "https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step", "request": "animate-image",
+   "configs": [{"file": "cosmos3_super_i2v_4step_tp2.yaml", "gpus": 2, "name": "TP2"}]},
+  {"key": "cosmos3_super_t2i_4step", "label": "Cosmos3-Super-Text2Image-4Step", "anchor": "run-cosmos3-super-t2i-4step", "weights": "https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step", "request": "distilled-image",
+   "configs": [{"file": "cosmos3_super_t2i_4step_tp2.yaml", "gpus": 2, "name": "TP2"}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3
-```
-
-Then [send a request](#generate-video).
-
-### `cosmos3_droid` {#run-cosmos3-droid}
-
-**Text, image → action, video** · one GPU with the default `cosmos3_droid.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_droid
-```
-
-[Prepare the plain caption and send the Nano policy request](#droid-action).
-
-### `cosmos3_edge` {#run-cosmos3-edge}
-
-**Text, image, video → text, image, video, action** · one GPU with the default `cosmos3_edge.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Edge) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_edge
-```
-
-Then [send a request](#generate-video).
-
-### `cosmos3_edge_droid` {#run-cosmos3-edge-droid}
-
-**Text, image → action, video** · one GPU with the default `cosmos3_edge_droid.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_edge_droid
-```
-
-[Prepare the JSON caption and send the Edge policy request](#droid-action).
-
-### `cosmos3_super` {#run-cosmos3-super}
-
-**Text, image, video → image, video, audio** · two GPUs with the default `cosmos3_super_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_super
-```
-
-Then [send a request](#generate-video).
-
-### `cosmos3_super_i2v_4step` {#run-cosmos3-super-i2v-4step}
-
-**Text, image → video** · two GPUs with the default `cosmos3_super_i2v_4step_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_super_i2v_4step
-```
-
-Then [send a request](#animate-image).
-
-### `cosmos3_super_t2i_4step` {#run-cosmos3-super-t2i-4step}
-
-**Text → image** · two GPUs with the default `cosmos3_super_t2i_4step_tp2.yaml` · [weights](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
-mstar serve cosmos3_super_t2i_4step
-```
-
-Then [send a request](#distilled-image).
+[Choose a layout](/serving#placement) explains what each layout does. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -317,29 +288,6 @@ Add `--json-prompt` for `cosmos3_edge_droid`. A request with `output_modalities:
 The action width is not fixed in code. `raw_action_dim` sets it, from 1 to the checkpoint's padded width (64 by default). When it is left out, the length of `robot_state` (or of a forward-dynamics `action` row) sets it. The shipped DROID configs and the example client send 8 values: the 7 joint positions and the gripper. The configs map the gripper to the checkpoint's `1 - gripper` on the way in and back on the way out (`inverted_action_dims: [7]`).
 
 `action_mode` names the kind of action request. An action request with a `robot_state` defaults to `policy`, and `action_mode` also takes `forward_dynamics` and `inverse_dynamics`. Those requests, and any action request to a checkpoint that is not a DROID policy, must name `domain_name` or `domain_id`.
-
-## Deployment configs {#configs}
-
-| File | GPUs | [Parallelism](/serving#placement) | When to use |
-|---|---|---|---|
-| `cosmos3_nano.yaml` | 1 | none | Nano default. |
-| `cosmos3_nano_ar.yaml` | 1 | none | Nano with windowed video. |
-| `cosmos3_nano_dp2.yaml` | 2 | replica per GPU | Throughput under concurrency. |
-| `cosmos3_nano_sp2.yaml` | 2 | `sp_size: 2` | One request's latency. |
-| `cosmos3_nano_sp4.yaml` | 4 | `sp_size: 4` | One request's latency. |
-| `cosmos3_nano_tp2.yaml` | 2 | `tp_size: 2` | Weights split across GPUs. |
-| `cosmos3_nano_tp4.yaml` | 4 | `tp_size: 4` | Weights split across GPUs. |
-| `cosmos3_nano_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Weights split over two GPUs and each request's tokens over two. |
-| `cosmos3_droid.yaml`, `cosmos3_edge_droid.yaml` | 1 | none | DROID policies, with the observation encode warmed at startup. |
-| `cosmos3_edge.yaml` | 1 | none | Edge generator, reasoner and windowed video. |
-| `cosmos3_edge_dp2.yaml` | 2 | replica per GPU | Edge throughput, chat kept. |
-| `cosmos3_edge_sp2.yaml` | 2 | `sp_size: 2` | Edge generation latency, with the reasoner off. |
-| `cosmos3_super_tp2.yaml` | 2 | `tp_size: 2` | Super default, since Super does not fit one GPU. |
-| `cosmos3_super_tp4.yaml` | 4 | `tp_size: 4` | Super on four GPUs. |
-| `cosmos3_super_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Super on four GPUs. |
-| `cosmos3_super_t2i_4step_tp2.yaml`, `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `tp_size: 2` | The distilled Super checkpoints. |
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

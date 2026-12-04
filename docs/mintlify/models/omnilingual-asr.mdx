@@ -3,55 +3,36 @@ title: "Omnilingual ASR"
 description: "Transcribe speech in more than 1,600 languages without a language hint."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/omnilingual-asr" />
+
 Use Omnilingual CTC when you need transcriptions across more than 1,600 languages without a language hint. Pick a 300M, 1B, 3B or 7B checkpoint for the same API.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
 The default loads v2 weights from Meta’s CDN. All four keys use one GPU. Start with the smallest key for a smoke test.
 
-### `omnilingual_asr_ctc_300m` {#run-omnilingual-asr-ctc-300m}
+<a id="run-omnilingual-asr-ctc-300m"></a>
+<a id="run-omnilingual-asr-ctc-1b"></a>
+<a id="run-omnilingual-asr-ctc-3b"></a>
+<a id="run-omnilingual-asr-ctc-7b"></a>
+<a id="configs"></a>
 
-**Audio → text** · one GPU with the default `omnilingual_asr_ctc_300m.yaml` · [weights](https://github.com/facebookresearch/omnilingual-asr) under Apache-2.0
+<DeployCommand extra="audio" request="transcribe" checkpoints={[
+  {"key": "omnilingual_asr_ctc_300m", "label": "omniASR-CTC-300M-v2", "anchor": "run-omnilingual-asr-ctc-300m", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_300m.yaml", "gpus": 1, "name": "One GPU"}]},
+  {"key": "omnilingual_asr_ctc_1b", "label": "omniASR-CTC-1B-v2", "anchor": "run-omnilingual-asr-ctc-1b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_1b.yaml", "gpus": 1, "name": "One GPU"}]},
+  {"key": "omnilingual_asr_ctc_3b", "label": "omniASR-CTC-3B-v2", "anchor": "run-omnilingual-asr-ctc-3b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_3b.yaml", "gpus": 1, "name": "One GPU"}]},
+  {"key": "omnilingual_asr_ctc_7b", "label": "omniASR-CTC-7B-v2", "anchor": "run-omnilingual-asr-ctc-7b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
+   "configs": [{"file": "omnilingual_asr_ctc_7b.yaml", "gpus": 1, "name": "One GPU"}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[audio]"
-mstar serve omnilingual_asr_ctc_300m
-```
-
-Then [send a request](#transcribe).
-
-### `omnilingual_asr_ctc_1b` {#run-omnilingual-asr-ctc-1b}
-
-**Audio → text** · one GPU with the default `omnilingual_asr_ctc_1b.yaml` · [weights](https://github.com/facebookresearch/omnilingual-asr) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[audio]"
-mstar serve omnilingual_asr_ctc_1b
-```
-
-Then [send a request](#transcribe).
-
-### `omnilingual_asr_ctc_3b` {#run-omnilingual-asr-ctc-3b}
-
-**Audio → text** · one GPU with the default `omnilingual_asr_ctc_3b.yaml` · [weights](https://github.com/facebookresearch/omnilingual-asr) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[audio]"
-mstar serve omnilingual_asr_ctc_3b
-```
-
-Then [send a request](#transcribe).
-
-### `omnilingual_asr_ctc_7b` {#run-omnilingual-asr-ctc-7b}
-
-**Audio → text** · one GPU with the default `omnilingual_asr_ctc_7b.yaml` · [weights](https://github.com/facebookresearch/omnilingual-asr) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[audio]"
-mstar serve omnilingual_asr_ctc_7b
-```
-
-Then [send a request](#transcribe).
+A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -76,12 +57,6 @@ print(client.transcribe("speech.wav"))
 curl -fsS http://localhost:8000/v1/audio/transcriptions \
   -F file=@speech.wav -F response_format=text
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Use |
-|---|---|---|
-| `omnilingual_asr_ctc_300m.yaml`, `_1b`, `_3b`, `_7b` | 1 | One config per size |
 
 ## Settings and defaults {#options}
 

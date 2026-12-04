@@ -3,55 +3,47 @@ title: "Whisper and Qwen3-ASR"
 description: "Pick Whisper for word times or Qwen3-ASR for live captions."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/whisper-qwen-asr" />
+
 Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcription in 30 languages. Both Qwen keys serve recordings and live captions. `qwen3_asr` loads the 1.7B checkpoint and `qwen3_asr_realtime` the smaller 0.6B one.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
 Each key has a one-GPU default.
 
-### `whisper_large` {#run-whisper-large}
+<a id="run-whisper-large"></a>
+<a id="run-whisper-large-v3-turbo"></a>
+<a id="run-qwen3-asr"></a>
+<a id="run-qwen3-asr-realtime"></a>
+<a id="configs"></a>
 
-**Audio → text** · one GPU with the default `whisper_large.yaml` · [weights](https://huggingface.co/openai/whisper-large-v3) under Apache-2.0
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "whisper_large", "label": "whisper-large-v3", "anchor": "run-whisper-large", "weights": "https://huggingface.co/openai/whisper-large-v3",
+   "configs": [
+     {"file": "whisper_large.yaml", "gpus": 1, "name": "One worker"},
+     {"file": "whisper_large_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "A decode step never waits behind an encoder batch."},
+     {"file": "whisper_large_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "The decoder at TP2", "use": "It serves no word timestamps."}]},
+  {"key": "whisper_large_v3_turbo", "label": "whisper-large-v3-turbo", "anchor": "run-whisper-large-v3-turbo", "weights": "https://huggingface.co/openai/whisper-large-v3-turbo",
+   "configs": [
+     {"file": "whisper_large_v3_turbo.yaml", "gpus": 1, "name": "One worker", "layout": "One worker, with step_threads: serial", "tested": "H200, Nov 2026"},
+     {"file": "whisper_large_v3_turbo_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "A decode step never waits behind an encoder batch."}]},
+  {"key": "qwen3_asr", "label": "Qwen3-ASR-1.7B", "anchor": "run-qwen3-asr", "weights": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+   "configs": [
+     {"file": "qwen3_asr.yaml", "gpus": 1, "name": "One worker", "use": "3500 KV pages and 1536 offload pages, sized for an 80 GB GPU.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_asr_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "Bursts of whole long files. It holds 2048 KV pages and caps concurrency at 12 requests."}]},
+  {"key": "qwen3_asr_realtime", "label": "Qwen3-ASR-0.6B", "anchor": "run-qwen3-asr-realtime", "weights": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B",
+   "configs": [
+     {"file": "qwen3_asr_realtime.yaml", "gpus": 1, "name": "One worker", "use": "Realtime sessions. It holds 1024 KV pages.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_asr_realtime_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "Realtime sessions. A decode step never waits behind an encoder batch."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve whisper_large
-```
+For `qwen3_asr_realtime`, you can also [connect a live caption client](/asr#realtime).
 
-Then [send a request](#transcribe).
-
-### `whisper_large_v3_turbo` {#run-whisper-large-v3-turbo}
-
-**Audio → text** · one GPU with the default `whisper_large_v3_turbo.yaml` · [weights](https://huggingface.co/openai/whisper-large-v3-turbo) under MIT
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve whisper_large_v3_turbo
-```
-
-Then [send a request](#transcribe).
-
-### `qwen3_asr` {#run-qwen3-asr}
-
-**Audio → text** · one GPU with the default `qwen3_asr.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-ASR-1.7B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve qwen3_asr
-```
-
-Then [send a request](#transcribe).
-
-### `qwen3_asr_realtime` {#run-qwen3-asr-realtime}
-
-**Audio → text** · one GPU with the default `qwen3_asr_realtime.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-ASR-0.6B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve qwen3_asr_realtime
-```
-
-[Transcribe a recording](#transcribe) or [connect a live caption client](/asr#realtime).
+`mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`, which ships with the NVIDIA driver. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -76,24 +68,6 @@ print(client.transcribe("speech.wav", language="en"))
 curl -fsS http://localhost:8000/v1/audio/transcriptions \
   -F file=@speech.wav -F language=en -F response_format=text
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | Use |
-|---|---|---|---|
-| `whisper_large_v3_turbo.yaml` | 1 | One worker, `step_threads: serial` | Default |
-| `whisper_large_v3_turbo_split.yaml` | 1 | Encoder and decoder in two workers, MPS | A decode step never waits behind an encoder batch |
-| `whisper_large.yaml` | 1 | One worker | Default |
-| `whisper_large_split.yaml` | 1 | Two workers, MPS | As above |
-| `whisper_large_tp2.yaml` | 2 | Decoder at TP2 | No word timestamps |
-| `qwen3_asr.yaml` | 1 | One worker, 3500 KV pages and 1536 offload pages, sized for an 80 GB GPU | Default |
-| `qwen3_asr_split.yaml` | 1 | Two workers, MPS, 2048 pages, cap 12 | Bursts of whole long files |
-| `qwen3_asr_realtime.yaml` | 1 | One worker, 1024 pages | Realtime sessions |
-| `qwen3_asr_realtime_split.yaml` | 1 | Two workers, MPS | As above |
-
-`mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`, which ships with the NVIDIA driver.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

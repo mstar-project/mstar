@@ -3,22 +3,30 @@ title: "LTX-2.5"
 description: "Generate an MP4 with synchronized stereo sound from a text prompt."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/ltx2-5" />
+
 LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. The default recipe uses eight distilled denoising steps.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Accept the LTX-2.x Community License on the [checkpoint's Hugging Face page](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) to get download access. Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate.
+Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate. LTX-2.5 support is in beta.
 
-### `ltx2_5` {#run-ltx2-5}
+<a id="run-ltx2-5"></a>
+<a id="configs"></a>
 
-**Text → video, audio** · two GPUs with the default `ltx2_5.yaml` · [weights](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) under LTX-2.x Community License · Beta
+<DeployCommand extra="all" request="generate-video" checkpoints={[
+  {"key": "ltx2_5", "label": "LTX-2.5-Diffusers", "anchor": "run-ltx2-5", "weights": "https://huggingface.co/Lightricks/LTX-2.5-Diffusers", "note": "Accept the LTX-2.x Community License on the checkpoint’s Hugging Face page to get download access.",
+   "configs": [
+     {"file": "ltx2_5.yaml", "gpus": 2, "name": "DiT alone", "layout": "The DiT alone on GPU 0, the text encoder and decoders on GPU 1", "use": "One request's encode and decode overlap another's denoise."},
+     {"file": "ltx2_5_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "tp_size: 2 on the DiT", "use": "For two_stage requests. It captures 544x960 and 1088x1920, so both stages replay graphs."},
+     {"file": "ltx2_5_sp2.yaml", "gpus": 2, "name": "SP2", "layout": "sp_size: 2 on the DiT", "use": "For single requests, where it was the fastest layout on two H100s. Each GPU holds the whole DiT and half the video tokens. It captures 544x960 only."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve ltx2_5
-```
-
-Then [send a request](#generate-video).
+[Choose a layout](/serving#placement) explains what each layout does. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -66,16 +74,6 @@ with open("clip.mp4", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | [Parallelism](/serving#placement) | When to use |
-|---|---|---|---|
-| `configs/ltx2_5.yaml` | 2 | none | Default. The DiT alone on GPU 0, and the text encoder and decoders on GPU 1, so one request's encode and decode overlap another's denoise. |
-| `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | `two_stage` requests. It captures 544x960 and 1088x1920, so both stages replay graphs. |
-| `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | `single` requests, where it was the fastest layout on two H100s. Each GPU holds the whole DiT and half the video tokens. Captures 544x960 only. |
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

@@ -3,44 +3,33 @@ title: "FLUX.2 klein and Z-Image"
 description: "Generate images with klein or Z-Image, and edit a reference image with klein."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/flux-z-image" />
+
 Use FLUX.2 klein for text-to-image or a reference-image edit. Choose `flux2_klein` (4B) or `flux2_klein_9b`. Z-Image-Turbo serves text-to-image only. [Cosmos3](/models/cosmos3) also generates images.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Every default fits its stages on one GPU. Before starting the 9B model, accept the [9B checkpoint terms](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) on Hugging Face to get download access.
+Every default fits its stages on one GPU.
 
-### `flux2_klein` {#run-flux2-klein}
+<a id="run-flux2-klein"></a>
+<a id="run-flux2-klein-9b"></a>
+<a id="run-z-image-turbo"></a>
+<a id="configs"></a>
 
-**Text, image → image** · one GPU with the default `flux2_klein.yaml` · [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) under Apache-2.0
+<DeployCommand extra="flux2_klein" request="generate-image" checkpoints={[
+  {"key": "flux2_klein", "label": "FLUX.2-klein-4B", "anchor": "run-flux2-klein", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+   "configs": [{"file": "flux2_klein.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 8 requests per step.", "tested": "H200, Nov 2026"}]},
+  {"key": "flux2_klein_9b", "label": "FLUX.2-klein-9B", "anchor": "run-flux2-klein-9b", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B", "note": "Accept the FLUX Non-Commercial license on Hugging Face to get download access.",
+   "configs": [{"file": "flux2_klein_9b.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 4 requests per step."}]},
+  {"key": "z_image_turbo", "label": "Z-Image-Turbo", "anchor": "run-z-image-turbo", "weights": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
+   "configs": [{"file": "z_image_turbo.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 8 requests per step.", "tested": "H200 at a reduced size, Nov 2026"}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
-mstar serve flux2_klein
-```
-
-Then [send a request](#generate-image).
-
-### `flux2_klein_9b` {#run-flux2-klein-9b}
-
-**Text, image → image** · one GPU with the default `flux2_klein_9b.yaml` · [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) under FLUX Non-Commercial
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
-mstar serve flux2_klein_9b
-```
-
-Then [send a request](#generate-image).
-
-### `z_image_turbo` {#run-z-image-turbo}
-
-**Text → image** · one GPU with the default `z_image_turbo.yaml` · [weights](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
-mstar serve z_image_turbo
-```
-
-Then [send a request](#generate-image).
+Each config captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -70,18 +59,6 @@ curl -fsS http://localhost:8000/v1/images/generations \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
   | base64 --decode > image.png
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Parallelism | When to use |
-|---|---|---|---|
-| `configs/flux2_klein.yaml` | 1 | none | Default, up to 8 requests per step. |
-| `configs/flux2_klein_9b.yaml` | 1 | none | Default, up to 4 requests per step. |
-| `configs/z_image_turbo.yaml` | 1 | none | Default, up to 8 requests per step. |
-
-Each captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

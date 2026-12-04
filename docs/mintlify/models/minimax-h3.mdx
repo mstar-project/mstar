@@ -3,26 +3,39 @@ title: "MiniMax-H3"
 description: "Generate a video with sound and optional first and last keyframes."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/minimax-h3" />
+
 MiniMax-H3 generates video with audio from a prompt and optional [first and last keyframes](#keyframes).
 
 <Warning>
 The default config and the other sequence-parallel configs need a 141 GB GPU, such as an H200, as GPU 0 (rank 0). It holds the whole denoiser and the Qwen3-VL-32B prompt encoder, about 117 GiB.
 </Warning>
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` to check a requested frame rate. The model accepts only 24 fps.
+The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` to check a requested frame rate. The model accepts only 24 fps. MiniMax-H3 support is in beta.
 
-### `minimax_h3` {#run-minimax-h3}
+<a id="run-minimax-h3"></a>
+<a id="configs"></a>
 
-**Text, image → video, audio** · four GPUs with the default `minimax_h3.yaml` · [weights](https://huggingface.co/MiniMaxAI/MiniMax-H3) under the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE) · Beta
+<DeployCommand extra="all" request="generate-video" checkpoints={[
+  {"key": "minimax_h3", "label": "MiniMax-H3", "anchor": "run-minimax-h3", "weights": "https://huggingface.co/MiniMaxAI/MiniMax-H3", "note": "The MiniMax H3 Community License limits where and how the weights may be used.",
+   "configs": [
+     {"file": "minimax_h3.yaml", "gpus": 4, "name": "SP4"},
+     {"file": "minimax_h3_sp8.yaml", "gpus": 8, "name": "SP8", "use": "The lowest latency per clip."},
+     {"file": "minimax_h3_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Two 141 GB GPUs."},
+     {"file": "minimax_h3_2gpu.yaml", "gpus": 2, "name": "Without SP", "layout": "One GPU runs every denoise step", "use": "Comparing against the reference implementation, and short clips at reduced resolution."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve minimax_h3
-```
+In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps. `minimax_h3_sp2.yaml` was tested on two H200s ([#1155](https://github.com/mstar-project/mstar/pull/1155)).
 
-Then [send a request](#generate-video).
+To time clips on your GPUs, use the [benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py).
+
+[Choose a layout](/serving#placement) explains what each layout does. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -115,21 +128,6 @@ with open("clip.mp4", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | [Parallelism](/serving#placement) | When to use |
-|---|---|---|---|
-| `configs/minimax_h3.yaml` | 4 | `sp_size: 4` | Default. |
-| `configs/minimax_h3_sp8.yaml` | 8 | `sp_size: 8` | Lowest latency per clip. |
-| `configs/minimax_h3_sp2.yaml` | 2 | `sp_size: 2` | Two 141 GB GPUs. Tested on two H200s ([#1155](https://github.com/mstar-project/mstar/pull/1155)). |
-| `configs/minimax_h3_2gpu.yaml` | 2 | none | Comparing against the reference implementation, and short clips at reduced resolution. One GPU runs every denoise step. |
-
-In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps.
-
-To time clips on your GPUs, use the [benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py).
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

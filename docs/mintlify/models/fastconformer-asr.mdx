@@ -3,55 +3,36 @@ title: "FastConformer ASR"
 description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/fastconformer-asr" />
+
 Choose `parakeet` to transcribe 25 European languages without naming the language, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` to name the locale you expect, such as `en-US`.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B` tokenizer. Make it available before an offline launch.
+Each key has a one-GPU default.
 
-### `canary` {#run-canary}
+<a id="run-canary"></a>
+<a id="run-canary-qwen"></a>
+<a id="run-parakeet"></a>
+<a id="run-nemotron-asr"></a>
+<a id="configs"></a>
 
-**Audio → text** · one GPU with the default `canary.yaml` · [weights](https://huggingface.co/nvidia/canary-1b-v2) under CC-BY-4.0
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "canary", "label": "canary-1b-v2", "anchor": "run-canary", "weights": "https://huggingface.co/nvidia/canary-1b-v2",
+   "configs": [{"file": "canary.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 64 concurrent requests. The decoder's KV caches set the cap.", "tested": "H200, Nov 2026"}]},
+  {"key": "canary_qwen", "label": "canary-qwen-2.5b", "anchor": "run-canary-qwen", "weights": "https://huggingface.co/nvidia/canary-qwen-2.5b", "note": "Canary-Qwen also downloads the Qwen/Qwen3-1.7B tokenizer, so make it available before an offline launch.",
+   "configs": [{"file": "canary_qwen.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 64 concurrent requests. The KV cache, which takes about 15 GB, sets the cap."}]},
+  {"key": "parakeet", "label": "parakeet-tdt-0.6b-v3", "anchor": "run-parakeet", "weights": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+   "configs": [{"file": "parakeet.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]},
+  {"key": "nemotron_asr", "label": "nemotron-3.5-asr-streaming-0.6b", "anchor": "run-nemotron-asr", "weights": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+   "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve canary
-```
-
-Then [send a request](#transcribe).
-
-### `canary_qwen` {#run-canary-qwen}
-
-**Audio → text** · one GPU with the default `canary_qwen.yaml` · [weights](https://huggingface.co/nvidia/canary-qwen-2.5b) under CC-BY-4.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve canary_qwen
-```
-
-Then [send a request](#transcribe).
-
-### `parakeet` {#run-parakeet}
-
-**Audio → text** · one GPU with the default `parakeet.yaml` · [weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) under CC-BY-4.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve parakeet
-```
-
-Then [send a request](#transcribe).
-
-### `nemotron_asr` {#run-nemotron-asr}
-
-**Audio → text** · one GPU with the default `nemotron_asr.yaml` · [weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) under OpenMDW-1.1
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve nemotron_asr
-```
-
-Then [send a request](#transcribe).
+Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -76,19 +57,6 @@ print(client.transcribe("speech.wav", language="en"))
 curl -fsS http://localhost:8000/v1/audio/transcriptions \
   -F file=@speech.wav -F language=en -F response_format=text
 ```
-
-## Deployment configs {#configs}
-
-Each key ships one config that runs the audio encoder and the decoder on one GPU.
-
-| File | GPUs | Concurrency cap | Sized by |
-|---|---|---|---|
-| `canary.yaml` | 1 | 64 | The decoder's KV caches |
-| `canary_qwen.yaml` | 1 | 64 | The KV cache, which takes about 15 GB |
-| `parakeet.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
-| `nemotron_asr.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
-
-Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
 
 ## Settings and defaults {#options}
 
