@@ -8,18 +8,25 @@ streaming solve, and with itself cut into other hops.
 
 from __future__ import annotations
 
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
 import torch.nn.functional as F
+import yaml
 
 from mstar.engine.accelerator_graph_backend import get_accelerator_graph_backend
 from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
+from mstar.engine.engine import _common_dtype
+from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.engine.resources.kv.config import KVSpec
+from mstar.engine.resources.recurrent.config import RecurrentStateSpec
 from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.spec import resolve_spec_dependencies
+from mstar.model.base import deployment_setup, serving_resources
 from mstar.model.cosyvoice3.components.dit import DiT, PackedRows
 from mstar.model.cosyvoice3.components.flow import CosyVoice3Flow, CosyVoice3FlowRow, ReferenceVoice
 from mstar.model.cosyvoice3.config import (
@@ -35,6 +42,7 @@ from mstar.model.cosyvoice3.config import (
 from mstar.model.cosyvoice3.cosyvoice3_model import CosyVoice3Model
 from mstar.model.cosyvoice3.submodules import FLOW_NEW_FRAMES_REGION, FlowSubmodule, flow_region
 
+CONFIGS = sorted((Path(__file__).resolve().parents[2] / "configs").glob("cosyvoice3*.yaml"))
 VOCAB = 40
 CHUNK = 50
 
@@ -239,6 +247,31 @@ def test_the_flow_declares_its_cache_when_on(tmp_path, monkeypatch):
     assert set(model.kv_labels()[FLOW_KV]) == {FLOW_COND_LABEL, FLOW_UNCOND_LABEL}
     configs = model.get_request_resource_configs(["text"], ["audio"], {})
     assert configs[FLOW_KV].needed_labels == [FLOW_COND_LABEL, FLOW_UNCOND_LABEL]
+
+
+@pytest.mark.parametrize("path", CONFIGS, ids=lambda path: path.stem)
+def test_every_store_resolves_a_dtype_on_the_nodes_it_serves(path, tmp_path, monkeypatch):
+    """The flow node keeps its build dtypes without autocast, so the engine has no compute dtype for a store on it
+    that declares none, and the worker fails at load (``resource 'flow_kv' declares no dtype``). Resolved here as
+    the engine does: each spec's placed nodes' ``compute_dtype``, under the deployment's precision blocks."""
+    config = yaml.safe_load(path.read_text())
+    model = _model(tmp_path, monkeypatch, **(config.get("model_kwargs") or {}))
+    assert model.config.flow_cache_frames, "the shipped configs run the flow cache"
+    policies = deployment_precisions(model, config)
+    stores = set()
+    for spec in serving_resources(model, config, deployment_setup(model, config)):
+        dtypes = {node: policies[node].compute_dtype for node in spec.nodes if node in policies}
+        info = EngineResourceInfo(
+            device=torch.device("cpu"), compute_dtype=_common_dtype(dtypes.values()), node_dtypes=dtypes,
+        )
+        if isinstance(spec, KVSpec):
+            info.resolve_dtype(spec.config.dtype, spec.resource_key)
+            stores.add(spec.resource_key)
+        elif isinstance(spec, RecurrentStateSpec):
+            for block in spec.config.blocks.values():
+                block.resolved_dtype(info, spec.resource_key)
+            stores.add(spec.resource_key)
+    assert {FLOW_KV, FLOW_TAILS} <= stores
 
 
 @pytest.mark.parametrize(

@@ -403,6 +403,8 @@ class CosyVoice3Model(Model):
             return []
         dit = cfg.flow.dit
         steps = cfg.flow.cfm.n_timesteps
+        # Both stores declare bfloat16, the one estimator dtype a flow cache runs in (`_settle_flow_cache`): the flow
+        # node keeps its build dtypes without autocast, so the engine has no compute dtype to give them.
         return [
             # one layer per DiT block per Euler step: each sees its own K/V of the frames before it
             KVSpec(
@@ -417,6 +419,7 @@ class CosyVoice3Model(Model):
                     max_num_pages=self._flow_kv_pages(DEFAULT_FLOW_REQUESTS),
                     page_size=FLOW_KV_PAGE_FRAMES,
                     prefix_cache=False,
+                    dtype=torch.bfloat16,
                 ),
             ),
             BlockCausalAttentionSpec(
@@ -433,7 +436,7 @@ class CosyVoice3Model(Model):
                     # Euler step, CFG branch, convolution: the kernel's left context
                     blocks={
                         TAILS_BLOCK: RecurrentBlockConfig(
-                            shape=(4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=None, per_layer=False,
+                            shape=(4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=torch.bfloat16, per_layer=False,
                         )
                     },
                     max_slots=2 * DEFAULT_FLOW_REQUESTS,
