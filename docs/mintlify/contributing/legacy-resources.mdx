@@ -3,7 +3,7 @@ title: "Maintain a legacy resource"
 description: "Read a hand-written NodeResourceSpec and trace its binding, step, and deployment settings."
 ---
 
-Some older model packages still construct engine resources directly in `get_node_resources()`. Check the package’s entry in [test_state_lint.py](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py). Its `UNPORTED` list names the legacy packages and individual exceptions explain why specific ported files still use an older interface. MiniMax-H3’s video decoder, for example, has a sequence shard without arrays to bracket. For a new model, use [declare_state](/contributing/state-contract).
+Some older model packages still construct engine resources directly in `get_node_resources()`. Check the package’s entry in [test_state_lint.py](https://github.com/mstar-project/mstar/blob/main/test/modular/test_state_lint.py). Its `UNPORTED` list names the legacy packages, and the lint refuses `get_node_resources()` in a ported file. For a new model, use [declare_state](/contributing/state-contract).
 
 ## Identify the resource {#hand-written-specs}
 

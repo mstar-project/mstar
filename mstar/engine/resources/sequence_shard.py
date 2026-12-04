@@ -91,9 +91,10 @@ class SeqShardSpec(NodeResourceSpec):
     label this shard lists (``RaggedAttentionSpec.labels``); a shard that never splits stops them
     all splitting.
 
-    ``exchanges=False`` declares that no op on the node mixes a listed label's units (a video
-    decoder's independent clips): nothing exchanges them, so the node needs no attention, and a
-    rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).
+    ``exchanges=False`` (an independent `SeqShard`) declares that no op on the node mixes a listed
+    label's units (a video decoder's clips): nothing exchanges them, so the node needs no attention,
+    and a rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).
+    Its ``exchange``, the model's or a deployment's, is ``auto`` or ``none``.
 
     The attention and position resources on the node take this as a dependency in their own
     ``derive``. A model declares no step for it: its step is the node's segments and
@@ -178,6 +179,10 @@ class SeqShardSpec(NodeResourceSpec):
         self.stripe_pool = pools[0] if len(pools) == 1 else None
         self.eager = any(spec.splits_eagerly(specs) for spec in ours)
         nodes = sorted(self.nodes)
+        # as `SeqShard` refuses for the model's default, so for a deployment's override
+        if not self.exchanges and self.exchange not in ("auto", "none"):
+            return [f"an independent shard (exchanges=False) exchanges nothing, so its exchange is auto or none, not "
+                    f"{self.exchange!r}"]
         if self.exchange in ("all_gather", "ring") and not by_position:
             return [
                 f"exchange {self.exchange!r} attends split steps over KV stored by position, and no KV pool on "
@@ -909,8 +914,8 @@ def sequence_parallel_refusals(
     if not shard.exchanges:
         if any(spec.resolve_exchange(by_key) != "none" for spec in specs):
             refusals.append(
-                f"node {node!r} declares SeqShardSpec {shard.resource_key!r} with exchanges=False, which can hand "
-                "a rank no tokens, beside an attention that exchanges split tokens"
+                f"node {node!r}'s sequence shard {shard.resource_key!r} is independent (exchanges=False), which can "
+                "hand a rank no tokens, beside an attention that exchanges split tokens"
             )
     for spec in specs:
         refusals += spec.split_step_refusals(node, shard, tp, sp, by_key)
