@@ -84,8 +84,10 @@ Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
 | `espeak_fallback` | `true` | `false` skips espeak-ng even when it is installed. |
 | `default_voice` | `af_heart` | The voice when a request names none. |
 | `chunk_target_phonemes`, `first_chunk_target_phonemes` | 200, 80 | Sentence packing. A short first chunk gives early first audio. |
-| `text_buckets`, `frame_buckets` | 8 sizes from 32 to 512 phonemes, 11 from 48 to 1536 frames | The sizes captured as CUDA graphs at startup. Use fewer on a smaller GPU. |
-| `capture_batch_sizes`, `max_batch_frames` | `[1, 2, 4, 8, 16, 32]`, 16384 | The batch sizes captured for each size, and the most batch × frames one decoder graph takes. |
+| `text_buckets` | 8 sizes, 32 to 512 phonemes | Phoneme counts captured as CUDA graphs at startup. |
+| `frame_buckets` | 11 sizes, 48 to 1536 frames | Frame counts captured for the decoder. Use fewer on a smaller GPU. |
+| `capture_batch_sizes` | 1, 2, 4, 8, 16, 32 | Batch sizes captured for each bucket. |
+| `max_batch_frames` | 16384 | The most batch × frames one decoder graph takes. |
 | `compile_decoder` | `true` | `false` skips `torch.compile` of the vocoder: startup in seconds, lower throughput. |
 | `decoder_dtype` | `float32` | `bfloat16` runs the vocoder trunk in bf16. |
 

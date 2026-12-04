@@ -57,7 +57,7 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
      {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "A prefill of at least 16384 tokens splits over each SP pair."}]}
 ]} />
 
-In every config, a request's prompt and output together can use up to the Thinker's `max_position_embeddings`, 65536 on the released checkpoint, as long as the KV pool holds them.
+In every config, a request's prompt and output together can use up to the Thinker's `max_position_embeddings` in the checkpoint's `config.json`, 65536 on the released checkpoint, as long as the KV pool holds them.
 
 ## Send a request {#request}
 
