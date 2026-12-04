@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, ResourceCapabilities, parse_yaml_dtype
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, VerifyCapabilities, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -170,10 +170,10 @@ class AttentionSpec(NodeResourceSpec):
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         """Asynchronous verify steps need lengths read on the device: FA3's paged
         kernel. A config fact only; whether FA3 runs on the workers' GPUs is
-        theirs to say at load (`FlashInferManager.capabilities`)."""
+        theirs to say at load (`FlashInferManager.verify_capabilities`)."""
         cfg = self.config
         verify = None
         if cfg.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
@@ -189,7 +189,7 @@ class AttentionSpec(NodeResourceSpec):
         elif cfg.splits:
             verify = "mixed prompt-plus-verify steps are not supported yet: declare no splits on a verifying node"
         host = "verify_backend flashinfer plans lengths on the host"
-        return ResourceCapabilities(
+        return VerifyCapabilities(
             verify_refusal=verify,
             async_verify_refusal=host if cfg.verify_backend is VerifyBackend.FLASHINFER else None,
         )
@@ -439,9 +439,9 @@ class BlockCausalAttentionSpec(AttentionSpec):
             f"shard, so node {node!r} can't split them: run it on TP ranks alone"
         ]
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         return replace(
-            super().resource_capabilities(ctx), verify_refusal="block-causal attention has no verify kernel",
+            super().verify_capabilities(ctx), verify_refusal="block-causal attention has no verify kernel",
         )
 
     @property

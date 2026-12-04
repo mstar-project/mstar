@@ -121,7 +121,7 @@ def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineRe
     (``supports_split_steps``, ``sp_split_ranks``), an ``sm_scale``, or a pool a verifying node
     drafts over (``verifies_over``; AITER has no verify kernel). ``AUTO`` on ROCm is FlashInfer for
     these, so only a config naming ``aiter`` meets the engine's refusal (for the last, at startup in
-    `AttentionSpec.resource_capabilities`, and at build)."""
+    `AttentionSpec.verify_capabilities`, and at build)."""
     paged = isinstance(kv_config, PagedKVConfig)
     if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
         return "a sliding window"

@@ -104,39 +104,39 @@ class RoutingMirror(Protocol):
 
 
 @dataclass(frozen=True)
-class ResourceCapabilities:
-    """What a resource can't take part in, each as the reason; None means it
-    can. Answered twice: by the spec from config (`NodeResourceSpec.resource_capabilities`),
-    then narrowed on each rank by the built resource (`Resource.capabilities`). The
-    field refused says how severe: no field defaults, so a direct construction
-    names each one."""
+class VerifyCapabilities:
+    """What a resource on a node that verifies drafts can't do, each as the
+    reason; None means it can. Answered twice: by the spec from config
+    (`NodeResourceSpec.verify_capabilities`), then narrowed on each rank by the
+    built resource (`Resource.verify_capabilities`). The field refused says how
+    severe: no field defaults, so a direct construction names each one."""
     # fatal for a verifying node
     verify_refusal: str | None
     # ``mode: auto`` runs synchronously; ``mode: asynchronous`` is fatal
     async_verify_refusal: str | None
 
     @classmethod
-    def refusing_all(cls, owner: str) -> "ResourceCapabilities":
+    def refusing_all(cls, owner: str) -> "VerifyCapabilities":
         return cls(
             verify_refusal=f"{owner} declares no speculative decoding support",
             async_verify_refusal=f"{owner} corrects nothing on the device",
         )
 
     @classmethod
-    def granting_all(cls) -> "ResourceCapabilities":
+    def granting_all(cls) -> "VerifyCapabilities":
         return cls(verify_refusal=None, async_verify_refusal=None)
 
-    def narrowed(self, local: "ResourceCapabilities") -> "ResourceCapabilities":
+    def narrowed(self, local: "VerifyCapabilities") -> "VerifyCapabilities":
         """Field by field, this refusal if set, else ``local``'s: a worker can
         refuse what config allows, never grant what it refuses."""
-        return ResourceCapabilities(**{
+        return VerifyCapabilities(**{
             f.name: getattr(self, f.name) if getattr(self, f.name) is not None else getattr(local, f.name)
             for f in dataclasses.fields(self)
         })
 
 
-class ResourceCapabilitiesCtx(NamedTuple):
-    """What a spec's capabilities may read: the node asking and every spec on it, by key."""
+class VerifyCapabilitiesCtx(NamedTuple):
+    """What a spec's `verify_capabilities` may read: the node asking and every spec on it, by key."""
     node: str
     node_specs: Mapping[str, "NodeResourceSpec"]
 
@@ -236,7 +236,7 @@ class NodeResourceSpec(ABC):
         `AttentionManager`, whose `build` picks a backend subclass.
         """
 
-    def resource_capabilities(self, ctx: ResourceCapabilitiesCtx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx: VerifyCapabilitiesCtx) -> VerifyCapabilities:
         """What a node that verifies drafts (speculative decoding) can't do with
         this resource. A verify step writes ``k + 1`` tokens a row and keeps
         ``accepted + 1``: a resource that keeps per-token state corrects it from
@@ -246,7 +246,7 @@ class NodeResourceSpec(ABC):
         and no device: `validate_deployment` and every rank's startup ask it
         before any collective, so it gives the same answer everywhere. Refused
         by default, so a resource nobody checked is never assumed safe."""
-        return ResourceCapabilities.refusing_all(type(self).__name__)
+        return VerifyCapabilities.refusing_all(type(self).__name__)
 
     def routing_mirror(self, ctx: RoutingContext) -> RoutingMirror | None:
         """A mirror of this resource for the replicas ``ctx`` describes; None

@@ -160,7 +160,7 @@ def test_aiter_named_over_a_verifying_pool_is_refused_at_build(monkeypatch, page
     ("aiter", True), ("dense", True), ("flashinfer_mla", False), ("xpu_paged", False), ("flex", False),
 ])
 def test_a_named_backend_with_no_verify_kernel_is_refused_and_named_a_remedy_only_where_one_fits(backend, remedy):
-    """`AttentionSpec.resource_capabilities`, which `validate_deployment` reports before any worker spawns. (At engine
+    """`AttentionSpec.verify_capabilities`, which `validate_deployment` reports before any worker spawns. (At engine
     load the resources are built before the draft checks run, so a named `aiter` over a verifying pool meets the build
     refusal first.) FlashInfer reads the same paged cache as AITER and the dense backend, not an MLA, XPU or
     ring-buffer one, so only those two are told to name it."""
@@ -174,7 +174,7 @@ def test_a_named_backend_with_no_verify_kernel_is_refused_and_named_a_remedy_onl
         expected += (
             ": name backend flashinfer or auto (on ROCm both run AMD's FlashInfer build: install amd-flashinfer)"
         )
-    assert spec.resource_capabilities(None).verify_refusal == expected
+    assert spec.verify_capabilities(None).verify_refusal == expected
 
 
 # ---- the kernels (GPU) ----

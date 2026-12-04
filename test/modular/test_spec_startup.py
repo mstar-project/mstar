@@ -25,13 +25,13 @@ from mstar.engine.resources.position.config import PositionConfig, PositionSpec,
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig  # noqa: E402
 from mstar.engine.resources.spec import (  # noqa: E402
     NodeResourceSpec,
-    ResourceCapabilities,
-    ResourceCapabilitiesCtx,
+    VerifyCapabilities,
+    VerifyCapabilitiesCtx,
 )
 from mstar.model.submodule_base import DeviceLoopback, TokenStop  # noqa: E402
 
 NODE = "LLM"
-_CTX = ResourceCapabilitiesCtx(NODE, {})
+_CTX = VerifyCapabilitiesCtx(NODE, {})
 
 
 # a drafter that loads no checkpoint, served by its own table, as a test's scripted drafter is
@@ -207,8 +207,8 @@ def test_a_sampler_with_a_history_or_logprobs_is_refused():
 class _HostPlanned(NodeResourceSpec):
     """Verifies, but only from exact host lengths (FlashInfer's plan, say)."""
 
-    def resource_capabilities(self, ctx):
-        return ResourceCapabilities(verify_refusal=None, async_verify_refusal="plans on the host")
+    def verify_capabilities(self, ctx):
+        return VerifyCapabilities(verify_refusal=None, async_verify_refusal="plans on the host")
 
     @property
     def resource_class(self):
@@ -439,7 +439,7 @@ def test_verify_backend_is_validated_on_every_node():
     with pytest.raises(ValueError, match="verify_backend"):
         spec.apply_yaml_overrides(verify_backend="fa33")
     # a config fact only: whether FA3 runs is the workers' question
-    assert spec.resource_capabilities(_CTX).async_verify_refusal is None
+    assert spec.verify_capabilities(_CTX).async_verify_refusal is None
 
 
 def test_verify_backend_is_one_enum_and_the_flashinfer_pin_is_reported_by_the_spec():
@@ -451,7 +451,7 @@ def test_verify_backend_is_one_enum_and_the_flashinfer_pin_is_reported_by_the_sp
     spec.apply_yaml_overrides(verify_backend="flashinfer")
     assert spec.config.verify_backend is VerifyBackend.FLASHINFER
     # the pin's one report: the spec's, which `resolve_mode` reads (the manager grants it)
-    caps = spec.resource_capabilities(_CTX)
+    caps = spec.verify_capabilities(_CTX)
     assert "flashinfer" in caps.async_verify_refusal and caps.verify_refusal is None
 
 

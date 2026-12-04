@@ -928,7 +928,7 @@ def test_flashinfers_capabilities_say_what_this_gpu_cant_and_bind_picks_the_kern
     manager._verify_backend = VerifyBackend.parse(backend)
     manager.__dict__["_fa3_reason"] = reason
     manager._verify_fa3 = False
-    caps = manager.capabilities()
+    caps = manager.verify_capabilities()
     assert (caps.verify_refusal, caps.async_verify_refusal) == (verify, host)
     assert manager._verify_fa3 is False  # asking changes nothing
     manager.bind_verify_walk("decode", 4, 8)
@@ -942,16 +942,16 @@ def test_a_workers_own_capability_refusal_enters_the_one_agreement(monkeypatch, 
     would run different modes). With none here, a peer's refusal makes this rank synchronous too."""
     from spec_toy import ToyModel
 
-    from mstar.engine.resources.spec import ResourceCapabilities
+    from mstar.engine.resources.spec import VerifyCapabilities
 
     eng = engine(3, oracle, mode="auto")
     mgmt = eng._submodules[NODE]
     joint = mgmt.joint_comm_group = _Joint(0 if refusal is None else 1)
-    caps = ResourceCapabilities(
+    caps = VerifyCapabilities(
         verify_refusal="cannot here" if refusal == "verify" else None,
         async_verify_refusal="cannot here" if refusal == "async" else None,
     )
-    monkeypatch.setattr(mgmt.resources["kv"], "capabilities", lambda: caps)
+    monkeypatch.setattr(mgmt.resources["kv"], "verify_capabilities", lambda: caps)
     decl = ToyModel(3, "auto").verify_nodes()[0]
     if refusal == "verify":
         with pytest.raises(RuntimeError, match="resource 'kv': cannot here"):
@@ -1004,15 +1004,15 @@ def test_the_built_resources_must_be_the_declared_ones():
 def test_a_workers_own_refusal_is_fatal_or_drops_the_node_to_synchronous(monkeypatch, refusal, mode, raises):
     from spec_toy import ToyModel
 
-    from mstar.engine.resources.spec import ResourceCapabilities
+    from mstar.engine.resources.spec import VerifyCapabilities
 
     eng = engine(3, oracle, mode=mode)
     mgmt = eng._submodules[NODE]
-    caps = ResourceCapabilities(
+    caps = VerifyCapabilities(
         verify_refusal="cannot here" if refusal == "verify" else None,
         async_verify_refusal="cannot here" if refusal == "async" else None,
     )
-    monkeypatch.setattr(mgmt.resources["kv"], "capabilities", lambda: caps)
+    monkeypatch.setattr(mgmt.resources["kv"], "verify_capabilities", lambda: caps)
     decl = ToyModel(3, mode).verify_nodes()[0]
     if raises is not None:
         with pytest.raises(RuntimeError, match=re.escape(raises)):

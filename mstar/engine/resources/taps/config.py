@@ -8,7 +8,7 @@ from dataclasses import dataclass
 import torch
 
 from mstar.engine.resources.base import Resource
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceCapabilities
+from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
 from mstar.engine.resources.step import ResourceStep
 
 
@@ -32,6 +32,6 @@ class TapSpec(NodeResourceSpec):
 
         return TapResource
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         # rewritten every step: a rejected row's taps die with the step
-        return ResourceCapabilities.granting_all()
+        return VerifyCapabilities.granting_all()

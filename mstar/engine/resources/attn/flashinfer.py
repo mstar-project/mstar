@@ -201,19 +201,19 @@ class FlashInferManager(PlacedAttention):
             reason = f"a custom sm_scale ({self._sm_scale})"
         return reason
 
-    def capabilities(self):
+    def verify_capabilities(self):
         """Without FA3 here, a pinned ``verify_backend: fa3`` can't verify, and ``auto``
         plans its verify steps on the host, which asynchronous mode can't. The flashinfer
-        pin is a config fact, which `AttentionSpec.resource_capabilities` reports."""
-        from mstar.engine.resources.spec import ResourceCapabilities
+        pin is a config fact, which `AttentionSpec.verify_capabilities` reports."""
+        from mstar.engine.resources.spec import VerifyCapabilities
 
         if self._verify_backend is VerifyBackend.FLASHINFER or self._fa3_reason is None:
-            return ResourceCapabilities.granting_all()
+            return VerifyCapabilities.granting_all()
         if self._verify_backend is VerifyBackend.FA3:
-            return ResourceCapabilities(
+            return VerifyCapabilities(
                 verify_refusal=f"verify_backend fa3: {self._fa3_reason}", async_verify_refusal=None,
             )
-        return ResourceCapabilities(
+        return VerifyCapabilities(
             verify_refusal=None, async_verify_refusal=f"verify attention plans on the host ({self._fa3_reason})",
         )
 

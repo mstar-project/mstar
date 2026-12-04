@@ -17,9 +17,9 @@ import torch
 
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
-    ResourceCapabilities,
     ResourceReqConfig,
     RoutingContext,
+    VerifyCapabilities,
     check_sizes,
     parse_yaml_dtype,
 )
@@ -1107,7 +1107,7 @@ class KVSpec(NodeResourceSpec):
 
         return KVRoutingMirror(ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels)
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         verify = None
         if not isinstance(self.config, PagedKVConfig):
             verify = f"a {type(self.config).__name__} pool can't take a verify step's rejected tokens back"
@@ -1127,7 +1127,7 @@ class KVSpec(NodeResourceSpec):
                 f"it is shared with nodes {sorted(self.nodes - {ctx.node})}; a verifying node's KV can't "
                 "leave it (prefill/decode split or KV transfer)"
             )
-        return ResourceCapabilities(
+        return VerifyCapabilities(
             verify_refusal=verify,
             # the resident tables, which hold the device lengths, need NHD
             async_verify_refusal=None if self.config.layout == KVLayout.NHD

@@ -1234,7 +1234,7 @@ class Engine:
                 blockers.append(f"resource {key!r} is shared by nodes {sorted(self._resource_nodes[key])}")
             # what this worker refuses beyond config, which startup and resolve_mode already read:
             # a verify refusal (`verify_backend: fa3` off Hopper) is fatal, an asynchronous one a blocker
-            local = declared[key].narrowed(resource.capabilities())
+            local = declared[key].narrowed(resource.verify_capabilities())
             if local.verify_refusal is not None and declared[key].verify_refusal is None:
                 fatal.append(f"resource {key!r}: {local.verify_refusal}")
             if local.async_verify_refusal is not None and declared[key].async_verify_refusal is None:

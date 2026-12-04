@@ -26,7 +26,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
-    from mstar.engine.resources.spec import ResourceCapabilities
+    from mstar.engine.resources.spec import VerifyCapabilities
 
 
 @dataclass(frozen=True)
@@ -506,15 +506,15 @@ class Resource(ResidentHooks, ABC):
         stream, which a take-back may give back at most."""
         return [span] * len(rids)
 
-    def capabilities(self) -> "ResourceCapabilities":
+    def verify_capabilities(self) -> "VerifyCapabilities":
         """Its node verifies drafts: this worker's own refusals (its GPU, the
         kernels installed, resolved dtypes), which the engine narrows the spec's
-        answer with (`ResourceCapabilities.narrowed`). Asked once at load,
+        answer with (`VerifyCapabilities.narrowed`). Asked once at load,
         before the node's mode is agreed. No side effects: what to run is
         chosen in `bind_verify_walk`."""
-        from mstar.engine.resources.spec import ResourceCapabilities
+        from mstar.engine.resources.spec import VerifyCapabilities
 
-        return ResourceCapabilities.granting_all()
+        return VerifyCapabilities.granting_all()
 
     def take_back(self, rids, counts, label: str) -> None:
         """Give back ``counts`` committed tokens of each of ``rids``' ``label``
@@ -527,7 +527,7 @@ class Resource(ResidentHooks, ABC):
         row, and a request's reserved length runs up to ``slack`` past its
         verified one. Called once at load on every resource of the node, after
         its mode is agreed: pick kernels, size for the slack. A refusal belongs
-        in `capabilities`, which ran before."""
+        in `verify_capabilities`, which ran before."""
         return
 
     def plan(self, step: ResourceStep, ctx: StepContext) -> Any:

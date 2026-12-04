@@ -2219,18 +2219,19 @@ resolves ``auto`` to FlashInfer at any page size (``aiter_paged_refusal``), and 
 synchronous mode, and ``mode: asynchronous`` or ``verify_backend: fa3`` is refused at startup.
 Speculative decoding has never run on AMD hardware.
 
-Every resource on the node states what it can't do, in one ``ResourceCapabilities``: a
+Every resource on the node states what it can't do, in one ``VerifyCapabilities``: a
 ``verify_refusal`` (fatal for a verifying node) and an ``async_verify_refusal`` (``mode: auto``
 runs synchronously, an explicit ``asynchronous`` is fatal), each a reason or None. The spec
-answers from config alone (``NodeResourceSpec.resource_capabilities(ctx)``; the base refuses
+answers from config alone (``NodeResourceSpec.verify_capabilities(ctx)``; the base refuses
 both, so an unchecked resource is never assumed safe), and each rank's built resource narrows
-it with what its own GPU and kernels can't do (``Resource.capabilities()``, asked at load before
-the mode is agreed, with no side effects); every rank folds both into the one agreement. A
-resource with per-token state implements ``Resource.take_back(rids, counts, label)``, which the
-runner calls once per result. A resource can also override
+it with what its own GPU and kernels can't do (``Resource.verify_capabilities()``, asked at
+load before the mode is agreed, with no side effects); every rank folds both into the one
+agreement. A resource with per-token state implements ``Resource.take_back(rids, counts,
+label)``, which the runner calls once per result. A resource can also override
 ``Resource.bind_verify_walk(walk, block, slack)``, a no-op by default, called once at load after
 the mode is agreed: pick its kernels (FlashInfer chooses FA3 here), record the verify walk, size
-for the reserved ``slack``. It never refuses; a refusal belongs in ``capabilities``. ``mode: auto`` picks asynchronous mode (step N+1 planned while N runs, needing FA3's
+for the reserved ``slack``. It never refuses; a refusal belongs in ``verify_capabilities``.
+``mode: auto`` picks asynchronous mode (step N+1 planned while N runs, needing FA3's
 paged kernel, ``verify_backend`` on the attention resource, and resident planning) when every
 resource allows it and logs why it falls back to synchronous otherwise; ``validate_deployment``
 reports every config-level problem before a worker spawns; what only the built resources show

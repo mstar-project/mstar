@@ -5847,20 +5847,20 @@ class KVManager(AttentionResource):
             return [span] * len(rids)
         return [0 if (rid, label) in dropped else span for rid in rids]
 
-    def capabilities(self):
-        from mstar.engine.resources.spec import ResourceCapabilities
+    def verify_capabilities(self):
+        from mstar.engine.resources.spec import VerifyCapabilities
 
         if self._needs_remote_transfer:
             # a consumer elsewhere would fetch the reserved length, rejected drafts and all; from the
             # global topology, so the same on every rank of an instance
-            return ResourceCapabilities(
+            return VerifyCapabilities(
                 verify_refusal=(
                     f"KV {self.name!r} is read by another instance (KV publication or transfer), which a "
                     "verifying node's KV can't serve"
                 ),
                 async_verify_refusal=None,
             )
-        return ResourceCapabilities.granting_all()
+        return VerifyCapabilities.granting_all()
 
     def bind_verify_walk(self, walk: str, block: int, slack: int) -> None:
         """A node of this pool verifies drafts: a request's reserved length runs

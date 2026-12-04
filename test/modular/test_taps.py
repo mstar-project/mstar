@@ -92,11 +92,11 @@ def test_taps_reach_the_target_only_on_steps_that_declared_them():
 
 
 def test_taps_verify_without_correction():
-    from mstar.engine.resources.spec import ResourceCapabilities, ResourceCapabilitiesCtx
+    from mstar.engine.resources.spec import VerifyCapabilities, VerifyCapabilitiesCtx
     from mstar.engine.resources.taps.config import TapSpec
 
     spec = TapSpec("taps", {"LLM"}, layers=(2,), hidden_size=HIDDEN)
-    assert spec.resource_capabilities(ResourceCapabilitiesCtx("LLM", {})) == ResourceCapabilities.granting_all()
+    assert spec.verify_capabilities(VerifyCapabilitiesCtx("LLM", {})) == VerifyCapabilities.granting_all()
 
 
 def test_a_node_with_taps_can_run_on_resident_tables():

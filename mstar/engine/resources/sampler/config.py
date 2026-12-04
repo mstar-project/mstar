@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceCapabilities, ResourceReqConfig
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, VerifyCapabilities
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -114,14 +114,14 @@ class SamplerSpec(NodeResourceSpec):
     # deployment's ``model_kwargs.draft`` is on, so ingest refuses what verify can't honour.
     verifies: bool = False
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         # what a request asks for is refused at ingest (`SamplingReqConfig.validate`)
         verify = None
         if self.max_repetition_window > 0:
             verify = "a windowed repetition penalty keeps a history the take-back does not restore"
         elif self.enable_logprobs:
             verify = "log-probs of a verify step's emitted tokens are not reported"
-        return ResourceCapabilities(verify_refusal=verify, async_verify_refusal=None)
+        return VerifyCapabilities(verify_refusal=verify, async_verify_refusal=None)
 
     def apply_yaml_overrides(
         self, enable_logprobs: bool | None = None, enable_processed_logprobs: bool | None = None,

@@ -13,7 +13,7 @@ from collections.abc import Iterable, Mapping
 
 from mstar.engine.resources.draft.config import DraftMode
 from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceCapabilities
+from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
 
 logger = logging.getLogger(__name__)
 
@@ -171,15 +171,15 @@ def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
     return problems
 
 
-def node_capabilities(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> dict[str, "ResourceCapabilities"]:
+def node_capabilities(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> dict[str, "VerifyCapabilities"]:
     """What each resource of the verifying node says it can do, from config alone
-    (`NodeResourceSpec.resource_capabilities`): for `validate_deployment` and every
+    (`NodeResourceSpec.verify_capabilities`): for `validate_deployment` and every
     rank's startup alike."""
-    from mstar.engine.resources.spec import ResourceCapabilitiesCtx
+    from mstar.engine.resources.spec import VerifyCapabilitiesCtx
 
     node_specs = {key: spec for key, spec in specs.items() if decl.node in spec.nodes}
-    ctx = ResourceCapabilitiesCtx(decl.node, node_specs)
-    return {key: spec.resource_capabilities(ctx) for key, spec in node_specs.items()}
+    ctx = VerifyCapabilitiesCtx(decl.node, node_specs)
+    return {key: spec.verify_capabilities(ctx) for key, spec in node_specs.items()}
 
 
 def resource_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
