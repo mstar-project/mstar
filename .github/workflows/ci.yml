@@ -11,6 +11,16 @@ on:
   # main. A check the queue requires must run on this event, or the queue
   # waits for it forever. Each queued commit is its own concurrency group.
   merge_group:
+env:
+  # Every install, and the build of mstar itself, takes the versions in
+  # scripts/ci/constraints.txt, so a release upstream can't change a PR's or the
+  # queue's run. Each job installs what its file in scripts/ci/requirements/
+  # lists; scripts/ci/lock.sh writes the versions, and refresh-constraints.yml
+  # opens a PR moving them to new releases every day.
+  UV_CONSTRAINT: ${{ github.workspace }}/scripts/ci/constraints.txt
+  PIP_CONSTRAINT: ${{ github.workspace }}/scripts/ci/constraints.txt
+  UV_BUILD_CONSTRAINT: ${{ github.workspace }}/scripts/ci/constraints.txt
+  PIP_BUILD_CONSTRAINT: ${{ github.workspace }}/scripts/ci/constraints.txt
 jobs:
   build:
     runs-on: ubuntu-latest
@@ -23,12 +33,17 @@ jobs:
       - name: Install dependencies
         run: |
           python -m pip install --upgrade pip
-          pip install ruff packaging pyyaml
+          pip install -r scripts/ci/requirements/lint.in
       - name: Run Ruff
         # Use GitHub’s annotation format so lint errors show inline
         run: ruff check --output-format=github .
       - name: Test the optional Mac runner
         run: python -m unittest discover -s test/ci -v
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.5"
+      - name: The constraints are up to date
+        run: scripts/ci/lock.sh --check
   # Runs every test directory in CPU_TEST_PATHS (scripts/ci/select_cpu_tests.py)
   # with no list of files to maintain: modules that need a GPU, weights or an
   # optional package skip themselves; see CONTRIBUTING.md. test/ci checks that
@@ -80,15 +95,15 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      # uv installs into setup-python's interpreter (UV_SYSTEM_PYTHON below), with
-      # the same pins pip had, in a fraction of the time; its cache is keyed on them.
+      # uv installs into setup-python's interpreter (UV_SYSTEM_PYTHON below) in a
+      # fraction of pip's time; its cache is keyed on the versions it installs.
       - uses: astral-sh/setup-uv@v10.3.3
         with:
           version: "0.13.5"
           enable-cache: true
           cache-dependency-glob: |
             pyproject.toml
-            .github/workflows/ci.yml
+            scripts/ci/constraints.txt
       - name: Install mstar with CPU PyTorch
         env:
           UV_SYSTEM_PYTHON: "1"
@@ -96,42 +111,14 @@ jobs:
           # workers don't each compile them (mstar's own -e sources still compile on first import).
           UV_COMPILE_BYTECODE: "1"
         run: |
-          uv pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
-            --index-url https://download.pytorch.org/whl/cpu
-          # flex_attention imports torch._inductor, which needs Triton even on
-          # CPU; 3.6.0 is the version torch 2.10.0 pins.
-          uv pip install triton==3.6.0
-          uv pip install -e ".[dev,waypoint,metrics]"
-          # BAGEL's CPU graph/KV tests import these model modules without
-          # loading weights or requiring the CUDA-only BAGEL extras.
-          # transformers 5.25 needs huggingface-hub 2.4 or newer, and
-          # diffusers 0.39 below holds huggingface-hub under 2.
-          uv pip install einops regex "transformers==5.24.1"
-          # LingBot-World's request contract tests clean prompts and resample
-          # camera poses the way its reference does (no weights needed).
-          uv pip install ftfy scipy
-          # Model.load_audio decodes with libsndfile before torchcodec; the
-          # tests of that path skip without it.
-          uv pip install soundfile
-          # The eval runner (benchmark/asr_eval.py, imported by the WER and DROID
-          # dataset tests) needs aiohttp, which datasets 5.2 stopped pulling in.
-          uv pip install aiohttp
-          # The Wan VAE decode tests build tiny random AutoencoderKLWan models
-          # (no weights); 0.39 is the release the decoder was verified on.
-          uv pip install diffusers==0.39.0
-          # pytest is pinned with the rest of the test stack, so a release can't
-          # change fixture behaviour under every PR at once.
-          uv pip install pytest==9.2.0 pytest-xdist==3.8.0
-          # The AudioSeal watermark streaming tests build its generator with
-          # random weights (no download).
-          uv pip install "audioseal>=0.2,<0.3"
+          # The CPU builds of the torch packages, and their dependencies from PyPI
+          uv pip install --torch-backend cpu -e ".[dev,waypoint,metrics]" \
+            -r scripts/ci/requirements/cpu-core.in
           uv pip check
           # The Qwen3-TTS codec tests load qwen-tts' speech-tokenizer modules.
           # Its metadata pins transformers==4.57.3 and packages mstar never
           # imports, so it goes in without them, after pip check.
           uv pip install --no-deps "qwen-tts==0.1.1"
-          # The extension's build tool (next step).
-          uv pip install maturin
       - name: Build and install the extension
         env:
           # maturin develop wants a virtualenv; setup-python's interpreter is
@@ -184,9 +171,9 @@ jobs:
       - name: Install mstar with the dynamo extra (cpu torch)
         run: |
           python -m pip install --upgrade pip
-          pip install torch==2.10.0 torchvision==0.25.0 torchaudio==2.10.0 \
-            --index-url https://download.pytorch.org/whl/cpu
-          pip install -e ".[dynamo]" pytest==9.2.0
+          # CPU torch from PyTorch's index, everything else from PyPI
+          pip install -e ".[dynamo]" -r scripts/ci/requirements/dynamo.in \
+            --extra-index-url https://download.pytorch.org/whl/cpu
       - name: Bridge + registration tests
         env:
           HF_HUB_OFFLINE: "1"
@@ -208,9 +195,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-          # pip's download cache, keyed on this file, which holds the pins below
+          # pip's download cache, keyed on the versions it installs
           cache: pip
-          cache-dependency-path: .github/workflows/ci.yml
+          cache-dependency-path: scripts/ci/constraints.txt
       - name: Install libzmq and ffmpeg
         # ffmpeg: the video parity tests mux a generated sound track, which skip without it
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev ffmpeg
@@ -235,27 +222,9 @@ jobs:
           pip install target/wheels/*.whl
       - name: Interop tests (transport + arena + frontend)
         run: |
-          # pyyaml: the runtime tests reach mstar.model.base, which imports it;
-          # prometheus-client: the frontend's /metrics test renders a real registry;
-          # fastapi, uvicorn, python-multipart and httpx: the Rust/Python chat
-          # parity cases run the Python app through fastapi's TestClient;
-          # soundfile (its wheel bundles libsndfile): the voice-clip checks and
-          # the compressed-speech byte parity, which skip without it;
-          # websockets and onnxruntime: the WebSocket parity cases and realtime's
-          # turn detection; tokenizers: the realtime suite's stand-in tokenizer;
-          # silero-vad only for its bundled ONNX file, so without its torchaudio.
-          # opentelemetry-api stays below 1.46, as pyproject.toml pins it for fastapi.
-          pip install pytest==9.2.0 msgpack numpy pyyaml prometheus-client \
-            fastapi "opentelemetry-api<1.46" uvicorn python-multipart httpx soundfile websockets onnxruntime tokenizers
-          pip install --no-deps silero-vad
-          # cpu torch + triton: the arena test imports the tensor-transport
-          # stack, which reaches mstar.utils.sampling (triton at module level).
-          # torchaudio: load_speech_file resamples with it, which the
-          # transcription parity cases reach on their 44.1 kHz upload. Pinned
-          # as CPU Core pins them.
-          pip install torch==2.10.0 torchaudio==2.10.0 \
-            --index-url https://download.pytorch.org/whl/cpu
-          pip install triton==3.6.0
+          # what the interop tests import (the file says why), CPU torch from PyTorch's index
+          pip install -r scripts/ci/requirements/rust-transport.in \
+            --extra-index-url https://download.pytorch.org/whl/cpu
           # the package itself, without its remaining (heavy) deps
           pip install --no-deps -e .
           # the row store needs the columnar tensor store; CPU Core skips most of it

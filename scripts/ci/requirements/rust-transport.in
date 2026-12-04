@@ -1,0 +1,28 @@
+# rust-transport's interop tests, beside mstar itself (installed without its dependencies).
+# torch and triton: the arena test imports the tensor-transport stack, which reaches
+# mstar.utils.sampling (triton at module level); torchaudio: load_speech_file resamples
+# with it, which the transcription parity cases reach on their 44.1 kHz upload.
+-r torch.in
+triton==3.6.0
+pytest
+msgpack
+numpy
+# the runtime tests reach mstar.model.base, which imports it
+pyyaml
+# the frontend's /metrics test renders a real registry
+prometheus-client
+# the Rust/Python chat parity cases run the Python app through fastapi's TestClient
+fastapi
+uvicorn
+python-multipart
+httpx
+# its wheel bundles libsndfile: the voice-clip checks and the compressed-speech byte
+# parity, which skip without it
+soundfile
+# the WebSocket parity cases and realtime's turn detection
+websockets
+onnxruntime
+# the realtime suite's stand-in tokenizer
+tokenizers
+# for its bundled ONNX file (it needs only packaging and torch besides)
+silero-vad

@@ -6,6 +6,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CPU_CORE_IN = REPO_ROOT / "scripts" / "ci" / "requirements" / "cpu-core.in"
 
 
 def install_commands():
@@ -36,8 +37,8 @@ class CpuJobOptionalPackageTests(unittest.TestCase):
         self.assertGreater(index, self.pip_check)
 
     def test_audioseal_goes_in_before_pip_check(self):
-        index = self.only_install_of("audioseal")
-        self.assertEqual(self.commands[index], 'uv pip install "audioseal>=0.2,<0.3"')
+        index = self.only_install_of("scripts/ci/requirements/cpu-core.in")
+        self.assertIn("audioseal>=0.2,<0.3", CPU_CORE_IN.read_text().splitlines())
         self.assertLess(index, self.pip_check)
 
 

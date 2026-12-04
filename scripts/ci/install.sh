@@ -16,10 +16,10 @@ python -m pip install --upgrade pip
 
 case "$job" in
     lint)
-        python -m pip install ruff packaging pyyaml
+        python -m pip install -r scripts/ci/requirements/lint.in
         ;;
     cpu-smoke|dynamo)
-        python -m pip install -r scripts/ci/cpu-torch.txt \
+        python -m pip install -r scripts/ci/requirements/torch.in \
             --index-url https://download.pytorch.org/whl/cpu
         if [[ $job == cpu-smoke ]]; then
             # flex_attention imports torch._inductor, which needs Triton even

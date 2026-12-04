@@ -109,10 +109,11 @@ The setting does not affect GitHub or other jobs.
 
 The local installation and check scripts follow the existing GitHub jobs, with
 Python 3.12 and a separate environment for each check. The local image uses
-Debian ARM while GitHub uses Ubuntu x86. Some dependencies and Rust stable are
-unpinned; resolved packages and tool versions are recorded per run. When
-updating CI dependencies, update `scripts/ci/install.sh` and
-`scripts/ci/cpu-torch.txt` alongside `.github/workflows/ci.yml`.
+Debian ARM while GitHub uses Ubuntu x86, so it takes CI's CPU torch versions
+(`scripts/ci/requirements/torch.in`) but not the rest of CI's versions, which
+are resolved for x86; Rust stable is unpinned too. Resolved packages and tool
+versions are recorded per run. When a CI job's packages change, update
+`scripts/ci/install.sh` as well.
 
 #### Source, reports and caches
 
@@ -185,6 +186,27 @@ every required check has to run on the `merge_group` event too.
 
 The randomized tests in `test/modular/test_kv_page_ownership.py` add their seed
 and recent operations to a failure; rerun one with the node id pytest prints.
+
+### CI's dependencies
+
+Each CI job installs what its file in `scripts/ci/requirements/` lists
+(`cpu-core.in`, `dynamo.in`, `rust-transport.in`, `lint.in`, and the CPU torch
+stack in `torch.in`), and every install, the build of mstar included, takes the
+exact versions in `scripts/ci/constraints.txt`. A new release upstream can't
+break CI until that file moves. The one exception is qwen-tts, which CPU Core
+installs without its dependencies, since its metadata pins transformers 4.
+
+- To add a package or hold one back, edit the job's file, with a comment saying
+  why, then run `scripts/ci/lock.sh` and commit both files. Pin a version there
+  only to hold it for a reason; the lock holds the rest. The build job fails
+  while the two disagree.
+- Every day `.github/workflows/refresh-constraints.yml` runs
+  `scripts/ci/lock.sh --upgrade` and keeps one PR open with the result. GitHub
+  holds that PR's CI until someone with write access selects **Approve
+  workflows to run**. Merge it when CI passes. When CI fails, a new release
+  broke mstar: cap that package in `pyproject.toml` if a fresh install would
+  break too, or in its file in `scripts/ci/requirements/`, and the next run
+  leaves that release out.
 
 ## Adding a model
 
