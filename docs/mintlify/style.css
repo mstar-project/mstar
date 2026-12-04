@@ -370,16 +370,25 @@
 
 /* Mintlify gives every table cell a 150 px minimum, so a one-digit GPUs column takes
    as much room as a description and four-column tables overflow the page. Let the
-   columns size to their content, keep code in a cell on one line so an identifier
-   never breaks mid-word, and give the last column, usually the description, room to
-   read. The Deploy box and the figures hold no tables, so these rules miss them. */
+   columns size to their content, break code in a cell only where it can't fit, and give
+   the last column, usually the description, room to read. In a three-column table (a
+   name, a default and a meaning), the name column keeps room for most names on one
+   line. The Deploy box and the figures hold no tables, so these rules miss them. */
 table td {
   min-width: 0 !important;
 }
 
 table td code {
   word-break: normal;
-  overflow-wrap: normal;
+  overflow-wrap: anywhere;
+}
+
+table:not(:has(th:nth-child(4))) td:first-child {
+  min-width: 15rem !important;
+}
+
+table:has(th:nth-child(3)):not(:has(th:nth-child(4))) td:nth-child(2) {
+  min-width: 7rem !important;
 }
 
 table td:last-child {
