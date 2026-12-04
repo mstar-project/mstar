@@ -50,16 +50,24 @@ jobs:
       matrix:
         include:
           # Everything but the TP lockstep simulation, split by test file over
-          # two runners (MSTAR_CI_SHARD, scripts/ci/shard_plugin.py), one pytest
-          # worker per runner core (4); worksteal moves queued tests off a busy worker.
-          - name: CPU Core 1/2
+          # four runners with even seconds (MSTAR_CI_SHARD, scripts/ci/shard_plugin.py),
+          # one pytest worker per runner core (4); worksteal moves queued tests off a
+          # busy worker. Setup is about a minute, so more runners cut the wait nearly in
+          # proportion, down to test_sequence_parallel.py, a quarter of the seconds alone.
+          - name: CPU Core 1/4
             id: cpu-tests-1
-            shard: 1/2
-          - name: CPU Core 2/2
+            shard: 1/4
+          - name: CPU Core 2/4
             id: cpu-tests-2
-            shard: 2/2
+            shard: 2/4
+          - name: CPU Core 3/4
+            id: cpu-tests-3
+            shard: 3/4
+          - name: CPU Core 4/4
+            id: cpu-tests-4
+            shard: 4/4
           # Its three simulations take up to 3.5 minutes each on these runners,
-          # longer than either shard's slowest file, so they run beside them.
+          # longer than any shard's slowest file, so they run beside them.
           - name: CPU Core (TP lockstep sim)
             id: cpu-tests-tp-sim
             args: -n 3 test/modular/test_tp_async_lockstep_sim.py
@@ -191,9 +199,37 @@ jobs:
         env:
           HF_HUB_OFFLINE: "1"
         run: pytest test/modular/test_dynamo_bridges.py test/modular/test_dynamo_registration_smoke.py -v
-  # Vendored Rust transport (rust/): cargo tests, then pytest test/rust
-  # against a freshly built extension.
-  rust-transport:
+  # Vendored Rust transport (rust/), as two jobs side by side: the cargo tests,
+  # and pytest test/rust against a freshly built extension. rust-transport, the
+  # required check, passes when both did.
+  rust-cargo:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+      - uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.event_name != 'merge_group' }}
+          workspaces: |
+            rust
+            rust/server
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install libzmq
+        run: sudo apt-get update && sudo apt-get install -y libzmq3-dev
+      - name: Cargo tests (transport + arena semantics)
+        working-directory: rust
+        # The bindings without extension-module (see rust/Cargo.toml): the test
+        # binary is an executable, so it links libpython rather than resolving
+        # CPython symbols at import time. setup-python's interpreter is
+        # --enable-shared, so point the loader at its libdir for the run.
+        env:
+          LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
+        run: cargo test --release --no-default-features --features python
+      - run: cargo test --release --manifest-path rust/server/Cargo.toml
+  rust-interop:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -214,16 +250,6 @@ jobs:
       - name: Install libzmq and ffmpeg
         # ffmpeg: the video parity tests mux a generated sound track, which skip without it
         run: sudo apt-get update && sudo apt-get install -y libzmq3-dev ffmpeg
-      - name: Cargo tests (transport + arena semantics)
-        working-directory: rust
-        # The bindings without extension-module (see rust/Cargo.toml): the test
-        # binary is an executable, so it links libpython rather than resolving
-        # CPython symbols at import time. setup-python's interpreter is
-        # --enable-shared, so point the loader at its libdir for the run.
-        env:
-          LD_LIBRARY_PATH: ${{ env.pythonLocation }}/lib
-        run: cargo test --release --no-default-features --features python
-      - run: cargo test --release --manifest-path rust/server/Cargo.toml
       - name: Build the Rust frontend (mstar-server)
         working-directory: rust/server
         run: cargo build --release
@@ -260,3 +286,12 @@ jobs:
           pip install --no-deps -e .
           # the row store needs the columnar tensor store; CPU Core skips most of it
           pytest test/rust/ test/modular/test_row_output_store.py -v
+  # The required check "rust-transport": it passes only when the cargo tests and
+  # the interop tests both passed, and runs on every event the workflow runs on.
+  rust-transport:
+    needs: [rust-cargo, rust-interop]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - name: The cargo and interop tests passed
+        run: test "${{ needs.rust-cargo.result }}" = success && test "${{ needs.rust-interop.result }}" = success
