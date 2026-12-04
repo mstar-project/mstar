@@ -17,7 +17,7 @@ M\* serves a model as a graph of its networks, called nodes. Each node gets its 
 
 A model declares its nodes and its walks, the paths a request takes through those nodes. A request runs one walk after another, and the model picks the next walk from the request and the output of the last one. An image question and an image generation request run different walks on the same server, with the same weights.
 
-<WalksFigure caption="Two BAGEL requests. Both loop the LLM node, one to write text and the other to denoise the image." />
+<WalksFigure caption="Two BAGEL requests on the same three nodes. Each takes its own walks, and both loop on the one LLM." />
 
 vLLM-Omni has two configs for BAGEL, and each is slow on one task. Its default config moves the KV cache between two stages, which slows editing. Its single-stage config loses continuous batching, which slows image questions. One M\* config serves all three tasks.
 
