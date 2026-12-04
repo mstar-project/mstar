@@ -478,18 +478,31 @@ table td:last-child {
   color: rgb(100, 116, 139);
 }
 
+/* The terminal takes the colors of Mintlify's code blocks: white with a faint border
+   in light mode, near-black in dark mode, and the same text colors. */
 .mstar-deploy-code {
+  border: 1px solid rgba(10, 11, 12, 0.1);
   border-radius: 10px;
-  background: rgb(15, 23, 42);
+  background: #fff;
+}
+
+.dark .mstar-deploy-code {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgb(11, 12, 14);
 }
 
 .mstar-deploy-code pre {
   margin: 0;
   padding: 2px 16px 14px;
   overflow-x: auto;
-  color: rgb(226, 232, 240);
+  background: transparent;
+  color: rgb(31, 35, 40);
   font-size: 0.82rem;
   line-height: 1.7;
+}
+
+.dark .mstar-deploy-code pre {
+  color: rgb(212, 212, 212);
 }
 
 .mstar-deploy-code-bar {
@@ -497,31 +510,61 @@ table td:last-child {
   align-items: center;
   justify-content: space-between;
   padding: 8px 10px 4px 16px;
-  color: rgb(148, 163, 184);
+  color: rgb(100, 116, 139);
   font-size: 0.72rem;
+}
+
+.dark .mstar-deploy-code-bar {
+  color: rgb(148, 163, 184);
 }
 
 .mstar-deploy-copy {
   padding: 2px 9px;
-  border: 1px solid rgba(255, 255, 255, 0.2);
+  border: 1px solid rgb(226, 232, 240);
   border-radius: 6px;
   background: transparent;
-  color: rgb(203, 213, 225);
+  color: rgb(71, 85, 105);
   font-size: 0.72rem;
   cursor: pointer;
 }
 
 .mstar-deploy-copy:hover {
+  border-color: #2f5597;
+}
+
+.dark .mstar-deploy-copy {
+  border-color: rgba(255, 255, 255, 0.2);
+  color: rgb(203, 213, 225);
+}
+
+.dark .mstar-deploy-copy:hover {
   border-color: rgba(255, 255, 255, 0.5);
 }
 
+/* The facts under the terminal wrap between items, and only a weights link too long for
+   a phone screen breaks inside. The request link keeps to the right end of its line. */
 .mstar-deploy-meta {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 16px;
+  align-items: baseline;
+  gap: 6px 16px;
   margin: 10px 0 0;
   color: rgb(100, 116, 139);
   font-size: 0.8rem;
+}
+
+.mstar-deploy-meta > code,
+.mstar-deploy-meta > span {
+  white-space: nowrap;
+}
+
+.mstar-deploy-meta > a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mstar-deploy-meta > :last-child {
+  margin-left: auto;
 }
 
 .mstar-deploy-meta a,
