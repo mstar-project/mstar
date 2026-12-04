@@ -196,13 +196,15 @@ def test_a_selected_read_with_none_runs_the_dense_plan():
     assert mla.runs == 1, "a step that picks everything its rows reach attends through the dense plan"
 
 
-def test_a_selected_read_masks_a_pick_past_its_row():
+# 7 lies on the row's last page, 9 past its two pages
+@pytest.mark.parametrize("pick", [7, 9])
+def test_a_selected_read_masks_a_pick_past_its_row(pick):
     torch.manual_seed(1)
     latent, _ = _handles(_dsa(length=6))
     q, q_pe = torch.randn(1, HEADS, RANK), torch.randn(1, HEADS, ROPE)
-    past = latent.read(0, q, q_pe=q_pe, selected=torch.tensor([[0, 5, 7, -1]], dtype=torch.int32))
+    past = latent.read(0, q, q_pe=q_pe, selected=torch.tensor([[0, 5, pick, -1]], dtype=torch.int32))
     reached = latent.read(0, q, q_pe=q_pe, selected=torch.tensor([[0, 5, -1, -1]], dtype=torch.int32))
-    assert torch.equal(past, reached), "the row at position 5 would attend position 7, which it hasn't reached"
+    assert torch.equal(past, reached), f"the row at position 5 would attend position {pick}, which it hasn't reached"
 
 
 def test_each_selected_read_attends_at_its_own_scale():
