@@ -118,7 +118,9 @@ def test_kimi_delta_refuses_its_own_bad_fields(op, entry, refusal):
     (_entry(extra=TensorType((4,), dtype=torch.float32)), "entry must be exactly conv and state"),
     (_entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.bfloat16, shard=0)),
      "state of dtype torch.bfloat16, and the KDA kernels keep the recurrence in float32"),
-], ids=["extra-field", "bf16-state"])
+    (_entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.float32)),
+     "['state'] not sharded on axis 0, and the KDA kernels and their verify blocks split the heads"),
+], ids=["extra-field", "bf16-state", "replicated-state"])
 def test_a_kda_value_holds_exactly_its_window_and_state(entry, refusal):
     with pytest.raises(ValueError, match=re.escape(f"Array 'kda_state': no layout yet: {refusal}")):
         build_specs([_kv(), _kda_value(entry=entry)])
