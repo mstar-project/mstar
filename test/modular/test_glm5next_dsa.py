@@ -264,7 +264,6 @@ def _engine(long_context: bool, window: int = 8192, seed: int = 0, pages: int | 
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="e", my_session_id="s",
             transfer_engine=LocalTransferEngine("localhost")),
-        kv_cache_type=torch.float32,
     )
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
@@ -438,8 +437,9 @@ def _resource(planes=None, index_head_dim=_D, page_size=_PAGE, device="cpu",
 
     spec = DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
         kv_cache=_KV, topk=8, kpool=4, sm_scale=0.1, index_head_dim=index_head_dim))
+    # the cache declares no dtype, so it takes its nodes'
     return build_resource(spec, EngineResourceInfo(
-        device=torch.device(device), kv_dtype=kv_dtype,
+        device=torch.device(device), compute_dtype=kv_dtype,
         dependencies={_KV: _kv_spec(planes, page_size)}))
 
 
