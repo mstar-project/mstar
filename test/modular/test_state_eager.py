@@ -145,9 +145,11 @@ def test_an_eager_read_runs_the_paged_leg_before_its_first_step():
     )
 
 
-def test_a_kept_add_reaches_the_pages():
+@pytest.mark.parametrize("kernel", [_StubAttn, _StubDense], ids=["reads_pages", "takes_kv_at_the_read"])
+def test_a_kept_add_reaches_the_pages(kernel):
+    """Whatever kernel the step's read runs, including one that attends the add's own k and v and writes no page."""
     kv = _StubKV()
-    h = _handle(kv=kv)
+    h = _handle(kv=kv, paged=kernel())
     step = _expanded(h, leased=False, keep=True)
     h.begin_step(step)
     q, k, v = _tensors()
