@@ -15,9 +15,9 @@ A model declares its nodes and its walks, the paths a request takes through thos
   <img src="/images/why-mstar/walks.svg" alt="An image question runs three walks: prefill image (vit_encoder, then LLM), prefill text (LLM), and decode (LLM, looped until the end). Image generation runs prefill text (LLM), denoise (LLM, looped once per step) and decode image (vae_decoder)." />
 </Frame>
 
-vLLM-Omni has two configs for BAGEL, and each is slow on one task. Its default config moves the KV cache between two stages, which makes editing slow, and its single-stage config loses continuous batching on image questions. One M\* config serves generation, editing and image questions.
+vLLM-Omni has two configs for BAGEL, and each is slow on one task. Its default config moves the KV cache between two stages, which slows editing. Its single-stage config loses continuous batching, which slows image questions. One M\* config serves all three tasks.
 
-<Frame caption="BAGEL image questions on one H100. M* is close to vLLM-Omni at one request and has 32.7% more throughput at 16. vLLM-Omni runs its default config, its faster one for this task.">
+<Frame caption="BAGEL image questions on one H100. At 16 concurrent requests, M* has 33% more throughput.">
   <img src="/images/why-mstar/bagel-questions.svg" alt="Text tokens per second at 1, 2, 4, 8 and 16 concurrent requests. M* 125, 200, 316, 457, 579. vLLM-Omni 118, 190, 282, 370, 436." />
 </Frame>
 
@@ -25,13 +25,13 @@ vLLM-Omni has two configs for BAGEL, and each is slow on one task. Its default c
 
 The deployment YAML maps nodes to GPUs. The same model runs on one GPU or several, with no change to its code.
 
-<Frame caption="Four BAGEL deployments from the configs directory. Only the YAML differs between them. ViT + VAE is vit_encoder, vae_encoder and vae_decoder.">
+<Frame caption="Four BAGEL deployments from the configs directory. Only the YAML differs.">
   <img src="/images/why-mstar/placement.svg" alt="One GPU holds every BAGEL node in bagel_single_gpu.yaml. bagel.yaml puts the encoders and VAE decoder on GPU 0 and the LLM on GPU 1. bagel_pd_disaggregated.yaml runs the LLM's prefill walks on GPU 0 and its decode and denoise walks on GPU 1. bagel_cfg_parallel.yaml puts LLM and combine_cfg on GPU 0, LLM_cfg_text on GPU 1 and LLM_cfg_img on GPU 2." />
 </Frame>
 
 BAGEL keeps each guidance branch's context in a paged KV cache, so every denoising step reads it in place. vLLM-Omni keeps a dense cache per branch and concatenates its keys and values at every layer of every step.
 
-<Frame caption="BAGEL on three H100s, one per guidance branch, one request at a time. M* is 1.25× faster than vLLM-Omni's single-stage config on text to image and 1.22× on editing, and 2.64× faster than its default config on editing.">
+<Frame caption="BAGEL on three H100s, one per guidance branch, one request at a time. M* is 1.2× faster than vLLM-Omni's better config on both tasks.">
   <img src="/images/why-mstar/bagel-latency.svg" alt="Median seconds. Text to image: M* 6.9, vLLM-Omni default 8.7, vLLM-Omni single-stage 8.7. Editing: M* 6.5, default 17.2, single-stage 8.0." />
 </Frame>
 
@@ -39,13 +39,13 @@ BAGEL keeps each guidance branch's context in a paged KV cache, so every denoisi
 
 A node can pass its output to the next node while it is still producing it. Orpheus's LLM sends audio tokens to its decoder in windows of frames.
 
-<Frame caption="The decoder runs while the LLM is still generating, so the first audio leaves after 4 frames. Time is not to scale.">
+<Frame caption="The first audio leaves after 4 frames, while the LLM is still generating. Not to scale.">
   <img src="/images/why-mstar/streaming.svg" alt="A timeline of Orpheus. The LLM produces 28 frames of 7 audio tokens each. The SNAC decoder runs after frames 4, 6, 8 and 10, then every 4 frames, and once more after the last token." />
 </Frame>
 
 Qwen3-Omni streams through three nodes, from the Thinker to the Talker and from the Talker to its audio decoder. M\* runs the Talker and the decoder in one worker process, and replays the whole Talker, multi-token predictor loop included, as one CUDA graph.
 
-<Frame caption="Audio throughput on Seed-TTS prompts. At 16 concurrent requests, M* produces 2.7× the audio of vLLM-Omni and 4.0× that of SGLang-Omni. On Orpheus it produces 20% to 52% more than VoxServe.">
+<Frame caption="Audio throughput on Seed-TTS prompts. At 16 concurrent requests on Qwen3-Omni, M* produces 2.7× the audio of vLLM-Omni and 4.0× that of SGLang-Omni.">
   <img src="/images/why-mstar/tts.svg" alt="Audio seconds generated per second. Qwen3-Omni at 1, 4, 8, 16 and 32 concurrent requests: M* 12, 36, 55, 88, 114. vLLM-Omni 6, 14, 23, 32, 42. SGLang-Omni 6, 14, 20, 22, 22. Orpheus at 1, 2, 4, 8 and 16: M* 3.4, 5.5, 10.0, 17.6, 24.2. VoxServe 2.2, 4.1, 7.2, 12.7, 20.3." />
 </Frame>
 
@@ -55,11 +55,11 @@ A model declares the state it keeps, such as a KV cache. The engine pages that s
 
 V-JEPA 2-AC's reference code reprocesses the whole sequence at every rollout step. In M\*, the rollout is a loop over a paged KV cache, so each step processes only its new tokens.
 
-<Frame caption="V-JEPA 2-AC rollouts on one H100, one request at a time. The reference time grows with the horizon, since each step reprocesses the whole sequence. M*'s grows by 0.3 s from 4 to 30 actions.">
+<Frame caption="V-JEPA 2-AC rollouts on one H100, one request at a time. At 30 actions, M* is 12.5× faster.">
   <img src="/images/why-mstar/vjepa.svg" alt="Median seconds per rollout at horizons of 4, 15 and 30 actions: M* 0.19, 0.43, 0.50. reference implementation 0.40, 1.60, 6.25." />
 </Frame>
 
-Orpheus's lead over VoxServe also comes from the engine: fused attention projections, sampling inside the CUDA graph, and planning the next step's attention while the current one runs. Every model gets these.
+Orpheus's 20% to 52% lead over VoxServe also comes from the engine: fused attention projections, sampling inside the CUDA graph, and planning the next step's attention while the current one runs. Every model gets these.
 
 The [M\* paper](https://arxiv.org/abs/2606.12688) has the full setups for these results. To measure your own workload, the [evaluation tools](/evaluation) send the same requests to M\*, vLLM-Omni and SGLang-Omni.
 
