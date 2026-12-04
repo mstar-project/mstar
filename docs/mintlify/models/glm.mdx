@@ -76,6 +76,11 @@ print(text.decode())
 | `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Eager DSA decode to 8192 tokens, with at most 24 concurrent requests. |
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+| `configs/glm53_tp4_b300.yaml` | 4 | TP4 | GLM-5.3 (`zai-org/GLM-5.3`, GLM-5.2's geometry) on four B300 GPUs. |
+| `configs/glm52_tp8_b300.yaml` | 8 | TP8 | GLM-5.2 on eight B300 GPUs. Set `model_path_hf: zai-org/GLM-5.3` to serve GLM-5.3. |
+| `configs/glm53_flash_tp2_b300.yaml` | 2 | TP2 | GLM-5.3-Flash on two B300 GPUs. |
+
+On B300 (sm_100 or sm_103), `glm52`'s routed experts run on FlashInfer's trtllm-gen fp8 MoE where a load probe matches the Triton kernels, and stay on Triton elsewhere. The B300 configs also set `decode_fmha: true` on the `attn` resource, which runs captured one-token MLA decode on trtllm-gen's MLA kernel where a load probe matches FlashInfer's paged kernel.
 
 To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
@@ -90,6 +95,8 @@ Deployment keys under `model_kwargs`:
 | `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
 | `dsa_long_context` | `glm52` | `false` | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. `glm5_next` refuses it. |
 | `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `dense_bf16_min_tokens` | `glm52` | none; 1 in the B300 configs | Keep a bf16 copy of the fp8 dense linears and run it through cuBLAS from this many tokens up. On B300 the block-fp8 GEMM loses to bf16 past a few tokens. The copy costs about 8 GB per rank at TP4. |
+| `routed_experts_routing` | `glm52` | `torch`; `kernel` in the B300 configs | `kernel` lets the trtllm-gen fp8 MoE route from the router's logits itself, where its load probe agrees. `torch` routes first and passes it the expert ids and weights. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
