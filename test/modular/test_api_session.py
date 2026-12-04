@@ -12,6 +12,7 @@ from api_server_helpers import make_test_api_server
 from fastapi import HTTPException
 
 from mstar.api_server.entrypoint import _node_replicas
+from mstar.model.cosmos3.cosmos3_model import DIT_NODE, Cosmos3Model
 
 
 class _Sessions:
@@ -53,3 +54,16 @@ def test_an_uncounted_deployment_fails_at_start():
 
     with pytest.raises(RuntimeError, match="no placement"):
         _node_replicas(SimpleNamespace(get_worker_graphs=placement), "deployment.yaml")
+
+
+@pytest.mark.parametrize(("model_kwargs", "node"), [
+    ({"window_mode": "chained", "session_id": "s"}, DIT_NODE),
+    ({"window_mode": "kv", "session_id": "s", "resume_session": True}, DIT_NODE),
+    ({"stream_video": True, "session_id": "s"}, DIT_NODE),
+    ({"session_id": "s"}, None),
+    ({"window_mode": "chained"}, None),
+], ids=["chained", "kv_resume", "streamed", "not_windowed", "no_session"])
+def test_cosmos3_names_its_dit_for_a_windowed_request_s_session(model_kwargs, node):
+    """Only a windowed request reads or writes the DiT's session store, so only it is refused on cosmos3_edge_dp2's
+    two DiT replicas; an image or a clip that names a session_id serves there as before."""
+    assert object.__new__(Cosmos3Model).session_node(model_kwargs) == node
