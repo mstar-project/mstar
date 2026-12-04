@@ -86,7 +86,8 @@ class PagedBlockCausalWrapper(FlashInferPrefillWrapper):
             [i * full for i in range(n + 1)],
             np.zeros(n * full, dtype=np.int32),
             [self.page_size] * n,
-            torch.bfloat16,
+            # the pages' dtype, which a block-causal step plans q in too, so the prime builds the module steps use
+            self.kv_data_type or torch.bfloat16,
         )
 
     def _plan_blocks(self, qo, kv, indices, last, dtype) -> None:

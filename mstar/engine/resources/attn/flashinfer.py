@@ -88,6 +88,8 @@ class FlashInferManager(PlacedAttention):
         self._cg_plan_states: dict[CGSlotKey, AttentionWrapper] = {}
 
         check_flashinfer_head_dim(kv_config.head_dim, device)     # at load, not at the first plan
+        # until `bind_dependencies` takes the pool's format, pages are read in the planned dtype, FlashInfer's default
+        self._read = self._attend
         self._wrapper_kv_kwargs = dict(
             num_qo_heads=kv_config.num_qo_heads,
             num_kv_heads=kv_config.num_kv_heads,
@@ -114,6 +116,9 @@ class FlashInferManager(PlacedAttention):
         # the pool, built, has paged its groups for its placement (`PagedKVConfig.placed_groups`)
         self._group = self._kv_config.groups[self._group_idx]
         self._wrapper_kv_kwargs["page_size"] = self._group.page_size
+        fmt = resources[self._kv_cache_name].kv_cache.format
+        self._wrapper_kv_kwargs["kv_data_type"] = fmt.stored_dtype
+        self._read = fmt.nhd_read(self._attend)
         super().bind_dependencies(resources)
         # every attention over the pool: a window's layers are whole on every partner, so not placed,
         # but they prefill in the same node's lockstep steps
@@ -529,7 +534,7 @@ class FlashInferManager(PlacedAttention):
             label = self._default_label
         if self._placement is not None:
             return self._attend_placed(label, q, kv_cache_layer, k, v)
-        return self._attend(q, label, kv_cache_layer, layer_idx)
+        return self._read(q, label, kv_cache_layer, layer_idx)
 
     @torch.compiler.disable
     def _attend(

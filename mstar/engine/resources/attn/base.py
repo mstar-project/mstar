@@ -336,7 +336,7 @@ class AttentionManager(AttentionResource):
 
     @staticmethod
     def _planned_dtype(spec: AttentionSpec, info: EngineResourceInfo, kv_config) -> torch.dtype:
-        # planned against the pages, so the cache's dtype before the nodes'
+        # q's dtype: the spec's, else the dtype K and V enter the cache in, before the nodes'
         declared = spec.config.dtype if spec.config.dtype is not None else kv_config.dtype
         return info.resolve_dtype(declared, spec.resource_key)
 

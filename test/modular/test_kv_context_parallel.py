@@ -544,9 +544,11 @@ def _cp_attention(
     )
     attn = AttentionManager.build(spec, info)
     placement = kv.config.place(joint, "kv")
-    # by default the KV resource's one field attention reads
-    resource = types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda shard: None) \
-        if kv_resource is None else kv_resource(placement)
+    # by default the KV resource's fields attention reads
+    resource = types.SimpleNamespace(
+        placement=placement, bind_sequence_shard=lambda shard: None,
+        kv_cache=types.SimpleNamespace(format=PlainKV(dtype)),
+    ) if kv_resource is None else kv_resource(placement)
     attn.bind_dependencies({"kv": resource, "shard": shard})
     return attn, placement
 
@@ -589,7 +591,7 @@ class _PlacedKV:
             ready=None, token_to_page=page, token_to_cache=slot, total_tokens=len(logical),
         )}
         self.writes = 0
-        self.kv_cache = types.SimpleNamespace(write_tokens=self._write_tokens)
+        self.kv_cache = types.SimpleNamespace(write_tokens=self._write_tokens, format=PlainKV(self.cache.dtype))
 
     def _write_tokens(self, layer_idx, k, v, page_idx, cache_idx):
         self.writes += 1
@@ -812,7 +814,8 @@ def _window_split(group: CommGroup) -> None:
     assert attn._split_exchange == "kv_gather"
     shard = SequenceShard.build(specs["shard"], info)
     placement = kv.config.place(joint, "kv")
-    attn.bind_dependencies({"kv": types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda s: None),
+    attn.bind_dependencies({"kv": types.SimpleNamespace(placement=placement, bind_sequence_shard=lambda s: None,
+                                                        kv_cache=types.SimpleNamespace(format=PlainKV(torch.float32))),
                             "shard": shard})
     whole = SPPlacement(1, 0, CommGroup.trivial())
 
@@ -1841,7 +1844,9 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, compute_dtype=torch.bfloat16,
                               replicated_over_sp=over_sp, dependencies={"kv": kv})
     attn = AttentionManager.build(window, info)
-    resources = {"kv": types.SimpleNamespace(placement=kv.config.place(joint, "kv"))}
+    resources = {"kv": types.SimpleNamespace(
+        placement=kv.config.place(joint, "kv"), kv_cache=types.SimpleNamespace(format=PlainKV(torch.bfloat16)),
+    )}
     with caplog.at_level(logging.WARNING, logger=fi_mod.logger.name):
         attn.bind_dependencies(resources)
     assert attn._placement is None
