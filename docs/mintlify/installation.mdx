@@ -179,13 +179,13 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 nvcc --version
 ```
 
-The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.12 wheel is a CUDA 13 build too. Reinstall into a fresh environment and name the backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
+The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.12 wheel is a [CUDA 13.0 build](https://dev-discuss.pytorch.org/t/introducing-cuda-13-2-and-deprecating-cuda-12-8-release-2-12/3337) too. Reinstall into a fresh environment and name the backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
 </Accordion>
 
 <Accordion title="FlashAttention won't install or import" id="flash-attention">
 A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/lingbot-world#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
 
-To build it from source on Hopper, build against your local PyTorch and for Hopper only, since the Blackwell kernels in 2.8.3 don't build with nvcc 13:
+To build it from source on Hopper, build against your local PyTorch and for Hopper only. With CUDA 12.8 or newer, 2.8.3 [also builds the Blackwell targets](https://github.com/Dao-AILab/flash-attention/blob/v2.8.3/setup.py#L186-L191) by default, and their backward kernels [can crash nvcc](https://github.com/Dao-AILab/flash-attention/issues/2361):
 
 ```bash
 uv pip install psutil

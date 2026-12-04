@@ -108,7 +108,7 @@ A deployment whose config has an `openpi:` block (`configs/pi05_droid.yaml`, ser
 - An observation may carry `seed` (an int), which openpi does not have. It pins the call's noise, as `seed` in `/generate`'s `model_kwargs` does. Without it each call gets a fresh seed.
 
 <Warning>
-openpi's DROID example asserts `shape == (10, 8)`, which was written for pi0-FAST. Against `pi05_droid` the reply is `(15, 8)`, so change that assertion first.
+openpi's DROID example [asserts `shape == (10, 8)`](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/droid/main.py#L134), the action horizon of `pi0_fast_droid`. `pi05_droid` [has a horizon of 15](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/src/openpi/training/config.py#L631), so the reply is `(15, 8)`. Change that assertion first.
 </Warning>
 
 On a server with the block, `GET /healthz` answers `OK` without a key, as openpi's server does, and with `--api-key` the handshake takes `Authorization: Api-Key <key>` (what the client sends for `api_key`) as well as `Bearer`. Every other route still takes only `Bearer`. A server without the block has none of this: it refuses the handshake and answers 404 on `/healthz`. Both frontends serve this route. The Dynamo worker doesn't.

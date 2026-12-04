@@ -28,7 +28,7 @@ mstar serve bagel --host 127.0.0.1 --gpus 0
 `--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
 
 <Note>
-The first launch downloads the weights and compiles kernels before the server answers. Compiling alone took about nine minutes on an H200 in our runs.
+The first launch downloads the weights and compiles kernels before the server answers. Compiling takes several minutes, and later launches reuse the [compile cache](/cold-start).
 </Note>
 
 ## Check that it's ready {#check-health}
