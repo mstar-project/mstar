@@ -1,5 +1,5 @@
 from abc import ABC, abstractmethod
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -100,6 +100,47 @@ class KVQuant:
     def unit(cls, format: str, num_layers: int, num_kv_heads: int) -> "KVQuant":
         ones = torch.ones(num_layers, num_kv_heads)
         return cls(format, "unit", ones, ones)
+
+    @classmethod
+    def from_yaml(cls, block: object, num_layers: int, num_kv_heads: int) -> "KVQuant":
+        """A ``resources.<key>.quant`` block, ``{format: ..., scales: unit | {path: ...}}``, for a pool of
+        ``num_layers`` layers and ``num_kv_heads`` unsharded KV heads. Raises a ValueError naming what is wrong."""
+        if not isinstance(block, Mapping) or "format" not in block or block.keys() - {"format", "scales"}:
+            raise ValueError(f"quant takes `format` and `scales`, as {{format: fp8_e4m3, scales: unit}}; got {block!r}")
+        format, scales = block["format"], block.get("scales", "unit")
+        if format not in KV_FORMATS:
+            raise ValueError(f"quant.format is {format!r}, and the quantized formats are {', '.join(KV_FORMATS)}")
+        if scales == "unit":
+            return cls.unit(format, num_layers, num_kv_heads)
+        if not isinstance(scales, Mapping) or scales.keys() != {"path"} or not isinstance(scales["path"], str):
+            raise ValueError(f"quant.scales is {scales!r}, and it takes `unit` or {{path: <a safetensors file>}}")
+        path = scales["path"]
+        return cls(format, "static", *_read_scales(path, (num_layers, num_kv_heads)), path=path)
+
+
+def _read_scales(path: str, shape: tuple[int, int]) -> list[torch.Tensor]:
+    from safetensors import SafetensorError
+    from safetensors.torch import load_file
+
+    where = f"quant.scales.path {path!r}"
+    try:
+        tensors = load_file(path)
+    except (OSError, SafetensorError) as e:
+        raise ValueError(f"{where} can't be read as safetensors: {e}") from e
+    tables = []
+    for key in ("k_scale", "v_scale"):
+        table = tensors.get(key)
+        if table is None:
+            raise ValueError(f"{where} has no {key}, only {sorted(tensors)}")
+        if table.dtype != torch.float32 or tuple(table.shape) != shape:
+            raise ValueError(
+                f"{where} holds {key} as {list(table.shape)} of {table.dtype}, and the pool takes {list(shape)} of "
+                "torch.float32, one per layer and KV head"
+            )
+        if not (table.isfinite() & (table > 0)).all():
+            raise ValueError(f"{where} holds a {key} entry that isn't finite and positive")
+        tables.append(table)
+    return tables
 
 
 class Fp8KV(KVFormat):

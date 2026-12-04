@@ -14,6 +14,7 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import torch
 
+from mstar.engine.resources.kv.format import KVQuant
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
     ResourceReqConfig,
@@ -57,7 +58,7 @@ class KVConfig(ABC):
     num_kv_heads: int
     head_dim: int
     num_qo_heads: int | None = None
-    # storage dtype of the pages or ring; None takes the nodes' resolved dtype
+    # the dtype K and V enter the cache in, which a plain pool stores; None takes the nodes' resolved dtype
     dtype: torch.dtype | None = None
 
     def __post_init__(self):
@@ -161,6 +162,8 @@ class PagedKVConfig(KVConfig):
     groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
     # the groups as `keep_window` derived them, which a placement re-pages (`placed_groups`)
     _kept_groups: tuple["KVGroup", ...] = field(default=(), init=False, repr=False, compare=False)
+    # set from ``resources.<key>.quant``. None stores the pool in ``dtype``.
+    quant: KVQuant | None = field(default=None, init=False)
 
     def __post_init__(self):
         self._check_sizes()
@@ -381,6 +384,16 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
+    def _set_dtype(self, dtype: str | torch.dtype) -> None:
+        dtype = parse_yaml_dtype(dtype)
+        try:
+            super()._set_dtype(dtype)
+        except ValueError as e:
+            raise ValueError(
+                f"{e}. To store K and V in fp8, set `quant: {{format: fp8_e4m3}}` and leave `dtype` as the dtype they "
+                "enter the cache in"
+            ) from None
+
     @property
     def latent_dim(self) -> int:
         """Per-token cache width under MLA."""
@@ -398,10 +411,13 @@ class PagedKVConfig(KVConfig):
         prefix_cache_tp: bool | None = None,
         dtype: str | torch.dtype | None = None,
         context_parallel: bool | None = None,
+        quant: Mapping[str, object] | None = None,
     ) -> None:
-        """How much cache this deployment gets, how it is cut up, and its dtype."""
+        """How much cache this deployment gets, how it is cut up, its dtype and whether it is quantized."""
         if dtype is not None:
             self._set_dtype(dtype)
+        if quant is not None:
+            self.quant = KVQuant.from_yaml(quant, self.num_layers, self._unsharded_kv_heads)
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),

@@ -39,7 +39,7 @@ from mstar.engine.resources.kv.config import (
     step_end,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
-from mstar.engine.resources.kv.format import PlainKV
+from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
 from mstar.engine.resources.kv.host_writes import HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key
 from mstar.engine.resources.kv.plan import (
@@ -629,7 +629,18 @@ class KVManager(AttentionResource):
                     "and a read from another group would take pages outside rank 0's order. Serve "
                     "the nodes from one group or set prefix_cache_tp to false."
                 )
-        self.kv_cache = KVCache(cfg, device, PlainKV(dtype), placement)
+        if cfg.quant is None:
+            fmt = PlainKV(dtype)
+        else:
+            tp_size, rank = (1, 0) if joint_comm_group is None else (
+                joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
+            )
+            assert cfg._head_shards in (None, tp_size), (
+                f"KV {name}: each rank of a quantized pool takes its TP rank's scale rows, so the pool's heads must "
+                f"split over TP alone, and they split {cfg._head_shards} ways over {tp_size} TP ranks"
+            )
+            fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
+        self.kv_cache = KVCache(cfg, device, fmt, placement)
         self.name = name
         cp = placement
         logger.info(
