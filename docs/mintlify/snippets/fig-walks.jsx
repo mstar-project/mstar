@@ -2,8 +2,9 @@
 //
 //   <WalksFigure caption="..." />
 //
-// Each node is drawn once, as a column. A request is a row, and its walks sit in the
-// column of the node they run on, so both rows visibly share the one LLM. Mintlify
+// Each node is drawn once, as a column. A request is a row, and its walks, named as in
+// mstar/model/bagel, sit in the column of the node they run on, so both rows visibly
+// share the one LLM. A walk that spans two nodes appears in both columns. Mintlify
 // evaluates each snippet on its own, so the pieces sit inside the component. Styles
 // are in style.css (.mfig).
 
@@ -17,8 +18,8 @@ export const WalksFigure = ({ caption }) => {
     {
       label: "Image question",
       cells: [
-        [{ name: "prefill image" }],
-        [{ name: "prefill image" }, { name: "prefill text" }, { name: "decode", loop: "until the end" }],
+        [{ name: "prefill_vit" }],
+        [{ name: "prefill_vit" }, { name: "prefill_text" }, { name: "decode", loop: "until the end" }],
         [],
       ],
       out: "text",
@@ -27,8 +28,8 @@ export const WalksFigure = ({ caption }) => {
       label: "Image generation",
       cells: [
         [],
-        [{ name: "prefill text" }, { name: "denoise", loop: "once per step" }],
-        [{ name: "decode image" }],
+        [{ name: "prefill_text" }, { name: "image_gen", loop: "once per step" }],
+        [{ name: "image_gen" }],
       ],
       out: "image",
     },
@@ -62,8 +63,8 @@ export const WalksFigure = ({ caption }) => {
           borderRadius: 6,
           border: walk.loop ? "1px dashed var(--fig-wire)" : `1px solid ${roleColor[role]}`,
           background: roleTint[role],
-          fontSize: 12.5,
-          letterSpacing: "-0.005em",
+          fontFamily: "ui-monospace, SFMono-Regular, Menlo, Consolas, monospace",
+          fontSize: 12,
           whiteSpace: "nowrap",
         }}
       >
