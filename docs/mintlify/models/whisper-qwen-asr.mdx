@@ -6,10 +6,31 @@ description: "Pick Whisper for word times or Qwen3-ASR for live captions."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/whisper-qwen-asr" />
 
 Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcription in 30 languages. Both Qwen keys serve recordings and live captions. `qwen3_asr` loads the 1.7B checkpoint and `qwen3_asr_realtime` the smaller 0.6B one.
+
+<ModelGraphFigure
+  caption="Whisper"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "decoder", role: "llm", keeps: ["KV pages", "fixed encoder context", "decoder state", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }, { text: "3 optional walks" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "decoder" }]}
+/>
+
+<ModelGraphFigure
+  caption="Qwen3-ASR"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "LLM" }]}
+/>
 
 ## Deploy {#serve}
 

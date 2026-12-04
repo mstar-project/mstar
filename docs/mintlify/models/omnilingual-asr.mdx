@@ -6,10 +6,17 @@ description: "Transcribe speech in more than 1,600 languages without a language 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/omnilingual-asr" />
 
 Use Omnilingual CTC when you need transcriptions across more than 1,600 languages without a language hint. Pick a 300M, 1B, 3B or 7B checkpoint for the same API.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "encoder", role: "enc", walks: [{ name: "transcribe", out: "text" }] },
+  ]}
+/>
 
 ## Deploy {#serve}
 
