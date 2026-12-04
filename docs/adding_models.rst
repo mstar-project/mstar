@@ -2139,11 +2139,10 @@ What the model writes, and nothing more:
   ``VerifyNode``; without one a declared ``Draft`` does nothing. ``Model.declared_verify_nodes``
   builds one per ``Draft``, ``Model.draft_node_fields`` adding the node's ``token_stop`` and
   ``device_loopback``; the model's ``verify_nodes`` returns them when its draft block is
-  given, so a model that doesn't draft never reads its declarations for it. The target's dtype
-  is the node's resolved precision (``NodePrecision.compute_dtype``), which startup checks the
-  drafter's weight dtype against, and the drafter's checkpoint, as the block names it, is part
-  of every prefix-cache root on the node (``DraftConfig.drafter_identity``), so pages cached
-  under one drafter are never reused under another. Its verify
+  given, so a model that doesn't draft never reads its declarations for it. The drafter's
+  checkpoint, as the block names it, is part of every prefix-cache root on the node
+  (``DraftConfig.drafter_identity``), so pages cached under one drafter are never reused under
+  another. Its verify
   steps declare their state as any step does, and the engine runs every attention of a step
   with verify rows on its verify kernel and gives a verify step's sampler one row a request
   (``drafter_step``), which a node on resources declares itself.
@@ -2178,10 +2177,9 @@ What the model writes, and nothing more:
   None, so only those steps write taps. A verifying node declares no other ``TapSpec``:
   ``run_layers`` writes one.
 - A drafter that reads the target declares its shapes in ``DrafterNeeds.geometry`` and the
-  model the target's in ``VerifyNode.target`` (both ``ModelGeometry``; the target's carries no
-  dtype); startup refuses a drafter whose taps, layer set, residual width or vocabulary don't
-  fit, whose weight dtype isn't the one the node computes in (``NodePrecision.compute_dtype``), whose
-  attention has other query heads than the pool's attention plans (``num_qo_heads``), or whose
+  model the target's in ``VerifyNode.target`` (both ``ModelGeometry``); startup refuses a
+  drafter whose taps, layer set, residual width or vocabulary don't fit, whose attention has
+  other query heads than the pool's attention plans (``num_qo_heads``), or whose
   RoPE base isn't the node's positions' (``rope_theta``).
 
 - A node that prefills prompts in chunks needs a drafter that declares its rule at a chunk

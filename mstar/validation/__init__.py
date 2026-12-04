@@ -135,12 +135,11 @@ def validate_deployment(
     problems += routing_weights_problems(config)
     malformed = node_groups_problems(config)
     problems += malformed
-    precisions = None
     if not malformed:
         try:
             # every placed node's precision, the deployment's blocks over the model's;
             # read only once node_groups can be
-            precisions = deployment_precisions(model, config)
+            deployment_precisions(model, config)
         except (ValueError, TypeError) as e:
             problems.append(str(e))
     deployment = None
@@ -213,7 +212,7 @@ def validate_deployment(
             specs = [spec for spec in specs if not spec.per_node]
     if specs is not None:
         # the verify nodes of a model on the state contract are its declarations', which failed above otherwise
-        problems += _checked("checking speculative decoding", check_draft, model, config, specs, precisions)
+        problems += _checked("checking speculative decoding", check_draft, model, config, specs)
     # after get_worker_graphs too: a model may shape its walks from the deployment (BAGEL)
     problems += _checked("checking the LoRA roots", _lora_root_problems, model)
     problems += _checked(

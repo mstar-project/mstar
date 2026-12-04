@@ -122,8 +122,7 @@ def test_a_declared_draft_without_a_draft_block_does_nothing():
 def test_the_verify_node_reads_the_targets_geometry_off_the_declarations():
     declarations = [*_arrays(), _draft()]
     node = verify_node(declarations[-1], declarations, _Decl(), _config(), token_stop="stop")
-    # the target's depth is declared: on a hybrid model the KV array holds only some of its layers. Its dtype is
-    # the node's resolved precision, which startup reads, so the geometry names none
+    # the target's depth is declared: on a hybrid model the KV array holds only some of its layers
     assert node == VerifyNode(
         NODE, "decode", _config(), _Decl.needs, token_stop="stop",
         target=ModelGeometry(num_layers=6, num_kv_heads=2, head_dim=16, hidden_size=32, vocab_size=97),

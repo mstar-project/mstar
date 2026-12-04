@@ -752,8 +752,7 @@ class Draft:
     `DraftConfig.from_model_kwargs`), so they are not here: the model hands them over as `Model.draft_config` and
     builds the drafter they name (`Model.drafter`). Without a draft block the declaration does nothing. The target's
     geometry is the array's entry, the sampler's vocabulary, and ``num_layers`` and ``hidden_size`` here: on a hybrid
-    model the KV array holds only some of the layers, and a drafter's taps are checked against all of them. Its dtype
-    is the node's resolved precision (`NodePrecision.compute_dtype`).
+    model the KV array holds only some of the layers, and a drafter's taps are checked against all of them.
     """
 
     name: str

@@ -55,13 +55,8 @@ def _methods_accepting(block):
     return DRAFT_METHODS
 
 
-def check_draft(
-    model, config: Mapping[str, Any], specs: list[NodeResourceSpec] | None,
-    precisions: Mapping[str, Any] | None = None,
-) -> list[str]:
-    """Every problem with the deployment's verifying nodes, from config alone. ``precisions`` is each placed
-    node's `NodePrecision` (`deployment_precisions`), None where they couldn't be read (validation reports
-    that); a drafter's dtype is then left unchecked here, and the engine checks it at load."""
+def check_draft(model, config: Mapping[str, Any], specs: list[NodeResourceSpec] | None) -> list[str]:
+    """Every problem with the deployment's verifying nodes, from config alone."""
     from mstar.engine.resources.draft.config import DraftConfig
     from mstar.engine.resources.draft.startup import check_deployment, node_chunks_prompts
 
@@ -104,6 +99,5 @@ def check_draft(
         chunked=[decl.node for decl in decls if node_chunks_prompts(model, decl.node)],
         combined_walk_of=model_combined_walks(model),
         max_seq_len=max_seq_len if isinstance(max_seq_len := config.get("max_seq_len"), int) else None,
-        compute_dtypes={node: precision.compute_dtype for node, precision in (precisions or {}).items()},
     )
     return problems

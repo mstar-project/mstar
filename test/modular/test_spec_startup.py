@@ -8,7 +8,6 @@ import sys
 from types import SimpleNamespace
 
 import pytest
-import torch
 
 sys.path.insert(0, ".")
 
@@ -241,7 +240,7 @@ def test_synchronous_when_asked():
 def test_the_deployment_check_lists_every_problem():
     problems = check_deployment(
         [_decl(needs=DrafterNeeds())], _specs(), streaming_out={NODE: True}, side_lane=[NODE],
-        async_scheduling={}, resident_planning=True, chunked=[NODE], compute_dtypes={},
+        async_scheduling={}, resident_planning=True, chunked=[NODE],
     )
     assert any("streaming edge" in p for p in problems)
     assert any("side lane" in p for p in problems)
@@ -292,22 +291,19 @@ def test_a_kv_pool_without_the_slack_is_refused():
     from mstar.engine.resources.draft.startup import check_deployment, node_problems
 
     decl, specs = _decl(), _specs()
-    deployment = lambda limit: check_deployment(  # noqa: E731
-        [decl], specs, {}, (), {}, True, max_seq_len=limit, compute_dtypes={},
-    )
+    deployment = lambda limit: check_deployment([decl], specs, {}, (), {}, True, max_seq_len=limit)  # noqa: E731
     assert deployment(56) == []
     problems = deployment(64)
     assert len(problems) == 1 and "set resources.kv_cache.max_seq_len to 64" in problems[0]
     assert "or lower the serving max_seq_len to 56" in problems[0]
     # the engine's load runs the same list (no serving limit there)
-    assert node_problems(decl, decl.token_stop, specs, False, max_seq_len=64, compute_dtype=torch.bfloat16) == problems
+    assert node_problems(decl, decl.token_stop, specs, False, max_seq_len=64) == problems
 
 
 def _geometry(decl, specs) -> list[str]:
-    """`geometry_problems` on a node that computes in bf16, the drafters' weight dtype here."""
     from mstar.engine.resources.draft.startup import geometry_problems
 
-    return geometry_problems(decl, specs, torch.bfloat16)
+    return geometry_problems(decl, specs)
 
 
 def _fit(needs=None, target=None, tap_size=16, more_taps=False, tap_nodes=None, **drafter):
@@ -317,7 +313,7 @@ def _fit(needs=None, target=None, tap_size=16, more_taps=False, tap_nodes=None, 
     from mstar.engine.resources.taps.config import TapSpec
 
     shape = dict(num_layers=1, num_kv_heads=2, head_dim=8, hidden_size=16, vocab_size=32)
-    geometry = ModelGeometry(**{**shape, "dtype": "bfloat16", "num_qo_heads": 4, "rope_theta": 1e4, **drafter})
+    geometry = ModelGeometry(**{**shape, "num_qo_heads": 4, "rope_theta": 1e4, **drafter})
     pool = PagedKVConfig(num_layers=2, num_kv_heads=2, num_qo_heads=4, head_dim=8, max_seq_len=64)
     pool.join(KVLayerSet("kv_cache", "drafter", 1, 2, 8))
     specs = _specs(
@@ -349,7 +345,6 @@ def _fit(needs=None, target=None, tap_size=16, more_taps=False, tap_nodes=None, 
     (dict(rope_theta=1e6), "rope_theta is 1000000.0"),
     (dict(hidden_size=32), "residual width is 32"),
     (dict(vocab_size=64), "vocabulary is 64"),
-    (dict(dtype="float32"), "dtype is float32; the node computes in bfloat16"),
     (dict(needs=dict(taps=(3,))), "the target has 2"),
     (dict(needs=dict(kv=KVLayerSet("other", "drafter", 1, 2, 8))), "is not a paged pool of the node"),
     (dict(needs=dict(kv=KVLayerSet("kv_cache", "other", 1, 2, 8))), "as layer set 'other'"),

@@ -45,17 +45,14 @@ class ModelGeometry(NamedTuple):
     (`geometry_problems`). A drafter's: its own layers, KV heads and head size,
     which make the layer set it joins the target's KV pool with (`layer_set`;
     the join refuses another KV storage geometry), the residual width it reads,
-    the vocabulary it drafts in, its weight dtype, and the query heads and RoPE
-    base of its attention, checked against the pool's attention and the node's
-    positions."""
+    the vocabulary it drafts in, and the query heads and RoPE base of its
+    attention, checked against the pool's attention and the node's positions.
+    No dtype: a drafter is built in its node's `NodePrecision`."""
     num_layers: int
     num_kv_heads: int
     head_dim: int
     hidden_size: int
     vocab_size: int
-    # a drafter's weight dtype, as HF's config.json names it ("bfloat16"), which startup checks against the dtype
-    # its node computes in (`NodePrecision.compute_dtype`); a target's is that dtype, so it leaves this None
-    dtype: str | None = None
     # a drafter's: its attention plans over the pool it joins, and rotates through
     # the node's position resource; None checks nothing
     num_qo_heads: int | None = None
