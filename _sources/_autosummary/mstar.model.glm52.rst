@@ -31,5 +31,6 @@ mstar.model.glm52
    config
    glm52_model
    submodules
+   tests
    weight_loader
 

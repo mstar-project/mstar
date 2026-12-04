@@ -321,6 +321,7 @@
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -1712,7 +1713,9 @@ checked against the KV chain’s key at its boundary. Logs a label left under it
 footprint at removal. Above one rank, each follower stops if the reservations it
 admits a step from differ from rank 0’s. Around each state op that runs its fused
 kernel in an eager step, checks that the array changed only at the step’s slots,
-through a host copy of the array. Tests and debugging only.</p></td>
+through a host copy of the array. Checks each verify step’s settled counts against
+its blocks, waiting for an eager step to finish, and across the TP ranks, and that a
+selected read picks no entry twice. Tests and debugging only.</p></td>
 </tr>
 </tbody>
 </table>

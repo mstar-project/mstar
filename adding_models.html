@@ -320,6 +320,7 @@
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -1518,13 +1519,18 @@ share one namespace. Existing models define them as module-level constants in <c
 deployment YAML tunes them under <code class="docutils literal notranslate"><span class="pre">resources:</span></code> (see <a class="reference internal" href="#config-yaml"><span class="std std-ref">Step 6</span></a>).</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">Array(name,</span> <span class="pre">nodes=,</span> <span class="pre">layers=,</span> <span class="pre">entry=,</span> <span class="pre">max_len=,</span> <span class="pre">reads=,</span> <span class="pre">updates=,</span> <span class="pre">rewritable=,</span> <span class="pre">labels=,</span>
-<span class="pre">positions=)</span></code>. <code class="docutils literal notranslate"><span class="pre">nodes</span></code> lists who may touch the array, and <code class="docutils literal notranslate"><span class="pre">layers</span></code> holds the model’s
+<span class="pre">positions=,</span> <span class="pre">verify_span=)</span></code>. <code class="docutils literal notranslate"><span class="pre">nodes</span></code> lists who may touch the array, and <code class="docutils literal notranslate"><span class="pre">layers</span></code> holds the model’s
 own layer ids. Layer sets of different arrays may overlap. <code class="docutils literal notranslate"><span class="pre">labels</span></code> names the streams a
-request may open, <code class="docutils literal notranslate"><span class="pre">{&quot;main&quot;}</span></code> by default.</p></li>
+request may open, <code class="docutils literal notranslate"><span class="pre">{&quot;main&quot;}</span></code> by default.
+<code class="docutils literal notranslate"><span class="pre">verify_span</span></code>, 1 by default, is the most entries one verify step adds per row (see
+<code class="docutils literal notranslate"><span class="pre">ArrayStep</span></code>).</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">Entry({field:</span> <span class="pre">TensorType(shape,</span> <span class="pre">dtype=,</span> <span class="pre">shard=)})</span></code>: what one entry holds. Shapes are
 global, before sharding. <code class="docutils literal notranslate"><span class="pre">dtype=None</span></code> is the engine’s compute dtype, and <code class="docutils literal notranslate"><span class="pre">shard</span></code> is
 the axis split across TP ranks, <code class="docutils literal notranslate"><span class="pre">None</span></code> when every GPU holds all of it.
-<code class="docutils literal notranslate"><span class="pre">KVEntry(heads=,</span> <span class="pre">head_dim=)</span></code> builds an entry of <code class="docutils literal notranslate"><span class="pre">k</span></code> and <code class="docutils literal notranslate"><span class="pre">v</span></code> sharded on their heads.</p></li>
+<code class="docutils literal notranslate"><span class="pre">KVEntry(heads=,</span> <span class="pre">head_dim=)</span></code> builds an entry of <code class="docutils literal notranslate"><span class="pre">k</span></code> and <code class="docutils literal notranslate"><span class="pre">v</span></code> sharded on their heads.
+<code class="docutils literal notranslate"><span class="pre">LatentEntry(rank=,</span> <span class="pre">rope_dim=)</span></code> builds an MLA latent: <code class="docutils literal notranslate"><span class="pre">ckv</span></code> of <code class="docutils literal notranslate"><span class="pre">rank</span></code> and, with
+<code class="docutils literal notranslate"><span class="pre">rope_dim</span></code> above 0, the decoupled RoPE key <code class="docutils literal notranslate"><span class="pre">kpe</span></code>, neither sharded, since every query head
+reads both.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">Read(mask=,</span> <span class="pre">op=,</span> <span class="pre">layers=,</span> <span class="pre">walks=)</span></code>: how a layer reads the array. Each row reads through
 the one read declared for its layer and walk, and loading refuses two reads over one
 layer and walk. <code class="docutils literal notranslate"><span class="pre">Causal()</span></code> sees every entry up to the query’s own, <code class="docutils literal notranslate"><span class="pre">Window(size)</span></code> the
@@ -1561,7 +1567,16 @@ tokens see. A keyed walk whose node doesn’t take <code class="docutils literal
 <code class="docutils literal notranslate"><span class="pre">prefill_vit</span></code>, is checked per request instead: an ids span, or a digest span that shares its
 step, on such a walk fails the request.
 <code class="docutils literal notranslate"><span class="pre">Attend(q_heads=,</span> <span class="pre">scale=)</span></code> is attention with the model’s query heads, a multiple of
-the entry’s heads, at softmax scale <code class="docutils literal notranslate"><span class="pre">scale</span></code>, <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code> when None.</p></li>
+the entry’s heads, at softmax scale <code class="docutils literal notranslate"><span class="pre">scale</span></code>, <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code> when None.
+<code class="docutils literal notranslate"><span class="pre">LatentAttend(q_heads=,</span> <span class="pre">scale=)</span></code> is absorbed MLA over a <code class="docutils literal notranslate"><span class="pre">LatentEntry</span></code>. The model folds
+the key up-projection into <code class="docutils literal notranslate"><span class="pre">q</span></code>, passes each head’s RoPE part as <code class="docutils literal notranslate"><span class="pre">q_pe</span></code>, and applies the
+value up-projection to what the read returns. <code class="docutils literal notranslate"><span class="pre">scale</span></code> is the original query-key head dim’s,
+which the absorbed width doesn’t give. <code class="docutils literal notranslate"><span class="pre">TopK(count=,</span> <span class="pre">heads=)</span></code> is DSA’s indexer over an
+entry of one unsharded <code class="docutils literal notranslate"><span class="pre">k</span></code>: the read takes the indexer’s <code class="docutils literal notranslate"><span class="pre">q</span></code> and <code class="docutils literal notranslate"><span class="pre">weights</span></code> and returns
+each query’s <code class="docutils literal notranslate"><span class="pre">count</span></code> best positions. <code class="docutils literal notranslate"><span class="pre">Selected(of=)</span></code> sees only the positions passed as
+<code class="docutils literal notranslate"><span class="pre">selected</span></code>, which the <code class="docutils literal notranslate"><span class="pre">TopK</span></code> read of array <code class="docutils literal notranslate"><span class="pre">of</span></code> picked, and with <code class="docutils literal notranslate"><span class="pre">selected=None</span></code> what
+<code class="docutils literal notranslate"><span class="pre">Causal()</span></code> sees. The two arrays hold an entry at the same positions, so analysis refuses
+them with different <code class="docutils literal notranslate"><span class="pre">verify_span</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">Value(name,</span> <span class="pre">nodes=,</span> <span class="pre">layers=,</span> <span class="pre">entry=,</span> <span class="pre">updates=)</span></code>: a rewritable array of one entry, such
 as a recurrent state. <code class="docutils literal notranslate"><span class="pre">updates</span></code> names the kernels that read and write one of its fields
 in place: <code class="docutils literal notranslate"><span class="pre">CausalConv()</span></code> needs a field <code class="docutils literal notranslate"><span class="pre">conv</span></code> of shape <code class="docutils literal notranslate"><span class="pre">(channels,</span> <span class="pre">kernel</span> <span class="pre">-</span> <span class="pre">1)</span></code>,
@@ -1696,7 +1711,9 @@ a refused admit draws the same noise.</p>
 <code class="docutils literal notranslate"><span class="pre">splits</span></code> on a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code>, and <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>,
 <code class="docutils literal notranslate"><span class="pre">compile_op</span></code>, <code class="docutils literal notranslate"><span class="pre">workspace_mb</span></code> and <code class="docutils literal notranslate"><span class="pre">backend</span></code> on a <code class="docutils literal notranslate"><span class="pre">Block</span></code> read. Under an array’s name it sets the default size of the array’s pool, <code class="docutils literal notranslate"><span class="pre">max_num_pages</span></code>
 on a paged array and <code class="docutils literal notranslate"><span class="pre">max_slots</span></code> on a <code class="docutils literal notranslate"><span class="pre">Value</span></code> with tensor fields or an unbounded array, which a deployment’s
-<code class="docutils literal notranslate"><span class="pre">resources:</span></code> block overrides. A cross read on an array that keeps entries takes
+<code class="docutils literal notranslate"><span class="pre">resources:</span></code> block overrides. <code class="docutils literal notranslate"><span class="pre">max_slots_of</span></code> names a paged array whose pages size the
+<code class="docutils literal notranslate"><span class="pre">Value</span></code>’s pool, a slot per label for each request those pages could hold, for state every
+request holds beside its KV. A cross read on an array that keeps entries takes
 <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> alone, and two reads that share a resource can’t set one field to two
 values. It refuses anything else.</p>
 <section id="resource-specs">
@@ -1876,18 +1893,21 @@ whole on every partner (Context parallelism, below). It doesn’t fork, serve a 
 <code class="docutils literal notranslate"><span class="pre">write_slots</span></code> yet either; each of these is refused.</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">DSASpec(config=DSAConfig(kv_cache=...,</span> <span class="pre">topk=...))</span></code></p></td>
-<td><p>DeepSeek sparse attention (DSA) over the named <code class="docutils literal notranslate"><span class="pre">KVLayout.MLA</span></code> cache. A step
-declares <code class="docutils literal notranslate"><span class="pre">DSAStep()</span></code>, and the resource takes each request’s rows from the KV plan.
-The model’s indexer layers store their index keys (<code class="docutils literal notranslate"><span class="pre">store_keys</span></code>) and pick each
-query’s top <code class="docutils literal notranslate"><span class="pre">topk</span></code> positions by the indexer’s score (<code class="docutils literal notranslate"><span class="pre">select</span></code>); a layer that
-reuses an earlier layer’s pick reads it with <code class="docutils literal notranslate"><span class="pre">shared_selection</span></code>. <code class="docutils literal notranslate"><span class="pre">attend</span></code> runs
-absorbed MLA over just the picked latents. The keys sit in per-request buffers
-outside the paged pool and the selection runs per request on the host, so the
-resource is eager only, a prompt must fit in <code class="docutils literal notranslate"><span class="pre">topk</span></code> and past <code class="docutils literal notranslate"><span class="pre">topk</span></code> a request
-decodes one row per step. Once one row of a batch passes <code class="docutils literal notranslate"><span class="pre">topk</span></code>, every row of it
-attends its pick. GLM-5.2 declares it under <code class="docutils literal notranslate"><span class="pre">dsa_long_context</span></code>. Planned: the keys
-move onto the MLA cache’s pages under its page table, so the allocator, eviction and
-prefix caching cover them, and selection gets fixed-shape buffers so decode captures.</p></td>
+<td><p>DeepSeek sparse attention (DSA) over the named <code class="docutils literal notranslate"><span class="pre">KVLayout.MLA</span></code> cache. A step declares
+<code class="docutils literal notranslate"><span class="pre">DSAStep()</span></code>, and the resource takes each request’s rows from the KV plan. The
+model’s indexer layers store their index keys (<code class="docutils literal notranslate"><span class="pre">store_keys</span></code>) and pick each query’s
+top <code class="docutils literal notranslate"><span class="pre">topk</span></code> positions by the indexer’s score (<code class="docutils literal notranslate"><span class="pre">select</span></code>); a layer that reuses an
+earlier layer’s pick takes the last full pick, which the model carries. <code class="docutils literal notranslate"><span class="pre">attend</span></code>
+runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
+outside the paged pool and the selection runs per request on the host, so the resource
+can’t capture: the runner drops each graph config whose step reaches it and logs the
+drop at error. A prompt must fit in <code class="docutils literal notranslate"><span class="pre">topk</span></code> and past <code class="docutils literal notranslate"><span class="pre">topk</span></code> a request decodes one
+row per step. Once one row of a batch passes <code class="docutils literal notranslate"><span class="pre">topk</span></code>, every row of it attends its
+pick. On the state contract the engine builds it for a key <code class="docutils literal notranslate"><span class="pre">Array</span></code> with a <code class="docutils literal notranslate"><span class="pre">TopK</span></code>
+read that a latent <code class="docutils literal notranslate"><span class="pre">Array</span></code>’s <code class="docutils literal notranslate"><span class="pre">Selected(of=)</span></code> mask names, as GLM-5.2 declares under
+<code class="docutils literal notranslate"><span class="pre">dsa_long_context</span></code>. Planned: the keys move onto the MLA cache’s pages under its page
+table, so the allocator, eviction and prefix caching cover them, and selection gets
+fixed-shape buffers so decode captures.</p></td>
 </tr>
 <tr class="row-even"><td><p><code class="docutils literal notranslate"><span class="pre">CrossAttentionSpec(config=CrossAttentionConfig(...))</span></code></p></td>
 <td><p>Attention over a paged context that is written once and never extended.
@@ -2136,8 +2156,10 @@ node samples.</p></td>
 (encoder-decoder models)</a>.</p></td>
 </tr>
 <tr class="row-even"><td><p>An LLM with DeepSeek sparse attention (GLM-5.2)</p></td>
-<td><p>The specs above over an MLA cache (<code class="docutils literal notranslate"><span class="pre">KVLayout.MLA</span></code>, <code class="docutils literal notranslate"><span class="pre">AttnBackend.FLASHINFER_MLA</span></code>),
-plus a <code class="docutils literal notranslate"><span class="pre">DSASpec</span></code> over the same cache.</p></td>
+<td><p>An <code class="docutils literal notranslate"><span class="pre">Array</span></code> with a <code class="docutils literal notranslate"><span class="pre">LatentEntry</span></code>, <code class="docutils literal notranslate"><span class="pre">Positions</span></code> and a <code class="docutils literal notranslate"><span class="pre">LatentAttend</span></code> read. Under
+DSA its mask is <code class="docutils literal notranslate"><span class="pre">Selected(of=...)</span></code>, naming a key <code class="docutils literal notranslate"><span class="pre">Array</span></code> of <code class="docutils literal notranslate"><span class="pre">k</span></code> with a <code class="docutils literal notranslate"><span class="pre">TopK</span></code>
+read. With MTP, <code class="docutils literal notranslate"><span class="pre">verify_span</span></code> is <code class="docutils literal notranslate"><span class="pre">k</span> <span class="pre">+</span> <span class="pre">1</span></code> and a <code class="docutils literal notranslate"><span class="pre">Value</span></code> carries the next verify step’s
+input token and the draft’s seed, so the decode loop carries only the count.</p></td>
 </tr>
 <tr class="row-odd"><td><p>A node that carries per-request state between steps of a loop (an RNN-T
 decoder, recurrent attention)</p></td>
@@ -3085,12 +3107,18 @@ labels into a single plan. Batched classifier-free guidance uses this to run two
 branches through one attention call. Every <code class="docutils literal notranslate"><span class="pre">ResourceStep</span></code> gets the mapping, so the KV
 plan and a sequence shard read the same grouping; positions take their packing from the
 KV plan, and <code class="docutils literal notranslate"><span class="pre">PositionStep</span></code> keys its <code class="docutils literal notranslate"><span class="pre">pos_ids</span></code> by the combined label.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">ArrayStep(segments=,</span> <span class="pre">keep=,</span> <span class="pre">forks=,</span> <span class="pre">placeholders=,</span> <span class="pre">eager_add=,</span> <span class="pre">fixed_layout=,</span> <span class="pre">advance=,</span> <span class="pre">position_ids=)</span></code>.
+<li><p><code class="docutils literal notranslate"><span class="pre">ArrayStep(segments=,</span> <span class="pre">keep=,</span> <span class="pre">forks=,</span> <span class="pre">placeholders=,</span> <span class="pre">eager_add=,</span> <span class="pre">fixed_layout=,</span> <span class="pre">advance=,</span> <span class="pre">position_ids=,</span> <span class="pre">verify=)</span></code>.
 A step lists every array it touches, and a call on one it doesn’t list raises. <code class="docutils literal notranslate"><span class="pre">segments</span></code>
 gives one array its own spans, <code class="docutils literal notranslate"><span class="pre">None</span></code> being the step’s. <code class="docutils literal notranslate"><span class="pre">keep=False</span></code> makes every add
 this step scratch. <code class="docutils literal notranslate"><span class="pre">advance</span></code> moves each row’s position counter by something other than
 its span, for a prompt whose grid covers fewer positions than tokens, and <code class="docutils literal notranslate"><span class="pre">position_ids</span></code>
-passes explicit ids.</p></li>
+passes explicit ids.
+<code class="docutils literal notranslate"><span class="pre">verify=True</span></code> makes each row’s adds a verify block of 1 to <code class="docutils literal notranslate"><span class="pre">verify_span</span></code> entries, on one
+label, kept, with no forks or placeholders. The forward calls <code class="docutils literal notranslate"><span class="pre">settle(h,</span> <span class="pre">kept)</span></code> once, and
+row r keeps the first <code class="docutils literal notranslate"><span class="pre">kept[r]</span></code> entries of its block, the rest being as if never added. A
+verify step that ends without a <code class="docutils literal notranslate"><span class="pre">settle</span></code> raises. The pool and the position counter apply
+the counts at their next admit, or sooner where an offload, a drop or <code class="docutils literal notranslate"><span class="pre">position()</span></code> needs
+them.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">SampleStep(apply_penalty=,</span> <span class="pre">apply_filters=,</span> <span class="pre">prompt_tokens=,</span> <span class="pre">kept_rows=)</span></code>.
 <code class="docutils literal notranslate"><span class="pre">prompt_tokens</span></code> initializes the repetition-penalty mask with the prompt tokens. Only the
 prefill step passes them, because the sampler tracks every token it samples afterwards.
@@ -3231,6 +3259,9 @@ check there would guard on the layer.</p>
 <span class="n">p</span>    <span class="o">=</span> <span class="n">position</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="n">fwd_info</span><span class="o">.</span><span class="n">rid_handle</span><span class="p">,</span> <span class="n">label</span><span class="p">)</span>                    <span class="c1"># a request's next position, on the host</span>
 <span class="n">ids</span>  <span class="o">=</span> <span class="n">positions</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">)</span>                  <span class="c1"># this step's ids, on the device</span>
 <span class="n">q</span><span class="p">,</span> <span class="n">k</span> <span class="o">=</span> <span class="n">rope</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">)</span>                 <span class="c1"># rotate at this step's ids with the declared Rope</span>
+<span class="n">q</span><span class="p">,</span> <span class="n">_</span> <span class="o">=</span> <span class="n">rope</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="n">q</span><span class="p">,</span> <span class="kc">None</span><span class="p">,</span> <span class="n">at</span><span class="o">=</span><span class="n">ids</span><span class="p">)</span>      <span class="c1"># rotate q alone, at ids the model passes</span>
+<span class="n">needed</span> <span class="o">=</span> <span class="n">selects</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">index</span><span class="p">)</span>               <span class="c1"># whether some row reaches more than TopK picks</span>
+<span class="n">settle</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="n">kept</span><span class="p">)</span>                      <span class="c1"># end a verify step: row r keeps kept[r] adds</span>
 <span class="n">tokens</span> <span class="o">=</span> <span class="n">sample</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">sampler</span><span class="p">,</span> <span class="n">logits</span><span class="p">)</span>      <span class="c1"># one token per row, each a fresh draw</span>
 <span class="n">last</span> <span class="o">=</span> <span class="n">at_last_token</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="n">hidden</span><span class="p">)</span>      <span class="c1"># each row's last token in this step</span>
 <span class="n">ids</span>  <span class="o">=</span> <span class="n">last_sampled</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">sampler</span><span class="p">)</span>          <span class="c1"># each row's last sampled token, for a DeviceLoopback</span>
@@ -3273,6 +3304,12 @@ attend its own <code class="docutils literal notranslate"><span class="pre">k</s
 <code class="docutils literal notranslate"><span class="pre">target</span></code> says where this step’s entries go on the layer. A conformance test holds each kernel to
 its reference on each listed format, what it returns included, and <code class="docutils literal notranslate"><span class="pre">MSTAR_KV_DEBUG_ASSERTS=1</span></code>
 checks that an eager call writes nothing outside the step’s slots.</p>
+<p>A latent array’s state op takes <code class="docutils literal notranslate"><span class="pre">PagedLatent</span></code> and writes at a <code class="docutils literal notranslate"><span class="pre">PagedLatentTarget</span></code>: the layer’s
+pages of <code class="docutils literal notranslate"><span class="pre">rank</span> <span class="pre">+</span> <span class="pre">rope_dim</span></code> and, with <code class="docutils literal notranslate"><span class="pre">rope_table=True</span></code>, the cos and sin rows of the step’s
+positions. The handle takes that format only where the array’s <code class="docutils literal notranslate"><span class="pre">Rope</span></code> declares a <code class="docutils literal notranslate"><span class="pre">table_dtype</span></code>
+and interleaves, and the reference runs otherwise. GLM-5.2’s <code class="docutils literal notranslate"><span class="pre">mla_prep_attend</span></code>
+(<code class="docutils literal notranslate"><span class="pre">mstar/model/components/mla.py</span></code>) normalizes, rotates and writes its latents in one launch this
+way.</p>
 <p>Between steps, a model may keep a memo of a pure function of request inputs, whose loss costs time
 and changes no output, and scratch buffers that it makes at load and that no step reads before
 writing. Anything else it keeps between steps is declared state or an edge. This rests on the
@@ -3938,8 +3975,9 @@ draw takes each row’s argmax in a step whose rows all sample greedily, in a tw
 each batched capture)</p></td>
 </tr>
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">RecurrentStateSpec</span></code></p></td>
-<td><p><code class="docutils literal notranslate"><span class="pre">max_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">state_dtype</span></code> (on a <code class="docutils literal notranslate"><span class="pre">Value</span></code> with a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code> or <code class="docutils literal notranslate"><span class="pre">Mamba2</span></code>: DeltaNet’s
-<code class="docutils literal notranslate"><span class="pre">state</span></code> or Mamba2’s <code class="docutils literal notranslate"><span class="pre">ssm</span></code>),
+<td><p><code class="docutils literal notranslate"><span class="pre">max_slots</span></code>, <code class="docutils literal notranslate"><span class="pre">max_slots_of</span></code> (a paged KV pool, whose <code class="docutils literal notranslate"><span class="pre">max_num_pages</span></code> size this
+one unless its block sets <code class="docutils literal notranslate"><span class="pre">max_slots</span></code>), <code class="docutils literal notranslate"><span class="pre">state_dtype</span></code> (on a <code class="docutils literal notranslate"><span class="pre">Value</span></code> with a
+<code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code> or <code class="docutils literal notranslate"><span class="pre">Mamba2</span></code>: DeltaNet’s <code class="docutils literal notranslate"><span class="pre">state</span></code> or Mamba2’s <code class="docutils literal notranslate"><span class="pre">ssm</span></code>),
 <code class="docutils literal notranslate"><span class="pre">prefix_slots</span></code> (see <strong>Cross-request prefix reuse</strong>).
 <code class="docutils literal notranslate"><span class="pre">max_slots</span></code> counts the sink unless <code class="docutils literal notranslate"><span class="pre">disable_sink_slot</span></code>; a value that leaves no
 slot for a request is refused at startup.</p></td>

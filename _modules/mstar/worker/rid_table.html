@@ -674,6 +674,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../_autosummary/mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../_autosummary/mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -1041,17 +1042,16 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">Lockstep.read_failed_rids (purged by clear), Rebuilds.{_kept, _keeps_ids, _prefilling,</span>
 <span class="sd">_writes, _cursors}, Preemption._preempted, RequestStateManager.{per_request_info,</span>
 <span class="sd">_fwd_by_partition} and StreamBufferManager._rids (purged by remove_request), the</span>
-<span class="sd">engine's and tensor manager's per-request state (including ChunkingManagement.prepared,</span>
-<span class="sd">Glm52LLMSubmodule's MTP maps, cleared by its cleanup_request, and the tensor store's rid</span>
+<span class="sd">engine's and tensor manager's per-request state (including ChunkingManagement.prepared, and the tensor store's rid</span>
 <span class="sd">-&gt; uuids ownership, held in the Rust bookkeeper under RustTensorStore; purged by</span>
 <span class="sd">force_cleanup_request), RecurrentStatePool.{_keyed, _leases, _restores, _snap_writes,</span>
 <span class="sd">_decode, _unkeyed, _chunk_ends, _admit_restores, _admit_snaps, _admit_taken,</span>
-<span class="sd">_preplan_taken, _reserved}, KDAManager._verifying, RingKVManager._committed_frames,</span>
+<span class="sd">_preplan_taken, _reserved}, KDAManager._verifying, KVManager._deferred, RingKVManager._committed_frames,</span>
 <span class="sd">RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and SizedValueStore._requests</span>
 <span class="sd">(purged by remove_request), ResidentPlanner.{_slot_of, _stale, _moved} (purged by</span>
 <span class="sd">release), SamplerCells._cells and SamplerResource._sampled_rids (purged by the</span>
 <span class="sd">sampler's remove_request), HostFields._fields (purged by the engine's</span>
-<span class="sd">remove_request), RopeManager._counters and LongRopeManager._long_rids (purged by their</span>
+<span class="sd">remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their</span>
 <span class="sd">remove_request), and WorkerProfileInfo.</span>
 
 <span class="sd">Lockstep's follow count is the one deliberate exception: a</span>

@@ -674,6 +674,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../_autosummary/mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -1028,21 +1029,15 @@ window.runMermaid = runMermaid;</script>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">dataclasses</span><span class="w"> </span><span class="kn">import</span> <span class="n">dataclass</span><span class="p">,</span> <span class="n">field</span>
 
-<span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
-
-<span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.resources.position.config</span><span class="w"> </span><span class="kn">import</span> <span class="n">PositionConfig</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.utils.fp8_block</span><span class="w"> </span><span class="kn">import</span> <span class="n">Fp8BlockQuantConfig</span>
 
-<span class="c1"># Engine resource labels for the one LLM node: the paged (latent) KV cache,</span>
-<span class="c1"># the attention resource planned over it, the token positions over it, the</span>
-<span class="c1"># sampler. Layers bind the first two by these names (``bind_resources``); the</span>
-<span class="c1"># model declares all four in ``get_node_resources``.</span>
-<span class="n">KV_RESOURCE</span> <span class="o">=</span> <span class="s2">"kv"</span>
-<span class="n">ATTN_RESOURCE</span> <span class="o">=</span> <span class="s2">"attn"</span>
-<span class="n">POS_RESOURCE</span> <span class="o">=</span> <span class="s2">"pos"</span>
-<span class="n">SAMPLER_RESOURCE</span> <span class="o">=</span> <span class="s2">"sampler"</span>
-<span class="c1"># dsa_long_context: the DSA resource (mstar/engine/resources/dsa)</span>
-<span class="n">DSA_RESOURCE</span> <span class="o">=</span> <span class="s2">"dsa"</span>
+<span class="c1"># The declared state of the one LLM node (`Glm52Model.declare_state`): the latent array and its read, the DSA index</span>
+<span class="c1"># keys and their top-k read, the MTP seed and the sampler.</span>
+<span class="n">KV</span><span class="p">,</span> <span class="n">ATTN</span> <span class="o">=</span> <span class="s2">"kv"</span><span class="p">,</span> <span class="s2">"attn"</span>
+<span class="n">INDEX_KEYS</span><span class="p">,</span> <span class="n">TOPK</span> <span class="o">=</span> <span class="s2">"index_keys"</span><span class="p">,</span> <span class="s2">"index_topk"</span>
+<span class="n">MTP_SEED</span><span class="p">,</span> <span class="n">SAMPLER</span> <span class="o">=</span> <span class="s2">"mtp_seed"</span><span class="p">,</span> <span class="s2">"sampler"</span>
+<span class="c1"># the walk metadata that carries a request's prompt length, which `process_prompt` sets</span>
+<span class="n">PROMPT_LEN</span> <span class="o">=</span> <span class="s2">"prompt_len"</span>
 <span class="c1"># Glm52ModelConfig.kernels</span>
 <span class="n">KERNELS</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"reference"</span><span class="p">)</span>
 
@@ -1207,19 +1202,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">softmax_scale</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">float</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""MLA's attention scale. Plain RoPE, so no YaRN mscale folds in."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">qk_head_dim</span> <span class="o">**</span> <span class="o">-</span><span class="mf">0.5</span>
-
-<div class="viewcode-block" id="Glm52ModelConfig.position_config">
-<a class="viewcode-back" href="../../../../_autosummary/mstar.model.glm52.config.html#mstar.model.glm52.config.Glm52ModelConfig.position_config">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">position_config</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">PositionConfig</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""The positions over the KV cache and the RoPE the layers rotate with: interleaved</span>
-<span class="sd">        over ``qk_rope_head_dim``, from an fp32 cos/sin table built once (the angles as the</span>
-<span class="sd">        reference computes them, for every position up to ``max_seq_len``)."""</span>
-        <span class="k">return</span> <span class="n">PositionConfig</span><span class="p">(</span>
-            <span class="n">kv_cache</span><span class="o">=</span><span class="n">KV_RESOURCE</span><span class="p">,</span> <span class="n">rotary_dim</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">qk_rope_head_dim</span><span class="p">,</span>
-            <span class="n">interleave</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rope_interleave</span><span class="p">,</span> <span class="n">rope_theta</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">rope_theta</span><span class="p">,</span>
-            <span class="n">rope_table_dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">float32</span><span class="p">,</span>
-        <span class="p">)</span></div>
-
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">padded_head_dim</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>

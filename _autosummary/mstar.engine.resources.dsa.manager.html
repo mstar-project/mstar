@@ -321,6 +321,7 @@
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -736,21 +737,21 @@
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager"><code class="docutils literal notranslate"><span class="pre">DSAManager</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.attend"><code class="docutils literal notranslate"><span class="pre">DSAManager.attend()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.build"><code class="docutils literal notranslate"><span class="pre">DSAManager.build()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.can_capture"><code class="docutils literal notranslate"><span class="pre">DSAManager.can_capture()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.depends_on"><code class="docutils literal notranslate"><span class="pre">DSAManager.depends_on()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.needs_selection"><code class="docutils literal notranslate"><span class="pre">DSAManager.needs_selection()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.plan"><code class="docutils literal notranslate"><span class="pre">DSAManager.plan()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.remove_request"><code class="docutils literal notranslate"><span class="pre">DSAManager.remove_request()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.reset_request"><code class="docutils literal notranslate"><span class="pre">DSAManager.reset_request()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.select"><code class="docutils literal notranslate"><span class="pre">DSAManager.select()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.shared_selection"><code class="docutils literal notranslate"><span class="pre">DSAManager.shared_selection()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.store_keys"><code class="docutils literal notranslate"><span class="pre">DSAManager.store_keys()</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan"><code class="docutils literal notranslate"><span class="pre">DSAPlan</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.last_selection"><code class="docutils literal notranslate"><span class="pre">DSAPlan.last_selection</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.needs_selection"><code class="docutils literal notranslate"><span class="pre">DSAPlan.needs_selection</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.pages"><code class="docutils literal notranslate"><span class="pre">DSAPlan.pages</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_page_offset"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_page_offset</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_position"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_position</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_start"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_start</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.spans"><code class="docutils literal notranslate"><span class="pre">DSAPlan.spans</span></code></a></li>
 </ul>
@@ -791,9 +792,8 @@
 and the attention over it.</p>
 <p>A model’s FULL indexer layers hand this resource their tokens’ index keys (<code class="docutils literal notranslate"><span class="pre">store_keys</span></code>) and
 their queries and head weights (<code class="docutils literal notranslate"><span class="pre">select</span></code>): each query row scores its request’s keys,
-<code class="docutils literal notranslate"><span class="pre">sum_h</span> <span class="pre">w[h]</span> <span class="pre">*</span> <span class="pre">relu(q[h]</span> <span class="pre">.</span> <span class="pre">k)</span></code> in fp32, and keeps its top <code class="docutils literal notranslate"><span class="pre">topk</span></code> positions. SHARED layers
-reuse the last FULL layer’s pick (<code class="docutils literal notranslate"><span class="pre">shared_selection</span></code>), and <code class="docutils literal notranslate"><span class="pre">attend</span></code> runs absorbed MLA over
-just the picked latents of the MLA cache. A step’s rows come from the KV plan: each request’s
+<code class="docutils literal notranslate"><span class="pre">sum_h</span> <span class="pre">w[h]</span> <span class="pre">*</span> <span class="pre">relu(q[h]</span> <span class="pre">.</span> <span class="pre">k)</span></code> in fp32, and keeps its top <code class="docutils literal notranslate"><span class="pre">topk</span></code> positions. <code class="docutils literal notranslate"><span class="pre">attend</span></code> runs
+absorbed MLA over just the picked latents of the MLA cache. A step’s rows come from the KV plan: each request’s
 rows, the position they start at and its pages.</p>
 <p>The keys live in per-request buffers that grow with the context and the selection runs per
 request on the host, so the path is eager only; past <code class="docutils literal notranslate"><span class="pre">topk</span></code> it decodes (one row per request).
@@ -817,7 +817,7 @@ eviction, and gives selection and attention fixed-shape buffers so a decode can 
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.engine.resources.dsa.manager.DSAManager" title="mstar.engine.resources.dsa.manager.DSAManager"><code class="xref py py-obj docutils literal notranslate"><span class="pre">DSAManager</span></code></a>(config, page_size, device)</p></td>
 <td><p>DSA for one node's layers over its MLA cache (<code class="docutils literal notranslate"><span class="pre">config.kv_cache</span></code>).</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.dsa.manager.DSAPlan" title="mstar.engine.resources.dsa.manager.DSAPlan"><code class="xref py py-obj docutils literal notranslate"><span class="pre">DSAPlan</span></code></a>(spans, needs_selection[, ...])</p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#mstar.engine.resources.dsa.manager.DSAPlan" title="mstar.engine.resources.dsa.manager.DSAPlan"><code class="xref py py-obj docutils literal notranslate"><span class="pre">DSAPlan</span></code></a>(spans, needs_selection[, pages, ...])</p></td>
 <td><p>A label's rows this step.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.engine.resources.dsa.manager.DSASpan" title="mstar.engine.resources.dsa.manager.DSASpan"><code class="xref py py-obj docutils literal notranslate"><span class="pre">DSASpan</span></code></a>(request_id, q_start, q_len, ...[, ...])</p></td>
@@ -849,7 +849,8 @@ eviction, and gives selection and attention fixed-shape buffers so a decode can 
 <dd><p>Absorbed MLA of each row over its picked latents, <code class="docutils literal notranslate"><span class="pre">(T,</span> <span class="pre">H,</span> <span class="pre">kv_lora_rank)</span></code>.</p>
 <p><code class="docutils literal notranslate"><span class="pre">latent_layer</span></code> is the MLA cache’s layer view <code class="docutils literal notranslate"><span class="pre">[pages,</span> <span class="pre">page_size,</span> <span class="pre">kv_lora_rank</span> <span class="pre">+</span>
 <span class="pre">rope]</span></code>, this step’s latents already written; <code class="docutils literal notranslate"><span class="pre">selection</span></code> holds request-local
-positions (-1: none). Past <code class="docutils literal notranslate"><span class="pre">topk</span></code> a request decodes, so row <code class="docutils literal notranslate"><span class="pre">r</span></code> is request <code class="docutils literal notranslate"><span class="pre">r</span></code>’s.</p>
+positions (-1: none), and a pick past its row’s position is masked. Past <code class="docutils literal notranslate"><span class="pre">topk</span></code> a
+request decodes, so row <code class="docutils literal notranslate"><span class="pre">r</span></code> is request <code class="docutils literal notranslate"><span class="pre">r</span></code>’s.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -876,6 +877,16 @@ positions (-1: none). Past <code class="docutils literal notranslate"><span clas
 <li><p><strong>spec</strong> (<a class="reference internal" href="mstar.engine.resources.dsa.config.html#mstar.engine.resources.dsa.config.DSASpec" title="mstar.engine.resources.dsa.config.DSASpec"><em>DSASpec</em></a>)</p></li>
 <li><p><strong>info</strong> (<a class="reference internal" href="mstar.engine.resources.base.html#mstar.engine.resources.base.EngineResourceInfo" title="mstar.engine.resources.base.EngineResourceInfo"><em>EngineResourceInfo</em></a>)</p></li>
 </ul>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAManager.can_capture">
+<span class="sig-name descname"><span class="pre">can_capture</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/dsa/manager.html#DSAManager.can_capture"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAManager.can_capture" title="Link to this definition">#</a></dt>
+<dd><dl class="field-list simple">
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)">bool</a></p>
 </dd>
 </dl>
 </dd></dl>
@@ -957,30 +968,13 @@ and when a pre-plan is discarded.</p>
 <dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAManager.select">
 <span class="sig-name descname"><span class="pre">select</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">layer_idx</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">q</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">weights</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">_MAIN</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/dsa/manager.html#DSAManager.select"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAManager.select" title="Link to this definition">#</a></dt>
 <dd><p>Each row’s top <code class="docutils literal notranslate"><span class="pre">topk</span></code> positions of its request (<code class="docutils literal notranslate"><span class="pre">index_topk</span></code>) over this layer’s
-stored keys, <code class="docutils literal notranslate"><span class="pre">(T,</span> <span class="pre">topk)</span></code> int32, -1 padded; SHARED layers reuse it this forward.</p>
+stored keys, <code class="docutils literal notranslate"><span class="pre">(T,</span> <span class="pre">topk)</span></code> int32, -1 padded.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>layer_idx</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>q</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>)</p></li>
 <li><p><strong>weights</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>)</p></li>
-<li><p><strong>label</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a>)</p></li>
-</ul>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a></p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAManager.shared_selection">
-<span class="sig-name descname"><span class="pre">shared_selection</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">layer_idx</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">label</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">_MAIN</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/dsa/manager.html#DSAManager.shared_selection"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAManager.shared_selection" title="Link to this definition">#</a></dt>
-<dd><p>The last FULL layer’s pick this forward, for a SHARED layer (IndexShare).</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>layer_idx</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>label</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a>)</p></li>
 </ul>
 </dd>
@@ -1012,30 +1006,24 @@ stored keys, <code class="docutils literal notranslate"><span class="pre">(T,</s
 
 <dl class="py class">
 <dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAPlan">
-<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.dsa.manager.</span></span><span class="sig-name descname"><span class="pre">DSAPlan</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">spans</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">needs_selection</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">last_selection</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pages</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_page_offset</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_start</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/dsa/manager.html#DSAPlan"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan" title="Link to this definition">#</a></dt>
+<span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.engine.resources.dsa.manager.</span></span><span class="sig-name descname"><span class="pre">DSAPlan</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">spans</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">needs_selection</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">pages</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_page_offset</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_start</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_position</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/dsa/manager.html#DSAPlan"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan" title="Link to this definition">#</a></dt>
 <dd><p>Bases: <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#object" title="(in Python v3.12)"><code class="xref py py-class docutils literal notranslate"><span class="pre">object</span></code></a></p>
-<p>A label’s rows this step. <code class="docutils literal notranslate"><span class="pre">needs_selection</span></code>: some row sees more than <code class="docutils literal notranslate"><span class="pre">topk</span></code> keys;
-<code class="docutils literal notranslate"><span class="pre">last_selection</span></code>: the last FULL layer’s pick this forward, which SHARED layers reuse.</p>
+<p>A label’s rows this step. <code class="docutils literal notranslate"><span class="pre">needs_selection</span></code>: some row sees more than <code class="docutils literal notranslate"><span class="pre">topk</span></code> keys.</p>
 <p>Under selection every row is its request’s one decode row, and <code class="docutils literal notranslate"><span class="pre">pages</span></code> holds the rows’
-page tables back to back on the device: row <code class="docutils literal notranslate"><span class="pre">r</span></code>’s starts at <code class="docutils literal notranslate"><span class="pre">row_page_offset[r]</span></code>, and
-its first token sits <code class="docutils literal notranslate"><span class="pre">row_start[r]</span></code> slots into it.</p>
+page tables back to back on the device: row <code class="docutils literal notranslate"><span class="pre">r</span></code>’s starts at <code class="docutils literal notranslate"><span class="pre">row_page_offset[r]</span></code>, its
+first token sits <code class="docutils literal notranslate"><span class="pre">row_start[r]</span></code> slots into it, and it sits at position <code class="docutils literal notranslate"><span class="pre">row_position[r]</span></code>.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>spans</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#list" title="(in Python v3.12)"><em>list</em></a><em>[</em><a class="reference internal" href="#mstar.engine.resources.dsa.manager.DSASpan" title="mstar.engine.resources.dsa.manager.DSASpan"><em>DSASpan</em></a><em>]</em>)</p></li>
 <li><p><strong>needs_selection</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a>)</p></li>
-<li><p><strong>last_selection</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>pages</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>row_page_offset</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>row_start</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
+<li><p><strong>row_position</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 </ul>
 </dd>
 </dl>
-<dl class="py attribute">
-<dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAPlan.last_selection">
-<span class="sig-name descname"><span class="pre">last_selection</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><span class="pre">Tensor</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/constants.html#None" title="(in Python v3.12)"><span class="pre">None</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan.last_selection" title="Link to this definition">#</a></dt>
-<dd></dd></dl>
-
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAPlan.needs_selection">
 <span class="sig-name descname"><span class="pre">needs_selection</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><span class="pre">bool</span></a></span><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan.needs_selection" title="Link to this definition">#</a></dt>
@@ -1049,6 +1037,11 @@ its first token sits <code class="docutils literal notranslate"><span class="pre
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAPlan.row_page_offset">
 <span class="sig-name descname"><span class="pre">row_page_offset</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><span class="pre">Tensor</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/constants.html#None" title="(in Python v3.12)"><span class="pre">None</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_page_offset" title="Link to this definition">#</a></dt>
+<dd></dd></dl>
+
+<dl class="py attribute">
+<dt class="sig sig-object py" id="mstar.engine.resources.dsa.manager.DSAPlan.row_position">
+<span class="sig-name descname"><span class="pre">row_position</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><span class="pre">Tensor</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/constants.html#None" title="(in Python v3.12)"><span class="pre">None</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_position" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
 <dl class="py attribute">
@@ -1302,21 +1295,21 @@ is packed or on which device ran it (torch.topk’s tie order is neither).</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager"><code class="docutils literal notranslate"><span class="pre">DSAManager</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.attend"><code class="docutils literal notranslate"><span class="pre">DSAManager.attend()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.build"><code class="docutils literal notranslate"><span class="pre">DSAManager.build()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.can_capture"><code class="docutils literal notranslate"><span class="pre">DSAManager.can_capture()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.depends_on"><code class="docutils literal notranslate"><span class="pre">DSAManager.depends_on()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.needs_selection"><code class="docutils literal notranslate"><span class="pre">DSAManager.needs_selection()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.plan"><code class="docutils literal notranslate"><span class="pre">DSAManager.plan()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.remove_request"><code class="docutils literal notranslate"><span class="pre">DSAManager.remove_request()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.reset_request"><code class="docutils literal notranslate"><span class="pre">DSAManager.reset_request()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.select"><code class="docutils literal notranslate"><span class="pre">DSAManager.select()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.shared_selection"><code class="docutils literal notranslate"><span class="pre">DSAManager.shared_selection()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAManager.store_keys"><code class="docutils literal notranslate"><span class="pre">DSAManager.store_keys()</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan"><code class="docutils literal notranslate"><span class="pre">DSAPlan</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.last_selection"><code class="docutils literal notranslate"><span class="pre">DSAPlan.last_selection</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.needs_selection"><code class="docutils literal notranslate"><span class="pre">DSAPlan.needs_selection</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.pages"><code class="docutils literal notranslate"><span class="pre">DSAPlan.pages</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_page_offset"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_page_offset</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_position"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_position</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.row_start"><code class="docutils literal notranslate"><span class="pre">DSAPlan.row_start</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.dsa.manager.DSAPlan.spans"><code class="docutils literal notranslate"><span class="pre">DSAPlan.spans</span></code></a></li>
 </ul>

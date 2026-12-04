@@ -674,6 +674,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.glm52.html">mstar.model.glm52</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.glm52.components.html">mstar.model.glm52.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.glm52.config.html">mstar.model.glm52.config</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.glm52.tests.html">mstar.model.glm52.tests</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.glm52.weight_loader.html">mstar.model.glm52.weight_loader</a></li>
 </ul>
 </details></li>
@@ -1029,9 +1030,8 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">A model's FULL indexer layers hand this resource their tokens' index keys (``store_keys``) and</span>
 <span class="sd">their queries and head weights (``select``): each query row scores its request's keys,</span>
-<span class="sd">``sum_h w[h] * relu(q[h] . k)`` in fp32, and keeps its top ``topk`` positions. SHARED layers</span>
-<span class="sd">reuse the last FULL layer's pick (``shared_selection``), and ``attend`` runs absorbed MLA over</span>
-<span class="sd">just the picked latents of the MLA cache. A step's rows come from the KV plan: each request's</span>
+<span class="sd">``sum_h w[h] * relu(q[h] . k)`` in fp32, and keeps its top ``topk`` positions. ``attend`` runs</span>
+<span class="sd">absorbed MLA over just the picked latents of the MLA cache. A step's rows come from the KV plan: each request's</span>
 <span class="sd">rows, the position they start at and its pages.</span>
 
 <span class="sd">The keys live in per-request buffers that grow with the context and the selection runs per</span>
@@ -1208,19 +1208,18 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.dsa.manager.html#mstar.engine.resources.dsa.manager.DSAPlan">[docs]</a>
 <span class="nd">@dataclass</span>
 <span class="k">class</span><span class="w"> </span><span class="nc">DSAPlan</span><span class="p">:</span>
-<span class="w">    </span><span class="sd">"""A label's rows this step. ``needs_selection``: some row sees more than ``topk`` keys;</span>
-<span class="sd">    ``last_selection``: the last FULL layer's pick this forward, which SHARED layers reuse.</span>
+<span class="w">    </span><span class="sd">"""A label's rows this step. ``needs_selection``: some row sees more than ``topk`` keys.</span>
 
 <span class="sd">    Under selection every row is its request's one decode row, and ``pages`` holds the rows'</span>
-<span class="sd">    page tables back to back on the device: row ``r``'s starts at ``row_page_offset[r]``, and</span>
-<span class="sd">    its first token sits ``row_start[r]`` slots into it."""</span>
+<span class="sd">    page tables back to back on the device: row ``r``'s starts at ``row_page_offset[r]``, its</span>
+<span class="sd">    first token sits ``row_start[r]`` slots into it, and it sits at position ``row_position[r]``."""</span>
 
     <span class="n">spans</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">DSASpan</span><span class="p">]</span>
     <span class="n">needs_selection</span><span class="p">:</span> <span class="nb">bool</span>
-    <span class="n">last_selection</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">pages</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="n">row_page_offset</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
-    <span class="n">row_start</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
+    <span class="n">row_start</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="n">row_position</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span></div>
 
 
 
@@ -1249,6 +1248,13 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.dsa.manager.html#mstar.engine.resources.dsa.manager.DSAManager.depends_on">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">depends_on</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]:</span>
         <span class="k">return</span> <span class="p">{</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">kv_cache</span><span class="p">}</span></div>
+
+
+<div class="viewcode-block" id="DSAManager.can_capture">
+<a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.dsa.manager.html#mstar.engine.resources.dsa.manager.DSAManager.can_capture">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">can_capture</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+        <span class="c1"># every call loops over the step's requests on the host</span>
+        <span class="k">return</span> <span class="kc">False</span></div>
 
 
 <div class="viewcode-block" id="DSAManager.remove_request">
@@ -1300,11 +1306,13 @@ window.runMermaid = runMermaid;</script>
         <span class="n">pages</span> <span class="o">=</span> <span class="p">[</span><span class="n">page</span> <span class="k">for</span> <span class="n">span</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">spans</span> <span class="k">for</span> <span class="n">page</span> <span class="ow">in</span> <span class="n">span</span><span class="o">.</span><span class="n">pages</span><span class="p">]</span>
         <span class="n">offsets</span> <span class="o">=</span> <span class="nb">list</span><span class="p">(</span><span class="n">itertools</span><span class="o">.</span><span class="n">accumulate</span><span class="p">((</span><span class="nb">len</span><span class="p">(</span><span class="n">span</span><span class="o">.</span><span class="n">pages</span><span class="p">)</span> <span class="k">for</span> <span class="n">span</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">spans</span><span class="p">[:</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span> <span class="n">initial</span><span class="o">=</span><span class="mi">0</span><span class="p">))</span>
         <span class="n">starts</span> <span class="o">=</span> <span class="p">[</span><span class="n">span</span><span class="o">.</span><span class="n">page_start</span> <span class="k">for</span> <span class="n">span</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">spans</span><span class="p">]</span>
-        <span class="n">staged</span> <span class="o">=</span> <span class="n">to_device_nonblocking</span><span class="p">(</span><span class="n">pages</span> <span class="o">+</span> <span class="n">offsets</span> <span class="o">+</span> <span class="n">starts</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
+        <span class="n">positions</span> <span class="o">=</span> <span class="p">[</span><span class="n">span</span><span class="o">.</span><span class="n">ctx_start</span> <span class="k">for</span> <span class="n">span</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">spans</span><span class="p">]</span>
+        <span class="n">staged</span> <span class="o">=</span> <span class="n">to_device_nonblocking</span><span class="p">(</span><span class="n">pages</span> <span class="o">+</span> <span class="n">offsets</span> <span class="o">+</span> <span class="n">starts</span> <span class="o">+</span> <span class="n">positions</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_device</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">)</span>
         <span class="n">n</span><span class="p">,</span> <span class="n">rows</span> <span class="o">=</span> <span class="nb">len</span><span class="p">(</span><span class="n">pages</span><span class="p">),</span> <span class="nb">len</span><span class="p">(</span><span class="n">plan</span><span class="o">.</span><span class="n">spans</span><span class="p">)</span>
         <span class="n">plan</span><span class="o">.</span><span class="n">pages</span> <span class="o">=</span> <span class="n">staged</span><span class="p">[:</span><span class="n">n</span><span class="p">]</span>
         <span class="n">plan</span><span class="o">.</span><span class="n">row_page_offset</span> <span class="o">=</span> <span class="n">staged</span><span class="p">[</span><span class="n">n</span><span class="p">:</span><span class="n">n</span> <span class="o">+</span> <span class="n">rows</span><span class="p">]</span>
-        <span class="n">plan</span><span class="o">.</span><span class="n">row_start</span> <span class="o">=</span> <span class="n">staged</span><span class="p">[</span><span class="n">n</span> <span class="o">+</span> <span class="n">rows</span><span class="p">:]</span>
+        <span class="n">plan</span><span class="o">.</span><span class="n">row_start</span> <span class="o">=</span> <span class="n">staged</span><span class="p">[</span><span class="n">n</span> <span class="o">+</span> <span class="n">rows</span><span class="p">:</span><span class="n">n</span> <span class="o">+</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">rows</span><span class="p">]</span>
+        <span class="n">plan</span><span class="o">.</span><span class="n">row_position</span> <span class="o">=</span> <span class="n">staged</span><span class="p">[</span><span class="n">n</span> <span class="o">+</span> <span class="mi">2</span> <span class="o">*</span> <span class="n">rows</span><span class="p">:]</span>
 
 <div class="viewcode-block" id="DSAManager.needs_selection">
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.dsa.manager.html#mstar.engine.resources.dsa.manager.DSAManager.needs_selection">[docs]</a>
@@ -1335,7 +1343,7 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">q</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">weights</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">_MAIN</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Each row's top ``topk`` positions of its request (``index_topk``) over this layer's</span>
-<span class="sd">        stored keys, ``(T, topk)`` int32, -1 padded; SHARED layers reuse it this forward."""</span>
+<span class="sd">        stored keys, ``(T, topk)`` int32, -1 padded."""</span>
         <span class="n">plan</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_plans</span><span class="p">[</span><span class="n">label</span><span class="p">]</span>
         <span class="n">rows</span> <span class="o">=</span> <span class="p">[]</span>
         <span class="k">for</span> <span class="n">span</span> <span class="ow">in</span> <span class="n">plan</span><span class="o">.</span><span class="n">spans</span><span class="p">:</span>
@@ -1345,22 +1353,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">span</span><span class="o">.</span><span class="n">ctx_start</span><span class="p">,</span> <span class="n">span</span><span class="o">.</span><span class="n">ctx_start</span> <span class="o">+</span> <span class="n">span</span><span class="o">.</span><span class="n">q_len</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">q</span><span class="o">.</span><span class="n">device</span><span class="p">)</span>
             <span class="n">rows</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">index_topk</span><span class="p">(</span><span class="n">q</span><span class="p">[</span><span class="n">rows_of</span><span class="p">],</span> <span class="n">weights</span><span class="p">[</span><span class="n">rows_of</span><span class="p">],</span> <span class="n">keys</span><span class="p">,</span> <span class="n">positions</span><span class="p">,</span>
                                    <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">topk</span><span class="p">))</span>
-        <span class="n">selection</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">rows</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">rows</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-        <span class="n">plan</span><span class="o">.</span><span class="n">last_selection</span> <span class="o">=</span> <span class="n">selection</span>
-        <span class="k">return</span> <span class="n">selection</span></div>
-
-
-<div class="viewcode-block" id="DSAManager.shared_selection">
-<a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.dsa.manager.html#mstar.engine.resources.dsa.manager.DSAManager.shared_selection">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">shared_selection</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span> <span class="o">=</span> <span class="n">_MAIN</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""The last FULL layer's pick this forward, for a SHARED layer (IndexShare)."""</span>
-        <span class="n">selection</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_plans</span><span class="p">[</span><span class="n">label</span><span class="p">]</span><span class="o">.</span><span class="n">last_selection</span>
-        <span class="k">if</span> <span class="n">selection</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
-            <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"SHARED layer </span><span class="si">{</span><span class="n">layer_idx</span><span class="si">}</span><span class="s2"> needs a DSA selection but no FULL layer ran before "</span>
-                <span class="s2">"it this forward: the model's first indexer layer must be FULL"</span>
-            <span class="p">)</span>
-        <span class="k">return</span> <span class="n">selection</span></div>
+        <span class="k">return</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">(</span><span class="n">rows</span><span class="p">,</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">rows</span><span class="p">)</span> <span class="o">&gt;</span> <span class="mi">1</span> <span class="k">else</span> <span class="n">rows</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span></div>
 
 
 <div class="viewcode-block" id="DSAManager.attend">
@@ -1379,12 +1372,14 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">        ``latent_layer`` is the MLA cache's layer view ``[pages, page_size, kv_lora_rank +</span>
 <span class="sd">        rope]``, this step's latents already written; ``selection`` holds request-local</span>
-<span class="sd">        positions (-1: none). Past ``topk`` a request decodes, so row ``r`` is request ``r``'s."""</span>
+<span class="sd">        positions (-1: none), and a pick past its row's position is masked. Past ``topk`` a</span>
+<span class="sd">        request decodes, so row ``r`` is request ``r``'s."""</span>
         <span class="n">plan</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_plans</span><span class="p">[</span><span class="n">label</span><span class="p">]</span>
         <span class="n">rank</span> <span class="o">=</span> <span class="n">q_nope</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]</span>  <span class="c1"># the ckv width, after w_kc absorption</span>
         <span class="n">query</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">cat</span><span class="p">([</span><span class="n">q_nope</span><span class="p">,</span> <span class="n">q_pe</span><span class="p">],</span> <span class="n">dim</span><span class="o">=-</span><span class="mi">1</span><span class="p">)</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>  <span class="c1"># (T, H, rank + rope)</span>
-        <span class="n">live</span> <span class="o">=</span> <span class="n">selection</span> <span class="o">&gt;=</span> <span class="mi">0</span>
-        <span class="n">slots</span> <span class="o">=</span> <span class="n">selection</span><span class="o">.</span><span class="n">clamp_min</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">+</span> <span class="n">plan</span><span class="o">.</span><span class="n">row_start</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span>  <span class="c1"># (T, topk)</span>
+        <span class="n">live</span> <span class="o">=</span> <span class="p">(</span><span class="n">selection</span> <span class="o">&gt;=</span> <span class="mi">0</span><span class="p">)</span> <span class="o">&amp;</span> <span class="p">(</span><span class="n">selection</span> <span class="o">&lt;=</span> <span class="n">plan</span><span class="o">.</span><span class="n">row_position</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">])</span>
+        <span class="c1"># a masked pick gathers the row's first slot, since one past its position may lie past its pages</span>
+        <span class="n">slots</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">live</span><span class="p">,</span> <span class="n">selection</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span><span class="o">.</span><span class="n">long</span><span class="p">()</span> <span class="o">+</span> <span class="n">plan</span><span class="o">.</span><span class="n">row_start</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span>  <span class="c1"># (T, topk)</span>
         <span class="n">pages</span> <span class="o">=</span> <span class="n">plan</span><span class="o">.</span><span class="n">pages</span><span class="p">[</span><span class="n">plan</span><span class="o">.</span><span class="n">row_page_offset</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span> <span class="o">+</span> <span class="n">slots</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">page_size</span><span class="p">]</span>
         <span class="n">picked</span> <span class="o">=</span> <span class="n">latent_layer</span><span class="p">[</span><span class="n">pages</span><span class="p">,</span> <span class="n">slots</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">page_size</span><span class="p">]</span><span class="o">.</span><span class="n">float</span><span class="p">()</span>  <span class="c1"># (T, topk, rank + rope)</span>
         <span class="c1"># fp32 outside the engine's bf16 autocast, which would run both einsums in bf16</span>
