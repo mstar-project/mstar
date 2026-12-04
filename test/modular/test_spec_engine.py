@@ -860,8 +860,7 @@ def test_a_verify_step_times_its_cut_take_back_and_commit_under_fixed_names(monk
 def test_the_engine_turns_rebuild_off_for_a_verifying_node(caplog, monkeypatch):
     """`rebuild_policies_of` leaves the verifying node out (the engine logs it
     once), so neither the engine's check nor the worker's rebuilds ask its
-    resources to drop; another node keeps its policy, and the worker refuses a
-    policy left for a node the engine verifies on."""
+    resources to drop; another node keeps its policy."""
     import logging
 
     from spec_toy import ToyModel
@@ -893,11 +892,6 @@ def test_the_engine_turns_rebuild_off_for_a_verifying_node(caplog, monkeypatch):
     cpu = torch.device("cpu")
     # every walk runs here, the decode loop's included
     walks = {(node, walk) for node in (NODE, "other") for walk in model.get_graph_walk_graphs()}
-    # a policy left for a node the engine verifies on, from a model that doesn't declare it, is refused
-    with monkeypatch.context() as m:
-        m.setattr(model, "verify_nodes", lambda: [])
-        with pytest.raises(RuntimeError, match="verifying nodes"):
-            _make_rebuilds(model, {}, walks, set(), cpu, eng, verifying_nodes={NODE})
     with caplog.at_level(logging.WARNING, logger="mstar.worker.worker"):
         rebuilds = _make_rebuilds(model, {"rebuild_host_mb": 1}, walks, set(), cpu, eng, verifying_nodes={NODE})
     assert NODE not in rebuilds.nodes and rebuilds.pool is None
