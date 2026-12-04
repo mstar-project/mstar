@@ -156,7 +156,7 @@ with open("reply.pcm", "wb") as file:
 | File | GPUs | Layout | Use |
 |---|---|---|---|
 | `qwen3tts.yaml` | 1 | Talker and codec on one worker | 0.6B default |
-| `qwen3tts_split.yaml` | 1 | Codec on a second worker on GPU 0, `mps: true` | 0.6B throughput at high concurrency; slower at concurrency 1 |
+| `qwen3tts_split.yaml` | 1 | Codec on a second worker on GPU 0, `mps: true` | 0.6B throughput at high concurrency, slower at concurrency 1 |
 | `qwen3tts_1p7b.yaml` | 1 | One worker, bf16 codec, first chunk of 4 frames, 511 codec streams | 1.7B default |
 | `qwen3tts_1p7b_split.yaml` | 1 | Codec on a second worker on GPU 0, no MPS | Lower first-audio latency at high concurrency |
 | `qwen3tts_voicedesign.yaml` | 1 | One worker | VoiceDesign default |
@@ -173,13 +173,13 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `instructions`, `tempera
 
 | Field | Default | Effect |
 |---|---|---|
-| `voice` | `vivian` | A CustomVoice speaker, case-insensitive; an unknown one gets a 400 that lists them. Refused on VoiceDesign and Base. |
+| `voice` | `vivian` | A CustomVoice speaker, case-insensitive. An unknown one gets a 400 that lists them. Refused on VoiceDesign and Base. |
 | `language` | automatic | For example `English`. |
 | `instructions` | none | Style on the 1.7B CustomVoice, the voice description on VoiceDesign (required there). `instruct` on `/generate`. |
 | `ref_audio`, `ref_text`, `x_vector_only_mode` | none | Base cloning takes one 1–30 s clip. On `/v1/audio/speech`, send a data URL, bare base64 audio or an HTTP(S) URL with `MSTAR_ALLOW_REMOTE=1`. The server refuses server-side paths. The SDK uploads a local file with `reference_audio="ref.wav"`. |
-| `non_streaming_mode` | per variant | CustomVoice and VoiceDesign put the whole text in the prefill; Base feeds it one token per frame. |
-| `temperature`, `top_p`, `top_k`, `repetition_penalty` | checkpoint | Talker sampling. `talker_<knob>` wins over a plain `<knob>`; `code_predictor_<knob>` sets the residual code predictor. |
-| `max_output_tokens` | the checkpoint's default; clones also stop within a text-based budget | Codec frames. |
+| `non_streaming_mode` | per variant | CustomVoice and VoiceDesign put the whole text in the prefill, and Base feeds it one token per frame. |
+| `temperature`, `top_p`, `top_k`, `repetition_penalty` | checkpoint | Talker sampling. `talker_<knob>` wins over a plain `<knob>`, and `code_predictor_<knob>` sets the residual code predictor. |
+| `max_output_tokens` | the checkpoint's default, and clones also stop within a text-based budget | Codec frames. |
 | `sentence_chunking` | on from 600 characters | Ordered sentence chunks of about 400 characters. |
 
 Deployment settings:
@@ -188,8 +188,8 @@ Deployment settings:
 |---|---|---|
 | `model_kwargs.codec_dtype` | `float32` | `bfloat16` runs the codec decoder in bf16 (RMSNorm and RoPE stay float32). `qwen3tts_1p7b.yaml` and the Base configs set it. Measure on B300 before switching. |
 | `model_kwargs.codec_chunk_schedule`, `codec_chunk_frames` | `[1, 3, 8, 16]`, 25 | The ramp of first chunks and the steady chunk, in frames. |
-| `model_kwargs.depth_kernel` | `false` | Runs the code predictor's loop as one persistent kernel on a Hopper GPU with 128 or more SMs and Triton 3.7 or later, outside MPS; otherwise startup logs the reason and runs the loop. Codes can differ from the loop's at near-ties. |
-| `model_kwargs.audio_watermark` | off | `{enabled: true, message: 0xBEEF, alpha: 1.0}` marks the output with AudioSeal. The codec marks each chunk inside its own step, and a stream's state takes about 63 KiB in the `watermark_state` pool, whose `max_slots` follows `codec_state`'s. Needs the `audioseal` extra; check files with `python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav` (needs the `audio` extra). |
+| `model_kwargs.depth_kernel` | `false` | Runs the code predictor's loop as one persistent kernel on a Hopper GPU with 128 or more SMs and Triton 3.7 or later, outside MPS. Otherwise startup logs the reason and runs the loop. Codes can differ from the loop's at near-ties. |
+| `model_kwargs.audio_watermark` | off | `{enabled: true, message: 0xBEEF, alpha: 1.0}` marks the output with AudioSeal. Needs the `audioseal` extra. Check files with `python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav` (needs the `audio` extra). |
 | `resources.talker_attn.decode_tensor_cores` | `false` | Decode rows use FlashInfer's CUDA-core kernel, since every checkpoint has two query heads per KV head. `true` selects the tensor-core kernel. |
 | `resources.codec_state.max_slots` | 257 | Codec streams plus one sink slot. A new stream past it waits for a slot. |
 | `resources.talker_kv.max_num_pages` | model default | Talker KV pool in pages of 128 tokens. |
@@ -207,8 +207,8 @@ python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 
 
 - `instructions` on the 0.6B CustomVoice are refused, since it was not trained with them. VoiceDesign without `instructions` gets a 400.
 - Base needs exactly one reference clip and `ref_text`, unless `x_vector_only_mode` is set.
-- A live `/generate/ws` opening gets a 400 in `non_streaming_mode` and for an in-context clone; send those one-shot.
-- Every request reserves its prompt plus its length cap at admission. A request for the checkpoint's 8192 frames takes about 66 pages, so `qwen3tts_base.yaml` admits 34 of those at once; the rest wait.
+- A live `/generate/ws` opening gets a 400 in `non_streaming_mode` and for an in-context clone, so send those one-shot.
+- Every request reserves its prompt plus its length cap at admission. A request for the checkpoint's 8192 frames takes about 66 pages, so `qwen3tts_base.yaml` admits 34 of those at once, and the rest wait.
 - A clone without `max_output_tokens` stops within a budget set by its text length, so a runaway clone does not decode to the 8192-frame cap. Live text has no budget.
 - `speed` is not a Qwen3-TTS control and is logged as ignored.
-- The codec does not run on a side stream (`side_stream`); no Qwen3-TTS config sets it.
+- The codec does not run on a side stream (`side_stream`), and no Qwen3-TTS config sets it.

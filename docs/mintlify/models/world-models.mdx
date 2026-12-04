@@ -89,7 +89,7 @@ git -C flash-attention checkout 1bda8f9290cd48d030f1516f0e680cd464ef3554
 uv pip install --torch-backend=auto ./flash-attention/flash_attn/cute
 ```
 
-Its kernels compile on first use, which slows the first startup. If the FLASH backend is unavailable, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH. `MSTAR_FLEX_BACKEND=TRITON` picks Triton; `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+Its kernels compile on first use, which slows the first startup. If the FLASH backend is unavailable, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH. `MSTAR_FLEX_BACKEND=TRITON` picks Triton, and `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
 
 ### LingBot-World: flash-attn {#lingbot-install}
 
@@ -326,8 +326,8 @@ with open("features.f32", "wb") as file:
 |---|---|---|
 | `waypoint.yaml` | 1 | 720p, 2 worlds at once. |
 | `waypoint_360p.yaml` | 1 | 360p checkpoint, 8 worlds at once. |
-| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile, and a warm-up rollout at 464×832. |
-| `lingbot_world_1_3b_fast.yaml` | 1 | Autotuned DiT kernels; a seed's rollout differs between server processes. |
+| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile. |
+| `lingbot_world_1_3b_fast.yaml` | 1 | Autotuned DiT kernels. A seed's rollout differs between server processes. |
 | `pi05.yaml` | 1 | `lerobot/pi05_base`. |
 | `pi05_droid.yaml` | 1 | `lerobot/pi05_droid`, two cameras, openpi's DROID normalization and socket. |
 | `vjepa2.yaml`, `vjepa2_ac.yaml` | 1 | Default. |
@@ -338,12 +338,10 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 | Key | Knob | Effect |
 |---|---|---|
-| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` and `resources: decoder: max_slots` | Worlds resident at once. Raise all three together; the decoder's `max_slots` is one more, for the pool's sink slot. |
-| `waypoint` | `step_batch_size` | Rows per rollout step, at most `max_concurrent_requests`. |
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Worlds resident at once. Raise both together. |
+| `waypoint` | `step_batch_size` | Rows per rollout step, at most `num_sessions`. |
 | `lingbot_world_1_3b` | `reference_numerics` | `true` runs the reference's numerics (needs flash-attn). |
-| `lingbot_world_1_3b` | `resources: dit_kv: pool_tokens` | The DiT's K/V pool, reserved at startup. The default, 64,800 tokens a layer (11.9 GB), holds one rollout at 720×1280; 27144 (5.0 GB) holds one at 464×832. |
-| `lingbot_world_1_3b` | `resources: vae_caches: max_bytes` | Memory the engine keeps free for the rollout's VAE caches between chunks: 9.5 GB by default, enough for 720×1280; 3994438656 (4.0 GB) at 464×832. |
-| `pi05` | `num_cameras` | Images per request. The class default is 3; `pi05.yaml` leaves it, `pi05_droid.yaml` sets 2. |
+| `pi05` | `num_cameras` | Images per request. The class default is 3. `pi05.yaml` leaves it, and `pi05_droid.yaml` sets 2. |
 | `pi05` | `norm_stats` | Normalize the raw `robot_state` as openpi does. |
 
 ## Limits {#limits}
@@ -351,6 +349,6 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 V-JEPA 2 returns embeddings for sampled video frames. V-JEPA 2-AC additionally needs action and state trajectories at least as long as its rollout horizon. Neither returns a playable video.
 
 - LingBot-World runs one rollout at a time and refuses any other `max_concurrent_requests`.
-- pi0.5 refuses more images than `num_cameras` with a 400; cameras left out are masked. `node_groups` must put `LLM` and `action_expert` in one entry.
+- pi0.5 refuses more images than `num_cameras` with a 400, and cameras left out are masked. `node_groups` must put `LLM` and `action_expert` in one entry.
 - Waypoint ignores the prompt.
 - The OpenAI generation routes return 404 for all five keys. Per-request LoRA is not served.

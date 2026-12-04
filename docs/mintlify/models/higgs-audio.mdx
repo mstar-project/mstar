@@ -60,6 +60,6 @@ curl -fsS http://localhost:8000/v1/audio/transcriptions \
 
 ## Limits {#limits}
 
-- The model drops or repeats text on long audio, so `/v1/audio/transcriptions` cuts an upload longer than 30 s into windows of at most 30 s and runs them in parallel. `/generate` does not window; keep its clips to 30 s.
+- The model drops or repeats text on long audio, so `/v1/audio/transcriptions` cuts an upload longer than 30 s into windows of at most 30 s and runs them in parallel. `/generate` does not window, so keep its clips to 30 s.
 - One audio clip per request.
 - `language` and timestamp requests are not read. A timed `response_format` gets one segment per window.

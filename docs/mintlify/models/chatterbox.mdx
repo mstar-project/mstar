@@ -101,7 +101,7 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` a
 
 The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
-Deployment `model_kwargs`: `max_new_tokens_limit` (1000 in the shipped configs, sized with `max_concurrent_requests` to fit the T3 KV pool; raise `resources.t3_kv.max_num_pages` with it), `voices_dir`, `watermark`, `default_language`, `stream_chunk_tokens` (`0` synthesizes whole utterances, the reference path) and `stream_context_tokens`.
+Deployment `model_kwargs`: `max_new_tokens_limit` (1000 in the shipped configs, sized with `max_concurrent_requests` to fit the T3 KV pool, so raise `resources.t3_kv.max_num_pages` with it), `voices_dir`, `watermark`, `default_language`, `stream_chunk_tokens` (`0` synthesizes whole utterances, the reference path) and `stream_context_tokens`.
 
 ## Limits {#limits}
 

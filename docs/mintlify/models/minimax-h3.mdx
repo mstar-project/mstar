@@ -75,7 +75,7 @@ with open("clip.mp4", "wb") as file:
 | `configs/minimax_h3.yaml` | 4 | `sp_size: 4` | Default. |
 | `configs/minimax_h3_sp8.yaml` | 8 | `sp_size: 8` | Lowest latency per clip. |
 | `configs/minimax_h3_sp2.yaml` | 2 | `sp_size: 2` | Two 141 GB GPUs. |
-| `configs/minimax_h3_2gpu.yaml` | 2 | none | Parity runs and short clips at reduced resolution; one GPU runs every step. |
+| `configs/minimax_h3_2gpu.yaml` | 2 | none | Parity runs and short clips at reduced resolution, with one GPU running every step. |
 
 In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps.
 
@@ -98,12 +98,12 @@ Set the following deployment options under `model_kwargs` in the config. The SP 
 |---|---|---|
 | `compile` | `false` | Compile the DiT blocks, one graph per row bucket. On H200 at SP2, a new bucket took 5–8 s to compile mid-request. Buckets count against `MSTAR_RECOMPILE_LIMIT` (default 84): past half of it a new bucket runs partly eager, past all of it fully eager. |
 | `row_bucket` | 256 with `compile`, else 1 | Packed rows pad up to a multiple of this and of the SP size. |
-| `vae_tile_batch` | `1` | 256-pixel tiles per decoder call; 28 is one 768p clip. |
+| `vae_tile_batch` | `1` | 256-pixel tiles per decoder call. 28 is one 768p clip. |
 | `vae_compile` | `false` | Compile the decoder blocks, one graph per tile batch. One H200 decoded its share of a 768p clip in 2.1 s compiled and 3.2 s eager. |
 | `max_packed_rows` | `131072` | Ceiling on prompt, keyframe, audio and video rows. Larger requests are a 400. |
 | `max_prompt_tokens` | text encoder positions (262,144) | Lower prompt cap, keyframe tokens included. |
 
-`backend: sdpa` on the `dit_attn` and `refiner_attn` resources runs the reference's attention kernel; without it FlashInfer runs.
+`backend: sdpa` on the `dit_attn` and `refiner_attn` resources runs the reference's attention kernel. Without it, FlashInfer runs.
 
 ## Limits {#limits}
 

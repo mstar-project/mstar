@@ -69,7 +69,7 @@ with open("clip.mp4", "wb") as file:
 |---|---|---|---|
 | `configs/wan22.yaml` | 1 | none | Default. |
 | `configs/wan22_cfg_parallel_2gpu.yaml` | 2 | `cfg_size: 2` on the DiT | Lower latency for guided requests: each rank runs one guidance branch. Without guidance both ranks compute the same step. |
-| `configs/wan22_dp2.yaml` | 2 | a replica per GPU | Throughput under concurrency; one request takes the one-GPU time. |
+| `configs/wan22_dp2.yaml` | 2 | a replica per GPU | Throughput under concurrency. One request takes the one-GPU time. |
 | `configs/wan22_cfg2_sp2_4gpu.yaml` | 4 | `cfg_size: 2`, `sp_size: 2` | Lowest latency for one request. Split the guidance branches first, then add `sp_size`. |
 
 `sp_size` must divide the DiT's 24 attention heads.
@@ -89,14 +89,14 @@ Set the following deployment options under `model_kwargs` in the config.
 | `dit_max_batch_size` | `1` | Requests at one latent grid and guidance scale that share a DiT forward. |
 | `vae_decode_fast` | `true` | Compiled, channels-last VAE decode for the sizes in `vae_decode_fast_sizes`. |
 | `vae_decode_fast_sizes` | `["1280x704"]` | `WxH` sizes the fast decode compiles for. The shipped configs add `832x480`. |
-| `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short; `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
+| `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short. `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
 | `max_video_pixels` | `268435456` | Ceiling on `height x width x num_frames`. Larger requests are a 400. |
 
 `backend: sdpa` on the `dit_self_attn` resource runs torch's SDPA instead of the engine's ragged attention.
 
 ## Limits {#limits}
 
-- No video conditioning; `video` in the request body gets a 400.
+- No video conditioning. `video` in the request body gets a 400.
 - Each axis must fit the DiT's 1,024 rotary positions (`num_frames` up to 4,093), and height and width are at most 16,384.
 - No accelerator-graph capture and no component offload.
 - `backend: sdpa` on `dit_self_attn` is refused on SP ranks.

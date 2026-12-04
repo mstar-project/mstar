@@ -56,8 +56,8 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 | File | GPUs | Use |
 |---|---|---|
-| `kokoro.yaml` | 1 | Default; the model runs in float32 |
-| `kokoro_bf16.yaml` | 1 | The vocoder trunk in bfloat16 for more throughput; float32 is the parity-tested path |
+| `kokoro.yaml` | 1 | Default. The model runs in float32 |
+| `kokoro_bf16.yaml` | 1 | The vocoder trunk in bfloat16 for more throughput. float32 is the parity-tested path |
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -92,4 +92,4 @@ Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
 - Text synthesis with a missing G2P package returns HTTP 400.
 - Text is cut at sentence boundaries into chunks of at most 510 phonemes, the PL-BERT window.
 - `temperature` and `top_p` are ignored: Kokoro does not sample.
-- With the default `compile_decoder: true`, the first start on a GPU compiles the vocoder; see [Cold start](/cold-start#compile-cache).
+- With the default `compile_decoder: true`, the first start on a GPU compiles the vocoder ([Cold start](/cold-start#compile-cache)).

@@ -74,7 +74,7 @@ Request fields (on `/v1/audio/speech`, all but `temperature`, `top_p` and `seed`
 
 | Field | Default | Effect |
 |---|---|---|
-| `ref_audio`, `ref_text` | none | A clip to clone (data URL or bare base64; an http(s) URL only with `MSTAR_ALLOW_REMOTE=1`) and its transcript. |
+| `ref_audio`, `ref_text` | none | A clip to clone (a data URL or bare base64, or an http(s) URL with `MSTAR_ALLOW_REMOTE=1`) and its transcript. |
 | `temperature`, `top_p`, `top_k` | 0.8, 0.8, 30 | The reference's sampling defaults. |
 | `do_sample` | `true` | `false` decodes greedily. |
 | `repetition_penalty` | 1.0 (off) | M\*'s penalty counts the whole generation, not the reference's 16-token window. |
@@ -87,7 +87,7 @@ Deployment settings:
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.codec_exact_fp32` | `false` | The codec decodes with TF32. `true` runs it in fp32 with TF32 off, so streamed audio matches the whole-utterance decode to within one int16 step. |
-| `resources.codec_state.max_slots` | 65 (64 streams and a sink slot) | A request holds a codec stream until it ends; startup refuses a `max_concurrent_requests` above the streams. |
+| `resources.codec_state.max_slots` | 65 (64 streams and a sink slot) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
 | `resources.slow_ar_attn.flashinfer_backend` | `fa2` in the config | The attention backend for the Slow AR. |
 
 ## Limits {#limits}

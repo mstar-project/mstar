@@ -59,7 +59,7 @@ python -m benchmark.eval rescore results/tts --data eval-data/fleurs_en/manifest
 
 ### `tts` {#tts}
 
-Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte after the WAV header), end-to-end latency, audio seconds, RTF, and the playback stalls a real-time player fed by the stream would hit (`--stall-prebuffer-ms`, `--stall-min-ms`). Per repeat, optionally: round-trip WER (`--asr-judge`, Whisper large-v3 by default, and CER for zh, ja, ko and th), speaker similarity to each item's reference clip (`--clone` sends it as `ref_audio`; `--sim-judge`) and UTMOS (`--mos`).
+Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte after the WAV header), end-to-end latency, audio seconds, RTF, and the playback stalls a real-time player fed by the stream would hit (`--stall-prebuffer-ms`, `--stall-min-ms`). Per repeat, optionally: round-trip WER (`--asr-judge`, Whisper large-v3 by default, and CER for zh, ja, ko and th), speaker similarity to each item's reference clip (`--clone` sends it as `ref_audio`, scored by `--sim-judge`) and UTMOS (`--mos`).
 
 `--engine vllm-omni` and `--engine sglang-omni` read those servers' raw PCM streams. `--engine nanovllm-voxcpm` posts to Nano-vLLM-VoxCPM's `/generate` in the mode M\*'s VoxCPM2 runs for the same item. Send `--extra cfg_value=2.0` to match M\*'s VoxCPM2 default.
 

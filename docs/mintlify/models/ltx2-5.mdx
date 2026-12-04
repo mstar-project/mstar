@@ -71,7 +71,7 @@ with open("clip.mp4", "wb") as file:
 
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
-| `configs/ltx2_5.yaml` | 2 | none | Default. The DiT alone on GPU 0; the text encoder and decoders on GPU 1, so one request's encode and decode overlap another's denoise. |
+| `configs/ltx2_5.yaml` | 2 | none | Default. The DiT alone on GPU 0, and the text encoder and decoders on GPU 1, so one request's encode and decode overlap another's denoise. |
 | `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | Captures both 544x960 and 1088x1920, so `two_stage` replays graphs in both stages. |
 | `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | Each rank holds the whole DiT and half the video tokens. Captures 544x960 only. |
 
@@ -95,7 +95,7 @@ Set the following deployment options under `model_kwargs` in the config.
 | `capture_shapes` | `[[544, 960, 121, 24]]` | `[height, width, num_frames, fps]` shapes captured. Other shapes run compiled without a graph and pay a compile on first use. |
 | `capture_batch_sizes` | `[1, 2]` | Batch sizes captured per shape. |
 | `max_batch_size` | `4` | Requests per denoise step. |
-| `vae_compile` | `false` | Compile the video VAE decoder for `vae_compile_shapes` (default: the capture shapes). The shipped configs turn it on; set `false` for bit-exact output. |
+| `vae_compile` | `false` | Compile the video VAE decoder for `vae_compile_shapes` (default: the capture shapes). The shipped configs turn it on. Set `false` for bit-exact output. |
 | `vae_tile_min_pixels` | `921600` (1280x720) | Frames larger than this area decode in tiles. |
 | `max_video_tokens` | `65536` | Latent-token ceiling for one request. Larger requests are a 400. |
 | `async_scheduling` | `true` | Build the next step while the current one runs. |

@@ -82,7 +82,7 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `current_date` | | A date string passed to the chat template. |
 | `top_k`, `min_p`, `repetition_penalty` | the checkpoint's | Sampling defaults come from the checkpoint's `generation_config.json`. A `min_p` above 0 is refused unless that file sets one. |
 
-`chat_template_kwargs` may carry any of these too; a flat key wins.
+`chat_template_kwargs` may carry any of these too, and a flat key wins.
 
 ## Limits {#limits}
 

@@ -70,7 +70,7 @@ curl -fsS http://localhost:8000/v1/images/generations \
 | `configs/bagel_cfg_parallel_2gpu.yaml` | 2 | main branch on GPU 0, both guidance branches on GPU 1 | Text-to-image with guidance on two GPUs. |
 | `configs/bagel_cfg_parallel.yaml` | 3 | main branch, text guidance and image guidance each on a GPU | Guided generation and edits, one branch per GPU. |
 | `configs/bagel_img_disaggregated.yaml` | 3 | prefill, decode and image generation each on a GPU | Text and image traffic apart. |
-| `configs/bagel_xpu_tp2.yaml`, `configs/bagel_xpu_cfg_tp2.yaml` | 3, 7 | LLM at TP2; CFG parallel at TP2 | Intel GPUs, one request at a time; see [Intel XPU](/hardware#intel-xpu). |
+| `configs/bagel_xpu_tp2.yaml`, `configs/bagel_xpu_cfg_tp2.yaml` | 3, 7 | LLM at TP2, or CFG parallel at TP2 | Intel GPUs, one request at a time ([Intel XPU](/hardware#intel-xpu)). |
 
 A custom config that places the LLM per walk lists `image_gen_head`, `image_gen`, `image_gen_guided2` and `image_gen_guided3` on the GPU that generates images, as `configs/bagel_pd_disaggregated.yaml` does.
 
@@ -82,10 +82,10 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 
 | Knob | Default | Effect |
 |---|---|---|
-| `cfg_text_scale` | 4.0 | Text guidance; 1 or less turns it off. |
-| `cfg_img_scale` | 1.0; 2.0 on an edit | Image guidance; 1 or less turns it off. |
-| `cfg_interval` | `[0.4, 1.0]`; `[0.0, 1.0]` on an edit | The part of the schedule guidance runs in, `[lo, hi]` within 0 to 1. |
-| `cfg_renorm_type` | `global`; `text_channel` on an edit | `global`, `channel` or `text_channel`. |
+| `cfg_text_scale` | 4.0 | Text guidance. 1 or less turns it off. |
+| `cfg_img_scale` | 1.0, or 2.0 on an edit | Image guidance. 1 or less turns it off. |
+| `cfg_interval` | `[0.4, 1.0]`, or `[0.0, 1.0]` on an edit | The part of the schedule guidance runs in, `[lo, hi]` within 0 to 1. |
+| `cfg_renorm_type` | `global`, or `text_channel` on an edit | `global`, `channel` or `text_channel`. |
 | `think_mode` | `false` | The model writes its reasoning before it generates. |
 | `width`, `height` | 1024 | Multiples of 16, up to 1024. On an edit they bound the output, which keeps the input's aspect. |
 | `temperature`, `top_k`, `top_p`, `repetition_penalty` | 0.6, 0 (off), 1.0 (off), 1.05 | Text sampling. The checkpoint's `generation_config.json` is the backbone's chat preset, so only its `do_sample: false` is read. |

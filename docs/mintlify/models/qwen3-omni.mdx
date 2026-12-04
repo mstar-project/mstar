@@ -75,7 +75,7 @@ with open("reply.pcm", "wb") as file:
 | `configs/qwen3omni.yaml` | 3 | encoders and Code2Wav, Thinker and Talker each on a GPU | One stage per GPU. |
 | `configs/qwen3omni_pd_disaggregated.yaml` | 3 | Thinker prefill on GPU 0, decode on GPU 1, Talker on GPU 2 | Prefill and decode apart, with the Talker alone. |
 | `configs/qwen3omni_thinker_tp2.yaml` | 3 | Thinker at TP2 | The Thinker over two GPUs. |
-| `configs/qwen3omni_thinker_ep2.yaml` | 3 | Thinker at TP2 with expert-parallel MoE | Each rank holds 64 of the 128 experts at full width; attention stays TP. |
+| `configs/qwen3omni_thinker_ep2.yaml` | 3 | Thinker at TP2 with expert-parallel MoE | Each rank holds 64 of the 128 experts at full width, and attention stays TP. |
 | `configs/qwen3omni_full_tp2.yaml` | 4 | Thinker at TP2, Talker at TP2 | Both LLMs over two GPUs each. |
 | `configs/qwen3omni_thinker_tp4_sp2.yaml` | 8 | Thinker at TP4 x SP2 | Long prompts, up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair. |
 
@@ -104,7 +104,7 @@ Deployment keys in the YAML:
 | `model_kwargs.codec_chunk_schedule` | `[12, 13]` | Streamed audio starts after 12 codec frames (0.96 s), then 13, then `codec_chunk_frames` (25) behind `codec_left_context_frames` (25). `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. At the full 32k context: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
-| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder; a longer step runs eagerly. See [Config reference](/reference/config). |
+| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
 
 ## Limits {#limits}

@@ -86,10 +86,10 @@ Deployment keys under `model_kwargs`:
 | Knob | Model | Default | Effect |
 |---|---|---|---|
 | `kernels` | `glm52` | `auto` | `auto` runs the tuned kernels, among them the fused fp8 MoE that lets decode capture. `reference` runs the numerics anchor, eager. |
-| `moe_quant_kernel` | `glm5_next` | `reference`; `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
+| `moe_quant_kernel` | `glm5_next` | `reference`, or `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
 | `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
 | `dsa_long_context` | `glm52` | `false` | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. `glm5_next` refuses it. |
-| `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
@@ -97,7 +97,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 ## Limits {#limits}
 
 - Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 gets a 400, and under MTP so does one past the room the prompt leaves.
-- With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
+- With `dsa_long_context`, a prompt must still fit in 2048 tokens, and decode runs past it. The path is eager, and it cannot be combined with MTP.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
-- Neither model reports logprobs; a request that sets `return_logprobs` is refused.
+- Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

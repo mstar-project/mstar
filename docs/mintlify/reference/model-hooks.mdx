@@ -194,7 +194,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
 
-- `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record the landed host tokens for a node that keeps a token history. Return no value.
+- `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record a finished step's host tokens, for a node that keeps its token history on the host. Return no value.
 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 

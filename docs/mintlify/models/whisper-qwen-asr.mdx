@@ -91,7 +91,7 @@ curl -fsS http://localhost:8000/v1/audio/transcriptions \
 | `qwen3_asr_realtime.yaml` | 1 | One worker, 1024 pages | Realtime sessions |
 | `qwen3_asr_realtime_split.yaml` | 1 | Two workers, MPS | As above |
 
-`mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`; it ships with the NVIDIA driver.
+`mps: true` starts a CUDA MPS daemon for the deployment and needs `nvidia-cuda-mps-control` on `PATH`, which ships with the NVIDIA driver.
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -111,13 +111,13 @@ Request fields on `/v1/audio/transcriptions`. Fields that are not OpenAI's go in
 | `assistant_prefix` | none | Qwen3-ASR: text the transcript continues from. |
 | `max_output_tokens` | 4096 (Qwen3-ASR) | Transcript token cap. |
 
-Deployment keys: `max_concurrent_requests` (64; 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](/asr#tuning)).
+Deployment keys: `max_concurrent_requests` (64, or 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](/asr#tuning)).
 
 ## Limits {#limits}
 
-- Whisper hears 30 s per request. `/generate` drops audio past 30 s; only the transcription route windows longer uploads.
+- Whisper hears 30 s per request. `/generate` drops audio past 30 s. Only the transcription route windows longer uploads.
 - Word timestamps need the decoder on one GPU. `whisper_large_tp2.yaml` answers a word-timestamp request with a 400.
 - Whisper's decoder caches hold 64 requests. Startup refuses a `max_concurrent_requests` they cannot hold.
 - Qwen3-ASR writes no timestamps and decodes greedily. `min_p` and `repetition_penalty` are refused.
-- Admission reserves only a request's prompt. Many concurrent whole 20-minute files (`window_seconds=1200`) can fill the KV pools and wait on each other until they time out; `qwen3_asr.yaml` holds about 32 at full size. For that traffic, lower `max_concurrent_requests` or raise the pools with it.
+- Admission reserves only a request's prompt. Many concurrent whole 20-minute files (`window_seconds=1200`) can fill the KV pools and wait on each other until they time out. `qwen3_asr.yaml` holds about 32 at full size. For that traffic, lower `max_concurrent_requests` or raise the pools with it.
 - Realtime transcription is served by the two Qwen3-ASR keys only.

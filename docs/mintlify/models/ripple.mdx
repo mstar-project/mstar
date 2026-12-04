@@ -71,7 +71,7 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 | Knob | Default | Effect |
 |---|---|---|
-| `temperature` | 1.0 | The checkpoint ships no `generation_config.json`; 1.0 is what Ricursive's server samples at. |
+| `temperature` | 1.0 | The checkpoint ships no `generation_config.json`, and 1.0 is what Ricursive's server samples at. |
 | `max_tokens` (OpenAI), `max_output_tokens` (`/generate`) | 2048 | A long reasoning reply can reach 2048 inside `<think>`, so set it for hard problems. |
 | `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` | | Sampler knobs. A `min_p` above 0 is refused, since the checkpoint sets none. |
 | `resources.kv_cache.max_seq_len`, `resources.kv_cache.max_num_pages` | 131072 and 2048 in the shipped configs | Deployment keys. Raise them together to serve longer requests. |

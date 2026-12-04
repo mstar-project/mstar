@@ -100,10 +100,10 @@ Request fields, the same on `/v1/audio/transcriptions` and in `/generate`'s `mod
 | `canary` | `target_language` | Translation to or from English. The OpenAI route also takes `task=translate`, which means into English. |
 | `canary` | `punctuation` | Default `true`. |
 | `canary_qwen` | `instruction` | Replaces the trained instruction, "Transcribe the following:". |
-| `parakeet` | `language` | Optional. Must be one of bg, hr, cs, da, nl, en, et, fi, fr, de, el, hu, it, lv, lt, mt, pl, pt, ro, sk, sl, es, sv, ru, uk; the model detects the language either way. |
+| `parakeet` | `language` | Optional. Must be one of bg, hr, cs, da, nl, en, et, fi, fr, de, el, hu, it, lv, lt, mt, pl, pt, ro, sk, sl, es, sv, ru, uk. The model detects the language either way. |
 | `nemotron_asr` | `language` | The prompt: a locale from the checkpoint such as `en-US`, a bare code, or `auto` (default). |
-| `canary`, `canary_qwen` | `temperature` | Greedy unless above 0; `top_p` and `top_k` then apply. |
-| `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen; a larger value is refused. |
+| `canary`, `canary_qwen` | `temperature` | Greedy unless above 0, when `top_p` and `top_k` apply. |
+| `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen. A larger value is refused. |
 
 Deployment `model_kwargs`:
 
@@ -114,7 +114,7 @@ Deployment `model_kwargs`:
 
 ## Limits {#limits}
 
-- One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip; the transcription route windows it.
+- One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip, and the transcription route windows it.
 - No timestamps: `timestamp_granularities` gets a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
 - Canary-Qwen refuses any `language` other than English.
 - Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.

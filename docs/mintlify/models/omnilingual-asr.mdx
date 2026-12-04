@@ -100,7 +100,7 @@ Request field: `window_seconds` (5 to 40). It sets both the whole-clip length an
 ## Limits {#limits}
 
 - `/v1/audio/transcriptions` transcribes a clip of up to 20 s whole and cuts a longer one into the fewest windows of at most 16 s, each ending at a quiet moment. The model hears at most 40 s, and `/generate` refuses a longer clip with a 400.
-- `language`, `prompt` and `temperature` have no effect; decoding is a per-frame argmax.
+- `language`, `prompt` and `temperature` have no effect, since decoding is a per-frame argmax.
 - No timestamps and no language detection. `srt` and `vtt` get one cue per window, `verbose_json` one segment per window, and its `language` is the request's `language` as given, or null.
 - `/v1/realtime` is not supported.
 - In bf16, a request batched with others can differ from the same request run alone where two characters nearly tie. `max_batch_size: 1` or `dtype: float32` give batch-invariant transcripts.

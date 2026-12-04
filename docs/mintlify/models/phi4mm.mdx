@@ -77,7 +77,7 @@ resources:
     max_rank: 320
 ```
 
-The vision adapter has rank 256 and the speech adapter rank 320, so `max_rank` stays at 320 or more. A text-only prompt may run an adapter of the deployment's own; raise `max_slots` to hold it, and see [LoRA](/models/lora).
+The vision adapter has rank 256 and the speech adapter rank 320, so `max_rank` stays at 320 or more. A text-only prompt may run an adapter of the deployment's own. Raise `max_slots` to hold it ([LoRA](/models/lora)).
 
 Request knobs are the sampler's: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `max_output_tokens`. A `min_p` above 0 is refused unless the checkpoint's `generation_config.json` sets one.
 

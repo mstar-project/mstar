@@ -196,18 +196,18 @@ Deployment keys in the YAML:
 | Key | Default | Effect |
 |---|---|---|
 | `resources.kv_cache.max_num_pages` | 2048 | KV pool size in 128-token pages. Raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. |
-| `resources.gdn_state.max_slots` | 256; 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. |
+| `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
-| `resources.gdn_state.prefix_slots` | 0; 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
+| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
 | `prefill_token_buckets` | | The captured prefill ladder per walk ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
-| `resources.lora` | | Per-request LoRA adapters; see [LoRA](/models/lora). |
+| `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
 
 `MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap gets a 400.
 
 ## Limits {#limits}
 
 - Qwen3.5 MoE checkpoints are not supported.
-- A video request without torchcodec and FFmpeg's shared libraries gets a 400; there is no fallback decoder.
+- A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one rank, as in the TP2 and TP4 configs.

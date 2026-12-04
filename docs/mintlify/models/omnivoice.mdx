@@ -74,7 +74,7 @@ Request fields (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` 
 | `speed` | 1.0 | Scales the estimated duration. |
 | `duration` | estimated | Target length of the speech in seconds. |
 | `num_step` | 32 | Unmasking steps. |
-| `guidance_scale` | 2.0 | Classifier-free guidance; 0 turns it off. |
+| `guidance_scale` | 2.0 | Classifier-free guidance. 0 turns it off. |
 | `t_shift` | 0.1 | Must be above 0. |
 | `position_temperature`, `class_temperature` | 5.0, 0.0 | Which cell is revealed next, and which token. 0 is argmax. |
 
@@ -83,7 +83,7 @@ Deployment settings:
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.backbone_graphs` | `true` | `false` runs the backbone's layer loop eagerly instead of replaying captured graphs. |
-| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone; larger steps run eagerly. See [Config files](/serving#config-files). |
+| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone. Larger steps run eagerly. See [Config files](/serving#config-files). |
 
 ## Limits {#limits}
 

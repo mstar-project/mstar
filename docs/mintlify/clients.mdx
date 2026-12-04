@@ -48,12 +48,12 @@ reply = client.chat.completions.create(
 print(reply.choices[0].message.content)
 ```
 
-- `api_key` can be any string unless the server sets a key ([API key](/serving#api-key)); the client sends it as `Authorization: Bearer <key>`.
+- `api_key` can be any string unless the server sets a key ([API key](/serving#api-key)), and the client sends it as `Authorization: Bearer <key>`.
 - The `model` field is read only when the deployment serves LoRA adapters, where it names one ([LoRA adapters](/models/lora)).
-- The routes a model serves are in the [OpenAI coverage table](/reference/http-api#openai-coverage). A route the model does not serve answers 404; use `/generate` or the SDK for it.
+- The routes a model serves are in the [OpenAI coverage table](/reference/http-api#openai-coverage). A route the model does not serve answers 404, so use `/generate` or the SDK for it.
 - A field that is not an OpenAI field (`top_k`, `repetition_penalty`, a model's own knob) goes in `extra_body` and reaches the model as `model_kwargs` ([Generation parameters](/reference/generation-parameters)).
 - Media references (`image_url` parts, a video route's `image` or `video`) are data URLs. An `http(s)` URL is fetched only when the server sets `MSTAR_ALLOW_REMOTE=1`.
-- Image and video results come back inline as `b64_json`; `response_format: "url"` is refused.
+- Image and video results come back inline as `b64_json`, and `response_format: "url"` is refused.
 
 ### Chat {#chat}
 
@@ -66,7 +66,7 @@ print(reply.choices[0].message.content)
 - `parallel_tool_calls`, `user`, `store`, `metadata` and `service_tier` are accepted and change nothing.
 - `stream_options: {"include_usage": true}` ends a stream with one chunk whose `choices` is empty and which carries `usage`.
 - On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge` and `cosmos3_edge_droid`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
-- `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed; a stream sends `pcm16`.
+- `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed. A stream sends `pcm16`.
 
 </Accordion>
 
@@ -79,7 +79,7 @@ print(reply.choices[0].message.content)
 - Orpheus, Qwen3-TTS, Fish S2 Pro and CosyVoice3 split a long input into sentences, synthesized as ordered requests that run ahead of playback (at most 32 pieces). `sentence_chunking: true` or `false` in `extra_body` turns this on or off for one request.
 - On `qwen3_omni` the route returns the audio of the model's reply to `input`, not a reading of `input`.
 
-`GET /v1/audio/voices` returns `{"voices": [{"id", "name"}], "default_voice"}`. `kokoro`, `orpheus` and `cosyvoice3` (when its voices directory exists) publish a list; other speech models answer 404.
+`GET /v1/audio/voices` returns `{"voices": [{"id", "name"}], "default_voice"}`. `kokoro`, `orpheus` and `cosyvoice3` (when its voices directory exists) publish a list, and other speech models answer 404.
 
 ### Transcription {#transcription}
 
@@ -111,8 +111,8 @@ For Whisper, set `task=translate` for English output. For Canary, set `language`
 With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](/models/nemotron-voicechat)) holds a conversation in OpenAI's GA events.
 
 - The call is one engine request, opened by the first append (`input_audio_buffer.append`, or `conversation.item.create` with `input_audio` parts), with the session's `instructions` as its prompt. Instructions, formats and voice are fixed from then on.
-- `audio.input.format` and `audio.output.format` are `{"type": "audio/pcm", "rate": N}` (24 kHz when left out; 8, 11.025, 16, 22.05, 32, 44.1 and 48 kHz too), `{"type": "audio/pcmu"}` or `{"type": "audio/pcma"}`. One append holds at most 300 s.
-- The model decides when to speak. `turn_detection` `server_vad` and `semantic_vad` are accepted and their knobs unused; null, or `create_response` or `interrupt_response` false, are refused.
+- `audio.input.format` and `audio.output.format` are `{"type": "audio/pcm", "rate": N}` (24 kHz when left out, and also 8, 11.025, 16, 22.05, 32, 44.1 and 48 kHz), `{"type": "audio/pcmu"}` or `{"type": "audio/pcma"}`. One append holds at most 300 s.
+- The model decides when to speak. `turn_detection` `server_vad` and `semantic_vad` are accepted with their knobs unused. Null, or `create_response` or `interrupt_response` false, are refused.
 - When the client's audio falls behind real time (a muted mic), the server appends silence for it, at most 30 s per pause, counted against the call's length.
 - Each reply is one response, `response.created` to `response.done`, with `response.output_audio.delta` and `response.output_audio_transcript.delta` between. One response is in progress at a time.
 - `response.create`, `response.cancel`, `output_audio_buffer.clear` and the item-editing events get an `unsupported` error, and the call goes on. Input transcription and tools are not supported. `voice` is the model's own (`Aria`).
@@ -123,23 +123,23 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 `?intent=transcription` streams speech-to-text with partial results on `qwen3_asr` and `qwen3_asr_realtime`, in OpenAI's transcription-session events.
 
 - In: `transcription_session.update`, `input_audio_buffer.append` (base64 audio), `input_audio_buffer.commit` (end of utterance) and `input_audio_buffer.clear`. Out: `conversation.item.input_audio_transcription.delta` (append-only text), `mstar.transcription.partial` (the whole current hypothesis, unstable tail included) and `conversation.item.input_audio_transcription.completed`.
-- `input_audio_format` is `"pcm16"` (PCM16 at 16 kHz, the default; OpenAI reads it as 24 kHz, so a 24 kHz client declares `{"type": "audio/pcm", "rate": 24000}`), `"g711_ulaw"`, `"g711_alaw"`, or a GA format object at the rates above.
+- `input_audio_format` is `"pcm16"` (PCM16 at 16 kHz, the default. OpenAI reads it as 24 kHz, so a 24 kHz client declares `{"type": "audio/pcm", "rate": 24000}`), `"g711_ulaw"`, `"g711_alaw"`, or a GA format object at the rates above.
 - Every `chunk_seconds` (default 2, at least 0.5) of new audio, the session transcribes everything heard so far, continuing from the previous hypothesis minus its last `unfixed_tokens`. Set `chunk_seconds`, `unfixed_chunks` and `unfixed_tokens` under `session.mstar`.
-- An item holds at most 300 s of audio; commit before then.
+- An item holds at most 300 s of audio, so commit before then.
 - `turn_detection` null (the default) leaves the commit to the client. `{"type": "server_vad"}` lets the server end turns with Silero VAD (`threshold` 0.5, `prefix_padding_ms` 300, `silence_duration_ms` 500). `{"type": "semantic_vad", "eagerness": "auto"}` asks Pipecat's Smart Turn v3 at each pause (`low`, `medium`, `high` or `auto`). Both send `input_audio_buffer.speech_started`, `speech_stopped` and `committed`.
-- `server_vad` needs `mstar-ai[vad]`, or `onnxruntime` and `MSTAR_SILERO_VAD_PATH` set to a `silero_vad.onnx`. `semantic_vad` needs `mstar-ai[vad]` and weights at `MSTAR_SMART_TURN_PATH` or in the Hugging Face cache (`hf download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx`). Weights are never downloaded; without them the update gets an `error` and the session keeps its settings.
+- `server_vad` needs `mstar-ai[vad]`, or `onnxruntime` and `MSTAR_SILERO_VAD_PATH` set to a `silero_vad.onnx`. `semantic_vad` needs `mstar-ai[vad]` and weights at `MSTAR_SMART_TURN_PATH` or in the Hugging Face cache (`hf download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx`). Weights are never downloaded. Without them, the update gets an `error` and the session keeps its settings.
 
 ### Images {#images}
 
 - `POST /v1/images/generations` takes `prompt`, `size` (`WxH`), `n` and `seed`. `n` runs as `n` requests batched together, up to `MSTAR_MAX_IMAGES_PER_REQUEST` (default 10). With a seed, image `i` uses `seed + i`.
-- `POST /v1/images/edits` is multipart: one `image` (or `image[]`), `prompt`, optional `size`, and other fields passed to the model. The route edits one whole image. An inpainting `mask`, a second image or `n` above 1 receives a 400. `bagel`, `flux2_klein` and `flux2_klein_9b` edit; other image models refuse it.
+- `POST /v1/images/edits` is multipart: one `image` (or `image[]`), `prompt`, optional `size`, and other fields passed to the model. The route edits one whole image. An inpainting `mask`, a second image or `n` above 1 receives a 400. `bagel`, `flux2_klein` and `flux2_klein_9b` edit, and other image models refuse it.
 - BAGEL, FLUX.2 klein and Z-Image read `output_format` (`png` default, `jpeg`, `webp`), `output_compression` (0 to 100) and `png_compress_level` (0 to 9, default 1) from `extra_body`.
 
 ### Videos {#videos}
 
-`POST /v1/videos/generations` takes JSON: `prompt`, `size` (`WxH`), `seed`, `num_frames`, `fps`, `image` (image-to-video), `video` (video-to-video), `n` (1 only) and `response_format` (`b64_json` only); model knobs such as `guidance_scale` go in `extra_body`. The reply is `{"created", "data": [{"b64_json"}]}` holding an mp4.
+`POST /v1/videos/generations` takes JSON: `prompt`, `size` (`WxH`), `seed`, `num_frames`, `fps`, `image` (image-to-video), `video` (video-to-video), `n` (1 only) and `response_format` (`b64_json` only). Model knobs such as `guidance_scale` go in `extra_body`. The reply is `{"created", "data": [{"b64_json"}]}` holding an mp4.
 
-- `ltx2_5` and `minimax_h3` mux their generated audio into the mp4; `audio: false` in `extra_body` returns video alone.
+- `ltx2_5` and `minimax_h3` mux their generated audio into the mp4, and `audio: false` in `extra_body` returns video alone.
 - `wan22` takes `image` but not `video`. `ltx2_5` takes neither. `minimax_h3` takes `image` as the first frame and `last_image` in `extra_body` as the last, at 24 fps only.
 - A Cosmos3 deployment with windowed video (`configs/cosmos3_nano_ar.yaml`, `configs/cosmos3_edge.yaml`) takes `stream_video: true` in `extra_body` and answers NDJSON: one `{"modality", "data", "metadata"}` line per window with a running `metadata.index`, then a `done` line.
 
@@ -149,19 +149,19 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 
 ## Native `/generate` {#native-generate}
 
-`POST /generate` takes form fields, as `multipart/form-data` (needed for file uploads) or `application/x-www-form-urlencoded`; any other content type gets a 400. It returns one JSON document or an NDJSON stream.
+`POST /generate` takes form fields, as `multipart/form-data` (needed for file uploads) or `application/x-www-form-urlencoded`. Any other content type gets a 400. It returns one JSON document or an NDJSON stream.
 
 | Field | Default | Meaning |
 |----|----|----|
 | `text` | none | Text prompt (optional if media is provided). |
-| `files` | none | One or more media uploads; each file's modality is inferred from its extension. |
-| `input_modalities` | auto | Comma-separated input modalities, one entry per prompt element in order. Auto-detected from the uploads and text when omitted, which keeps the ordering and the count of same-modality attachments; an explicit list replaces it. |
-| `output_modalities` | `text` | Comma-separated desired outputs (`text`, `image`, `audio`, `video`, `video_frame`, `action`). A model that makes no text, such as Kokoro or FLUX.2 klein, refuses the default; send the modality it makes. `video_frame` is streaming-only raw RGB24. |
-| `streaming` | `true` | `true` returns an NDJSON stream of chunks; `false` returns one JSON document. |
+| `files` | none | One or more media uploads. Each file's modality is inferred from its extension. |
+| `input_modalities` | auto | Comma-separated input modalities, one entry per prompt element in order. Auto-detected from the uploads and text when omitted, which keeps the ordering and the count of same-modality attachments. An explicit list replaces it. |
+| `output_modalities` | `text` | Comma-separated desired outputs (`text`, `image`, `audio`, `video`, `video_frame`, `action`). A model that makes no text, such as Kokoro or FLUX.2 klein, refuses the default, so send the modality it makes. `video_frame` is streaming-only raw RGB24. |
+| `streaming` | `true` | `true` returns an NDJSON stream of chunks, and `false` returns one JSON document. |
 | `model_kwargs` | none | JSON object of model-specific parameters (`{"voice": "tara"}`). |
-| `request_id` | generated | Optional client id. An id whose request is still in flight is refused with `409`; it is free again once that request finished, failed or was aborted. |
+| `request_id` | generated | Optional client id. An id whose request is still in flight is refused with `409`. It is free again once that request finished, failed or was aborted. |
 
-A client `request_id` is at most 128 characters from `[A-Za-z0-9._:-]`; any other is refused with `400` (on `/generate/ws`, with the in-band error below). An empty `request_id` counts as none: the server mints a fresh one.
+A client `request_id` is at most 128 characters from `[A-Za-z0-9._:-]`, and any other is refused with `400` (on `/generate/ws`, with the in-band error below). An empty `request_id` counts as none: the server mints a fresh one.
 
 A non-streaming response groups outputs by modality, each payload base64-encoded:
 
@@ -175,7 +175,7 @@ A non-streaming response groups outputs by modality, each payload base64-encoded
 }
 ```
 
-A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`); nothing follows it. A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
+A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it. A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
 
 Streamed `text` chunks (`/generate` and `/generate/ws`) are the raw UTF-8 bytes of each token, so one character can be split across two chunks. Decode the stream incrementally (`codecs.getincrementaldecoder("utf-8")`, as the Python SDK does) or join the chunks before decoding.
 

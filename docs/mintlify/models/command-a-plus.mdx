@@ -87,7 +87,7 @@ print(text.decode())
 
 | File | GPUs | Parallelism | When to use |
 |---|---|---|---|
-| `configs/command_a_plus_tp4.yaml` | 4 | TP4 | The default: 65536-token `max_seq_len`, FlashInfer's one-kernel all-reduce. Its 8192-page KV pool fits on GB200; on 141 GB GPUs such as the H200, set `resources.kv_cache.max_num_pages` to 2048. |
+| `configs/command_a_plus_tp4.yaml` | 4 | TP4 | The default: 65536-token `max_seq_len`, FlashInfer's one-kernel all-reduce. Its 8192-page KV pool fits on GB200. On 141 GB GPUs such as the H200, set `resources.kv_cache.max_num_pages` to 2048. |
 | `configs/command_a_plus_tp8.yaml` | 8 | TP8 | Eight 80 GB GPUs, 8192-token `max_seq_len`, NCCL all-reduce. |
 
 The image encoder runs once per image prompt beside the first LLM rank.
@@ -108,6 +108,6 @@ Images are tiled as transformers' `Cohere2VisionProcessor` tiles them: up to 12 
 
 ## Limits {#limits}
 
-- No OpenAI routes; see [No OpenAI adapter](/models#no-openai-adapter).
+- No OpenAI routes. See [No OpenAI adapter](/models#no-openai-adapter).
 - A prompt plus `max_output_tokens` longer than `max_seq_len` is refused.
 - No FP8 weights, no prefill graph capture and no prefix cache.
