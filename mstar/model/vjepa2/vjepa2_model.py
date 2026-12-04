@@ -38,13 +38,8 @@ import torch
 from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-)
+from mstar.engine.precision import NodePrecision
+from mstar.engine.state import Array, Attend, Bidirectional, KVEntry, Layout, Read
 from mstar.graph.base import (
     GraphEdge,
     GraphNode,
@@ -56,7 +51,6 @@ from mstar.graph.base import (
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import (
     KVLabel,
-    LabelLayout,
     Model,
     ProcessPromptOutput,
     TensorAndMetadata,
@@ -360,32 +354,20 @@ class VJepa2Model(Model):
     # Model ABC: structure
     # ------------------------------------------------------------------
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        # only the AC predictor caches K/V across steps; the masked one is
-        # a one-shot forward with nothing for the engine to build
+    def declare_state(self) -> list[Array]:
+        """The AC rollout keeps each frame it adds. A step adds one frame, its action and state tokens then its spatial
+        tokens, and they read every earlier frame and each other: the frame-causal mask at one frame a step. The masked
+        predictor keeps nothing."""
         if self.config.predictor_kind != "ac":
             return []
-        kv = PagedKVConfig(
-            num_layers=self.config.ac_predictor.depth,
-            num_kv_heads=self.config.ac_predictor.num_heads,
-            head_dim=self.config.ac_predictor.predictor_embed_dim // self.config.ac_predictor.num_heads,
-            max_seq_len=16384, # TODO: actually compute this
-            num_qo_heads=self.config.ac_predictor.num_heads,
-        )
-        return [
-            KVSpec(
-                resource_key=KV_CACHE,
-                nodes={"rollout_predictor"},
-                config=kv
-            ),
-            AttentionSpec(
-                resource_key=ATTN,
-                nodes={"rollout_predictor"},
-                config=AttentionConfig(
-                    kv_cache=KV_CACHE
-                ),
-            ),
-        ]
+        ac = self.config.ac_predictor
+        return [Array(
+            KV_CACHE, nodes={"rollout_predictor"}, layers=frozenset(range(ac.depth)),
+            entry=KVEntry(heads=ac.num_heads, head_dim=ac.predictor_embed_dim // ac.num_heads),
+            # past the 4128 tokens a default rollout reaches. A tighter bound would resize the pool.
+            max_len=16384,
+            reads={ATTN: Read(mask=Bidirectional(), op=Attend(q_heads=ac.num_heads))},
+        )]
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         predictor_inputs: list[str] = ["encoder_hidden"]
@@ -852,12 +834,12 @@ class VJepa2Model(Model):
                     )
                 out[mask_name] = [m.long()]
 
-        kv_layout = {}
+        state_layout = {}
         if self.config.predictor_kind == "ac":
             # a rollout frame is its action and state tokens, an extrinsics token if used, then its spatial tokens
             frame = (3 if self.config.ac_predictor.use_extrinsics else 2) + self.config.grid_size ** 2
-            kv_layout[KV_CACHE] = {"main": LabelLayout(growth=((self.ROLLOUT_LOOP_NAME, frame),) if rollout else ())}
-        return ProcessPromptOutput(out, {"kv_layout": kv_layout})
+            state_layout[KV_CACHE] = {"main": Layout(growth=((self.ROLLOUT_LOOP_NAME, frame),) if rollout else ())}
+        return ProcessPromptOutput(out, {"state_layout": state_layout})
 
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
         # a loop runs at least once
@@ -950,13 +932,27 @@ class VJepa2Model(Model):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast, on every node (the predictor nodes share
+        one predictor, so they must agree).
+
+        What autocast used to supply is explicit in the components: LayerNorms
+        compute and return fp32 (``FP32LayerNorm``; the encoder's last norm and
+        the ``F.layer_norm`` the encoder and rollout nodes apply reach the client
+        as fp32), Linears cast their input to the weight dtype (``CastLinear``),
+        the RoPE ``10000 ** omega`` runs in fp32, SDPA runs in v's dtype, and the
+        MPC cosine cost normalizes in fp32.
+        """
+        del node_name
+        return NodePrecision(torch.bfloat16)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, autocast_dtype=autocast_dtype)
+        submodule = self._create_submodule(node_name, device, dtype=precision.param_dtype)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded V-JEPA 2 submodule for %s", node_name)
@@ -964,18 +960,18 @@ class VJepa2Model(Model):
 
     def _create_submodule(
         self, node_name: str, device: str,
-        autocast_dtype: torch.dtype | None = None,
+        dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
         if node_name == "video_encoder":
-            self._init_encoder(device, autocast_dtype=autocast_dtype)
+            self._init_encoder(device, dtype=dtype)
             return VJepa2EncoderSubmodule(self.encoder, self.config)
         if node_name == "predictor":
-            self._init_predictor(device, autocast_dtype=autocast_dtype)
+            self._init_predictor(device, dtype=dtype)
             if self.config.predictor_kind == "ac":
                 return VJepa2ACPredictorSubmodule(self.predictor, self.config)
             return VJepa2PredictorSubmodule(self.predictor, self.config)
         if node_name == "rollout_predictor":
-            self._init_predictor(device, autocast_dtype=autocast_dtype)
+            self._init_predictor(device, dtype=dtype)
             if self.config.predictor_kind == "ac":
                 # Sliding-window AC autoregressive rollout.  Shares the
                 # predictor nn.Module with the single-shot ``predictor``
@@ -1000,7 +996,7 @@ class VJepa2Model(Model):
                 raise NotImplementedError(
                     "ac_predictor_mpc is only available with predictor_kind='ac'."
                 )
-            self._init_predictor(device, autocast_dtype=autocast_dtype)
+            self._init_predictor(device, dtype=dtype)
             return VJepa2MPCPredictorSubmodule(self.predictor, self.config)
         if node_name == "mpc_scorer":
             if self.config.predictor_kind != "ac":
@@ -1010,7 +1006,7 @@ class VJepa2Model(Model):
             return VJepa2MPCScorerSubmodule(self.config)
         return None
 
-    def _init_encoder(self, device: str, autocast_dtype: torch.dtype | None = None) -> None:
+    def _init_encoder(self, device: str, dtype: torch.dtype | None = None) -> None:
         if self.encoder is not None:
             return
         meta = torch.device("meta" if not self.skip_weight_loading else "cpu")
@@ -1018,8 +1014,8 @@ class VJepa2Model(Model):
             self.encoder = VJEPA2Encoder(self.config)
         # Cast on meta (no allocation) so to_empty allocates directly in the
         # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            self.encoder = self.encoder.to(autocast_dtype)
+        if dtype is not None:
+            self.encoder = self.encoder.to(dtype)
         if self.skip_weight_loading:
             self.encoder = self.encoder.to_empty(device=device)
             return
@@ -1049,7 +1045,7 @@ class VJepa2Model(Model):
             device=device,
         )
 
-    def _init_predictor(self, device: str, autocast_dtype: torch.dtype | None = None) -> None:
+    def _init_predictor(self, device: str, dtype: torch.dtype | None = None) -> None:
         if self.predictor is not None:
             return
         meta = torch.device("meta" if not self.skip_weight_loading else "cpu")
@@ -1060,8 +1056,8 @@ class VJepa2Model(Model):
             self.predictor = predictor
             # Cast on meta (no allocation) so to_empty allocates directly in
             # the target dtype instead of fp32-then-downcast.
-            if autocast_dtype is not None:
-                self.predictor = self.predictor.to(autocast_dtype)
+            if dtype is not None:
+                self.predictor = self.predictor.to(dtype)
             if self.skip_weight_loading:
                 self.predictor = self.predictor.to_empty(device=device)
                 return
@@ -1079,8 +1075,8 @@ class VJepa2Model(Model):
             self.predictor = VJEPA2Predictor(self.config)
         # Cast on meta (no allocation) so to_empty allocates directly in the
         # target dtype instead of fp32-then-downcast.
-        if autocast_dtype is not None:
-            self.predictor = self.predictor.to(autocast_dtype)
+        if dtype is not None:
+            self.predictor = self.predictor.to(dtype)
         if self.skip_weight_loading:
             self.predictor = self.predictor.to_empty(device=device)
             return

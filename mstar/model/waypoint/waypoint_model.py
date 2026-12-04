@@ -38,7 +38,10 @@ from dataclasses import replace
 import torch
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.conductor.request_info import DEFAULT_PARTITION
+from mstar.conductor.request_info import (
+    DEFAULT_PARTITION,
+)
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -60,6 +63,7 @@ from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import ClientChunk, Model, TensorAndMetadata, WalkStep
 from mstar.model.media_limits import read_image
 from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.waypoint.components.layers import FP32_MODULE_PATHS
 from mstar.model.waypoint.config import (
     WAYPOINT_VARIANT_360P,
     WAYPOINT_VARIANT_720P,
@@ -199,6 +203,8 @@ class WaypointModel(Model):
             # raises it via ``resources: {kv: {num_sessions: N}}`` along with
             # ``max_concurrent_requests`` (see ``validate_config_yaml``).
             num_sessions=1,
+            # the nodes run without a dtype, so the ring names its own
+            dtype=torch.bfloat16,
         )
         # Logged since nothing downstream prints this ~816 MiB/world cost.
         # Uses the DECLARED num_sessions: `apply_yaml_overrides` may still
@@ -567,22 +573,24 @@ class WaypointModel(Model):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
-    def get_autocast_dtype(self):
-        """Allocate BF16 resources while every node disables autocast.
-
-        The dtype layout is settled at build time (``cast_serving_dtypes()``
-        pins fp32 islands after casting the rest to bf16); this is also the
-        ring-KV allocation dtype, and returning None would silently allocate
-        the ring in fp32.
-        """
-        return torch.bfloat16
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 without autocast. The dit keeps ``FP32_MODULE_PATHS`` fp32, cast
+        on meta at build (``cast_serving_dtypes``); the TAEHV both nodes share
+        is bf16. The ring declares its own bf16 on its spec."""
+        if node_name == DIT_NODE:
+            return NodePrecision(
+                torch.bfloat16,
+                fp32_modules=tuple(f"dit.{path}" for path in FP32_MODULE_PATHS),
+                autocast=False,
+            )
+        return NodePrecision(torch.bfloat16, autocast=False)
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # autocast_dtype/tp_group/sp_group exist for interface parity only:
-        # weights load in the checkpoint's own dtypes and nothing shards yet.
+        # precision/tp_group exist for interface parity only: the dit
+        # allocates in ``DIT_PRECISION`` and nothing shards yet.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)
