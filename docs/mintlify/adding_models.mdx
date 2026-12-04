@@ -102,7 +102,7 @@ The engine builds a resource from each declaration. A deployment tunes it under 
 
 An append-only array needs a layout for every request, so the engine can reserve memory before the request runs. `process_prompt` returns a `Layout` for each array and [label](/contributing/state-contract#array) under `state_layout` in its metadata. The prefix cache also keys reusable spans of the prompt from it. [Budget pages from a request](/contributing/state-contract#paged-kv) lists its fields and shows Orpheus's.
 
-For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). For a port with block-causal masking, key padding or a compaction step, see the [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs).
+For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). The contract can't declare block-causal masking, key padding or a compacted cache yet. A port that needs one adds it to the contract first, with its binding in `mstar/engine/state/adapters.py`, in its own PR. The [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs) show what each one has to keep.
 
 <a id="cross-request-prefix-reuse"></a>
 <a id="two-samplers-on-one-node"></a>
@@ -200,7 +200,7 @@ The three options below matter only after the port works.
 
 <a id="device-loop-back"></a>
 <Accordion title="Device loop-back">
-A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `SampledTokenDecoder` already declares it. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
+A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `DeclaredTokenDecoder` already declares it. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
 </Accordion>
 
 <a id="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
