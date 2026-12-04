@@ -1,0 +1,85 @@
+---
+title: "Ripple-65B"
+description: "Run the BF16 reasoning checkpoint and read its text response."
+---
+
+Ripple-65B-Preview is a text-only reasoning model. Its BF16 weights occupy about 130 GB. The chat response includes the reasoning inside `<think>` tags.
+
+## Install and start {#serve}
+
+Use four 80 GB GPUs with the default config, or `ripple_65b_tp2.yaml` on two 141 GB GPUs.
+
+### `ripple_65b` {#run-ripple-65b}
+
+Text → text. The default `ripple_65b_tp4.yaml` uses 4 GPUs. Experimental. The [weights](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve ripple_65b
+```
+
+[Send the request](#reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/ripple_65b_tp4.yaml` | 4 | TP4 | The default: four 80 GB GPUs. |
+| `configs/ripple_65b_tp2.yaml` | 2 | TP2 | Two 141 GB GPUs. |
+
+Both serve 131072 tokens a request. TP cannot go past the model's 8 KV heads.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+| Knob | Default | Effect |
+|---|---|---|
+| `temperature` | 1.0 | The checkpoint ships no `generation_config.json`; 1.0 is what Ricursive's server samples at. |
+| `max_tokens` (OpenAI), `max_output_tokens` (`/generate`) | 2048 | A long reasoning reply can reach 2048 inside `<think>`, so set it for hard problems. |
+| `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` | | Sampler knobs. A `min_p` above 0 is refused, since the checkpoint sets none. |
+| `resources.kv_cache.max_seq_len`, `resources.kv_cache.max_num_pages` | 131072 and 2048 in the shipped configs | Deployment keys. Raise them together to serve longer requests. |
+
+A prompt holds all 80 layers' K/V until its prefill commits, so the shipped pool runs out near 260K tokens of prompts in flight, and two 128K prompts cannot prefill at once.
+
+## Limits {#limits}
+
+- `enable_thinking` is ignored: the chat template always reasons.
+- A chat that asks for tool calls is refused.
+- Not supported: the NVFP4 checkpoint, prefix caching (a pool that keeps a sliding window does not prefix cache) and DP replicas (a window pool cannot span instances).
