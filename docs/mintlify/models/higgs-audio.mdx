@@ -20,7 +20,7 @@ The audio encoder and language model share one GPU. Offline deployments need bot
 
 <DeployCommand extra="asr" request="transcribe" checkpoints={[
   {"key": "higgs_audio", "label": "higgs-audio-v3-stt", "anchor": "run-higgs-audio", "weights": "https://huggingface.co/bosonai/higgs-audio-v3-stt",
-   "configs": [{"file": "higgs_audio.yaml", "gpus": 1, "name": "One GPU", "layout": "The audio encoder and the LLM on one worker", "tested": "H200, Nov 2026"}]}
+   "configs": [{"file": "higgs_audio.yaml", "gpus": 1, "name": "Default", "layout": "The audio encoder and the LLM on one worker", "tested": "H200, Nov 2026"}]}
 ]} />
 
 ## Send a request {#request}

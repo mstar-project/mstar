@@ -25,14 +25,14 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
 
 <DeployCommand extra="bagel" request="describe-image" checkpoints={[
   {"key": "qwen3_5_0.8b", "label": "Qwen3.5-0.8B", "anchor": "run-qwen3-5-0-8b", "weights": "https://huggingface.co/Qwen/Qwen3.5-0.8B",
-   "configs": [{"file": "qwen3_5_0.8b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+   "configs": [{"file": "qwen3_5_0.8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
   {"key": "qwen3_5_2b", "label": "Qwen3.5-2B", "anchor": "run-qwen3-5-2b", "weights": "https://huggingface.co/Qwen/Qwen3.5-2B",
-   "configs": [{"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU."}]},
+   "configs": [{"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."}]},
   {"key": "qwen3_5_4b", "label": "Qwen3.5-4B", "anchor": "run-qwen3-5-4b", "weights": "https://huggingface.co/Qwen/Qwen3.5-4B",
-   "configs": [{"file": "qwen3_5_4b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+   "configs": [{"file": "qwen3_5_4b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
   {"key": "qwen3_5_9b", "label": "Qwen3.5-9B", "anchor": "run-qwen3-5-9b", "weights": "https://huggingface.co/Qwen/Qwen3.5-9B",
    "configs": [
-     {"file": "qwen3_5_9b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_5_9b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"},
      {"file": "qwen3_5_9b_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Video traffic on two GPUs. Each replica runs its own vision encoder, and M* sends each request to the replica with less load or a cached prefix."},
      {"file": "qwen3_5_9b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it."}]},
   {"key": "qwen3_5_27b", "label": "Qwen3.5-27B", "anchor": "run-qwen3-5-27b", "weights": "https://huggingface.co/Qwen/Qwen3.5-27B",

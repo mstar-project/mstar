@@ -23,7 +23,7 @@ Request access to both Hugging Face repositories, [the fine-tuned weights](https
 <DeployCommand extra="orpheus" request="synthesize" checkpoints={[
   {"key": "orpheus", "label": "orpheus-3b-0.1-ft", "anchor": "run-orpheus", "weights": "https://huggingface.co/canopylabs/orpheus-3b-0.1-ft",
    "configs": [
-     {"file": "orpheus_colocated.yaml", "gpus": 1, "name": "One GPU", "layout": "LLM and SNAC on one GPU"},
+     {"file": "orpheus_colocated.yaml", "gpus": 1, "name": "Default", "layout": "LLM and SNAC on one GPU"},
      {"file": "orpheus.yaml", "gpus": 2, "name": "Decoder apart", "layout": "LLM on GPU 0, SNAC on GPU 1", "use": "The decoder runs off the LLM's GPU."},
      {"file": "orpheus_pd_disaggregated.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Prefill on GPU 0, decode on GPU 1"},
      {"file": "orpheus_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "LLM at TP2"}]}

@@ -42,7 +42,7 @@ For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version
 <DeployCommand extra="cosmos3" request="generate-video" checkpoints={[
   {"key": "cosmos3", "label": "Cosmos3-Nano", "anchor": "run-cosmos3", "weights": "https://huggingface.co/nvidia/Cosmos3-Nano",
    "configs": [
-     {"file": "cosmos3_nano.yaml", "gpus": 1, "name": "One GPU"},
+     {"file": "cosmos3_nano.yaml", "gpus": 1, "name": "Default"},
      {"file": "cosmos3_nano_ar.yaml", "gpus": 1, "name": "Windowed video", "use": "Nano with windowed video turned on."},
      {"file": "cosmos3_nano_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Throughput under concurrency."},
      {"file": "cosmos3_nano_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Lower latency for one request."},
@@ -51,14 +51,14 @@ For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version
      {"file": "cosmos3_nano_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The weights split across four GPUs."},
      {"file": "cosmos3_nano_tp2_sp2.yaml", "gpus": 4, "name": "TP2 × SP2", "use": "The weights split over two GPUs, and each request's tokens over two."}]},
   {"key": "cosmos3_droid", "label": "Cosmos3-Nano-Policy-DROID", "anchor": "run-cosmos3-droid", "weights": "https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID", "request": "droid-action", "note": "The policy request takes a plain caption.",
-   "configs": [{"file": "cosmos3_droid.yaml", "gpus": 1, "name": "One GPU", "use": "The observation encode warms up at startup."}]},
+   "configs": [{"file": "cosmos3_droid.yaml", "gpus": 1, "name": "Default", "use": "The observation encode warms up at startup."}]},
   {"key": "cosmos3_edge", "label": "Cosmos3-Edge", "anchor": "run-cosmos3-edge", "weights": "https://huggingface.co/nvidia/Cosmos3-Edge",
    "configs": [
-     {"file": "cosmos3_edge.yaml", "gpus": 1, "name": "One GPU", "use": "The generator, the reasoner and windowed video.", "tested": "H200 at a reduced size, Nov 2026"},
+     {"file": "cosmos3_edge.yaml", "gpus": 1, "name": "Default", "use": "The generator, the reasoner and windowed video.", "tested": "H200 at a reduced size, Nov 2026"},
      {"file": "cosmos3_edge_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Throughput, with chat kept."},
      {"file": "cosmos3_edge_sp2.yaml", "gpus": 2, "name": "SP2", "use": "Lower generation latency, with the reasoner off."}]},
   {"key": "cosmos3_edge_droid", "label": "Cosmos3-Edge-Policy-DROID", "anchor": "run-cosmos3-edge-droid", "weights": "https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID", "request": "droid-action", "note": "The policy request takes a JSON caption.",
-   "configs": [{"file": "cosmos3_edge_droid.yaml", "gpus": 1, "name": "One GPU", "use": "The observation encode warms up at startup."}]},
+   "configs": [{"file": "cosmos3_edge_droid.yaml", "gpus": 1, "name": "Default", "use": "The observation encode warms up at startup."}]},
   {"key": "cosmos3_super", "label": "Cosmos3-Super", "anchor": "run-cosmos3-super", "weights": "https://huggingface.co/nvidia/Cosmos3-Super",
    "configs": [
      {"file": "cosmos3_super_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Super does not fit one GPU."},

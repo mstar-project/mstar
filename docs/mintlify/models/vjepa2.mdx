@@ -19,9 +19,9 @@ V-JEPA 2 turns a video into embeddings for a downstream model. V-JEPA 2-AC also 
 
 <DeployCommand extra="vjepa2" request="video-embeddings" checkpoints={[
   {"key": "vjepa2", "label": "vjepa2-vitl-fpc64-256", "anchor": "run-vjepa2", "weights": "https://huggingface.co/facebook/vjepa2-vitl-fpc64-256",
-   "configs": [{"file": "vjepa2.yaml", "gpus": 1, "name": "One GPU"}]},
+   "configs": [{"file": "vjepa2.yaml", "gpus": 1, "name": "Default"}]},
   {"key": "vjepa2_ac", "label": "vjepa2-ac-vitg", "anchor": "run-vjepa2-ac", "weights": "https://github.com/facebookresearch/vjepa2", "extras": ["vjepa2_ac"], "request": "action-embeddings", "note": "No license is stated for the AC checkpoint, and the repository's code is MIT.",
-   "configs": [{"file": "vjepa2_ac.yaml", "gpus": 1, "name": "One GPU"}]}
+   "configs": [{"file": "vjepa2_ac.yaml", "gpus": 1, "name": "Default"}]}
 ]} />
 
 ## Send a request {#request}

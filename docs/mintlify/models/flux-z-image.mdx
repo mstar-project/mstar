@@ -22,11 +22,11 @@ Every default fits its stages on one GPU.
 
 <DeployCommand extra="flux2_klein" request="generate-image" checkpoints={[
   {"key": "flux2_klein", "label": "FLUX.2-klein-4B", "anchor": "run-flux2-klein", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
-   "configs": [{"file": "flux2_klein.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 8 requests per step.", "tested": "H200, Nov 2026"}]},
+   "configs": [{"file": "flux2_klein.yaml", "gpus": 1, "name": "Default", "use": "Up to 8 requests per step.", "tested": "H200, Nov 2026"}]},
   {"key": "flux2_klein_9b", "label": "FLUX.2-klein-9B", "anchor": "run-flux2-klein-9b", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B", "note": "Accept the FLUX Non-Commercial license on Hugging Face to get download access.",
-   "configs": [{"file": "flux2_klein_9b.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 4 requests per step."}]},
+   "configs": [{"file": "flux2_klein_9b.yaml", "gpus": 1, "name": "Default", "use": "Up to 4 requests per step."}]},
   {"key": "z_image_turbo", "label": "Z-Image-Turbo", "anchor": "run-z-image-turbo", "weights": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
-   "configs": [{"file": "z_image_turbo.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 8 requests per step.", "tested": "H200 at a reduced size, Nov 2026"}]}
+   "configs": [{"file": "z_image_turbo.yaml", "gpus": 1, "name": "Default", "use": "Up to 8 requests per step.", "tested": "H200 at a reduced size, Nov 2026"}]}
 ]} />
 
 Each config captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.

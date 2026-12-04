@@ -40,6 +40,7 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
   const weights = config.weights || checkpoint.weights;
   const hf = "https://huggingface.co/";
   const gpus = (n) => (n === 1 ? "1 GPU" : n + " GPUs");
+  const counts = [...new Set(checkpoint.configs.map((c) => c.gpus))].sort((a, b) => a - b);
   const lines = [
     `uv pip install --torch-backend=auto "mstar-ai[${(checkpoint.extras || [extra]).join(",")}]"`,
     ...(checkpoint.setup || []),
@@ -78,18 +79,27 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
       )}
       <div className="mstar-deploy-row" role="group" aria-label="Config">
         <span className="mstar-deploy-label">Config</span>
-        <div className="mstar-deploy-options">
-          {checkpoint.configs.map((c) => (
-            <button
-              key={c.file}
-              type="button"
-              className="mstar-cards-filter"
-              aria-pressed={c === config}
-              onClick={() => setFile(c.file)}
-            >
-              {c.name}
-              <span className="mstar-cards-count">{gpus(c.gpus)}</span>
-            </button>
+        <div className="mstar-deploy-gpus">
+          {counts.map((n) => (
+            <div key={n} className="mstar-deploy-gpu-row">
+              <span className="mstar-deploy-gpu-count">{gpus(n)}</span>
+              <div className="mstar-deploy-options">
+                {checkpoint.configs.filter((c) => c.gpus === n).map((c) => (
+                  <button
+                    key={c.file}
+                    type="button"
+                    className="mstar-cards-filter"
+                    aria-pressed={c === config}
+                    onClick={() => setFile(c.file)}
+                  >
+                    {c.name}
+                    {c === checkpoint.configs[0] && checkpoint.configs.length > 1 && c.name !== "Default" && (
+                      <span className="mstar-cards-count">default</span>
+                    )}
+                  </button>
+                ))}
+              </div>
+            </div>
           ))}
         </div>
       </div>

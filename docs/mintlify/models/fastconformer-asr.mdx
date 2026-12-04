@@ -23,13 +23,13 @@ Each key has a one-GPU default.
 
 <DeployCommand extra="asr" request="transcribe" checkpoints={[
   {"key": "canary", "label": "canary-1b-v2", "anchor": "run-canary", "weights": "https://huggingface.co/nvidia/canary-1b-v2",
-   "configs": [{"file": "canary.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 64 concurrent requests. The decoder's KV caches set the cap.", "tested": "H200, Nov 2026"}]},
+   "configs": [{"file": "canary.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The decoder's KV caches set the cap.", "tested": "H200, Nov 2026"}]},
   {"key": "canary_qwen", "label": "canary-qwen-2.5b", "anchor": "run-canary-qwen", "weights": "https://huggingface.co/nvidia/canary-qwen-2.5b", "note": "Canary-Qwen also downloads the Qwen/Qwen3-1.7B tokenizer, so make it available before an offline launch.",
-   "configs": [{"file": "canary_qwen.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 64 concurrent requests. The KV cache, which takes about 15 GB, sets the cap."}]},
+   "configs": [{"file": "canary_qwen.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The KV cache, which takes about 15 GB, sets the cap."}]},
   {"key": "parakeet", "label": "parakeet-tdt-0.6b-v3", "anchor": "run-parakeet", "weights": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
-   "configs": [{"file": "parakeet.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]},
+   "configs": [{"file": "parakeet.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]},
   {"key": "nemotron_asr", "label": "nemotron-3.5-asr-streaming-0.6b", "anchor": "run-nemotron-asr", "weights": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
-   "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
+   "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
 ]} />
 
 Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.

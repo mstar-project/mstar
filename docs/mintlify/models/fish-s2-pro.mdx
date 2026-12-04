@@ -22,7 +22,7 @@ The default runs on one GPU.
 
 <DeployCommand extra="fish_s2_pro" request="synthesize" checkpoints={[
   {"key": "fish_s2_pro", "label": "s2-pro", "anchor": "run-fish-s2-pro", "weights": "https://huggingface.co/fishaudio/s2-pro", "note": "The Fish Audio Research License allows research and non-commercial use only.",
-   "configs": [{"file": "fish_s2_pro.yaml", "gpus": 1, "name": "One GPU", "layout": "RefEncoder and AR on one worker, codec beside them, at most 64 requests, warmup requests at startup"}]}
+   "configs": [{"file": "fish_s2_pro.yaml", "gpus": 1, "name": "Default", "layout": "RefEncoder and AR on one worker, codec beside them, at most 64 requests, warmup requests at startup"}]}
 ]} />
 
 ## Send a request {#request}

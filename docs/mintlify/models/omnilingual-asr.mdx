@@ -23,13 +23,13 @@ The default loads v2 weights from Meta’s CDN. All four keys use one GPU. Start
 
 <DeployCommand extra="audio" request="transcribe" checkpoints={[
   {"key": "omnilingual_asr_ctc_300m", "label": "omniASR-CTC-300M-v2", "anchor": "run-omnilingual-asr-ctc-300m", "weights": "https://github.com/facebookresearch/omnilingual-asr",
-   "configs": [{"file": "omnilingual_asr_ctc_300m.yaml", "gpus": 1, "name": "One GPU"}]},
+   "configs": [{"file": "omnilingual_asr_ctc_300m.yaml", "gpus": 1, "name": "Default"}]},
   {"key": "omnilingual_asr_ctc_1b", "label": "omniASR-CTC-1B-v2", "anchor": "run-omnilingual-asr-ctc-1b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
-   "configs": [{"file": "omnilingual_asr_ctc_1b.yaml", "gpus": 1, "name": "One GPU"}]},
+   "configs": [{"file": "omnilingual_asr_ctc_1b.yaml", "gpus": 1, "name": "Default"}]},
   {"key": "omnilingual_asr_ctc_3b", "label": "omniASR-CTC-3B-v2", "anchor": "run-omnilingual-asr-ctc-3b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
-   "configs": [{"file": "omnilingual_asr_ctc_3b.yaml", "gpus": 1, "name": "One GPU"}]},
+   "configs": [{"file": "omnilingual_asr_ctc_3b.yaml", "gpus": 1, "name": "Default"}]},
   {"key": "omnilingual_asr_ctc_7b", "label": "omniASR-CTC-7B-v2", "anchor": "run-omnilingual-asr-ctc-7b", "weights": "https://github.com/facebookresearch/omnilingual-asr",
-   "configs": [{"file": "omnilingual_asr_ctc_7b.yaml", "gpus": 1, "name": "One GPU"}]}
+   "configs": [{"file": "omnilingual_asr_ctc_7b.yaml", "gpus": 1, "name": "Default"}]}
 ]} />
 
 ## Send a request {#request}

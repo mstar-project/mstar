@@ -21,7 +21,7 @@ The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU
 <DeployCommand extra="bagel" request="describe-image" checkpoints={[
   {"key": "muse_glimmer", "label": "Muse-Glimmer-30B", "anchor": "run-muse-glimmer", "weights": "https://huggingface.co/meta-models/Muse-Glimmer-30B",
    "configs": [
-     {"file": "muse_glimmer.yaml", "gpus": 1, "name": "One GPU", "use": "One 141 GB GPU."},
+     {"file": "muse_glimmer.yaml", "gpus": 1, "name": "Default", "use": "One 141 GB GPU."},
      {"file": "muse_glimmer_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory."}]}
 ]} />
 

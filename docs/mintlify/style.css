@@ -435,6 +435,26 @@ table td:last-child {
   gap: 6px;
 }
 
+.mstar-deploy-gpus {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mstar-deploy-gpu-row {
+  display: grid;
+  grid-template-columns: 3.75rem minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+
+.mstar-deploy-gpu-count {
+  padding-top: 5px;
+  color: rgb(148, 163, 184);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
 .mstar-deploy-use {
   margin: 4px 0 12px;
   font-size: 0.875rem;

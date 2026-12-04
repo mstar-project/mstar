@@ -22,7 +22,7 @@ A partial Hugging Face cache can contain the model weights but omit `audiovae.pt
 
 <DeployCommand extra="voxcpm2" request="synthesize" checkpoints={[
   {"key": "voxcpm2", "label": "VoxCPM2", "anchor": "run-voxcpm2", "weights": "https://huggingface.co/openbmb/VoxCPM2",
-   "configs": [{"file": "voxcpm2.yaml", "gpus": 1, "name": "One GPU", "layout": "RefEncoder and Talker on one worker, with the VAE decoder on a second CUDA stream of the same worker (side_stream: true), at most 32 requests"}]}
+   "configs": [{"file": "voxcpm2.yaml", "gpus": 1, "name": "Default", "layout": "RefEncoder and Talker on one worker, with the VAE decoder on a second CUDA stream of the same worker (side_stream: true), at most 32 requests"}]}
 ]} />
 
 ## Send a request {#request}

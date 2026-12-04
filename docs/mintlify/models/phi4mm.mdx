@@ -20,7 +20,7 @@ The default uses one GPU. The checkpoint includes vision and speech adapters, se
 
 <DeployCommand extra="all" request="describe-image" checkpoints={[
   {"key": "phi4mm", "label": "Phi-4-multimodal-instruct", "anchor": "run-phi4mm", "weights": "https://huggingface.co/microsoft/Phi-4-multimodal-instruct",
-   "configs": [{"file": "phi4mm.yaml", "gpus": 1, "name": "One GPU", "use": "The only shipped config. The LLM and both encoders run on one GPU, with a 131072-token context.", "tested": "H200, Nov 2026"}]}
+   "configs": [{"file": "phi4mm.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The LLM and both encoders run on one GPU, with a 131072-token context.", "tested": "H200, Nov 2026"}]}
 ]} />
 
 ## Send a request {#request}

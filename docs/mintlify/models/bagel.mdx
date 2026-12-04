@@ -22,7 +22,7 @@ Start with the single-GPU default. With classifier-free guidance (CFG), each den
 <DeployCommand extra="bagel" request="generate-image" checkpoints={[
   {"key": "bagel", "label": "BAGEL-7B-MoT", "anchor": "run-bagel", "weights": "https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT",
    "configs": [
-     {"file": "bagel_single_gpu.yaml", "gpus": 1, "name": "One GPU", "tested": "H200, Nov 2026"},
+     {"file": "bagel_single_gpu.yaml", "gpus": 1, "name": "Default", "tested": "H200, Nov 2026"},
      {"file": "bagel.yaml", "gpus": 2, "name": "LLM apart", "layout": "Encoders and VAE on GPU 0, LLM on GPU 1", "use": "The LLM gets a GPU of its own."},
      {"file": "bagel_pd_disaggregated.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Prefill on GPU 0, decode and image generation on GPU 1"},
      {"file": "bagel_img_disaggregated.yaml", "gpus": 3, "name": "Text and image apart", "layout": "Prefill, decode and image generation each on a GPU", "use": "Text and image traffic run apart."},
@@ -30,7 +30,7 @@ Start with the single-GPU default. With classifier-free guidance (CFG), each den
   {"key": "bagel_cfg_parallel", "label": "BAGEL-7B-MoT, CFG parallel", "anchor": "run-bagel-cfg-parallel", "weights": "https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT",
    "configs": [
      {"file": "bagel_cfg_parallel.yaml", "gpus": 3, "name": "A branch per GPU", "layout": "Main branch, text guidance and image guidance each on a GPU", "use": "Guided generation and edits, one branch per GPU."},
-     {"file": "bagel_cfg_parallel_2gpu.yaml", "gpus": 2, "name": "Two GPUs", "layout": "Main branch on GPU 0, both guidance branches on GPU 1", "use": "Text-to-image with guidance on two GPUs."},
+     {"file": "bagel_cfg_parallel_2gpu.yaml", "gpus": 2, "name": "Guidance branches together", "layout": "Main branch on GPU 0, both guidance branches on GPU 1", "use": "Text-to-image with guidance on two GPUs."},
      {"file": "bagel_xpu_cfg_tp2.yaml", "gpus": 7, "name": "Intel XPU", "layout": "CFG parallel at TP2", "use": "Intel GPUs, one request at a time."}]}
 ]} />
 

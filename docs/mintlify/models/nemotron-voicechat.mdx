@@ -23,7 +23,7 @@ The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a token
 <DeployCommand extra="all" request="recorded-turn" checkpoints={[
   {"key": "nemotron_duplex", "label": "NVIDIA-NemotronLabs-VoiceChat-11B", "anchor": "run-nemotron-duplex", "weights": "https://huggingface.co/nvidia/NVIDIA-NemotronLabs-VoiceChat-11B",
    "configs": [
-     {"file": "nemotron_duplex.yaml", "gpus": 1, "name": "One GPU", "layout": "Encoder, LLM and talker on one GPU"},
+     {"file": "nemotron_duplex.yaml", "gpus": 1, "name": "Default", "layout": "Encoder, LLM and talker on one GPU"},
      {"file": "nemotron_duplex_disagg.yaml", "gpus": 2, "name": "Pipeline parallel", "layout": "Encoder and LLM on GPU 0, talker with its codec on GPU 1", "use": "Pipeline parallelism, with the same output as the one-GPU config."}]}
 ]} />
 

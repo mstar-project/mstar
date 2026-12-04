@@ -22,7 +22,7 @@ The default runs three workers on one NVIDIA GPU with MPS. An offline cache must
 
 <DeployCommand extra="minicpm_o" request="spoken-reply" checkpoints={[
   {"key": "minicpm_o", "label": "MiniCPM-o-4_5", "anchor": "run-minicpm-o", "weights": "https://huggingface.co/openbmb/MiniCPM-o-4_5",
-   "configs": [{"file": "minicpm_o.yaml", "gpus": 1, "name": "One GPU", "layout": "Three workers with mps: true", "use": "The only shipped config. The LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode."}]}
+   "configs": [{"file": "minicpm_o.yaml", "gpus": 1, "name": "Default", "layout": "Three workers with mps: true", "use": "The only shipped config. The LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode."}]}
 ]} />
 
 The config caps `max_concurrent_requests` at 32 and gives the LLM's KV pool 512 host pages (`cpu_offload_pages`), so a full pool moves a request to the host instead of stalling.
