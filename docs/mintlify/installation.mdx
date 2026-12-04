@@ -204,7 +204,7 @@ uv pip install --no-deps -U "nvidia-cudnn-cu12>=9.21,<10"
 
 <a id="mooncake-cuda13"></a>
 <Accordion title="Mooncake can't load libcudart.so.12">
-The TCP and RDMA transports use Mooncake, and model extras install its CUDA 12 build. On CUDA 13, swap it for the CUDA 13 build, and swap it again whenever you reinstall the extra. The default transport on a single host uses shared memory and doesn't need Mooncake.
+The TCP and RDMA transports use Mooncake, and model extras install its CUDA 12 build. On CUDA 13, swap it for the CUDA 13 build, and swap it again whenever you reinstall the extra. The `SHM` transport, the default for `mstar serve`, uses shared memory and doesn't need Mooncake.
 
 ```bash
 uv pip uninstall mooncake-transfer-engine

@@ -36,10 +36,10 @@ M\* has two launchers. They start the same server but take different arguments a
 
 | Launcher | Starts from | Default transport |
 | --- | --- | --- |
-| `mstar serve` | A model key, with an optional `--config` | `SHM`, one machine |
-| [`mstar-serve`](/reference/cli#mstar-serve) | `--config` only | `RDMA`, several machines |
+| `mstar serve` | A model key, with an optional `--config` | `SHM` |
+| [`mstar-serve`](/reference/cli#mstar-serve) | `--config` only | `RDMA` |
 
-On one machine, `mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM` runs the same deployment. The [CLI reference](/reference/cli) has every option.
+`mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM` runs the same deployment as `mstar serve` without Mooncake. The [CLI reference](/reference/cli) has every option.
 
 ## What's in a config {#config-files}
 
@@ -189,18 +189,20 @@ Both launchers listen on `0.0.0.0` by default, which means anyone who can reach 
 
 The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP routes](/reference/http-api#routes) for which routes are protected.
 
-## Move tensors between machines {#tensor-transport}
+## Move tensors between workers {#tensor-transport}
 
-| Transport | When to use it | Needs |
+A deployment's workers all run on one machine, as processes the conductor starts. The transport decides how a tensor gets from the worker that made it to the worker that reads it.
+
+| Transport | How a tensor moves | Needs |
 | --- | --- | --- |
-| `SHM` | All workers on one machine. The default for `mstar serve`. | Shared memory the workers can all see. |
-| `TCP` | Workers on different machines over TCP. Choose the interface with `--tcp-transfer-device`. | The Mooncake transfer engine. |
-| `RDMA` | Workers on different machines over an RDMA fabric. The default for `mstar-serve`. | Mooncake and RDMA-capable NICs. |
+| `SHM` | Copied into shared memory under `/dev/shm`, then onto the reader's GPU. The default for `mstar serve`. | Shared memory the workers can all see. |
+| `TCP` | Read from the producer's GPU memory by the Mooncake transfer engine over TCP. Choose the interface with `--tcp-transfer-device`. | The Mooncake transfer engine. |
+| `RDMA` | Read from the producer's GPU memory by Mooncake over an RDMA network card. The default for `mstar-serve`. | Mooncake and an RDMA-capable network card. |
 
 For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`.
 
 <Warning>
-Mooncake doesn't authenticate its peers, and each worker picks its ports at startup. Firewall the worker hosts so that only the deployment's own machines can reach them. Two denial-of-service issues on the handshake port are still open in 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761). Versions before 0.3.12.post1 also let anyone who could reach the TCP data port read or write worker memory (CVE-2026-103764).
+Mooncake doesn't authenticate its peers, and each worker picks its ports at startup. Firewall the machine so that no other host can reach those ports. Two denial-of-service issues on the handshake port are still open in 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761). Versions before 0.3.12.post1 also let anyone who could reach the TCP data port read or write worker memory (CVE-2026-103764).
 </Warning>
 
 <a id="restarts-and-the-compile-cache"></a>
