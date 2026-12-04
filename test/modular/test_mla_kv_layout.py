@@ -15,6 +15,7 @@ from mstar.engine.resources import (
 )
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache
+from mstar.engine.resources.kv.format import PlainKV
 
 PAGE = 4
 
@@ -32,7 +33,7 @@ def test_config_and_storage_shape():
     assert cfg.num_kv_heads == 1 and cfg.head_dim == 12 and cfg.latent_dim == 12
     cfg.shard(4)
     assert cfg.num_kv_heads == 1 and cfg.num_qo_heads == 24  # latent replicated, q heads split
-    cache = KVCache(cfg, torch.device("cpu"), torch.float32)
+    cache = KVCache(cfg, torch.device("cpu"), PlainKV(torch.float32))
     assert cache.tensor.shape == (2, 6, PAGE, 12)
     assert cache.layer_view(1).shape == (6, PAGE, 12)
     # strided ckv / kpe views keep a contiguous last dim and explicit page/token strides
@@ -43,7 +44,7 @@ def test_config_and_storage_shape():
 
 def test_write_read_and_pointers():
     cfg = _cfg()
-    cache = KVCache(cfg, torch.device("cpu"), torch.float32)
+    cache = KVCache(cfg, torch.device("cpu"), PlainKV(torch.float32))
     latent = torch.randn(5, 12)
     pages = torch.tensor([2, 2, 2, 2, 3])
     offs = torch.tensor([0, 1, 2, 3, 0])

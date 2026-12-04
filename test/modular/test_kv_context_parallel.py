@@ -60,6 +60,7 @@ from mstar.engine.resources.convenience import AttentionCallable
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.cache import KVCache, _kv_scatter_nhd_eager
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE, KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
 from mstar.engine.resources.kv.transfer import KVReadInfo, ShmKVTransferEngine
@@ -111,7 +112,7 @@ def _placed(rank: int) -> KVCache:
         page_size=8, context_parallel=True,
     )
     joint = JointGroups(tp_group=_group(rank, P), sp_group=CommGroup.trivial(), instance=_group(rank, P))
-    return KVCache(config, CPU, torch.float32, config.place(joint, "kv"))
+    return KVCache(config, CPU, PlainKV(torch.float32), config.place(joint, "kv"))
 
 
 def _manager(rank: int, cfg: PagedKVConfig) -> KVManager:

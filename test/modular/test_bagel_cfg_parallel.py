@@ -13,6 +13,7 @@ from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.resources.kv.arena import new_page_arena
 from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import KVReqConfig, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.manager import (
     CacheStream,
     KVManager,
@@ -275,7 +276,7 @@ def _kv_cache(tensor: torch.Tensor) -> KVCache:
         head_dim=tensor.shape[5],
         max_seq_len=tensor.shape[1] * tensor.shape[3],
     )
-    cache = KVCache(config, torch.device("cpu"), tensor.dtype)
+    cache = KVCache(config, torch.device("cpu"), PlainKV(tensor.dtype))
     cache.tensor.copy_(tensor)
     return cache
 
@@ -318,7 +319,7 @@ def test_shm_kv_transfer_reads_an_mla_cache_by_token(tmp_path):
         config = PagedKVConfig(max_num_pages=4, page_size=4, num_layers=2, num_kv_heads=1,
                                head_dim=12, max_seq_len=16, num_qo_heads=2,
                                layout=KVLayout.MLA, kv_lora_rank=8, qk_rope_head_dim=4)
-        return KVCache(config, torch.device("cpu"), torch.float32)
+        return KVCache(config, torch.device("cpu"), PlainKV(torch.float32))
 
     source_cache, destination_cache = mla_cache(), mla_cache()
     source_cache.tensor.copy_(torch.arange(source_cache.tensor.numel(), dtype=torch.float32)

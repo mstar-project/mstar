@@ -39,6 +39,7 @@ from mstar.engine.resources.kv.config import (
     step_end,
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.kv.host_writes import HostWrites
 from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key
 from mstar.engine.resources.kv.plan import (
@@ -628,7 +629,7 @@ class KVManager(AttentionResource):
                     "and a read from another group would take pages outside rank 0's order. Serve "
                     "the nodes from one group or set prefix_cache_tp to false."
                 )
-        self.kv_cache = KVCache(cfg, device, dtype, placement)
+        self.kv_cache = KVCache(cfg, device, PlainKV(dtype), placement)
         self.name = name
         cp = placement
         logger.info(
@@ -1847,7 +1848,7 @@ class KVManager(AttentionResource):
         cp = self.placement
         return fingerprint(
             self.config.layout.value, self.config.tokens_per_page,
-            self.kv_cache.tensor.dtype, self._world_size,
+            self.kv_cache.format.digest, self._world_size,
             self.config.prefix_cache_salt,
             *(() if cp is None else ("context_parallel", cp.size, type(cp).__name__)),
         )
