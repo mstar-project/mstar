@@ -1318,6 +1318,9 @@ class RewindRun(VerifyRun):
         if not declared.keep or declared.forks or declared.placeholders:
             raise refusal("a verify step with keep=False, forks or placeholders, and a settle cuts only the blocks a "
                           "step keeps on the streams it adds to")
+        if declared.advance is not None or declared.position_ids is not None:
+            raise refusal("a verify step with advance or position_ids, and a settle moves each row's position back by "
+                          "what its block didn't keep, as if it advanced by its span")
         span = self.handle.array.verify_span
         for segment in segments:
             if not 1 <= segment.span <= span:
