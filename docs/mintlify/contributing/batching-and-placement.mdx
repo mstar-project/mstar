@@ -3,6 +3,8 @@ title: "Batch, capture and place"
 description: "Choose compatible rows, replay the right capture, and place the same model on several GPUs."
 ---
 
+import { CaptureFigure } from "/snippets/fig-capture.jsx";
+
 Start from a forward that matches the reference on one row, then follow the [checklist](/adding_models#checklist) for each change below. Capture and placing a node on several GPUs each add rules the same forward has to follow.
 
 ## Choose a batch {#batching}
@@ -22,6 +24,8 @@ For decode, a batch usually contains one token per row. Packed prefill rows have
 Capture inputs must exercise the same operations as a real replay. If two rows with the same count can follow different forwards, include that distinction in the capture key. For BAGEL, guided and unguided decode need separate captures. The submodule’s `cg_key_info`, its capture key, and the step’s matching capture metadata must describe the same bucket. Before the step is declared, the engine picks the bucket and the slot it replays on. A bucket can keep two slots, so the next step is planned on one while the current step replays on the other. A batch that fits no bucket runs eagerly. The [capture tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_accelerator_graph_capture.py) cover bucket matching, and the [config types](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_config.py) list every field.
 
 Leave capture and resource allocation to the engine. The engine plans the next step on its own stream, so a buffer rewritten there can race with a forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
+
+<CaptureFigure caption="A batch replays the smallest captured bucket that fits it." />
 
 ## Place nodes on ranks {#placement}
 

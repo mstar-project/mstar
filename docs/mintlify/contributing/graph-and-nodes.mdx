@@ -3,6 +3,8 @@ title: "Implement nodes and walks"
 description: "Connect a model’s intake, GPU forwards, and outputs with graph edges."
 ---
 
+import { AsyncFigure } from "/snippets/fig-async.jsx";
+
 Before loading weights, trace one example from input to output on paper. At each boundary, write down the tensor names, shapes, and which node consumes them. Those names become the graph’s edges.
 
 ## Build the walks {#graph-walks}
@@ -33,6 +35,8 @@ For a new multimodal decoder, let the shared scaffold handle prompt intake. `Dec
 | `postprocess` | On the submodule, map forward results back to named outputs. On the `Model`, encode a request’s outgoing data in the format expected by the client. |
 
 While step N runs, the worker already builds step N+1, assuming each loop continues. This is called speculation. A loop with a known cap ends on its last iteration and never speculates past it. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Speculative step](https://github.com/mstar-project/mstar/blob/main/mstar/worker/speculation.py)
+
+<AsyncFigure caption="With .item() in preparation, the GPU idles until step N+1 is prepared." />
 
 <Warning>
 Calling `.item()` on a GPU tensor in preparation, or copying it to the CPU in a forward, makes the host wait for the GPU and stalls that overlap. `check_stop` receives host copies of the outputs, so a stop decision there adds no wait.

@@ -4,6 +4,7 @@ description: "Follow a request through the frontend, conductor, workers, and eng
 ---
 
 import { RequestFlowFigure } from "/snippets/fig-request-flow.jsx";
+import { PartitionsFigure } from "/snippets/fig-partitions.jsx";
 
 A model declares a graph of nodes. A request takes one or more paths through that graph, called *walks*. A deployment config places the nodes on GPU ranks. BAGEL can answer a question about an image or generate an image from text using the same model and different walks.
 
@@ -23,6 +24,8 @@ A model declares a graph of nodes. A request takes one or more paths through tha
 ## Walks and partitions {#graph-walks}
 
 A text decoder usually runs prefill once and decode in a loop. A diffusion model knows the denoising step count at intake and can cap its loop then. A partition is a set of walks with its own walk plan, and the partitions of one request advance independently. Orpheus has two. Its LLM generates tokens while the audio decoder consumes windows of them over a streaming edge, which carries outputs to another partition as they are produced. A chunk policy decides when a window is ready. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py) · [Orpheus walk plan](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py)
+
+<PartitionsFigure caption="Orpheus’s two partitions. Only the streaming edge crosses between them." />
 
 <a id="core-design-principles"></a>
 

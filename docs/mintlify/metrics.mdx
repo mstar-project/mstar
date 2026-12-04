@@ -3,6 +3,8 @@ title: "Monitor a deployment"
 description: "Enable Prometheus metrics, find the source of latency and read the complete metric-family reference."
 ---
 
+import { StagesFigure } from "/snippets/fig-stages.jsx";
+
 Enable metrics to see whether a slowdown begins before admission, inside the workers or during delivery. The endpoint serves Prometheus text at `/metrics`. The metrics follow a request through these parts of the server:
 
 - The HTTP frontend, `mstar-server`, accepts the request or refuses it.
@@ -34,6 +36,8 @@ After `/health` reports ready, send an inference request and run `curl -fsS http
 | Where is latency accumulating? | [Preprocess, admission, engine and delivery](#request-stages). For speech, compare first-audio latency with [output volume](#output). |
 | Is a worker at capacity? | [Conductor queue](#conductor), [pending steps, KV pages and preemptions](#engine-workers). |
 | Are transfers expensive? | [Consumer-side bytes and time](#tensor-transport), broken down by edge and transport. |
+
+<StagesFigure caption="One streamed request. Dashed blocks are waits in a queue." />
 
 ## Prometheus and Grafana {#metrics-setup}
 
