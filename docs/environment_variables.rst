@@ -428,6 +428,15 @@ and its bridge (see :doc:`installation`).
        library ``onnxruntime`` loads, Silero's weights, why Smart Turn did not
        load (if it didn't), and the model's tokenizer. Not for deployments to
        set: ``launch_rust_server`` sets it from ``realtime_facts``.
+   * - ``MSTAR_CHAT_TEMPLATE``
+     - unset
+     - What the Rust frontend's GLM chat needs of the model's chat template, as
+       JSON: whether the model always reasons, the ``chat_template_kwargs`` keys
+       the template reads, and its ``reasoning_effort`` levels, which
+       ``/v1/messages`` and ``/v1/responses`` map an effort onto. Not for
+       deployments to set:
+       ``launch_rust_server`` sets it from ``chat_template_facts`` for
+       ``glm52`` and ``glm5_next``.
    * - ``MSTAR_ALLOW_REMOTE``
      - ``0``
      - Allow ``http(s)`` media URLs in requests, fetched server-side by both

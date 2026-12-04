@@ -607,11 +607,13 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   (function tools) and ``tool_choice``: ``auto`` (the default), ``none``, which leaves
   the tools out of the prompt, or ``required`` or a named function, which the prompt forces
   by opening the call, so that reply does not reason; ``parallel_tool_calls: false`` ends the
-  reply at its first call. A call to a function the request did not offer stays text.
-  ``stop`` takes up to 4 strings, matched on the answer. ``enable_thinking``,
+  reply at its first call. A call to a function the request did not offer stays text, and
+  the deprecated ``functions`` and ``function_call`` are a 400. ``stop`` takes up to 4
+  strings of up to 256 characters, matched on the answer. ``enable_thinking``,
   ``reasoning_effort`` and ``clear_thinking`` reach the template, flat in the body or under
   ``chat_template_kwargs``, which drops any other key. GLM-5.3-Flash always reasons, so
-  ``enable_thinking: false`` is a 400 there.
+  ``enable_thinking: false`` is a 400 there. See :ref:`coding-agents` for
+  ``/v1/messages`` and ``/v1/responses``.
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or
   ``max_seq_len`` with ``dsa_long_context``). GLM-5.3-Flash holds contexts to
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
