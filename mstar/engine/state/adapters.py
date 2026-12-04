@@ -1212,6 +1212,10 @@ class Rewind(OpBinding):
         if windowed:
             raise _no_layout(array, f"verify_span {verify.span} beside Window reads {windowed}, whose pool keeps KV "
                                     "groups, and `KVManager.correct_len` moves no grouped stream")
+        if len(array.nodes) > 1:
+            raise _no_layout(array, f"verify_span {verify.span} on nodes {sorted(array.nodes)}: a step publishes its "
+                                    "lengths before the next admit takes its rejected entries back, so another node "
+                                    "would read them")
 
     def resource(self, array: Array, key: str) -> str:
         return array.name

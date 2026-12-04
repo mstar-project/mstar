@@ -228,6 +228,11 @@ def test_a_rewound_pool_with_kv_groups_has_no_verify_layout():
              lambda: build_specs([_array(reads=reads)]))
 
 
+def test_a_verify_span_on_an_array_two_nodes_share_has_no_layout():
+    _refused("verify_span 4 on nodes \\['LLM', 'draft'\\]: a step publishes its lengths",
+             lambda: build_specs([_array(nodes={"LLM", "draft"})]))
+
+
 class _Unbound(Op):
     reads = ("k",)
 
