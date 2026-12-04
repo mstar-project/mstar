@@ -12,7 +12,7 @@ The server checks their ranges at intake and returns HTTP 400 for an invalid val
 | `temperature` | number `>= 0` | `0` is greedy (the most likely token, with ties going to the lower id). Values below `1e-5` are greedy too. A greedy request ignores `top_k`, `top_p` and `min_p`. |
 | `top_k` | integer `>= 0` | `0` is off, and so is any value at or above the vocabulary size. |
 | `top_p` | number in `(0, 1]` | `1` is off. `0` is refused: ask for greedy with `temperature: 0`. |
-| `min_p` | number in `[0, 1]` | `0` is off. A model whose sampler has no min-p filter refuses `min_p > 0`. |
+| `min_p` | number in `[0, 1]` | `0` is off. Most models build the min-p filter only when the checkpoint's `generation_config.json` sets a `min_p`, and refuse `min_p > 0` otherwise. |
 | `repetition_penalty` | number `> 0` | `1` is off. Counts the prompt's tokens as well as generated ones unless `penalize_prompt` is `false`. A model whose sampler has no penalty refuses any value other than `1`. |
 | `penalize_prompt` | `true` / `false` | Whether `repetition_penalty` also counts the prompt (default `true`). |
 | `do_sample` | `true` / `false` | `false` is greedy, on a model that reads it per request (Fish S2 Pro). |
