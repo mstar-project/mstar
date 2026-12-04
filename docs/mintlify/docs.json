@@ -14,10 +14,6 @@
     "dark": "/images/mstar-logo.svg"
   },
   "favicon": "/images/mstar-logo.svg",
-  "banner": {
-    "content": "These docs describe `main`. The latest release is [0.3.0](https://github.com/mstar-project/mstar/releases/tag/v0.3.0).",
-    "dismissible": false
-  },
   "navigation": {
     "groups": [
       {
