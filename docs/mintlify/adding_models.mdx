@@ -179,7 +179,7 @@ Return one capture config per inner region. With lease_before_step, replay exact
 
 ## Configure the deployment {#config-yaml}
 
-Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the model name to the first column of a table in `docs/models.rst`, which the registration test reads. Add the deployment to the [Mintlify model catalog](/models) in `docs/mintlify/models.mdx` too.
+Use the same model name in the [registry](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py), the YAML’s `model` field, and the CLI’s [DEFAULT_CONFIGS](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py). Register the class as a module path and class name for lazy loading. Register its Hugging Face checkpoint in `HF_MODELS` if needed. Add the deployment to the [model catalog](/models#matrix). The registration test reads the model key from the first column.
 
 For a first deployment, follow the [single-GPU Orpheus config](https://github.com/mstar-project/mstar/blob/main/configs/orpheus_colocated.yaml). It places both nodes on rank 0.
 

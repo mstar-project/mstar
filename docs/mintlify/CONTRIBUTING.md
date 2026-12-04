@@ -1,7 +1,6 @@
 # Mintlify documentation
 
-This directory contains the M* Mintlify site. The existing
-Sphinx source and publishing workflow remain active during migration.
+The MDX files in this directory are the canonical M* guides and SDK reference.
 
 ## Preview and validate
 
@@ -15,42 +14,48 @@ The preview opens at `http://localhost:3000`. Before submitting changes, run:
 
 ```bash
 npx --yes mint@4.2.1184 validate
-npx --yes mint@4.2.1184 broken-links
+npx --yes mint@4.2.1184 broken-links --check-anchors
 ```
 
 The pinned CLI is a documentation tool only; it is not a Python runtime dependency.
 
 ## Publishing
 
-Mintlify's GitHub App publishes this directory to https://docs.m-star.org from the
-configured branch. The Sphinx workflow publishes the existing site independently.
+Mintlify's GitHub App publishes https://docs.m-star.org from `main`.
 
-## Migration status
+## Redirects for old URLs
 
-- Installation, quickstart, architecture, serving, clients, models, speech
-  recognition, metrics, environment variables, evaluation, and model authoring
-  are converted from the corresponding `.rst` guides. The introduction and
-  `reference.mdx` provide the landing page and guide navigation.
-- The generated Python API reference continues to use Sphinx. Migrating narrative
-  pages does not replace the docstring generation pipeline. `api.mdx` links to
-  that reference; Python symbol links in the guides open their source on GitHub.
-- Both copies are maintained manually during migration. There is no automatic
-  RST-to-MDX synchronization.
+On each push to `main`, the Docs workflow publishes redirect pages to `gh-pages`,
+so links to the previous documentation site open their pages on
+https://docs.m-star.org. If the docs move, set the Actions repository variable
+`MINTLIFY_URL` to the new site and rerun the workflow on `main`. Old guide pages
+open their Mintlify pages, and old API pages open the SDK reference. Design notes
+and module source views open their files on GitHub.
 
-The `.rst` files remain the canonical sources during this transition. Update a
-guide's `.rst` and `.mdx` files in the same PR when changing overlapping content;
-this rule also appears in the [root contributor guide](../../CONTRIBUTING.md#documentation)
-and [AGENTS.md invariant 9](../../AGENTS.md#9-update-the-documentation). Check code blocks,
-tables, callouts, internal links, and section anchors in the local preview.
+The redirect manifest, `docs/old_site_paths.txt`, lists the content pages from
+`gh-pages` commit `04f999e26b1b`. The two HTML templates under `_static/`
+were build assets. Unlisted URLs reach the home page through the Pages 404.
+Run these commands from the repository root to check the inventory and
+generate a local copy.
 
-When editing a reference, compare CLI flags and defaults with the parsers in
-`mstar/cli/main.py` and `mstar/api_server/entrypoint.py`. Check environment
-variables at their read sites and HTTP routes in `rust/server/src/main.rs`.
+```bash
+git ls-tree -r --name-only 04f999e26b1b | grep '\.html$' | grep -v '^_static/' | diff - docs/old_site_paths.txt
+python3 scripts/docs/redirect_site.py /tmp/redirect-site
+```
+
+## Maintaining guides
+
+Update the relevant guide with the code change. From the repository root, run
+`python -m pip install -r scripts/ci/lint-requirements.txt`, then
+`python -m unittest discover -s test/ci` to check CLI defaults, environment variables,
+Axum routes, SDK methods, links and model recipes. The redirect tests also
+use Node.js to follow old fragment links. The CPU Core test in
+`test/modular/test_http_route_docs.py` checks the assembled FastAPI routes.
 For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against
 the shipped YAML, extras against `pyproject.toml`, and maturity against the
 README. Follow links to renamed sections in the preview.
 
-Converted headings have explicit IDs, such as `## Metrics {#serving-metrics}`.
+Use an explicit ID for a heading that other pages link to, as in `## Model matrix {#matrix}`.
 Keep an ID stable when editing a heading so incoming section links continue to
-work. For links within Mintlify, use `/page` or `/page#section-id`.
-
+work. Link to other pages by their site path, such as `/models/glm#options` or
+`/installation`.

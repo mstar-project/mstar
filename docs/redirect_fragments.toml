@@ -1,0 +1,101 @@
+# Published guide fragment IDs that differ from their destinations.
+# An empty destination goes to the top of the page. Other fragments pass through.
+
+["adding_models"]
+adding-a-new-model = ""
+id1 = "layouts"
+id2 = "step-2a-declare-your-state"
+id3 = "cross-attention-encoder-decoder-models"
+id4 = "cacheless-attention-encoder-towers"
+id5 = "step-4a-declare-the-step"
+id6 = "reaching-your-state"
+id7 = "guidance-cfg-parallelism"
+id8 = "expert-parallelism-moe"
+step-5-continuous-batching-and-cuda-graphs = "step-5"
+step-6-write-a-config-yaml = "config-yaml"
+tensor-parallelism-sharding = "tensor-parallelism"
+
+["architecture"]
+architecture = ""
+
+["asr"]
+speech-recognition-whisper-and-qwen3-asr = ""
+
+["clients"]
+id1 = "generation-parameters"
+id2 = "native-generate"
+using-a-server = ""
+websocket-generate-ws = "websocket-generatews"
+
+["design/admission_and_preemption"]
+arrival-numbers = "31-arrival-numbers"
+checks = "7-checks"
+choosing-the-victims = "32-choosing-the-victims"
+classes = "1-classes"
+earmarks = "33-earmarks"
+next-steps-out-of-scope-here = "9-next-steps-out-of-scope-here"
+preemption = "3-preemption"
+reservations = "2-reservations"
+return-and-rebuild = "5-return-and-rebuild"
+states = "51-states"
+the-drop = "4-the-drop"
+the-rebuild-row = "53-the-rebuild-row"
+the-return-check = "52-the-return-check"
+tokens-after-a-rebuild = "54-tokens-after-a-rebuild"
+tp-followers = "6-tp-followers"
+trade-offs = "8-trade-offs"
+why-every-request-finishes = "55-why-every-request-finishes"
+
+["design/episode_state"]
+cleanup = "7-cleanup"
+concurrent-requests = "8-concurrent-requests"
+episode-identity = "3-episode-identity"
+memory-limits = "6-memory-limits"
+migration-and-compatibility = "10-migration-and-compatibility"
+open-questions = "11-open-questions"
+praxis-1-and-other-users = "9-praxis-1-and-other-users"
+reset = "4-reset"
+the-contract = "2-the-contract"
+what-happens-today = "0-what-happens-today"
+what-is-retained-and-where = "5-what-is-retained-and-where"
+what-the-reference-keeps-per-episode = "1-what-the-reference-keeps-per-episode"
+
+["environment_variables"]
+environment-variables = ""
+
+["evaluation"]
+evaluation-and-benchmarks = ""
+full-duplex-bench-v1-5 = "full-duplex-bench"
+id1 = "full-duplex-bench"
+
+["index"]
+m-documentation = ""
+
+["installation"]
+amd-gpus-rocm-amd-flashinfer = "rocm-flashinfer"
+installation = ""
+libcudart-so-12-cannot-open-shared-object-file = "mooncake-cuda13"
+
+["metrics"]
+histogram-buckets = "metrics-buckets"
+id1 = ""
+metrics-reference = ""
+prometheus-and-grafana = "metrics-setup"
+
+["models"]
+id2 = "wan2-2-wan22"
+id3 = "matrix"
+id4 = "cosmos3-streaming-rollout-windowed-video"
+supported-models = ""
+
+["quickstart"]
+quickstart = ""
+
+["serving"]
+host-idle-states = "host-idle"
+id1 = "mstar-serve-1"
+id2 = "api-key"
+id3 = "tensor-transport"
+id4 = "request-profiling"
+metrics = "serving-metrics"
+serving = ""

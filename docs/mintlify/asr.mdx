@@ -61,7 +61,7 @@ An utterance can contain up to 300 seconds. With client turn detection, commit o
 
 The upload route normally windows Qwen3-ASR at 30 seconds. Omnilingual consumes up to 20 seconds whole and splits longer uploads into windows up to 16 seconds. Other adapters use their model clip limit. Set `window_seconds` on an upload to choose a window from 5 seconds up to the model limit. Large windows on Qwen3-ASR increase per-request KV usage.
 
-The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. Use the file benchmark below to compare changes on your host.
+The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. On one H200 with the host CPU governor set to `schedutil`, serial execution raised Whisper Turbo throughput by 59% at concurrency 4 and 67% at concurrency 16. Qwen3-ASR gained 77% and 63% in the same runs. The client sent 30-second windows without CPU pinning. With the CPU clock held fixed, the three threading modes were within 2% at those concurrencies. Use the file benchmark below to compare changes on your host.
 
 ## Check accuracy and latency {#benchmarks-and-parity}
 
