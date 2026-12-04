@@ -433,6 +433,21 @@ def test_a_ring_step_adds_one_frame_per_row(segments, declared, message):
         handle.begin_step(step)
 
 
+@pytest.mark.parametrize("rows", [("b", "a"), ("b",)], ids=["reordered", "subset"])
+def test_a_ring_step_lists_the_step_s_rows_in_their_order(rows):
+    """The ring stages a session and counts a frame for each of the step's rows, in their order. An array's own
+    segments in another order would write each row's frame into the other's session, and a subset would count a frame
+    no add wrote."""
+    handle, _, _ = _ring()
+    step = SubmoduleStep(segments=[Segment(rid, "main", TPF) for rid in "ab"], state={"kv": ArrayStep(
+        segments=tuple(Segment(rid, "main", TPF) for rid in rows),
+    )})
+    step.set_ctx(StepContext(request_ids=["a", "b"], graph_walk="rollout", slot=0, capture=False))
+    with pytest.raises(ValueError, match=r"Array 'kv': no layout yet: a step lists rows \[.*\] on a ring, whose plan "
+                                         r"and commit take the step's rows \['a', 'b'\], in their order"):
+        handle.begin_step(step)
+
+
 def test_a_ring_answers_position_and_refuses_ids_and_rope():
     handle, ring, _ = _ring()
     step = _ring_step(handle, ring)

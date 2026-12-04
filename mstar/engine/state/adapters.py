@@ -1575,6 +1575,10 @@ class RingHandle(ArrayHandle):
         if other is not None:
             raise self._no_layout(f"row {other.request_id} adds {other.span} entries, and a ring step adds one frame "
                                   f"of {tokens} per row")
+        rows = [segment.request_id for segment in segments]
+        if rows != list(ctx.request_ids):
+            raise self._no_layout(f"a step lists rows {rows} on a ring, whose plan and commit take the step's rows "
+                                  f"{list(ctx.request_ids)}, in their order")
         if declared.forks:
             raise self._no_layout("a step forks a ring, whose sessions hold one request each")
         if not declared.keep:
