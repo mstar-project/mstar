@@ -15,7 +15,7 @@ from test_kv_layout_intake import LAYOUT, _conduct, _Model, _preprocess
 
 from mstar.conductor.conductor import Conductor
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, PagedKVConfig
-from mstar.engine.state import Array, Bidirectional, KVEntry, Read
+from mstar.engine.state import Array, Attend, Bidirectional, KVEntry, Read
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.graph.base import GraphNode, Loop
 from mstar.model.base import KVLabel, LabelLayout, Span
@@ -98,11 +98,12 @@ def test_a_request_laid_out_wrong_fails_with_a_500(tmp_path, monkeypatch, caplog
 
 
 class _Windowed(_Model):
-    """Reads ``kv`` through a kept window, which only a request's layout sizes."""
+    """Reads ``kv`` through a kept window cut on its pages, which only a request's layout sizes."""
 
     def declare_state(self):
+        window = Bidirectional(kept_window=True, whole_pages=True)
         return [Array("kv", nodes={"llm"}, layers={0}, entry=KVEntry(heads=1, head_dim=8), max_len=4096,
-                      labels={"main", "uncond"}, reads={"attn": Read(mask=Bidirectional(kept_window=True))})]
+                      labels={"main", "uncond"}, reads={"attn": Read(mask=window, op=Attend(q_heads=1))})]
 
     def get_node_resources(self):
         return []

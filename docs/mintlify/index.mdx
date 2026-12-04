@@ -1,48 +1,32 @@
 ---
 title: "M* documentation"
-description: "Serve any-to-any multimodal models with one disaggregated inference engine."
+description: "Serve a multimodal model, connect an application, or bring a new model to M*."
 ---
 
-**M\*** ("M-star") serves models built from structurally distinct components:
-vision encoders, transformer backbones, diffusion and flow heads, audio codecs,
-action generators, and world-model predictors. Their execution paths change with
-the input and the task.
-
-The core abstraction is the **graph walk**. Each model declares its computation as
-a dataflow graph of components, and each request is a walk over that graph. Logical
-graph structure is independent of physical placement: the same model runs on one
-GPU or across multiple GPUs by changing a YAML configuration.
-
-One runtime serves unified multimodal models, omni models, speech language models,
-vision-language-action policies, and world models through a **Python SDK**, an
-**OpenAI-compatible API**, and a native streaming endpoint.
+M\* serves models that work with text, images, sound, video, and robot actions. You choose a model and a GPU layout when you start the server. Applications send requests over HTTP or through the Python SDK.
 
 <CardGroup cols={2}>
-  <Card title="Install M*" icon="download" href="/installation">
-    Set up your environment and install the model dependencies.
-  </Card>
-  <Card title="Run your first request" icon="bolt" href="/quickstart">
-    Start a server and generate text, images, or speech.
-  </Card>
-  <Card title="Explore the architecture" icon="diagram-project" href="/architecture">
-    Follow a request through the API server, conductor, workers, and engine.
-  </Card>
-  <Card title="Guides and reference" icon="book-open" href="/reference">
-    Find model support, serving configuration, client APIs, and contributor guides.
-  </Card>
+  <Card title="Run your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and get a text reply.</Card>
+  <Card title="Find a model" icon="table" href="/models">Look up what a model accepts, what it returns, and the GPUs its default config uses.</Card>
+  <Card title="Connect an application" icon="plug" href="/clients">Choose a client and send or stream the output you need.</Card>
+  <Card title="Port a model" icon="code" href="/adding_models">Trace one request through a new model and check its first output.</Card>
 </CardGroup>
 
-## From request to result
+## Use a running server {#use-a-running-server}
 
-```mermaid
-flowchart LR
-    Client[HTTP / SDK] --> API[API server]
-    API --> Conductor[Conductor]
-    Conductor --> Workers[GPU workers]
-    Workers --> Results[Streamed results]
-    Results --> Client
+With BAGEL running on port 8000, one SDK call returns the complete text reply.
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://127.0.0.1:8000")
+print(client.chat("Name one planet.").text)
 ```
 
-The conductor coordinates graph walks across workers. Each worker runs ready
-components through an engine that handles batching, resource management, and
-accelerator graph capture. Learn more in the [architecture guide](/architecture).
+The same server can [generate an image](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). To start it, follow the [quickstart](/quickstart).
+
+## When to use M\* {#from-request-to-result}
+
+Use M\* when a model is more than one network, such as an encoder, a language model and an audio, image or action decoder. M\* places each component on its own GPUs, batches each one separately and streams results between them, so a speech model can return audio before it finishes the sentence. For text-only LLM serving, vLLM and SGLang cover more models and API features. [Follow a request through the runtime](/architecture).
+
+Already running a server? [Change its placement](/serving), [investigate slow startup](/cold-start), or [inspect its metrics](/metrics).

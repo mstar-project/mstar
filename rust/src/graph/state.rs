@@ -311,8 +311,9 @@ impl RequestState {
     /// Python's `GraphNode.ingest_input` + the registry chain's
     /// `register_ingested_input`. Returns where the input went, `Some(false)`
     /// for the current iteration and `Some(true)` for the next, or `None` when
-    /// the edge is rejected (both slots already hold this input), i.e. "try
-    /// the next destination".
+    /// the edge is rejected, i.e. "try the next destination": both slots
+    /// already hold this input, or the node ran this iteration and the input
+    /// can't wait in the next slot, as a stream chunk can't.
     /// A SLICE, not an owned vec: the caller offers the same tensors to each
     /// live worker graph in turn and only one claims them, so taking ownership
     /// meant an allocation per attempt -- and then another, because the slot
@@ -378,8 +379,9 @@ impl RequestState {
         t
     }
 
-    /// Whether a slot is already filled, for inferring which slot an ingest
-    /// will land in before making it.
+    /// Whether a slot is filled. Only the tests ask: `ingest` reports the slot
+    /// an input went to.
+    #[cfg(test)]
     pub fn has_input(&self, node: NodeId, slot: u8, next_iter: bool) -> bool {
         let st = &self.nodes[node as usize];
         if next_iter { st.next.has(slot) } else { st.cur.has(slot) }

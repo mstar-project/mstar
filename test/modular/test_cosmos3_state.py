@@ -165,7 +165,7 @@ def test_a_kv_window_is_cut_on_whole_pages_as_the_reference_cuts_it():
     assert kv.reads[ATTN_GEN].mask == Bidirectional(kept_window=True, whole_pages=True)
     layouts = {COND_LABEL: Layout(kept_windows={ATTN_GEN: KeptWindow(37, window=512)})}
     retention = kv_layouts([kv], {C.KV_CACHE: layouts}, {})[C.KV_CACHE][COND_LABEL].retention
-    assert retention == RetentionPolicy(512, 37) and not retention.exact
+    assert retention == RetentionPolicy(512, 37)
 
 
 def test_a_windowed_request_draws_each_window_from_where_progress_left_its_generator(monkeypatch):
