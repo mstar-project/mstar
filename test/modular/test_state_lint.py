@@ -94,7 +94,7 @@ ALLOWED_IN: dict[tuple[str, str, str], str] = {
     )
 }
 # Exceptions each scoped to one function and one attribute, by file, the function's qualified name in that file, and
-# the attribute: a graph break (`disable`), a forbidden read the function may keep, or `def` for a hook it may define.
+# the attribute: a graph break (`disable`) or a forbidden read the function may keep.
 ALLOWED_IN_FUNCTION = {
     ("mstar/model/qwen3_omni/components/code2wav.py", "Qwen3OmniMoeCode2WavTransformerModel.forward", "disable"):
         "the vocoder's transformer, which keeps no state",
@@ -202,10 +202,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
         elif isinstance(node, ast.FunctionDef) and node.name in RESOURCE_BINDS:
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
         elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
-            if (path, function, "def") in ALLOWED_IN_FUNCTION:
-                used.add((path, function, "def"))
-            else:
-                found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
+            found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -418,19 +415,6 @@ def test_the_lint_lets_a_ported_file_declare_lora_roots():
     source = "from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot"
     modules = "mstar.model.components.lora.modules"
     assert _violations(source) == ([], {(modules, "PER_SEGMENT"), (modules, "LoraRoot")})
-
-
-def test_a_hooks_entry_covers_only_its_own_classs_hook(monkeypatch):
-    path = "mstar/model/m/m_model.py"
-    monkeypatch.setitem(ALLOWED_IN_FUNCTION, (path, "M.get_node_resources", "def"), "a hook one class may define")
-    source = (
-        "class M:\n    def get_node_resources(self): return []\n"
-        "class Other:\n    def get_node_resources(self): return []\n"
-    )
-    found, used = _violations(source, path)
-    assert used == {(path, "M.get_node_resources", "def")}
-    expected = ["def get_node_resources at line 4, which writes resource specs by hand"]
-    assert found == expected, "the entry covers another class's get_node_resources"
 
 
 def test_no_model_builds_a_lora_spec_by_hand():
