@@ -13,7 +13,7 @@ Most legacy specs have a counterpart in the [state contract](/contributing/state
 
 | Existing resource | Semantics to preserve |
 | --- | --- |
-| [DSASpec](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/dsa/config.py) and MLA | Sparse attention uses an MLA cache and an indexer that selects the keys for each query. A dense causal read would change the computation. |
+| [DSASpec](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/dsa/config.py) and MLA | Sparse attention uses an MLA cache and an indexer that selects the keys for each query. A dense causal read would change the computation. On the state contract, a latent array's `Selected(of=)` read and its `TopK` key array declare it ([DSA](/contributing/state-contract#attention)). |
 | [KDA](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/linear_attn/kda.py) | Kimi delta attention keeps recurrent state and uses a model-specific update. Verify the state after several steps, including a batched step. |
 | [Ring KV](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/ring/manager.py) | A fixed frame ring has capacity per session and layer. FlexAttention reads its ordered frame layout. |
 | [Rolling KV](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/rolling/config.py) | Keeps a request’s sink and most recent window contiguous in a shared startup pool. The model supplies the attention. A bounded ring can keep equivalent positions with a different physical layout and its own read. |

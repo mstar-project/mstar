@@ -90,6 +90,19 @@ def KVEntry(*, heads: int, head_dim: int, dtype: torch.dtype | None = None) -> E
     return Entry({"k": t, "v": t})
 
 
+def LatentEntry(*, rank: int, rope_dim: int, dtype: torch.dtype | None = None) -> Entry:
+    """One token's MLA latent: ``ckv`` of ``rank`` entries and, with ``rope_dim`` above 0, the decoupled RoPE key
+    ``kpe``, both in ``dtype``. Every query head reads both, so neither is sharded."""
+    if not _is_positive(rank):
+        raise ValueError(f"LatentEntry.rank must be a positive int, got {rank!r}")
+    if not (type(rope_dim) is int and rope_dim >= 0):
+        raise ValueError(f"LatentEntry.rope_dim must be an int >= 0, got {rope_dim!r}")
+    tensors = {"ckv": TensorType((rank,), dtype=dtype)}
+    if rope_dim:
+        tensors["kpe"] = TensorType((rope_dim,), dtype=dtype)
+    return Entry(tensors)
+
+
 class Mask:
     """Which entries a read at log position q sees. An entry's index is its log position."""
 
@@ -198,6 +211,22 @@ class BlockCausal(Mask):
             raise ValueError(f"BlockCausal.size must be a positive int, got {self.size!r}")
 
 
+@dataclass(frozen=True)
+class Selected(Mask):
+    """Sees the positions ``selected`` names for q's row that are at most q. ``selected`` is (tokens, n) int32, -1 where
+    a row names fewer than n, and no position twice in a row. With ``selected`` None it sees what `Causal` sees. ``of``
+    names the array whose `TopK` read picks the positions, which holds an entry at each of this array's positions."""
+
+    uses_query_position = True
+    sees_step_whole = False
+
+    of: str
+
+    def __post_init__(self):
+        if not (isinstance(self.of, str) and self.of):
+            raise ValueError(f"Selected.of must be a non-empty str, got {self.of!r}")
+
+
 class Op:
     """A kernel the engine plans before the step and runs on an array's entries.
 
@@ -258,6 +287,56 @@ class GatedDeltaNet(Op):
     def check(self, where: str, entry: Entry) -> None:
         if len(entry.tensors["state"].shape) != 3:
             raise ValueError(f"{where}: GatedDeltaNet needs entry field state of shape (h_v, d_k, d_v)")
+
+
+@dataclass(frozen=True)
+class LatentAttend(Op):
+    """Absorbed multi-head latent attention. Head h scores a reached entry by ``q[h] . ckv`` plus ``q_pe[h] . kpe``,
+    times ``scale``, and returns the softmax-weighted sum of ``ckv``, (tokens, q_heads, rank). It reads ``kpe`` where
+    the entry has it. The caller folds the key up-projection into ``q`` and applies the value up-projection to the
+    result."""
+
+    # the field every latent entry holds
+    reads = ("ckv",)
+    q_heads: int
+    _: KW_ONLY
+    scale: float    # the original query-key head dim's, which the absorbed width doesn't give
+
+    def check(self, where: str, entry: Entry) -> None:
+        if not _is_positive(self.q_heads):
+            raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
+        if not (isinstance(self.scale, float) and self.scale > 0):
+            raise ValueError(f"{where}.scale must be a positive float, got {self.scale!r}")
+        ckv, kpe = entry.tensors["ckv"], entry.tensors.get("kpe")
+        for name, tensor in (("ckv", ckv), ("kpe", kpe)):
+            if tensor is not None and (len(tensor.shape) != 1 or tensor.shard is not None):
+                raise ValueError(f"{where}: LatentAttend needs entry field {name} 1-D and unsharded, since every query "
+                                 f"head reads it, and it is {tensor.shape} with shard {tensor.shard}")
+        if kpe is not None and kpe.dtype != ckv.dtype:
+            raise ValueError(f"{where}: LatentAttend needs ckv and kpe of one dtype, and they are {ckv.dtype} and "
+                             f"{kpe.dtype}")
+
+
+@dataclass(frozen=True)
+class TopK(Op):
+    """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
+    k)``, in fp32, and returns the positions of its ``count`` best, (tokens, count) int32, best first, ties to the
+    earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
+    Another score is another op."""
+
+    reads = ("k",)
+    count: int
+    _: KW_ONLY
+    heads: int
+
+    def check(self, where: str, entry: Entry) -> None:
+        for name in ("count", "heads"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        k = entry.tensors["k"]
+        if len(k.shape) != 1 or k.shard is not None:
+            raise ValueError(f"{where}: TopK needs entry field k 1-D and unsharded, since every head scores it, and it "
+                             f"is {k.shape} with shard {k.shard}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -346,7 +425,7 @@ class Rope:
 class Positions:
     """Each row's position on the array, which the model rotates or embeds its next tokens at. It reads no entries,
     and it lives on the host and moves when a step is planned: by the row's span, by ``ArrayStep.advance`` or by
-    ``ArrayStep.position_ids``. It forks and takes prefix hits with its array."""
+    ``ArrayStep.position_ids``, and back by a verify step's settle. It forks and takes prefix hits with its array."""
 
     rope: Rope | None = None    # None: a counter only
 
@@ -382,6 +461,7 @@ class Array:
     positions: Positions | None = None
     start_lengths: range | None = None                 # with max_len None: the lengths a row's start may have
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
+    verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
 
     def __post_init__(self):
@@ -403,6 +483,10 @@ class Array:
             raise ValueError(f"{where}.labels must be non-empty")
         if not (self.max_len is None or type(self.max_len) is int and self.max_len >= 0):
             raise ValueError(f"{where}.max_len must be None or an int >= 0, got {self.max_len!r}")
+        if not _is_positive(self.verify_span):
+            raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
+        if self.verify_span > 1 and self.max_len == 0:
+            raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
         self._check_entry()
         self._check_starts()
         for key, read in self.reads.items():
@@ -642,6 +726,7 @@ class ArrayStep:
     position_ids: torch.Tensor | None = None       # explicit ids, (tokens,) in segment order
     host: Mapping[tuple[int, str, int], Mapping[str, object]] = EMPTY    # (row, label, layer) -> fields, at commit
     starts: Mapping[int, int] = EMPTY              # row -> the index of the start it begins from
+    verify: bool = False                           # each row's adds are a verify block, which `settle` cuts
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -688,8 +773,8 @@ class Layout:
 
 
 @dataclass(frozen=True, kw_only=True)
-class PagedNHD:
-    """A storage format a state op can address: pages of (tokens, heads, head_dim)."""
+class PagedFormat:
+    """A storage format a state op can address, by the dtypes and devices its kernel takes."""
 
     dtypes: frozenset[torch.dtype] | None = None    # None: any
     devices: frozenset[str] | None = None           # None: any
@@ -699,6 +784,21 @@ class PagedNHD:
             if getattr(self, name) is not None:
                 object.__setattr__(self, name, frozenset(getattr(self, name)))
 
+    def matches(self, dtype: torch.dtype, device: str) -> bool:
+        """Whether the kernel takes pages of ``dtype`` on a device of type ``device``."""
+        return (self.dtypes is None or dtype in self.dtypes) and (self.devices is None or device in self.devices)
+
+
+class PagedNHD(PagedFormat):
+    """Pages of (tokens, heads, head_dim)."""
+
+
+@dataclass(frozen=True, kw_only=True)
+class PagedLatent(PagedFormat):
+    """Pages of MLA latents, (tokens, rank + rope_dim)."""
+
+    rope_table: bool = False    # the kernel rotates with the table of the array's `Rope`, which must declare one
+
 
 class PagedNHDTarget(NamedTuple):
     """Where a state op writes this step's entries on one layer of a `PagedNHD` array."""
@@ -707,6 +807,16 @@ class PagedNHDTarget(NamedTuple):
     page_of_token: torch.Tensor
     slot_of_token: torch.Tensor
     count: int    # tokens to write
+
+
+class PagedLatentTarget(NamedTuple):
+    """Where a state op writes this step's entries on one layer of a `PagedLatent` array."""
+
+    cache: torch.Tensor                 # the layer's pages, (pages, page_size, rank + rope_dim)
+    page_of_token: torch.Tensor
+    slot_of_token: torch.Tensor
+    count: int                          # tokens to write
+    rope_table: torch.Tensor | None     # the positions' cos and sin rows, where the array's `Rope` has a table
 
 
 @dataclass(frozen=True)

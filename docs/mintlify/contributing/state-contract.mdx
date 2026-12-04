@@ -34,6 +34,8 @@ Array(
 
 An `ArrayStep` can override segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or supply explicit positions. Set `eager_add` when the context must be inserted before graph replay. Set `fixed_layout` only if all replays truly match the captured segment layout. A `SampleStep` can specify which rows’ samples are retained. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give all fields and their defaults. The [public import surface](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) lists the available model-side operations.
 
+A verify step, `ArrayStep(verify=True)`, makes each row's adds a verify block of 1 to the array's `verify_span` entries (1 by default), on one label, kept, with no forks or placeholders. The forward calls `settle(handle, kept)` once, and row r keeps the first `kept[r]` entries of its block, the rest being as if never added. A verify step that ends without a `settle` raises. The pool and the position counter apply the counts at their next admit, or sooner where an offload, a drop or `position()` needs them. GLM-5.2's MTP drafting verifies this way: with `k` draft tokens its latent array's `verify_span` is `k + 1`, and a `Value` carries the next verify step's input token and the draft's seed, so the decode loop carries only the count.
+
 ## Size and bind resources {#resources}
 
 Use the declaration name under the deployment’s `resources:` block. An array’s pool and its attention read have separate keys. For example, Orpheus’s `kv_cache` sets page capacity while its `attn` selects attention options. A misspelled name or incompatible setting fails at load. Keep the checkpoint’s head geometry in the model. Put the number of pages, host offload capacity, and deployment backend in YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
@@ -46,12 +48,13 @@ Use the declaration name under the deployment’s `resources:` block. An array�
 | its `Attend` read (`Causal`, `Window` or `Bidirectional`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype` |
 | its `Attend` read with `queries=` | `CrossAttentionSpec` over the pool | the read's key | `backend` (`auto`, `flashinfer`), `flashinfer_backend`, `decode_tensor_cores`, `dtype` |
 | its `Positions` | `PositionSpec` | `rope`, or `<x>_pos` for an array named `<x>_kv` | none |
+| `Array` of one unsharded `k` with a `TopK` read that a latent array's `Selected(of=)` mask names | `DSASpec` over the latent array's pool | the key array's name | none |
 | `Array` with `max_len=0` and a `Block` read | `RaggedAttentionSpec`, or `RaggedCrossAttentionSpec` with `queries=`; reads of one kind, nodes and config share the first one's | the read's key | `backend` (`auto`, `flashinfer`, `dense`, `cudnn`, or `sdpa`, which builds no resource), `flashinfer_backend`, `max_segments_per_request`, `max_segments_per_step`, `max_tokens_per_request`, `dtype` |
 | `Array` with `max_len=0` and a `BlockCausal` read | `RaggedBlockCausalAttentionSpec` of the mask's block size | the read's key | as a `Block` read's |
 | `Array` with `max_len=None` and one `Window` or kept-window read | `BoundedKVSpec`: one slot per request | the array's name | `max_slots` |
 | `Array` whose reads are all `FrameWindow` reads | `KVSpec` with a `RingKVConfig`: a ring of frames per session, read through flex attention | the array's name | `num_sessions`, `dtype` |
 | `Array` with one `Bidirectional(kept_window=True)` read | `RollingKVSpec`: the rolling store, one region per request | the array's name | `pool_tokens` |
-| `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`), `prefix_slots` |
+| `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `max_slots_of` (a paged array whose pages size this pool, a slot per label for each request they could hold, unless the block sets `max_slots`), `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`), `prefix_slots` |
 | `Value` with `largest=` (a sized Value) | `SizedValueSpec`: each request's fields at its own sizes, admitted by their bytes | the Value's name | `max_bytes` |
 | its `GatedDeltaNet` or `Mamba2` update | `LinearAttnSpec` over the Value's pool | the update's key | `backend` (`flashinfer`, the default and the only backend GDN and Mamba-2 run) |
 | its `CausalConv` update | runs inside the Value's linear attention | the linear attention's | none |
@@ -89,6 +92,15 @@ Two masks keep part of a long stream:
 
 A read with `op=None` takes no queries and returns the entries it reaches as `Reached`, which the model attends itself. It needs a kept window, as LingBot-World's `reference_numerics` reads one for its FlashAttention-2.
 
+An MLA checkpoint declares a `LatentEntry(rank=, rope_dim=)`: the latent `ckv` of `rank` and, with `rope_dim` above 0, the decoupled RoPE key `kpe`, neither sharded, since every query head reads both. Its `LatentAttend(q_heads=, scale=)` read runs absorbed MLA. The model folds the key up-projection into `q`, passes each head's RoPE part as `q_pe`, and applies the value up-projection to what the read returns. `scale` is the original query-key head dim's, which the absorbed width doesn't give. A latent array's state op takes `PagedLatent` and writes at a `PagedLatentTarget`: the layer's pages of `rank + rope_dim` and, with `rope_table=True`, the cos and sin rows of the step's positions. The handle takes that format only where the array's `Rope` declares a `table_dtype` and interleaves, and the reference runs otherwise. GLM-5.2's [`mla_prep_attend`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/mla.py) normalizes, rotates and writes its latents in one launch this way.
+
+DeepSeek sparse attention (DSA) takes two arrays:
+
+- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and returns each query's `count` best positions. `selects(handle)` says whether some row reaches more than `count` picks.
+- `Selected(of=)` on the latent read sees only the positions passed as `selected`, which the `TopK` read of array `of` picked, and with `selected=None` what `Causal()` sees. The two arrays hold an entry at the same positions, so analysis refuses them with different `verify_span`.
+
+The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`. Its keys sit in per-request buffers outside the paged pool and the selection runs per request on the host, so it can't capture: GLM-5.2 offers no graph config under `dsa_long_context`, and the runner drops any config whose step reaches it. A prompt must fit in `count`, and past it a request decodes one row per step; once one row of a batch passes `count`, every row of it attends its pick. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
+
 AMD ROCm support is in progress. The AMD rows describe backend selection on that development path.
 
 | Paged attention workload | Default implementation |
@@ -124,7 +136,7 @@ MiniCPM-o's token2wav declares its two conformer caches and its DiT's cache this
 
 ### Positions {#positions}
 
-`Positions()` supplies a counter for learned embeddings. Add `Rope(...)` only when the resource rotates the layer’s queries and keys. On AMD this avoids building tables for a node that never uses them. Set partial rotary dimensions, interleaving, and scaling to match the checkpoint. With `LongRoPE`, choose the short or long table using the length its reference implementation uses. That choice must also be reflected in the prefix identity.
+`Positions()` supplies a counter for learned embeddings. Add `Rope(...)` only when the resource rotates the layer’s queries and keys; `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD this avoids building tables for a node that never uses them. Set partial rotary dimensions, interleaving, and scaling to match the checkpoint. With `LongRoPE`, choose the short or long table using the length its reference implementation uses. That choice must also be reflected in the prefix identity.
 
 ### Samplers {#sampler}
 
