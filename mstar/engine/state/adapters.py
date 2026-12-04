@@ -350,7 +350,7 @@ def _shard_spec(
         }
     return SeqShardSpec(
         shard.name, shard.nodes, labels=tuple(sorted(shard.labels)), axis=shard_axis(shard, arrays), walks=walks,
-        exchange=shard.exchange,
+        exchange=shard.exchange, exchanges=not shard.independent,
     )
 
 

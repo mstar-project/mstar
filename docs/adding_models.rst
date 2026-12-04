@@ -845,7 +845,7 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   sampler makes, by ``sample`` or ``drew``. Each is a fresh draw that advances each kept row's
   sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
   above one draw.
-- ``SeqShard(name, nodes=, labels=, walks=, exchange=)``: the node's steps may split over its
+- ``SeqShard(name, nodes=, labels=, walks=, exchange=, independent=)``: the node's steps may split over its
   SP ranks. It extends the state contract of #1232 to sequence parallelism, and the engine
   builds a ``SeqShardSpec`` from it under ``name`` (see **Sequence and context parallelism**
   under `Tuning resources per deployment`_). Per step the engine decides whether the tokens of
@@ -863,9 +863,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   Wan2.2 and MiniMax-H3) and an axis other than the shard's (``dim=``); the reads and updates of the
   node's arrays exchange what a split step needs by themselves. Loading checks ``walks`` against the model's
   walks and the shard's nodes, and refuses a label no array on those nodes opens, and a shard
-  of more than one label, since its handle brackets one. A node with no arrays can't declare a
-  ``SeqShard``, since its label has none to match: it declares a ``SeqShardSpec`` directly, as
-  MiniMax-H3's video decoder does.
+  of more than one label, since its handle brackets one. ``independent=True`` declares that no
+  op on the nodes mixes the label's units, as MiniMax-H3's video decoder's clips, so no array
+  there opens it. The shard splits the segments the node's steps declare, each request's units
+  as one row, exchanges none of them, and may give a rank none. Its ``exchange`` is ``auto`` or
+  ``none``.
 
 Qwen3.5's declaration shows both kinds of state, its sequence shard and its ViT:
 
@@ -967,10 +969,8 @@ declared names. A model that hasn't moved to declarations still writes them by h
 ``[]`` by default. A new model package declares its state through the contract and is listed
 in ``PORTED`` in ``test/modular/test_state_lint.py``, which fails a package that is on
 neither ``PORTED`` nor its frozen ``UNPORTED`` list. ``get_node_resources`` remains for the
-packages on ``UNPORTED``. A ported file defines it only for a spec the contract can't
-declare, such as the sequence shard on MiniMax-H3's video decoder, a node with no arrays, and
-the lint lists that function with its reason. When the contract can't declare a model's state
-yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
+packages on ``UNPORTED``, and the lint refuses it in a ported file. When the contract can't
+declare a model's state yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
 has these common members:
 
 - ``resource_key`` is the name of this resource. Three places use this name, and all three
@@ -3409,12 +3409,12 @@ Splitting is declared in four places:
   copied and only a bigger, eager step splits (``min_tokens`` only raises it). Declare
   the spec over every node of the attention resources that depend on it: a resource spanning
   nodes the shard doesn't cover is refused, as is a KV pool whose attentions depend on two specs.
-  ``exchanges=False`` declares that no op on the node mixes the label's units, so nothing
-  exchanges them: the node needs no attention, and a rank may get none of them (fewer units
-  than ranks still splits). MiniMax-H3's video decoder splits each
-  request's clips this way, reading ``shard.split_range(label)`` for its range and gathering the
-  decoded clips with ``shard.gather`` (``mstar/model/minimax_h3/submodules.py``); such a shard
-  is refused beside an attention that takes split steps.
+  ``exchanges=False`` (an independent ``SeqShard``) declares that no op on the node mixes the
+  label's units, so nothing exchanges them: the node needs no attention, and a rank may get none
+  of them (fewer units than ranks still splits). MiniMax-H3's video decoder splits each
+  request's clips this way, reading ``split_range`` on its shard's handle for its range and
+  gathering the decoded clips with ``gather`` (``mstar/model/minimax_h3/submodules.py``); such a
+  shard is refused beside an attention that takes split steps.
 - The model declares **no step** for the shard: its step is the node's segments and
   ``combined_labels`` (``SubmoduleStep``, as ``Resource.steps_from_segments`` says), added at any
   SP size (at one rank its plan is a constant), so a combined plan label gets a range too. A step

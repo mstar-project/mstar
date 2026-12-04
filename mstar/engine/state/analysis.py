@@ -307,7 +307,8 @@ def _shard_problems(
     shard: SeqShard, arrays: Sequence[Array], walks: Mapping[str, set[str]], combined: set[str],
 ) -> list[str]:
     """``walks`` are rows' walks, as a read's are, and ``labels`` those an array on the shard's nodes opens: a label
-    nothing opens would never split, and nothing would say so."""
+    nothing opens would never split, and nothing would say so. An independent shard's label is one no array opens,
+    since every array's read or update mixes the units of a label it opens."""
     where = f"SeqShard {shard.name!r}"
     problems: list[str] = []
     for walk in sorted(shard.walks or ()):
@@ -319,9 +320,13 @@ def _shard_problems(
         elif not walks[walk] & shard.nodes:
             problems.append(f"{where}.walks: {walk!r} runs none of the shard's nodes {sorted(shard.nodes)}")
     opened = {label for array in arrays if array.nodes & shard.nodes for label in array.labels}
-    if shard.labels - opened:
+    if shard.independent and shard.labels & opened:
+        problems.append(f"{where}.labels: {sorted(shard.labels & opened)} are opened by an array on nodes "
+                        f"{sorted(shard.nodes)}, whose ops mix their units, and the shard is independent")
+    elif shard.labels - opened and not shard.independent:
         problems.append(f"{where}.labels: {sorted(shard.labels - opened)} are opened by no array on nodes "
-                        f"{sorted(shard.nodes)}, which open {sorted(opened)}")
+                        f"{sorted(shard.nodes)}, which open {sorted(opened)}; only an independent shard, whose "
+                        "label's units no op mixes, needs no array")
     if len(_query_rows(shard, arrays)) > 1:
         problems.append(f"{where}.labels: reads on nodes {sorted(shard.nodes)} take queries on {sorted(shard.labels)} "
                         "both as rows of one span (packed=False) and as packed tokens or a segmented row, and the "
@@ -330,10 +335,11 @@ def _shard_problems(
 
 
 def shard_axis(shard: SeqShard, arrays: Sequence[Array]) -> int:
-    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 1
-    where they take rows of one span (`Read.packed` False, not `segmented`), every row cut alike; 0 where they take
-    packed tokens or a request's segments in one row, cut contiguously. `_shard_problems` refuses a mix."""
-    return 1 if _query_rows(shard, arrays) == {True} else 0
+    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 0
+    where they take packed tokens or a request's segments in one row, cut contiguously; 1 where they take rows of one
+    span (`Read.packed` False, not `segmented`), every row cut alike, as an independent shard's label, which no read
+    takes, is cut (each request's clips one row). `_shard_problems` refuses a mix."""
+    return 1 if shard.independent or _query_rows(shard, arrays) == {True} else 0
 
 
 def _query_rows(shard: SeqShard, arrays: Sequence[Array]) -> set[bool]:
