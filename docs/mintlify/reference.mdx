@@ -1,39 +1,21 @@
 ---
-title: "Guides and reference"
-description: "Serving, supported models, client APIs, observability, and model authoring."
+title: "Reference"
+description: "Find the command, deployment setting, endpoint, or Python interface you need."
 ---
 
-Use these guides to deploy M*, connect a client, monitor a server, or add a model.
+## Run a server {#user-guides}
 
-## User guides
+| You need | Look here |
+| --- | --- |
+| Flags for starting a server and choosing devices | [CLI reference](/reference/cli) |
+| The schema for a deployment YAML | [Configuration reference](/reference/config) |
+| A model key, checkpoint, or default GPU count | [Model catalog](/models#matrix) |
+| A process-wide setting and its default | [Environment variables](/environment_variables) |
 
-<CardGroup cols={2}>
-  <Card title="Serving" icon="server" href="/serving">
-    Configure deployments, GPU placement, parallelism, and tensor transport.
-  </Card>
-  <Card title="Using a server" icon="terminal" href="/clients">
-    Use the Python SDK, OpenAI-compatible APIs, and native streaming endpoint.
-  </Card>
-  <Card title="Metrics" icon="chart-line" href="/metrics">
-    Monitor deployments with Prometheus metrics and Grafana.
-  </Card>
-  <Card title="Evaluation and benchmarks" icon="gauge-high" href="/evaluation">
-    Evaluate outputs and measure performance with the repository's harnesses.
-  </Card>
-</CardGroup>
+## Call a server {#reference}
 
-## Reference
+Use the [HTTP reference](/reference/http-api) to check which routes a model provides. Use the [client guide](/clients) for working requests and streaming examples. The [metrics catalog](/metrics) defines the Prometheus series the server exports.
 
-- [Supported models](/models)
-- [Speech recognition: Whisper and Qwen3-ASR](/asr)
-- [Environment variables](/environment_variables)
-- [Python API reference](/api)
+## Extend M* {#contributing}
 
-The Python API reference is generated from module docstrings by Sphinx. It remains
-available on the existing site during the migration.
-
-## Contributing
-
-- [Adding models and declaring resources](/adding_models)
-- [Contribution guidelines](https://github.com/mstar-project/mstar/blob/main/CONTRIBUTING.md)
-- [Source code](https://github.com/mstar-project/mstar)
+The [model porting guide](/adding_models) follows one model from registration to its first output. Use the [client SDK reference](/api) for application calls. The [Sphinx API reference](https://m-star.org/mstar/api.html) covers modules importable in the base environment.

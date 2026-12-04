@@ -58,6 +58,7 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "qwen3_asr": "qwen3_asr.yaml",
     "qwen3_asr_realtime": "qwen3_asr_realtime.yaml",
     "higgs_audio": "higgs_audio.yaml",
+    "phi4mm": "phi4mm.yaml",
     "omnilingual_asr_ctc_300m": "omnilingual_asr_ctc_300m.yaml",
     "omnilingual_asr_ctc_1b": "omnilingual_asr_ctc_1b.yaml",
     "omnilingual_asr_ctc_3b": "omnilingual_asr_ctc_3b.yaml",
@@ -136,8 +137,20 @@ def _resolve_config(model: str, override: str | None) -> str:
 
 
 def _client_host(host: str) -> str:
-    # 0.0.0.0 binds all interfaces but isn't a connectable address for clients.
-    return "localhost" if host in ("0.0.0.0", "") else host
+    """``host`` as a client puts it in a URL: a wildcard bind isn't connectable, and an IPv6 address goes in
+    brackets."""
+    if host in ("0.0.0.0", "", "::"):
+        return "localhost"
+    return f"[{host}]" if ":" in host and not host.startswith("[") else host
+
+
+def _adapter_supports_chat(model: str) -> bool:
+    """Whether the model's OpenAI adapter serves /v1/chat/completions. Imported here, so ``mstar --help`` and
+    ``--version`` don't load the adapters (and torch); ``mstar serve`` imports them right after the banner."""
+    from mstar.api_server.openai.adapters import get_adapter
+
+    adapter = get_adapter(model)
+    return adapter is not None and adapter.supports_chat
 
 
 def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> str:
@@ -145,17 +158,19 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
     # Never echo the key itself; the SDK reads MSTAR_API_KEY when not passed one.
     sdk_key = ", api_key=\"<your key>\"" if api_key_set else ""
     oai_key = "<your key>" if api_key_set else "none"
+    # Printed at launch, before the server has bound, so it says how to tell when it serves.
     lines = [
         "",
-        f"  ✓ mstar serving '{model}' on {base}",
+        f"  mstar is starting '{model}' on {base}; it serves once GET {base}/health returns 200",
+        "  (a first start compiles and can take several minutes).",
         "",
         "  Python SDK:",
         "    from mstar import MStarClient",
         f"    client = MStarClient(\"{base}\"{sdk_key})",
     ]
-    if model in (
-        "bagel", "bagel_cfg_parallel", "qwen3_omni", "command_a_plus", "minicpm_o", "muse_glimmer", "ripple_65b",
-    ):
+    chat = _adapter_supports_chat(model)
+    # These three also chat on /generate, with no OpenAI adapter.
+    if chat or model in ("bagel_cfg_parallel", "command_a_plus", "minicpm_o"):
         lines.append("    print(client.chat(\"Hello!\").text)")
     if model in ("bagel", "bagel_cfg_parallel"):
         lines.append("    open(\"out.png\",\"wb\").write(client.generate_image(\"a cat in a hat\"))")
@@ -218,14 +233,13 @@ def _next_steps(model: str, host: str, port: int, api_key_set: bool = False) -> 
         lines.append("    print(res.text)  # transcript")
 
     # OpenAI-compatible snippet for the models that map to OpenAI semantics.
-    if model in ("bagel", "qwen3_omni", "orpheus", "kokoro", "cosmos3", "cosmos3_super",
-                 "whisper_large", "whisper_large_v3_turbo", "higgs_audio", "qwen3_asr", "qwen3_asr_realtime",
-                 "flux2_klein", "flux2_klein_9b", "z_image_turbo", "ltx2_5", "minimax_h3",
-                 "muse_glimmer", "ripple_65b"):
+    if chat or model in ("orpheus", "kokoro", "cosmos3", "cosmos3_super", "whisper_large", "whisper_large_v3_turbo",
+                         "higgs_audio", "qwen3_asr", "qwen3_asr_realtime", "flux2_klein", "flux2_klein_9b",
+                         "z_image_turbo", "ltx2_5", "minimax_h3"):
         lines += ["", "  OpenAI-compatible:",
                   "    from openai import OpenAI",
                   f"    oai = OpenAI(base_url=\"{base}/v1\", api_key=\"{oai_key}\")"]
-        if model in ("bagel", "qwen3_omni", "muse_glimmer", "ripple_65b"):
+        if chat:
             lines.append(f"    oai.chat.completions.create(model=\"{model}\", "
                          "messages=[{\"role\":\"user\",\"content\":\"hi\"}])")
         if model in ("orpheus", "qwen3_omni", "kokoro"):
@@ -285,10 +299,17 @@ def _serve(args: argparse.Namespace) -> None:
         argv += ["--log-stats-file", args.log_stats_file]
     if args.enable_metrics:
         argv += ["--enable-metrics"]
-    # Passing --rust-frontend-bin implies --rust-frontend: naming a binary but
-    # silently staying on uvicorn would be a footgun.
-    if args.rust_frontend or args.rust_frontend_bin:
-        argv += ["--rust-frontend"]
+    if args.enable_nvtx:
+        argv += ["--enable-nvtx"]
+    if args.timeout is not None:
+        argv += ["--timeout", str(args.timeout)]
+    if args.tcp_transfer_device:
+        argv += ["--tcp-transfer-device", args.tcp_transfer_device]
+    if args.python_frontend:
+        if args.rust_frontend or args.rust_frontend_bin:
+            raise SystemExit("mstar: --python-frontend serves without mstar-server, "
+                             "so it takes no --rust-frontend(-bin)")
+        argv += ["--python-frontend"]
     if args.rust_frontend_bin:
         argv += ["--rust-frontend-bin", args.rust_frontend_bin]
 
@@ -302,8 +323,18 @@ def _serve(args: argparse.Namespace) -> None:
     serve_main(argv)
 
 
+def _version() -> str:
+    from importlib.metadata import PackageNotFoundError, version
+
+    try:
+        return version("mstar-ai")
+    except PackageNotFoundError:  # a checkout on sys.path, not installed
+        return "(not installed)"
+
+
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(prog="mstar", description="mstar multimodal inference CLI")
+    parser.add_argument("--version", action="version", version=f"mstar {_version()}")
     sub = parser.add_subparsers(dest="command", required=True)
 
     serve = sub.add_parser("serve", help="launch a server for a model (one command)")
@@ -346,10 +377,24 @@ def build_parser() -> argparse.ArgumentParser:
         help="serve Prometheus metrics at /metrics (needs mstar-ai[metrics])",
     )
     serve.add_argument(
-        "--rust-frontend", action="store_true",
-        help="serve HTTP from the Rust mstar-server binary instead of "
-             "uvicorn/FastAPI (see docs: environment variables / installation)",
+        "--enable-nvtx", action="store_true",
+        help="emit NVTX markers for CUDA profiling (disabled on XPU and CPU)",
     )
+    serve.add_argument(
+        "--timeout", type=float, default=None,
+        help="per-request timeout in seconds (the server's default: 600)",
+    )
+    serve.add_argument(
+        "--tcp-transfer-device", default=None,
+        help="network device for TCP tensor transport (default: auto)",
+    )
+    serve.add_argument(
+        "--python-frontend", action="store_true",
+        help="serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
+             "of mstar-server, the default",
+    )
+    # the default since mstar-server became it; kept so existing commands run
+    serve.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)
     serve.add_argument(
         "--rust-frontend-bin", default=None,
         help="path to the mstar-server binary (default: MSTAR_SERVER_BIN, "
