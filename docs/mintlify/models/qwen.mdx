@@ -20,6 +20,16 @@ mstar serve qwen3_8b
 
 [Send the request](#reply).
 
+#### Speculative decoding {#qwen3-8b-dspark}
+
+`configs/qwen3_8b_dspark.yaml` (1 GPU) and `configs/qwen3_8b_dspark_tp2.yaml` (2 GPUs) add DeepSeek's DSpark drafter (`deepseek-ai/dspark_qwen3_8b_block7`) under `model_kwargs.draft`. Every decode step drafts `num_draft_tokens` tokens and the target verifies them in the same forward. A sampled reply is distributed as the plain one. A greedy reply is not always token-identical to the plain one: where two tokens are nearly tied, the verify step (`k + 1` positions a request, on other kernels) can round to the other.
+
+```bash
+mstar serve qwen3_8b --config configs/qwen3_8b_dspark.yaml --gpus 0
+```
+
+The drafter's five layers are extra layers of the target's KV pool (36 + 5), so `resources.kv_cache.max_num_pages` sizes both, and a cached prompt prefix carries the drafter's context too. The pool holds `2(k + 1)` tokens a request past the checkpoint's context, which still bounds prompt plus reply. While drafting, a request's `repetition_penalty` other than 1 is refused with a 400, log-probs are not reported, and the node runs no mixed prefill/decode step and rebuilds no dropped request. Its prompts prefill in chunks of 8192 tokens a step (`max_batch_tokens` for `LLM` sets another budget). `mode: auto` runs asynchronously where FA3's paged kernel serves the verify step (Hopper) and synchronously elsewhere; the startup log names the mode and why. [Speculative decoding for operators](/serving#speculative-decoding)
+
 ### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
 
 Text, image, video → text. The default `qwen3_5_0.8b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3.5-0.8B) use Apache-2.0.

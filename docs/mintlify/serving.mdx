@@ -132,13 +132,13 @@ The YAML’s `model_kwargs` go to the model constructor. Use them for deployment
 
 ### Turn on speculative decoding {#speculative-decoding}
 
-A model that supports speculative decoding (drafting several tokens and verifying them in one target pass) turns it on with a `draft` block. Without one it decodes as usual. No shipped model declares a drafter yet.
+A model that supports speculative decoding (drafting several tokens and verifying them in one target pass) turns it on with a `draft` block. Without one it decodes as usual. [Qwen3-8B with DSpark](/models/qwen#qwen3-8b-dspark) ships one:
 
 ```yaml
 model_kwargs:
   draft:
-    method: <method>              # the drafter
-    model: <checkpoint>           # its checkpoint, for a method that loads one
+    method: dspark                                # the drafter
+    model: deepseek-ai/dspark_qwen3_8b_block7     # its checkpoint
     num_draft_tokens: 7
     mode: auto                    # auto | synchronous | asynchronous
 ```
