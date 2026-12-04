@@ -8,7 +8,8 @@ description: "Check correctness, quality and performance of two revisions on the
 Start with Kokoro, using the current commit as the candidate:
 
 ```bash
-python -m benchmark.eval compare --base main --head HEAD --models kokoro
+python -m benchmark.eval compare --base main --head HEAD \
+    --models kokoro
 ```
 
 The run writes `report/report.md`, `report/chart.png` and `report/summary.json` under its run directory (`--out`, default `eval-results/compare/<time>-<head>`). Read request errors and correctness verdicts before a performance difference. `HEAD` is the committed revision, so commit the changes you want to compare.
@@ -17,7 +18,8 @@ List the models and cases before widening the run:
 
 ```bash
 python -m benchmark.eval compare --list
-python -m benchmark.eval compare --base main --head HEAD --models tag:tts,qwen3_omni --rp
+python -m benchmark.eval compare --base main --head HEAD \
+    --models tag:tts,qwen3_omni --rp
 ```
 
 ## Choose revisions and environments {#revisions}
@@ -40,11 +42,14 @@ Exported trees, `rust/` builds, local jobs' outputs and the inputs live in `--wo
 
 The models and cases are in `benchmark/eval/e2e/cases.yaml`: TTS, voice clone, ASR, duplex, text, image, audio and video in, speech out, image and video generation, streamed frames, VLA actions, and with `--rp` request-path cases and served invariants. Speech cases use the `tts`, `asr` and `duplex` suites, and the rest use the `e2e` suite (`run e2e --kind chat_image|image|video|pi05|frames|world|...`). Inputs are built once into `--data-dir` (`python -m benchmark.eval data e2e --out DIR`).
 
-`--models` takes `all`, names, `tag:<tag>`, and `-name` or `-tag:<tag>` exclusions, comma-separated. Entries marked `optional: true` are left out of `all` and of any tag a regular entry also carries. CosyVoice3 (`cosyvoice3`), VoxCPM2 (`voxcpm2`), Omnilingual ASR (`omnilingual_asr_ctc_300m`) and LingBot-World (`lingbot_world_1_3b`) are served, but their entries are optional, so name them or select them together:
+`--models` takes `all`, names, `tag:<tag>`, and `-name` or `-tag:<tag>` exclusions, comma-separated. Entries marked `optional: true` are left out of `all` and of any tag a regular entry also carries. CosyVoice3 (`cosyvoice3`), VoxCPM2 (`voxcpm2`), Omnilingual ASR (`omnilingual_asr_ctc_300m`) and LingBot-World (`lingbot_world_1_3b`) are served, but their entries are optional. Name them, or select all four with the tag they share:
 
 ```bash
-python -m benchmark.eval compare --base main --head HEAD --models tag:new-model
+python -m benchmark.eval compare --base main --head HEAD \
+    --models tag:new-model
 ```
+
+To compare a model you are adding, give it an entry in `cases.yaml`. Base has to serve the model too, so until its PR is on `main`, mark the entry `optional: true` with the `new-model` tag and pass a `--base` that has the model. The comments at the top of `cases.yaml` describe every field.
 
 ## Read the verdict {#verdict}
 
@@ -70,7 +75,7 @@ A perf row flagged with one session per arm is rerun with two (ABBA) before it i
 <AccordionGroup>
 <a id="remote-hosts"></a>
 <Accordion title="Run on remote hosts">
-With `--hosts`, idle hosts take whatever models are still queued. A host that stops answering is dropped and its model requeued. Hosts need key-based `ssh`, `rsync` at both ends, an M\* environment (`--host-python`) and the Hugging Face Hub (with a login for gated repos such as Orpheus) or a warm cache. Their work directory is `--host-dir`. For machines that must be started first, `--host-provider module:factory` supplies the hosts and is told when the run ends (`benchmark/eval/e2e/hosts.py`). Replace these hostnames and GPU slots with your own:
+With `--hosts`, idle hosts take whatever models are still queued. A host that stops answering is dropped and its model requeued. Hosts need key-based `ssh`, `rsync` at both ends, an M\* environment (`--host-python`) and the Hugging Face Hub (with a login for repos that require one, such as Orpheus) or a warm cache. Their work directory is `--host-dir`. For machines that must be started first, `--host-provider module:factory` supplies the hosts and is told when the run ends (`benchmark/eval/e2e/hosts.py`). Replace these hostnames and GPU slots with your own:
 
 ```bash
 python -m benchmark.eval compare --base main --head HEAD --models kokoro \
@@ -100,8 +105,11 @@ Noise floors, correctness swings and quality-score swings come from A/A runs (ba
 `--stress` replaces the cases with a workload for load-dependent races, on the models whose `cases.yaml` entry has a `stress:` block (`qwen3_5_2b`):
 
 ```bash
-python -m benchmark.eval compare --base main --head HEAD --stress                  # 20 runs per arm of 60 s
-python -m benchmark.eval compare --base main --head HEAD --stress --stress-runs 60 --stress-clients 32
+# 20 runs per arm of 60 s
+python -m benchmark.eval compare --base main --head HEAD \
+    --stress
+python -m benchmark.eval compare --base main --head HEAD \
+    --stress --stress-runs 60 --stress-clients 32
 ```
 
 Each run has `--stress-clients` clients (32), each holding one pinned `request_id` on streamed `/generate` and mixing five patterns: close at a random chunk, close before reading, close then retry at once under the same id, reuse after a full read, and a second request while the first streams (one of the pair should get a 409). A run fails on a hang (no progress for `--stress-hang-s`, 30 s), a 5xx, unexpected 4xx, empty reply or in-band error, cross-talk (a reply holding another prompt's answer), the server's own M\* tensor files left in `/dev/shm` 30 s after the run, or a server process that exits.

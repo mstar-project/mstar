@@ -31,13 +31,13 @@ M\* stores state as a list of entries, which the API calls an `Array`. For a KV 
 
 An entry's place in the list, counted from 0, is its **log position**: the order it was added in. It isn't the token's RoPE position, and it isn't where the entry sits in memory.
 
-A request can keep more than one list in the same array. Each list has a **label**. Every request has one called `main`, and a node that runs over a second context, such as a guidance branch, gives it a second label.
+A request can also keep more contexts in the same array, such as guidance branches. Each context has a **label** and its own list per layer. Every request has one called `main`, and a node that runs over another context gives it its own label.
 
 ### How long entries live {#kinds}
 
 Pick the kind of state that matches how long the model needs its entries:
 
-- **Entries build up over the request**, like an LLM's KV cache: `Array(..., max_len=N)`. This is the default. Entries are only added, never changed, so requests that start with the same tokens can share them, and the engine frees the entries no layer can read anymore.
+- **Entries build up over the request**, like an LLM's KV cache: `Array(..., max_len=N)`. This is the usual kind. Entries are only added, never changed, so requests that start with the same tokens can share them, and the engine frees the entries no layer can read anymore.
 - **One value is overwritten each step**, like a recurrent state: `Value(...)`. Each update replaces the old value, so the engine saves a copy first when it needs the old one, for prefix caching or to undo a step.
 - **Entries last only for the current step**, like attention inside an encoder: `Array(..., max_len=0)`. Nothing is kept between steps, so the engine sets aside no memory for it.
 
@@ -49,7 +49,7 @@ A layer never touches the storage directly. It reads through a `Read` that the m
 
 <MasksFigure caption="Which entries a query in this step can see under each mask. Block() reads an array with max_len=0, which holds only this step’s entries." />
 
-The mask also tells the engine what the model never says outright. Under `Window(size)`, entries more than `size` behind the query can't be seen again, so the engine can free them. `Causal` and `Window` only look back, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. On each walk, a layer reads through exactly one read, and a layer that two reads claim fails at load.
+The mask also tells the engine what the model never says outright. Under `Window(size)`, entries `size` or more behind the query can't be seen again, so the engine can free them. `Causal` and `Window` only look back, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. On each walk, a layer reads through exactly one read, and a layer that two reads claim fails at load.
 
 ### State overwritten in place {#updates}
 
@@ -87,7 +87,8 @@ def declare_state(self):
     c = self.config
     return [
         Array(
-            KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_hidden_layers)),
+            KV_CACHE, nodes={"LLM"},
+            layers=frozenset(range(c.num_hidden_layers)),
             entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
             max_len=c.max_position_embeddings,
             positions=Positions(rope=Rope(theta=c.rope_theta)),
@@ -111,16 +112,16 @@ Orpheus's text prompt is one span, plus one entry per decode step:
 
 ```python
 layout = Layout(
-    spans=(Span("ids", "prefill", length, length, "text_inputs"),), growth=(("decode_loop", 1),),
+    spans=(Span("ids", "prefill", length, length, "text_inputs"),),
+    growth=(("decode_loop", 1),),
 )
-return ProcessPromptOutput({"text_inputs": [all_input_ids]}, {"state_layout": {KV_CACHE: {"main": layout}}})
+return ProcessPromptOutput(
+    {"text_inputs": [all_input_ids]},
+    {"state_layout": {KV_CACHE: {"main": layout}}},
+)
 ```
 
-The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it.
-
-<Accordion title="Example: sizing Whisper's two pools">
-With 128-token pages, Whisper's 448-token decoder needs four pages per request, and its 1,500-token encoder context needs twelve. For 64 requests plus the sink page, the two pools need 257 and 769 pages. Keep the serving concurrency cap consistent with both pools. [Whisper sizing test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_whisper_kv_sizing.py)
-</Accordion>
+The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it. [Whisper's worked example](/contributing/worked-examples#worked-example-whisper) sizes its two pools this way.
 
 ### On each step: `declare_step` {#step}
 
@@ -129,7 +130,10 @@ Before each forward, `declare_step` tells the engine what the step will do, as a
 ```python
 return SubmoduleStep(
     segments=segments,
-    state={self.KV_CACHE: ArrayStep(advance=advance), self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens)},
+    state={
+        self.KV_CACHE: ArrayStep(advance=advance),
+        self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+    },
 )
 ```
 
@@ -148,7 +152,7 @@ A step follows four rules, and the handle raises when one breaks:
 
 ### In the forward: handle calls {#forward}
 
-`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both behind one graph break. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`) are free functions that take a handle as their first argument. The shared attention layer:
+`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`) are free functions that take a handle as their first argument. The shared attention layer:
 
 ```python
 def bind_state(self, handles):
@@ -200,7 +204,7 @@ A declared KV, attention or LoRA dtype must be float16, bfloat16 or float32 (flo
 
 ### Pick an attention read {#attention}
 
-For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. The engine can run the same read with a different kernel on each accelerator.
+For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
 
 <Accordion title="Default kernels on NVIDIA and AMD">
 AMD ROCm support is in progress, and the AMD rows describe how the backend is chosen on that path.
@@ -251,7 +255,13 @@ Declare which weights can take an adapter in `lora_roots()`. The deployment choo
 <Accordion title="Reuse a prefix">
 A model opts in by giving each request stable prefix keys and an identity for its checkpoint. Include everything that changes the cached state, such as image content, the adapter and a position-scaling variant. Reuse only up to a point that every resource involved can restore. For a prefix cache across several ranks, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
 </Accordion>
+</AccordionGroup>
 
+### Write a resource {#write-a-resource}
+
+These hooks matter when you write a new resource under `mstar/engine/resources/`, not when you port a model.
+
+<AccordionGroup>
 <a id="admission-hooks"></a>
 <Accordion title="Admission">
 Capacity a request holds for its whole life goes through `ask`, `reserve` and `unreserve`. The admission coordinator reserves everything a request needs, or gives back whatever it took. A resource signals when enough capacity has freed up to try again. Capacity held for one step uses `admit` and `rollback_admit`. [Admission coordinator](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/admission.py)
@@ -272,7 +282,7 @@ A resource can declare a lighter capture that skips its kernels when no row in t
 
 ## Distribute attention {#sequence-parallelism}
 
-A `SeqShard` names the nodes and walks whose steps can split over sequence ranks. Its handle goes to the free functions `scatter`, `gather` and `split_range`. Name the global token dimension before splitting the work. Every rank in the instance has to use the same group, the same shapes and the same order of collectives. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
+A `SeqShard` names the nodes and walks whose steps can split over sequence ranks. Its handle goes to the free functions `scatter`, `gather` and `split_range`. Name the global token dimension before splitting the work. Every rank that runs the step together has to use the same group, the same shapes and the same order of collectives. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
 
 `independent=True` declares that no op on the shard's nodes mixes the label's units, so no array there opens the label. MiniMax-H3's video decoder declares its clips this way. The shard splits the segments the node's steps declare, each request's units as one row, and exchanges none of them, so a rank may get none. Its `exchange` is `auto` or `none`.
 

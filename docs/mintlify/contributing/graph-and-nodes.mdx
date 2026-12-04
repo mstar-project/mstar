@@ -32,14 +32,45 @@ For a new multimodal decoder, let the shared scaffold handle prompt intake. `Dec
 | `check_stop` | Inspect the outputs prepared for the host and report which loops finish. |
 | `postprocess` | On the submodule, map forward results back to named outputs. On the `Model`, encode a request’s outgoing data in the format expected by the client. |
 
-The worker can plan a later step while the current one is in flight. Calling `.item()` on a GPU tensor in preparation, or copying it to the CPU in a forward, introduces a synchronization there. A loop with a known cap doesn't compute the extra speculative iteration at its end. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Async execution stages](https://github.com/mstar-project/mstar/blob/main/.claude/skills/async-worker/SKILL.md)
+While step N runs, the worker already builds step N+1, assuming each loop continues. This is called speculation. A loop with a known cap ends on its last iteration and never speculates past it. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Speculative step](https://github.com/mstar-project/mstar/blob/main/mstar/worker/speculation.py)
+
+<Warning>
+Calling `.item()` on a GPU tensor in preparation, or copying it to the CPU in a forward, makes the host wait for the GPU and stalls that overlap. `check_stop` receives host copies of the outputs, so a stop decision there adds no wait.
+</Warning>
 
 ## Stream between partitions {#streaming}
 
-Use a second partition when a consumer has its own walk schedule. Connect the producer’s streaming edge to a `Connection` with a chunk policy. The consumer’s buffer assembles each chunk. An audio codec that needs neighboring frames may read overlapping windows while emitting each frame once. Test a boundary in the middle of the stream and the final flush. [Orpheus example](/contributing/worked-examples#worked-example-orpheus) · [Stream buffer](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/stream_buffer.py)
+Use a second partition when a consumer has its own walk schedule. A partition is a set of walks with its own walk plan. `get_partitions` lists them, and `get_partition_topology` connects them with a `Connection` that names the streamed edge and a chunk policy. The producer sends on a `StreamingGraphEdge` with `target_partition` set. Orpheus streams the LLM’s `new_token` to its SNAC partition:
 
-A connection from `CLIENT` declares input that keeps arriving from the caller. Implement `process_stream_chunk` to turn each append into tensor lists by edge name, or declare `ClientAudio` on every client stream to use the built-in decoder. A consumer that has already processed its last data can receive an empty final chunk. Its completion path must still finish the partition. [Client streaming interface](https://github.com/mstar-project/mstar/blob/main/mstar/model/base.py) · [Topology](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/topology.py)
+```python
+def get_partitions(self):
+    return [
+        PartitionDefinition(
+            name="LLM", graph_walks={"prefill", "decode"},
+        ),
+        PartitionDefinition(name="SNAC", graph_walks={"snac_chunk"}),
+    ]
+
+def get_partition_topology(self):
+    return PartitionTopology(
+        partitions=["LLM", "SNAC"],
+        connections=[Connection(
+            from_partition="LLM", to_partition="SNAC",
+            edge_name="new_token",
+            chunk_policy_factory=self.config.snac_chunk_policy,
+        )],
+    )
+
+# on the LLM node, beside its other outputs
+StreamingGraphEdge(
+    next_node="snac_decoder", name="new_token", target_partition="SNAC",
+)
+```
+
+The consumer’s buffer assembles each chunk. An audio codec that needs neighboring frames may read overlapping windows while emitting each frame once. Test a boundary in the middle of the stream and the final flush. [Orpheus example](/contributing/worked-examples#worked-example-orpheus) · [Stream buffer](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/stream_buffer.py)
+
+A connection from `CLIENT` declares input that keeps arriving from the caller, such as microphone audio. Tensors that `process_prompt` returns under that edge name are the stream’s first chunk. Implement `process_stream_chunk` to turn each later append into tensor lists by edge name, or declare `ClientAudio` on every client stream to let the data worker decode the appends. A consumer that has already processed its last data can receive an empty final chunk. Its completion path must still finish the partition. [Client streaming interface](https://github.com/mstar-project/mstar/blob/main/mstar/model/base.py) · [Topology](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/topology.py)
 
 ## Check a port {#check-a-port}
 
-Exercise an intake error, one row, a mixed-length batch, and each output modality the model claims. Test graph declarations in dummy mode before loading a checkpoint. Test eager and captured forwards against the reference on real weights. A model serving an OpenAI route needs matching adapters for the [Rust frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/adapters/mod.rs) and [Python frontend](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/openai/adapters.py). Use the [adapter parity suite](https://github.com/mstar-project/mstar/blob/main/test/rust/test_rust_openai_adapters.py) for the routes you added.
+Run the [checklist](/adding_models#checklist), and also exercise an intake error and each output modality the model claims. Test graph declarations before loading a checkpoint, in dummy mode, where `get_submodule` returns `None`. A model serving an OpenAI route needs an adapter class in [`ADAPTER_REGISTRY`](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/openai/adapters.py) and a matching one in the [Rust frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/adapters/mod.rs). Use the [adapter parity suite](https://github.com/mstar-project/mstar/blob/main/test/rust/test_rust_openai_adapters.py) for the routes you added.

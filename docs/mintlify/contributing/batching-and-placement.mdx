@@ -1,10 +1,10 @@
 ---
 title: "Batching, capture, and placement"
-description: "Choose compatible rows, replay the right graph, and place the same model on several GPUs."
+description: "Choose compatible rows, replay the right capture, and place the same model on several GPUs."
 sidebarTitle: "Batch, capture and place"
 ---
 
-Start with one correct eager forward. Then batch two requests with different inputs and check each output against its single-request result. Capture and placing a node on several GPUs each add rules the same forward has to follow.
+Start from a forward that matches the reference on one row, then follow the [checklist](/adding_models#checklist) for each change below. Capture and placing a node on several GPUs each add rules the same forward has to follow.
 
 ## Choose a batch {#batching}
 
@@ -20,9 +20,9 @@ For decode, a batch usually contains one token per row. Packed prefill rows have
 | Packed variable-length tokens | `PackedAcceleratorGraphConfig`. Supply token-count buckets and a factory for capture inputs. |
 | A repeated inner region inside an otherwise eager forward | `PiecewiseBatchedConfig` or `PiecewisePackedConfig`. Declare the region’s input geometry and invoke it through the engine. |
 
-Capture inputs must exercise the same operations as a real replay. If two rows with the same count can follow different forwards, include that distinction in the capture key. For BAGEL, guided and unguided decode need separate captures. The submodule’s `cg_key_info` and the step’s matching capture metadata must describe the same bucket. Before the step is declared, the engine picks the bucket and the double-buffer slot it will replay on. A batch that fits no bucket runs eagerly. The [capture tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_accelerator_graph_capture.py) cover bucket matching, and the [config types](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_config.py) list every field.
+Capture inputs must exercise the same operations as a real replay. If two rows with the same count can follow different forwards, include that distinction in the capture key. For BAGEL, guided and unguided decode need separate captures. The submodule’s `cg_key_info`, its capture key, and the step’s matching capture metadata must describe the same bucket. Before the step is declared, the engine picks the bucket and the slot it replays on. A bucket can keep two slots, so the next step is planned on one while the current step replays on the other. A batch that fits no bucket runs eagerly. The [capture tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_accelerator_graph_capture.py) cover bucket matching, and the [config types](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_config.py) list every field.
 
-Leave graph capture and resource allocation to the engine. A buffer rewritten on a planning stream can race with a previous forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
+Leave capture and resource allocation to the engine. The engine plans the next step on its own stream, so a buffer rewritten there can race with a forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
 
 ## Place nodes on ranks {#placement}
 
@@ -30,13 +30,13 @@ A `node_groups` entry names graph nodes, ranks, and optionally the walks on whic
 
 | Deployment choice | What the model must support |
 | --- | --- |
-| Tensor parallelism | Compatible sharded layers and weight loading. Partner ranks must perform the same collectives in the same order and with the same shapes. |
-| Sequence or context parallelism | A declared token shard or placement-capable KV and reads. Check head counts and page geometry for the group. [State and exchange choices](/contributing/state-contract#sequence-parallelism) |
-| Guidance parallelism | A graph that produces and combines the conditional and unconditional branches. [BAGEL CFG placement](https://github.com/mstar-project/mstar/blob/main/configs/bagel_cfg_parallel.yaml) |
-| Expert parallelism | An MoE model with expert dispatch and combine across the chosen ranks. Validate the checkpoint’s expert geometry and deployment with the model’s config. |
-| Data-parallel replicas | The conductor chooses among instances. Resources can supply a routing estimate, for example for prefix reuse. [Routing](/contributing/state-contract#routing) |
+| Tensor parallelism | The node named in `tp_enabled_nodes`, with compatible sharded layers and weight loading. The ranks that share the node must perform the same collectives in the same order and with the same shapes. |
+| Sequence or context parallelism | A declared `SeqShard`, or KV and reads that support `context_parallel`. Check head counts and page geometry for the group. [State and exchange choices](/contributing/state-contract#sequence-parallelism) |
+| Guidance (CFG) parallelism | The node mapped to its branch count in `cfg_enabled_nodes`, and a graph that produces and combines the conditional and unconditional branches. [BAGEL CFG placement](https://github.com/mstar-project/mstar/blob/main/configs/bagel_cfg_parallel.yaml) |
+| Expert parallelism | The node named in `ep_enabled_nodes`, with expert dispatch and combine across the chosen ranks. Validate the checkpoint’s expert geometry and deployment with the model’s config. |
+| Data-parallel replicas | The conductor chooses among replicas. Resources can supply a routing estimate, for example for prefix reuse. [Routing](/contributing/state-contract#routing) |
 
-Before benchmarking, check the actual [single-GPU BAGEL config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) against the CFG-parallel one. A request without guidance should take the unguided path in either. Lockstep ranks must also agree on a failure, admission decision, and teardown. A per-rank early return before a collective can hang its peers. [Lockstep worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/lockstep.py)
+[Split a node across GPUs](/adding_models#parallelism) shows where each name goes. Ranks that run one node together, called lockstep ranks, must also agree on a failure, an admission decision and teardown. A per-rank early return before a collective can hang its peers. [Lockstep worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/lockstep.py)
 
 ## Tune a deployment {#configuration}
 
