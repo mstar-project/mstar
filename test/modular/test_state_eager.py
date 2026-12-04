@@ -336,6 +336,35 @@ def test_growth_beside_a_released_window_has_no_layout():
         _laid_out(layout)
 
 
+@pytest.mark.parametrize(("window", "fast"), [(64 * 16, True), (64 * 16 - 1, False)], ids=["never", "releases"])
+def test_a_window_that_never_releases_keeps_the_commit_fast_path(monkeypatch, window, fast):
+    """Every Cosmos3 request on a windowed deployment keeps a window, the reasoner's of the array's whole length. One
+    that releases nothing moves its counts in the arena's one call, as a request with no window does, so a reasoner
+    decode step's commit doesn't walk its rows in Python."""
+    pool = _windowed_pool(page_size=16, sink=0, window=window, exact=False)
+    arena_calls = []
+
+    class _Arena:
+        """The pool's arena, counting its one-call commits."""
+
+        def __init__(self, arena):
+            self._arena = arena
+
+        def __getattr__(self, name):
+            return getattr(self._arena, name)
+
+        def commit_rows(self, *args):
+            arena_calls.append(args)
+            return self._arena.commit_rows(*args)
+
+    monkeypatch.setattr(pool, "_arena", _Arena(pool._arena))
+    _commit(pool, StepContext(request_ids=("a",), graph_walk="rollout", slot=0, capture=False), 0, 20)
+    assert bool(arena_calls) is fast, (
+        "a window that releases nothing should commit in the arena's call, and one that releases row by row"
+    )
+    assert pool._streams["a"]["main"].stored_len == 20
+
+
 def test_a_window_of_max_len_never_releases():
     """Cosmos3 gives a request that isn't kv mode a window of the array's whole length, so the prefill read may reach
     past the empty sink."""
