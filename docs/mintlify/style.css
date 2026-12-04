@@ -378,7 +378,8 @@ table td {
 }
 
 table td code {
-  white-space: nowrap;
+  word-break: normal;
+  overflow-wrap: normal;
 }
 
 table td:last-child {
