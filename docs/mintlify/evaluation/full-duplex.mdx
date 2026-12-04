@@ -57,7 +57,7 @@ Every score is reported for each category and for `all`, as the mean and standar
 | Behavior labels | Whether the model answered the new speech (`C_RESPOND`) or carried on (`C_RESUME`). `C_RESPOND` should be high on `user_interruption`, and `C_RESUME` on the other three. |
 | Semantic quality | Whether the reply handles the interaction, stays relevant and sticks to what was said. Not an official Full-Duplex-Bench score. |
 
-<DuplexFigure caption="One session gives two response intervals, and both count toward the mean." />
+<DuplexFigure caption="One interruption session gives one stop interval and two response intervals. Every interval counts toward its mean." />
 
 A session that fails stays in every denominator and is never timed or judged.
 

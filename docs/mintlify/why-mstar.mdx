@@ -42,7 +42,7 @@ The deployment YAML maps nodes to GPUs. The same model runs on one GPU or severa
 BAGEL steers image generation with classifier-free guidance. Each denoising step runs the LLM on up to three contexts: the full prompt, the prompt without its text, and the prompt without its input image. Each of these is a guidance branch, and the step combines their outputs. M\* keeps each branch's context in a paged KV cache, so every denoising step reads it in place. vLLM-Omni keeps a dense cache per branch and concatenates its keys and values at every layer of every step.
 
 <BarsFigure
-  caption="BAGEL on three H100s, one per guidance branch, one request at a time. M* is 1.2× faster than vLLM-Omni's better config on both tasks."
+  caption="BAGEL on three H100s, one per guidance branch, one request at a time. M* is 1.3× faster than vLLM-Omni's better config on text to image and 1.2× faster on editing."
   series={["M*", "vLLM-Omni, default", "vLLM-Omni, single-stage"]}
   groups={[
     { label: "Text to image", values: [6.9, 8.7, 8.7] },
@@ -62,7 +62,7 @@ A node can pass its output to the next node while it is still producing it. Orph
 Qwen3-Omni streams through three nodes. The Thinker is its main language model and writes the text reply. The Talker is a smaller language model that turns the Thinker's hidden states into audio codes, and a decoder turns those codes into a waveform. M\* runs the Talker and the decoder in one worker process. It replays each Talker step, including the inner loop that predicts each frame's remaining codes, as one CUDA graph.
 
 <LinesFigure
-  caption="Audio throughput on Seed-TTS prompts. At 16 concurrent requests on Qwen3-Omni, M* produces 2.7× the audio of vLLM-Omni and 4.0× that of SGLang-Omni."
+  caption="Audio throughput on Seed-TTS prompts. At 32 concurrent requests on Qwen3-Omni, M* produces 2.7× the audio of vLLM-Omni and 5.2× that of SGLang-Omni."
   yLabel="Audio seconds per second"
   panels={[
     {
