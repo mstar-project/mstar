@@ -282,7 +282,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
 
-- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one.
+- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it; the state lint refuses it in a ported file.
 
 - `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
 
