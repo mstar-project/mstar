@@ -12,18 +12,6 @@ Orpheus turns `{voice}: {text}` into 24 kHz speech. Its [model](https://github.c
 
 The [SNAC decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/submodules.py) needs no declared state. The model’s `get_node_precision` keeps it in fp32 without autocast, the submodule sets `disable_torch_compile`, and it emits int16 PCM. The [streaming tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) exercise chunk boundaries and the final flush.
 
-## BAGEL switches between text and image generation {#worked-example-bagel}
-
-BAGEL uses one Qwen2 backbone for text decoding and image denoising. Its [walk planner](https://github.com/mstar-project/mstar/blob/main/mstar/model/bagel/bagel_model.py) sends text spans through `prefill_text`, image patches through `prefill_vit`, and image latents through `prefill_vae`. For interleaved prompts it binds each walk to its own span. Text output runs `decode`. Image output runs denoising followed by the VAE decoder. In `think_mode`, text decoding precedes denoising.
-
-Three choices in the [LLM submodule](https://github.com/mstar-project/mstar/blob/main/mstar/model/bagel/submodules.py) matter when adapting this design:
-
-- **Edges.** A declared output is a possible output. The same LLM emits `new_token` on text steps and can update the cache without emitting a token on image steps. Keeping embedding, transformer, and output heads together avoids transferring intermediate tensors between colocated nodes.
-- **State.** Text reads are causal. Image reads are bidirectional. On a guided request, the `cfg_text` branch forks before text is written but after an image is committed. A denoise step reads the cache with `keep=False`. Rows and position IDs must follow the same label order, including placeholders for unguided rows. The capture key distinguishes guided and unguided decode.
-- **Placement.** The [single-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) runs guidance branches in one forward. The [CFG-parallel config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_cfg_parallel.yaml) gives `LLM_cfg_text` and `LLM_cfg_img` their own GPUs and joins them at `combine_cfg`. The request’s guidance window determines its walks and loop caps. Unguided requests skip the branch GPUs. Include every denoise walk when assigning `LLM` ranks per walk.
-
-The [guidance tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_bagel_cfg_prune.py) exercise walk selection. Read the planner and `declare_step` together when changing a guidance branch so the selected walks, cache labels, and capture keys agree.
-
 ## Whisper reads a fixed encoder context {#worked-example-whisper}
 
 Whisper’s [audio encoder and decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/whisper/whisper_model.py) have different lifetimes. The encoder needs no persistent state. During prefill the decoder writes the fixed encoder context to `cross_kv_cache` using `ArrayStep(eager_add=True)`. Later steps declare zero additional context and read the resident pages. Decoder self-attention appends to `kv_cache` on each token. Its positions index learned embeddings. A separate `decoder_state` holds timestamp rules and the transcript used by alignment.
@@ -56,3 +44,15 @@ For model components, start with the [FLUX.2 submodules](https://github.com/msta
 4. Check whether every declared resource can drop a request and rebuild it. The scaffold can retain prompt IDs and host copies of encoder outputs for reprefill. Override `rebuild_policies` to return an empty mapping when a resource cannot support this.
 
 BAGEL’s interleaved span walks solve a different problem: guidance branches fork at specific text or image boundaries and an image can contribute both ViT patches and VAE latents. Its [worked example](#worked-example-bagel) traces that path.
+
+## BAGEL switches between text and image generation {#worked-example-bagel}
+
+BAGEL uses one Qwen2 backbone for text decoding and image denoising. Its [walk planner](https://github.com/mstar-project/mstar/blob/main/mstar/model/bagel/bagel_model.py) sends text spans through `prefill_text`, image patches through `prefill_vit`, and image latents through `prefill_vae`. For interleaved prompts it binds each walk to its own span. Text output runs `decode`. Image output runs denoising followed by the VAE decoder. In `think_mode`, text decoding precedes denoising.
+
+Three choices in the [LLM submodule](https://github.com/mstar-project/mstar/blob/main/mstar/model/bagel/submodules.py) matter when adapting this design:
+
+- **Edges.** A declared output is a possible output. The same LLM emits `new_token` on text steps and can update the cache without emitting a token on image steps. Keeping embedding, transformer, and output heads together avoids transferring intermediate tensors between colocated nodes.
+- **State.** Text reads are causal. Image reads are bidirectional. On a guided request, the `cfg_text` branch forks before text is written but after an image is committed. A denoise step reads the cache with `keep=False`. Rows and position IDs must follow the same label order, including placeholders for unguided rows. The capture key distinguishes guided and unguided decode.
+- **Placement.** The [single-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) runs guidance branches in one forward. The [CFG-parallel config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_cfg_parallel.yaml) gives `LLM_cfg_text` and `LLM_cfg_img` their own GPUs and joins them at `combine_cfg`. The request’s guidance window determines its walks and loop caps. Unguided requests skip the branch GPUs. Include every denoise walk when assigning `LLM` ranks per walk.
+
+The [guidance tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_bagel_cfg_prune.py) exercise walk selection. Read the planner and `declare_step` together when changing a guidance branch so the selected walks, cache labels, and capture keys agree.
