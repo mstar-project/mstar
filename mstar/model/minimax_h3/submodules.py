@@ -23,7 +23,7 @@ from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.engine.state import ArrayStep, Segment, SubmoduleStep
+from mstar.engine.state import ArrayStep, Segment, SubmoduleStep, gather, split_range
 from mstar.model.components.batched_rows import BatchedRows
 from mstar.model.components.diffusion.attention import FrameSDPA, sdpa_attention
 from mstar.model.components.diffusion.compile_utils import compile_blocks as compile_blocks_
@@ -56,6 +56,7 @@ from mstar.model.minimax_h3.config import (
     PIXEL_MEAN,
     PIXEL_STD,
     PROMPT_ROWS,
+    VAE_SHARD,
     H3Config,
 )
 from mstar.model.minimax_h3.schedule import H3Schedule, ScheduleArgs, h3_schedule, h3_step
@@ -426,10 +427,10 @@ class H3VideoDecoderSubmodule(_LayoutBatched, BatchedRows, NodeSubmodule):
     dropped, unpatchified, denormalized with the VAE's latent statistics, decoded in
     clips and tiles, the ImageNet normalization undone, clamped and rounded.
 
-    On SP ranks its sequence shard (``vae_shard``, ``exchanges=False``: nothing mixes
-    clips but the cross-fade after the gather) splits each request's clips: each rank decodes
-    its contiguous share and the shares are gathered on every rank, the DiT's ranks decoding
-    in lockstep, scheduled by its rank 0 between denoise steps."""
+    On SP ranks its sequence shard (``vae_shard``, independent: nothing mixes clips but the
+    cross-fade after the gather) splits each request's clips: each rank decodes its contiguous
+    share and the shares are gathered on every rank, the DiT's ranks decoding in lockstep,
+    scheduled by its rank 0 between denoise steps."""
 
     # the label a step declares a request's clips under
     CLIPS = "clips"
@@ -450,6 +451,12 @@ class H3VideoDecoderSubmodule(_LayoutBatched, BatchedRows, NodeSubmodule):
         self._max_batch_size = max_batch_size
         # spatial tiles decoded per decoder call: 1 is the reference's order of work
         self.tile_batch = int(tile_batch)
+        # the node's sequence shard, which splits its clips (`bind_state`)
+        self.shard = None
+
+    def bind_state(self, handles) -> None:
+        """The node's sequence shard. See ``NodeSubmodule.bind_node_state``."""
+        self.shard = handles.get(VAE_SHARD)
 
     def prepare_inputs(self, graph_walk, fwd_info, inputs: NameToTensorList, **kwargs) -> NodeInputs:
         return NodeInputs(tensor_inputs={LATENTS: inputs[LATENTS][0]},
@@ -460,26 +467,25 @@ class H3VideoDecoderSubmodule(_LayoutBatched, BatchedRows, NodeSubmodule):
                 "layout": inputs[0].resource_step_info}
 
     def declare_step(self, graph_walk, request_ids, inputs: list[NodeInputs], **kwargs) -> SubmoduleStep | None:
-        if self.sequence_shard is None:
+        if self.shard is None:
             return None
         # a batch shares one layout (`can_batch`), so every request's clips are one count
         segments = [
             Segment(rid, self.CLIPS, self.vae.walk.num_clips(inp.resource_step_info.latent_frames))
             for rid, inp in zip(request_ids, inputs, strict=True)
         ]
-        return SubmoduleStep(steps={}, segments=segments)
+        return SubmoduleStep(segments=segments)
 
     def run_batch(self, latents: torch.Tensor, layout: H3Layout, **kwargs):
         # SDPA within each fixed-size tile, as the reference: dense, one segment, no capture,
         # so a ragged resource would add planning for nothing
         z = self.ends.latents(latents.to(self.get_device()), layout)
-        shard = self.sequence_shard
-        split = None if shard is None else shard.split_range(self.CLIPS)
+        split = None if self.shard is None else split_range(self.shard)
         if split is None:
             return {VIDEO_OUTPUT: self.ends.frames(self.vae.decode(z, sdpa_attention, tile_batch=self.tile_batch))}
-        return {VIDEO_OUTPUT: self.ends.frames(self._decode_shared(z, shard, split))}
+        return {VIDEO_OUTPUT: self.ends.frames(self._decode_shared(z, split))}
 
-    def _decode_shared(self, z: torch.Tensor, shard, split) -> torch.Tensor:
+    def _decode_shared(self, z: torch.Tensor, split) -> torch.Tensor:
         """This rank's range of the clips (``split``), gathered in clip order on every rank and
         cross-faded there. A rank with no clips (fewer clips than ranks) decodes nothing."""
         num_latents = z.shape[2]
@@ -490,7 +496,7 @@ class H3VideoDecoderSubmodule(_LayoutBatched, BatchedRows, NodeSubmodule):
         clips = self.vae.decode_clips(z, range(split.start, split.start + split.count), sdpa_attention,
                                       self.tile_batch)
         mine = torch.stack(clips) if clips else self.vae.empty_clip(z)[None][:0]
-        gathered = shard.gather(self.CLIPS, mine, dim=0)
+        gathered = gather(self.shard, mine, dim=0)
         return self.vae.walk.assemble(list(gathered.unbind(0)), num_latents)
 
 

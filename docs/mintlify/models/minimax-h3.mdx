@@ -77,7 +77,7 @@ with open("clip.mp4", "wb") as file:
 | `configs/minimax_h3_sp2.yaml` | 2 | `sp_size: 2` | Two 141 GB GPUs. |
 | `configs/minimax_h3_2gpu.yaml` | 2 | none | Parity runs and short clips at reduced resolution; one GPU runs every step. |
 
-In the SP configs the video decoder runs in the DiT's SP group, and each rank decodes a share of the clips between denoise steps.
+In the SP configs the video decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes a share of the clips between denoise steps.
 
 On the earlier sequence-parallel implementation, a 1344×768 clip took 76.8 s on four H200s and 39.4 s on eight. These are medians of three text-only requests after warmup, one at a time, with 124 frames, 49 DiT forwards and seed 0. The measurements predate moving the DiT and decoder onto the sequence shard. [Benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py)
 
