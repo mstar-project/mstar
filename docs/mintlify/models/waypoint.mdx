@@ -6,10 +6,20 @@ description: "Stream video frames of a world from a first image and the controll
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/waypoint" />
 
 Waypoint is an interactive world model. You give it a first image and controller actions, and it streams back video frames of the world responding to them. You can keep sending actions while a rollout runs. It uses the native M\* API and has a one-GPU default.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prime" }] },
+    { name: "dit", role: "llm", keeps: ["ring KV cache"],
+      walks: [{ name: "prime" }, { name: "rollout", loop: "once per action", out: "video" }] },
+  ]}
+  edges={[{ from: "vae_encoder", to: "dit" }]}
+/>
 
 ## Deploy {#serve}
 

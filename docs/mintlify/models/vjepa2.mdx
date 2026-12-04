@@ -6,10 +6,49 @@ description: "Encode a video into embeddings, or predict future video features f
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/vjepa2" />
 
 V-JEPA 2 turns a video into embeddings for a downstream model. V-JEPA 2-AC also takes actions and predicts the features of the frames that follow. Both use the native M\* API and have one-GPU defaults.
+
+<ModelGraphFigure
+  caption="V-JEPA 2"
+  nodes={[
+    { name: "video_encoder", role: "enc",
+      walks: [{ name: "prefill_video" }, { name: "prefill_video_encoder_only", out: "features" },
+        { name: "prefill_video_rollout" }, { text: "1 more that streams" }] },
+    { name: "predictor", role: "dec", walks: [{ name: "prefill_video", out: "features" }] },
+    { name: "rollout_predictor", role: "dec",
+      walks: [{ name: "prefill_video_rollout", loop: "once per step", out: "features" },
+        { text: "1 more that streams" }] },
+  ]}
+  edges={[
+    { from: "video_encoder", to: "predictor" },
+    { from: "video_encoder", to: "rollout_predictor" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="V-JEPA 2-AC"
+  nodes={[
+    { name: "video_encoder", role: "enc",
+      walks: [{ name: "prefill_video" }, { name: "prefill_video_encoder_only", out: "features" },
+        { name: "prefill_video_rollout" }, { name: "prefill_video_mpc" }, { text: "1 more that streams" }] },
+    { name: "predictor", role: "dec", walks: [{ name: "prefill_video", out: "features" }] },
+    { name: "rollout_predictor", role: "dec", keeps: ["KV pages"],
+      walks: [{ name: "prefill_video_rollout", loop: "once per step", out: "features" },
+        { text: "1 more that streams" }] },
+    { name: "ac_predictor_mpc", role: "dec", walks: [{ name: "prefill_video_mpc" }] },
+    { name: "mpc_scorer", role: "ctl", walks: [{ name: "prefill_video_mpc", out: "costs" }] },
+  ]}
+  edges={[
+    { from: "video_encoder", to: "predictor" },
+    { from: "video_encoder", to: "rollout_predictor" },
+    { from: "video_encoder", to: "ac_predictor_mpc" },
+    { from: "ac_predictor_mpc", to: "mpc_scorer" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

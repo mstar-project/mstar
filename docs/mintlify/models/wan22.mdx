@@ -6,10 +6,27 @@ description: "Turn a prompt or first image into a silent MP4."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/wan22" />
 
 Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5), [MiniMax-H3](/models/minimax-h3) or [Cosmos3](/models/cosmos3) Nano or Super.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_image" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "video_gen", loop: "once per step" }, { name: "video_gen_i2v", loop: true }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "video_gen", out: "video" }, { name: "video_gen_i2v", out: "video" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

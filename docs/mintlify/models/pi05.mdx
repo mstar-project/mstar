@@ -6,10 +6,24 @@ description: "Turn camera images, a task and the robot's state into a chunk of a
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/pi05" />
 
 pi0.5 is a robot policy. Each request sends the robot's camera images, the task in words and the robot's current state, and gets back a chunk of future actions. It uses the native M\* API and has a one-GPU default. The [Cosmos3 DROID checkpoints](/models/cosmos3#run-cosmos3-droid) also predict robot actions.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vit_encoder", role: "enc", walks: [{ name: "action_chunk" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages"], walks: [{ name: "action_chunk" }] },
+    { name: "action_expert", role: "dec", keeps: ["the LLM's KV pages"],
+      walks: [{ name: "action_chunk", out: "action" }] },
+  ]}
+  edges={[
+    { from: "vit_encoder", to: "LLM" },
+    { from: "LLM", to: "action_expert" },
+  ]}
+/>
 
 ## Deploy {#serve}
 
