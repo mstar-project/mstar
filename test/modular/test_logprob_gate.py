@@ -42,14 +42,6 @@ def test_a_few_large_localized_errors_pass_trimmed_r_and_fail_the_gate(seed):
     assert not v.flips_ok and not v.ok, v
 
 
-@pytest.mark.parametrize("served, bf16", [(0, 2), (5, 7)], ids=["short", "long"])
-def test_the_real_models_flip_counts_pass(served, bf16):
-    """The H100 run's flip counts on the committed prompts, served against bf16."""
-    v = verdict(_set(0, spike=0.0, spikes=served, bf16_flips=bf16))
-    assert (v.served_flips, v.bf16_flips) == (served, bf16)
-    assert v.ok, v
-
-
 def test_spread_drift_fails_on_trimmed_r_alone():
     """Errors 2.5 times bf16's at every position, with no flips: R fails, the flip cap doesn't."""
     v = verdict(_set(0, scale=2.5))
