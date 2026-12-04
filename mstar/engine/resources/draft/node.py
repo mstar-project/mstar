@@ -157,11 +157,10 @@ class NodeDraft:
     def mark_offloaded(self, rid: int) -> None:
         """``rid`` gave up its slot to an offload: what it holds is due at its
         first admit back (`VerifyLedger.mark_offloaded`). Every rank marks it from
-        the same journaled offload, so they apply its results at the same step.
-        Only this node's ledger: the engine can also release a slot on another
-        node's planner that shares a resource, but a verifying node that shares
-        one never runs asynchronous (`agreed_mode`), and the synchronous rule makes
-        all its held results due anyway."""
+        the same journaled offload. Only this node's ledger is marked: a
+        verifying node that shares a resource with another node never runs
+        asynchronous (`agreed_mode`), and the synchronous rule makes all its
+        held results due anyway."""
         self.ledger.mark_offloaded(rid)
 
     # A verify step's postprocess, on the worker's main thread
@@ -229,19 +228,15 @@ class NodeDraft:
     # Startup, after capture
 
     def check_captures(self, sampler, runner, planner) -> None:
-        """An asynchronous verify node whose verify walk capture left no bucket
-        would get a batch cap of 0 and hang every request, and one whose capture
-        planned a verify bucket on the host would attend over the reserved
-        lengths: fail startup. ``runner`` is the node's accelerator graph runner
-        (or None), ``planner`` its resident planner. Each input is agreed across
-        ranks, so every rank refuses alike: the declarations, the agreed mode,
-        the captured buckets, and the planner's ``host_planned_by``, which each
-        rank fills from its own gathers but which follows from the declarations
-        and the attention's verify kernel under the agreed mode (so a
-        ``resident_gather`` must not branch on per-rank state). A verifying node
-        that captures nothing still needs ``sampler``'s slot masters, the
-        loop-back slots its verify writes each row's token to: built here, as a
-        capture would have."""
+        """Fail startup for an asynchronous node whose capture left no verify
+        bucket (its batch cap would be 0, and every request would hang) or
+        planned one on the host (it would attend over the reserved lengths).
+        ``runner`` is the node's accelerator graph runner or None, ``planner``
+        its resident planner. Every input is agreed across ranks, so every rank
+        refuses alike; ``host_planned_by`` follows from the declarations and the
+        agreed mode, so a ``resident_gather`` must not branch on per-rank state.
+        A node that captures nothing still needs ``sampler``'s slot masters,
+        which its verify writes each row's token to: built here."""
         if not sampler.has_slot_masters:
             # eager verify steps read the masters by slot; no captured rows to size
             sampler.build_accelerator_graph_buffers([], 1, 0)
