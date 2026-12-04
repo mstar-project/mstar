@@ -221,7 +221,7 @@ If you use M\* in your research, please cite:
 }
 ```
 
-From Stanford University & the University of Washington. Correspondence: `atindra@cs.stanford.edu`.
+From Stanford University, the University of Washington and Carnegie Mellon University. Correspondence: `atindra@cs.stanford.edu`.
 
 ## Acknowledgments
 
