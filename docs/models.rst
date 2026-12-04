@@ -2273,6 +2273,12 @@ first use. The first DiT call after startup is traced twice (a guard on the
 rotary table), so a server compiles at most two graphs per listed shape plus
 one.
 
+**Block FP8 DiT.** ``linear_dtype: fp8_block`` keeps the DiT blocks' attention and
+feed-forward weights in e4m3 with one fp32 scale per 128 x 128 block, quantized at
+load, and runs GLM-5.2's block-FP8 kernels on them. It needs compute capability 9.0
+or more. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a
+bf16 step holds a second copy of the DiT's weights.
+
 **UniPC runs inline, inside the DiT node.** The scheduler is the DiT scaffold's
 (``components/diffusion/unipc.py``, which cosmos3 runs too), not a separate
 stage: the solver state (the order-2 history buffer and the corrector's
@@ -2604,7 +2610,8 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    36 to 44 GiB compiled.
 
 ``linear_dtype``
-   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image. Runs the block linears
+   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image (Wan2.2 takes ``fp8_block``,
+   see its section). Runs the block linears
    the model declares (``QUANTIZABLE_LINEARS`` beside each transformer) in that format: a
    ``QuantLinear`` holding the weight quantized once at load, after any ``lora``, whose forward
    is one op (``mstar::mxfp8_linear`` / ``mstar::nvfp4_linear``) that quantizes the activation
@@ -2612,7 +2619,7 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    caption embedders and the final projection stay bf16. A GPU below compute capability 10.0
    is refused at load, and so is a linear whose K isn't a whole number of scale tiles (MXFP8
    128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (a
-   tensor-parallel linear).
+   tensor-parallel linear). A model refuses a format it wasn't measured in.
 
    NVFP4 quantizes an activation's 16-value blocks with e4m3 scales in units of a per-linear
    tensor scale ``s``, so a block clips above ``2688 * s``. Over the 100 protocol prompts,
