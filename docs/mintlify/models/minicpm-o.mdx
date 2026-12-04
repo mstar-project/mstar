@@ -6,12 +6,34 @@ description: "Get a spoken answer about a picture or recording on one NVIDIA GPU
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/minicpm-o" />
 
 MiniCPM-o 4.5 generates a text or spoken response to text, an image or an audio clip. Use the native API or the Python SDK.
 
 The image and audio encoders feed the LLM, which writes the reply. For a spoken reply, the TTS model turns the LLM's output into speech codes, and the Token2Wav vocoder (the `t2w_*` resources) turns those into audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_image" }, { name: "prefill_omni" }] },
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }, { name: "prefill_omni" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_image" }, { name: "prefill_audio" },
+        { text: "1 more for image and audio" },
+        { name: "decode", loop: "once per token", out: "text" }, { name: "decode_spoken", loop: true, out: "text" }] },
+    { name: "TTS", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "tts_prefill" }, { name: "tts_decode", loop: "once per code" }] },
+    { name: "Token2Wav", role: "dec", keeps: ["KV slots", "vocoder state"],
+      walks: [{ name: "t2w_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "vision_encoder", to: "LLM" },
+    { from: "audio_encoder", to: "LLM" },
+    { from: "LLM", to: "TTS", kind: "signal" },
+    { from: "TTS", to: "Token2Wav", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

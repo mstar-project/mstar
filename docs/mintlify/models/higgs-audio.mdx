@@ -6,10 +6,20 @@ description: "Serve Higgs Audio v3 STT and transcribe a recording in windows."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/higgs-audio" />
 
 Higgs Audio v3 STT is Boson AI's speech recognition checkpoint. It transcribes one audio recording to text and writes no timestamps, so choose [Whisper](/models/whisper-qwen-asr) if you need word times.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_audio" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "LLM" }]}
+/>
 
 ## Deploy {#serve}
 

@@ -6,12 +6,28 @@ description: "Test a recorded turn and keep a full-duplex conversation running."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/nemotron-voicechat" />
 
 Nemotron VoiceChat listens and speaks simultaneously. Each step takes one 80 ms frame of incoming audio, also while the model replies, so it speaks only as long as audio keeps arriving. Use a user-only clip ending in a few seconds of silence for the first check.
 
 A speech encoder turns your audio into frames for the LLM, which writes the reply text. The talker turns that text into codec tokens, and its codec decodes them to audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "conformer_encoder", role: "enc", keeps: ["windowed KV", "convolution tails", "recent mel frames"],
+      walks: [{ name: "encode", loop: "once per frame" }] },
+    { name: "nano_llm", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+      walks: [{ name: "decode", loop: "once per frame", out: "text" }] },
+    { name: "eartts_talker", role: "dec", keeps: ["KV pages", "previous codes", "codec state"],
+      walks: [{ name: "talker_decode", loop: "once per token", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "conformer_encoder", to: "nano_llm", kind: "stream" },
+    { from: "nano_llm", to: "eartts_talker", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

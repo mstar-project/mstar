@@ -6,10 +6,41 @@ description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/fastconformer-asr" />
 
 Choose `parakeet` to transcribe 25 European languages without naming the language, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` to name the locale you expect, such as `en-US`.
+
+<ModelGraphFigure
+  caption="Parakeet and Nemotron ASR"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "transcribe" }] },
+    { name: "transducer", role: "dec", keeps: ["LSTM state", "frame cursor"],
+      walks: [{ name: "transcribe", loop: "once per 64 steps", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "transducer" }]}
+/>
+
+<ModelGraphFigure
+  caption="Canary"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "decoder", role: "llm", keeps: ["KV pages", "fixed encoder context", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "decoder" }]}
+/>
+
+<ModelGraphFigure
+  caption="Canary-Qwen"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "llm", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "llm" }]}
+/>
 
 ## Deploy {#serve}
 

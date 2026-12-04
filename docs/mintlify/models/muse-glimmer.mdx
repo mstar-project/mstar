@@ -6,10 +6,20 @@ description: "Choose a one- or two-GPU layout and read the answer to an image qu
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/muse-glimmer" />
 
 Muse-Glimmer-30B accepts text and images. It always reasons before it answers, and the reply text holds its reasoning followed by its answer.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
 
 ## Deploy {#serve}
 
