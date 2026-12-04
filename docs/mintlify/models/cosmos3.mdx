@@ -6,6 +6,7 @@ description: "Choose a checkpoint for images, video, visual chat or DROID policy
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/cosmos3" />
 
@@ -19,6 +20,67 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
 | Video from a first frame in four steps | `cosmos3_super_i2v_4step` | 2 |
 | An image from text in four steps | `cosmos3_super_t2i_4step` | 2 |
 | Robot actions for a DROID arm | `cosmos3_droid` (Nano), `cosmos3_edge_droid` (Edge) | 1 |
+
+<ModelGraphFigure
+  caption="Nano, Super and four-step text-to-image"
+  nodes={[
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
+    { name: "dit", role: "llm", keeps: ["KV pages"],
+      walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
+        { name: "video_gen", loop: true }, { name: "video_sound_gen", loop: true },
+        { text: "3 more for video input and actions" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { name: "video_gen", out: "video" },
+        { name: "video_sound_gen", out: "video" }, { text: "1 more for actions" }] },
+    { name: "audio_decoder", role: "dec", walks: [{ name: "video_sound_gen", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "audio_decoder" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="Edge"
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "reasoner", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
+    { name: "dit", role: "llm", keeps: ["KV pages"],
+      walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
+        { name: "video_gen", loop: true }, { name: "video_gen_ar", loop: true },
+        { text: "3 more for video input and actions" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { name: "video_gen", out: "video" }, { text: "1 more for actions" }] },
+    { name: "vae_decoder_ar", role: "dec",
+      walks: [{ name: "video_decode_ar", note: "once per window", out: "video" }] },
+  ]}
+  edges={[
+    { from: "vision_encoder", to: "reasoner" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "vae_decoder_ar", kind: "stream" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="DROID policies and four-step image-to-video"
+  nodes={[
+    { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
+    { name: "dit", role: "llm", keeps: ["KV pages"],
+      walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
+        { name: "video_gen", loop: true }, { name: "action_gen", loop: true, out: "action" },
+        { text: "2 more for video input and forward dynamics" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { name: "video_gen", out: "video" }, { text: "1 more for forward dynamics" }] },
+  ]}
+  edges={[
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 
