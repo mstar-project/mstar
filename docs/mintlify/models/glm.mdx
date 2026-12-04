@@ -97,7 +97,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 ## Limits {#limits}
 
 - Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 is a 400, and under MTP so is one past the room the prompt leaves.
-- With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager: at startup the runner drops each capture config whose step reaches the sparse attention and logs each drop at error. It cannot be combined with MTP.
+- With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.

@@ -164,15 +164,25 @@ def test_reduced_variant_grows_trunk_for_mtp():
         Glm52MTPModule(m.config)  # the SHARED-slot guard no longer fires
 
 
-def test_the_runner_drops_every_capture_under_long_context(monkeypatch, caplog):
-    """The submodule offers its configs, and the runner drops each one, since every step holds the index keys,
-    which the DSA resource can't capture."""
+def test_long_context_offers_no_capture_and_the_runner_drops_one_offered(monkeypatch, caplog):
+    """Long context offers no capture config. One offered anyway is dropped, since every step holds the index
+    keys, which the DSA resource can't capture."""
+    import copy
     from unittest.mock import Mock
 
     from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    assert sub.get_accelerator_graph_configs(torch.device("cpu")) == []
+    # the configs a capturing deployment offers, at long context's row limit
+    capturing = copy.copy(cfg)
+    capturing.dsa_long_context = False
+    capturing.index_topk = cfg.max_seq_len
+    offered = Glm52LLMSubmodule(language_model=sub.language_model, config=capturing).get_accelerator_graph_configs(
+        torch.device("cpu"))
+    assert offered
+    monkeypatch.setattr(sub, "get_accelerator_graph_configs", lambda *args, **kwargs: offered)
     resources, _ = build_cpu_resources(cfg)
     bind_cpu_state(sub, cfg, resources)
     for key, resource in resources.items():
