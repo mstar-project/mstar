@@ -5,9 +5,11 @@ description: "Choose a preset speaker and size the one- or two-GPU deployment."
 
 Choose Orpheus for English speech in one of eight preset voices. The service streams audio as the language model produces codec tokens.
 
+Orpheus is a Llama 3.2 3B LLM that writes audio tokens, seven per audio frame, and a SNAC codec decoder that turns them into 24 kHz audio.
+
 ## Install and start {#serve}
 
-Obtain access to both gated Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained). The default `orpheus_colocated.yaml` uses one GPU.
+Request access to both Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained). The default `orpheus_colocated.yaml` uses one GPU.
 
 ### `orpheus` {#run-orpheus}
 
@@ -53,12 +55,12 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 `mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`.
 
-| File | GPUs | Layout | Use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `orpheus_colocated.yaml` | 1 | LLM and SNAC on one GPU | Default |
-| `orpheus.yaml` | 2 | LLM on GPU 0, SNAC on GPU 1 | The decoder off the LLM's GPU |
-| `orpheus_pd_disaggregated.yaml` | 2 | Prefill on GPU 0, decode on GPU 1 | Prefill and decode apart |
-| `orpheus_tp2.yaml` | 2 | LLM at TP2 | Tensor parallelism |
+| `orpheus_colocated.yaml` | 1 | LLM and SNAC on one GPU | The default. |
+| `orpheus.yaml` | 2 | LLM on GPU 0, SNAC on GPU 1 | The decoder off the LLM's GPU. |
+| `orpheus_pd_disaggregated.yaml` | 2 | Prefill on GPU 0, decode on GPU 1 | Prefill and decode apart. |
+| `orpheus_tp2.yaml` | 2 | LLM at TP2 | Tensor parallelism. |
 
 Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
 
@@ -66,9 +68,9 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, `top_k`, `repetition_penalty` and `penalize_prompt` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, `top_k`, `repetition_penalty` and `penalize_prompt` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `voice` | `tara` | One of the eight voices. |
 | `temperature`, `top_p` | 0.6, 0.8 | Sampling. The checkpoint's `generation_config.json` is Llama's chat preset, so only its `do_sample` is read. |

@@ -3,11 +3,13 @@ title: "OmniVoice"
 description: "Install the separate runtime and generate multilingual speech with a designed or cloned voice."
 ---
 
-OmniVoice supports speech synthesis in more than 600 languages. It can pick a voice, construct one from a description, or clone a speaker. Its output is 24 kHz.
+OmniVoice supports speech synthesis in more than 600 languages. It can build a voice from a description or clone a speaker. Given neither, the model picks a voice itself. Its output is 24 kHz.
+
+OmniVoice fills a grid of codec tokens, called the canvas, by masked diffusion. Each unmasking step, the backbone reveals the cells it is most confident about. The codec then decodes the tokens to audio, and the reference encoder encodes a clip to clone.
 
 ## Install and start {#serve}
 
-The PyPI release lacks the required `omnivoice_flashinfer` module. Install the git package in a separate environment with transformers 5.3 or later. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+The PyPI release lacks the required `omnivoice_flashinfer` module, so install the package from git after the extra. It needs transformers 5.3 or later. The weights are under CC-BY-NC, which allows non-commercial use only. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
 
 ### `omnivoice` {#run-omnivoice}
 
@@ -53,10 +55,10 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Layout | Use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `omnivoice.yaml` | 1 | Reference encoder, backbone and codec decode on one worker | Default |
-| `omnivoice_split.yaml` | 1 | Codec decode on a second worker on GPU 0, `mps: true` | The unmask loop no longer stops for each finished request's decode |
+| `omnivoice.yaml` | 1 | Reference encoder, backbone and codec decode on one worker | The default. |
+| `omnivoice_split.yaml` | 1 | Codec decode on a second worker on GPU 0, `mps: true` | The unmasking loop no longer stops for each finished request's decode. |
 
 `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
 
@@ -64,13 +66,13 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `language` | none | A name (`Vietnamese`) or an id (`vi`). An unrecognized value warns and falls back to language-agnostic mode. |
 | `instructions`, `voice` | none | Voice description (`instruct` on `/generate`). On `/v1/audio/speech`, `voice` supplies the description when no instruction is set. |
-| `ref_audio`, `ref_text` | none | Clone a voice. `ref_text` is required with the clip. |
+| `ref_audio`, `ref_text` | none | Clone a voice. `ref_text` is required with the clip. The SDK uploads a local file with `reference_audio="ref.wav"`. |
 | `speed` | 1.0 | Scales the estimated duration. |
 | `duration` | estimated | Target length of the speech in seconds. |
 | `num_step` | 32 | Unmasking steps. |
@@ -78,7 +80,7 @@ Request fields (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` 
 | `t_shift` | 0.1 | Must be above 0. |
 | `position_temperature`, `class_temperature` | 5.0, 0.0 | Which cell is revealed next, and which token. 0 is argmax. |
 
-Deployment settings:
+Deployment knobs:
 
 | Knob | Default | Effect |
 |---|---|---|

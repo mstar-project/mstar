@@ -1,9 +1,11 @@
 ---
 title: "Kokoro"
-description: "Install the English pronunciation model, choose a voice and save a WAV."
+description: "Install the spaCy tagger for English, choose a voice and save a WAV."
 ---
 
 Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
+
+The `misaki` G2P (grapheme-to-phoneme) package turns text into phonemes. One GPU model then predicts their timing and pitch, and its vocoder renders the audio.
 
 ## Install and start {#serve}
 
@@ -54,18 +56,18 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Use |
-|---|---|---|
-| `kokoro.yaml` | 1 | Default. The model runs in float32 |
-| `kokoro_bf16.yaml` | 1 | The vocoder trunk in bfloat16 for more throughput. float32 is the parity-tested path |
+| File | GPUs | Layout | When to use |
+|---|---|---|---|
+| `kokoro.yaml` | 1 | one worker, all in float32 | The default. |
+| `kokoro_bf16.yaml` | 1 | one worker, vocoder trunk in bfloat16 | More throughput. float32 is the parity-tested path. |
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech` the non-OpenAI ones go in `extra_body`):
+Request knobs (on `/v1/audio/speech` the non-OpenAI ones go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `voice` | `af_heart` | A bundled voice, or a blend such as `af_bella+af_sky` or `af_bella(2)+af_sky(1)`. |
 | `speed` | 1.0 | 0.25 to 4.0. |

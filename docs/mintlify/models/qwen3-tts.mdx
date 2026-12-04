@@ -5,6 +5,8 @@ description: "Choose a built-in voice, design a voice from a description, or clo
 
 Choose a checkpoint by how you specify the speaker. `qwen3_tts` and `qwen3_tts_1p7b` use built-in voices. `qwen3_tts_voicedesign` requires a description of a voice. `qwen3_tts_base` clones a speaker from a recording.
 
+Every checkpoint has a Talker, an LLM that writes the first codebook of each 12 Hz codec frame, and a code predictor that fills in the frame's other 15 codebooks. The codec decoder turns the frames into 24 kHz audio. Base adds a RefEncoder, which encodes the reference clip.
+
 ## Install and start {#serve}
 
 Install `qwen-tts` with `--no-deps` to keep the serving environment’s Transformers version.
@@ -115,7 +117,7 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 ### Clone a reference voice {#clone-voice}
 
-Supply a clean reference in `speaker.wav`. The SDK writes a WAV file. The native HTTP example saves signed 16-bit PCM.
+Supply a clean reference in `speaker.wav`. With `x_vector_only_mode`, Base clones from the clip's speaker embedding alone and needs no transcript. Without it, also send the clip's transcript as `ref_text`. The SDK writes a WAV file. curl saves raw mono 16-bit PCM at 24 kHz.
 
 **Python SDK**
 
@@ -153,15 +155,15 @@ with open("reply.pcm", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Layout | Use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `qwen3tts.yaml` | 1 | Talker and codec on one worker | 0.6B default |
-| `qwen3tts_split.yaml` | 1 | Codec on a second worker on GPU 0, `mps: true` | 0.6B throughput at high concurrency, slower at concurrency 1 |
-| `qwen3tts_1p7b.yaml` | 1 | One worker, bf16 codec, first chunk of 4 frames, 511 codec streams | 1.7B default |
-| `qwen3tts_1p7b_split.yaml` | 1 | Codec on a second worker on GPU 0, no MPS | Lower first-audio latency at high concurrency |
-| `qwen3tts_voicedesign.yaml` | 1 | One worker | VoiceDesign default |
-| `qwen3tts_base.yaml` | 1 | RefEncoder, Talker and codec on one worker, 2304 KV pages for an 80 GB GPU | Base default, sized for an 80 GB GPU |
-| `qwen3tts_base_split.yaml` | 1 | Talker, codec and RefEncoder on three workers on GPU 0, `mps: true` | Base throughput from concurrency 8 up |
+| `qwen3tts.yaml` | 1 | Talker and codec on one worker | The 0.6B default. |
+| `qwen3tts_split.yaml` | 1 | Codec on a second worker on GPU 0, `mps: true` | 0.6B throughput at high concurrency, slower at concurrency 1. |
+| `qwen3tts_1p7b.yaml` | 1 | One worker, bf16 codec, first chunk of 4 frames, 511 codec streams | The 1.7B default. |
+| `qwen3tts_1p7b_split.yaml` | 1 | Codec on a second worker on GPU 0, no MPS | Lower first-audio latency at high concurrency. |
+| `qwen3tts_voicedesign.yaml` | 1 | One worker | The VoiceDesign default. |
+| `qwen3tts_base.yaml` | 1 | RefEncoder, Talker and codec on one worker, 2304 KV pages | The Base default, sized for an 80 GB GPU. |
+| `qwen3tts_base_split.yaml` | 1 | Talker, codec and RefEncoder on three workers on GPU 0, `mps: true` | Base throughput from concurrency 8 up. |
 
 Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`.
 
@@ -169,9 +171,9 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `voice`, `instructions`, `temperature`, `top_p` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `voice`, `instructions`, `temperature`, `top_p` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `voice` | `vivian` | A CustomVoice speaker, case-insensitive. An unknown one gets a 400 that lists them. Refused on VoiceDesign and Base. |
 | `language` | automatic | For example `English`. |
@@ -182,7 +184,9 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `instructions`, `tempera
 | `max_output_tokens` | the checkpoint's default, and clones also stop within a text-based budget | Codec frames. |
 | `sentence_chunking` | on from 600 characters | Ordered sentence chunks of about 400 characters. |
 
-Deployment settings:
+<AccordionGroup>
+
+<Accordion title="Deployment knobs">
 
 | Knob | Default | Effect |
 |---|---|---|
@@ -191,10 +195,14 @@ Deployment settings:
 | `model_kwargs.depth_kernel` | `false` | Runs the code predictor's loop as one persistent kernel on a Hopper GPU with 128 or more SMs and Triton 3.7 or later, outside MPS. Otherwise startup logs the reason and runs the loop. Codes can differ from the loop's at near-ties. |
 | `model_kwargs.audio_watermark` | off | `{enabled: true, message: 0xBEEF, alpha: 1.0}` marks the output with AudioSeal. Needs the `audioseal` extra. Check files with `python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav` (needs the `audio` extra). |
 | `resources.talker_attn.decode_tensor_cores` | `false` | Decode rows use FlashInfer's CUDA-core kernel, since every checkpoint has two query heads per KV head. `true` selects the tensor-core kernel. |
-| `resources.codec_state.max_slots` | 257 | Codec streams plus one sink slot. A new stream past it waits for a slot. |
+| `resources.codec_state.max_slots` | 257 | Codec streams plus one spare slot that padding rows use. A new stream past it waits for a slot. |
 | `resources.talker_kv.max_num_pages` | model default | Talker KV pool in pages of 128 tokens. |
 
-Benchmark the OpenAI route with the shared streaming client, from the root of a checkout with the `eval` extra:
+</Accordion>
+
+<Accordion title="Benchmark the OpenAI route">
+
+Run the shared streaming client from the root of a checkout with the `eval` extra:
 
 ```bash
 python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 \
@@ -202,6 +210,10 @@ python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 
     --language English --concurrency 8 --repeats 3 --out results/mstar_c8.json \
     --save-audio-dir results/mstar_c8_wav
 ```
+
+</Accordion>
+
+</AccordionGroup>
 
 ## Limits {#limits}
 
@@ -211,4 +223,4 @@ python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 
 - Every request reserves its prompt plus its length cap at admission. A request for the checkpoint's 8192 frames takes about 66 pages, so `qwen3tts_base.yaml` admits 34 of those at once, and the rest wait.
 - A clone without `max_output_tokens` stops within a budget set by its text length, so a runaway clone does not decode to the 8192-frame cap. Live text has no budget.
 - `speed` is not a Qwen3-TTS control and is logged as ignored.
-- The codec does not run on a side stream (`side_stream`), and no Qwen3-TTS config sets it.
+- In a one-worker config, the Talker's decode steps wait behind each codec chunk, since the codec cannot run on a second CUDA stream (`side_stream`). The `_split` configs put the codec on its own worker.

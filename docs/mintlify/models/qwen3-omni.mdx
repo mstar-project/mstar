@@ -1,9 +1,11 @@
 ---
 title: "Qwen3-Omni"
-description: "Request a transcript and a spoken answer from the same chat turn."
+description: "Get a text answer and a spoken answer from the same chat turn."
 ---
 
 Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](/models#speech-generation-and-conversation).
+
+The model runs in stages. The audio and vision encoders feed the Thinker, an LLM that writes the text reply. The Talker, a smaller LLM, turns the Thinker's output into codec tokens, and its code predictor fills in each frame's other codebooks. Code2Wav decodes the tokens to audio.
 
 ## Install and start {#serve}
 
@@ -26,7 +28,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Ask for a spoken reply {#spoken-reply}
 
-Save a picture as `scene.png`. The SDK prints the transcript and writes a WAV. curl saves the accompanying PCM.
+Save a picture as `scene.png`. The SDK prints the text reply and writes the spoken reply to a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 24 kHz.
 
 **Python SDK**
 
@@ -65,21 +67,25 @@ with open("reply.pcm", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `configs/qwen3omni_colocated.yaml` | 1 | every node on one GPU | One 80 GB GPU. Its 176-page Thinker pool holds about 22K tokens of prompt and output, shared by all requests. |
-| `configs/qwen3omni_2gpu.yaml` | 2 | Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0 | The default. 1,024 Thinker KV pages (128k tokens) plus 1,024 host pages. |
-| `configs/qwen3omni_2gpu_h100.yaml` | 2 | the encoders move to the Talker's GPU | 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages. |
-| `configs/qwen3omni_2gpu_large_kv.yaml` | 2 | as the default | H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), no host pages. |
-| `configs/qwen3omni_pd_2gpu.yaml` | 2 | Thinker prefill on GPU 0 with the other nodes, decode on GPU 1 | Prefill and decode apart, on two GPUs. |
-| `configs/qwen3omni.yaml` | 3 | encoders and Code2Wav, Thinker and Talker each on a GPU | One stage per GPU. |
-| `configs/qwen3omni_pd_disaggregated.yaml` | 3 | Thinker prefill on GPU 0, decode on GPU 1, Talker on GPU 2 | Prefill and decode apart, with the Talker alone. |
-| `configs/qwen3omni_thinker_tp2.yaml` | 3 | Thinker at TP2 | The Thinker over two GPUs. |
-| `configs/qwen3omni_thinker_ep2.yaml` | 3 | Thinker at TP2 with expert-parallel MoE | Each rank holds 64 of the 128 experts at full width, and attention stays TP. |
-| `configs/qwen3omni_full_tp2.yaml` | 4 | Thinker at TP2, Talker at TP2 | Both LLMs over two GPUs each. |
-| `configs/qwen3omni_thinker_tp4_sp2.yaml` | 8 | Thinker at TP4 x SP2 | Long prompts, up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair. |
+| `qwen3omni_colocated.yaml` | 1 | every stage on one GPU | One 80 GB GPU. Its 176-page Thinker pool holds about 22K tokens of prompt and output, shared by all requests. |
+| `qwen3omni_2gpu.yaml` | 2 | Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0 | The default. 1,024 Thinker KV pages (128k tokens) plus 1,024 host pages. |
+| `qwen3omni_2gpu_h100.yaml` | 2 | the encoders move to the Talker's GPU | 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages. |
+| `qwen3omni_2gpu_large_kv.yaml` | 2 | as the default | H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), no host pages. |
+| `qwen3omni_pd_2gpu.yaml` | 2 | Thinker prefill on GPU 0 with the other stages, decode on GPU 1 | Prefill and decode apart, on two GPUs. |
+| `qwen3omni.yaml` | 3 | encoders and Code2Wav, Thinker and Talker each on a GPU | One stage per GPU. |
+| `qwen3omni_pd_disaggregated.yaml` | 3 | Thinker prefill on GPU 0, decode on GPU 1, Talker on GPU 2 | Prefill and decode apart, with the Talker alone. |
+| `qwen3omni_thinker_tp2.yaml` | 3 | Thinker at TP2 | The Thinker over two GPUs. |
+| `qwen3omni_thinker_ep2.yaml` | 3 | Thinker at TP2 with expert-parallel MoE | Each Thinker GPU holds 64 of the 128 experts at full width, and attention stays TP. |
+| `qwen3omni_full_tp2.yaml` | 4 | Thinker at TP2, Talker at TP2 | Both LLMs over two GPUs each. |
+| `qwen3omni_thinker_tp4_sp2.yaml` | 8 | Thinker at TP4 x SP2 | Long prompts, up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair. |
 
-The others serve 32768 tokens a request.
+Every config except `qwen3omni_thinker_tp4_sp2.yaml` serves 32768 tokens a request.
+
+<Note>
+`qwen3omni_2gpu_large_kv.yaml` has no host pages and sets no `max_concurrent_requests`. Set the cap, 8 at the full 32k context, or requests wait until they time out once its pool is full.
+</Note>
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -97,15 +103,17 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `ignore_eos` | `false` | Decode past the Thinker's stop token. |
 | `seed` | | Seeds the request's sampling. |
 
-Deployment keys in the YAML:
+<Accordion title="Deployment knobs in the YAML">
 
-| Key | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
-| `model_kwargs.codec_chunk_schedule` | `[12, 13]` | Streamed audio starts after 12 codec frames (0.96 s), then 13, then `codec_chunk_frames` (25) behind `codec_left_context_frames` (25). `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
+| `model_kwargs.codec_chunk_schedule` | `[12, 13]` | The sizes of the first streamed audio chunks, in codec frames. The first holds 12 frames (0.96 s) and the second 13. After them, each chunk holds `codec_chunk_frames` (25) new frames. Code2Wav decodes each chunk with up to `codec_left_context_frames` (25) earlier frames as context. `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
 | `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
 | `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. At the full 32k context: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
 | `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
 | `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
+
+</Accordion>
 
 ## Limits {#limits}
 

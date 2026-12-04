@@ -85,12 +85,12 @@ print(text.decode())
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `configs/command_a_plus_tp4.yaml` | 4 | TP4 | The default: 65536-token `max_seq_len`, FlashInfer's one-kernel all-reduce. Its 8192-page KV pool is sized for GB200. |
-| `configs/command_a_plus_tp8.yaml` | 8 | TP8 | Eight 80 GB GPUs, 8192-token `max_seq_len`, NCCL all-reduce. |
+| `command_a_plus_tp4.yaml` | 4 | TP4 | The default: 65536-token `max_seq_len`, FlashInfer's one-kernel all-reduce. Its 8192-page KV pool is sized for GB200. |
+| `command_a_plus_tp8.yaml` | 8 | TP8 | Eight 80 GB GPUs, 8192-token `max_seq_len`, NCCL all-reduce. |
 
-The image encoder runs once per image prompt beside the first LLM rank.
+The image encoder runs once per image prompt, on GPU 0 alongside part of the LLM.
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -101,13 +101,13 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 | `messages` | | Chat turns through the checkpoint's template. |
 | `max_output_tokens` | 2048 | Output budget. The model reasons before it answers, so give it room. |
 | `temperature`, `top_p`, `repetition_penalty` | 0.9, 0.95, 1.04 | Used where the checkpoint's `generation_config.json` sets none. `top_k`, `min_p`, `penalize_prompt` and `ignore_eos` are also read. |
-| `model_kwargs.checkpoint_dir` | | Deployment key: the local checkpoint directory. |
-| `model_kwargs.max_seq_len` | 8192 | Deployment key: the longest prompt plus output. |
+| `model_kwargs.checkpoint_dir` | | Deployment knob: the local checkpoint directory. |
+| `model_kwargs.max_seq_len` | 8192, or 65536 in `command_a_plus_tp4.yaml` | Deployment knob: the longest prompt plus output. |
 
 Images are tiled as transformers' `Cohere2VisionProcessor` tiles them: up to 12 tiles of 512x512 plus a thumbnail, 256 tokens each.
 
 ## Limits {#limits}
 
-- No OpenAI routes. See [No OpenAI adapter](/models#no-openai-adapter).
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).
 - A prompt plus `max_output_tokens` longer than `max_seq_len` is refused.
 - No FP8 weights, no prefill graph capture and no prefix cache.

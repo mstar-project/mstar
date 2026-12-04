@@ -3,7 +3,7 @@ title: "Muse Glimmer"
 description: "Choose a one- or two-GPU layout and read the answer to an image question."
 ---
 
-Muse-Glimmer-30B accepts text and images. Its reply contains separate channels addressed to the model itself and to the user.
+Muse-Glimmer-30B accepts text and images. It always reasons before it answers, and the reply text holds its reasoning followed by its answer.
 
 ## Install and start {#serve}
 
@@ -62,10 +62,10 @@ print(text.decode())
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `configs/muse_glimmer.yaml` | 1 | none | One 141 GB GPU. |
-| `configs/muse_glimmer_tp2.yaml` | 2 | TP2 | Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory. |
+| `muse_glimmer.yaml` | 1 | all on one GPU | One 141 GB GPU. |
+| `muse_glimmer_tp2.yaml` | 2 | TP2 | Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory. |
 
 Both keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
 

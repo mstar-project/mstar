@@ -5,9 +5,13 @@ description: "Choose the English, multilingual or Turbo checkpoint and clone a s
 
 Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Choose `chatterbox` for the English model, `chatterbox_multilingual` for a target language or `chatterbox_turbo` for the Turbo checkpoint.
 
+Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a second, and S3Gen turns them into audio with flow matching and a HiFT vocoder.
+
 ## Install and start {#serve}
 
 Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatterbox,chatterbox_multilingual]` and start `chatterbox_multilingual`.
+
+The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
 ### `chatterbox` {#run-chatterbox}
 
@@ -72,21 +76,21 @@ curl -fsS http://localhost:8000/v1/audio/speech \
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Concurrency cap | Layout |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `chatterbox.yaml`, `chatterbox_multilingual.yaml` | 1 | 30 | T3 and S3Gen on one worker |
-| `chatterbox_turbo.yaml` | 1 | 50 | T3 and S3Gen on one worker |
-| `chatterbox_split.yaml`, `chatterbox_multilingual_split.yaml`, `chatterbox_turbo_split.yaml` | 1 | as above | S3Gen on a second worker on the same GPU, with `mps: true` |
+| `chatterbox.yaml`, `chatterbox_multilingual.yaml` | 1 | T3 and S3Gen on one worker, at most 30 requests | The default for each checkpoint. |
+| `chatterbox_turbo.yaml` | 1 | T3 and S3Gen on one worker, at most 50 requests | The Turbo default. |
+| `chatterbox_split.yaml`, `chatterbox_multilingual_split.yaml`, `chatterbox_turbo_split.yaml` | 1 | S3Gen on a second worker on the same GPU, with `mps: true` and the same caps | More throughput at high concurrency, with a later first chunk. |
 
-The split configs pay only under CUDA MPS, which lets the two workers' kernels overlap: more throughput at high concurrency, a later first chunk. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
+The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `voice` | `default` | The checkpoint's voice, or a preset clip in the deployment's `voices_dir`, named with or without its extension. |
 | `ref_audio` | none | A clip to clone: a data URL or bare base64. An http(s) URL only when the server sets `MSTAR_ALLOW_REMOTE=1`. 5 to 30 s works best. |
@@ -99,13 +103,22 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` a
 | `language_id` | `default_language` (`en`) | Multilingual only. Accepts `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `ru`, `sv`, `sw`, `tr` and `zh`. |
 | `sentence_chunking` | off | `true` splits long text into sentence groups of up to 400 characters, at most 32. |
 
-The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
+<Accordion title="Deployment knobs in model_kwargs">
 
-Deployment `model_kwargs`: `max_new_tokens_limit` (1000 in the shipped configs, sized with `max_concurrent_requests` to fit the T3 KV pool, so raise `resources.t3_kv.max_num_pages` with it), `voices_dir`, `watermark`, `default_language`, `stream_chunk_tokens` (`0` synthesizes whole utterances, the reference path) and `stream_context_tokens`.
+| Knob | Default | Effect |
+|---|---|---|
+| `max_new_tokens_limit` | 1000 in the shipped configs | The largest speech-token budget a request may ask for. It is sized with `max_concurrent_requests` to fit the T3 KV pool, so raise `resources.t3_kv.max_num_pages` with it. |
+| `voices_dir` | none | The directory of preset clips that `voice` names. |
+| `watermark` | `true` | The deployment's default for the PerTh mark. |
+| `default_language` | `en` | Multilingual only: the language when a request sets no `language_id`. |
+| `stream_chunk_tokens` | 50 | Speech tokens in the second streamed chunk. Later chunks grow to 200. `0` synthesizes whole utterances, the reference path. |
+| `stream_context_tokens` | 25 | Already-decoded speech tokens each chunk keeps as context. |
+
+</Accordion>
 
 ## Limits {#limits}
 
-- Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops well before that, as in the reference package. Use `sentence_chunking: true` for long text.
+- Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops before that, as in the reference package. Use `sentence_chunking: true` for long text.
 - Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored, and so is `speed`.
 - `ref_audio` clips over 60 s or below 8 kHz are refused, and paths on the server are never read. Only the first 30 s of a clip is used. Turbo refuses a reference clip shorter than 5 s.
 - Startup refuses a `max_concurrent_requests` whose requests at `max_new_tokens_limit` do not fit the T3 KV pool.

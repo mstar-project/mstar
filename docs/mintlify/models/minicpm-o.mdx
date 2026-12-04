@@ -5,6 +5,8 @@ description: "Get a spoken answer about a picture or recording on one NVIDIA GPU
 
 MiniCPM-o 4.5 generates a text or spoken response to text, an image or an audio clip. Use the native API or the Python SDK.
 
+The image and audio encoders feed the LLM, which writes the reply. For a spoken reply, the TTS model turns the LLM's output into speech codes, and the Token2Wav vocoder (the `t2w_*` resources) turns those into audio.
+
 ## Install and start {#serve}
 
 The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting.
@@ -26,7 +28,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Ask for a spoken reply {#spoken-reply}
 
-Save a picture as `scene.png`. The SDK prints the transcript and writes a WAV. curl saves the accompanying PCM.
+Save a picture as `scene.png`. The SDK prints the text reply and writes the spoken reply to a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 24 kHz.
 
 **Python SDK**
 
@@ -65,9 +67,9 @@ with open("reply.pcm", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `configs/minicpm_o.yaml` | 1 | three workers with `mps: true` | The only shipped config: the LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode. |
+| `minicpm_o.yaml` | 1 | three workers with `mps: true` | The only shipped config: the LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode. |
 
 It caps `max_concurrent_requests` at 32 and gives the LLM's KV pool 512 host pages (`cpu_offload_pages`), so a full pool moves a request to the host instead of stalling.
 
@@ -84,11 +86,13 @@ Request knobs in `model_kwargs`:
 | `max_slice_nums` | 9 | Most slices an image is cut into, 1 to 9. |
 | `temperature`, `top_p`, `top_k`, `repetition_penalty` | 0.7, 0.8, 100, 1.02 | Upstream `chat()`'s recipe, kept over the checkpoint's file. |
 
-Deployment keys: each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_conv`, `t2w_vocoder` and `t2w_tail` each have one more slot than each `t2w_*_kv` (their sink), and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
+<Accordion title="Size the TTS and vocoder pools">
+Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_state` has one more slot than each `t2w_*_kv`, a spare slot that padding rows use, and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
+</Accordion>
 
 ## Limits {#limits}
 
-- No OpenAI routes. See [No OpenAI adapter](/models#no-openai-adapter).
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).
 - A spoken request with a system prompt of its own gets a 400 unless it sets `voice_prompt: false`.
 - Video input, upstream's `streaming_generate` and full duplex are not supported.
 - `mps: true` is refused off NVIDIA.

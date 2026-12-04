@@ -163,15 +163,15 @@ print(text.decode())
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `configs/qwen3_5_0.8b.yaml`, `_2b`, `_4b`, `_9b` | 1 | none | The default for each size. |
-| `configs/qwen3_5_9b_dp2.yaml` | 2 | a replica per GPU | Video traffic on two GPUs. Each replica runs its own vision encoder. |
-| `configs/qwen3_5_9b_tp2.yaml` | 2 | TP2 | One replica across two GPUs. The vision encoder runs on one rank while the other waits for it. |
-| `configs/qwen3_5_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_5_27b`, which has no one-GPU config. |
-| `configs/qwen3_8_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_8_27b`. |
+| `qwen3_5_0.8b.yaml`, `_2b`, `_4b`, `_9b` | 1 | all on one GPU | The default for each size. |
+| `qwen3_5_9b_dp2.yaml` | 2 | a replica per GPU | Video traffic on two GPUs. Each replica runs its own vision encoder. |
+| `qwen3_5_9b_tp2.yaml` | 2 | TP2 | One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it. |
+| `qwen3_5_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_5_27b`, which has no one-GPU config. |
+| `qwen3_8_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_8_27b`. |
 
-All of them set `max_seq_len: 32768`. Under DP2 the conductor sends each request to the cheaper replica, judged by live requests and the prompt's predicted prefix hit.
+All of them set `max_seq_len: 32768`. Under DP2 the [conductor](/architecture), which schedules requests, sends each request to the cheaper replica, judged by live requests and the prompt's predicted prefix hit.
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -189,17 +189,19 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `return_logprobs` | `false` | Adds each token's log-prob to its chunk's `metadata`. Needs `resources: sampler: enable_logprobs: true` in the config. |
 | `logprobs_mode` | `raw` | `processed` scores the token under the distribution it was drawn from. Needs `enable_processed_logprobs: true` as well. |
 
-Sampling defaults come from the checkpoint's `generation_config.json`, under whatever the request sets.
+Sampling defaults come from the checkpoint's `generation_config.json`. A value the request sets overrides them.
 
-Deployment keys in the YAML:
+Qwen3.5 mixes two kinds of layers. DeltaNet layers keep a fixed-size state per request (`gdn_state`), and full-attention layers keep KV pages (`kv_cache`).
 
-| Key | Default | Effect |
+Deployment knobs in the YAML:
+
+| Knob | Default | Effect |
 |---|---|---|
 | `resources.kv_cache.max_num_pages` | 2048 | KV pool size in 128-token pages. Raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. |
-| `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one for the sink. |
+| `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one spare slot that padding rows use. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
-| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache, at one rank only. |
-| `prefill_token_buckets` | | The captured prefill ladder per walk ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
+| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache. Used only when the LLM runs on one GPU. |
+| `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
 | `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
 
 `MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap gets a 400.
@@ -210,6 +212,6 @@ Deployment keys in the YAML:
 - A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
-- Prefix caching is off when the LLM spans more than one rank, as in the TP2 and TP4 configs.
+- Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.
 - The chat route returns one choice of plain text. It refuses tool calls, `n` above 1, stop sequences, OpenAI `logprobs`, `logit_bias`, presence and frequency penalties, and a `response_format` other than text.
 - An encoder step past the vision encoder's largest captured bucket (16384 patches, such as a long video at ordinary resolution) runs without the graph. The request still succeeds, with more launch overhead.

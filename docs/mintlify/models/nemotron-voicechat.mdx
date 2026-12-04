@@ -3,11 +3,13 @@ title: "Nemotron VoiceChat"
 description: "Test a recorded turn and keep a full-duplex conversation running."
 ---
 
-Nemotron VoiceChat listens and speaks simultaneously. Audio input advances the model’s clock, including while it replies. Use a user-only clip ending in a few seconds of silence for the first check.
+Nemotron VoiceChat listens and speaks simultaneously. Each step takes one 80 ms frame of incoming audio, also while the model replies, so it speaks only as long as audio keeps arriving. Use a user-only clip ending in a few seconds of silence for the first check.
 
 ## Install and start {#serve}
 
 The one-GPU default loads `nvidia/NVIDIA-NemotronLabs-VoiceChat-11B` and a tokenizer from the `nano/` directory of `pipecat-ai/NVIDIA-NemotronLabs-VoiceChat-11B-Spark`. Cache both for an offline deployment.
+
+A speech encoder turns your audio into frames for the LLM, which writes the reply text. The talker turns that text into codec tokens, and its codec decodes them to audio.
 
 ### `nemotron_duplex` {#run-nemotron-duplex}
 
@@ -26,7 +28,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Listen to a recorded turn {#recorded-turn}
 
-Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](/clients#realtime-conversation).
+Record mono speech at 16 kHz in `user.wav` with several seconds of silence after the speaker finishes. The model generates its reply during that silence in its fixed Aria voice. For a stereo demo recording, extract the user channel first. To set the opening system prompt, pass `text` in the native request. For a live call, set session `instructions` on [OpenAI Realtime](/clients#realtime-conversation). The SDK writes a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 22.05 kHz.
 
 **Python SDK**
 
@@ -63,12 +65,16 @@ with open("reply.pcm", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Layout | Use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `nemotron_duplex.yaml` | 1 | Encoder, LLM and talker on one GPU | Default |
-| `nemotron_duplex_disagg.yaml` | 2 | Encoder and LLM on rank 0, talker with its codec on rank 1 | Pipeline parallelism, with the same output |
+| `nemotron_duplex.yaml` | 1 | Encoder, LLM and talker on one GPU | The default. |
+| `nemotron_duplex_disagg.yaml` | 2 | Encoder and LLM on GPU 0, talker with its codec on GPU 1 | Pipeline parallelism, with the same output. |
 
-Both set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. To serve more, raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one, for the sink), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold. A live call that opens while the server is at the cap ends at once with a 503, while one-shot requests queue.
+Both set `max_concurrent_requests: 16`. Every per-session resource is sized for 32 sessions, so raising the cap to 32 needs no other change. A live call that opens while the server is at the cap ends at once with a 503, while one-shot requests queue.
+
+<Accordion title="Serve more than 32 sessions">
+Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one spare slot that padding rows use), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold.
+</Accordion>
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 

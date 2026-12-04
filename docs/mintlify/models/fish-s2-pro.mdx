@@ -3,7 +3,9 @@ title: "Fish Audio S2-Pro"
 description: "Synthesize 44.1 kHz speech with a reference voice and inline prosody control."
 ---
 
-Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to clone the voice, or send text alone to generate speech without a reference.
+Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to clone the voice, or send text alone to generate speech without a reference. For prosody, put tags in square brackets inline, such as `[laugh]`. They reach the model with the text.
+
+S2-Pro has two autoregressive (AR) models. The Slow AR writes one token per codec frame, and the Fast AR fills in the frame's other nine codebooks. A DAC codec decodes the frames to audio, and the RefEncoder encodes a reference clip.
 
 ## Install and start {#serve}
 
@@ -26,7 +28,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Synthesize a sentence {#synthesize}
 
-Record “Welcome aboard.” in `speaker.wav`, or substitute a clip of a few seconds and its exact transcript. The SDK writes a WAV. curl saves the PCM samples.
+Record “Welcome aboard.” in `speaker.wav`, or substitute a clip of a few seconds and its exact transcript. The SDK writes a WAV. curl saves raw mono 16-bit PCM at 44.1 kHz.
 
 **Python SDK**
 
@@ -64,17 +66,17 @@ with open("reply.pcm", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Layout | Use |
+| File | GPUs | Layout | When to use |
 |---|---|---|---|
-| `fish_s2_pro.yaml` | 1 | RefEncoder and AR on one worker, codec beside them, cap 64, warmup requests | Default |
+| `fish_s2_pro.yaml` | 1 | RefEncoder and AR on one worker, codec beside them, cap 64, warmup requests | The default. |
 
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `temperature`, `top_p` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `temperature`, `top_p` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
-| `ref_audio`, `ref_text` | none | A clip to clone (a data URL or bare base64, or an http(s) URL with `MSTAR_ALLOW_REMOTE=1`) and its transcript. |
+| `ref_audio`, `ref_text` | none | A clip to clone (a data URL or bare base64, or an http(s) URL with `MSTAR_ALLOW_REMOTE=1`) and its transcript. The SDK uploads a local file with `reference_audio="ref.wav"`. |
 | `temperature`, `top_p`, `top_k` | 0.8, 0.8, 30 | The reference's sampling defaults. |
 | `do_sample` | `true` | `false` decodes greedily. |
 | `repetition_penalty` | 1.0 (off) | M\*'s penalty counts the whole generation, not the reference's 16-token window. |
@@ -82,12 +84,12 @@ Request fields (on `/v1/audio/speech`, all but `temperature`, `top_p` and `seed`
 | `ignore_eos` | `false` | Decode all `max_new_tokens`, for fixed-length benchmarks. |
 | `sentence_chunking` | on from 600 characters | Ordered sentence chunks of about 400 characters. |
 
-Deployment settings:
+Deployment knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.codec_exact_fp32` | `false` | The codec decodes with TF32. `true` runs it in fp32 with TF32 off, so streamed audio matches the whole-utterance decode to within one int16 step. |
-| `resources.codec_state.max_slots` | 65 (64 streams and a sink slot) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
+| `resources.codec_state.max_slots` | 65 (64 streams and one spare slot that padding rows use) | A request holds a codec stream until it ends, and startup refuses a `max_concurrent_requests` above the streams. |
 | `resources.slow_ar_attn.flashinfer_backend` | `fa2` in the config | The attention backend for the Slow AR. |
 
 ## Limits {#limits}
