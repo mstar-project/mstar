@@ -57,6 +57,11 @@ class KVFormat(ABC):
         gives. `KVCache` binds it once per layer. The writes sit with their kernels in kv/cache.py, which imports this
         module, so each format imports its write when the cache asks for it."""
 
+    @abstractmethod
+    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+        """``attend(q, label, kv_cache_layer, layer_idx) -> o``, a kernel's attention over the stored NHD pages, with
+        what this format's pages need around it. An attention binds it once, when it binds to its pool."""
+
 
 @dataclass(frozen=True)
 class PlainKV(KVFormat):
@@ -84,6 +89,9 @@ class PlainKV(KVFormat):
         from mstar.engine.resources.kv.cache import _kv_scatter_nhd_eager
 
         return _kv_scatter_nhd_eager
+
+    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+        return attend
 
 
 @dataclass(frozen=True)
@@ -162,12 +170,16 @@ class Fp8KV(KVFormat):
     name = "fp8_e4m3"
     stored_dtype = torch.float8_e4m3fn
 
-    def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device):
+    def __init__(self, quant: KVQuant, tp_size: int, rank: int, device: torch.device, num_qo_heads: int):
         heads = kv_heads_of_rank(quant.k_scale.shape[1], tp_size, rank)
         # this rank's rows, [layers, its KV heads], moved to the device once
         self.k_scale, self.v_scale = (
             t[:, heads.start:heads.stop].contiguous().to(device) for t in (quant.k_scale, quant.v_scale)
         )
+        # [layers, query heads]: each KV head's scale over the query heads that read it, and one view a layer
+        group = num_qo_heads // len(heads)
+        self.k_scale_qo, self.v_scale_qo = (t.repeat_interleave(group, dim=1) for t in (self.k_scale, self.v_scale))
+        self._k_rows, self._v_rows = (tuple(t[:, :, None]) for t in (self.k_scale_qo, self.v_scale_qo))
         self._digest = quant.digest
 
     @property
@@ -185,10 +197,31 @@ class Fp8KV(KVFormat):
             quantize=partial(self.quantize, layer=layer),
         )
 
+    def nhd_read(self, attend: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]:
+        def folded(q, label, kv_cache_layer, layer_idx=None):
+            return self.unfold_o(attend(self.fold_q(q, layer_idx), label, kv_cache_layer, layer_idx), layer_idx)
+
+        return folded
+
+    def fold_q(self, q: torch.Tensor, layer: int | None) -> torch.Tensor:
+        """``q`` with each query head times the K scale of the KV head it reads in ``layer``."""
+        return _times_scale(q, self._k_rows, layer)
+
+    def unfold_o(self, o: torch.Tensor, layer: int | None) -> torch.Tensor:
+        """``o`` with each query head times the V scale of the KV head it read in ``layer``."""
+        return _times_scale(o, self._v_rows, layer)
+
 
 def _to_e4m3(x: torch.Tensor, scale: torch.Tensor) -> torch.Tensor:
     # torch's cast doesn't saturate, so without the clamp a value past 464 would store NaN
     return (x.float() / scale[:, None]).clamp(-_E4M3_MAX, _E4M3_MAX).to(torch.float8_e4m3fn)
+
+
+def _times_scale(x: torch.Tensor, rows: tuple[torch.Tensor, ...], layer: int | None) -> torch.Tensor:
+    if layer is None:
+        raise ValueError("a reader of an fp8 pool must pass the layer it reads, since each layer has its own scales")
+    # out= keeps x's dtype: the product is taken in fp32 and rounded once, where x * scale would return fp32
+    return torch.mul(x, rows[layer], out=torch.empty_like(x))
 
 
 # the quantized formats by name, each built from a `KVQuant` that names it

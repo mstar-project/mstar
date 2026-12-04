@@ -639,7 +639,7 @@ class KVManager(AttentionResource):
                 f"KV {name}: each rank of a quantized pool takes its TP rank's scale rows, so the pool's heads must "
                 f"split over TP alone, and they split {cfg._head_shards} ways over {tp_size} TP ranks"
             )
-            fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
+            fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device, cfg.num_qo_heads)
         self.kv_cache = KVCache(cfg, device, fmt, placement)
         self.name = name
         cp = placement

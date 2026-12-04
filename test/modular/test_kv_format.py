@@ -14,9 +14,12 @@ from mstar.engine.resources.kv.keys import fingerprint
 CPU = torch.device("cpu")
 
 
-def _fp8(k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0) -> Fp8KV:
+def _fp8(
+    k_scale: torch.Tensor, v_scale: torch.Tensor | None = None, tp: int = 1, rank: int = 0, num_qo_heads: int = 8,
+) -> Fp8KV:
     v_scale = k_scale if v_scale is None else v_scale
-    return Fp8KV(KVQuant("fp8_e4m3", "static", k_scale, v_scale, path="scales.safetensors"), tp, rank, CPU)
+    quant = KVQuant("fp8_e4m3", "static", k_scale, v_scale, path="scales.safetensors")
+    return Fp8KV(quant, tp, rank, CPU, num_qo_heads)
 
 
 def _stored(fmt: Fp8KV, k: torch.Tensor, layer: int = 0) -> torch.Tensor:
