@@ -3,7 +3,9 @@ title: "Generation parameters"
 description: "The shared sampling and generation knobs, their allowed values, and how each model reads them."
 ---
 
-The shared sampling parameters have the meanings below on models that use them. The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Model guides](/models)
+The shared sampling parameters have the meanings below on models that use them. Send them in `model_kwargs` on `/generate` and `/generate/ws`, and as keyword arguments to the [Python client](/api). On the OpenAI routes they are body fields, and a field OpenAI lacks, such as `top_k`, goes in `extra_body` in the OpenAI SDK ([OpenAI-compatible API](/clients#openai-compatible-api)).
+
+The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Model guides](/models)
 
 | Knob | Allowed | Meaning |
 |----|----|----|
@@ -14,8 +16,8 @@ The shared sampling parameters have the meanings below on models that use them. 
 | `repetition_penalty` | number `> 0` | `1` is off. Counts the prompt's tokens as well as generated ones unless `penalize_prompt` is `false`. A model whose sampler has no penalty refuses any value other than `1`. |
 | `penalize_prompt` | `true` / `false` | Whether `repetition_penalty` also counts the prompt (default `true`). |
 | `do_sample` | `true` / `false` | `false` is greedy, on a model that reads it per request (Fish S2 Pro). |
-| `seed` | signed 64-bit integer | If omitted, the server derives a seed from the request ID. Each sampler derives its own stream. The fused sampler uses each row’s seed. The FlashInfer batch path reads the first row’s seed. For repeatability on that path, send one request at a time. |
-| `max_output_tokens` | integer `>= 1` | In the model's output unit (text tokens, codec frames). `max_tokens`, `max_completion_tokens` and `max_new_tokens` are accepted as aliases, in that order of increasing precedence below `max_output_tokens` itself. A value above the model's limit is refused rather than cut short. |
+| `seed` | signed 64-bit integer | If omitted, the server derives a seed from the request ID. Each sampler derives its own stream. Some sampling paths draw a whole batch from its first request's seed, so concurrent requests can change a seeded request's tokens. Send one request at a time when output must repeat exactly. |
+| `max_output_tokens` | integer `>= 1` | In the model's output unit (text tokens, codec frames). `max_new_tokens`, `max_completion_tokens` and `max_tokens` are aliases. If several are sent, `max_output_tokens` wins, then `max_new_tokens`, then `max_completion_tokens`. A value above the model's limit is refused rather than cut short. |
 | `ignore_eos` | `true` / `false` | Keep generating past the end-of-sequence token, up to `max_output_tokens`. |
 | `return_token_ids` | `true` / `false` | Each text chunk's `metadata.token_ids` holds its sampled ids, stop tokens included. |
 | `return_logprobs` | `true` / `false` | Each chunk's `metadata.logprobs` holds its sampled tokens' log-probs. Needs `resources: {sampler: {enable_logprobs: true}}` in the deployment and a model that reports them (Qwen3.5). Otherwise the request gets a 400. |
@@ -29,6 +31,22 @@ The shared sampling parameters have the meanings below on models that use them. 
 | `guidance_scale` | number | Classifier-free guidance strength. |
 | `speed` | number `> 0` | Speech rate, for a model that reads it (Kokoro, OmniVoice). Any other model logs it as ignored. Only a sent `speed` is forwarded, not the OpenAI default of 1.0. |
 
-A string that spells a number is read as that number: `"0.7"` or `" 0.7 "` for a real-valued knob, `"5"` or `"5.0"` for an integer one (`"5e0"`, `"5.5"` and `"0x1"` are not integers and are a 400). Booleans stay strict: `"false"` is not a boolean, and `true` is not a number. `null` is the same as leaving the knob out: the model's default applies, which is the checkpoint's own `generation_config.json` value where it ships one. BAGEL and Orpheus are the exception: their files are the backbone's chat presets, so only their `do_sample: false` is read and the models' own defaults stay. MiniCPM-o keeps upstream `chat`'s defaults over its file. Multi-stage models take a stage prefix (`talker_temperature`, `code_predictor_top_k`) with the same rules. An unprefixed knob sets the primary stage (the thinker of Qwen3-Omni, the talker of Qwen3-TTS), and a prefixed one wins over it for its stage.
+## Value types {#value-types}
 
-Each model defines its other request fields. A request can succeed with an unknown key such as `temprature`. Models that declare the keys they read log ignored names the first time they see that set of names. LTX-2.5 also accepts `num_inference_steps` and `guidance_scale` and warns that its fixed schedule ignores them.
+A string that spells a number is read as that number: `"0.7"` or `" 0.7 "` for a real-valued knob, `"5"` or `"5.0"` for an integer one (`"5e0"`, `"5.5"` and `"0x1"` are not integers and are a 400). Booleans stay strict: `"false"` is not a boolean, and `true` is not a number.
+
+## Defaults {#defaults}
+
+`null` is the same as leaving the knob out: the model's default applies, which is the checkpoint's own `generation_config.json` value where it ships one. BAGEL and Orpheus are the exception: their files are the backbone's chat presets, so only their `do_sample: false` is read and the models' own defaults stay. MiniCPM-o keeps upstream `chat`'s defaults over its file.
+
+## Multi-stage models {#multi-stage-models}
+
+Multi-stage models take a stage prefix (`talker_temperature`, `code_predictor_top_k`) with the same rules. An unprefixed knob sets the primary stage (the thinker of Qwen3-Omni, the talker of Qwen3-TTS), and a prefixed one wins over it for its stage.
+
+## Other request fields {#other-fields}
+
+Each model defines its other request fields. LTX-2.5 also accepts `num_inference_steps` and `guidance_scale` and warns that its fixed schedule ignores them.
+
+<Warning>
+A request can succeed with an unknown key such as `temprature`. Models that declare the keys they read log ignored names the first time they see that set of names.
+</Warning>

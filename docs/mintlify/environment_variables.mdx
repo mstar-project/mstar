@@ -19,6 +19,13 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 | `MSTAR_TOKENIZE_PARALLEL` | `1` | Allow the tokenizer to set `TOKENIZERS_PARALLELISM=true` for a long prompt split across chunks. `0` preserves the caller’s setting. |
 | `MSTAR_TOKENIZE_CHUNK_CHARS` | `4096` | Split longer prompts for parallel encoding on supported models. `0` disables splitting. |
 | `MSTAR_TOKENIZE_MAX_CHUNKS` | `8` | Most chunks one prompt is cut into. |
+
+## Realtime turn detection {#realtime-turn-detection}
+
+Read when a `/v1/realtime` session turns on server turn detection.
+
+| Variable | Default | Meaning |
+|----|----|----|
 | `MSTAR_SILERO_VAD_PATH` | unset | Local Silero ONNX file for realtime `server_vad`. Otherwise use the file in the installed `silero-vad` package. A missing model prevents that session mode. |
 | `MSTAR_SMART_TURN_PATH` | unset | Local Pipecat Smart Turn v3 ONNX file for realtime `semantic_vad`. Otherwise use `smart-turn-v3.2-cpu.onnx` in the Hugging Face cache. Download it before use. |
 
@@ -53,9 +60,9 @@ The data worker validates these limits on startup. They apply across all files i
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_WIRE_CODEC` | `msgpack` | Control-message encoding across the deployment. Only `msgpack` is accepted. Any other value fails at startup. |
-| `MSTAR_ZMQ_TRANSPORT` | the constructor's protocol | Override control-message transport with `IPC` or `TCP`. |
-| `MSTAR_ZMQ_TCP_HOST` | `--host` (default `0.0.0.0`) | Host used for TCP control endpoints. |
-| `MSTAR_ZMQ_TCP_BASE_PORT` | `19000` | Base TCP control port. The API server uses the base, the conductor base+1 and worker ranks base+100+rank. |
+| `MSTAR_ZMQ_TRANSPORT` | `IPC` | Control-message transport: `IPC` (Unix sockets under `--socket-path-prefix`) or `TCP`. |
+| `MSTAR_ZMQ_TCP_HOST` | `127.0.0.1` | Host used for TCP control endpoints. |
+| `MSTAR_ZMQ_TCP_BASE_PORT` | `19000` | Base TCP control port. The API server uses the base, the conductor base+1, the data worker base+2 and worker ranks base+100+rank. Any other process takes a port from base+1000 to base+1999. |
 | `MSTAR_DEPLOYMENT_TOKEN` | random per launch | Namespaces the SHM tensor files and arena segments, so no two launches share names, also across containers that share `/dev/shm` (`--ipc=host`). The API server mints one per launch and the conductor and workers inherit it. Set it only when a launcher starts a deployment's processes separately: the same value in all of them, and a new value per launch. |
 | `MSTAR_KV_SHM_DIR` | `/dev/shm`, or `/tmp` if unavailable | Base directory for host-staged KV snapshots when remote KV transfer uses SHM. Each deployment makes a private child directory and holds a lock file there. Startup removes this user's directories that no live process holds. Workers that share snapshots must see the same filesystem. On a filesystem whose `flock` is per node (GPFS), do not point deployments on different nodes at one directory. |
 | `MSTAR_SHM_ARENA_SEGMENT_MB` | `256`, less on a small or crowded `/dev/shm` | Size of each committed arena segment. Check free space in `/dev/shm` before increasing it. |
@@ -83,6 +90,15 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_VIT_BATCHING` | `0` | Batch BAGEL vision inputs. Packed bf16 computation can change a greedy token. |
 | `MSTAR_VIT_ACCELERATOR_GRAPH` | `0` | Capture BAGEL vision block loops. Requires model graph capture. Tune the capture ladder with `prefill_token_buckets`. |
 | `MSTAR_VIT_ACCELERATOR_GRAPH_BATCH_SIZES` | `1,2,4` | BAGEL vision batch sizes to capture. With vision batching disabled, only batch size one can be captured. |
+| `MSTAR_FLEX_BACKEND` | unset | Waypoint ring-cache attention implementation. Select `TRITON` or `FLASH`. Automatic selection uses flash-attn-4 when available on supported Torch, otherwise Triton. |
+| `MSTAR_KOKORO_STEP_LOG` | unset | Log Kokoro’s batch size, bucket, frame groups and time on every step. Timing synchronizes the device. |
+| `MSTAR_OMNIVOICE_MODEL_PATH` | unset | Load an architecture-compatible OmniVoice checkpoint from this directory. |
+| `WAN22_VAE_DECODE_TILING` | the Wan2.2 config's `vae_decode_tiling`, `auto` | Wan2.2 VAE decode path. `auto` decodes untiled when free GPU memory is at least 1.3 times the estimated untiled peak for the output size, and tiled otherwise. `tiled` and `untiled` force one. The chosen path is logged per request. |
+
+<Accordion title="Cosmos3 capture and output settings">
+
+| Variable | Default | Meaning |
+|----|----|----|
 | `COSMOS3_DISABLE_ACCELERATOR_GRAPH` | unset | Any nonempty value disables Cosmos3 denoise, prefill and reasoner capture. The model config can also disable capture. |
 | `COSMOS3_DISABLE_PREFILL_ACCELERATOR_GRAPH` | unset | Any nonempty value disables Cosmos3 prompt-prefill captures while retaining denoise and reasoner decode captures. |
 | `COSMOS3_GEN_CAPTURE_RES` | `model_kwargs.gen_capture_image`, else `192x320,480x832,720x1280` | Cosmos3: image denoise resolutions to capture, as comma-separated `HxW`. A tier above `COSMOS3_GRAPH_MAX_LATENT_AREA` is still skipped. |
@@ -93,10 +109,8 @@ Per-model knobs, read when the model or its submodule is built.
 | `COSMOS3_COMPILE_VAE` | `1` | Cosmos3: `0`, `false`, `no` or `off` stops torch.compile of the VAE decode, which otherwise traces once per new output shape. |
 | `COSMOS3_PNG_COMPRESS` | `0` | Cosmos3: zlib level of PNG image outputs. PNG is lossless at every level, and a higher level trades encode time for size. |
 | `COSMOS3_X264_PRESET` | `ultrafast` | Cosmos3: libx264 preset for MP4 video outputs, encoded at CRF 18. |
-| `MSTAR_FLEX_BACKEND` | unset | Waypoint ring-cache attention implementation. Select `TRITON` or `FLASH`. Automatic selection uses flash-attn-4 when available on supported Torch, otherwise Triton. |
-| `MSTAR_KOKORO_STEP_LOG` | unset | Log Kokoro’s batch size, bucket, frame groups and time on every step. Timing synchronizes the device. |
-| `MSTAR_OMNIVOICE_MODEL_PATH` | unset | Load an architecture-compatible OmniVoice checkpoint from this directory. |
-| `WAN22_VAE_DECODE_TILING` | the Wan2.2 config's `vae_decode_tiling`, `auto` | Wan2.2 VAE decode path. `auto` decodes untiled when free GPU memory is at least 1.3 times the estimated untiled peak for the output size, and tiled otherwise. `tiled` and `untiled` force one. The chosen path is logged per request. |
+
+</Accordion>
 
 ## Compilation {#compilation}
 
@@ -107,17 +121,19 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_RECOMPILE_LIMIT` | `84` | Dynamo's recompile limit, clamped to \[8, 256\]. Raise it if the logs show `hit config.recompile_limit`. |
 | `MSTAR_KERNEL_TABLES` | unset | Search directories for kernel tuning tables, separated by the platform path separator. Use the same tables on all ranks. |
 | `MSTAR_COMPILE_DETERMINISTIC` | config's `knobs: compile_deterministic`, else `0` | Enable deterministic Inductor mode for Qwen3.5 decode captures. Its prefill, mixed and vision captures already use this mode. |
-| `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 (Triton 3.7.1 bundles 13.1.80) miscompiles some integer floor divisions on sm_103. Unset, on a compute capability 10.x GPU where only torch's ptxas is new enough, the conductor points its workers at `torch/bin/ptxas` and sets `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse the old ptxas's kernels. An existing cache tag is preserved and suffixed with `-ptxas-blackwell-<version>`. |
+| `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 miscompiles some integer floor divisions on sm_103, and Triton 3.7.1 bundles 13.1.80. If you leave it unset and only torch's ptxas is new enough, the conductor sets it to `torch/bin/ptxas` for its workers. The conductor also adds `-ptxas-blackwell-<version>` to `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse kernels from another ptxas. |
 | `TORCHINDUCTOR_CACHE_DIR` | `$XDG_CACHE_HOME/mstar/torchinductor` (`~/.cache/mstar/torchinductor`) | Persistent compiled-graph and autotuning cache. Set a writable path before launch. [Compile cache](/cold-start#compile-cache) |
 | `TRITON_CACHE_DIR` | `$TORCHINDUCTOR_CACHE_DIR/triton` | Persistent Triton kernel cache. An explicit value overrides the default derived from the Inductor cache. |
 
 ## Worker scheduling {#worker-scheduling}
 
+In these rows, speculation means the worker starting step N+1 while step N still runs on the GPU. It is not speculative decoding.
+
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_TP_ASYNC_SCHED` | config's `tp_async_sched`, else `1` | Enable async scheduling for lockstep nodes with `1` or a comma-separated list of node names. Use `0` for synchronous scheduling. Values must agree across ranks. Leave `MSTAR_ENGINE_STEP_SYNC=0` when enabled. |
 | `MSTAR_ENGINE_STEP_SYNC` | `0` | Wait for device outputs on every step. This reduces overlap and can help diagnose a full CUDA launch queue. |
-| `MSTAR_PRE_PLAN_SPEC` | config's `knobs: pre_plan`, else `1` | Plan speculative attention on a dedicated thread. `0` plans inline on the GPU thread. |
+| `MSTAR_PRE_PLAN_SPEC` | config's `knobs: pre_plan`, else `1` | Plan the next step on a separate thread while the current one runs. `0` plans inline on the GPU thread. |
 | `MSTAR_NUM_SLOTS` | `2` | Buffer slots rotated when a node double-buffers. Values below two become two for such nodes. |
 | `MSTAR_STEP_THREADS` | config's `knobs: step_threads`, else `threaded` | `threaded` divides step work between GPU and plan threads. `serial` performs host work on the main thread. |
 | `MSTAR_STEP_THREAD_CORE` | config's `knobs: step_thread_core`, else `auto` | Pins each worker's main, GPU and plan threads, and the API server's message thread and bridge, on CPUs of their own, so handoffs do not wait for a core to wake from deep idle. `off` pins nothing. `always`: three cores per worker, one for the API server. `siblings`: a worker's threads on one core's hardware threads. `auto` pins nothing and logs why. A number names the first worker's core. Servers sharing `/tmp` take different cores.  |
@@ -145,6 +161,8 @@ Per-model knobs, read when the model or its submodule is built.
 
 These values describe one launch. The launcher supplies them to its child processes.
 
+<Accordion title="Variables the launcher sets">
+
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_SHM_ARENA_PLAN` | set by the API server | Per-arena segment size and count selected at startup. `0x0` selects file transfer. |
@@ -159,7 +177,11 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
 
+</Accordion>
+
 ## Tests and debugging {#tests-and-debugging}
+
+<Accordion title="Test and diagnostic variables">
 
 | Variable | Default | Meaning |
 |----|----|----|
@@ -169,5 +191,7 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_QWEN_ASR_REPO` | `Qwen/Qwen3-ASR-1.7B` | `test/asr/test_qwen3_asr_parity.py`: the Qwen3-ASR checkpoint to compare. |
 | `MSTAR_QWEN_ASR_REF` | `refs/Qwen3-ASR` | `test/asr/test_qwen3_asr_parity.py`: a checkout of the qwen-asr SDK, which the reference transcripts come from. |
 | `MSTAR_QWEN_ASR_REF_SITE` | unset | `test/asr/test_qwen3_asr_parity.py`: a directory holding transformers 4.57, put first on the path of the subprocess that runs the SDK. Unset under transformers 5, the SDK comparison is skipped. |
+
+</Accordion>
 
 `MSTAR_SIM` and the `MSTAR_SIM_*` variables belong to `python -m mstar_sim`, a Linux-only simulator in the checkout that runs M\* on emulated GPUs for correctness tests. Its flags set them, and `mstar_sim/README.md` describes the rest.
