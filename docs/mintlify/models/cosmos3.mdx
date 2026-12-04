@@ -89,7 +89,7 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
 
 ## Deploy {#serve}
 
-Video uploads require TorchCodec. Sound output also needs a checkpoint with a sound tokenizer and the `ffmpeg` and `ffprobe` binaries.
+The `cosmos3` extra installs two video decoders. TorchCodec decodes uploads when FFmpeg's shared libraries are installed, and PyAV, which bundles its own, decodes them otherwise. Sound output needs a checkpoint with a sound tokenizer. On `/v1/videos/generations`, the server muxes the sound into the MP4 with the `ffmpeg` binary, and runs `ffprobe` when the request sets `fps`. Without them, that route returns the video without sound.
 
 <Accordion title="FlashAttention 3 wheel and cuDNN version">
 

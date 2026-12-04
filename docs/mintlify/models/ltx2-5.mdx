@@ -34,7 +34,7 @@ LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. 
 
 ## Deploy {#serve}
 
-Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate. LTX-2.5 support is in beta.
+`/v1/videos/generations` muxes the sound into the MP4 with the `ffmpeg` binary, and runs `ffprobe` when the request sets `fps`. Without them, that route returns the video without sound. The native API needs neither. LTX-2.5 support is in beta.
 
 <a id="run-ltx2-5"></a>
 <a id="configs"></a>
