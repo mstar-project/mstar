@@ -20,7 +20,7 @@ A speech encoder turns your audio into frames for the LLM, which writes the repl
       walks: [{ name: "encode", loop: "once per frame" }] },
     { name: "nano_llm", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
       walks: [{ name: "decode", loop: "once per frame", out: "text" }] },
-    { name: "eartts_talker", role: "dec", keeps: ["KV pages", "previous codes", "codec state"],
+    { name: "eartts_talker", role: "llm", keeps: ["KV pages", "previous codes", "codec state"],
       walks: [{ name: "talker_decode", loop: "once per token", out: "audio" }] },
   ]}
   edges={[
