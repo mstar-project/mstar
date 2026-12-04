@@ -267,7 +267,7 @@
   overflow-x: auto;
   padding: 28px 28px 24px;
   border: 1px solid var(--fig-rule);
-  border-radius: 12px;
+  border-radius: 16px;
   background: var(--fig-bg);
   color: var(--fig-ink);
   font-size: 14px;
@@ -275,7 +275,7 @@
 }
 
 .dark .mfig {
-  --fig-bg: #0b0c0c;
+  --fig-bg: #0c0d0f;
   --fig-ink: #e6e8eb;
   --fig-muted: #959ca5;
   --fig-rule: #24272b;
