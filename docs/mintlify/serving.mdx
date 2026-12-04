@@ -32,7 +32,7 @@ The YAML's `model:` field selects the model. Keep the key you pass to `mstar ser
 
 ## What's in a config {#config-files}
 
-Three keys are required. `model` picks the model, `node_groups` says which GPU each of its parts runs on, and `max_seq_len` has to be present, though startup only checks that it's there. The length limit that matters is each KV cache's own `max_seq_len` under `resources`. This [single-GPU BAGEL config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) puts all four of BAGEL's parts on GPU 0:
+Three keys are required. `model` picks the model, `node_groups` says which GPU each of its nodes runs on, and `max_seq_len` has to be present, though startup only checks that it's there. The length limit that matters is each KV cache's own `max_seq_len` under `resources`. This [single-GPU BAGEL config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) puts BAGEL's four nodes on GPU 0:
 
 ```yaml
 model: bagel
@@ -54,15 +54,15 @@ resources:
     cpu_offload_pages: 1024
 ```
 
-A replica on one GPU reuses prompt prefixes it has already cached. A model split across GPUs with tensor parallelism only shares those decisions across its GPUs if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every part that uses that cache has to run in the same group. With [replicas](#data-parallelism), each one keeps its own cache.
+A replica on one GPU reuses prompt prefixes it has already cached. A model split across GPUs with tensor parallelism only shares those decisions across its GPUs if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses that cache has to run in the same group. With [replicas](#data-parallelism), each one keeps its own cache.
 
 To turn prefix reuse off, set `prefix_cache: false` on the cache, or send it in one request's `model_kwargs`. Sliding-window caches can't reuse prefixes, and a model without a checkpoint identity only reuses prefixes once you give it a `prefix_cache_salt`. The [state contract](/contributing/state-contract) explains why.
 
-A resource's `dtype` sets what it stores in, or for attention, what its kernels plan in, for example `dtype: bfloat16` (`torch.bfloat16` works too). Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. It has to be a float type of at least 16 bits, so fp8 and fp4 fail at load: a quantized cache needs scales, not a cast. FlashInfer and dense attention only take float16 and bfloat16, so a float32 paged cache read through them fails at load too. Without `dtype`, a resource uses what the model declares for it, then its KV cache's dtype for an attention, then whatever its parts compute in. Recurrent state uses `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype) has the details.
+A resource's `dtype` sets what it stores in, or for attention, what its kernels plan in, for example `dtype: bfloat16` (`torch.bfloat16` works too). Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. It has to be a float type of at least 16 bits, so fp8 and fp4 fail at load: a quantized cache needs scales, not a cast. FlashInfer and dense attention only take float16 and bfloat16, so a float32 paged cache read through them fails at load too. Without `dtype`, a resource uses what the model declares for it, then its KV cache's dtype for an attention, then the dtype its nodes compute in. Recurrent state uses `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype) has the details.
 
-### Set a part's precision {#node-precision}
+### Set a node's precision {#node-precision}
 
-Each part of a model comes with a precision policy from the model: the dtype its parameters are cast to, which modules stay in fp32, and whether its forward runs under autocast, which is off unless the model turns it on. A `nodes:` block can tighten that for one deployment:
+Each node comes with a precision policy from the model: the dtype its parameters are cast to, which modules stay in fp32, and whether its forward runs under autocast, which is off unless the model turns it on. A `nodes:` block can tighten that for one deployment:
 
 ```yaml
 nodes:
@@ -71,7 +71,7 @@ nodes:
       param_dtype: float32     # also: fp32_modules: [...], autocast: false
 ```
 
-You can turn autocast off but not on, and add fp32 modules but not remove the model's. You can't set `param_dtype` on a part that keeps its build dtypes, and you can't widen a tensor the model builds narrower, since its weights would already be rounded. So `param_dtype: float32`, or an added fp32 module, fails on a part the model builds in bfloat16. Naming a part that isn't placed, or an unknown key, also fails at startup. The old top-level `autocast_dtype` key is gone, and setting it fails at startup. [Node precision](/adding_models#node-precision) covers the model side.
+You can turn autocast off but not on, and add fp32 modules but not remove the model's. You can't set `param_dtype` on a node that keeps its build dtypes, and you can't widen a tensor the model builds narrower, since its weights would already be rounded. So `param_dtype: float32`, or an added fp32 module, fails on a node the model builds in bfloat16. Naming a node that isn't placed, or an unknown key, also fails at startup. The old top-level `autocast_dtype` key is gone, and setting it fails at startup. [Node precision](/adding_models#node-precision) covers the model side.
 
 ### Limit concurrent requests {#kv-admission}
 
@@ -81,14 +81,18 @@ When a running request needs KV pages that other requests hold, M\* can preempt 
 
 ### Set the prefill budget {#chunked-prefill}
 
-`max_batch_tokens` caps how many prompt tokens a part processes in one step, for parts that can split a prompt into chunks. A lower budget keeps long prompts from stalling generation for other requests. This Qwen3.5 example sets one budget for the language model:
+`max_batch_tokens` caps how many prompt tokens a node processes in one step, for nodes that can split a prompt into chunks. A lower budget keeps long prompts from stalling generation for other requests. This Qwen3.5 example sets one budget for the language model:
 
 ```yaml
 max_batch_tokens:
   LLM: 512
 ```
 
-For a step that mixes prompt processing and generation, the mixed step's own budget is the cap. Qwen3-Omni, for example, takes `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Parts split with sequence parallelism (`sp_size` above one) always process whole prompts. The [scheduling keys](/reference/config#scheduling) list the rest.
+For a step that mixes prompt processing and generation, the mixed step's own budget is the cap. Qwen3-Omni, for example, takes `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Nodes split with sequence parallelism (`sp_size` above one) always process whole prompts. The [scheduling keys](/reference/config#scheduling) list the rest.
+
+### Set model defaults {#model-kwargs}
+
+`model_kwargs` in the YAML go to the model when it's built. Use them for choices that hold for the whole deployment, like the checkpoint or the number of cameras. Sampling settings, output length and voice usually belong in each request instead. Each [recipe](/models) lists what its model accepts, and [generation parameters](/reference/generation-parameters) covers the shared ones.
 
 ## Choose a layout {#placement}
 
@@ -101,15 +105,15 @@ Each worker process has a rank, and rank *n* runs on the *n*th visible GPU unles
 | Long prompts hold up generation for other requests | [Separate prefill and decode](#disaggregation) | `bagel_pd_disaggregated.yaml` |
 | An image or video request takes too long | [Split its guidance branches or tokens](#sequence-parallelism) | `wan22_cfg2_sp2_4gpu.yaml` |
 | A mixture-of-experts model | [Spread the experts](#expert-parallelism) | `qwen3omni_thinker_ep2.yaml` |
-| Two parts should run as separate workers but don't each need a GPU | [Share a GPU](#shared-gpu) | `qwen3tts_split.yaml` |
+| Two nodes should run as separate workers but don't each need a GPU | [Share a GPU](#shared-gpu) | `qwen3tts_split.yaml` |
 
-### Separate prefill and decode {#disaggregation}
+### Run replicas {#data-parallelism}
 
-`graph_walks` lets you send a part's prompt processing to one GPU and its generation to another. [BAGEL's disaggregated config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_pd_disaggregated.yaml) does prompt processing on GPU 0, and generation and image creation on GPU 1.
+Give the config enough GPUs for several full copies of the model. In [Qwen3.5 9B DP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_dp2.yaml) each GPU holds the whole model, and M\* sends each request to the replica with the least load and the best chance of a cached prefix. Set `routing_weights.prefix: 0` to route by load alone.
 
 ### Split weights across GPUs {#tensor-parallelism}
 
-List the GPUs in ascending order and set `tp_size`. The model has to support tensor parallelism for that part. In [Qwen3.5 9B TP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_tp2.yaml) only the language model is split, and the vision encoder stays on one GPU:
+List the GPUs in ascending order and set `tp_size`. The model has to support tensor parallelism for that node. In [Qwen3.5 9B TP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_tp2.yaml) only the language model is split, and the vision encoder stays on one GPU:
 
 ```yaml
 node_groups:
@@ -117,25 +121,21 @@ node_groups:
   - {node_names: [LLM], ranks: [0, 1], tp_size: 2}
 ```
 
+### Separate prefill and decode {#disaggregation}
+
+`graph_walks` sends a node's prompt processing to one GPU and its generation to another. [BAGEL's disaggregated config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_pd_disaggregated.yaml) does prompt processing on GPU 0, and generation and image creation on GPU 1.
+
 ### Split tokens or guidance branches {#sequence-parallelism}
 
-`sp_size` spreads a part's tokens over GPUs, and `cfg_size` gives each classifier-free guidance branch its own GPUs. Each copy of the part needs `cfg_size × sp_size × tp_size` GPUs, with the tensor-parallel ones next to each other. [Wan2.2's four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) runs two token shards for each guidance branch.
-
-### Run replicas {#data-parallelism}
-
-Give the config enough GPUs for several full copies of the model. In [Qwen3.5 9B DP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_dp2.yaml) each GPU holds the whole model, and M\* sends each request to the replica with the least load and the best chance of a cached prefix. Set `routing_weights.prefix: 0` to route by load alone.
+`sp_size` spreads a node's tokens over GPUs, and `cfg_size` gives each classifier-free guidance branch its own GPUs. Each copy of the node needs `cfg_size × sp_size × tp_size` GPUs, with the tensor-parallel ones next to each other. [Wan2.2's four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) runs two token shards for each guidance branch.
 
 ### Spread experts {#expert-parallelism}
 
-On a part that supports it, `ep_config: {parallel: ep}` puts whole experts on different tensor-parallel GPUs, while attention and the dense layers stay split as before. The number of experts has to divide evenly by the group size. [Qwen3-Omni Thinker EP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_thinker_ep2.yaml) is an example.
+On a node that supports it, `ep_config: {parallel: ep}` puts whole experts on different tensor-parallel GPUs, while attention and the dense layers stay split as before. The number of experts has to divide evenly by the group size. [Qwen3-Omni Thinker EP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_thinker_ep2.yaml) is an example.
 
 ### Share a GPU between workers {#shared-gpu}
 
 `rank_devices` can put several worker processes on one GPU. On NVIDIA, `mps: true` lets their kernels run at the same time, and needs `nvidia-cuda-mps-control` on your `PATH`. Give each worker a `gpu_memory_fraction` that leaves room for the others, their CUDA contexts and communication buffers. The [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml) does this.
-
-## Set model defaults {#model-kwargs}
-
-`model_kwargs` in the YAML go to the model when it's built. Use them for choices that hold for the whole deployment, like the checkpoint or the number of cameras. Sampling settings, output length and voice usually belong in each request instead. Each [recipe](/models) lists what its model accepts, and [generation parameters](/reference/generation-parameters) covers the shared ones.
 
 ## Require an API key {#api-key}
 
@@ -178,7 +178,7 @@ Timeline:
   total                                 886.5 ms
 ```
 
-The first chunk went out 198.6 ms after the request arrived (62.6 + 2.3 + 133.7), and the stream ran another 683.3 ms after that. The timeline is wall time. Its graph timings count CPU work and kernel launches, and postprocessing can overlap the next step. The transfer section shows time spent reading or registering tensors on each edge between parts, which can overlap the graph timings too.
+The first chunk went out 198.6 ms after the request arrived (62.6 + 2.3 + 133.7), and the stream ran another 683.3 ms after that. The timeline is wall time. Its graph timings count CPU work and kernel launches, and postprocessing can overlap the next step. The transfer section shows time spent reading or registering tensors on each edge between nodes, which can overlap the graph timings too.
 
 For GPU waits and costs shared across a batch, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). To watch a running server over time, [turn on metrics](/metrics#enable).
 
