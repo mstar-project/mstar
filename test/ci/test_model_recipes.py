@@ -377,7 +377,7 @@ class ModelRecipeTests(unittest.TestCase):
 
     def test_published_recipes(self):
         groups = json.loads((SITE / "docs.json").read_text())["navigation"]["groups"]
-        [recipes] = [group for group in groups if group["group"] == "Recipes"]
+        [recipes] = [group for group in groups if group["group"] == "Models"]
         catalog = (SITE / "models.mdx").read_text()
         rows = {}
         for line in catalog.splitlines():

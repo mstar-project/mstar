@@ -1,21 +1,31 @@
 ---
 title: "Reference"
 description: "Find the command, deployment setting, endpoint, or Python interface you need."
+sidebarTitle: "Overview"
 ---
 
 ## Run a server {#user-guides}
 
-| You need | Look here |
+| You need | Page |
 | --- | --- |
-| Flags for starting a server and choosing devices | [CLI reference](/reference/cli) |
-| The schema for a deployment YAML | [Configuration reference](/reference/config) |
-| A model key, checkpoint, or default GPU count | [Model catalog](/models#matrix) |
+| Flags for starting a server and choosing GPUs | [Launcher CLI](/reference/cli) |
+| Every key in a deployment YAML | [Deployment YAML](/reference/config) |
 | A process-wide setting and its default | [Environment variables](/environment_variables) |
+| A model key, checkpoint or default GPU count | [Model matrix](/models#matrix) |
 
 ## Call a server {#reference}
 
-Use the [HTTP reference](/reference/http-api) to check which routes a model provides. Use the [client guide](/clients) for working requests and streaming examples. The [metrics catalog](/metrics) defines the Prometheus series the server exports.
+| You need | Page |
+| --- | --- |
+| The routes each model serves, and OpenAI coverage | [HTTP and WebSocket routes](/reference/http-api) |
+| Message formats for `/generate/ws` and the openpi socket | [WebSocket protocols](/reference/websocket) |
+| Sampling settings and their allowed values | [Generation parameters](/reference/generation-parameters) |
+| The Python client's methods and result types | [Python SDK](/api) |
+| The Prometheus series the server exports | [Monitor a deployment](/metrics) |
 
-## Extend M* {#contributing}
+## Extend M\* {#contributing}
 
-The [model porting guide](/adding_models) follows one model from registration to its first output. Use the [client SDK reference](/api) for application calls.
+| You need | Page |
+| --- | --- |
+| Every `Model` and `NodeSubmodule` hook | [Model hooks](/reference/model-hooks) |
+| How a model declares its state | [Declare and use state](/contributing/state-contract) |

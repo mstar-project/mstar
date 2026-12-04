@@ -1,6 +1,7 @@
 ---
 title: "Evaluation and benchmarks"
 description: "Measure a served model's latency, throughput and output quality with repeatable runs and reports."
+sidebarTitle: "Run an evaluation"
 ---
 
 `python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [Full-Duplex-Bench v1.5](/evaluation/full-duplex).

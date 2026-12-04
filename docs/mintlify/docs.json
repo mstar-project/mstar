@@ -25,34 +25,32 @@
           "index",
           "why-mstar",
           "quickstart",
-          "installation",
           "hardware",
-          "models"
+          "installation",
+          "upgrading"
         ]
       },
       {
         "group": "Run a deployment",
         "pages": [
-          "clients",
-          "asr",
-          "models/lora",
           "serving",
+          "clients",
+          "models/lora",
           "metrics",
           "cold-start",
           {
-            "group": "Evaluation",
+            "group": "Evaluate a deployment",
             "pages": [
               "evaluation",
-              "evaluation/compare",
               "evaluation/full-duplex"
             ]
-          },
-          "upgrading"
+          }
         ]
       },
       {
-        "group": "Recipes",
+        "group": "Models",
         "pages": [
+          "models",
           {
             "group": "Text and multimodal chat",
             "pages": [
@@ -84,6 +82,7 @@
           {
             "group": "Speech recognition",
             "pages": [
+              "asr",
               "models/whisper-qwen-asr",
               "models/fastconformer-asr",
               "models/omnilingual-asr",
@@ -112,6 +111,7 @@
           "contributing/batching-and-placement",
           "contributing/state-contract",
           "contributing/worked-examples",
+          "evaluation/compare",
           "contributing/legacy-resources"
         ]
       },
@@ -121,10 +121,11 @@
           "reference",
           "reference/cli",
           "reference/config",
+          "environment_variables",
           "reference/http-api",
           "reference/websocket",
           "reference/generation-parameters",
-          "environment_variables",
+          "reference/model-hooks",
           "api"
         ]
       }
