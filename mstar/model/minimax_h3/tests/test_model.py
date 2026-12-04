@@ -598,7 +598,8 @@ def test_sequence_parallel_decode_gives_every_rank_the_one_nodes_frames(tmp_path
     for rank in range(world):
         assert torch.equal(torch.load(f"{out}.{rank}"), want)
     calls = [torch.load(f"{out}.{rank}.calls") for rank in range(world)]
-    assert calls[-1] == (0 if world > 3 else 1) and all(calls[:3]), calls  # one tile per clip
+    # one tile per clip: each rank decodes its own share of the 3 clips and no other
+    assert calls == {2: [2, 1], 4: [1, 1, 1, 0]}[world], calls
 
 
 def _sp_cfg():
