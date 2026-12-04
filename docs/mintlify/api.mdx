@@ -1,23 +1,56 @@
 ---
-title: "Python API reference"
-description: "Browse the Python module, class, and function reference generated from M* docstrings."
+title: "Python SDK reference"
+description: "Look up client methods, stream events and the binary format of returned media."
 ---
 
-The Python API reference is generated from module docstrings by Sphinx. It follows
-the package layout under `mstar/`, with subpackages, modules, classes, and functions.
+`MStarClient` wraps `POST /generate` and ships with `mstar-ai`. Create one client per server address and reuse its session. For a first request, see [Send requests](/clients#python-sdk).
 
-<Card title="Open the Python API reference" icon="code" href="https://mstar.stanford.edu/mstar/api.html">
-  Browse the generated reference on the existing documentation site.
-</Card>
+## Construct a client {#constructor}
 
-The generated reference remains on the Sphinx site while the narrative guides move
-to Mintlify. Python symbol links in these guides open their source module on GitHub.
+```python
+from mstar import MStarClient
 
-## Building the reference
+client = MStarClient("http://localhost:8000", timeout=600)
+```
 
-Sphinx imports the modules to read their docstrings, so the reference build needs
-the project's runtime environment (`pip install -e ".[dev]"` plus
-`docs/requirements.txt`), including PyTorch and the other core dependencies.
-See [the Sphinx configuration](https://github.com/mstar-project/mstar/blob/main/docs/conf.py)
-and [documentation workflow](https://github.com/mstar-project/mstar/blob/main/.github/workflows/docs.yml)
-for the build configuration.
+| Argument | Default | Use |
+| --- | --- | --- |
+| `base_url` | `http://localhost:8000` | Server root, without a `/v1` suffix. |
+| `timeout` | `600.0` seconds | HTTP timeout per request. `health()` uses ten seconds. |
+| `session` | new `requests.Session` | Supply your own session for pooling or proxies. |
+| `api_key` | `MSTAR_API_KEY` | Bearer credential for authenticated routes. |
+| `prefer_binary` | `False` | Request binary frames when streaming. Video-frame output already requests them. |
+| `enable_nvtx` | `False` | Record NVTX ranges around CUDA-client reads and decodes. |
+
+## Choose a method {#methods}
+
+| Method | Result |
+| --- | --- |
+| `generate(...)` | `GenerateResult`. Set `stream=True` for an iterator of events. Accepts `text`, `images`, `audio`, `video` and the desired `output_modalities`. |
+| `stream(**kwargs)` | Iterator over the same request as `generate(..., stream=True)`. |
+| `chat(prompt, ...)` | `GenerateResult` or stream. Accepts images, audio and output modalities. |
+| `generate_image(prompt, **kwargs)` | First generated image as bytes. |
+| `edit_image(prompt, image, **kwargs)` | Edited image as bytes. For a multi-reference model, supply a list of images. |
+| `tts(text, *, voice=None, reference_audio=None, **kwargs)` | `AudioBuffer`. Models that clone voices accept one reference clip. |
+| `transcribe(audio, *, language=None, text="", **kwargs)` | Transcript as a string. |
+| `voices()` | Preset voice IDs from `/v1/audio/voices`, when available. |
+| `health()` | Boolean readiness result. |
+
+Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/clients#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
+
+## Read results {#result-types}
+
+A completed `GenerateResult` exposes `.request_id`, `.text`, `.images` and `.audio`. `.raw` contains all decoded chunks with their modality, bytes and metadata. For complete MP4s and binary action arrays, request `stream=False` and read `.raw` to preserve the bytes. Raw RGB frame output uses `stream=True`.
+
+| Stream event | Payload |
+| --- | --- |
+| `TextChunk` | `.text` contains incrementally decoded UTF-8. |
+| `ImageChunk` | `.data` contains the encoded image. Use `.save(path)`. |
+| `AudioChunk` | `.pcm` contains PCM16 samples. Read `.sample_rate` and `.metadata`. |
+| `VideoFrameChunk` | `.to_numpy()` returns a read-only uint8 array shaped `[frame_count, height, width, 3]`. Read `.fps` for playback. |
+
+All four events carry `.metadata`. For completed audio, `AudioBuffer.to_wav(path)` preserves the stream’s sample rate and channels. `to_numpy()` returns int16 samples. For completed images, use `GenerateResult.save_image(path, index=0)`.
+
+## Generated reference {#generated-reference}
+
+For exact Python signatures and package modules, see the [generated Python API reference](https://m-star.org/mstar/api.html) or the [client source](https://github.com/mstar-project/mstar/tree/main/mstar/client).

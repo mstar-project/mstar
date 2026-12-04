@@ -60,6 +60,13 @@ this rule also appears in the [root contributor guide](../../CONTRIBUTING.md#doc
 and [AGENTS.md invariant 9](../../AGENTS.md#9-update-the-documentation). Check code blocks,
 tables, callouts, internal links, and section anchors in the local preview.
 
+When editing a reference, compare CLI flags and defaults with the parsers in
+`mstar/cli/main.py` and `mstar/api_server/entrypoint.py`. Check environment
+variables at their read sites and HTTP routes in `rust/server/src/main.rs`.
+For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against
+the shipped YAML, extras against `pyproject.toml`, and maturity against the
+README. Follow links to renamed sections in the preview.
+
 Converted headings have explicit IDs, such as `## Metrics {#serving-metrics}`.
 Keep an ID stable when editing a heading so incoming section links continue to
 work. For links within Mintlify, use `/page` or `/page#section-id`.
