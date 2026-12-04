@@ -59,8 +59,12 @@ from mstar.engine.resources.base import (
     head_shards,
 )
 from mstar.engine.resources.context_parallel import position_pools
-from mstar.engine.resources.draft.setup import set_up_draft
-from mstar.engine.resources.draft.startup import model_combined_walks, node_chunks_prompts
+from mstar.engine.resources.draft.startup import (
+    check_captures,
+    model_combined_walks,
+    node_chunks_prompts,
+    set_up_draft,
+)
 from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
 from mstar.engine.resources.kv.keys import fingerprint
@@ -1072,10 +1076,10 @@ class Engine:
         return self._submodules[node_name].precision.compute_dtype
 
     def _refuse_uncaptured_verify(self, ag_runners: Mapping[str, AcceleratorGraphRunner]) -> None:
-        """Each verifying node's checks on what capture left (`NodeDraft.check_captures`)."""
+        """Each verifying node's checks on what capture left (`check_captures`)."""
         for node_name, draft in self._drafts.items():
             mgmt = self._submodules[node_name]
-            draft.check_captures(mgmt.resources[draft.sampler_key], ag_runners.get(node_name), mgmt.resident)
+            check_captures(draft, mgmt.resources[draft.sampler_key], ag_runners.get(node_name), mgmt.resident)
 
     def _build_resident_planner(self, node_name: str, runner: AcceleratorGraphRunner) -> None:
         """Put ``node_name`` on resident tables if it can and the deployment
@@ -3896,7 +3900,7 @@ class Engine:
         if moved:
             self._release_resident_slot(node_name, request_id)
             if (draft := self._drafts.get(node_name)) is not None:
-                draft.mark_offloaded(request_id)
+                draft.ledger.mark_offloaded(request_id)
             if node_name in self._tp_leader_nodes:
                 self._journal(MoveKind.OFFLOAD, request_id, node=node_name, at=at)
         self._runner.readmit(request_id, node_name)
@@ -4102,7 +4106,7 @@ class Engine:
                 # in every branch: rank 0 marked it, and its results must be due at the
                 # same admit here, whichever state this rank's copy was in
                 if (draft := self._drafts.get(node_name)) is not None:
-                    draft.mark_offloaded(rid)
+                    draft.ledger.mark_offloaded(rid)
             elif self.residency(node_name, rid) is not Residency.ON_HOST:
                 logger.debug(
                     "Replay: %s already resident on %s", wire_rid, node_name,
@@ -4212,9 +4216,10 @@ class Engine:
         """Each verifying node's speculative decoding state (its counters, for the worker's metrics)."""
         return MappingProxyType(self._drafts)
 
-    def node_draft(self, node_name: str) -> "NodeDraft | None":
-        """``node_name``'s speculative decoding state, or None off a verifying node."""
-        return self._drafts.get(node_name)
+    def node_draft(self, node_name: str) -> "NodeDraft":
+        """``node_name``'s speculative decoding state; a KeyError off a verifying
+        node (`node_drafts` maps only verifying ones)."""
+        return self._drafts[node_name]
 
     def remove_request(self, request_id: str) -> set[str]:
         """Tear the request down on every resource. Returns the resources it

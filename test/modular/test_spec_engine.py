@@ -13,7 +13,7 @@ import pytest
 import torch
 from spec_toy import NODE, STOP, Driver, always_wrong, engine, every, oracle, reference, stub_offload
 
-from mstar.engine.resources.draft.setup import agreed_mode
+from mstar.engine.resources.draft.startup import agreed_mode
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.manager import RopeManager
@@ -302,7 +302,7 @@ def test_an_offload_marks_its_victim_and_its_results_come_due_at_its_first_admit
     driver.step([1])
     ledger = eng._drafts[NODE].ledger
     # row 2's result is recorded but not applied: a victim
-    assert ledger.pending(2) and not eng.node_draft(NODE).unrecorded(2)
+    assert ledger.pending(2) and not eng.node_draft(NODE).ledger.unrecorded(2)
     assert eng.offload_request(NODE, 2) > 0
     # nothing is applied at the offload: the host copy holds the reserved length, and the
     # results stay until the row's first admit back, which has them all due
@@ -337,7 +337,7 @@ def test_a_returning_row_with_an_unrecorded_result_trips_its_first_admit():
     driver.add(1, PROMPTS[1], 30)
     ledger = eng._drafts[NODE].ledger
     ledger.committed([1], {"kv": "main", "rope": "main"}, [4])
-    assert eng.node_draft(NODE).unrecorded(1)
+    assert eng.node_draft(NODE).ledger.unrecorded(1)
     ledger.mark_offloaded(1)
     with pytest.raises(RuntimeError, match="never recorded"):
         ledger.take_due(ledger.next_step, {1})
@@ -793,7 +793,7 @@ def test_a_drafters_layer_set_bound_by_other_than_its_layers_is_refused():
     from torch import nn
 
     from mstar.engine.resources.convenience import AttentionCallable
-    from mstar.engine.resources.draft.setup import layer_set_problem
+    from mstar.engine.resources.draft.startup import layer_set_problem
     from mstar.engine.resources.kv.config import KVLayerSet
 
     joined = KVLayerSet("kv", "draft", 2, 1, 8)
@@ -1050,16 +1050,16 @@ def test_a_verifying_node_on_a_pool_with_no_host_pool_is_warned_about(caplog):
     Negative control: a pool with host pages gets no warning."""
     import logging
 
-    from mstar.engine.resources.draft.setup import warn_hostless
+    from mstar.engine.resources.draft.startup import warn_hostless
     from mstar.engine.resources.kv.manager import KVManager
 
-    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.setup"):
+    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.startup"):
         engine(3, oracle)
     warned = [r.getMessage() for r in caplog.records if "no host pool" in r.getMessage()]
     assert len(warned) == 1 and "KV 'kv'" in warned[0], warned
     caplog.clear()
     hosted = KVManager.__new__(KVManager)
     hosted.config = SimpleNamespace(cpu_offload_pages=4)
-    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.setup"):
+    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.startup"):
         warn_hostless(NODE, {"kv": hosted})
     assert not any("no host pool" in r.getMessage() for r in caplog.records)

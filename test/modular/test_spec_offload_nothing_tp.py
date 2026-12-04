@@ -58,7 +58,7 @@ def _rank():
     # row 2's last result is recorded and not yet applied: rank 0 may pick it as a victim
     driver.step([1, 2])
     driver.step([1])
-    assert eng._drafts[NODE].ledger.pending(2) and not eng.node_draft(NODE).unrecorded(2)
+    assert eng.node_draft(NODE).ledger.pending(2) and not eng.node_draft(NODE).ledger.unrecorded(2)
     return eng, driver
 
 

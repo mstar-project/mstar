@@ -287,9 +287,9 @@ def test_the_take_back_moves_lengths_never_pages_and_refuses_too_much():
 
 def _offload(node: _Node, rid: int, marked: bool) -> None:
     """What rank 0's `Engine.offload_request` does to a verifying row once the offload
-    frees pages, through the engine's own calls: the row gives up its slot
-    (`Engine._release_resident_slot`), and (``marked``) its results come due at its first
-    admit back (`NodeDraft.mark_offloaded`). Nothing is applied at the offload."""
+    frees pages: the row gives up its slot (`Engine._release_resident_slot`), and
+    (``marked``) the ledger marks it, so its results come due at its first admit back
+    (`VerifyLedger.mark_offloaded`). Nothing is applied at the offload."""
     from mstar.engine.engine import Engine
 
     eng = Engine.__new__(Engine)

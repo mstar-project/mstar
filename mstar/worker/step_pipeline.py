@@ -738,7 +738,7 @@ class StepPipeline:
         nothing on the host that knows its length, so this is checked once here, ahead of every choice the pools
         and the fallback eviction make."""
         for node in self._verifying_nodes:
-            rows = self.engine_manager.get_engine(node).node_draft(node).unrecorded_rows()
+            rows = self.engine_manager.get_engine(node).node_draft(node).ledger.unrecorded_rows()
             if rows:
                 raise RuntimeError(f"preemption on {node} with unrecorded verify results: {rows}")
 

@@ -6,7 +6,7 @@ import logging
 import time
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
-from typing import NamedTuple
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 import torch
@@ -17,6 +17,10 @@ from mstar.engine.resources.draft.drafter import VERIFY_ACCEPTED, VERIFY_STOPPED
 from mstar.engine.resources.draft.ledger import VerifyLedger
 from mstar.engine.resources.step import ResourceStep, Segment
 from mstar.utils.profiler import phase_end, phase_start
+
+if TYPE_CHECKING:
+    from mstar.engine.engine import ExecutingBatch
+    from mstar.model.submodule_base import BatchedModelOutput, HostRows
 
 logger = logging.getLogger(__name__)
 
@@ -90,8 +94,8 @@ class TokenCut:
 
 class NodeDraft:
     """One verifying node on this engine: its mode, its ledger, and the calls
-    the engine and worker make for it at admit, commit, postprocess and
-    offload. Built by `set_up_draft`. The token cut keeps each request's
+    the engine and worker make for it at admit, commit and postprocess; the
+    ledger is reached directly (``.ledger``). Built by `set_up_draft`. The token cut keeps each request's
     emitted count, handle-keyed and purged on removal, since a verify step's
     budget is in tokens and the decode loop counts iterations."""
 
@@ -132,53 +136,22 @@ class NodeDraft:
     def asynchronous(self) -> bool:
         return self.mode == DraftMode.ASYNCHRONOUS
 
-    # What preemption and the worker ask of a row
-
-    def pending(self, rid: int) -> bool:
-        """``rid`` holds a verify result not yet applied (`VerifyLedger.pending`)."""
-        return self.ledger.pending(rid)
-
-    def returning(self, rid: int) -> bool:
-        """``rid`` moved to the host since its last admit, and holds its verify
-        results until the next (`VerifyLedger.returning`)."""
-        return self.ledger.returning(rid)
-
-    def unrecorded(self, rid: int) -> bool:
-        """``rid`` has a committed verify step whose result is not recorded yet,
-        so nothing on the host knows its length. A diagnostic for preemption's
-        checks (`Preemption._move`); what fails closed is `VerifyLedger.take_due`,
-        which raises on such a result at the row's first admit back, on every rank."""
-        return self.ledger.unrecorded(rid)
-
-    def unrecorded_rows(self) -> list[int]:
-        """The rows with a committed verify step not recorded yet."""
-        return self.ledger.unrecorded_rows()
-
-    def mark_offloaded(self, rid: int) -> None:
-        """``rid`` gave up its slot to an offload: what it holds is due at its
-        first admit back (`VerifyLedger.mark_offloaded`). Every rank marks it from
-        the same journaled offload. Only this node's ledger is marked: a
-        verifying node that shares a resource with another node never runs
-        asynchronous (`agreed_mode`), and the synchronous rule makes all its
-        held results due anyway."""
-        self.ledger.mark_offloaded(rid)
-
     # A verify step's postprocess, on the worker's main thread
 
-    def _seq_of(self, batch) -> int | None:
+    def _seq_of(self, batch: ExecutingBatch) -> int | None:
         """The ledger's number for ``batch``, an `ExecutingBatch`, when it is a committed verify step."""
         if batch.verify_seq is None or batch.step_context.graph_walk != self.walk:
             return None
         return batch.verify_seq
 
-    def void_step(self, batch) -> None:
+    def void_step(self, batch: ExecutingBatch) -> None:
         """``batch`` committed and failed before its postprocess recorded it: its
         rows are failed and torn down, so nothing will take it back, and no later
         admit may wait on its result."""
         if batch.verify_seq is not None:
             self.ledger.void(batch.verify_seq)
 
-    def record_step(self, batch, outputs) -> None:
+    def record_step(self, batch: ExecutingBatch, outputs: BatchedModelOutput) -> None:
         """A verify step's result, for a postprocess that leaves before its
         token cut (every row stopped or failed): the take-back still needs it.
         After the step's completion event."""
@@ -196,7 +169,7 @@ class NodeDraft:
             rids, accepted = outputs.row_request_ids, outputs.check_stop_buffers[VERIFY_ACCEPTED].cpu()
         self.ledger.record(seq, rids, accepted.reshape(-1).numpy())
 
-    def cut_step(self, batch, outputs, host_rows) -> None:
+    def cut_step(self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None) -> None:
         """The token cut of a verify step, in postprocess right after the stop
         check's host copy and before anything reads the outputs: each row's
         emitted output (the stop's buffer) is cut to its run, and the stop
@@ -224,48 +197,6 @@ class NodeDraft:
         # the views no longer describe the stored rows
         outputs.row_views = None
         phase_end("engine.verify.cut", t0)
-
-    # Startup, after capture
-
-    def check_captures(self, sampler, runner, planner) -> None:
-        """Fail startup for an asynchronous node whose capture left no verify
-        bucket (its batch cap would be 0, and every request would hang) or
-        planned one on the host (it would attend over the reserved lengths).
-        ``runner`` is the node's accelerator graph runner or None, ``planner``
-        its resident planner. Every input is agreed across ranks, so every rank
-        refuses alike; ``host_planned_by`` follows from the declarations and the
-        agreed mode, so a ``resident_gather`` must not branch on per-rank state.
-        A node that captures nothing still needs ``sampler``'s slot masters,
-        which its verify writes each row's token to: built here."""
-        if not sampler.has_slot_masters:
-            # eager verify steps read the masters by slot; no captured rows to size
-            sampler.build_accelerator_graph_buffers([], 1, 0)
-            if not sampler.has_slot_masters:
-                raise RuntimeError(
-                    f"speculative decoding on {self.node}: its sampler keeps no loop-back slots, which a "
-                    "verify walk reads its tokens from (MSTAR_DEVICE_LOOPBACK, or no DeviceLoopback)"
-                )
-        if not self.asynchronous:
-            return
-        if runner is None or runner.max_captured_bs(self.walk) == 0:
-            dropped = [] if runner is None else [str(key) for key in runner.dropped_buckets]
-            raise RuntimeError(
-                f"speculative decoding on {self.node}: asynchronous mode runs every verify step on a "
-                f"resident capture of walk {self.walk!r}, and capture left none (dropped: {dropped}); "
-                "set model_kwargs.draft.mode: synchronous, or free memory for the verify buckets"
-            )
-        if planner is None:
-            raise RuntimeError(f"speculative decoding on {self.node}: asynchronous verify with no resident planner")
-        planned = {
-            str(bucket): sorted(planner.host_planned_by[bucket])
-            for bucket in runner.captured_buckets(self.walk) if bucket in planner.host_planned_by
-        }
-        if planned:
-            raise RuntimeError(
-                f"speculative decoding on {self.node}: capture planned {planned} on the host, which an "
-                "asynchronous verify step can't prove exact. Declare the walk's attention with "
-                "AttentionStep(verify=True), or set model_kwargs.draft.mode: synchronous"
-            )
 
     def committed(self, graph_walk: str, rids: Sequence[int], step, resources: Mapping) -> int:
         """Right after the runner's commit of any step of the node, on the GPU
@@ -365,9 +296,7 @@ class NodeDraft:
             for key in [key for key in held if key[0] == rid]:
                 del held[key]
 
-    def cut(
-        self, seq: int, host_rows, request_infos: Mapping[int, object],
-    ) -> TokenCut:
+    def cut(self, seq: int, host_rows: HostRows, request_infos: Mapping[int, object]) -> TokenCut:
         """Record step ``seq``'s result and cut each row's run of ``accepted + 1``
         tokens at its first stop id (unless ``ignore_eos``) and at the budget
         left (``max_tokens``). Adds the stopped column to ``host_rows``, which

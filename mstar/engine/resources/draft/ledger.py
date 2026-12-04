@@ -26,7 +26,7 @@ the same journaled offload.
 from __future__ import annotations
 
 import threading
-from collections.abc import Collection, Mapping, Sequence
+from collections.abc import Collection, Iterable, Mapping, Sequence
 
 import numpy as np
 
@@ -65,14 +65,16 @@ class VerifyLedger:
     removal, offload) and the plan or GPU thread (the take-back pass), each
     under the lock.
 
-    `pending`, `returning` and `unrecorded` read without it, because the
-    resident planner asks them per row per step. Each is one membership test
-    of a dict or set keyed by an int handle, which runs atomically under the
-    GIL. The writers change those containers only by inserting, overwriting
-    or deleting one key at a time, so a reader sees a key either present or
-    absent, never a half-made container. (A ``_steps_of`` value is a set the
-    writers change in place, which a membership test of the dict doesn't
-    read.) `next_step` reads one int.
+    `pending` and `unrecorded` read without it: the resident planner calls
+    them per row per step (`ResidentPlanner.pending`, `.unrecorded`), where a
+    lock would cost per row. `returning` does too, for a single check. Each is
+    one membership test of a dict or set keyed by an int handle, which runs
+    atomically under the GIL, and the writers change those containers only
+    by inserting, overwriting or deleting one key at a time under the lock, so
+    a reader sees a key either present or absent. (A ``_steps_of`` value is a
+    set the writers change in place, which a membership test of the dict
+    doesn't read.) Two reads that must agree with each other take the lock
+    (`pending_not_returning`). `next_step` reads one int.
 
     Handle-keyed: a removed request's entries and offload mark go with it
     (`remove_request`), so a recycled handle never inherits one."""
@@ -108,8 +110,18 @@ class VerifyLedger:
 
     def unrecorded(self, rid: int) -> bool:
         """``rid`` has a committed verify step whose result postprocess has not
-        recorded yet: only the device knows how much of it was kept."""
+        recorded yet: only the device knows how much of it was kept. Also a
+        diagnostic for preemption's checks (`Preemption._check_verify_victims`);
+        what fails closed is `take_due`, which raises on such a result at the
+        row's first admit back, on every rank."""
         return rid in self._unrecorded
+
+    def pending_not_returning(self, rids: Iterable[int]) -> list[int]:
+        """Of ``rids``, those holding a result not applied and not marked by an
+        offload since their last admit: both read under the lock, so a writer
+        between the two reads can't make them disagree."""
+        with self._lock:
+            return [rid for rid in rids if rid in self._steps_of and rid not in self._returning]
 
     def unrecorded_rows(self) -> list[int]:
         """Every row with a committed verify step postprocess has not recorded."""
@@ -117,24 +129,25 @@ class VerifyLedger:
             return sorted(self._unrecorded)
 
     def count_commit(self) -> int:
-        """A step of the node that holds no verify rows committed. Returns its number."""
+        """A step of the node committed that records no rows: a step of another
+        walk, or a verify step on a node none of whose resources takes back
+        (`NodeDraft.committed`). Returns its number."""
         with self._lock:
             self._commits += 1
             return self._commits
 
     def committed(self, rids: Sequence[int], labels: Mapping[str, str], counted: Sequence[int]) -> int:
-        """A verify step of the node committed: its real ``rids``, per resource
-        key with a take-back its stream's label, and the span they counted per
-        row. Returns the step's number."""
+        """A verify step of the node committed: its real ``rids`` (one or more),
+        per resource key with a take-back its stream's label, and the span they
+        counted per row. Returns the step's number."""
         with self._lock:
             self._commits += 1
             seq = self._commits
-            if rids:
-                self._entries[seq] = _Entry(seq, dict(labels), dict(zip(rids, counted, strict=True)))
-                steps_of, unrecorded = self._steps_of, self._unrecorded
-                for rid in rids:
-                    steps_of.setdefault(rid, set()).add(seq)
-                    unrecorded[rid] = unrecorded.get(rid, 0) + 1
+            self._entries[seq] = _Entry(seq, dict(labels), dict(zip(rids, counted, strict=True)))
+            steps_of, unrecorded = self._steps_of, self._unrecorded
+            for rid in rids:
+                steps_of.setdefault(rid, set()).add(seq)
+                unrecorded[rid] = unrecorded.get(rid, 0) + 1
             return seq
 
     def record(self, seq: int, request_ids: Sequence[int], accepted: np.ndarray) -> None:
@@ -194,7 +207,13 @@ class VerifyLedger:
 
     def mark_offloaded(self, rid: int) -> None:
         """``rid`` was offloaded and gave up its resident slot: everything it
-        holds is due at its first admit back (`take_due`)."""
+        holds is due at its first admit back (`take_due`). Rank 0 marks it at
+        its offload and each follower at its replay of the journaled move, so
+        every rank applies its results at the same step. Only the offloading
+        node's ledger is marked, though the engine may also release the row's
+        slot on another node's planner that shares a resource: a verifying node
+        that shares one never runs asynchronous (`agreed_mode`), and the
+        synchronous rule makes all its held results due anyway."""
         with self._lock:
             self._returning.add(rid)
 

@@ -562,7 +562,7 @@ def explore_verify(rule="ledger", synchronous=False, nranks=2, steps=4, stage_or
 # ---------------------------------------------------------------------------
 #
 # Rank 0 offloads a row V while building step M and ships the move with M's
-# broadcast; it marks V (`NodeDraft.mark_offloaded`), and picks no victim while a
+# broadcast; it marks V (`VerifyLedger.mark_offloaded`), and picks no victim while a
 # row holds an unrecorded step (checked in `StepPipeline._handle_admit_failure`).
 # A follower replays the move when it arms M and marks V there. The check here
 # is the stricter one, that V's steps are all recorded on the follower by then,
