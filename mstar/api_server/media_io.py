@@ -201,6 +201,11 @@ class RefAudioTooLongError(ValueError):
     """A clip that opens as audio but runs past ``MAX_REF_AUDIO_SECONDS``."""
 
 
+_REF_AUDIO_TOO_LONG = (
+    f"ref_audio must be {MAX_REF_AUDIO_SECONDS:g} s or shorter; voice cloning needs a few seconds of speech"
+)
+
+
 #: The refusal of a bare-base64 ``ref_audio`` that is not audio the model decodes.
 BARE_REF_AUDIO_REFUSAL = (
     "server file paths are refused; ref_audio must be a data URL, an http(s) URL "
@@ -275,12 +280,16 @@ def _check_ref_audio_torchcodec(path: str) -> None:
     with _ref_audio_decodes:
         # Mono at a fixed rate: a small compressed upload can declare many
         # channels at a high rate, and decoding it natively takes gigabytes.
-        samples = AudioDecoder(
-            path, sample_rate=_REF_AUDIO_PROBE_RATE, num_channels=1
-        ).get_samples_played_in_range(0.0, MAX_REF_AUDIO_SECONDS + 1.0)
+        # The model's own loader caps the same decode, so the two measure the
+        # clip alike.
+        try:
+            samples = torchcodec_samples_capped(
+                path, MAX_REF_AUDIO_SECONDS, sample_rate=_REF_AUDIO_PROBE_RATE, num_channels=1,
+            )
+        except AudioTooLongError:
+            raise RefAudioTooLongError(_REF_AUDIO_TOO_LONG) from None
     if samples.duration_seconds == 0:
         raise ValueError("reference audio has no samples in its first seconds")
-    _require_ref_audio_seconds(samples.pts_seconds + samples.duration_seconds)
 
 
 def _check_ref_audio_soundfile(path: str) -> None:
@@ -307,9 +316,7 @@ def _require_ref_audio_rate(rate: int | None) -> None:
 
 def _require_ref_audio_seconds(seconds: float | None) -> None:
     if seconds is not None and seconds > MAX_REF_AUDIO_SECONDS:
-        raise RefAudioTooLongError(
-            f"ref_audio must be {MAX_REF_AUDIO_SECONDS:g} s or shorter; voice cloning needs a few seconds of speech"
-        )
+        raise RefAudioTooLongError(_REF_AUDIO_TOO_LONG)
 
 
 logger = logging.getLogger(__name__)
@@ -317,6 +324,12 @@ logger = logging.getLogger(__name__)
 REMOTE_MAX_BYTES = 64 * 2**20
 REMOTE_MAX_REDIRECTS = 3
 REMOTE_USER_AGENT = "mstar"
+# mstar-server (rust/server/src/media.rs) refuses with the same words (test_rust_openai_adapters' parity cases).
+# Every route that takes a media reference takes a data URL in its place; fetching is the operator's opt-in.
+REMOTE_MEDIA_DISABLED = (
+    "Remote media fetch is disabled on this server: send the media inline as a data: URL "
+    "(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"
+)
 _URL_SAFE = "".join(map(chr, range(0x21, 0x7F)))  # printable ASCII, so existing %-escapes stay
 # Refused unless the host is allowlisted: loopback, private, link-local (cloud
 # metadata at 169.254.169.254), shared/CGNAT, multicast, reserved. The same list
@@ -579,7 +592,7 @@ def resolve_media_ref(ref: str, upload_dir: Path, *, allow_remote: bool = False)
     if ref.split(":", 1)[0].lower() in ("http", "https"):
         allow_remote = allow_remote or os.getenv("MSTAR_ALLOW_REMOTE", "0") == "1"
         if not allow_remote:
-            raise ValueError("Remote media fetch is disabled on this server")
+            raise ValueError(REMOTE_MEDIA_DISABLED)
         return save_remote_url(ref, upload_dir)
     raise ValueError("server file paths are refused; send media as a data URL or a file upload")
 

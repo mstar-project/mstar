@@ -262,7 +262,6 @@ def _engine(long_context: bool, window: int = 8192, seed: int = 0, pages: int | 
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="e", my_session_id="s",
             transfer_engine=LocalTransferEngine("localhost")),
-        kv_cache_type=torch.float32,
     )
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy

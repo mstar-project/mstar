@@ -86,7 +86,7 @@ def _load(tmp_path, monkeypatch, fp8: bool, cfg_overrides=None, **model_kwargs):
         monkeypatch.setattr(serve_e2e, "BLOCK", FP8_BLOCK)
         save_file(_hf_checkpoint(ref, cfg), str(tmp_path / "model.safetensors"))
         del ref
-        submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+        submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     else:
         for name, param in ref.named_parameters():
             if name.endswith("e_score_correction_bias"):
@@ -120,7 +120,7 @@ class _Node:
                 spec,
                 EngineResourceInfo(
                     device=DEVICE, joint_comm_group=self.groups,
-                    transfer_engine_info=transfer, kv_dtype=DTYPE,
+                    transfer_engine_info=transfer, compute_dtype=DTYPE,
                     dependencies={key: by_key[key] for key in spec.depends_on()},
                 ),
             )
@@ -139,7 +139,7 @@ class _Node:
             self.cg = AcceleratorGraphRunner(
                 submodule_name=NODE, submodule=submodule, resources=self.resources,
                 step_runner=self.runner, device=DEVICE, autocast_dtype=DTYPE,
-                joint_comm_group=self.groups, num_slots=1,
+                joint_comm_group=self.groups, num_slots=1, head_shards=self.groups.world_size,
                 # the serving config's prefill_token_buckets, as the engine hands it over
                 token_ladders={"prefill": [PREFILL_BUCKET]},
             )

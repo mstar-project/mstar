@@ -17,11 +17,20 @@ from typing import TYPE_CHECKING, Any, ClassVar, Literal, NamedTuple
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes, instance_key
+from mstar.distributed.utils import kv_head_replicas
+from mstar.engine.resources.spec import (
+    NodeResourceSpec,
+    ResourceReqConfig,
+    check_sizes,
+    instance_key,
+    parse_yaml_dtype,
+    require_unscaled_dtype,
+)
 from mstar.utils.client_errors import scrub_paths
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 # The resource key a model's ``LoraSpec`` is declared under, and so the serving YAML's
 # ``resources:`` block that turns LoRA on (see ``mstar.engine.resources.lora.serving``).
@@ -272,8 +281,8 @@ class LoraTarget:
             return 0, rows
         units = rows if self.slice_units is None else self.slice_units[slice_idx]
         if units < world_size:
-            # replicated: each group of `world_size // units` ranks holds one unit
-            replicas = _divide(world_size, units)
+            # replicated: each group of consecutive ranks holds one unit, as the base loads it
+            _, replicas = kv_head_replicas(units, world_size)
             size = rows // units
             return (rank // replicas) * size, size
         size = _divide(rows, world_size)
@@ -379,8 +388,8 @@ class LoraSpec(NodeResourceSpec):
     # and prefix-keyed under; every read must match it. The API server fills these in for
     # the serving config's adapters, and a runtime load carries its own.
     adapter_digests: dict[str, bytes] = field(default_factory=dict)
-    # the slot weights' dtype; None takes the nodes' compute dtype (the serving config's
-    # ``autocast_dtype``), which is what their base linears run in
+    # the slot weights' dtype; None takes the dtype its nodes compute in
+    # (``EngineResourceInfo.resolve_dtype``), which is what their base linears run in
     dtype: torch.dtype | None = None
     # the kernels behind the custom ops: "auto" registers Triton's on CUDA and leaves the
     # torch reference elsewhere; "torch" registers none, so the reference runs unless
@@ -438,6 +447,18 @@ class LoraSpec(NodeResourceSpec):
 
         return LoraAdapterPool
 
+    def split_step_refusals(
+        self, node: str, shard: SeqShardSpec, tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # only a node whose steps split gets here (`SeqShardSpec.splits`); one whose steps run
+        # copied, e.g. over KV stored by position with its shard's exchange auto, runs every row on
+        # every rank
+        return [
+            f"LoRA resource {self.resource_key!r} serves node {node!r}, which splits tokens over {sp} SP "
+            f"ranks (SeqShardSpec {shard.resource_key!r}): LoRA lays its rows out per request, while each "
+            "SP rank holds a shard of the tokens. Serve this node without SP, or drop the 'lora:' block"
+        ]
+
     def for_node(self, node: str) -> "LoraSpec | None":
         """``node``'s pool: the targets on it, keyed ``lora@<node>``; None when the
         YAML's ``targets`` left it none. Placement stays the whole spec's, so a pool reads
@@ -474,8 +495,9 @@ class LoraSpec(NodeResourceSpec):
         runtime_updates: bool | None = None,
         runtime_update_timeout_s: float | None = None,
         targets: list[str] | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
-        """How many adapters stay resident, the largest rank served, and which adapters
+        """The slot weights' ``dtype``, how many adapters stay resident, the largest rank served, and which adapters
         this deployment serves. ``targets`` serves just those of the model's declared
         targets, the experts targets included (served only when named,
         ``dropped_targets``): dropping the LM head and embedding saves their
@@ -491,6 +513,8 @@ class LoraSpec(NodeResourceSpec):
             if value is not None
         }
         check_sizes(sizes)
+        if dtype is not None:
+            dtype = require_unscaled_dtype(parse_yaml_dtype(dtype), f"resources.{self.resource_key}.dtype")
         if runtime_updates is not None and not isinstance(runtime_updates, bool):
             raise ValueError(f"runtime_updates must be true or false; got {runtime_updates!r}")
         if runtime_update_timeout_s is not None and (
@@ -536,6 +560,8 @@ class LoraSpec(NodeResourceSpec):
 
         for name, value in sizes.items():
             setattr(self, name, value)
+        if dtype is not None:
+            self.dtype = dtype
         if runtime_updates is not None:
             self.runtime_updates = runtime_updates
         if runtime_update_timeout_s is not None:
