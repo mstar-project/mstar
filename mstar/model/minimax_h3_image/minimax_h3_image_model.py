@@ -22,6 +22,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import SeqShardSpec
 from mstar.engine.state import Array, SeqShard
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential, TensorPointerInfo
@@ -413,16 +414,18 @@ class H3ImageModel(Model):
         return encode_image(image, request_kwargs)
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        # the checkpoint's dtypes: bf16, with the reference's fp32 modules and step math
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """The checkpoint's dtypes, no autocast: bf16, with the reference's fp32
+        modules and step math."""
+        del node_name
+        return NodePrecision(None, autocast=False)
 
     def get_default_sharding_config(self) -> ShardingConfig:
         # The dit shards its rows by rank (its sequence shard), the decoder its tiles. No
         # tensor parallelism.
         return ShardingConfig(groups=[], tp_enabled_nodes=set(), shard_dim={})
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, tp_group)
