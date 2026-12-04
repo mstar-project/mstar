@@ -106,7 +106,7 @@ class ArrayHandle(StepHandle):
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
         # `_kept` holds the layers whose kept add has run, `_scratch` those with a scratch add, `_read` those read,
-        # and `_updated` the update calls run.
+        # `_read_unwritten` those read before any add of theirs, and `_updated` the update calls run.
         # `_region_rows` holds the rows a region's replay gave entries inside `_step`, the open step.
         self._step = None
         self._region_rows: set[tuple[int, str]] = set()
@@ -119,6 +119,7 @@ class ArrayHandle(StepHandle):
         self._kept: set[int] = set()
         self._scratch: set[int] = set()
         self._read: set[int] = set()
+        self._read_unwritten: set[int] = set()
         self._updated: set[tuple[str, int]] = set()
 
     def _refusal(self, cause: str) -> ValueError:
@@ -152,7 +153,7 @@ class ArrayHandle(StepHandle):
         # on a replay too, whose `eager_add` adds still run
         self._keep = declared.keep
         self._capturing = step.ctx.capture
-        for calls in (self._kept, self._scratch, self._read, self._updated):
+        for calls in (self._kept, self._scratch, self._read, self._read_unwritten, self._updated):
             calls.clear()
         # before the replay's return, since a captured step's writes reach this on a replay
         if declared.host:
@@ -251,6 +252,9 @@ class ArrayHandle(StepHandle):
         if layer not in self.array.layers:
             raise self._refusal(f"add on layer {layer}, which the array doesn't declare")
         kept = self._keep and keep is not False
+        if kept and layer in self._read_unwritten:
+            raise self._refusal(f"a kept add on layer {layer} after a read that no add of the layer came before, which "
+                                "read the step's entries before they were written")
         if layer in self._kept:
             raise self._refusal(f"an add on layer {layer} after its kept add")
         if keep and not self._keep:
@@ -263,6 +267,8 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        if layer not in self._scratch and layer not in self._kept:
+            self._read_unwritten.add(layer)
         self._read.add(layer)
 
     def _record_update(self, field: str, layer: int) -> None:
@@ -291,11 +297,12 @@ class ArrayHandle(StepHandle):
         return held
 
     def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
-        """Append each row's span at its next log positions, before or after a read of the layer. A kept add happens
-        once per layer per step, as the layer's last add. ``keep`` False is scratch: it can repeat, and lasts until the
-        next add or the end of the step. None takes the step's ``keep``. The resources keep or drop a step's adds as a
-        whole, so a step that keeps needs each layer to end on a kept add, or each row it lists at span 1 or more to get
-        its adds from a region whose own step lists it, and a step with ``keep`` False refuses ``keep=True``."""
+        """Append each row's span at its next log positions. A kept add happens once per layer per step, as the
+        layer's last add, and follows a read of the layer only where an add came before that read, as a world model's
+        scratch passes do. ``keep`` False is scratch: it can repeat, and lasts until the next add or the end of the
+        step. None takes the step's ``keep``. The resources keep or drop a step's adds as a whole, so a step that keeps
+        needs each layer to end on a kept add, or each row it lists at span 1 or more to get its adds from a region
+        whose own step lists it, and a step with ``keep`` False refuses ``keep=True``."""
         raise self._unsupported("add")
 
     @overload
