@@ -130,10 +130,6 @@
   "navbar": {
     "links": [
       {
-        "label": "Python SDK",
-        "href": "/api"
-      },
-      {
         "label": "GitHub",
         "href": "https://github.com/mstar-project/mstar"
       },

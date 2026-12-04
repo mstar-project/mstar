@@ -421,14 +421,19 @@ class SeqShard:
     `scatter` before and `gather` after; at one SP rank, and on a copied step, both pass their inputs through. Reads
     and updates of the node's arrays exchange what a split step needs by themselves.
 
-    ``labels`` lists one label, which an array on ``nodes`` opens, since the shard's handle brackets one; a node with
-    no arrays declares a `SeqShardSpec` itself. The shard cuts the label's tensors as the node's reads take queries on
-    it: rows of one span (``Read.packed`` False, not ``segmented``) each row alike, packed tokens or a request's
-    segments in one row contiguously; the reads take one of the two. ``walks`` are the walks whose steps may split,
-    as a row's walk (a combined walk splits where a walk it combines is listed); None: every walk. ``exchange`` is the
-    author's default for how a split step reaches the node's paged attentions, which the deployment's ``resources:``
-    block overrides under the shard's name: ``auto`` (Ulysses over KV stored by head, copied over KV stored by
-    position), ``none`` (never split), ``ulysses``, ``all_gather`` or ``ring``.
+    ``labels`` lists one label, since the shard's handle brackets one, and an array on ``nodes`` opens it unless the
+    shard is ``independent``. The shard cuts the label's tensors as the node's reads take queries on it: packed tokens
+    or a request's segments in one row contiguously, rows of one span (``Read.packed`` False, not ``segmented``) each
+    row alike; the reads take one of the two. ``walks`` are the walks whose steps may split, as a row's walk (a
+    combined walk splits where a walk it combines is listed); None: every walk.
+    ``exchange`` is the author's default for how a split step reaches the node's paged attentions, which the
+    deployment's ``resources:`` block overrides under the shard's name: ``auto`` (Ulysses over KV stored by head,
+    copied over KV stored by position), ``none`` (never split), ``ulysses``, ``all_gather`` or ``ring``.
+
+    ``independent`` declares that no op on ``nodes`` mixes the label's units (a video decoder's clips), so no array
+    there opens the label. A split step then exchanges none of them, and a rank may get none. The shard splits the
+    segments the node's steps declare, each request's units as one row, so the requests of a step hold one count
+    each, which the step's plan checks. ``exchange`` is then ``auto`` or ``none``, the switch that stops it splitting.
     """
 
     name: str
@@ -437,6 +442,7 @@ class SeqShard:
     labels: frozenset[str] = frozenset({"main"})
     walks: frozenset[str] | None = None
     exchange: Literal["auto", "none", "ulysses", "all_gather", "ring"] = "auto"
+    independent: bool = False
 
     def __post_init__(self):
         where = f"SeqShard {self.name!r}"
@@ -453,6 +459,9 @@ class SeqShard:
                 raise ValueError(f"{where}.{name} must be non-empty")
         if self.exchange not in ("auto", *SP_EXCHANGES):
             raise ValueError(f"{where}.exchange must be one of auto, {', '.join(SP_EXCHANGES)}; got {self.exchange!r}")
+        if self.independent and self.exchange not in ("auto", "none"):
+            raise ValueError(f"{where}.exchange: an independent shard exchanges nothing, so it takes auto or none, not "
+                             f"{self.exchange!r}")
 
 
 @dataclass(frozen=True, kw_only=True)
