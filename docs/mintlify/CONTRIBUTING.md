@@ -20,27 +20,10 @@ npx --yes mint@4.2.1184 broken-links
 
 The pinned CLI is a documentation tool only; it is not a Python runtime dependency.
 
-## Connect to Mintlify
+## Publishing
 
-1. Create a project at https://www.mintlify.com/start or open an existing project.
-2. Connect the existing GitHub repository `mstar-project/mstar`. Install the Mintlify
-   GitHub App with access to this repository. An organization owner or repository
-   administrator may need to approve the installation.
-3. In Git Settings, choose the production branch (`main` after these files merge).
-4. Enable **docs.json is in a subdirectory** and enter `/docs/mintlify` without a
-   trailing slash. Save the settings.
-5. Check deployment status and open the site's URL from the Mintlify dashboard.
-   The project name determines its `*.mintlify.site` URL; availability is checked
-   during setup.
-6. Add a custom domain in Mintlify when ready. Use the DNS records supplied by the
-   dashboard, then verify the domain and HTTPS before changing public links.
-
-Mintlify's GitHub App publishes updates from the configured branch. The Sphinx
-workflow publishes the existing site independently.
-
-Official instructions: [quickstart](https://www.mintlify.com/docs/quickstart),
-[GitHub](https://www.mintlify.com/docs/deploy/github), and
-[subdirectory setup](https://www.mintlify.com/docs/deploy/monorepo).
+Mintlify's GitHub App publishes this directory to https://docs.m-star.org from the
+configured branch. The Sphinx workflow publishes the existing site independently.
 
 ## Migration status
 
@@ -71,8 +54,3 @@ Converted headings have explicit IDs, such as `## Metrics {#serving-metrics}`.
 Keep an ID stable when editing a heading so incoming section links continue to
 work. For links within Mintlify, use `/page` or `/page#section-id`.
 
-Follow-ups are automated documentation checks, a decision on generated Python API
-reference hosting, and a public-site cutover. At cutover, update the repository's
-contribution and agent instructions to name the new canonical sources. Retire or
-redirect the old site only after checking the replacement and its API-reference
-coverage.
