@@ -3,11 +3,9 @@ title: "Wan2.2"
 description: "Turn a prompt or first image into a silent MP4."
 ---
 
-Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5) or [MiniMax-H3](/models/minimax-h3).
+Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5), [MiniMax-H3](/models/minimax-h3) or [Cosmos3](/models/cosmos3) Nano or Super.
 
 ## Install and start {#serve}
-
-The default uses one GPU. `wan22_dp2.yaml` runs two replicas, while `wan22_cfg_parallel_2gpu.yaml` puts guidance branches on separate GPUs.
 
 ### `wan22` {#run-wan22}
 
@@ -65,7 +63,7 @@ with open("clip.mp4", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | [Parallelism](/serving#placement) | When to use |
 |---|---|---|---|
 | `configs/wan22.yaml` | 1 | none | Default. |
 | `configs/wan22_cfg_parallel_2gpu.yaml` | 2 | `cfg_size: 2` on the DiT | Lower latency for guided requests: each rank runs one guidance branch. Without guidance both ranks compute the same step. |
@@ -82,7 +80,7 @@ Requests default to 1280×704 pixels, 81 frames, 50 denoising steps and guidance
 
 Set the following deployment options under `model_kwargs` in the config.
 
-| Knob | Default | Effect |
+| Knob | If unset | Effect |
 |---|---|---|
 | `compile_dit` | `true` | Compile the DiT. Only the shapes in `compile_dit_sizes` run compiled. |
 | `compile_dit_sizes` | `["1280x704x81"]` | `WxHxF` shapes that use the compiled DiT, each compiled on first use with and without guidance. Other shapes run eager. |
@@ -92,11 +90,11 @@ Set the following deployment options under `model_kwargs` in the config.
 | `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short. `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
 | `max_video_pixels` | `268435456` | Ceiling on `height x width x num_frames`. Larger requests are a 400. |
 
-`backend: sdpa` on the `dit_self_attn` resource runs torch's SDPA instead of the engine's ragged attention.
+`backend: sdpa` under `resources: dit_self_attn` runs torch's SDPA instead of the kernel M\* picks for your GPU.
 
 ## Limits {#limits}
 
 - No video conditioning. `video` in the request body gets a 400.
 - Each axis must fit the DiT's 1,024 rotary positions (`num_frames` up to 4,093), and height and width are at most 16,384.
-- No accelerator-graph capture and no component offload.
+- No CUDA graph capture, and no offloading of model components to CPU.
 - `backend: sdpa` on `dit_self_attn` is refused on SP ranks.

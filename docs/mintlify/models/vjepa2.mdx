@@ -35,7 +35,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Encode a video {#video-embeddings}
 
-Supply `input.mp4`. The native API labels the float32 tensor as video. The example saves the encoder features. Omit `skip_predictor` for predicted features.
+Supply `input.mp4`. The reply holds raw float32 features under the `video` output modality. With `skip_predictor`, as here, they are the encoder's features, shaped `[tokens, 1024]` for this checkpoint: 256 tokens per pair of frames, so 8,192 for the default 64 sampled frames. Without `skip_predictor`, the predictor also runs and returns its prediction of every token's features, in the same shape.
 
 **Python SDK**
 

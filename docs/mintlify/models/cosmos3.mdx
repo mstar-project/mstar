@@ -3,13 +3,26 @@ title: "Cosmos3"
 description: "Choose a checkpoint for images, video, visual chat or DROID policy actions."
 ---
 
-Pick the checkpoint for the output you need. Nano and Edge have one-GPU defaults. Super and its two distilled checkpoints default to two GPUs. The DROID policies predict robot actions from observations.
+Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nano.
+
+| Output | Key | GPUs |
+| --- | --- | ---: |
+| Images, video and sound from text, an image or a video | `cosmos3` (Nano) | 1 |
+| Images and video, plus image and video chat | `cosmos3_edge` (Edge) | 1 |
+| Images, video and sound from the larger checkpoint | `cosmos3_super` (Super) | 2 |
+| Video from a first frame in four steps | `cosmos3_super_i2v_4step` | 2 |
+| An image from text in four steps | `cosmos3_super_t2i_4step` | 2 |
+| Robot actions for a DROID arm | `cosmos3_droid` (Nano), `cosmos3_edge_droid` (Edge) | 1 |
 
 ## Install and start {#serve}
 
 Video uploads require TorchCodec. Sound output also needs a checkpoint with a sound tokenizer and the `ffmpeg` and `ffprobe` binaries.
 
+<Accordion title="FlashAttention 3 wheel and cuDNN version">
+
 For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version. Use `fa3-fwd==0.0.2` with CUDA 12 and `fa3-fwd==0.0.3` with CUDA 13. Check the ABI with `python -c "import fa3_fwd_interface"`. If the import fails, the server warns and uses FlashInfer ragged prefill for dense attention. On CUDA, bf16 VAE decode requires cuDNN 9.16 or newer. Earlier versions use fp32.
+
+</Accordion>
 
 ### `cosmos3` {#run-cosmos3}
 
@@ -301,13 +314,13 @@ python examples/cosmos3_action_ws_client.py --host localhost --port 8000 \
 
 Add `--json-prompt` for `cosmos3_edge_droid`. A request with `output_modalities: ["action"]` and a `robot_state` is a policy request. The chunk (32 rows), the observation rate (15 fps) and the domain (`droid_lerobot`) come from the checkpoint or the config. The reply is float32 `[chunk, padded width]`, and the first `raw_action_dim` columns are the robot's actions.
 
-The code fixes no DROID action width. `raw_action_dim` sets it, from 1 to the checkpoint's padded width (64 by default). When it is left out, the length of `robot_state` (or of a forward-dynamics `action` row) sets it. The shipped DROID configs and the example client send 8 values: the 7 joint positions and the gripper. The configs map the gripper to the checkpoint's `1 - gripper` on the way in and back on the way out (`inverted_action_dims: [7]`).
+The action width is not fixed in code. `raw_action_dim` sets it, from 1 to the checkpoint's padded width (64 by default). When it is left out, the length of `robot_state` (or of a forward-dynamics `action` row) sets it. The shipped DROID configs and the example client send 8 values: the 7 joint positions and the gripper. The configs map the gripper to the checkpoint's `1 - gripper` on the way in and back on the way out (`inverted_action_dims: [7]`).
 
-`action_mode` also takes `forward_dynamics` and `inverse_dynamics`. Those requests, and any action request to a checkpoint that is not a DROID policy, must name `domain_name` or `domain_id`.
+`action_mode` names the kind of action request. An action request with a `robot_state` defaults to `policy`, and `action_mode` also takes `forward_dynamics` and `inverse_dynamics`. Those requests, and any action request to a checkpoint that is not a DROID policy, must name `domain_name` or `domain_id`.
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | [Parallelism](/serving#placement) | When to use |
 |---|---|---|---|
 | `cosmos3_nano.yaml` | 1 | none | Nano default. |
 | `cosmos3_nano_ar.yaml` | 1 | none | Nano with windowed video. |
@@ -316,7 +329,7 @@ The code fixes no DROID action width. `raw_action_dim` sets it, from 1 to the ch
 | `cosmos3_nano_sp4.yaml` | 4 | `sp_size: 4` | One request's latency. |
 | `cosmos3_nano_tp2.yaml` | 2 | `tp_size: 2` | Weights split across GPUs. |
 | `cosmos3_nano_tp4.yaml` | 4 | `tp_size: 4` | Weights split across GPUs. |
-| `cosmos3_nano_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Both. |
+| `cosmos3_nano_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Weights split over two GPUs and each request's tokens over two. |
 | `cosmos3_droid.yaml`, `cosmos3_edge_droid.yaml` | 1 | none | DROID policies, with the observation encode warmed at startup. |
 | `cosmos3_edge.yaml` | 1 | none | Edge generator, reasoner and windowed video. |
 | `cosmos3_edge_dp2.yaml` | 2 | replica per GPU | Edge throughput, chat kept. |
@@ -332,7 +345,7 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 Set these under `model_kwargs` in the config.
 
-| Knob | Default | Effect |
+| Knob | If unset | Effect |
 |---|---|---|
 | `accelerator_graph` | `true` | Capture the denoise, prefill and reasoner steps. `false` serves eagerly. The `COSMOS3_DISABLE_ACCELERATOR_GRAPH` variable also turns capture off. |
 | `graph_max_latent_area` | `2000` | Capture only resolutions whose latent height x width is at most this. |

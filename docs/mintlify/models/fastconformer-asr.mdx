@@ -3,7 +3,7 @@ title: "FastConformer ASR"
 description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
 ---
 
-Choose `parakeet` for automatic transcription in 25 European languages, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` for a locale-prompted transcript.
+Choose `parakeet` to transcribe 25 European languages without naming the language, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` to name the locale you expect, such as `en-US`.
 
 ## Install and start {#serve}
 
@@ -59,7 +59,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, so a clip over the model's limit is refused ([Limits](#limits)). The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
 
 **Python SDK**
 
@@ -79,7 +79,7 @@ curl -fsS http://localhost:8000/v1/audio/transcriptions \
 
 ## Deployment configs {#configs}
 
-Each key ships one config with both nodes on one worker.
+Each key ships one config that runs the audio encoder and the decoder on one GPU.
 
 | File | GPUs | Concurrency cap | Sized by |
 |---|---|---|---|
@@ -88,7 +88,7 @@ Each key ships one config with both nodes on one worker.
 | `parakeet.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
 | `nemotron_asr.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
 
-Requests past the cap wait in the conductor. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
+Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
 
 ## Settings and defaults {#options}
 
@@ -96,7 +96,7 @@ Request fields, the same on `/v1/audio/transcriptions` and in `/generate`'s `mod
 
 | Key | Field | Effect |
 |---|---|---|
-| `canary` | `language` | The speech's language, default `en`, one of the 25 Parakeet knows. |
+| `canary` | `language` | The speech's language, default `en`. One of the 25 codes listed under `parakeet` below. |
 | `canary` | `target_language` | Translation to or from English. The OpenAI route also takes `task=translate`, which means into English. |
 | `canary` | `punctuation` | Default `true`. |
 | `canary_qwen` | `instruction` | Replaces the trained instruction, "Transcribe the following:". |
@@ -118,5 +118,5 @@ Deployment `model_kwargs`:
 - No timestamps: `timestamp_granularities` gets a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
 - Canary-Qwen refuses any `language` other than English.
 - Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
-- One GPU per deployment: both nodes share a rank, and there is no tensor parallelism.
+- One GPU per deployment: the encoder and the decoder share it, and there is no tensor parallelism.
 - Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec`, which needs FFmpeg.

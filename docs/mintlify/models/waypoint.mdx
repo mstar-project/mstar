@@ -11,7 +11,7 @@ Waypoint is an interactive world model. You give it a first image and controller
 
 **Image, actions → video frames** · one GPU with the default `waypoint.yaml` · [weights](https://huggingface.co/Overworld/Waypoint-1.5-1B) under Apache-2.0
 
-Use pip 24.3 or newer (or uv 0.4.0 or newer) for the pinned TAEHV archive. Older installers can report success with an empty `UNKNOWN` wheel. See [Waypoint attention setup](#waypoint-install) for flash-attn-4.
+Use pip 24.3 or newer (or uv 0.4.0 or newer) for the pinned TAEHV archive. Older installers can report success with an empty `UNKNOWN` wheel. See [Install the faster attention kernel](#waypoint-install) below for flash-attn-4.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[waypoint]"
@@ -21,11 +21,13 @@ mstar serve waypoint
 
 Then [send a request](#waypoint-frames).
 
-### Install the attention kernel {#waypoint-install}
+<a id="waypoint-install"></a>
 
-Install [Waypoint and its pinned TAEHV decoder](#run-waypoint) before adding the attention kernel.
+<Accordion title="Install the faster attention kernel">
 
-The DiT's attention runs torch flex-attention on the `FLASH` backend, which needs flash-attn-4 (`flash_attn.cute`) and torch 2.11 or newer. Install it after flash-attn, whose package ships an older `flash_attn/cute`:
+The DiT's attention runs torch flex-attention on the `FLASH` backend, which needs flash-attn-4 (`flash_attn.cute`) and torch 2.11 or newer. Without it, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH.
+
+Run the install above first. If flash-attn 2 is also installed, install flash-attn-4 after it, because flash-attn 2 ships an older `flash_attn/cute` that overwrites the new one when installed later:
 
 ```bash
 git clone https://github.com/Dao-AILab/flash-attention
@@ -33,7 +35,9 @@ git -C flash-attention checkout 1bda8f9290cd48d030f1516f0e680cd464ef3554
 uv pip install --torch-backend=auto ./flash-attention/flash_attn/cute
 ```
 
-Its kernels compile on first use, which slows the first startup. If the FLASH backend is unavailable, the server warns and uses the Triton flex kernel. At 720p, a Waypoint attention call took about 1.8× as long on Triton as on FLASH. `MSTAR_FLEX_BACKEND=TRITON` picks Triton, and `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+Its kernels compile on first use, which slows the first startup. `MSTAR_FLEX_BACKEND=TRITON` picks Triton, and `MSTAR_FLEX_BACKEND=FLASH` fails at startup instead of falling back.
+
+</Accordion>
 
 ## Send a request {#request}
 
@@ -77,8 +81,8 @@ curl -fsS http://localhost:8000/generate \
 
 | File | GPUs | When to use |
 |---|---|---|
-| `waypoint.yaml` | 1 | 720p, 2 worlds at once. |
-| `waypoint_360p.yaml` | 1 | 360p checkpoint, 8 worlds at once. |
+| `waypoint.yaml` | 1 | 720p, 2 rollouts at once. |
+| `waypoint_360p.yaml` | 1 | 360p checkpoint, 8 rollouts at once. |
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -86,7 +90,7 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 
 | Key | Knob | Effect |
 |---|---|---|
-| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Worlds resident at once. Raise both together. |
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Rollouts held in GPU memory at once, one per request. Raise both together. |
 | `waypoint` | `step_batch_size` | Rows per rollout step, at most `num_sessions`. |
 
 ## Limits {#limits}

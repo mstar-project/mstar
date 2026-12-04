@@ -7,7 +7,7 @@ LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. 
 
 ## Install and start {#serve}
 
-Accept the LTX-2.x Community License for the [gated checkpoint](https://huggingface.co/Lightricks/LTX-2.5-Diffusers). Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate. The native API returns video and audio separately.
+Accept the LTX-2.x Community License on the [checkpoint's Hugging Face page](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) to get download access. Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate.
 
 ### `ltx2_5` {#run-ltx2-5}
 
@@ -26,7 +26,7 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Generate a clip {#generate-video}
 
-The native response carries separate MP4 and PCM tracks. The SDK wraps PCM in a WAV file.
+The native response carries an MP4 track and a raw PCM track: 16-bit, 48 kHz, stereo, interleaved. The SDK wraps the PCM in a WAV file.
 
 **Python SDK**
 
@@ -69,11 +69,11 @@ with open("clip.mp4", "wb") as file:
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
+| File | GPUs | [Parallelism](/serving#placement) | When to use |
 |---|---|---|---|
 | `configs/ltx2_5.yaml` | 2 | none | Default. The DiT alone on GPU 0, and the text encoder and decoders on GPU 1, so one request's encode and decode overlap another's denoise. |
-| `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | Captures both 544x960 and 1088x1920, so `two_stage` replays graphs in both stages. |
-| `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | Each rank holds the whole DiT and half the video tokens. Captures 544x960 only. |
+| `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | `two_stage` requests. It captures 544x960 and 1088x1920, so both stages replay graphs. |
+| `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | `single` requests, where it was the fastest layout on two H100s. Each GPU holds the whole DiT and half the video tokens. Captures 544x960 only. |
 
 To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
@@ -88,7 +88,7 @@ Choose the denoising `recipe` per request. Both recipes require `num_frames` of 
 
 Set the following deployment options under `model_kwargs` in the config.
 
-| Knob | Default | Effect |
+| Knob | If unset | Effect |
 |---|---|---|
 | `compile` | `true` | Compile the DiT. |
 | `accelerator_graph` | `true` | Capture the denoise step for `capture_shapes` and `capture_batch_sizes`. |
@@ -104,4 +104,4 @@ Set the following deployment options under `model_kwargs` in the config.
 
 - Input is text only. Image or video input returns HTTP 400. The native API can return audio, video or both.
 - The full (non-distilled) transformer, image-to-video and the duration head are not ported.
-- `backend: sdpa` on an attention resource that reads split keys is refused on SP ranks, so `ltx2_5_sp2.yaml` keeps the ragged resources.
+- On sequence-parallel GPUs the attention exchanges tokens between GPUs, so `backend: sdpa` is refused there, and `ltx2_5_sp2.yaml` keeps the default attention.

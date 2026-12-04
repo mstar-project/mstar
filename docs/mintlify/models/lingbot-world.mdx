@@ -18,9 +18,11 @@ mstar serve lingbot_world_1_3b
 
 Then [send a request](#lingbot-frames).
 
-### Install flash-attn {#lingbot-install}
+<a id="lingbot-install"></a>
 
-flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No extra installs it. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
+<Accordion title="Install flash-attn for the reference numerics">
+
+flash-attn is needed only for `model_kwargs: {reference_numerics: true}`, which runs the reference's FlashAttention-2 numerics. No `mstar-ai` extra installs flash-attn. A prebuilt wheel must match the installed torch and its CUDA build. The wheels stop at torch 2.10, and for 2.10 only CUDA 13 builds exist:
 
 ```bash
 python -c "import torch; print(torch.__version__, torch.version.cuda)"
@@ -35,6 +37,8 @@ uv pip install psutil
 FLASH_ATTN_CUDA_ARCHS="90" uv pip install flash-attn==2.8.3.post1 --no-build-isolation
 python -c "import flash_attn; print(flash_attn.__version__)"
 ```
+
+</Accordion>
 
 ## Send a request {#request}
 

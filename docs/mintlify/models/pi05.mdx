@@ -11,7 +11,7 @@ pi0.5 is a robot policy. Each request sends the robot's camera images, the task 
 
 **Text, image, robot state → action** · one GPU with the default `pi05.yaml` · [weights](https://huggingface.co/lerobot/pi05_base) under the Gemma license
 
-The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/reference/websocket#openpi-websocket).
+The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the fallback, accept its license on Hugging Face and log in to the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/reference/websocket#openpi-websocket).
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[pi05]"
@@ -26,7 +26,9 @@ Once `/health` returns 200, run either example from a second terminal.
 
 ### Get a pi0.5 action chunk {#pi05-action}
 
-Use the base policy with a camera view in `scene.png` and the observed robot state. The base policy returns a 50×32 float32 action chunk. The DROID config uses its own normalization, takes up to two camera views and returns 15×32 values.
+Use the base policy with a camera view in `scene.png` and the robot state. `pi05.yaml` sets no `norm_stats`, so send the state already normalized to \[-1, 1\], and the actions come back normalized too. The base policy returns a 50×32 float32 action chunk.
+
+The DROID config takes the raw joint and gripper positions and normalizes them with openpi's statistics. It takes up to two camera views and returns 15×32 values. The first 8 columns are the joint velocities and the gripper position in robot units, and the rest is padding.
 
 **Python SDK**
 
@@ -79,10 +81,10 @@ To use one of these, pass `--config configs/<file>` after the model key. If you 
 | Key | Knob | Effect |
 |---|---|---|
 | `pi05` | `num_cameras` | Images per request. The class default is 3. `pi05.yaml` leaves it, and `pi05_droid.yaml` sets 2. |
-| `pi05` | `norm_stats` | Normalize the raw `robot_state` as openpi does. |
+| `pi05` | `norm_stats` | Your robot's q01 and q99 statistics, as in openpi's `norm_stats.json`. With them the server normalizes the raw `robot_state` and returns actions in robot units. Without them both stay normalized. |
 
 ## Limits {#limits}
 
 - pi0.5 refuses more images than `num_cameras` with a 400, and cameras left out are masked.
-- `node_groups` must put `LLM` and `action_expert` in one entry.
+- A custom config must list `LLM` and `action_expert` in the same `node_groups` entry, so the action expert runs where the prompt's KV cache is. Startup refuses any other layout.
 - The OpenAI generation routes return 404. Per-request LoRA is not served.
