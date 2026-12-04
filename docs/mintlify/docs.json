@@ -26,8 +26,7 @@
           "why-mstar",
           "quickstart",
           "hardware",
-          "installation",
-          "contribute"
+          "installation"
         ]
       },
       {
@@ -167,6 +166,10 @@
     {
       "source": "/models/world-models",
       "destination": "/models#world-models"
+    },
+    {
+      "source": "/contribute",
+      "destination": "/#from-request-to-result"
     }
   ]
 }
