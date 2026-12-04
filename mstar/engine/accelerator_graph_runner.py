@@ -2486,10 +2486,12 @@ class PiecewiseAcceleratorGraphRunner:
             if not outcome.ok:
                 raise RuntimeError(f"piecewise {self._label!r} eager admit failed: {outcome.reason}")
             self._step_runner.plan(step)
-            step.begin_region_calls()
         ids = list(request_ids) if request_ids is not None else []
         ran = False
         try:
+            if step is not None:
+                # inside the try: a handle that refuses the region's step hands the open step back with the rest
+                step.begin_region_calls()
             out = self._normalize_output(self._config.capture_fn(PiecewiseCallInputs(
                 static_inputs=static_inputs,
                 engine_inputs=ModelInputsFromEngine(

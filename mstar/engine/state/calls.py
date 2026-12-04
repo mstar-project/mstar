@@ -194,7 +194,9 @@ class ArrayHandle(StepHandle):
             name: value.copy() if isinstance(value, set | dict) else value
             for name in self._step_calls for value in (getattr(self, name),)
         }
+        # as `end_step` leaves them, so an add the open step holds for its read isn't the region's
         self._open = False
+        self._held = self._held_layer = None
         self.begin_step(step)
 
     def end_region(self, step, ran: bool) -> None:

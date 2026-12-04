@@ -2207,3 +2207,45 @@ def test_an_eager_region_takes_its_rows_starts_from_the_step_it_runs_in():
         h.add(layer, k=k, v=v)
         h.read(layer, q, distance_bias=torch.randn(1, HEADS, 2, 16))
     h.end_region(region, ran=True)
+
+
+def test_an_add_the_open_step_holds_for_its_read_is_not_the_region_s():
+    """A region run eagerly between the open step's add and its read starts with nothing held, and the open step gets
+    its add back after."""
+    h, kv = _bounded()
+    _bounded_step(h, kv, spans=(2,))
+    q, k, v, bias = _frames()
+    h.add(3, k=k, v=v)
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)], ctx=_ctx(rows=(1,))), {h.name: h})
+    kv.plan(region.steps[h.name], region.ctx)
+    h.begin_region(region)
+    for layer in (6, 3):
+        h.add(layer, k=k, v=v)
+        h.read(layer, q, distance_bias=bias)
+    h.end_region(region, ran=True)
+    assert h._held_layer == 3, "the open step would lose the add its layer 3 read takes"
+
+
+def test_a_region_one_handle_refuses_hands_every_handle_the_open_step_back():
+    """The first handle refuses the region's calls at its end; the next still answers for the open step again, rather
+    than for a region step that has ended."""
+    value, pool = _plain_value()
+    bounded, kv = _bounded()
+    segments = [Segment(1, "main", 1)]
+    _, ctx = _plan(pool, segments)
+
+    def opened() -> SubmoduleStep:
+        step = state_steps(_step(value, bounded, segments=segments, ctx=ctx), {h.name: h for h in (value, bounded)})
+        assert kv.admit(step.steps[bounded.name], ctx).ok
+        kv.plan(step.steps[bounded.name], ctx)
+        step.set_state_handles((value, bounded))
+        return step
+
+    step = opened()
+    step.begin_calls()
+    region = opened()
+    region.begin_region_calls()
+    _refused(r"Array 'state': layer 0's fields", lambda: region.end_region_calls(ran=True))
+    assert all(h._step is step and h._open and h._outer is None for h in (value, bounded)), (
+        "a handle after the refusing one would still answer for the region's step"
+    )
