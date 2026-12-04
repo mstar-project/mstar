@@ -3,6 +3,10 @@ title: "Port a model"
 description: "Take one prompt from a graph sketch to a response served with real weights."
 ---
 
+import { PortMapFigure } from "/snippets/fig-port-map.jsx";
+import { PartitionsFigure } from "/snippets/fig-partitions.jsx";
+import { StepFigure } from "/snippets/fig-step.jsx";
+
 Start with one prompt, one output and a single GPU. For Orpheus, a speech model, success means hearing the final word of a sentence even when its audio arrives in several chunks.
 
 ## Overview {#overview}
@@ -16,6 +20,8 @@ Run the reference checkpoint on a small input and keep its output. Match that ou
 ## What you will create {#what-you-will-create}
 
 Create a package under `mstar/model/<name>/` that holds the checkpoint's config and weight loading, a model class and a submodule for each node. Declare its state with the [state contract](/contributing/state-contract). Packages written before the contract are [legacy packages](/contributing/legacy-resources). Their weight loading is still a useful reference.
+
+<PortMapFigure caption="What a port contains, in the order this page covers it." />
 
 ### Implement the Model class {#step-2-implement-the-model-class}
 
@@ -69,6 +75,8 @@ audio_output = GraphNode(
 ### Async partitions and streaming {#advanced-async-partitions-and-streaming}
 
 A producer and a consumer in different partitions advance independently. Declare the partitions in `get_partitions`, connect them in `get_partition_topology` and give the producer a `StreamingGraphEdge`. [Stream between partitions](/contributing/graph-and-nodes#streaming) shows Orpheus's.
+
+<PartitionsFigure caption="Orpheus’s partitions from get_partitions, joined by its streaming edge." />
 
 ### Streams from the client {#streams-from-the-client}
 
@@ -126,7 +134,9 @@ For attention, decide whether the context [persists across steps](/contributing/
 
 ## Implement the submodules {#step-4-implement-the-submodules}
 
-Load each node’s weights in `get_submodule`, so a worker only allocates weights for its own nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint.
+Load each node’s weights in `get_submodule`, so a worker only allocates weights for its own nodes. In the submodule, prepare the row’s input tensors and write the forward. Keep stop conditions and request bookkeeping outside the forward. First check a single row against the reference checkpoint. [Run a node](/contributing/graph-and-nodes#node-lifecycle) covers each hook.
+
+<StepFigure caption="One decode step. check_stop reads step N after step N+1 has launched." />
 
 ### Declare a step {#step-4a-declare-the-step}
 
