@@ -1036,19 +1036,20 @@ window.runMermaid = runMermaid;</script>
 <span class="n">DENSE_MLP</span> <span class="o">=</span> <span class="s2">"dense"</span>
 <span class="n">SPARSE_MLP</span> <span class="o">=</span> <span class="s2">"sparse"</span>
 
-<span class="c1"># Resource keys the model declares in get_node_resources and the layers</span>
-<span class="c1"># bind by (bind_resources); the serving YAML tunes them under `resources:`.</span>
-<span class="n">KV_CACHE</span> <span class="o">=</span> <span class="s2">"kv_cache"</span>      <span class="c1"># MLA latent pages of the full-attention layers and the MTP layer</span>
-<span class="n">ATTN</span> <span class="o">=</span> <span class="s2">"attn"</span>              <span class="c1"># the absorbed-MLA attention backend over KV_CACHE</span>
+<span class="c1"># The arrays the model declares and the layers bind by; the serving YAML sizes their pools under `resources:`.</span>
+<span class="n">KV_CACHE</span> <span class="o">=</span> <span class="s2">"kv_cache"</span>      <span class="c1"># MLA latents of the full-attention layers and the MTP layer</span>
+<span class="n">ATTN</span> <span class="o">=</span> <span class="s2">"attn"</span>              <span class="c1"># KV_CACHE's absorbed-MLA read</span>
 <span class="n">SAMPLER</span> <span class="o">=</span> <span class="s2">"sampler"</span>
-<span class="n">KDA_STATE</span> <span class="o">=</span> <span class="s2">"kda_state"</span>    <span class="c1"># recurrent pool: the conv and delta-rule state of the 34 KDA layers</span>
-<span class="n">KDA</span> <span class="o">=</span> <span class="s2">"kda"</span>                <span class="c1"># the KDA linear attention run against KDA_STATE</span>
-<span class="c1"># KDA_STATE blocks held per request with MTP: the MTP state that drafts the next</span>
-<span class="c1"># step's first token, and that draft</span>
-<span class="n">MTP_HIDDEN</span> <span class="o">=</span> <span class="s2">"mtp_hidden"</span>
-<span class="n">MTP_DRAFT</span> <span class="o">=</span> <span class="s2">"mtp_draft"</span>
+<span class="n">KDA_STATE</span> <span class="o">=</span> <span class="s2">"kda_state"</span>    <span class="c1"># the conv and delta-rule state of the 34 KDA layers</span>
+<span class="n">KDA</span> <span class="o">=</span> <span class="s2">"kda"</span>                <span class="c1"># KDA_STATE's Kimi delta update</span>
+<span class="c1"># With MTP, the MTP state that drafts the next step's first token, and that draft</span>
+<span class="n">MTP_SEED</span> <span class="o">=</span> <span class="s2">"mtp_seed"</span>
 <span class="c1"># The one cache stream label glm5_next uses (single-label model).</span>
 <span class="n">LABEL</span> <span class="o">=</span> <span class="s2">"main"</span>
+<span class="c1"># the prompt's length, which `process_prompt` hands to the walk's step metadata</span>
+<span class="n">PROMPT_LEN</span> <span class="o">=</span> <span class="s2">"prompt_len"</span>
+<span class="c1"># With MTP, the tokens a request has emitted, which its walks carry from step to step</span>
+<span class="n">COUNT</span> <span class="o">=</span> <span class="s2">"count"</span>
 
 <span class="c1"># Full attention at idx % 4 == 3, KDA elsewhere; _validate holds every config,</span>
 <span class="c1"># reduced ones included, to it.</span>
@@ -1335,19 +1336,10 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">qk_head_dim</span> <span class="o">**</span> <span class="o">-</span><span class="mf">0.5</span>
 
     <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">mla_cache_kpe</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Rope-slot width of the MLA latent cache. NoPE needs none; MTP keeps</span>
-<span class="sd">        a 64-wide slot to mask rejected draft rows."""</span>
-        <span class="k">return</span> <span class="mi">64</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">mtp_num_draft_tokens</span> <span class="o">&gt;</span> <span class="mi">0</span> <span class="k">else</span> <span class="mi">0</span>
-
-    <span class="nd">@property</span>
-    <span class="k">def</span><span class="w"> </span><span class="nf">kv_rows</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Cache rows a request may hold. Its real context is held to</span>
-<span class="sd">        max_seq_len; under MTP each verify step also leaves its rejected drafts</span>
-<span class="sd">        as holes. Admission books every step's whole block (no draft accepted),</span>
-<span class="sd">        so k + 1 rows a token keep the rows from refusing a request its context</span>
-<span class="sd">        holds. Pages are taken as the rows fill, so the bound allocates nothing."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_seq_len</span> <span class="o">*</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">mtp_num_draft_tokens</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span>
+    <span class="k">def</span><span class="w"> </span><span class="nf">context_limit</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The longest context served: dense MLA computes exactly what DSA would only within</span>
+<span class="sd">        index_topk."""</span>
+        <span class="k">return</span> <span class="nb">min</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">index_topk</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">max_seq_len</span><span class="p">)</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">padded_head_dim</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>

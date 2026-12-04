@@ -1322,6 +1322,14 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="kc">True</span></div>
 
 
+<div class="viewcode-block" id="Resource.can_capture_step">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.base.html#mstar.engine.resources.Resource.can_capture_step">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">can_capture_step</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:</span>
+<span class="sd">        `can_capture`, unless the answer depends on the step."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">can_capture</span><span class="p">()</span></div>
+
+
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">deferred_bytes</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Device memory this resource keeps free for tensors it holds none of at load, which the capture plan</span>

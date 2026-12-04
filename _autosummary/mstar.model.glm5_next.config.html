@@ -736,6 +736,7 @@
                 <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.cache_latent_dim"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.cache_latent_dim</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.context_limit"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.context_limit</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.dsa_long_context"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.dsa_long_context</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.eos_token_ids"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.eos_token_ids</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.first_k_dense_replace"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.first_k_dense_replace</span></code></a></li>
@@ -762,7 +763,6 @@
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kda_config"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kda_config()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kda_layer_indices"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kda_layer_indices</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_lora_rank"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kv_lora_rank</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_rows"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kv_rows</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.layer_types"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.layer_types</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.linear_conv_channels"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.linear_conv_channels</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.linear_conv_kernel_size"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.linear_conv_kernel_size</span></code></a></li>
@@ -774,7 +774,6 @@
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.max_seq_len"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.max_seq_len</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mhc"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mhc</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_absorb"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_absorb</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_cache_kpe"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_cache_kpe</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_use_nope"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_use_nope</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mlp_layer_types"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mlp_layer_types</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.moe_fp8_resident"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.moe_fp8_resident</span></code></a></li>
@@ -927,6 +926,18 @@
 <dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.cache_latent_dim">
 <span class="sig-name descname"><span class="pre">cache_latent_dim</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><span class="pre">int</span></a></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.cache_latent_dim" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
+
+<dl class="py property">
+<dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.context_limit">
+<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">context_limit</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><span class="pre">int</span></a></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.context_limit" title="Link to this definition">#</a></dt>
+<dd><p>dense MLA computes exactly what DSA would only within
+index_topk.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>The longest context served</p>
+</dd>
+</dl>
+</dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.dsa_long_context">
@@ -1089,16 +1100,6 @@ always is (it ships its own full indexer).</p>
 <span class="sig-name descname"><span class="pre">kv_lora_rank</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><span class="pre">int</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">512</span></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_lora_rank" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
 
-<dl class="py property">
-<dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.kv_rows">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">kv_rows</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><span class="pre">int</span></a></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_rows" title="Link to this definition">#</a></dt>
-<dd><p>Cache rows a request may hold. Its real context is held to
-max_seq_len; under MTP each verify step also leaves its rejected drafts
-as holes. Admission books every step’s whole block (no draft accepted),
-so k + 1 rows a token keep the rows from refusing a request its context
-holds. Pages are taken as the rows fill, so the bound allocates nothing.</p>
-</dd></dl>
-
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.layer_types">
 <span class="sig-name descname"><span class="pre">layer_types</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)"><span class="pre">tuple</span></a><span class="p"><span class="pre">[</span></span><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><span class="pre">str</span></a><span class="p"><span class="pre">,</span></span><span class="w"> </span><span class="p"><span class="pre">...</span></span><span class="p"><span class="pre">]</span></span></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.layer_types" title="Link to this definition">#</a></dt>
@@ -1165,13 +1166,6 @@ holds. Pages are taken as the rows fill, so the bound allocates nothing.</p>
 <dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.mla_absorb">
 <span class="sig-name descname"><span class="pre">mla_absorb</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><span class="pre">bool</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">True</span></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_absorb" title="Link to this definition">#</a></dt>
 <dd></dd></dl>
-
-<dl class="py property">
-<dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.mla_cache_kpe">
-<span class="property"><span class="k"><span class="pre">property</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">mla_cache_kpe</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><span class="pre">int</span></a></span><a class="headerlink" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_cache_kpe" title="Link to this definition">#</a></dt>
-<dd><p>Rope-slot width of the MLA latent cache. NoPE needs none; MTP keeps
-a 64-wide slot to mask rejected draft rows.</p>
-</dd></dl>
 
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.model.glm5_next.config.Glm5NextModelConfig.mla_use_nope">
@@ -1466,6 +1460,7 @@ a 64-wide slot to mask rejected draft rows.</p>
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.cache_latent_dim"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.cache_latent_dim</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.context_limit"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.context_limit</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.dsa_long_context"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.dsa_long_context</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.eos_token_ids"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.eos_token_ids</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.first_k_dense_replace"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.first_k_dense_replace</span></code></a></li>
@@ -1492,7 +1487,6 @@ a 64-wide slot to mask rejected draft rows.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kda_config"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kda_config()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kda_layer_indices"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kda_layer_indices</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_lora_rank"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kv_lora_rank</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.kv_rows"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.kv_rows</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.layer_types"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.layer_types</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.linear_conv_channels"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.linear_conv_channels</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.linear_conv_kernel_size"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.linear_conv_kernel_size</span></code></a></li>
@@ -1504,7 +1498,6 @@ a 64-wide slot to mask rejected draft rows.</p>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.max_seq_len"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.max_seq_len</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mhc"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mhc</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_absorb"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_absorb</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_cache_kpe"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_cache_kpe</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mla_use_nope"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mla_use_nope</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.mlp_layer_types"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.mlp_layer_types</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.glm5_next.config.Glm5NextModelConfig.moe_fp8_resident"><code class="docutils literal notranslate"><span class="pre">Glm5NextModelConfig.moe_fp8_resident</span></code></a></li>
