@@ -355,6 +355,30 @@ def test_a_drafter_that_doesnt_fit_its_target_is_refused(fit, message):
     assert any(message in p for p in _geometry(decl, specs)), _geometry(decl, specs)
 
 
+def test_a_node_precision_override_is_accepted_beside_a_drafter():
+    """A drafter is built in its node's `NodePrecision`, whatever its checkpoint names, so a deployment that
+    widens the node (``nodes.<name>.precision``) passes `validate_deployment`'s draft checks: the override
+    resolves, and the drafter that fits its target is not refused for a dtype."""
+    import torch
+
+    from mstar.engine.precision import NodePrecision, deployment_precisions
+    from mstar.graph.base import GraphNode
+    from mstar.validation.draft import check_draft
+
+    decl, specs = _fit(target="default")
+    node = GraphNode(name=NODE, input_names={"x"}, outputs=[])
+    model = SimpleNamespace(
+        verify_nodes=lambda: [decl], get_graph_walk_graphs=lambda: {"decode": node}, chunking_policy_of=lambda: {},
+        get_node_precision=lambda name: NodePrecision(torch.bfloat16, autocast=True),
+    )
+    config = {
+        "node_groups": [{"node_names": [NODE], "ranks": [0]}], "model_kwargs": {"draft": _BLOCK},
+        "nodes": {NODE: {"precision": {"param_dtype": "float32"}}},
+    }
+    assert deployment_precisions(model, config)[NODE].param_dtype is torch.float32
+    assert check_draft(model, config, list(specs.values())) == []
+
+
 @pytest.mark.parametrize("scaled", [
     dict(rope_scale=2.0), dict(low_freq_factor=1.0, high_freq_factor=4.0, old_context_len=8192),
 ], ids=["rope_scale", "llama31"])
