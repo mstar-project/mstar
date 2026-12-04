@@ -98,7 +98,7 @@ def test_a_request_laid_out_wrong_fails_with_a_500(tmp_path, monkeypatch, caplog
 
 
 class _Windowed(_Model):
-    """Reads ``kv`` through a kept window cut on its pages, which only a request's layout sizes."""
+    """Reads ``kv`` through a kept window of whole pages, as Cosmos3 does, which only a request's layout sizes."""
 
     def declare_state(self):
         window = Bidirectional(kept_window=True, whole_pages=True)

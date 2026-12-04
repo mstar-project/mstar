@@ -869,6 +869,9 @@ class EagerDenseAttend(PagedAttend):
         if not isinstance(read.mask, Bidirectional):
             raise _no_layout(array, f"reads[{key!r}].mask must be Bidirectional to take eager_backend dense, since the "
                                     "dense kernel has no causal plan and no window")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None to take eager_backend dense, since the "
+                                    "dense kernel attends at head_dim ** -0.5 and the paged one at the scale")
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         dense = AttentionSpec(
@@ -898,7 +901,8 @@ class PagedBlockCausal(PagedAttend):
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         return [BlockCausalAttentionSpec(
-            resource_key=key, nodes=array.nodes, config=AttentionConfig(kv_cache=array.name), block_size=read.mask.size,
+            resource_key=key, nodes=array.nodes, config=AttentionConfig(kv_cache=array.name, sm_scale=read.op.scale),
+            block_size=read.mask.size,
         )]
 
     def steps(
@@ -996,28 +1000,6 @@ class KeptWindowBinding(OpBinding):
         handle.reads[key] = run
 
 
-class PageWindowAttend(PagedAttend):
-    """`Attend` through a kept window cut on the pool's pages. The pool releases whole pages and the read attends
-    every entry the row still holds, so it runs on the kernels of a read with no window."""
-
-    keeps_window = True
-
-    def check(self, array: Array, key: str, read: Read) -> None:
-        super().check(array, key, read)
-        _check_window(array, key, read)
-
-    def retention(self, key: str, layout: Layout) -> RetentionPolicy:
-        kept = _window_sizes(key, layout)
-        return RetentionPolicy(context_budget=kept.window, protected_prefix=kept.sink)
-
-
-PAGE_WINDOW_ATTEND = PageWindowAttend()
-
-
-class PageWindowEagerDense(PageWindowAttend, EagerDenseAttend):
-    """`PageWindowAttend` with the dense kernel on its eager steps, whose prefix is every entry the row holds."""
-
-
 class PagedKeptWindow(OpBinding):
     """A kept window on a paged array, which `for_mask` binds for a read with an op and for one without, and which
     nothing runs: the rolling store holds a kept window (`storage_of`)."""
@@ -1066,6 +1048,28 @@ class RollingAttend(KeptWindowBinding):
         self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
     ) -> None:
         """Nothing: `RollingStorage.steps` plans the read from the store's positions."""
+
+
+class PageWindowAttend(PagedAttend):
+    """`Attend` through a kept window cut on the pool's pages. The pool releases whole pages and the read attends
+    every entry the row still holds, so it runs on the kernels of a read with no window."""
+
+    keeps_window = True
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        super().check(array, key, read)
+        _check_window(array, key, read)
+
+    def retention(self, key: str, layout: Layout) -> RetentionPolicy:
+        kept = _window_sizes(key, layout)
+        return RetentionPolicy(context_budget=kept.window, protected_prefix=kept.sink)
+
+
+PAGE_WINDOW_ATTEND = PageWindowAttend()
+
+
+class PageWindowEagerDense(PageWindowAttend, EagerDenseAttend):
+    """`PageWindowAttend` with the dense kernel on its eager steps, whose prefix is every entry the row holds."""
 
 
 class RollingReach(KeptWindowBinding):

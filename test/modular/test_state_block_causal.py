@@ -9,12 +9,12 @@ steps either, which a node on SP ranks hears at validation instead of when the e
 from __future__ import annotations
 
 import pytest
-from test_state_windows import _array, _Model, _read
+from test_state_windows import HEADS, _array, _Model, _read
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionStep, BlockCausalAttentionSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
 from mstar.engine.resources.step import Segment
-from mstar.engine.state import ArrayStep, BlockCausal
+from mstar.engine.state import ArrayStep, Attend, BlockCausal, Read
 from mstar.engine.state.adapters import _bindings, build_specs, storage_of
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.model.base import KVLabel, PrefixKeys
@@ -37,6 +37,12 @@ def test_block_causal_builds_main_s_spec_and_step():
     assert steps == {"attn": AttentionStep(segments=segments, causal=False)}, (
         "the kernel takes its mask from the spec, so the step plans no causal mask on top"
     )
+
+
+def test_a_block_causal_read_attends_at_its_scale():
+    array = _array(reads={"attn": Read(mask=BlockCausal(BLOCK), op=Attend(q_heads=HEADS, scale=0.5))})
+    (spec,) = [spec for spec in build_specs([array]) if isinstance(spec, BlockCausalAttentionSpec)]
+    assert spec.config.sm_scale == 0.5, "the kernel would attend at head_dim ** -0.5 where the read declares 0.5"
 
 
 @pytest.mark.parametrize(("fields", "message"), [

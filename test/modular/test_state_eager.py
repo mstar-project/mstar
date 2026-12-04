@@ -145,9 +145,11 @@ def test_an_eager_read_runs_the_paged_leg_before_its_first_step():
     )
 
 
-def test_a_kept_add_reaches_the_pages():
+@pytest.mark.parametrize("kernel", [_StubAttn, _StubDense], ids=["reads_pages", "takes_kv_at_the_read"])
+def test_a_kept_add_reaches_the_pages(kernel):
+    """Whatever kernel the step's read runs, including one that attends the add's own k and v and writes no page."""
     kv = _StubKV()
-    h = _handle(kv=kv)
+    h = _handle(kv=kv, paged=kernel())
     step = _expanded(h, leased=False, keep=True)
     h.begin_step(step)
     q, k, v = _tensors()
@@ -193,9 +195,24 @@ def test_an_eager_kernel_runs_only_a_bidirectional_read():
     assert "attn_gen" not in setup.by_read, "a causal read would attend past its mask on the dense kernel"
 
 
+def test_an_eager_kernel_runs_only_a_read_at_the_default_scale():
+    attend = Attend(q_heads=HEADS, scale=0.5)
+    scaled = _eager(
+        attn=Read(mask=Causal(), op=attend, walks=frozenset({"prefill"})),
+        attn_gen=Read(mask=Bidirectional(), op=attend, walks=frozenset({"gen"})),
+    )
+    setup, problems = state_setup({}, [scaled], EAGER)
+    assert problems == [
+        "kernel_settings['attn_gen']: eager_backend dense: Array 'kv': no layout yet: reads['attn_gen'].op.scale must "
+        "be None to take eager_backend dense, since the dense kernel attends at head_dim ** -0.5 and the paged one at "
+        "the scale"
+    ]
+    assert "attn_gen" not in setup.by_read, "the eager steps would attend at another scale than the leased ones"
+
+
 def _windowed_pool(page_size: int, sink: int, window: int) -> KVManager:
     """A CPU pool of one layer of one head of one value, whose entries hold their log positions, with request ``a``
-    under a retention of ``sink`` and ``window``, released on whole pages."""
+    under a retention of ``sink`` and ``window``, which releases whole pages."""
     cfg = PagedKVConfig(
         num_layers=1, num_qo_heads=1, num_kv_heads=1, head_dim=1, max_seq_len=64 * page_size, max_num_pages=64,
         page_size=page_size,
@@ -289,7 +306,8 @@ def _laid_out(layout: Layout):
 
 @pytest.mark.parametrize("settings", [{}, EAGER])
 def test_a_window_cut_by_entry_beside_a_prefill_read_has_no_layout(settings):
-    """Only the rolling store keeps a window by entry, and it holds an array of one read."""
+    """Only the rolling store cuts a window by entry, and it holds an array of one read, with or without an eager
+    kernel."""
     _refused(r"Array 'kv': no layout yet: reads\['attn_gen'\] keeps a window, which only the rolling store holds",
              lambda: state_setup({}, [_windowed()], settings))
 
@@ -318,6 +336,35 @@ def test_growth_beside_a_released_window_has_no_layout():
                     kept_windows={"attn_gen": KeptWindow(4, window=8)})
     with pytest.raises(RuntimeError, match=r"\['main'\]\.growth: a loop's entries name no walk"):
         _laid_out(layout)
+
+
+@pytest.mark.parametrize(("window", "fast"), [(64 * 16, True), (64 * 16 - 1, False)], ids=["never", "releases"])
+def test_a_window_that_never_releases_keeps_the_commit_fast_path(monkeypatch, window, fast):
+    """Every Cosmos3 request on a windowed deployment keeps a window, the reasoner's of the array's whole length. One
+    that releases nothing moves its counts in the arena's one call, as a request with no window does, so a reasoner
+    decode step's commit doesn't walk its rows in Python."""
+    pool = _windowed_pool(page_size=16, sink=0, window=window)
+    arena_calls = []
+
+    class _Arena:
+        """The pool's arena, counting its one-call commits."""
+
+        def __init__(self, arena):
+            self._arena = arena
+
+        def __getattr__(self, name):
+            return getattr(self._arena, name)
+
+        def commit_rows(self, *args):
+            arena_calls.append(args)
+            return self._arena.commit_rows(*args)
+
+    monkeypatch.setattr(pool, "_arena", _Arena(pool._arena))
+    _commit(pool, StepContext(request_ids=("a",), graph_walk="rollout", slot=0, capture=False), 0, 20)
+    assert bool(arena_calls) is fast, (
+        "a window that releases nothing should commit in the arena's call, and one that releases row by row"
+    )
+    assert pool._streams["a"]["main"].stored_len == 20
 
 
 def test_a_window_of_max_len_never_releases():

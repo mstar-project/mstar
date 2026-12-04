@@ -159,7 +159,7 @@ def test_a_kv_window_commits_on_the_kernel_main_committed_it_on():
 
 def test_a_kv_window_is_cut_on_whole_pages_as_the_reference_cuts_it():
     """The reference's denoise steps and its commit attend one context, whole pages behind the prompt
-    (``Cosmos3Pipeline.windowed_kv``). An exact window would cut the denoise steps' read inside a page."""
+    (``Cosmos3Pipeline.windowed_kv``). A window cut by entry would cut the denoise steps' read inside a page."""
     model = _edge(attention_backend="dense_gen", enable_windowed_video=True)
     (kv,) = [array for array in model.declare_state() if array.name == C.KV_CACHE]
     assert kv.reads[ATTN_GEN].mask == Bidirectional(kept_window=True, whole_pages=True)

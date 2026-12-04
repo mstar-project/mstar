@@ -785,10 +785,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``queries``; loading refuses it anywhere else. It takes packed queries, a step that reads it
   is never captured, and a step lists one row, adds one iteration of its loop's growth (the
   step the store holds beside the window) and keeps its adds.
-  ``Bidirectional(kept_window=True, whole_pages=True)`` cuts the window on the pool's pages
-  instead: the pool releases whole pages past the sink's last and the read sees every entry
-  the row still holds, so it runs on the paged kernel, and on a captured step, as Cosmos3's
-  generation steps read their windowed context beside its prefill read.
+  ``Bidirectional(kept_window=True, whole_pages=True)`` cuts the window on a paged pool's
+  pages instead: the pool releases whole pages past the sink's last and the read sees every
+  entry the row still holds, so it runs on the paged kernel, and on a captured step, beside
+  reads on other walks, as Cosmos3's generation steps read their windowed context beside its
+  prefill read.
   ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
   ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
   all frame windows is held in a ring of frames per session, which a compiled region adds to

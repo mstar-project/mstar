@@ -666,7 +666,8 @@ class KVManager(AttentionResource):
             )
         self._streams: dict[str, LabelToStream] = {}
         self._overrides: dict[str, KVReqConfig] = {}
-        # Each request whose layout holds a retention, with each such label's policy, which its commit applies.
+        # Each request whose layout holds a retention that can release, with each such label's policy, which its commit
+        # applies. One that can't release at the pool's length keeps every entry, as no retention does.
         self._retentions: dict[str, dict[str, RetentionPolicy]] = {}
         # dropped request -> what it returns with, until its rebuild lands
         self._dropped: dict[str, Dropped] = {}
@@ -1874,7 +1875,7 @@ class KVManager(AttentionResource):
             self._overrides.setdefault(rid, overrides)
             kept = {
                 label: layout.retention for label, layout in (self._overrides[rid].kv_layout or {}).items()
-                if layout.retention is not None
+                if layout.retention is not None and layout.retention.can_release(self.config.max_seq_len)
             }
             if kept:
                 self._retentions[rid] = kept

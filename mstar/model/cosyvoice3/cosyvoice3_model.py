@@ -375,17 +375,19 @@ class CosyVoice3Model(Model):
             })),
         ]
         if cfg.flow_cache_frames:
+            # In the estimator's bfloat16, the one dtype a flow cache runs in (`_settle_flow_cache`): the flow node
+            # keeps its build dtypes without autocast, so the engine has no compute dtype to give them.
             arrays += [
                 # one layer per DiT block per Euler step: each sees its own K/V of the frames before it
                 Array(
                     FLOW_KV, nodes={FLOW_NODE}, layers=frozenset(range(dit.depth * steps)),
-                    entry=KVEntry(heads=dit.heads, head_dim=dit.dim_head), max_len=cfg.flow_cache_frames,
-                    labels=frozenset({FLOW_COND_LABEL, FLOW_UNCOND_LABEL}),
+                    entry=KVEntry(heads=dit.heads, head_dim=dit.dim_head, dtype=torch.bfloat16),
+                    max_len=cfg.flow_cache_frames, labels=frozenset({FLOW_COND_LABEL, FLOW_UNCOND_LABEL}),
                     reads={FLOW_ATTN: Read(mask=BlockCausal(dit.static_chunk_size), op=Attend(q_heads=dit.heads))},
                 ),
                 # Euler step, CFG branch, convolution: the kernel's left context
                 Value(FLOW_TAILS, nodes={FLOW_NODE}, layers=frozenset({0}), entry=Entry({
-                    "tails": TensorType((4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=None),
+                    "tails": TensorType((4 * steps, dit.conv_pos_kernel - 1, dit.dim), dtype=torch.bfloat16),
                 })),
             ]
         if cfg.hift_captured:

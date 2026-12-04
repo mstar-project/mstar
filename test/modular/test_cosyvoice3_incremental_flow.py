@@ -35,7 +35,7 @@ from mstar.model.cosyvoice3.config import (
     FlowConfig,
 )
 from mstar.model.cosyvoice3.cosyvoice3_model import CosyVoice3Model
-from mstar.model.cosyvoice3.submodules import FLOW_NEW_FRAMES_REGION, FlowSubmodule, flow_region
+from mstar.model.cosyvoice3.submodules import FLOW_COUNTS, FLOW_NEW_FRAMES_REGION, FlowSubmodule, flow_region
 
 VOCAB = 40
 CHUNK = 50
@@ -156,12 +156,18 @@ def test_a_capture_left_out_for_memory_falls_back_to_resolving(monkeypatch):
     called = []
     monkeypatch.setattr(node, "_solve", lambda rows, steps, runners: called.append(len(rows)) or [torch.zeros(80, 2)])
     # the first hop settles 45 tokens behind a 5-token prompt, and reads 3 more
-    tokens, counts = _tokens(60, 1), FlowCounts()
+    stream, voice, counts = _tokens(110, 1), _voice(cfg, 5, 1), FlowCounts()
+    tokens = stream[:60]
     with torch.no_grad():
-        node._run(
-            [4], [tokens], [_voice(cfg, 5, 1)], [tokens], [counts], [False], [3], {FLOW_NEW_FRAMES_REGION: region},
-        )
+        (out,) = node._run([4], [tokens], [voice], [tokens], [counts], [False], [3], {FLOW_NEW_FRAMES_REGION: region})
     assert called == [1] and counts.resolving is True
+    # The next chunk takes the counts off the token2wav loop's edge, with room for the capture again. The frames the
+    # first hop re-solved have no K/V, so it re-solves too.
+    region.can_run = lambda bs, tokens: True
+    with torch.no_grad():
+        node._run([4], [stream], [voice], [stream], [FlowCounts.from_edge(out[FLOW_COUNTS])], [False], [3],
+                  {FLOW_NEW_FRAMES_REGION: region})
+    assert called == [1, 1], "the second chunk would solve its new frames over K/V the first chunk never kept"
 
 
 def test_packing_lays_each_rows_tail_before_its_new_frames():

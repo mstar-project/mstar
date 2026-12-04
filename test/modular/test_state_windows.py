@@ -643,6 +643,42 @@ def test_a_kept_window_picks_its_binding_only_through_for_mask():
     assert isinstance(BINDINGS[PAGED, type(None)].for_mask(plain), PagedNoOp)
 
 
+# A window cut on whole pages, which a paged pool keeps (Cosmos3's), not the rolling store
+
+
+def _whole(**fields) -> Read:
+    return _read(Bidirectional(kept_window=True, whole_pages=True), **fields)
+
+
+def test_a_window_of_whole_pages_stays_in_pages():
+    """The rolling store keeps a window by entry, so one cut on pages is a paged pool's, on the paged kernel's spec."""
+    pool, attn = build_specs([_array("dit_kv", reads={"self_attn": _whole()}, max_len=4096)])
+    assert isinstance(pool, KVSpec) and pool.kept_window and type(attn) is AttentionSpec
+
+
+@pytest.mark.parametrize(("reads", "message"), [
+    ({"self_attn": _whole(layers={0}), "attn": _read(Causal(), layers={1})},
+     r"reads\['self_attn'\] keeps a window beside reads \['attn'\], which share one of its walks or name none"),
+    ({"self_attn": _whole(layers={0}, walks={"rollout"}),
+      "attn": _read(Causal(), layers={1}, walks={"rollout", "prefill"})},
+     r"reads\['self_attn'\] keeps a window beside reads \['attn'\]"),
+    ({"self_attn": _whole(layers={0}, walks={"rollout"}), "other": _whole(layers={1}, walks={"prefill"})},
+     r"reads \['self_attn', 'other'\] each keep a window, and the pool keeps one a label"),
+], ids=["beside_a_read_on_every_walk", "beside_a_read_on_its_walk", "beside_another_window"])
+def test_a_window_of_whole_pages_shares_no_walk_with_a_neighbour(reads, message):
+    """The pool releases what one read's window no longer reaches, which a read on one of its walks may reach, and it
+    keeps one window a label."""
+    with pytest.raises(ValueError, match=f"Array 'dit_kv': no layout yet: {message}"):
+        build_specs([_array("dit_kv", reads=reads, max_len=4096)])
+
+
+def test_a_read_with_no_op_keeps_no_window_of_whole_pages():
+    """No binding gathers a window of whole pages for a read that attends nothing itself."""
+    reach = Read(mask=Bidirectional(kept_window=True, whole_pages=True))
+    with pytest.raises(ValueError, match=r"Array 'dit_kv'.*reads\['reach'\]\.op"):
+        build_specs([_array("dit_kv", reads={"reach": reach}, max_len=4096, labels=frozenset({"main", "other"}))])
+
+
 def test_a_backend_s_binding_keeps_a_window_where_the_default_binding_does(monkeypatch):
     """A request has no setup, so its layout sizes a read's window by the binding `BINDINGS` gives the read. A backend
     whose binding kept no window would run the read over every entry the store holds. The setup leaves such a read on
