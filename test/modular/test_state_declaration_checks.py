@@ -40,6 +40,7 @@ from mstar.engine.state import (
     Value,
     Window,
 )
+from mstar.engine.state.adapters import build_specs
 from mstar.engine.state.analysis import (
     declaration_digests,
     digest_mismatch,
@@ -222,11 +223,27 @@ def test_a_sampler_may_not_reuse_a_declared_name():
     (dict(walks={"mixed"}), "SeqShard 'shard'.walks: 'mixed' is a combined walk"),
     (dict(walks={"encode"}), "SeqShard 'shard'.walks: 'encode' runs none of the shard's nodes"),
     (dict(labels={"cfg"}), "SeqShard 'shard'.labels: ['cfg'] are opened by no array on nodes ['LLM']"),
-], ids=["combined walk", "walk off its nodes", "label no array opens"])
+    (dict(independent=True), "SeqShard 'shard'.labels: ['main'] are opened by an array on nodes ['LLM'], whose ops"),
+], ids=["combined walk", "walk off its nodes", "label no array opens", "independent label an array opens"])
 def test_a_sequence_shard_lists_rows_walks_and_labels_its_arrays_open(shard, problem):
     # a label or walk that never comes would leave the shard copying every step, and nothing would say so
     declared = SeqShard("shard", nodes={"LLM"}, **shard)
     assert _one_problem(_array(), declared, combined={"LLM": {"mixed": {"prefill", "decode"}}}).startswith(problem)
+
+
+def test_an_independent_sequence_shard_needs_no_array_and_cuts_a_requests_units_as_one_row():
+    # a video decoder's clips: no op mixes them, so nothing exchanges them, and the node has no array to open them
+    declared = SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True)
+    assert state_declaration_problems(_StubModel(declared)) == []
+    (spec,) = build_specs([declared])
+    assert (spec.axis, spec.exchanges) == (1, False), "the decoder's batch would split across requests, or exchange"
+
+
+def test_an_independent_sequence_shard_takes_auto_or_none_since_it_exchanges_nothing():
+    for exchange in ("auto", "none"):
+        SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True, exchange=exchange)
+    with pytest.raises(ValueError, match="an independent shard exchanges nothing, so it takes auto or none"):
+        SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True, exchange="ulysses")
 
 
 def test_a_sequence_shard_lists_one_label_since_its_handle_brackets_one():
