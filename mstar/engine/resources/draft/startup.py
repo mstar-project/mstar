@@ -243,14 +243,15 @@ def node_chunks_prompts(model, node: str) -> bool:
 
 
 def combined_problem(decl: VerifyNode, combined_walk_of: Mapping[tuple[str, str], str]) -> str | None:
-    """Mixed prompt-plus-verify steps are not supported yet: a combined walk
+    """Mixed prompt-plus-verify steps are not supported: a combined walk
     holding the verify walk would commit its rows' blocks with no take-back."""
     combined = combined_walk_of.get((decl.node, decl.walk))
     if combined is None:
         return None
     return (
         f"node {decl.node!r}: walk {decl.walk!r} verifies drafts and is a member of combined walk "
-        f"{combined!r}; mixed prompt-plus-verify steps are not supported yet, so declare none on a verifying node"
+        f"{combined!r}, whose steps would commit verify blocks with no take-back; mixed prompt-plus-verify steps "
+        "are not supported, so declare none on a verifying node"
     )
 
 

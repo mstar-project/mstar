@@ -187,7 +187,8 @@ class AttentionSpec(NodeResourceSpec):
         elif cfg.sliding_window is not None:
             verify = "a sliding window is not supported with speculative decoding"
         elif cfg.splits:
-            verify = "mixed prompt-plus-verify steps are not supported yet: declare no splits on a verifying node"
+            # a split runs a combined walk's rows, and a verify row there would commit a block no take-back follows
+            verify = "mixed prompt-plus-verify steps are not supported: declare no splits on a verifying node"
         host = "verify_backend flashinfer plans lengths on the host"
         return VerifyCapabilities(
             verify_refusal=verify,
