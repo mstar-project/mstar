@@ -270,6 +270,7 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -346,7 +347,6 @@
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -439,7 +439,6 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4 current active"><a class="reference internal" href="mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -743,9 +742,9 @@
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes"><code class="docutils literal notranslate"><span class="pre">decoder_history_shapes()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.encode_seed_clip"><code class="docutils literal notranslate"><span class="pre">encode_seed_clip()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.encoded_size_for_latent"><code class="docutils literal notranslate"><span class="pre">encoded_size_for_latent()</span></code></a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.initial_decoder_histories"><code class="docutils literal notranslate"><span class="pre">initial_decoder_histories()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.load_taehv"><code class="docutils literal notranslate"><span class="pre">load_taehv()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.pixel_size_for_latent"><code class="docutils literal notranslate"><span class="pre">pixel_size_for_latent()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.validate_decoder_histories"><code class="docutils literal notranslate"><span class="pre">validate_decoder_histories()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.validate_taehv_architecture"><code class="docutils literal notranslate"><span class="pre">validate_taehv_architecture()</span></code></a></li>
 </ul>
             </nav>
@@ -766,8 +765,8 @@
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.decode_latent" title="mstar.model.waypoint.components.taehv.decode_latent"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decode_latent</span></code></a>(ae_model, latent, histories, ...)</p></td>
 <td><p>Pure decoder initialization or steady-state step.</p></td>
 </tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes" title="mstar.model.waypoint.components.taehv.decoder_history_shapes"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decoder_history_shapes</span></code></a>(ae_model, *, ...)</p></td>
-<td><p>The nine fixed MemBlock input shapes for one decoder request.</p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes" title="mstar.model.waypoint.components.taehv.decoder_history_shapes"><code class="xref py py-obj docutils literal notranslate"><span class="pre">decoder_history_shapes</span></code></a>(latent_height, ...)</p></td>
+<td><p>The nine MemBlock input shapes of one decoder row, for a latent of <code class="docutils literal notranslate"><span class="pre">latent_height</span></code> by <code class="docutils literal notranslate"><span class="pre">latent_width</span></code>, with no module built.</p></td>
 </tr>
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.encode_seed_clip" title="mstar.model.waypoint.components.taehv.encode_seed_clip"><code class="xref py py-obj docutils literal notranslate"><span class="pre">encode_seed_clip</span></code></a>(ae_model, frames, *, ...)</p></td>
 <td><p>Encode one fixed four-frame RGB clip into one latent tensor.</p></td>
@@ -775,14 +774,14 @@
 <tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.encoded_size_for_latent" title="mstar.model.waypoint.components.taehv.encoded_size_for_latent"><code class="xref py py-obj docutils literal notranslate"><span class="pre">encoded_size_for_latent</span></code></a>(latent_height, ...)</p></td>
 <td><p></p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.initial_decoder_histories" title="mstar.model.waypoint.components.taehv.initial_decoder_histories"><code class="xref py py-obj docutils literal notranslate"><span class="pre">initial_decoder_histories</span></code></a>(ae_model, latent)</p></td>
-<td><p></p></td>
-</tr>
-<tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.load_taehv" title="mstar.model.waypoint.components.taehv.load_taehv"><code class="xref py py-obj docutils literal notranslate"><span class="pre">load_taehv</span></code></a>(ae_uri[, cache_dir])</p></td>
+<tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.load_taehv" title="mstar.model.waypoint.components.taehv.load_taehv"><code class="xref py py-obj docutils literal notranslate"><span class="pre">load_taehv</span></code></a>(ae_uri[, cache_dir])</p></td>
 <td><p>Load the shared weights module from a resolved local checkpoint.</p></td>
 </tr>
-<tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.pixel_size_for_latent" title="mstar.model.waypoint.components.taehv.pixel_size_for_latent"><code class="xref py py-obj docutils literal notranslate"><span class="pre">pixel_size_for_latent</span></code></a>(latent_height, ...)</p></td>
+<tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.pixel_size_for_latent" title="mstar.model.waypoint.components.taehv.pixel_size_for_latent"><code class="xref py py-obj docutils literal notranslate"><span class="pre">pixel_size_for_latent</span></code></a>(latent_height, ...)</p></td>
 <td><p></p></td>
+</tr>
+<tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.validate_decoder_histories" title="mstar.model.waypoint.components.taehv.validate_decoder_histories"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_decoder_histories</span></code></a>(ae_model, ...)</p></td>
+<td><p>Refuse a decoder whose MemBlock inputs aren't <cite>decoder_history_shapes</cite>, the ones a request's state holds.</p></td>
 </tr>
 <tr class="row-even"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.taehv.validate_taehv_architecture" title="mstar.model.waypoint.components.taehv.validate_taehv_architecture"><code class="xref py py-obj docutils literal notranslate"><span class="pre">validate_taehv_architecture</span></code></a>(ae_model)</p></td>
 <td><p>Validate the fixed architecture the captured functional path supports.</p></td>
@@ -883,19 +882,18 @@ The caller intentionally emits none of those frames.</p>
 
 <dl class="py function">
 <dt class="sig sig-object py" id="mstar.model.waypoint.components.taehv.decoder_history_shapes">
-<span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.taehv.</span></span><span class="sig-name descname"><span class="pre">decoder_history_shapes</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ae_model</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">batch_size</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent_height</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent_width</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/taehv.html#decoder_history_shapes"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes" title="Link to this definition">#</a></dt>
-<dd><p>The nine fixed MemBlock input shapes for one decoder request.</p>
+<span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.taehv.</span></span><span class="sig-name descname"><span class="pre">decoder_history_shapes</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">latent_height</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent_width</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/taehv.html#decoder_history_shapes"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes" title="Link to this definition">#</a></dt>
+<dd><p>The nine MemBlock input shapes of one decoder row, for a latent of <code class="docutils literal notranslate"><span class="pre">latent_height</span></code> by <code class="docutils literal notranslate"><span class="pre">latent_width</span></code>,
+with no module built.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
-<li><p><strong>ae_model</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><em>Module</em></a>)</p></li>
-<li><p><strong>batch_size</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>latent_height</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 <li><p><strong>latent_width</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
 </ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>], …]</p>
+<dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>], …]</p>
 </dd>
 </dl>
 </dd></dl>
@@ -937,22 +935,6 @@ read, and every temporal history is created and consumed within this call.</p>
 </dd></dl>
 
 <dl class="py function">
-<dt class="sig sig-object py" id="mstar.model.waypoint.components.taehv.initial_decoder_histories">
-<span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.taehv.</span></span><span class="sig-name descname"><span class="pre">initial_decoder_histories</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ae_model</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/taehv.html#initial_decoder_histories"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.taehv.initial_decoder_histories" title="Link to this definition">#</a></dt>
-<dd><dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><ul class="simple">
-<li><p><strong>ae_model</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><em>Module</em></a>)</p></li>
-<li><p><strong>latent</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>)</p></li>
-</ul>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>, …]</p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py function">
 <dt class="sig sig-object py" id="mstar.model.waypoint.components.taehv.load_taehv">
 <span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.taehv.</span></span><span class="sig-name descname"><span class="pre">load_taehv</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ae_uri</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">cache_dir</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/taehv.html#load_taehv"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.taehv.load_taehv" title="Link to this definition">#</a></dt>
 <dd><p>Load the shared weights module from a resolved local checkpoint.</p>
@@ -984,6 +966,24 @@ compatibility with existing callers but is unused here.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)">tuple</a>[<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>, <a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)">int</a>]</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py function">
+<dt class="sig sig-object py" id="mstar.model.waypoint.components.taehv.validate_decoder_histories">
+<span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.taehv.</span></span><span class="sig-name descname"><span class="pre">validate_decoder_histories</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ae_model</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent_height</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">latent_width</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/taehv.html#validate_decoder_histories"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.taehv.validate_decoder_histories" title="Link to this definition">#</a></dt>
+<dd><p>Refuse a decoder whose MemBlock inputs aren’t <cite>decoder_history_shapes</cite>, the ones a request’s state holds.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>ae_model</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><em>Module</em></a>)</p></li>
+<li><p><strong>latent_height</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
+<li><p><strong>latent_width</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#int" title="(in Python v3.12)"><em>int</em></a>)</p></li>
+</ul>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>None</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1060,9 +1060,9 @@ compatibility with existing callers but is unused here.</p>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.decoder_history_shapes"><code class="docutils literal notranslate"><span class="pre">decoder_history_shapes()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.encode_seed_clip"><code class="docutils literal notranslate"><span class="pre">encode_seed_clip()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.encoded_size_for_latent"><code class="docutils literal notranslate"><span class="pre">encoded_size_for_latent()</span></code></a></li>
-<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.initial_decoder_histories"><code class="docutils literal notranslate"><span class="pre">initial_decoder_histories()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.load_taehv"><code class="docutils literal notranslate"><span class="pre">load_taehv()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.pixel_size_for_latent"><code class="docutils literal notranslate"><span class="pre">pixel_size_for_latent()</span></code></a></li>
+<li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.validate_decoder_histories"><code class="docutils literal notranslate"><span class="pre">validate_decoder_histories()</span></code></a></li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.taehv.validate_taehv_architecture"><code class="docutils literal notranslate"><span class="pre">validate_taehv_architecture()</span></code></a></li>
 </ul>
   </nav></div>

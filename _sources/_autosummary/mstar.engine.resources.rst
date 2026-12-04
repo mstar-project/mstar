@@ -44,6 +44,7 @@ mstar.engine.resources
    runner
    sampler
    sequence_shard
+   sized
    spec
    step
 

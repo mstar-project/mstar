@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1025,13 +1024,13 @@ window.runMermaid = runMermaid;</script>
                 <article class="bd-article">
                   
   <h1>Source code for mstar.model.waypoint.components.dit</h1><div class="highlight"><pre>
-<span></span><span class="sd">"""The Waypoint-1.5 DiT: 24 blocks, the 4+1 pass driver, and the world clock.</span>
+<span></span><span class="sd">"""The Waypoint-1.5 DiT: 24 blocks, and the 4+1 pass driver.</span>
 
 <span class="sd">Five forwards per generated frame: four frozen Euler denoise passes over</span>
 <span class="sd">``config.scheduler_sigmas``, then one committing pass at sigma=0 that writes</span>
-<span class="sd">the ring. Two clocks are threaded separately: ``f_pos`` (buckets, slots,</span>
-<span class="sd">visibility) and ``t_pos = f_pos * config.ts_mult`` (RoPE time); conflating</span>
-<span class="sd">them is silent drift at any fps where ``ts_mult != 1``.</span>
+<span class="sd">the ring. The frame's index ``f_pos`` and its RoPE time</span>
+<span class="sd">``t_pos = f_pos * config.ts_mult`` are two clocks; conflating them is silent</span>
+<span class="sd">drift at any fps where ``ts_mult != 1``.</span>
 <span class="sd">"""</span>
 
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">NamedTuple</span>
@@ -1070,8 +1069,7 @@ window.runMermaid = runMermaid;</script>
 <span class="k">class</span><span class="w"> </span><span class="nc">WaypointPosIds</span><span class="p">(</span><span class="n">NamedTuple</span><span class="p">):</span>
 <span class="w">    </span><span class="sd">"""The four position streams for one frame, per row of the step batch.</span>
 
-<span class="sd">    ``f_pos`` is the ``[B]`` int64 ring clock (the KV resource's ``upsert``</span>
-<span class="sd">    takes it); ``t_pos`` is the ``[B, T]`` RoPE time coordinate</span>
+<span class="sd">    ``f_pos`` is each row's ``[B]`` int64 frame index; ``t_pos`` is the ``[B, T]`` RoPE time coordinate</span>
 <span class="sd">    ``f_pos * ts_mult``; ``y_pos``/``x_pos`` are ``[B, T]`` token-grid</span>
 <span class="sd">    coordinates, ``row = i // width`` and ``col = i % width``.</span>
 <span class="sd">    """</span>
@@ -1111,7 +1109,6 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span>
         <span class="n">x</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">frame_pos</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
         <span class="n">rope_angles</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">],</span>
         <span class="n">cond</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
         <span class="n">ctrl_emb</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
@@ -1123,13 +1120,13 @@ window.runMermaid = runMermaid;</script>
 <span class="w">        </span><span class="sd">"""``x`` ``[B, N*T, D]``, ``cond``/``ctrl_emb`` ``[B, N, D]`` (per frame) -&gt;</span>
 <span class="sd">        ``(x, v1)``. ``v1`` is layer 0's pre-lerp V, threaded down the stack;</span>
 <span class="sd">        ``cond_idx`` is the ``scheduler_sigmas`` slot for the cond_head cache.</span>
-<span class="sd">        Only ``f_pos`` reaches this far -- RoPE angles are built once at the root.</span>
+<span class="sd">        RoPE angles are built once at the root.</span>
 <span class="sd">        """</span>
         <span class="n">s0</span><span class="p">,</span> <span class="n">b0</span><span class="p">,</span> <span class="n">g0</span><span class="p">,</span> <span class="n">s1</span><span class="p">,</span> <span class="n">b1</span><span class="p">,</span> <span class="n">g1</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">cond_head</span><span class="p">(</span><span class="n">cond</span><span class="p">,</span> <span class="n">cond_idx</span><span class="p">)</span>
 
         <span class="n">residual</span> <span class="o">=</span> <span class="n">x</span>
         <span class="n">x</span> <span class="o">=</span> <span class="n">ada_rmsnorm</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">s0</span><span class="p">,</span> <span class="n">b0</span><span class="p">)</span>
-        <span class="n">x</span><span class="p">,</span> <span class="n">v1</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">frame_pos</span><span class="p">,</span> <span class="n">rope_angles</span><span class="p">,</span> <span class="n">v1</span><span class="p">,</span> <span class="n">commit</span><span class="o">=</span><span class="n">commit</span><span class="p">)</span>
+        <span class="n">x</span><span class="p">,</span> <span class="n">v1</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">attn</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">rope_angles</span><span class="p">,</span> <span class="n">v1</span><span class="p">,</span> <span class="n">commit</span><span class="o">=</span><span class="n">commit</span><span class="p">)</span>
         <span class="n">x</span> <span class="o">=</span> <span class="n">ada_gate</span><span class="p">(</span><span class="n">x</span><span class="p">,</span> <span class="n">g0</span><span class="p">)</span> <span class="o">+</span> <span class="n">residual</span>
 
         <span class="c1"># Both operands are bare-RMS-normed (no adaLN scale here) and the fusion</span>
@@ -1206,8 +1203,8 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># to_empty for the meta build path.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">retie_cond_proj</span><span class="p">()</span>
 
-    <span class="c1"># No `bind_resources` here: the driver holds no resource handle, it passes</span>
-    <span class="c1"># `commit` down to the layers, which own the only calls into the ring.</span>
+    <span class="c1"># No `bind_state` here: the driver holds no handle, it passes `commit`</span>
+    <span class="c1"># down to the layers, which own the only calls into the ring.</span>
 
     <span class="c1"># Build-time surface</span>
 
@@ -1299,7 +1296,7 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># Positions</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_pos_ids</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">frame_pos</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">WaypointPosIds</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Build one frame's position streams from the ring clock."""</span>
+<span class="w">        </span><span class="sd">"""Build one frame's position streams from its index."""</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">_check</span><span class="p">(</span>
                 <span class="n">frame_pos</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">frame_pos</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">,</span>
@@ -1334,7 +1331,7 @@ window.runMermaid = runMermaid;</script>
 <span class="w">        </span><span class="sd">"""One pass over one latent frame; returns the rectified-flow velocity.</span>
 
 <span class="sd">        ``x`` ``[B, N, C, H, W]`` (N == 1), ``sigma`` ``[B, N]``, ``frame_pos``</span>
-<span class="sd">        ``[B]`` int64 ring clock. Returns ``[B, N, C, H, W]``. ``commit`` says</span>
+<span class="sd">        ``[B]`` int64 frame index. Returns ``[B, N, C, H, W]``. ``commit`` says</span>
 <span class="sd">        whether this pass keeps its K/V (False for the four denoise passes,</span>
 <span class="sd">        True for the fifth); ``cond_idx`` selects the cached modulation row</span>
 <span class="sd">        and must match ``sigma``.</span>
@@ -1348,8 +1345,8 @@ window.runMermaid = runMermaid;</script>
             <span class="n">Hp</span> <span class="o">*</span> <span class="n">Wp</span> <span class="o">==</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">tokens_per_frame</span><span class="p">,</span>
             <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">Hp</span><span class="si">}</span><span class="s2"> * </span><span class="si">{</span><span class="n">Wp</span><span class="si">}</span><span class="s2"> != </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">tokens_per_frame</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
         <span class="p">)</span>
-        <span class="c1"># One frame per call per row: the ring cache indexes a single frame per</span>
-        <span class="c1"># upsert and the whole driver is built on that.</span>
+        <span class="c1"># One frame per call per row: the ring takes a single frame per row and</span>
+        <span class="c1"># step, and the whole driver is built on that.</span>
         <span class="n">torch</span><span class="o">.</span><span class="n">_assert</span><span class="p">(</span><span class="n">N</span> <span class="o">==</span> <span class="mi">1</span><span class="p">,</span> <span class="s2">"WaypointDiT.forward supports N == 1"</span><span class="p">)</span>
 
         <span class="n">pos_ids</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_pos_ids</span><span class="p">(</span><span class="n">frame_pos</span><span class="p">)</span>
@@ -1372,10 +1369,7 @@ window.runMermaid = runMermaid;</script>
 
         <span class="n">v1</span> <span class="o">=</span> <span class="kc">None</span>  <span class="c1"># layer 0's pre-lerp V, threaded through all 24 blocks</span>
         <span class="k">for</span> <span class="n">block</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">blocks</span><span class="p">:</span>
-            <span class="n">h</span><span class="p">,</span> <span class="n">v1</span> <span class="o">=</span> <span class="n">block</span><span class="p">(</span>
-                <span class="n">h</span><span class="p">,</span> <span class="n">pos_ids</span><span class="o">.</span><span class="n">f_pos</span><span class="p">,</span> <span class="n">rope_angles</span><span class="p">,</span> <span class="n">cond</span><span class="p">,</span> <span class="n">ctrl_emb</span><span class="p">,</span> <span class="n">v1</span><span class="p">,</span>
-                <span class="n">commit</span><span class="o">=</span><span class="n">commit</span><span class="p">,</span> <span class="n">cond_idx</span><span class="o">=</span><span class="n">cond_idx</span><span class="p">,</span>
-            <span class="p">)</span>
+            <span class="n">h</span><span class="p">,</span> <span class="n">v1</span> <span class="o">=</span> <span class="n">block</span><span class="p">(</span><span class="n">h</span><span class="p">,</span> <span class="n">rope_angles</span><span class="p">,</span> <span class="n">cond</span><span class="p">,</span> <span class="n">ctrl_emb</span><span class="p">,</span> <span class="n">v1</span><span class="p">,</span> <span class="n">commit</span><span class="o">=</span><span class="n">commit</span><span class="p">,</span> <span class="n">cond_idx</span><span class="o">=</span><span class="n">cond_idx</span><span class="p">)</span>
 
         <span class="c1"># silu sits BETWEEN the adaLN norm and the unpatchify projection,</span>
         <span class="c1"># not after it (matches the reference).</span>
@@ -1482,7 +1476,7 @@ window.runMermaid = runMermaid;</script>
 <span class="w">        </span><span class="sd">"""Denoise one frame from ``noise`` ``[B, N, C, H, W]`` and commit it.</span>
 
 <span class="sd">        Five forwards: 4 frozen + 1 committing, all sharing one ``frame_pos``.</span>
-<span class="sd">        The caller owns the ring clock and advances it once per committed frame.</span>
+<span class="sd">        The ring counts the committed frame.</span>
 <span class="sd">        """</span>
         <span class="c1"># The .clone() is load-bearing and must stay OUTSIDE the compiled</span>
         <span class="c1"># region: both passes share one CUDA-graph capture, so without it the</span>

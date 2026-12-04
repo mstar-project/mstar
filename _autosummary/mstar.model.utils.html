@@ -270,6 +270,7 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -346,7 +347,6 @@
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -439,7 +439,6 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1292,7 +1291,8 @@ prefill batch is refused. With host pages (<code class="docutils literal notrans
 offloads decoding requests to admit it, which costs far more than queueing
 would. Without them it retries until requests time out. So the cap’s requests
 at full length must fit each cache next to its sink page; the conductor
-queues the rest. Warnings go to the model’s <code class="docutils literal notranslate"><span class="pre">log</span></code>. <code class="docutils literal notranslate"><span class="pre">request_layouts</span></code>
+queues the rest. The helper’s warnings go to the model’s <code class="docutils literal notranslate"><span class="pre">log</span></code>, and a
+pool’s own to its module’s logger. <code class="docutils literal notranslate"><span class="pre">request_layouts</span></code>
 gives the <cite>Layout</cite> per array and label of the request the deployment is
 sized for, with its loops at <code class="docutils literal notranslate"><span class="pre">loop_caps</span></code>, and a pool it doesn’t name
 holds one stream of its <code class="docutils literal notranslate"><span class="pre">max_seq_len</span></code>.</p>

@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1050,7 +1049,10 @@ window.runMermaid = runMermaid;</script>
 <span class="n">_PATCH_SIZE</span> <span class="o">=</span> <span class="mi">2</span>
 <span class="n">_LATENT_CHANNELS</span> <span class="o">=</span> <span class="mi">32</span>
 
-<span class="n">DECODER_HISTORY_PREFIX</span> <span class="o">=</span> <span class="s2">"decoder_history_"</span>
+<span class="c1"># The pinned decoder's MemBlocks come in three stages of three, at these channels, and each stage runs at twice the</span>
+<span class="c1"># height and width of the one before (``n_f`` and ``decoder_space_upscale`` in TAEHV_UPSTREAM_ARCHIVE's taehv.py).</span>
+<span class="n">_DECODER_STAGE_CHANNELS</span> <span class="o">=</span> <span class="p">(</span><span class="mi">256</span><span class="p">,</span> <span class="mi">128</span><span class="p">,</span> <span class="mi">64</span><span class="p">)</span>
+<span class="n">_MEMBLOCKS_PER_STAGE</span> <span class="o">=</span> <span class="mi">3</span>
 
 
 <div class="viewcode-block" id="encoded_size_for_latent">
@@ -1235,18 +1237,38 @@ window.runMermaid = runMermaid;</script>
 
 <div class="viewcode-block" id="decoder_history_shapes">
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.model.waypoint.components.taehv.html#mstar.model.waypoint.components.decoder_history_shapes">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">decoder_history_shapes</span><span class="p">(</span>
-    <span class="n">ae_model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span>
-    <span class="o">*</span><span class="p">,</span>
-    <span class="n">batch_size</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-    <span class="n">latent_height</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-    <span class="n">latent_width</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="o">...</span><span class="p">]:</span>
-<span class="w">    </span><span class="sd">"""The nine fixed MemBlock input shapes for one decoder request."""</span>
-    <span class="n">validate_taehv_architecture</span><span class="p">(</span><span class="n">ae_model</span><span class="p">)</span>
+<span class="k">def</span><span class="w"> </span><span class="nf">decoder_history_shapes</span><span class="p">(</span><span class="n">latent_height</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">latent_width</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""The nine MemBlock input shapes of one decoder row, for a latent of ``latent_height`` by ``latent_width``,</span>
+<span class="sd">    with no module built."""</span>
+    <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span>
+        <span class="p">(</span><span class="n">channels</span><span class="p">,</span> <span class="n">latent_height</span> <span class="o">&lt;&lt;</span> <span class="n">stage</span><span class="p">,</span> <span class="n">latent_width</span> <span class="o">&lt;&lt;</span> <span class="n">stage</span><span class="p">)</span>
+        <span class="k">for</span> <span class="n">stage</span><span class="p">,</span> <span class="n">channels</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="n">_DECODER_STAGE_CHANNELS</span><span class="p">)</span> <span class="k">for</span> <span class="n">_</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="n">_MEMBLOCKS_PER_STAGE</span><span class="p">)</span>
+    <span class="p">)</span></div>
+
+
+
+<div class="viewcode-block" id="validate_decoder_histories">
+<a class="viewcode-back" href="../../../../../_autosummary/mstar.model.waypoint.components.taehv.html#mstar.model.waypoint.components.validate_decoder_histories">[docs]</a>
+<span class="k">def</span><span class="w"> </span><span class="nf">validate_decoder_histories</span><span class="p">(</span><span class="n">ae_model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">latent_height</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">latent_width</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Refuse a decoder whose MemBlock inputs aren't `decoder_history_shapes`, the ones a request's state holds."""</span>
+    <span class="n">walked</span> <span class="o">=</span> <span class="n">_walked_history_shapes</span><span class="p">(</span><span class="n">ae_model</span><span class="p">,</span> <span class="n">latent_height</span><span class="p">,</span> <span class="n">latent_width</span><span class="p">)</span>
+    <span class="n">declared</span> <span class="o">=</span> <span class="n">decoder_history_shapes</span><span class="p">(</span><span class="n">latent_height</span><span class="p">,</span> <span class="n">latent_width</span><span class="p">)</span>
+    <span class="k">if</span> <span class="n">walked</span> <span class="o">!=</span> <span class="n">declared</span><span class="p">:</span>
+        <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
+            <span class="sa">f</span><span class="s2">"The TAEHV decoder's MemBlocks take </span><span class="si">{</span><span class="nb">list</span><span class="p">(</span><span class="n">walked</span><span class="p">)</span><span class="si">}</span><span class="s2"> at a </span><span class="si">{</span><span class="n">latent_height</span><span class="si">}</span><span class="s2">x</span><span class="si">{</span><span class="n">latent_width</span><span class="si">}</span><span class="s2"> latent, and "</span>
+            <span class="sa">f</span><span class="s2">"Waypoint's state holds </span><span class="si">{</span><span class="nb">list</span><span class="p">(</span><span class="n">declared</span><span class="p">)</span><span class="si">}</span><span class="s2">; install the pinned TAEHV source from "</span>
+            <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">TAEHV_UPSTREAM_ARCHIVE</span><span class="si">}</span><span class="s2">."</span>
+        <span class="p">)</span></div>
+
+
+
+<span class="k">def</span><span class="w"> </span><span class="nf">_walked_history_shapes</span><span class="p">(</span>
+    <span class="n">ae_model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">latent_height</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="n">latent_width</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
+<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">],</span> <span class="o">...</span><span class="p">]:</span>
+<span class="w">    </span><span class="sd">"""The nine MemBlock input shapes of one decoder row, from the modules of a validated architecture."""</span>
     <span class="n">height</span><span class="p">,</span> <span class="n">width</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">latent_height</span><span class="p">),</span> <span class="nb">int</span><span class="p">(</span><span class="n">latent_width</span><span class="p">)</span>
     <span class="n">channels</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">ae_model</span><span class="o">.</span><span class="n">latent_channels</span><span class="p">)</span>
-    <span class="n">shapes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
+    <span class="n">shapes</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]]</span> <span class="o">=</span> <span class="p">[]</span>
     <span class="k">for</span> <span class="n">block</span> <span class="ow">in</span> <span class="n">ae_model</span><span class="o">.</span><span class="n">decoder</span><span class="p">:</span>
         <span class="n">kind</span> <span class="o">=</span> <span class="n">_block_kind</span><span class="p">(</span><span class="n">block</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"MemBlock"</span><span class="p">:</span>
@@ -1256,7 +1278,7 @@ window.runMermaid = runMermaid;</script>
                     <span class="sa">f</span><span class="s2">"decoder MemBlock expects </span><span class="si">{</span><span class="n">block_channels</span><span class="si">}</span><span class="s2"> channels after "</span>
                     <span class="sa">f</span><span class="s2">"a </span><span class="si">{</span><span class="n">channels</span><span class="si">}</span><span class="s2">-channel block"</span>
                 <span class="p">)</span>
-            <span class="n">shapes</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">batch_size</span><span class="p">,</span> <span class="n">channels</span><span class="p">,</span> <span class="n">height</span><span class="p">,</span> <span class="n">width</span><span class="p">))</span>
+            <span class="n">shapes</span><span class="o">.</span><span class="n">append</span><span class="p">((</span><span class="n">channels</span><span class="p">,</span> <span class="n">height</span><span class="p">,</span> <span class="n">width</span><span class="p">))</span>
         <span class="k">elif</span> <span class="n">kind</span> <span class="o">==</span> <span class="s2">"TGrow"</span><span class="p">:</span>
             <span class="k">continue</span>
         <span class="k">elif</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">block</span><span class="p">,</span> <span class="n">nn</span><span class="o">.</span><span class="n">Conv2d</span><span class="p">):</span>
@@ -1272,23 +1294,7 @@ window.runMermaid = runMermaid;</script>
             <span class="n">height</span><span class="p">,</span> <span class="n">width</span> <span class="o">=</span> <span class="nb">int</span><span class="p">(</span><span class="n">height</span> <span class="o">*</span> <span class="n">scale_h</span><span class="p">),</span> <span class="nb">int</span><span class="p">(</span><span class="n">width</span> <span class="o">*</span> <span class="n">scale_w</span><span class="p">)</span>
     <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">shapes</span><span class="p">)</span> <span class="o">!=</span> <span class="mi">9</span><span class="p">:</span>
         <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Waypoint decoder needs nine histories; derived </span><span class="si">{</span><span class="nb">len</span><span class="p">(</span><span class="n">shapes</span><span class="p">)</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
-    <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">shapes</span><span class="p">)</span></div>
-
-
-
-<div class="viewcode-block" id="initial_decoder_histories">
-<a class="viewcode-back" href="../../../../../_autosummary/mstar.model.waypoint.components.taehv.html#mstar.model.waypoint.components.initial_decoder_histories">[docs]</a>
-<span class="k">def</span><span class="w"> </span><span class="nf">initial_decoder_histories</span><span class="p">(</span>
-    <span class="n">ae_model</span><span class="p">:</span> <span class="n">nn</span><span class="o">.</span><span class="n">Module</span><span class="p">,</span> <span class="n">latent</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-<span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="o">...</span><span class="p">]:</span>
-    <span class="n">shapes</span> <span class="o">=</span> <span class="n">decoder_history_shapes</span><span class="p">(</span>
-        <span class="n">ae_model</span><span class="p">,</span>
-        <span class="n">batch_size</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="n">latent</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]),</span>
-        <span class="n">latent_height</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="n">latent</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">2</span><span class="p">]),</span>
-        <span class="n">latent_width</span><span class="o">=</span><span class="nb">int</span><span class="p">(</span><span class="n">latent</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="o">-</span><span class="mi">1</span><span class="p">]),</span>
-    <span class="p">)</span>
-    <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">latent</span><span class="o">.</span><span class="n">new_zeros</span><span class="p">(</span><span class="n">shape</span><span class="p">)</span> <span class="k">for</span> <span class="n">shape</span> <span class="ow">in</span> <span class="n">shapes</span><span class="p">)</span></div>
-
+    <span class="k">return</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">shapes</span><span class="p">)</span>
 
 
 <span class="k">def</span><span class="w"> </span><span class="nf">_apply_decoder_sequence</span><span class="p">(</span>

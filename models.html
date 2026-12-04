@@ -270,6 +270,7 @@
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -346,7 +347,6 @@
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -439,7 +439,6 @@
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1048,9 +1047,11 @@ chunk by chunk (Wan2.1-layout causal DiT, rolling KV cache, 4 distilled steps).
 A request carries the whole camera trajectory as JSON in <code class="docutils literal notranslate"><span class="pre">model_kwargs</span></code>, which the API
 server caps at 1 MiB: about 3,900 frames of <code class="docutils literal notranslate"><span class="pre">[4,</span> <span class="pre">4]</span></code> float32 poses; send <code class="docutils literal notranslate"><span class="pre">[F,</span> <span class="pre">3,</span> <span class="pre">4]</span></code>
 rows for up to the 4,077-frame maximum. One rollout at a time: the model refuses any
-other <code class="docutils literal notranslate"><span class="pre">max_concurrent_requests</span></code> until each rollout’s text K/V and VAE caches, which
-are outside the rolling K/V pool (<code class="docutils literal notranslate"><span class="pre">resources:</span> <span class="pre">dit_kv:</span> <span class="pre">pool_tokens</span></code>), are engine
-resources. The DiT’s attention runs
+other <code class="docutils literal notranslate"><span class="pre">max_concurrent_requests</span></code>. The pool holds one rollout’s sink, latest window and
+chunk at 720x1280 (<code class="docutils literal notranslate"><span class="pre">resources:</span> <span class="pre">dit_kv:</span> <span class="pre">pool_tokens</span></code>, 64,800 tokens a layer), and the
+engine keeps 9.5 GB free for that rollout’s VAE caches (<code class="docutils literal notranslate"><span class="pre">resources:</span> <span class="pre">vae_caches:</span>
+<span class="pre">max_bytes</span></code>); a deployment that serves only 464x832 can set 27144 and 3994438656. The VAE
+decode needs cuDNN 9.16 or later for bf16. The DiT’s attention runs
 through the engine’s ragged attention resource, its blocks are compiled (Inductor’s
 deterministic mode), the condition encode runs channels-last, and the VAE decode is
 channels-last, compiled and bf16 where cuDNN &gt;= 9.16 (frames 51 dB from the fp32 decode).

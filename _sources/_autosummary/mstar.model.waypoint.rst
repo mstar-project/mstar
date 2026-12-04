@@ -30,7 +30,6 @@ mstar.model.waypoint
    checkpoint
    components
    config
-   ring_geometry
    submodules
    waypoint_model
    weight_loader

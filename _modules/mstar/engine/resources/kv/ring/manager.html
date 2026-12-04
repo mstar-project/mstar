@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1030,6 +1029,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">``build`` and reused for the life of the process,.</span>
 <span class="sd">"""</span>
 
+<span class="kn">import</span><span class="w"> </span><span class="nn">logging</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">typing</span><span class="w"> </span><span class="kn">import</span> <span class="n">NamedTuple</span>
 
 <span class="kn">import</span><span class="w"> </span><span class="nn">torch</span>
@@ -1053,6 +1053,8 @@ window.runMermaid = runMermaid;</script>
 <span class="p">)</span>
 
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"RingKVManager"</span><span class="p">,</span> <span class="s2">"RingPlan"</span><span class="p">]</span>
+
+<span class="n">logger</span> <span class="o">=</span> <span class="n">logging</span><span class="o">.</span><span class="n">getLogger</span><span class="p">(</span><span class="vm">__name__</span><span class="p">)</span>
 
 
 <div class="viewcode-block" id="RingPlan">
@@ -1108,12 +1110,15 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># never claimed, so a padding write never reaches a real session's history.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_padding_session</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">config</span><span class="o">.</span><span class="n">num_sessions</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_known_rids</span><span class="p">:</span> <span class="nb">set</span><span class="p">[</span><span class="nb">str</span><span class="p">]</span> <span class="o">=</span> <span class="nb">set</span><span class="p">()</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="c1"># Each request's clock: the frames it has committed, so the next frame it writes is this count.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="c1"># Sized to num_sessions, the largest B any step can carry (B_max &lt;=</span>
-        <span class="c1"># num_sessions is enforced at config load).</span>
+        <span class="c1"># num_sessions is enforced at config load). `plan` stages each row's</span>
+        <span class="c1"># session and its next frame.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span>
             <span class="n">config</span><span class="o">.</span><span class="n">num_sessions</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="bp">self</span><span class="o">.</span><span class="n">device</span>
         <span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_static_frame_pos</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros_like</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span><span class="p">)</span>
 
 <div class="viewcode-block" id="RingKVManager.build">
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.build">[docs]</a>
@@ -1127,12 +1132,16 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"built by hand with the wrong one."</span>
             <span class="p">)</span>
         <span class="n">config</span><span class="o">.</span><span class="n">shard</span><span class="p">(</span><span class="n">info</span><span class="o">.</span><span class="n">head_shards</span><span class="p">)</span>
-        <span class="k">return</span> <span class="bp">cls</span><span class="p">(</span>
+        <span class="n">manager</span> <span class="o">=</span> <span class="bp">cls</span><span class="p">(</span>
             <span class="n">config</span><span class="o">=</span><span class="n">config</span><span class="p">,</span>
             <span class="n">name</span><span class="o">=</span><span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="p">,</span>
             <span class="n">device</span><span class="o">=</span><span class="n">info</span><span class="o">.</span><span class="n">device</span><span class="p">,</span>
             <span class="n">dtype</span><span class="o">=</span><span class="n">info</span><span class="o">.</span><span class="n">resolve_dtype</span><span class="p">(</span><span class="n">config</span><span class="o">.</span><span class="n">dtype</span><span class="p">,</span> <span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="p">),</span>
-        <span class="p">)</span></div>
+        <span class="p">)</span>
+        <span class="c1"># allocated once, for every session, so a deployment sees the cost of its num_sessions here</span>
+        <span class="n">logger</span><span class="o">.</span><span class="n">info</span><span class="p">(</span><span class="s2">"ring KV </span><span class="si">%r</span><span class="s2"> holds </span><span class="si">%.1f</span><span class="s2"> MiB for </span><span class="si">%d</span><span class="s2"> sessions and the padding session"</span><span class="p">,</span> <span class="n">manager</span><span class="o">.</span><span class="n">name</span><span class="p">,</span>
+                    <span class="n">manager</span><span class="o">.</span><span class="n">memory_bytes</span><span class="p">()</span> <span class="o">/</span> <span class="mi">2</span><span class="o">**</span><span class="mi">20</span><span class="p">,</span> <span class="n">config</span><span class="o">.</span><span class="n">num_sessions</span><span class="p">)</span>
+        <span class="k">return</span> <span class="n">manager</span></div>
 
 
     <span class="c1"># ---- Model-facing API -------------------------------------------------</span>
@@ -1157,9 +1166,17 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RingKVManager.total_slots">
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.total_slots">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">total_slots</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Token slots in ``layer_idx``'s buffer across every session -- the</span>
-<span class="sd">        length of the KV view ``upsert`` returns and of its visibility row."""</span>
+<span class="w">        </span><span class="sd">"""Token slots in ``layer_idx``'s buffer across every session, the</span>
+<span class="sd">        length of the KV view a read attends."""</span>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">]</span><span class="o">.</span><span class="n">total_slots</span></div>
+
+
+<div class="viewcode-block" id="RingKVManager.position">
+<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.position">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">position</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">label</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The entries of the frames ``rid`` has committed, where its next frame starts."""</span>
+        <span class="k">del</span> <span class="n">label</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokens_per_frame</span></div>
 
 
 <div class="viewcode-block" id="RingKVManager.session_of">
@@ -1170,55 +1187,29 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sessions</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span></div>
 
 
-<div class="viewcode-block" id="RingKVManager.upsert">
-<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.upsert">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">upsert</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">k</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">v</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span>
-        <span class="n">frame_pos</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">*</span><span class="p">,</span>
-        <span class="n">commit</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
-        <span class="n">build_visibility</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""Write one step's K/V for ``layer_idx`` and return what to attend to.</span>
-
-<span class="sd">        ``k``/``v`` are ``[B, H_kv, tokens_per_frame, D]``, one frame per</span>
-<span class="sd">        resident session in the step batch. ``k`` is already RoPE'd and</span>
-<span class="sd">        RMS-normed and ``v`` is post value-residual lerp: the cache stores</span>
-<span class="sd">        post-RoPE keys, so replayed history is never re-rotated.</span>
-<span class="sd">        Returns ``(k_all, v_all, visible)``, the first two spanning</span>
-<span class="sd">        the whole buffer, every resident session and the third a</span>
-<span class="sd">        ``[total_slots]`` bool row that is False everywhere outside the calling</span>
-<span class="sd">        request's own session.</span>
-
-<span class="sd">        ``frame_pos`` and ``commit`` are both arguments rather than resource</span>
-<span class="sd">        state, for the same reason. ``frame_pos`` is the ``[B]`` int64 ring</span>
-<span class="sd">        clock -- not a slot id -- and alone determines the slot written and the</span>
-<span class="sd">        visibility row;</span>
-<span class="sd">        """</span>
-        <span class="c1"># `layer_idx` is Python-level (it indexes a list of differently-shaped</span>
-        <span class="c1"># rings), so indexing on it is graph-safe.</span>
+<div class="viewcode-block" id="RingKVManager.write">
+<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.write">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">k</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">v</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">,</span> <span class="o">*</span><span class="p">,</span> <span class="n">keep</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Write one step's K/V for ``layer_idx`` at the frames and sessions</span>
+<span class="sd">        ``plan`` staged. ``k``/``v`` are ``[B, H_kv, tokens_per_frame, D]``,</span>
+<span class="sd">        one frame per row, ``k`` already rotated. ``keep`` also writes each</span>
+<span class="sd">        frame into its ring slot, where the layer's stride keeps the frame."""</span>
         <span class="n">B</span> <span class="o">=</span> <span class="n">k</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-        <span class="c1"># [2, H_kv, B, T, D] contiguous, then folded into the ring's [2, 1,</span>
-        <span class="c1"># H_kv, B*T, D] layout -- the one copy this already needed.</span>
         <span class="n">kv</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">stack</span><span class="p">([</span><span class="n">k</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">),</span> <span class="n">v</span><span class="o">.</span><span class="n">transpose</span><span class="p">(</span><span class="mi">0</span><span class="p">,</span> <span class="mi">1</span><span class="p">)],</span> <span class="n">dim</span><span class="o">=</span><span class="mi">0</span><span class="p">)</span>
         <span class="n">kv</span> <span class="o">=</span> <span class="n">kv</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="mi">2</span><span class="p">,</span> <span class="mi">1</span><span class="p">,</span> <span class="n">k</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">1</span><span class="p">),</span> <span class="n">B</span> <span class="o">*</span> <span class="n">k</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">2</span><span class="p">),</span> <span class="n">k</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">3</span><span class="p">))</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">]</span><span class="o">.</span><span class="n">upsert</span><span class="p">(</span>
-            <span class="n">kv</span><span class="p">,</span> <span class="n">frame_pos</span><span class="p">,</span> <span class="n">commit</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span><span class="p">[:</span><span class="n">B</span><span class="p">],</span>
-            <span class="n">build_visibility</span><span class="o">=</span><span class="n">build_visibility</span><span class="p">,</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">]</span><span class="o">.</span><span class="n">write</span><span class="p">(</span>
+            <span class="n">kv</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_static_frame_pos</span><span class="p">[:</span><span class="n">B</span><span class="p">],</span> <span class="n">keep</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span><span class="p">[:</span><span class="n">B</span><span class="p">],</span>
         <span class="p">)</span></div>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_reset_session</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Zero ``rid``'s session and drop its clock, leaving its claim in place."""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
         <span class="n">session_idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_sessions</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">session_idx</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
             <span class="k">return</span>
         <span class="k">for</span> <span class="n">layer</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">:</span>
             <span class="n">layer</span><span class="o">.</span><span class="n">reset</span><span class="p">(</span><span class="n">session_idx</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_release_session</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Hand ``rid``'s session back to the pool. Zero it first."""</span>
@@ -1242,7 +1233,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="n">layer</span><span class="o">.</span><span class="n">kv</span><span class="p">[:,</span> <span class="p">:,</span> <span class="p">:,</span> <span class="n">lo</span><span class="p">:</span><span class="n">hi</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span>
                 <span class="n">layer</span><span class="o">.</span><span class="n">written</span><span class="p">[</span><span class="n">lo</span><span class="p">:</span><span class="n">hi</span><span class="p">]</span><span class="o">.</span><span class="n">detach</span><span class="p">()</span><span class="o">.</span><span class="n">clone</span><span class="p">(),</span>
             <span class="p">))</span>
-        <span class="k">return</span> <span class="p">{</span><span class="s2">"layers"</span><span class="p">:</span> <span class="n">layers</span><span class="p">}</span></div>
+        <span class="k">return</span> <span class="p">{</span><span class="s2">"layers"</span><span class="p">:</span> <span class="n">layers</span><span class="p">,</span> <span class="s2">"committed_frames"</span><span class="p">:</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)}</span></div>
 
 
 <div class="viewcode-block" id="RingKVManager.load_state">
@@ -1252,6 +1243,9 @@ window.runMermaid = runMermaid;</script>
 <span class="w">        </span><span class="sd">"""Restore one session's contents into the existing allocation."""</span>
 
         <span class="n">session_idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_require_session</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="s2">"load_state"</span><span class="p">)</span>
+        <span class="k">if</span> <span class="s2">"committed_frames"</span> <span class="ow">not</span> <span class="ow">in</span> <span class="n">state</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2">: a state for request </span><span class="si">{</span><span class="n">rid</span><span class="si">!r}</span><span class="s2"> without the frames it committed, "</span>
+                             <span class="s2">"which get_state saves with the ring's contents"</span><span class="p">)</span>
         <span class="n">layers</span> <span class="o">=</span> <span class="n">state</span><span class="p">[</span><span class="s2">"layers"</span><span class="p">]</span>
         <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">layers</span><span class="p">)</span> <span class="o">!=</span> <span class="nb">len</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
@@ -1267,7 +1261,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="p">)</span>
             <span class="n">span</span><span class="o">.</span><span class="n">copy_</span><span class="p">(</span><span class="n">kv</span><span class="p">)</span>
             <span class="n">layer</span><span class="o">.</span><span class="n">written</span><span class="p">[</span><span class="n">lo</span><span class="p">:</span><span class="n">hi</span><span class="p">]</span><span class="o">.</span><span class="n">copy_</span><span class="p">(</span><span class="n">written</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="o">.</span><span class="n">pop</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="kc">None</span><span class="p">)</span></div>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span> <span class="o">=</span> <span class="n">state</span><span class="p">[</span><span class="s2">"committed_frames"</span><span class="p">]</span></div>
 
 
     <span class="k">def</span><span class="w"> </span><span class="nf">_require_session</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">what</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
@@ -1291,16 +1285,12 @@ window.runMermaid = runMermaid;</script>
 
     <span class="c1"># ---- Resource lifecycle -----------------------------------------------</span>
 
-    <span class="k">def</span><span class="w"> </span><span class="nf">_step_frames</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="n">ResourceStep</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">int</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""This step's declared ring clock per request id."""</span>
-
+    <span class="k">def</span><span class="w"> </span><span class="nf">_check_step</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="n">ResourceStep</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">step</span><span class="p">,</span> <span class="n">RingKVStep</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">TypeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> was declared a </span><span class="si">{</span><span class="nb">type</span><span class="p">(</span><span class="n">step</span><span class="p">)</span><span class="o">.</span><span class="vm">__name__</span><span class="si">}</span><span class="s2">; it "</span>
-                <span class="s2">"needs a RingKVStep, the step that carries `frames`. A KVStep "</span>
-                <span class="s2">"admits and commits without ever checking the ring clock."</span>
+                <span class="s2">"needs a RingKVStep, whose commit counts a frame for every row."</span>
             <span class="p">)</span>
-        <span class="k">return</span> <span class="nb">dict</span><span class="p">(</span><span class="n">step</span><span class="o">.</span><span class="n">frames</span><span class="p">)</span>
 
 <div class="viewcode-block" id="RingKVManager.ingest_request">
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.ingest_request">[docs]</a>
@@ -1332,7 +1322,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="p">),</span>
             <span class="p">)</span>
 
-        <span class="n">frames</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_step_frames</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_check_step</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
 
         <span class="c1"># Check every rid before claiming any session: a refused admit must not</span>
         <span class="c1"># leave a session half-claimed by the first rid of a batch it rejected.</span>
@@ -1373,31 +1363,13 @@ window.runMermaid = runMermaid;</script>
             <span class="p">)</span>
 
         <span class="k">for</span> <span class="n">rid</span> <span class="ow">in</span> <span class="n">rids</span><span class="p">:</span>
-            <span class="n">frame</span> <span class="o">=</span> <span class="n">frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">frame</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">committed</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
+            <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_frames</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">committed</span> <span class="o">&gt;=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_frames</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">AdmitOutcome</span><span class="p">(</span>
                     <span class="n">ok</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">ready</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
                     <span class="n">reason</span><span class="o">=</span><span class="n">AdmitRuntimeError</span><span class="p">(</span>
-                        <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> was handed a step declaring no ring "</span>
-                        <span class="sa">f</span><span class="s2">"clock for request </span><span class="si">{</span><span class="n">rid</span><span class="si">!r}</span><span class="s2"> (it names </span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="n">frames</span><span class="p">)</span><span class="si">}</span><span class="s2">). "</span>
-                        <span class="s2">"Every admitted request needs one: the continuity check is "</span>
-                        <span class="s2">"the only thing standing between a stalled clock and a "</span>
-                        <span class="s2">"session that rewrites its own history."</span><span class="p">,</span>
-                        <span class="n">request_ids</span><span class="o">=</span><span class="nb">frozenset</span><span class="p">({</span><span class="n">rid</span><span class="p">}),</span>
-                    <span class="p">),</span>
-                <span class="p">)</span>
-            <span class="n">last</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">last</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">frame</span> <span class="o">!=</span> <span class="n">last</span> <span class="o">+</span> <span class="mi">1</span><span class="p">:</span>
-                <span class="k">return</span> <span class="n">AdmitOutcome</span><span class="p">(</span>
-                    <span class="n">ok</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">ready</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span>
-                    <span class="n">reason</span><span class="o">=</span><span class="n">AdmitRuntimeError</span><span class="p">(</span>
-                        <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> last committed frame "</span>
-                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">last</span><span class="si">}</span><span class="s2"> for request </span><span class="si">{</span><span class="n">rid</span><span class="si">!r}</span><span class="s2">, so the next one must be "</span>
-                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">last</span><span class="w"> </span><span class="o">+</span><span class="w"> </span><span class="mi">1</span><span class="si">}</span><span class="s2">; this step declares frame </span><span class="si">{</span><span class="n">frame</span><span class="si">}</span><span class="s2">. "</span>
-                        <span class="s2">"The ring clock advances by exactly one per committed frame "</span>
-                        <span class="s2">"-- a skipped or repeated frame selects the wrong ring slot "</span>
-                        <span class="s2">"and hides the wrong one, which rewrites history rather than "</span>
-                        <span class="s2">"raising."</span><span class="p">,</span>
+                        <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> holds </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_frames</span><span class="si">}</span><span class="s2"> frames per "</span>
+                        <span class="sa">f</span><span class="s2">"request, and request </span><span class="si">{</span><span class="n">rid</span><span class="si">!r}</span><span class="s2"> has committed all of them"</span><span class="p">,</span>
                         <span class="n">request_ids</span><span class="o">=</span><span class="nb">frozenset</span><span class="p">({</span><span class="n">rid</span><span class="p">}),</span>
                     <span class="p">),</span>
                 <span class="p">)</span>
@@ -1413,8 +1385,8 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RingKVManager.plan">
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.plan">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">plan</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="n">ResourceStep</span><span class="p">,</span> <span class="n">ctx</span><span class="p">:</span> <span class="n">StepContext</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">RingPlan</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Stage the padded batch's session indices, one per row. Ring addresses</span>
-<span class="sd">        stay in the graph.</span>
+<span class="w">        </span><span class="sd">"""Stage the padded batch's session indices and next frames, one per</span>
+<span class="sd">        row. Ring addresses stay in the graph.</span>
 
 <span class="sd">        A replay pads the batch to its capture bucket with dummy rids that hold</span>
 <span class="sd">        no session. Those rows still write and attend (their output is dropped</span>
@@ -1424,7 +1396,7 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        session and never reach a real request's history; no request is ever</span>
 <span class="sd">        admitted to it, so the tail it leaves behind is never read.</span>
 <span class="sd">        """</span>
-        <span class="n">frames</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_step_frames</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_check_step</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
         <span class="n">real_rids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">ctx</span><span class="o">.</span><span class="n">request_ids</span><span class="p">)</span>
         <span class="n">padded_rids</span> <span class="o">=</span> <span class="nb">tuple</span><span class="p">(</span><span class="n">ctx</span><span class="o">.</span><span class="n">padded_request_ids</span><span class="p">)</span>
         <span class="n">session_idx</span> <span class="o">=</span> <span class="p">[]</span>
@@ -1434,11 +1406,14 @@ window.runMermaid = runMermaid;</script>
             <span class="c1"># `fill_`, not a `copy_` from a fresh host tensor: same in-place</span>
             <span class="c1"># write through the address the graph baked, without allocating a</span>
             <span class="c1"># staging tensor 24 times a second.</span>
+            <span class="n">frame</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span><span class="p">[</span><span class="n">b</span><span class="p">]</span><span class="o">.</span><span class="n">fill_</span><span class="p">(</span><span class="n">session</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_static_frame_pos</span><span class="p">[</span><span class="n">b</span><span class="p">]</span><span class="o">.</span><span class="n">fill_</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
             <span class="n">session_idx</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">session</span><span class="p">)</span>
-            <span class="n">frame_pos</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">frames</span><span class="p">[</span><span class="n">rid</span><span class="p">])</span>
+            <span class="n">frame_pos</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="n">frame</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">b</span> <span class="ow">in</span> <span class="nb">range</span><span class="p">(</span><span class="nb">len</span><span class="p">(</span><span class="n">real_rids</span><span class="p">),</span> <span class="nb">len</span><span class="p">(</span><span class="n">padded_rids</span><span class="p">)):</span>
             <span class="bp">self</span><span class="o">.</span><span class="n">_static_session_idx</span><span class="p">[</span><span class="n">b</span><span class="p">]</span><span class="o">.</span><span class="n">fill_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_padding_session</span><span class="p">)</span>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_static_frame_pos</span><span class="p">[</span><span class="n">b</span><span class="p">]</span><span class="o">.</span><span class="n">fill_</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
             <span class="n">session_idx</span><span class="o">.</span><span class="n">append</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_padding_session</span><span class="p">)</span>
             <span class="c1"># Frame 0's visibility is scratch-only, so the padding row attends</span>
             <span class="c1"># exactly one (garbage, dropped) block and never an unwritten slot.</span>
@@ -1449,12 +1424,10 @@ window.runMermaid = runMermaid;</script>
 <div class="viewcode-block" id="RingKVManager.commit">
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.manager.html#mstar.engine.resources.kv.ring.RingKVManager.commit">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">commit</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="n">ResourceStep</span><span class="p">,</span> <span class="n">ctx</span><span class="p">:</span> <span class="n">StepContext</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Record the frame each request just committed. Metadata only."""</span>
-        <span class="n">frames</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_step_frames</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
+<span class="w">        </span><span class="sd">"""Count the frame each request just committed. Metadata only."""</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_check_step</span><span class="p">(</span><span class="n">step</span><span class="p">)</span>
         <span class="k">for</span> <span class="n">rid</span> <span class="ow">in</span> <span class="n">ctx</span><span class="o">.</span><span class="n">request_ids</span><span class="p">:</span>
-            <span class="n">frame</span> <span class="o">=</span> <span class="n">frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">frame</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span> <span class="o">=</span> <span class="n">frame</span></div>
+            <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">)</span> <span class="o">+</span> <span class="mi">1</span></div>
 
 
 <div class="viewcode-block" id="RingKVManager.reset_request">
@@ -1506,13 +1479,11 @@ window.runMermaid = runMermaid;</script>
                 <span class="s2">"was zeroed and never returned to the pool, so the node has "</span>
                 <span class="s2">"silently lost concurrency."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="p">:</span>
+        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> recorded committed frames "</span>
-                <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_last_frames</span><span class="o">.</span><span class="n">items</span><span class="p">())</span><span class="si">}</span><span class="s2">) during accelerator graph capture; "</span>
-                <span class="s2">"capture drives admit and plan but must never commit, and the "</span>
-                <span class="s2">"first real request will be refused at admit unless it happens to "</span>
-                <span class="s2">"declare the very next frame."</span>
+                <span class="sa">f</span><span class="s2">"ring KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">name</span><span class="si">!r}</span><span class="s2"> counted committed frames "</span>
+                <span class="sa">f</span><span class="s2">"(</span><span class="si">{</span><span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">_committed_frames</span><span class="o">.</span><span class="n">items</span><span class="p">())</span><span class="si">}</span><span class="s2">) during accelerator graph capture; "</span>
+                <span class="s2">"the first real request would write its first frame that many slots on."</span>
             <span class="p">)</span>
         <span class="k">for</span> <span class="n">i</span><span class="p">,</span> <span class="n">layer</span> <span class="ow">in</span> <span class="nb">enumerate</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">layers</span><span class="p">):</span>
             <span class="n">history</span> <span class="o">=</span> <span class="n">layer</span><span class="o">.</span><span class="n">written</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">layer</span><span class="o">.</span><span class="n">num_sessions</span><span class="p">,</span> <span class="n">layer</span><span class="o">.</span><span class="n">capacity</span><span class="p">)[:,</span> <span class="p">:</span> <span class="n">layer</span><span class="o">.</span><span class="n">ring_len</span><span class="p">]</span>

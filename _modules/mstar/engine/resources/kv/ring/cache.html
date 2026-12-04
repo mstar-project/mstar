@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1029,6 +1028,12 @@ window.runMermaid = runMermaid;</script>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch</span><span class="w"> </span><span class="kn">import</span> <span class="n">Tensor</span>
 <span class="kn">from</span><span class="w"> </span><span class="nn">torch.nn.attention.flex_attention</span><span class="w"> </span><span class="kn">import</span> <span class="n">_DEFAULT_SPARSE_BLOCK_SIZE</span>
 
+
+<span class="k">def</span><span class="w"> </span><span class="nf">fits_block_mask</span><span class="p">(</span><span class="n">tokens</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">    </span><span class="sd">"""Whether a frame of ``tokens`` fills whole blocks of the flex block mask a ring is read through, which has no</span>
+<span class="sd">    partial blocks."""</span>
+    <span class="k">return</span> <span class="n">tokens</span> <span class="o">%</span> <span class="n">_DEFAULT_SPARSE_BLOCK_SIZE</span> <span class="o">==</span> <span class="mi">0</span>
+
 <span class="n">__all__</span> <span class="o">=</span> <span class="p">[</span><span class="s2">"LayerRingCache"</span><span class="p">,</span> <span class="s2">"ring_scatter"</span><span class="p">]</span>
 
 
@@ -1102,7 +1107,7 @@ window.runMermaid = runMermaid;</script>
                 <span class="sa">f</span><span class="s2">"ring_buckets (</span><span class="si">{</span><span class="n">ring_buckets</span><span class="si">}</span><span class="s2">) must be in [1, ring_frames (</span><span class="si">{</span><span class="n">ring_frames</span><span class="si">}</span><span class="s2">)]; "</span>
                 <span class="s2">"the addressable slots have to fit inside the allocated ring."</span>
             <span class="p">)</span>
-        <span class="k">if</span> <span class="n">tokens_per_frame</span> <span class="o">%</span> <span class="n">_DEFAULT_SPARSE_BLOCK_SIZE</span><span class="p">:</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="n">fits_block_mask</span><span class="p">(</span><span class="n">tokens_per_frame</span><span class="p">):</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"tokens_per_frame (</span><span class="si">{</span><span class="n">tokens_per_frame</span><span class="si">}</span><span class="s2">) must be a multiple of the sparse "</span>
                 <span class="sa">f</span><span class="s2">"block size (</span><span class="si">{</span><span class="n">_DEFAULT_SPARSE_BLOCK_SIZE</span><span class="si">}</span><span class="s2">); the BlockMask has no partial blocks."</span>
@@ -1126,14 +1131,6 @@ window.runMermaid = runMermaid;</script>
         <span class="n">written</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">zeros</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">total_slots</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">bool</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
         <span class="n">written</span><span class="o">.</span><span class="n">view</span><span class="p">(</span><span class="n">num_sessions</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">capacity</span><span class="p">)[:,</span> <span class="bp">self</span><span class="o">.</span><span class="n">ring_len</span> <span class="p">:]</span> <span class="o">=</span> <span class="kc">True</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">written</span> <span class="o">=</span> <span class="n">written</span>
-        <span class="c1"># Preallocated scratch for the per-call visibility mask. Allocating it</span>
-        <span class="c1"># inside upsert would put a fresh buffer in the compiled region on every</span>
-        <span class="c1"># one of the 120 upserts per frame.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_mask_written</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">empty_like</span><span class="p">(</span><span class="n">written</span><span class="p">)</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_session_of_slot</span> <span class="o">=</span> <span class="p">(</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">total_slots</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
-            <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">capacity</span>
-        <span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">frame_offsets</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">arange</span><span class="p">(</span><span class="n">tokens_per_frame</span><span class="p">,</span> <span class="n">dtype</span><span class="o">=</span><span class="n">torch</span><span class="o">.</span><span class="n">long</span><span class="p">,</span> <span class="n">device</span><span class="o">=</span><span class="n">device</span><span class="p">)</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_current_base</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">frame_offsets</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">ring_len</span>
 
@@ -1170,38 +1167,21 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">written</span><span class="p">[</span><span class="n">lo</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">ring_len</span> <span class="p">:</span> <span class="n">hi</span><span class="p">]</span><span class="o">.</span><span class="n">fill_</span><span class="p">(</span><span class="kc">True</span><span class="p">)</span></div>
 
 
-<div class="viewcode-block" id="LayerRingCache.upsert">
-<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.cache.html#mstar.engine.resources.kv.ring.LayerRingCache.upsert">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">upsert</span><span class="p">(</span>
-        <span class="bp">self</span><span class="p">,</span>
-        <span class="n">kv</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">frame_pos</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="n">commit</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span>
-        <span class="n">session_idx</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span>
-        <span class="o">*</span><span class="p">,</span>
-        <span class="n">build_visibility</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span><span class="p">,</span>
-    <span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">Tensor</span><span class="p">]:</span>
-<span class="w">        </span><span class="sd">"""``kv`` is ``[2, 1, H_kv, B*tokens_per_frame, D]``, one frame for</span>
-<span class="sd">        each of ``B`` sessions;</span>
-<span class="sd">        ``commit`` writes the frame into its ring slot; without it the frame</span>
-<span class="sd">        lands in that session's scratch tail only, visible to itself and to</span>
-<span class="sd">        nothing later.</span>
-
-<span class="sd">        Returns ``(k, v, visible)``</span>
-<span class="sd">        """</span>
+<div class="viewcode-block" id="LayerRingCache.write">
+<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.ring.cache.html#mstar.engine.resources.kv.ring.LayerRingCache.write">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">write</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">kv</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">frame_pos</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">,</span> <span class="n">keep</span><span class="p">:</span> <span class="nb">bool</span><span class="p">,</span> <span class="n">session_idx</span><span class="p">:</span> <span class="n">Tensor</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Write ``kv``, ``[2, 1, H_kv, B*tokens_per_frame, D]`` with one frame</span>
+<span class="sd">        for each of ``B`` sessions, into each session's scratch frame. With</span>
+<span class="sd">        ``keep``, a frame whose ``frame_pos`` is a multiple of the layer's</span>
+<span class="sd">        stride also goes into its ring slot."""</span>
         <span class="n">tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokens_per_frame</span>
-
         <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
-            <span class="c1"># Shape-checked before indexing into it: a malformed frame_pos</span>
-            <span class="c1"># (e.g. the old [] scalar) must raise this message, not an</span>
-            <span class="c1"># IndexError out of `frame_pos.shape[0]` below.</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">_check</span><span class="p">(</span>
                 <span class="n">frame_pos</span><span class="o">.</span><span class="n">ndim</span> <span class="o">==</span> <span class="mi">1</span> <span class="ow">and</span> <span class="n">frame_pos</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">int64</span><span class="p">,</span>
                 <span class="k">lambda</span><span class="p">:</span> <span class="sa">f</span><span class="s2">"frame_pos must be a [B] int64 tensor; got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">frame_pos</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> "</span>
                 <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">frame_pos</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
             <span class="p">)</span>
         <span class="n">B</span> <span class="o">=</span> <span class="n">frame_pos</span><span class="o">.</span><span class="n">shape</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span>
-
         <span class="k">if</span> <span class="ow">not</span> <span class="n">torch</span><span class="o">.</span><span class="n">compiler</span><span class="o">.</span><span class="n">is_compiling</span><span class="p">():</span>
             <span class="n">torch</span><span class="o">.</span><span class="n">_check</span><span class="p">(</span>
                 <span class="n">kv</span><span class="o">.</span><span class="n">size</span><span class="p">(</span><span class="mi">3</span><span class="p">)</span> <span class="o">==</span> <span class="n">B</span> <span class="o">*</span> <span class="n">tokens</span><span class="p">,</span>
@@ -1214,43 +1194,14 @@ window.runMermaid = runMermaid;</script>
                 <span class="sa">f</span><span class="s2">"frame_pos; got </span><span class="si">{</span><span class="nb">tuple</span><span class="p">(</span><span class="n">session_idx</span><span class="o">.</span><span class="n">shape</span><span class="p">)</span><span class="si">}</span><span class="s2"> </span><span class="si">{</span><span class="n">session_idx</span><span class="o">.</span><span class="n">dtype</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
             <span class="p">)</span>
         <span class="n">session_base</span> <span class="o">=</span> <span class="n">session_idx</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">capacity</span>  <span class="c1"># [B]</span>
-        <span class="n">bucket</span> <span class="o">=</span> <span class="p">(</span><span class="n">frame_pos</span> <span class="o">+</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">pinned_dilation</span> <span class="o">-</span> <span class="mi">1</span><span class="p">))</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">pinned_dilation</span>
-        <span class="n">slot</span> <span class="o">=</span> <span class="n">bucket</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">ring_buckets</span>  <span class="c1"># [B]</span>
+        <span class="n">slot</span> <span class="o">=</span> <span class="p">(</span><span class="n">frame_pos</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">pinned_dilation</span><span class="p">)</span> <span class="o">%</span> <span class="bp">self</span><span class="o">.</span><span class="n">ring_buckets</span>  <span class="c1"># [B]</span>
         <span class="n">ring_idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">frame_offsets</span><span class="p">[</span><span class="kc">None</span><span class="p">]</span> <span class="o">+</span> <span class="p">(</span><span class="n">slot</span> <span class="o">*</span> <span class="n">tokens</span> <span class="o">+</span> <span class="n">session_base</span><span class="p">)[:,</span> <span class="kc">None</span><span class="p">]</span>  <span class="c1"># [B, T]</span>
         <span class="n">current_idx</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_current_base</span><span class="p">[</span><span class="kc">None</span><span class="p">]</span> <span class="o">+</span> <span class="n">session_base</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">]</span>  <span class="c1"># [B, T]</span>
         <span class="n">ring_scatter</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">written</span><span class="p">,</span> <span class="n">current_idx</span><span class="o">.</span><span class="n">flatten</span><span class="p">(),</span> <span class="n">kv</span><span class="p">,</span> <span class="kc">False</span><span class="p">)</span>
-
-        <span class="n">write_step</span> <span class="o">=</span> <span class="n">frame_pos</span><span class="o">.</span><span class="n">remainder</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">pinned_dilation</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span>  <span class="c1"># [B]</span>
-        <span class="n">mask_written</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_mask_written</span>
-        <span class="k">if</span> <span class="n">build_visibility</span><span class="p">:</span>
-            <span class="n">torch</span><span class="o">.</span><span class="n">_check</span><span class="p">(</span>
-                <span class="n">B</span> <span class="o">==</span> <span class="mi">1</span><span class="p">,</span>
-                <span class="k">lambda</span><span class="p">:</span> <span class="s2">"ring cache's fallback visibility row only supports B == 1; "</span>
-                <span class="s2">"the engine path passes build_visibility=False."</span><span class="p">,</span>
-            <span class="p">)</span>
-            <span class="n">mask_written</span><span class="o">.</span><span class="n">copy_</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">written</span><span class="p">)</span>
-            <span class="n">mask_written</span> <span class="o">&amp;=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_session_of_slot</span> <span class="o">==</span> <span class="n">session_idx</span>
-            <span class="n">mask_written</span><span class="p">[</span><span class="n">ring_idx</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span> <span class="o">=</span> <span class="n">mask_written</span><span class="p">[</span><span class="n">ring_idx</span><span class="p">[</span><span class="mi">0</span><span class="p">]]</span> <span class="o">&amp;</span> <span class="o">~</span><span class="n">write_step</span>
-
-        <span class="k">if</span> <span class="n">commit</span><span class="p">:</span>
-            <span class="n">dst</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">write_step</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">],</span> <span class="n">ring_idx</span><span class="p">,</span> <span class="n">current_idx</span><span class="p">)</span><span class="o">.</span><span class="n">flatten</span><span class="p">()</span>
-            <span class="n">ring_scatter</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">written</span><span class="p">,</span> <span class="n">dst</span><span class="p">,</span> <span class="n">kv</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span>
-
-        <span class="n">k</span><span class="p">,</span> <span class="n">v</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="o">.</span><span class="n">unbind</span><span class="p">(</span><span class="mi">0</span><span class="p">)</span>
-        <span class="c1"># ALIASING HAZARD. When ``build_visibility`` is true, the third return</span>
-        <span class="c1"># value IS `self._mask_written`, this</span>
-        <span class="c1"># layer's preallocated scratch, handed out by reference and overwritten</span>
-        <span class="c1"># in place by the next `upsert` on this layer. A consumer that stashes</span>
-        <span class="c1"># it and reads it later reads some *later* frame's visibility -- which</span>
-        <span class="c1"># is a mask off by one or more frames, and with sessions resident it can</span>
-        <span class="c1"># now also be another session's mask entirely.</span>
-        <span class="c1">#</span>
-        <span class="c1"># When false, the value is intentionally stale and must be ignored by</span>
-        <span class="c1"># the planned attention backend. The obligation on a fallback consumer:</span>
-        <span class="c1"># read it (build the block mask, or</span>
-        <span class="c1"># clone it) before the next upsert on this same layer. The 4+1 schedule</span>
-        <span class="c1"># satisfies that trivially.</span>
-        <span class="k">return</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">mask_written</span></div>
+        <span class="k">if</span> <span class="n">keep</span><span class="p">:</span>
+            <span class="n">on_grid</span> <span class="o">=</span> <span class="n">frame_pos</span><span class="o">.</span><span class="n">remainder</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">pinned_dilation</span><span class="p">)</span> <span class="o">==</span> <span class="mi">0</span>  <span class="c1"># [B]</span>
+            <span class="n">dst</span> <span class="o">=</span> <span class="n">torch</span><span class="o">.</span><span class="n">where</span><span class="p">(</span><span class="n">on_grid</span><span class="p">[:,</span> <span class="kc">None</span><span class="p">],</span> <span class="n">ring_idx</span><span class="p">,</span> <span class="n">current_idx</span><span class="p">)</span><span class="o">.</span><span class="n">flatten</span><span class="p">()</span>
+            <span class="n">ring_scatter</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">written</span><span class="p">,</span> <span class="n">dst</span><span class="p">,</span> <span class="n">kv</span><span class="p">,</span> <span class="kc">True</span><span class="p">)</span></div>
 </div>
 
 </pre></div>

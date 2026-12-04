@@ -17,9 +17,9 @@ mstar.model.waypoint.components.taehv
       decoder_history_shapes
       encode_seed_clip
       encoded_size_for_latent
-      initial_decoder_histories
       load_taehv
       pixel_size_for_latent
+      validate_decoder_histories
       validate_taehv_architecture
    
    

@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1179,10 +1178,10 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># commit touch only their own step's requests, which the worker doesn't remove</span>
         <span class="c1"># while a step holds them, and offsets move only in admit, on that same thread.</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span> <span class="o">=</span> <span class="n">threading</span><span class="o">.</span><span class="n">RLock</span><span class="p">()</span>
-        <span class="c1"># `_wants` holds the tokens each request declared when it opened, `_reserved`</span>
-        <span class="c1"># the tokens set aside for an admitted request whose region isn't placed yet,</span>
-        <span class="c1"># and `_kept` their sum, which no other request may take.</span>
-        <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
+        <span class="c1"># `_wants` holds what each request declared when it opened, `_reserved` the</span>
+        <span class="c1"># tokens set aside for an admitted request whose region isn't placed yet, and</span>
+        <span class="c1"># `_kept` their sum, which no other request may take.</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">RollingKVReqConfig</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_reserved</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="p">{}</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_kept</span> <span class="o">=</span> <span class="mi">0</span>
         <span class="c1"># regions the live admit placed, which ``rollback_admit`` gives back</span>
@@ -1233,6 +1232,22 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span> <span class="n">kv</span><span class="p">[</span><span class="mi">0</span><span class="p">,</span> <span class="n">at</span><span class="p">:</span><span class="n">at</span> <span class="o">+</span> <span class="n">r</span><span class="o">.</span><span class="n">kept</span><span class="p">][</span><span class="kc">None</span><span class="p">],</span> <span class="n">kv</span><span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="n">at</span><span class="p">:</span><span class="n">at</span> <span class="o">+</span> <span class="n">r</span><span class="o">.</span><span class="n">kept</span><span class="p">][</span><span class="kc">None</span><span class="p">]</span></div>
 
 
+<div class="viewcode-block" id="RollingKVManager.written">
+<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.rolling.manager.html#mstar.engine.resources.kv.rolling.manager.RollingKVManager.written">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">written</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""The tokens ``rid`` committed: 0 for a request that holds no region."""</span>
+        <span class="n">req</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_requests</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
+        <span class="k">return</span> <span class="mi">0</span> <span class="k">if</span> <span class="n">req</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">req</span><span class="o">.</span><span class="n">written</span></div>
+
+
+<div class="viewcode-block" id="RollingKVManager.declared">
+<a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.rolling.manager.html#mstar.engine.resources.kv.rolling.manager.RollingKVManager.declared">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">declared</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">RollingKVReqConfig</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""What ``rid`` declared when it opened, None for a request that declared nothing."""</span>
+        <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
+            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span></div>
+
+
     <span class="c1"># Request lifecycle</span>
 
 <div class="viewcode-block" id="RollingKVManager.ingest_request">
@@ -1240,7 +1255,7 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">ingest_request</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">,</span> <span class="n">overrides</span><span class="p">:</span> <span class="n">ResourceReqConfig</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">):</span>
         <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">overrides</span><span class="p">,</span> <span class="n">RollingKVReqConfig</span><span class="p">):</span>
             <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
-                <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span> <span class="o">=</span> <span class="n">overrides</span><span class="o">.</span><span class="n">tokens</span></div>
+                <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="p">[</span><span class="n">rid</span><span class="p">]</span> <span class="o">=</span> <span class="n">overrides</span></div>
 
 
 <div class="viewcode-block" id="RollingKVManager.remove_request">
@@ -1269,9 +1284,10 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.rolling.manager.html#mstar.engine.resources.kv.rolling.manager.RollingKVManager.ask">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">ask</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">,</span> <span class="n">node_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">graph_walk</span><span class="p">:</span> <span class="nb">str</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="n">AdmitOutcome</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
-            <span class="n">tokens</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
-            <span class="k">if</span> <span class="n">tokens</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">rid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_requests</span> <span class="ow">or</span> <span class="n">rid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_reserved</span><span class="p">:</span>
+            <span class="n">wants</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
+            <span class="k">if</span> <span class="n">wants</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="n">rid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_requests</span> <span class="ow">or</span> <span class="n">rid</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">_reserved</span><span class="p">:</span>
                 <span class="k">return</span> <span class="kc">None</span>
+        <span class="n">tokens</span> <span class="o">=</span> <span class="n">wants</span><span class="o">.</span><span class="n">tokens</span>
         <span class="k">if</span> <span class="n">tokens</span> <span class="o">&gt;</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">pool_tokens</span><span class="p">:</span>
             <span class="k">return</span> <span class="n">AdmitOutcome</span><span class="p">(</span><span class="n">ok</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">ready</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="n">AdmitRuntimeError</span><span class="p">(</span>
                 <span class="sa">f</span><span class="s2">"the request keeps </span><span class="si">{</span><span class="n">tokens</span><span class="si">}</span><span class="s2"> tokens of rolling K/V a layer; the pool holds "</span>
@@ -1283,7 +1299,8 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../../../_autosummary/mstar.engine.resources.kv.rolling.manager.html#mstar.engine.resources.kv.rolling.manager.RollingKVManager.reserve">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">reserve</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">rid</span><span class="p">,</span> <span class="n">node_name</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">graph_walk</span><span class="p">:</span> <span class="nb">str</span><span class="p">,</span> <span class="n">published</span><span class="p">:</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span> <span class="o">|</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">with</span> <span class="bp">self</span><span class="o">.</span><span class="n">_lock</span><span class="p">:</span>
-            <span class="n">need</span><span class="p">,</span> <span class="n">room</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">,</span> <span class="mi">0</span><span class="p">),</span> <span class="bp">self</span><span class="o">.</span><span class="n">_room</span><span class="p">()</span>
+            <span class="n">wants</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_wants</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="n">rid</span><span class="p">)</span>
+            <span class="n">need</span><span class="p">,</span> <span class="n">room</span> <span class="o">=</span> <span class="mi">0</span> <span class="k">if</span> <span class="n">wants</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">wants</span><span class="o">.</span><span class="n">tokens</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">_room</span><span class="p">()</span>
             <span class="k">if</span> <span class="n">need</span> <span class="o">&gt;</span> <span class="n">room</span><span class="p">:</span>
                 <span class="k">return</span> <span class="n">room</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="n">need</span><span class="p">:</span>

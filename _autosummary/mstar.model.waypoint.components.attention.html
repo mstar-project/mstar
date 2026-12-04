@@ -270,6 +270,7 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -346,7 +347,6 @@
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -439,7 +439,6 @@
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4 current active"><a class="reference internal" href="mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -735,7 +734,7 @@
             <nav aria-label="Page">
                 <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention"><code class="docutils literal notranslate"><span class="pre">WaypointAttention</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_resources"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.bind_resources()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_state"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.bind_state()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.forward"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.forward()</span></code></a></li>
 </ul>
 </li>
@@ -752,7 +751,7 @@
                   
   <section id="module-mstar.model.waypoint.components.attention">
 <span id="mstar-model-waypoint-components-attention"></span><h1>mstar.model.waypoint.components.attention<a class="headerlink" href="#module-mstar.model.waypoint.components.attention" title="Link to this heading">#</a></h1>
-<p>Waypoint self-attention: fused QKV, value residual, OrthoRoPE, ring cache.</p>
+<p>Waypoint self-attention: fused QKV, value residual, OrthoRoPE, the ring of frames.</p>
 <p>The served reference is the fused <code class="docutils literal notranslate"><span class="pre">patch_model.MergedQKVAttn</span></code>, not three
 separate GEMMs, so that fused form is the parity target. <code class="docutils literal notranslate"><span class="pre">qkv_proj.weight</span></code>
 is <code class="docutils literal notranslate"><span class="pre">cat([q,</span> <span class="pre">k,</span> <span class="pre">v],</span> <span class="pre">dim=0)</span></code>; GQA makes the K/V slabs unequal, so swapping
@@ -761,7 +760,7 @@ them loads cleanly but serves wrong video.</p>
 <div class="pst-scrollable-table-container"><table class="autosummary longtable table">
 <tbody>
 <tr class="row-odd"><td><p><a class="reference internal" href="#mstar.model.waypoint.components.attention.WaypointAttention" title="mstar.model.waypoint.components.attention.WaypointAttention"><code class="xref py py-obj docutils literal notranslate"><span class="pre">WaypointAttention</span></code></a>(config, layer_idx)</p></td>
-<td><p>One layer of causal frame attention over the ring KV cache.</p></td>
+<td><p>One layer of causal frame attention over the world's ring of frames.</p></td>
 </tr>
 </tbody>
 </table>
@@ -770,7 +769,7 @@ them loads cleanly but serves wrong video.</p>
 <dt class="sig sig-object py" id="mstar.model.waypoint.components.attention.WaypointAttention">
 <span class="property"><span class="k"><span class="pre">class</span></span><span class="w"> </span></span><span class="sig-prename descclassname"><span class="pre">mstar.model.waypoint.components.attention.</span></span><span class="sig-name descname"><span class="pre">WaypointAttention</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">config</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">layer_idx</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/attention.html#WaypointAttention"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.attention.WaypointAttention" title="Link to this definition">#</a></dt>
 <dd><p>Bases: <a class="reference external" href="https://docs.pytorch.org/docs/stable/generated/torch.nn.Module.html#torch.nn.Module" title="(in PyTorch v2.15)"><code class="xref py py-class docutils literal notranslate"><span class="pre">Module</span></code></a></p>
-<p>One layer of causal frame attention over the ring KV cache.</p>
+<p>One layer of causal frame attention over the world’s ring of frames.</p>
 <p><code class="docutils literal notranslate"><span class="pre">x</span></code> is <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">N*T,</span> <span class="pre">D]</span></code> (N frames of T tokens, flattened; N is 1 for every
 served call) and the head layout inside is <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">H,</span> <span class="pre">N*T,</span> <span class="pre">d_head]</span></code>, 32 query
 heads over 16 KV heads.</p>
@@ -783,15 +782,11 @@ heads over 16 KV heads.</p>
 </dd>
 </dl>
 <dl class="py method">
-<dt class="sig sig-object py" id="mstar.model.waypoint.components.attention.WaypointAttention.bind_resources">
-<span class="sig-name descname"><span class="pre">bind_resources</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">resources</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/attention.html#WaypointAttention.bind_resources"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_resources" title="Link to this definition">#</a></dt>
-<dd><p>Resolve the two resources this layer calls.</p>
-<p><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.bind_node_resources</span></code> walks <code class="docutils literal notranslate"><span class="pre">self.modules()</span></code>, so one
-bind on the submodule reaches all 24 layers. <code class="docutils literal notranslate"><span class="pre">.get</span></code>: a layer may be
-bound on a node that owns only some of them.</p>
-<dl class="field-list simple">
+<dt class="sig sig-object py" id="mstar.model.waypoint.components.attention.WaypointAttention.bind_state">
+<span class="sig-name descname"><span class="pre">bind_state</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">handles</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/attention.html#WaypointAttention.bind_state"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_state" title="Link to this definition">#</a></dt>
+<dd><dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>resources</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#dict" title="(in Python v3.12)"><em>dict</em></a>)</p>
+<dd class="field-odd"><p><strong>handles</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/collections.abc.html#collections.abc.Mapping" title="(in Python v3.12)"><em>Mapping</em></a><em>[</em><a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a><em>, </em><a class="reference external" href="https://docs.python.org/3.12/library/typing.html#typing.Any" title="(in Python v3.12)"><em>Any</em></a><em>]</em>)</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>None</p>
@@ -801,17 +796,14 @@ bound on a node that owns only some of them.</p>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="mstar.model.waypoint.components.attention.WaypointAttention.forward">
-<span class="sig-name descname"><span class="pre">forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">frame_pos</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rope_angles</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v1</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">commit</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/attention.html#WaypointAttention.forward"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.attention.WaypointAttention.forward" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">x</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rope_angles</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v1</span></span></em>, <em class="sig-param"><span class="keyword-only-separator o"><abbr title="Keyword-only parameters separator (PEP 3102)"><span class="pre">*</span></abbr></span></em>, <em class="sig-param"><span class="n"><span class="pre">commit</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/waypoint/components/attention.html#WaypointAttention.forward"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.waypoint.components.attention.WaypointAttention.forward" title="Link to this definition">#</a></dt>
 <dd><p><code class="docutils literal notranslate"><span class="pre">x</span></code> <code class="docutils literal notranslate"><span class="pre">[B,</span> <span class="pre">N*T,</span> <span class="pre">D]</span></code> -&gt; <code class="docutils literal notranslate"><span class="pre">(out</span> <span class="pre">[B,</span> <span class="pre">N*T,</span> <span class="pre">D],</span> <span class="pre">v1</span> <span class="pre">[B,</span> <span class="pre">H_kv,</span> <span class="pre">N*T,</span> <span class="pre">d_head])</span></code>.</p>
-<p><code class="docutils literal notranslate"><span class="pre">frame_pos</span></code> is the <code class="docutils literal notranslate"><span class="pre">[B]</span></code> int64 ring clock; <code class="docutils literal notranslate"><span class="pre">v1</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code> at
-layer 0 and layer 0’s pre-lerp V thereafter. Both stay arguments rather
-than cursors the KV resource keeps: a cursor that drifts from the
-caller does not raise, it rewrites history.</p>
+<p><code class="docutils literal notranslate"><span class="pre">v1</span></code> is <code class="docutils literal notranslate"><span class="pre">None</span></code> at layer 0 and layer 0’s pre-lerp V thereafter.
+<code class="docutils literal notranslate"><span class="pre">commit</span></code> keeps this pass’s K/V in the ring.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
 <li><p><strong>x</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>)</p></li>
-<li><p><strong>frame_pos</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a>)</p></li>
 <li><p><strong>rope_angles</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)"><em>tuple</em></a><em>[</em><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em>, </em><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em>]</em>)</p></li>
 <li><p><strong>v1</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>commit</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a>)</p></li>
@@ -875,7 +867,7 @@ caller does not raise, it rewrites history.</p>
   <nav id="pst-page-toc-nav" class="page-toc" aria-labelledby="pst-page-navigation-heading-2">
     <ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention"><code class="docutils literal notranslate"><span class="pre">WaypointAttention</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_resources"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.bind_resources()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.bind_state"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.bind_state()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.waypoint.components.attention.WaypointAttention.forward"><code class="docutils literal notranslate"><span class="pre">WaypointAttention.forward()</span></code></a></li>
 </ul>
 </li>

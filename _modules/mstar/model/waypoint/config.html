@@ -623,6 +623,7 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.runner.html">mstar.engine.resources.runner</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.sampler.html">mstar.engine.resources.sampler</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.sequence_shard.html">mstar.engine.resources.sequence_shard</a></li>
+<li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.sized.html">mstar.engine.resources.sized</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.spec.html">mstar.engine.resources.spec</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.engine.resources.step.html">mstar.engine.resources.step</a></li>
 </ul>
@@ -699,7 +700,6 @@ window.runMermaid = runMermaid;</script>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../_autosummary/mstar.model.lingbot_world.html">mstar.model.lingbot_world</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.lingbot_world.components.html">mstar.model.lingbot_world.components</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.lingbot_world.config.html">mstar.model.lingbot_world.config</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../_autosummary/mstar.model.ltx2_5.html">mstar.model.ltx2_5</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -792,7 +792,6 @@ window.runMermaid = runMermaid;</script>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.waypoint.checkpoint.html">mstar.model.waypoint.checkpoint</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.waypoint.components.html">mstar.model.waypoint.components</a></li>
 <li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.waypoint.config.html">mstar.model.waypoint.config</a></li>
-<li class="toctree-l4"><a class="reference internal" href="../../../../_autosummary/mstar.model.waypoint.ring_geometry.html">mstar.model.waypoint.ring_geometry</a></li>
 </ul>
 </details></li>
 <li class="toctree-l3 has-children"><a class="reference internal" href="../../../../_autosummary/mstar.model.whisper.html">mstar.model.whisper</a><details><summary><span class="toctree-toggle" role="presentation"><i class="fa-solid fa-chevron-down"></i></span></summary><ul>
@@ -1029,7 +1028,7 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">Hardcodes the published 720P/360P checkpoint manifests so constructing the</span>
 <span class="sd">model never touches the network. Attention geometry is per-layer heterogeneous</span>
-<span class="sd">(local vs. global window; see ``global_layers`` / ``ring_frames``), and each</span>
+<span class="sd">(local vs. global window; see ``global_layers``), and each</span>
 <span class="sd">frame costs 4 non-committing Euler passes plus 1 committing pass that writes</span>
 <span class="sd">the settled K/V into the ring.</span>
 <span class="sd">"""</span>
@@ -1183,12 +1182,6 @@ window.runMermaid = runMermaid;</script>
     <span class="n">auto_aspect_ratio</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
 
     <span class="c1"># Port-local knobs (not checkpoint facts)</span>
-    <span class="c1"># Reference over-allocates global-layer ring storage 8x (only</span>
-    <span class="c1"># global_window // global_pinned_dilation frame slots are ever addressed);</span>
-    <span class="c1"># compacting it is bit-exact. True restores the reference's allocation for</span>
-    <span class="c1"># an A/B parity run.</span>
-    <span class="n">full_global_ring</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
-
     <span class="c1"># Reference's NoCastModule casts held tensors to dtype and back, so derived</span>
     <span class="c1"># fp32 tables (rope angles, sigma LUT) are served bf16-quantized. True</span>
     <span class="c1"># reproduces that rounding (what the parity gate compares against); False</span>
@@ -1212,7 +1205,7 @@ window.runMermaid = runMermaid;</script>
     <span class="n">capture_dit_prime</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
 
     <span class="c1"># Rows carried per rollout step, one per resident world sharing the DiT</span>
-    <span class="c1"># forward. Must be &lt;= resources.kv.num_sessions (checked at YAML-load time).</span>
+    <span class="c1"># forward. Must be &lt;= max_concurrent_requests (checked at YAML-load time).</span>
     <span class="n">step_batch_size</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">1</span>
 
     <span class="c1"># Guard rails: a drifting checkpoint fails loudly here instead of silently</span>
@@ -1415,51 +1408,6 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.is_global_layer">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">is_global_layer</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
         <span class="k">return</span> <span class="n">layer_idx</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_layers</span></div>
-
-
-<div class="viewcode-block" id="WaypointConfig.pinned_dilation">
-<a class="viewcode-back" href="../../../../_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.pinned_dilation">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">pinned_dilation</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Frame stride this layer retains history at (8 global, 1 local)."""</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_pinned_dilation</span> <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_global_layer</span><span class="p">(</span><span class="n">layer_idx</span><span class="p">)</span> <span class="k">else</span> <span class="mi">1</span></div>
-
-
-<div class="viewcode-block" id="WaypointConfig.ring_frames">
-<a class="viewcode-back" href="../../../../_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.ring_frames">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">ring_frames</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Number of frame slots in this layer's ring.</span>
-
-<span class="sd">        Local: 16 consecutive frames. Global: 16 slots holding frames 8 apart,</span>
-<span class="sd">        spanning 128 frames. ``full_global_ring`` restores the reference's</span>
-<span class="sd">        8x-oversized global allocation, whose extra slots are unreachable.</span>
-<span class="sd">        """</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_global_layer</span><span class="p">(</span><span class="n">layer_idx</span><span class="p">):</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">local_window</span>
-        <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">full_global_ring</span><span class="p">:</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_window</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_window</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_pinned_dilation</span></div>
-
-
-<div class="viewcode-block" id="WaypointConfig.ring_buckets">
-<a class="viewcode-back" href="../../../../_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.ring_buckets">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">ring_buckets</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Addressable ring slots. Equals ``ring_frames`` unless</span>
-<span class="sd">        ``full_global_ring`` is set, in which case it is 8x smaller."""</span>
-        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">is_global_layer</span><span class="p">(</span><span class="n">layer_idx</span><span class="p">):</span>
-            <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">local_window</span>
-        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_window</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">global_pinned_dilation</span></div>
-
-
-<div class="viewcode-block" id="WaypointConfig.kv_capacity">
-<a class="viewcode-back" href="../../../../_autosummary/mstar.model.waypoint.config.html#mstar.model.waypoint.config.WaypointConfig.kv_capacity">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">kv_capacity</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">layer_idx</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">int</span><span class="p">:</span>
-<span class="w">        </span><span class="sd">"""Total KV slots for this layer, in tokens.</span>
-
-<span class="sd">        ``ring + one scratch frame``. The scratch frame at the tail is where a</span>
-<span class="sd">        frozen denoise pass parks its K/V so the current frame can attend to</span>
-<span class="sd">        itself; permanently visible, overwritten every forward.</span>
-<span class="sd">        """</span>
-        <span class="k">return</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">ring_frames</span><span class="p">(</span><span class="n">layer_idx</span><span class="p">)</span> <span class="o">+</span> <span class="mi">1</span><span class="p">)</span> <span class="o">*</span> <span class="bp">self</span><span class="o">.</span><span class="n">tokens_per_frame</span></div>
 </div>
 
 
