@@ -104,7 +104,6 @@ SNAPSHOT = {
     ],
     "KimiDelta": [
         ["lower_bound", "KEYWORD_ONLY", None],
-        ["scale", "KEYWORD_ONLY", 'None'],
         ["full_rank_gate", "KEYWORD_ONLY", 'False'],
     ],
     "KimiDeltaWeights": [
