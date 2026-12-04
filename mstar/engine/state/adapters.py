@@ -79,7 +79,6 @@ from mstar.engine.state.contract import (
     CausalConv,
     Entry,
     GatedDeltaNet,
-    KVEntry,
     Layout,
     Mamba2,
     Op,
@@ -234,20 +233,13 @@ def _no_layout(array: Array, missing: str) -> ValueError:
     return ValueError(f"Array {array.name!r}: no layout yet: {missing}")
 
 
-def _kv_shape(array: Array) -> tuple[int, ...]:
-    k = array.entry.tensors.get("k")
-    if k is None or len(k.shape) != 2 or array.entry != KVEntry(heads=k.shape[0], head_dim=k.shape[1]):
-        raise _no_layout(array, "entry must be a KVEntry, all PagedKVConfig holds: k and v of one shape, sharded on "
-                                "their heads, with no dtype")
-    return k.shape
-
-
 def _kv_entry(array: Array, config: str) -> tuple[int, int, torch.dtype | None]:
     """``array``'s heads, head dim and dtype, None for the compute dtype. Its entry must be a `KVEntry` with one dtype,
     all that the resource config named ``config`` holds."""
     k = array.entry.tensors.get("k")
     if k is None or len(k.shape) != 2 or k.shard != 0 or array.entry != Entry({"k": k, "v": k}):
-        raise _no_layout(array, f"entry must be a KVEntry, which may declare one dtype, all {config} holds")
+        raise _no_layout(array, f"entry must be a KVEntry, all {config} holds: k and v of one shape and dtype, "
+                                "sharded on their heads")
     return k.shape[0], k.shape[1], k.dtype
 
 
@@ -302,7 +294,7 @@ def _shard_spec(
         }
     return SeqShardSpec(
         shard.name, shard.nodes, labels=tuple(sorted(shard.labels)), axis=shard_axis(shard, arrays), walks=walks,
-        exchange=shard.exchange,
+        exchange=shard.exchange, exchanges=not shard.independent,
     )
 
 
@@ -701,6 +693,7 @@ class PagedAttend(OpBinding):
                 kv_cache=array.name,
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                sm_scale=read.op.scale,
                 sinks=read.op.sinks,
             ),
         )]
@@ -729,6 +722,8 @@ class PagedCrossAttend(PagedAttend):
         if not isinstance(read.mask, Bidirectional):
             raise _no_layout(array, f"reads[{key!r}].mask must be Bidirectional, the mask CrossAttentionConfig has")
         _refuse_sinks(array, key, read, "cross-attention")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since CrossAttentionConfig has no scale")
         super().check(array, key, read)
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since CrossAttentionConfig has no walk")
@@ -811,6 +806,9 @@ class BoundedAttend(OpBinding):
                                     "the step's longest span; declare packed=False")
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since BoundedKVConfig has no walk")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since the bounded kernels attend at "
+                                    "head_dim ** -0.5")
         if read.layers is not None and read.layers != array.layers:
             raise _no_layout(array, f"reads[{key!r}].layers must be the array's, since the bounded kernel stores a "
                                     "layer's add at its read")
@@ -890,6 +888,9 @@ class SdpaAttend(WithinStepAttend):
         if read.packed:
             raise _no_layout(array, f"reads[{key!r}] runs SDPA, which can't tell one segment of packed queries from "
                                     "the next, and a read of rows of one length declares packed=False")
+        if read.op.scale is not None:
+            raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since sdpa_attention attends at "
+                                    "head_dim ** -0.5")
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """Nothing: SDPA builds no resource to set."""
@@ -1934,7 +1935,7 @@ class PagedStorage(Storage):
         return len(array.nodes) > 1
 
     def _pool(self, array: Array, walks: "Walks") -> KVSpec:
-        heads, head_dim = _kv_shape(array)
+        heads, head_dim, dtype = _kv_entry(array, "PagedKVConfig")
         if not array.reads:
             raise _no_layout(array, "reads is empty, and PagedKVConfig needs num_qo_heads from an Attend read")
         joined = sorted(label for label in array.labels if "+" in label)
@@ -1949,7 +1950,7 @@ class PagedStorage(Storage):
             leader=_leader(array, walks) if self.takes_leader(array) else None,
             config=PagedKVConfig(
                 num_layers=len(array.layers), num_qo_heads=q_heads.pop(),
-                num_kv_heads=heads, head_dim=head_dim, max_seq_len=array.max_len,
+                num_kv_heads=heads, head_dim=head_dim, max_seq_len=array.max_len, dtype=dtype,
             ),
         )
 
@@ -2169,6 +2170,7 @@ class WithinStepStorage(Storage):
             queries.plan_label(array)
             config = RaggedAttentionConfig(
                 num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype,
+                sm_scale=read.op.scale,
             )
             spec = queries.spec_class(resource_key=key, nodes=array.nodes, config=config)
             spec = shared.setdefault((queries.spec_class, array.nodes, astuple(config)), spec)

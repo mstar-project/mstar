@@ -11,6 +11,7 @@ from mstar.engine.resources.attn.base import (
     PlanCacheKey,
     captured_page_capacity,
     flashinfer_kwargs,
+    refuse_kernel_dtype,
     resolve_attn_backend,
 )
 from mstar.engine.resources.attn.config import (
@@ -78,13 +79,19 @@ class CrossAttentionManager(AttentionResource):
             spec.config.backend, info.device, kv_config.tokens_per_page,
         )
         kv_config.shard(info.head_shards)
+        # planned against the context pages, so their dtype before the nodes'
+        dtype = info.resolve_dtype(
+            spec.config.dtype if spec.config.dtype is not None else kv_config.dtype,
+            spec.resource_key,
+        )
+        refuse_kernel_dtype(dtype, backend, spec.resource_key, info.device)
         if backend == AttnBackend.FLASHINFER:
             return FlashInferCrossManager(
                 kv_cache=spec.config.kv_cache,
                 query_kv_cache=spec.config.query_kv_cache,
                 context_label=spec.config.context_label,
                 device=info.device,
-                dtype=info.kv_dtype,
+                dtype=dtype,
                 kv_config=kv_config,
                 **flashinfer_kwargs(
                     kv_config, spec.config.flashinfer_backend, spec.config.decode_tensor_cores,
@@ -98,7 +105,7 @@ class CrossAttentionManager(AttentionResource):
                 query_kv_cache=spec.config.query_kv_cache,
                 context_label=spec.config.context_label,
                 device=info.device,
-                dtype=info.kv_dtype,
+                dtype=dtype,
                 kv_config=kv_config,
             )
         raise ValueError(f"Unknown cross attention backend {backend!r}")

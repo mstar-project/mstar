@@ -170,7 +170,7 @@ class PositionConfig:
     # about a bf16 ulp from a float32 table. CUDA needs a rotary_dim that is a
     # multiple of 32 for a table with NeoX pairing, of 16 with GPT-J pairing
     # (`check_table_rotary_dim`). XPU rotates from a table in rope_dtype or the
-    # KV dtype and refuses any other value.
+    # nodes' dtype and refuses any other value.
     rope_table_dtype: torch.dtype | None = None
 
     low_freq_factor: float | None = None

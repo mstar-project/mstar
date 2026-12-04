@@ -182,7 +182,7 @@ def _voxcpm2_reference(model) -> list:
     def kv(stack) -> PagedKVConfig:
         config = PagedKVConfig(
             num_layers=stack.num_hidden_layers, num_kv_heads=stack.num_key_value_heads, head_dim=stack.head_dim,
-            num_qo_heads=stack.num_attention_heads, max_seq_len=model.config.max_length,
+            num_qo_heads=stack.num_attention_heads, max_seq_len=model.config.max_length, dtype=torch.bfloat16,
         )
         config.max_num_pages = 1 + model.DEFAULT_MAX_CONCURRENT * -(-config.max_seq_len // config.tokens_per_page)
         return config

@@ -15,7 +15,7 @@ uv pip install "flashinfer-jit-cache==0.7.2" --index-url https://flashinfer.ai/w
 
 ### `gpt_oss_20b` {#run-gpt-oss-20b}
 
-Text → text. The default `gpt_oss_20b.yaml` uses 1 GPU. Experimental. The weights use Apache-2.0.
+Text → text. The default `gpt_oss_20b.yaml` uses 1 GPU. Experimental. The [weights](https://huggingface.co/openai/gpt-oss-20b) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -26,7 +26,7 @@ mstar serve gpt_oss_20b
 
 ### `gpt_oss_120b` {#run-gpt-oss-120b}
 
-Text → text. The default `gpt_oss_120b.yaml` uses 1 GPU (a 141 GB Hopper). Experimental. The weights use Apache-2.0.
+Text → text. The default `gpt_oss_120b.yaml` uses 1 GPU (a 141 GB Hopper). Experimental. The [weights](https://huggingface.co/openai/gpt-oss-120b) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -52,7 +52,7 @@ client = MStarClient("http://localhost:8000")
 print(client.generate(
     text='Write a short explanation of a solar eclipse.',
     output_modalities=('text',),
-    model_kwargs={'reasoning_effort': 'low'},
+    reasoning_effort='low',
 ).text)
 ```
 
@@ -81,6 +81,8 @@ print(text.decode())
 | `configs/gpt_oss_120b.yaml` | 1 | none | The 120b on one 141 GB Hopper GPU (H200). It doesn't fit an 80 GB H100 yet, even with a smaller KV pool. |
 
 Both serve 131072 tokens a request and keep 4096 KV pages. Tensor and expert parallelism of the MXFP4 experts aren't implemented, so neither size splits over GPUs yet.
+
+On FlashInfer's kernel the load times its MoE tactics at FlashInfer's token buckets up to the node's 2048-token step budget, about 1 minute of the 20b's start and 3 of the 120b's. A deployment that raises `max_batch_tokens` or turns chunking off runs its larger steps on the 2048-token tactic.
 
 To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 

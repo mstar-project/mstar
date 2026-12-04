@@ -11,20 +11,19 @@ from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_config import check_token_ladder
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS
 from mstar.engine.engine import Engine
-from mstar.engine.node_dtype import resolve_model_dtype, resolve_node_dtype
+from mstar.engine.precision import (
+    NodePrecision,
+    apply_loaded_precision,
+    deployment_precisions,
+    policy_dtypes,
+)
 from mstar.engine.resources import ResourceReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state.analysis import declaration_digests, digest_mismatch
 from mstar.graph.base import GraphNode
 from mstar.graph.runtime.base import GraphRuntime, inline_column
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import (
-    Model,
-    deployment_setup,
-    node_moe_parallel_configs,
-    parse_autocast_dtype,
-    serving_resources,
-)
+from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs, serving_resources
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.device import DeviceCapability
 from mstar.utils.streams import reset_device_scheduling
@@ -393,6 +392,23 @@ def refuse_combined_walks_across_tp_groups(
             )
 
 
+def _refuse_conflicting_shared_modules(
+    name: str, submodule: torch.nn.Module, precision: NodePrecision,
+    cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]],
+) -> None:
+    """Refuse a tensor of ``name`` that a node cast before it, or ``name`` under
+    another of the tensor's names, gives another dtype. Checked before ``name``
+    is cast, since that cast would set the other node's numerics. ``cast``
+    records each tensor's first node, name and dtype."""
+    for key, full, dtype in policy_dtypes(submodule, precision):
+        first, first_full, first_dtype = cast.setdefault(key, (name, full, dtype))
+        if first_dtype != dtype:
+            raise ValueError(
+                f"{first_full} of node {first!r} and {full} of node {name!r} are one tensor, "
+                f"which their precision policies give {first_dtype} and {dtype}"
+            )
+
+
 @dataclass
 class EngineManager:
     """Owns the worker's engine.
@@ -455,19 +471,15 @@ class EngineManager:
         setup = deployment_setup(model, model_config)
         specs = serving_resources(model, model_config, setup)
 
-        # YAML autocast_dtype over the model's own, but never re-enabling
-        # autocast for a model that pinned its numerics (see node_dtype)
-        autocast_dtype = parse_autocast_dtype(resolve_model_dtype(model, model_config))
+        # every placed node's policy, this worker's or not (see deployment_precisions)
+        policies = deployment_precisions(model, model_config, node_names)
 
-        # Allocation dtype hint for get_submodule: a node's params should be
-        # allocated directly in ``autocast_dtype`` (cast meta -> dtype before
-        # ``to_empty``) instead of allocating fp32 then down-casting after
-        # return — the latter doubles the load-time VRAM peak. The cast below
-        # applies the same resolved dtype, so allocation and runtime agree.
         submodules: dict[str, torch.nn.Module] = {}
         # Checked by the conductor's get_sharding_config before spawn.
         moe_parallel = node_moe_parallel_configs(model_config["node_groups"])
+        cast: dict[tuple[int, ...], tuple[str, str, torch.dtype]] = {}
         for name in sorted(node_names):
+            precision = policies[name]
             # CFG parallelism is opt-in per node (``cfg_group``), and ``moe_parallel`` only for a
             # node group's ``ep_config``, so every other node keeps its existing get_submodule call
             extra = {}
@@ -476,16 +488,13 @@ class EngineManager:
                 extra["cfg_group"] = joint.cfg_group
             if name in moe_parallel:
                 extra["moe_parallel"] = moe_parallel[name]
-            submodule = model.get_submodule(
-                name, device, tp_group=joint.tp_group,
-                autocast_dtype=autocast_dtype, **extra,
-            )
+            submodule = model.get_submodule(name, device, tp_group=joint.tp_group, precision=precision, **extra)
             if submodule is None:
                 continue
-            # the one dtype the load cast and every forward and capture use;
-            # None keeps the dtype the node was built in
-            node_dtype = resolve_node_dtype(submodule, autocast_dtype)
-            submodules[name] = submodule.to(device=device, dtype=node_dtype)
+            submodule = submodule.to(device=device)
+            _refuse_conflicting_shared_modules(name, submodule, precision, cast)
+            # the one policy the load cast and every forward and capture use
+            submodules[name] = apply_loaded_precision(submodule, precision)
         _refuse_split_combined_walks(submodules, model)
         _refuse_speculated_spans(submodules, model)
         _refuse_unroutable_withholds(submodules, model)
@@ -499,7 +508,6 @@ class EngineManager:
 
         engine = Engine(
             graph_runtime=graph_runtime,
-            autocast_dtype=autocast_dtype,
             enable_nvtx=enable_nvtx,
             enable_profile=enable_prof,
             gpu_memory_fraction=model_config.get("gpu_memory_fraction"),
@@ -513,11 +521,11 @@ class EngineManager:
             parallel_groups=parallel_groups,
             device=device,
             transfer_engine_info=transfer_engine_info,
-            kv_cache_type=autocast_dtype,
             model=model,
             moe_parallel=moe_parallel,
             token_ladders=walk_ladders,
             region_ladders=region_ladders,
+            node_precisions=policies,
         )
         if not all(isinstance(flag, bool) for flag in override_mixed.values()):
             raise ValueError(f"can_override_mixed_max_tokens takes node -> true/false, not {override_mixed!r}")

@@ -27,6 +27,7 @@ from transformers.models.qwen3_omni_moe.modeling_qwen3_omni_moe import (  # noqa
     Qwen3OmniMoeVisionEncoder,
 )
 
+from mstar.engine.precision import apply_precision  # noqa: E402
 from mstar.engine.resources import RaggedAttentionSpec  # noqa: E402
 from mstar.engine.resources.base import EngineResourceInfo, build_resource  # noqa: E402
 from mstar.engine.resources.step import StepContext  # noqa: E402
@@ -190,7 +191,7 @@ def test_ragged_spec_builds_its_backend_without_flash_attn(monkeypatch):
     model.config = Qwen3OmniModelConfig(vision=VisionEncoderConfig.from_dict(VISION))
     spec = next(s for s in node_resources(model) if s.resource_key == VISION_ATTN)
 
-    res = build_resource(spec, EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16))
+    res = build_resource(spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16))
 
     assert isinstance(res, FakeManager)
     assert built["dtype"] == torch.bfloat16 and built["config"].head_dim == 8
@@ -308,10 +309,12 @@ def test_vision_capture_refuses_more_frames_than_a_replay_plans(vision_pair):
     assert not sub._fits_capture(rows[1:])
 
 
-def test_rotary_table_stays_fp32_through_a_cast():
-    tower = Qwen3OmniVisionTower(VisionEncoderConfig.from_dict(VISION), attn_key=VISION_ATTN, array=VISION_TOKENS)
+def test_rotary_table_stays_fp32_under_the_node_precision():
+    config = VisionEncoderConfig.from_dict(VISION)
+    tower = Qwen3OmniVisionTower(config, attn_key=VISION_ATTN, array=VISION_TOKENS)
     want = tower.rotary_pos_emb.inv_freq.clone()
-    tower = tower.to(torch.bfloat16)
+    sub = VisionEncoderSubmodule(tower, Qwen3OmniModelConfig(vision=config))
+    apply_precision(sub, object.__new__(Qwen3OmniModel).get_node_precision("vision_encoder"))
     assert tower.patch_embed.proj.weight.dtype == torch.bfloat16
     assert tower.rotary_pos_emb.inv_freq.dtype == torch.float32
     assert torch.equal(tower.rotary_pos_emb.inv_freq, want)

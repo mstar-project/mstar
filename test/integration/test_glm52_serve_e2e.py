@@ -172,7 +172,7 @@ class _Serve:
                 spec,
                 EngineResourceInfo(
                     device=DEVICE, joint_comm_group=groups,
-                    transfer_engine_info=transfer, kv_dtype=DTYPE,
+                    transfer_engine_info=transfer, compute_dtype=DTYPE,
                     dependencies={key: by_key[key] for key in spec.depends_on()},
                 ),
             )
@@ -281,7 +281,7 @@ def test_serve_path_prefill_decode_loop_fp8(tmp_path):
     prompt_ids = prompt_tensors.new_input_tensors["text_inputs"][0].to(DEVICE)
     assert prompt_ids.tolist() == list("hello glm".encode("utf-8"))
 
-    submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+    submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     assert isinstance(submodule, Glm52LLMSubmodule)
 
     # The fp8-resident containers survived autocast + device move.
@@ -319,7 +319,7 @@ def test_serve_path_prefill_decode_loop_fp8(tmp_path):
 def test_serve_path_is_deterministic_fp8(tmp_path):
     _write_checkpoint(tmp_path, seed=1)
     model = _load_model(tmp_path)
-    submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+    submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     prompt_ids = model.process_prompt("serve", ["text"], ["text"]).new_input_tensors["text_inputs"][0].to(DEVICE)
 
     runs = [

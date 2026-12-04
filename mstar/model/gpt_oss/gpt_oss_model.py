@@ -12,6 +12,7 @@ from typing import Any
 import torch
 from jinja2 import TemplateError
 
+from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, Window
 from mstar.model.gpt_oss.config import ATTN_FULL, ATTN_SLIDING, KV_CACHE, SAMPLER, GptOssConfig
 from mstar.model.keys import MIXED
@@ -157,8 +158,14 @@ class GptOssModel(DeclaredDecoderModel):
     # Submodules
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 under bf16 autocast, as the model has served; the attention sinks stay fp32, as
+        the kernel reads them (the checkpoint's bf16 values convert exactly)."""
+        del node_name
+        return NodePrecision(torch.bfloat16, fp32_modules=("*.sinks",), autocast=True)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.gpt_oss.language_model import GptOssForCausalLM
         from mstar.model.gpt_oss.submodules import GptOssLLMSubmodule
@@ -166,11 +173,12 @@ class GptOssModel(DeclaredDecoderModel):
 
         if node_name != "LLM":
             return None
-        # built on the device, so no host copy of the weights is made and moved
-        torch.set_default_dtype(dtype)
+        # built on the device, so no host copy of the weights is made and moved, and in the
+        # policy's dtypes before the weights load
+        torch.set_default_dtype(precision.param_dtype)
         try:
             with torch.device(device):
-                model = GptOssForCausalLM(self.config, tp_group)
+                model = apply_precision(GptOssForCausalLM(self.config, tp_group), precision, "model")
         finally:
             torch.set_default_dtype(torch.float32)
         load_weights(model, Path(self._resolve_weights()), device=device)
