@@ -1156,10 +1156,13 @@ _FP32_KV = TensorType((4, 16), dtype=torch.float32, shard=0)
 
 
 def test_a_float32_bounded_read_attends_in_ieee_fp32_by_default():
-    """TF32 would change a float32 cache's attention, so only a kernel setting asks for it."""
+    """TF32 would change a float32 cache's attention, so only a kernel setting asks for it. An entry in its nodes'
+    dtype leaves the choice to the bounded KV, which knows that dtype once it is settled."""
     (fp32,) = build_specs([_kept(entry=Entry({"k": _FP32_KV, "v": _FP32_KV}))])
+    (half,) = build_specs([_kept(entry=KVEntry(heads=4, head_dim=16, dtype=torch.bfloat16))])
     (compute,) = build_specs([_kept()])
-    assert fp32.config.ieee and not compute.config.ieee, "only a float32 entry attends in IEEE fp32 by default"
+    assert fp32.config.ieee is True and half.config.ieee is False, "only a float32 entry attends in IEEE fp32"
+    assert compute.config.ieee is None, "an entry in a float32 node's dtype would attend in TF32"
 
 
 def test_a_bounded_reads_ieee_is_a_kernel_setting():

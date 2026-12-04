@@ -1680,7 +1680,8 @@ within itself and matches the offline mask. ``rel_bias`` is then indexed by that
 ``head_dim ** -0.5``). A per-query window takes no sink, and its right context is 0.
 ``retention`` may be a single ``SinkWindow`` when it does not depend on the source length.
 ``BoundedKVConfig(ieee=True)`` attends a float32 cache in IEEE fp32 rather than TF32; on the
-state contract it is the read's kernel setting ``ieee``, on for a float32 entry.
+state contract it is the read's kernel setting ``ieee``, on for a float32 cache, whether the entry
+names float32 or takes its nodes' dtype (``ieee=None``, settled with the dtype).
 ``BoundedKVConfig(dtype=None)`` stores the cache in the engine's KV dtype, for layers that
 compute in it. The streaming FastConformer (Nemotron VoiceChat's ``ENCODER_KV``, an ``Array``
 with ``max_len=None`` and a ``Window`` read, which the state contract holds in such a cache) is

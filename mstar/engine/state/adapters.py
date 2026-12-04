@@ -3057,7 +3057,8 @@ class BoundedStorage(Storage):
                 resource_key=array.name, nodes=array.nodes,
                 config=BoundedKVConfig(
                     num_layers=len(array.layers), num_heads=heads, head_dim=head_dim, rows_per_request=1, dtype=dtype,
-                    ieee=dtype == torch.float32, **window,
+                    # IEEE on a float32 cache: for an entry in its nodes' dtype, the bounded KV's settled one
+                    ieee=None if dtype is None else dtype == torch.float32, **window,
                 ),
             )]
             resolved.resource_of.update(_resources_of(array, bound))

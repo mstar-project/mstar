@@ -134,8 +134,10 @@ class BoundedKVManager(Resource):
         source is -1 read theirs from ``row_source = (storage [slots, rows, H, L, 2D],
         slots [>= B])``, e.g. another resource's per-request entries. ``ieee`` None takes the config's."""
         plan = plan or self.current
-        ieee = self.config.ieee if ieee is None else ieee
         cache = self._cache[layer_idx]
+        ieee = self.config.ieee if ieee is None else ieee
+        if ieee is None:
+            ieee = cache.dtype == torch.float32
         self._check_attend(q, k, v, cache, source, plan, rel_bias, row_source)
         if q.device.type == "cpu":
             return self._attend_torch(q, k, v, cache, source, plan, rel_bias, row_source)
