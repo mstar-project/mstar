@@ -15,9 +15,11 @@ Load several PEFT LoRA adapters into one deployment and choose an adapter per re
 | Higgs Audio | Language model projections and head | No |
 | Qwen3-Omni | Thinker projections and head, optional per-expert targets | No, CPU comparisons only |
 | Qwen3-TTS | Talker projections and codec head | No, CPU comparisons only |
-| Chatterbox and Chatterbox Multilingual | T3 projections and speech head | No. The comparison against merged weights fails on some rows. |
+| Chatterbox and Chatterbox Multilingual | T3 projections and speech head | No. Some outputs differ from the merged-weights reference. |
 
-Phi-4 uses its built-in vision and speech adapters for media requests. Extra slots can serve a user adapter on text-only requests. See [GPU checks by model](https://github.com/mstar-project/mstar/blob/main/benchmark/lora/README.md).
+Every family passes its CPU tests. The last column says whether its comparison with real weights on a GPU has also passed. [GPU checks by model](https://github.com/mstar-project/mstar/blob/main/benchmark/lora/README.md) has the commands.
+
+Phi-4-multimodal serves its own `vision` and `speech` adapters from the same pool and picks one from each request's media. Give `max_slots` room beyond those two to serve your own adapter, on text-only requests.
 
 ## Name an adapter {#configure}
 
@@ -61,4 +63,4 @@ curl -X POST localhost:8000/v1/unload_lora_adapter -H 'Content-Type: application
 
 Match the checkpoint’s shapes and supported modules. The service refuses DoRA, `modules_to_save`, trainable tokens and bias LoRA. Qwen3-Omni requires explicit per-expert targets for expert adapters and refuses them under expert parallelism.
 
-A vocabulary-sized target can use about 40 MB per adapter slot per GPU. A `lora:` block also turns off resident decode planning on the LLM node, so every decode step is planned on the host. At rank 16, an expert adapter slot for Qwen3-Omni holds about 1.7 GB of expert A/B matrices. With 128 experts the pool fits at most seven slots.
+A vocabulary-sized target can use about 40 MB per adapter slot per GPU. At rank 16, an expert adapter slot for Qwen3-Omni holds about 1.7 GB of expert A/B matrices. With 128 experts the pool fits at most seven slots.

@@ -13,7 +13,7 @@ Use the file upload endpoint for a complete recording. Use Qwen3-ASR over a WebS
 | Need | Choose | What you get |
 | --- | --- | --- |
 | Word or segment times | [Whisper large or large-v3-turbo](/models/whisper-qwen-asr) | Timestamps with each word or segment. For word times, keep the decoder on one GPU. |
-| Live captions | [Qwen3-ASR 0.6B or 1.7B](/models/whisper-qwen-asr) | Partial and final transcripts in 30 languages. |
+| Live captions | [Qwen3-ASR 0.6B or 1.7B](/models/whisper-qwen-asr) | Partial and final transcripts in 30 languages. `qwen3_asr` loads the 1.7B checkpoint and `qwen3_asr_realtime` the 0.6B one. |
 | Translation to or from English | [Canary](/models/fastconformer-asr) | Translation between English and the supported European languages. Canary-Qwen is English-only. |
 | European languages or locale prompts | [Parakeet or Nemotron ASR](/models/fastconformer-asr) | Parakeet detects the language. Nemotron accepts a locale or `auto`. |
 | Broad language coverage | [Omnilingual CTC](/models/omnilingual-asr) | Transcription across more than 1,600 languages without a language label. |
@@ -54,21 +54,21 @@ Start `mstar serve qwen3_asr_realtime` after stopping your file-transcription se
 
 An utterance can contain up to 300 seconds. With client turn detection, commit or clear before appending more. To let the server detect turns, install the `vad` extra and select `server_vad`. A [runnable client](https://github.com/mstar-project/mstar/blob/main/benchmark/asr_realtime_bench.py) shows concurrent audio upload and event handling.
 
-## Tune window size and concurrency {#tuning}
+## Tune window size and step threads {#tuning}
 
 The upload route normally windows Qwen3-ASR at 30 seconds. Omnilingual consumes up to 20 seconds whole and splits longer uploads into windows up to 16 seconds. Other models use their clip limit. Set `window_seconds` on an upload to choose a window from 5 seconds up to the model limit. Large windows on Qwen3-ASR increase per-request KV usage.
 
-The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. Use the file benchmark below to compare changes on your host.
+The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`, which runs each step's host work on the worker's main thread. These models gain little from splitting that work across threads, and on a host that leaves the CPU clock to its governor one thread was faster. Use the benchmark below to check on your host.
 
 ## Check accuracy and latency {#benchmarks-and-parity}
 
-From a source checkout, install the `asr` and `eval` extras, prepare the LibriSpeech test set and run against a live Whisper server:
+From a source checkout, install the `asr` and `eval` extras, build a LibriSpeech test set and run the `asr` suite against a live Whisper server:
 
 ```bash
 uv pip install --torch-backend=auto -e ".[asr,eval]"
-python -m benchmark.asr_data --out data/asr
-python -m benchmark.asr_bench --url http://localhost:8000 --model whisper_large_v3_turbo \
-  --system "M*" --concurrency 1 8 32 --long-form --output-json results.json
+python -m benchmark.eval data librispeech --out ~/eval-data/ls_clean --n 200
+python -m benchmark.eval run asr --url http://localhost:8000 --model-name whisper_large_v3_turbo \
+  --data ~/eval-data/ls_clean/manifest.jsonl --concurrency 1,8,32 --out results/whisper
 ```
 
-Compare word error rate, throughput (RTFx), and p50/p95 latency. For live captions, run `benchmark.asr_realtime_bench` against Qwen3-ASR to measure partial-result latency.
+Compare word error rate, throughput (RTFx), and p50 and p90 latency. [Evaluation](/evaluation) covers the results files and reports. To time one long file as well, run `benchmark.asr_bench` with `--long-form` on the set `benchmark.asr_data` builds. For live captions, run `benchmark.asr_realtime_bench` against Qwen3-ASR to measure partial-result latency.

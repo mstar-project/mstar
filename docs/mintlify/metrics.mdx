@@ -3,7 +3,17 @@ title: "Monitor a deployment"
 description: "Enable Prometheus metrics, find the source of latency and read the complete metric-family reference."
 ---
 
-Enable metrics to see whether a slowdown begins before admission, inside the workers or during delivery. The endpoint exposes Prometheus text at `/metrics`, including on a server that requires a bearer key for inference.
+Enable metrics to see whether a slowdown begins before admission, inside the workers or during delivery. The endpoint serves Prometheus text at `/metrics`. The metrics follow a request through these parts of the server:
+
+- The HTTP frontend, `mstar-server`, accepts the request or refuses it.
+- The API server's data worker loads and preprocesses its media.
+- The conductor queues the request until it can be admitted, then dispatches it.
+- Engine workers, one process per rank, run the model's nodes on the GPUs.
+- The API server delivers the results back through the frontend.
+
+<Warning>
+`/metrics` needs no API key, even on a server that requires one for inference. Firewall the port or bind with `--host 127.0.0.1` if request counts and model names should stay private.
+</Warning>
 
 ## Enable metrics {#enable}
 
@@ -49,11 +59,11 @@ scrape_configs:
       - targets: ["localhost:8000"]
 ```
 
-The conductor and workers report once a second, so a scrape interval under a second only repeats values. Keep the scrape timeout above two seconds: `mstar-server` waits that long for the bridge before answering `503`.
+A scrape interval under a second only repeats values, since the conductor and workers report once a second ([Check freshness](#where-the-numbers-come-from)). Keep the scrape timeout above two seconds, because `mstar-server` waits that long for the API server before answering `503`.
 
 ## Example queries {#example-queries}
 
-These aggregate every matching series. Add a `model_name` selector to look at one model. A KV cache that two nodes share shows under each node, so read [Engine workers](/metrics#engine-workers) before summing KV gauges over `component`.
+These aggregate every matching series. Add a `model_name` selector to look at one model. Read [Engine workers](#engine-workers) before summing KV gauges over `component`.
 
 ```text
 # Requests per second by outcome
@@ -76,7 +86,7 @@ mstar_conductor_status_age_seconds > 10
 
 ## Check freshness {#where-the-numbers-come-from}
 
-The API server renders a single registry. Its own values are current at scrape time. The conductor reports every second. Worker updates pass through the conductor and can lag by roughly two seconds in a healthy deployment. If `mstar_conductor_status_age_seconds` rises, those values may be older. A Rust frontend that cannot obtain the registry from its backend can return 503.
+The API server serves every value. Its own values are current at scrape time. The conductor reports every second, and worker values pass through the conductor, so they can lag by about two seconds in a healthy deployment. If `mstar_conductor_status_age_seconds` rises, those values are older.
 
 ## Conventions {#conventions}
 
@@ -88,21 +98,26 @@ The API server renders a single registry. Its own values are current at scrape t
   - `modality`: one of those modality names.
   - `state`: `waiting`, `running`, `draining`.
   - `component`: a graph node name from the config's `node_groups`.
-  - `graph_walk`: a graph walk name of the model.
-  - `resource`: the key of a paged KV cache in the model.
+  - `graph_walk`: the name of one of the model's walks, the paths a request takes through its nodes.
+  - `resource`: the key of a paged KV cache in the model. Other kinds of [resource](/serving#resources) don't carry this label.
   - `src` and `dst`: a graph node name, or `api_server`.
   - `transport`: `SHM`, `TCP`, `RDMA`.
   - `route`: a route path as declared (`/v1/chat/completions`), or `unmatched`.
   - `status`: an HTTP status code the frontend sent (a `4xx`, or `503`).
   - `term`: `prefix`, the one term of the config's `routing_weights` besides `load`.
-- A labeled series appears the first time it is used. For a new set of output modalities, `mstar_requests_total` exports all four outcomes at zero from that request on, and the data worker's two families start together, so a later first error shows in `rate()`. `rate()` and `increase()` miss what was counted before the first scrape that saw a series: if a set's first request fails, its error series starts at 1.
+- A labeled series appears the first time it is used. On the first request for a new set of output modalities, `mstar_requests_total` creates all four outcome series at zero, so a later first error shows in `rate()`. The data worker's preprocess histogram and failure counter start together in the same way, per set of input modalities. `rate()` and `increase()` miss what was counted before the first scrape that saw a series. So if a set's first request fails, its error series starts at 1 and that error doesn't show in `rate()`.
 
 ## Account for warmup and failures {#what-is-counted-from-when}
 
 Request histograms, step counters and transfers begin after warmup. Gauges can reflect resources allocated at worker startup. Read request latency histograms together with success and failure counts, since a successful-request histogram excludes failed calls.
 
-## Requests {#requests}
+## Metric families {#metric-families}
 
+Open a group to see each family's labels, its type and what it counts.
+
+<AccordionGroup>
+<a id="requests"></a>
+<Accordion title="Requests">
 `mstar_requests_total{model_name, output_modalities, outcome}` <br />
 Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort.
 
@@ -114,9 +129,10 @@ Histogram. Successful requests, from submission after body read to the result le
 
 `mstar_time_to_first_output_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from submission to the first result chunk of any modality.
+</Accordion>
 
-## Request stages {#request-stages}
-
+<a id="request-stages"></a>
+<Accordion title="Request stages">
 These successful-request stages use clocks on the same host.
 
 `mstar_request_preprocess_seconds{model_name, output_modalities}` <br />
@@ -130,9 +146,10 @@ Histogram. Successful requests, from conductor dispatch to completion on the con
 
 `mstar_request_delivery_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from conductor completion to the result leaving the API server. Includes postprocessing and pickup of the last result.
+</Accordion>
 
-## Output {#output}
-
+<a id="output"></a>
+<Accordion title="Output">
 `mstar_output_chunks_total{model_name, modality}` <br />
 Counter. Result chunks across outcomes. Error chunks are excluded.
 
@@ -144,9 +161,10 @@ Counter. PCM16 audio duration using each chunk’s sample rate and channel count
 
 `mstar_time_to_first_chunk_seconds{model_name, modality}` <br />
 Histogram. Successful requests, from submission to first chunk for each modality. Select `modality="audio"` for time to first audio.
+</Accordion>
 
-## Preprocessing {#data-worker}
-
+<a id="data-worker"></a>
+<Accordion title="Preprocessing">
 Compare queue depth with active preprocess time to distinguish backlog from slow media decoding.
 
 `mstar_data_worker_preprocess_seconds{model_name, input_modalities}` <br />
@@ -160,16 +178,18 @@ Histogram. Bytes per media file presented to preprocessing, after decoding inlin
 
 `mstar_data_worker_queue_depth{model_name}` <br />
 Gauge. Submitted requests still waiting for the data worker. Excludes requests already being processed.
+</Accordion>
 
-## HTTP refusals {#http-refusals}
-
+<a id="http-refusals"></a>
+<Accordion title="HTTP refusals">
 Exported by the API server, counted by whichever frontend serves the deployment.
 
 `mstar_http_refusals_total{model_name, route, status}` <br />
 Counter. HTTP requests the frontend answered with an error without submitting them to the API server: `401` (missing or wrong API key), `413` (body over `MSTAR_MAX_BODY_MB`), `422` (body that fails validation), `400` (a bad form field or request), `409` (a `request_id` in flight), `404` (unknown route, or a model without the endpoint), `405` (wrong method), and `503` when the Rust frontend's `MSTAR_MAX_CONCURRENT_REQUESTS` cap turns a request away. WebSocket handshakes are not counted. Unless `--python-frontend` is set, the values are the totals `mstar-server` sent with the latest `/metrics` request.
+</Accordion>
 
-## Conductor {#conductor}
-
+<a id="conductor"></a>
+<Accordion title="Conductor">
 `mstar_conductor_requests{model_name, state}` <br />
 Gauge. Requests held by the conductor. `waiting` counts queued requests, `running` counts dispatched requests and `draining` counts finished requests waiting for readers to release outputs. Draining requests still occupy a slot.
 
@@ -181,13 +201,14 @@ Counter. The saving the router predicted on the replica it chose, in requests, b
 
 `mstar_conductor_status_age_seconds{model_name}` <br />
 Gauge. Time since the latest conductor status message, or since enabling metrics if none has arrived. Read this before relying on worker and conductor gauges.
+</Accordion>
 
-## Engine workers {#engine-workers}
-
-Workers report per graph node. Replicas sum across workers. TP, SP and CFG groups report once per instance. A physical cache shared by nodes appears under each node. Inspect individual resources before aggregating. [Admission and preemption](/serving#kv-admission)
+<a id="engine-workers"></a>
+<Accordion title="Engine workers">
+Workers report per graph node, and a node's replicas on different workers add into one series. TP, SP and CFG groups report once per instance. A cache that several nodes share appears under each of them, so look at individual resources before you sum over `component`. Guaranteed requests, preemption and rebuilds are explained under [Limit concurrent requests](/serving#kv-admission).
 
 `mstar_kv_pages_used{model_name, component, resource}` <br />
-Gauge. Pages held by requests or the prefix cache. Query by `component` and `resource`. A shared cache can appear under more than one node.
+Gauge. Pages held by requests or the prefix cache. Query by `component` and `resource`.
 
 `mstar_kv_pages_total{model_name, component, resource}` <br />
 Gauge. Device KV pages available to requests in this cache.
@@ -202,7 +223,7 @@ Gauge. Pages that guaranteed requests reserved and lent to other requests, and t
 Gauge. Bytes of a worker's rebuild host pool that hold kept prompt ids and host copies, which a request dropped from the KV cache is rebuilt from.
 
 `mstar_rebuild_host_bytes_total{model_name, component}` <br />
-Gauge. Bytes of a worker's rebuild host pool (the serving config's rebuild_host_mb).
+Gauge. Bytes of a worker's rebuild host pool (the serving config's `rebuild_host_mb`).
 
 `mstar_step_seconds{model_name, component, graph_walk}` <br />
 Histogram. Worker time per completed step, from handoff to the GPU thread or the previous completion, whichever is later, through postprocess. Overlapped work counts once.
@@ -229,10 +250,10 @@ Counter. Tokens of kept history the rebuild rows prefilled, cache hits included.
 Counter. Pages a rebuild row found in the prefix cache.
 
 `mstar_kv_preempted_again_total{model_name, component}` <br />
-Counter. Requests preempted a second time. Sustained growth suggests pressure on the KV pool.
+Counter. Requests preempted a second time, counted once each, whatever they did in between. Sustained growth suggests pressure on the KV pool.
 
 `mstar_kv_returns_preempted_total{model_name, component}` <br />
-Counter. Requests with a rebuild log that were preempted again before they sampled another token.
+Counter. Preemptions of a request that hadn't sampled a token since its last preemption, so it made no progress in between. Only requests whose token ids M\* keeps for a rebuild count.
 
 `mstar_kv_take_backs_total{model_name, component}` <br />
 Counter. Preemptions to reclaim lent pages. Also included in `mstar_kv_preemptions_total`.
@@ -244,9 +265,10 @@ Counter. Times a guaranteed request waited to reclaim lent pages because no borr
 Gauge. Requests with inputs ready for this node, waiting for room in a batch or for the scheduler to select the node.
 
 For a token-weighted prefix hit rate over five minutes, divide `sum(rate(mstar_prefix_cache_hit_tokens_total[5m]))` by `sum(rate(mstar_prefix_cache_query_tokens_total[5m]))`. Use matching selectors for model and component.
+</Accordion>
 
-## Tensor transport {#tensor-transport}
-
+<a id="tensor-transport"></a>
+<Accordion title="Tensor transport">
 The consumer records each edge read. `src` and `dst` are nodes or `api_server`. A tensor already at its destination requires no transfer. Multiple ranks reading the same edge each count their own read.
 
 `mstar_transfer_bytes_total{model_name, src, dst, transport}` <br />
@@ -257,9 +279,10 @@ Counter. Tensors read over this edge by the consumer.
 
 `mstar_transfer_seconds{model_name, src, dst, transport}` <br />
 Histogram. Consumer-side duration per edge read. The producer’s write or registration is measured separately in request profiles. A GPU consumer may only have enqueued its H2D copy when the timing ends.
+</Accordion>
 
-## Histogram buckets {#metrics-buckets}
-
+<a id="metrics-buckets"></a>
+<Accordion title="Histogram buckets">
 Upper bounds, without `+Inf`:
 
 - **E2E** (`mstar_e2e_request_latency_seconds`, `mstar_request_engine_seconds`): 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 20, 30, 60, 120, 300, 600, 1200 s.
@@ -270,3 +293,5 @@ Upper bounds, without `+Inf`:
 - **Step** (`mstar_step_seconds`): 0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 s.
 - **Batch** (`mstar_batch_size`): 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 rows.
 - **Transfer** (`mstar_transfer_seconds`): 10, 25, 50, 100, 250, 500 µs, then 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms, then 1, 2.5, 5, 10 s.
+</Accordion>
+</AccordionGroup>

@@ -27,7 +27,7 @@ On one H200, BAGEL at `-O1` took 516 seconds from launch to the first successful
 
 For a development restart, use `mstar serve qwen3_5_0.8b -O0`. `-O0` uses the default compiler mode, `-O1` enables coordinate-descent tuning, and `-O2` adds GEMM autotuning. A model can select its own compile mode for specific forwards. Each level has separate cache entries. With `mstar-serve`, set `MSTAR_COMPILE_LEVEL` instead. The [CLI reference](/reference/cli#serve) has the flag.
 
-### Warm the request shapes clients will use {#warmup-requests}
+## Warm the request shapes clients will use {#warmup-requests}
 
 List representative requests under `warmup_requests` in the YAML. A request can set `text`, `files` (local or `hf://` paths), `output_modalities`, `model_kwargs` and `repeat`. A failed warmup logs an error and is skipped. Read the log and send one request for your actual workload before timing it.
 
@@ -67,7 +67,7 @@ Use a separate compile cache for each GPU model and software stack. After a driv
 | `mstar-server binary not found` or stale Rust extension | Check the active environment. A supported Linux wheel includes the binary and extension. In a checkout, build both from its current source. [Rust installation](/installation#rust) |
 | Worker exits during setup | Read the preceding worker error. Check available GPU memory and `--gpus` against the configuration. |
 | Snapshot or model file missing | Use the server’s `HF_HOME` and checkpoint access to complete the download before going offline. |
-| HTTP bind failure or deployment lock held | Give each server a free port and its own socket prefix. A bind error can occur after the workers have loaded. |
+| HTTP bind failure or deployment lock held | Give each server its own port. M\* derives the socket directory from the port unless `--socket-path-prefix` sets one. A bind error can occur after the workers have loaded. |
 | Startup goes quiet during compilation | First runs may spend minutes in compiler and kernel builds. Look for a fatal worker error or process exit before restarting. |
 
 ## Interpret compiler warnings {#harmless-log-lines}

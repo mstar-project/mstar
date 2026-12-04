@@ -26,9 +26,14 @@ for event in client.stream(text="Tell me a story"):
 
 - Keyword arguments other than the named ones are sent as the model's `model_kwargs` (`voice="tara"`, `temperature=0.7`, `max_output_tokens=256`). `None` values are dropped.
 - `tts(text, *, voice=None, reference_audio=None, **kw)` clones a voice from `reference_audio` (a path, bytes or a `(filename, bytes)` tuple) on models that take a reference clip. `examples/sdk_tts_qwen3.py` shows it for `qwen3_tts_base`.
+- `transcribe()` sends one generation request. With Whisper it hears only the first 30 s, so use [`/v1/audio/transcriptions`](#transcription) for longer recordings.
 - `api_key="..."`, or `MSTAR_API_KEY` in the client's environment, sends the server's key as a bearer token ([API key](/serving#api-key)).
 - `session=` takes your own `requests.Session`. `enable_nvtx=True` adds NVTX ranges around the client's reads and decodes for a CUDA profile (it imports torch).
-- A non-streaming call returns a `GenerateResult` with `.request_id`, `.text`, `.images`, `.audio` and `.raw`. Video (mp4) and action (float32) outputs land only in `.raw`, a list of `{"modality", "bytes", "metadata"}` entries. Request them with `stream=False`: streamed, they arrive as `TextChunk`s decoded with `errors="replace"`, which corrupts the bytes.
+- A non-streaming call returns a `GenerateResult` with `.request_id`, `.text`, `.images`, `.audio` and `.raw`. Video (mp4) and action (float32) outputs land only in `.raw`, a list of `{"modality", "bytes", "metadata"}` entries.
+
+<Warning>
+Request video and action outputs with `stream=False`. Streamed through the SDK, they arrive as `TextChunk`s decoded with `errors="replace"`, which corrupts the bytes.
+</Warning>
 
 The [Python SDK reference](/api) lists every method, argument and result type.
 
@@ -112,10 +117,10 @@ For Whisper, set `task=translate` for English output. For Canary, set `language`
 
 #### Conversation {#realtime-conversation}
 
-With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](/models/nemotron-voicechat)) holds a conversation in OpenAI's GA events.
+With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](/models/nemotron-voicechat)) holds a conversation using the event names of OpenAI's Realtime API (the GA version, not the beta).
 
 <Accordion title="Events, audio formats and limits">
-- The call is one engine request, opened by the first append (`input_audio_buffer.append`, or `conversation.item.create` with `input_audio` parts), with the session's `instructions` as its prompt. Instructions, formats and voice are fixed from then on.
+- The whole call is one request to the model, opened by the first append (`input_audio_buffer.append`, or `conversation.item.create` with `input_audio` parts), with the session's `instructions` as its prompt. Instructions, formats and voice are fixed from then on.
 - `audio.input.format` and `audio.output.format` are `{"type": "audio/pcm", "rate": N}` (24 kHz when left out, and also 8, 11.025, 16, 22.05, 32, 44.1 and 48 kHz), `{"type": "audio/pcmu"}` or `{"type": "audio/pcma"}`. One append holds at most 300 s.
 - The model decides when to speak. `turn_detection` accepts `server_vad` and `semantic_vad` but ignores their settings. A null `turn_detection`, or `create_response` or `interrupt_response` set to false, is refused.
 - When the client's audio falls behind real time (a muted mic), the server appends silence for it, at most 30 s per pause, counted against the call's length.
@@ -128,9 +133,13 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 
 `?intent=transcription` streams speech-to-text with partial results on `qwen3_asr` and `qwen3_asr_realtime`, in OpenAI's transcription-session events.
 
+<Warning>
+M\* reads `input_audio_format: "pcm16"` as 16 kHz, while OpenAI reads it as 24 kHz. A client that sends 24 kHz audio must declare `{"type": "audio/pcm", "rate": 24000}`.
+</Warning>
+
 <Accordion title="Events, audio formats and turn detection">
 - The client sends `transcription_session.update`, `input_audio_buffer.append` (base64 audio), `input_audio_buffer.commit` (end of utterance) and `input_audio_buffer.clear`. The server sends `conversation.item.input_audio_transcription.delta` (append-only text), `mstar.transcription.partial` (the whole current hypothesis, unstable tail included) and `conversation.item.input_audio_transcription.completed`.
-- `input_audio_format` is `"pcm16"` (PCM16 at 16 kHz, the default. OpenAI reads it as 24 kHz, so a 24 kHz client declares `{"type": "audio/pcm", "rate": 24000}`), `"g711_ulaw"`, `"g711_alaw"`, or a GA format object at the rates above.
+- `input_audio_format` is `"pcm16"` (PCM16 at 16 kHz, the default), `"g711_ulaw"`, `"g711_alaw"`, or a GA format object at the rates above.
 - Every `chunk_seconds` (default 2, at least 0.5) of new audio, the session transcribes everything heard so far, continuing from the previous hypothesis minus its last `unfixed_tokens`. Set `chunk_seconds`, `unfixed_chunks` and `unfixed_tokens` under `session.mstar`.
 - An item holds at most 300 s of audio, so commit before then.
 - `turn_detection` null (the default) leaves the commit to the client. `{"type": "server_vad"}` lets the server end turns with Silero VAD (`threshold` 0.5, `prefix_padding_ms` 300, `silence_duration_ms` 500). `{"type": "semantic_vad", "eagerness": "auto"}` asks Pipecat's Smart Turn v3 at each pause (`low`, `medium`, `high` or `auto`). Both send `input_audio_buffer.speech_started`, `speech_stopped` and `committed`.

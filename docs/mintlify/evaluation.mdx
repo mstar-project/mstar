@@ -14,7 +14,7 @@ uv pip install --torch-backend=auto -e ".[eval]"
 
 ## Measure a Kokoro deployment {#quick-start}
 
-This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](/models/kokoro#serve)), since the `eval` extra doesn't include them. The default round-trip WER judge loads `openai/whisper-large-v3` and runs after the timed requests.
+This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](/models/kokoro#serve)), since the `eval` extra doesn't include them. After the timed requests, the default judge transcribes the generated speech with `openai/whisper-large-v3` and scores its word error rate (WER) against the input text.
 
 From the repository root:
 
@@ -79,12 +79,14 @@ Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte a
 
 <a id="asr"></a>
 <Accordion title="asr: transcription">
-`/v1/audio/transcriptions`. Corpus WER (CER for character languages) against the manifest, latency percentiles, RTFx (audio seconds per wall second), and with `--stream` the time to the first transcript delta. A failed request scores as an empty transcript, so errors never lower the WER.
+`/v1/audio/transcriptions`. Corpus WER (CER for character languages) against the manifest, latency percentiles, RTFx (audio seconds per wall second), and with `--stream` the time to the first transcript delta. A failed request counts as an empty transcript, so failures raise the WER instead of dropping out of it.
 </Accordion>
 
 <a id="duplex"></a>
 <Accordion title="duplex: full-duplex turn-taking">
 Streamed `/generate` for frame-synchronous speech-to-speech models (`nemotron_duplex`). The output is time-aligned with the input, so latencies are measured in interaction time from a replay: response latency after the user stops, whether the agent took the turn, and on barge-in clips the stop latency and whether it yielded, plus wall time per frame and whether each session kept up with real time. `data duplex-synth` builds turn-taking and barge-in clips from a 16 kHz ASR manifest.
+
+Use `duplex` for a timing check on clips you build yourself, with no LLM judge. Use `fdb` to score the model on Full-Duplex-Bench's data, with LLM judges labeling its behavior.
 </Accordion>
 
 <a id="e2e"></a>
