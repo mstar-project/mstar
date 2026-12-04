@@ -1,46 +1,152 @@
 {
   "$schema": "https://mintlify.com/docs.json",
   "theme": "mint",
-  "name": "M*",
-  "description": "A disaggregated, any-to-any multimodal inference engine.",
+  "name": "M-star",
+  "description": "Serve a multimodal model, connect a client, and build a deployment.",
   "colors": {
-    "primary": "#7B61FF",
-    "light": "#A78BFA",
-    "dark": "#7B61FF"
+    "primary": "#12284C",
+    "light": "#A9BCE0",
+    "dark": "#12284C"
   },
   "logo": {
     "light": "/images/mstar-logo.svg",
-    "dark": "/images/mstar-logo.svg"
+    "dark": "/images/mstar-logo-dark.svg"
   },
-  "favicon": "/images/mstar-logo.svg",
+  "favicon": "/images/favicon.svg",
+  "banner": {
+    "content": "These docs describe `main`. The latest release is [0.3.0](https://github.com/mstar-project/mstar/releases/tag/v0.3.0).",
+    "dismissible": false
+  },
   "navigation": {
     "groups": [
       {
         "group": "Get started",
-        "pages": ["index", "installation", "quickstart", "reference"]
+        "pages": [
+          "index",
+          "quickstart",
+          "installation",
+          "hardware",
+          "models"
+        ]
       },
       {
-        "group": "User guide",
-        "pages": ["serving", "metrics", "clients", "evaluation"]
+        "group": "Run a deployment",
+        "pages": [
+          "clients",
+          "asr",
+          "models/lora",
+          "serving",
+          "metrics",
+          "cold-start",
+          {
+            "group": "Evaluation",
+            "pages": [
+              "evaluation",
+              "evaluation/compare",
+              "evaluation/full-duplex"
+            ]
+          },
+          "upgrading"
+        ]
+      },
+      {
+        "group": "Recipes",
+        "pages": [
+          {
+            "group": "Text and multimodal chat",
+            "pages": [
+              "models/qwen",
+              "models/glm",
+              "models/command-a-plus",
+              "models/muse-glimmer",
+              "models/ripple",
+              "models/phi4mm",
+              "models/qwen3-omni",
+              "models/minicpm-o",
+              "models/bagel"
+            ]
+          },
+          {
+            "group": "Speech generation and conversation",
+            "pages": [
+              "models/kokoro",
+              "models/orpheus",
+              "models/chatterbox",
+              "models/cosyvoice3",
+              "models/qwen3-tts",
+              "models/fish-s2-pro",
+              "models/voxcpm2",
+              "models/omnivoice",
+              "models/nemotron-voicechat"
+            ]
+          },
+          {
+            "group": "Speech recognition",
+            "pages": [
+              "models/whisper-qwen-asr",
+              "models/fastconformer-asr",
+              "models/omnilingual-asr",
+              "models/higgs-audio"
+            ]
+          },
+          {
+            "group": "Images, video and world models",
+            "pages": [
+              "models/flux-z-image",
+              "models/cosmos3",
+              "models/wan22",
+              "models/ltx2-5",
+              "models/minimax-h3",
+              "models/world-models"
+            ]
+          }
+        ]
+      },
+      {
+        "group": "Build a model",
+        "pages": [
+          "adding_models",
+          "architecture",
+          "contributing/graph-and-nodes",
+          "contributing/batching-and-placement",
+          "contributing/state-contract",
+          "contributing/worked-examples",
+          "contributing/legacy-resources"
+        ]
       },
       {
         "group": "Reference",
-        "pages": ["architecture", "models", "asr", "api", "environment_variables"]
-      },
-      {
-        "group": "Contributing",
-        "pages": ["adding_models"]
+        "pages": [
+          "reference",
+          "reference/cli",
+          "reference/config",
+          "reference/http-api",
+          "environment_variables",
+          "api"
+        ]
       }
     ]
   },
   "navbar": {
     "links": [
-      { "label": "GitHub", "href": "https://github.com/mstar-project/mstar" }
+      {
+        "label": "Python API",
+        "href": "https://m-star.org/mstar/api.html"
+      },
+      {
+        "label": "GitHub",
+        "href": "https://github.com/mstar-project/mstar"
+      },
+      {
+        "label": "Discord",
+        "href": "https://discord.gg/9J2NgcHGPq"
+      }
     ]
   },
   "footer": {
     "socials": {
-      "github": "https://github.com/mstar-project/mstar"
+      "github": "https://github.com/mstar-project/mstar",
+      "discord": "https://discord.gg/9J2NgcHGPq"
     }
   }
 }

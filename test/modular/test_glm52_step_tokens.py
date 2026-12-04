@@ -64,7 +64,7 @@ def test_no_ladder_captures_a_prefill_bucket_past_the_window(serving_ladder, cap
     runner = AcceleratorGraphRunner(
         submodule_name="LLM", submodule=sub, resources={}, step_runner=None,
         device=torch.device("cpu"), autocast_dtype=None,
-        joint_comm_group=types.SimpleNamespace(world_size=1), num_slots=1,
+        joint_comm_group=types.SimpleNamespace(world_size=1), num_slots=1, head_shards=1,
         token_ladders=serving_ladder, step_tokens=lambda walk, rows: None)
     got = sorted({spec.bucket.num_tokens for spec in runner._get_slot_specs()
                   if spec.bucket.graph_walk == "prefill" and spec.bucket.bs == 1})

@@ -17,15 +17,15 @@ sys.path.insert(0, ".")
 import pytest
 
 from mstar.engine import state
-from mstar.engine.state.adapters import PagedArrayHandle, ValueHandle, WithinStepHandle
+from mstar.engine.state.adapters import BoundedHandle, PagedArrayHandle, ValueHandle, WithinStepHandle
 from mstar.engine.state.calls import ArrayHandle
 
 # Today's types the surface re-exports, and a NamedTuple, whose fields stay positional.
-_POSITIONAL = {"Reached", "Segment", "SlotLease", "Span"}
+_POSITIONAL = {"LongRoPE", "PagedNHDTarget", "Segment", "SlotLease", "Span"}
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
-    "at_last_token", "causal_conv", "gated_delta_net", "last_sampled", "position", "positions",
-    "rope", "sample",
+    "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "last_sampled", "mamba2",
+    "position", "positions", "rope", "sample", "scatter", "split_range",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
 SNAPSHOT = {
@@ -47,12 +47,16 @@ SNAPSHOT = {
         ["forks", "KEYWORD_ONLY", '()'],
         ["placeholders", "KEYWORD_ONLY", 'frozenset()'],
         ["eager_add", "KEYWORD_ONLY", 'False'],
+        ["fixed_layout", "KEYWORD_ONLY", 'False'],
         ["advance", "KEYWORD_ONLY", 'None'],
         ["position_ids", "KEYWORD_ONLY", 'None'],
+        ["host", "KEYWORD_ONLY", '{}'],
     ],
     "Attend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
+        ["scale", "KEYWORD_ONLY", 'None'],
     ],
+    "Bidirectional": [],
     "Block": [],
     "Causal": [],
     "CausalConv": [
@@ -75,24 +79,48 @@ SNAPSHOT = {
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
         ["head_dim", "KEYWORD_ONLY", None],
+        ["dtype", "KEYWORD_ONLY", 'None'],
     ],
     "Layout": [
         ["spans", "KEYWORD_ONLY", '()'],
         ["growth", "KEYWORD_ONLY", '()'],
         ["scratch", "KEYWORD_ONLY", '0'],
+        ["max_growth", "KEYWORD_ONLY", 'None'],
+    ],
+    "Mamba2": [
+        ["time_step_limit", "KEYWORD_ONLY", '(0.0, inf)'],
+    ],
+    "LongRoPE": [
+        ["short_factor", "POSITIONAL_OR_KEYWORD", None],
+        ["long_factor", "POSITIONAL_OR_KEYWORD", None],
+        ["original_max_position_embeddings", "POSITIONAL_OR_KEYWORD", None],
+        ["max_position_embeddings", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "PagedNHD": [
+        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["devices", "KEYWORD_ONLY", 'None'],
+    ],
+    "PagedNHDTarget": [
+        ["cache", "POSITIONAL_OR_KEYWORD", None],
+        ["page_of_token", "POSITIONAL_OR_KEYWORD", None],
+        ["slot_of_token", "POSITIONAL_OR_KEYWORD", None],
+        ["count", "POSITIONAL_OR_KEYWORD", None],
     ],
     "Positions": [
         ["rope", "KEYWORD_ONLY", 'None'],
     ],
     "Reached": [
         ["fields", "POSITIONAL_OR_KEYWORD", None],
-        ["row_offsets", "POSITIONAL_OR_KEYWORD", None],
+        ["row_offsets", "KEYWORD_ONLY", None],
     ],
     "Read": [
         ["mask", "KEYWORD_ONLY", None],
         ["op", "KEYWORD_ONLY", 'None'],
         ["layers", "KEYWORD_ONLY", 'None'],
         ["walks", "KEYWORD_ONLY", 'None'],
+        ["queries", "KEYWORD_ONLY", 'None'],
+        ["packed", "KEYWORD_ONLY", 'True'],
+        ["segmented", "KEYWORD_ONLY", 'False'],
     ],
     "Rope": [
         ["theta", "KEYWORD_ONLY", '10000.0'],
@@ -104,6 +132,7 @@ SNAPSHOT = {
         ["old_context_len", "KEYWORD_ONLY", 'None'],
         ["dtype", "KEYWORD_ONLY", 'None'],
         ["table_dtype", "KEYWORD_ONLY", 'None'],
+        ["longrope", "KEYWORD_ONLY", 'None'],
     ],
     "SampleSettings": [
         ["temperature", "KEYWORD_ONLY", '0.6'],
@@ -140,6 +169,13 @@ SNAPSHOT = {
         ["label", "POSITIONAL_OR_KEYWORD", None],
         ["span", "POSITIONAL_OR_KEYWORD", None],
     ],
+    "SeqShard": [
+        ["name", "POSITIONAL_OR_KEYWORD", None],
+        ["nodes", "KEYWORD_ONLY", None],
+        ["labels", "KEYWORD_ONLY", "frozenset({'main'})"],
+        ["walks", "KEYWORD_ONLY", 'None'],
+        ["exchange", "KEYWORD_ONLY", "'auto'"],
+    ],
     "SlotLease": [
         ["slot", "POSITIONAL_OR_KEYWORD", None],
         ["bucket", "POSITIONAL_OR_KEYWORD", None],
@@ -169,9 +205,17 @@ SNAPSHOT = {
     "Window": [
         ["size", "POSITIONAL_OR_KEYWORD", None],
     ],
+    "add_read": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["layer", "POSITIONAL_OR_KEYWORD", None],
+        ["q", "POSITIONAL_OR_KEYWORD", 'None'],
+        ["keep", "KEYWORD_ONLY", 'None'],
+        ["keywords", "VAR_KEYWORD", None],
+    ],
     "at_last_token": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
         ["x", "POSITIONAL_OR_KEYWORD", None],
+        ["label", "KEYWORD_ONLY", 'None'],
     ],
     "causal_conv": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
@@ -191,8 +235,30 @@ SNAPSHOT = {
         ["a_log", "POSITIONAL_OR_KEYWORD", None],
         ["dt_bias", "POSITIONAL_OR_KEYWORD", None],
     ],
+    "gather": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["xs", "VAR_POSITIONAL", None],
+        ["dim", "KEYWORD_ONLY", "None"],
+    ],
+    "host": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["request", "POSITIONAL_OR_KEYWORD", None],
+        ["label", "POSITIONAL_OR_KEYWORD", None],
+        ["layer", "POSITIONAL_OR_KEYWORD", None],
+    ],
     "last_sampled": [
         ["s", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "mamba2": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["layer", "POSITIONAL_OR_KEYWORD", None],
+        ["x", "POSITIONAL_OR_KEYWORD", None],
+        ["dt", "POSITIONAL_OR_KEYWORD", None],
+        ["b", "POSITIONAL_OR_KEYWORD", None],
+        ["c", "POSITIONAL_OR_KEYWORD", None],
+        ["a_log", "POSITIONAL_OR_KEYWORD", None],
+        ["d", "POSITIONAL_OR_KEYWORD", None],
+        ["dt_bias", "POSITIONAL_OR_KEYWORD", None],
     ],
     "position": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
@@ -207,9 +273,25 @@ SNAPSHOT = {
         ["q", "POSITIONAL_OR_KEYWORD", None],
         ["k", "POSITIONAL_OR_KEYWORD", None],
     ],
+    "state_op": [
+        ["adds", "KEYWORD_ONLY", "()"],
+        ["writes", "KEYWORD_ONLY", "()"],
+        ["reads", "KEYWORD_ONLY", "()"],
+        ["mutates", "KEYWORD_ONLY", "()"],
+        ["formats", "KEYWORD_ONLY", None],
+        ["reference", "KEYWORD_ONLY", None],
+    ],
     "sample": [
         ["s", "POSITIONAL_OR_KEYWORD", None],
         ["logits", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "scatter": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["xs", "VAR_POSITIONAL", None],
+        ["dim", "KEYWORD_ONLY", "None"],
+    ],
+    "split_range": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
     ],
 }
 
@@ -261,13 +343,20 @@ def test_the_surface_equals_the_snapshot():
     assert _surface() == SNAPSHOT, "an addition updates SNAPSHOT, and a change in meaning comes as a new name"
 
 
-@pytest.mark.parametrize("handle", [ArrayHandle, PagedArrayHandle, ValueHandle, WithinStepHandle])
+@pytest.mark.parametrize("handle", [ArrayHandle, PagedArrayHandle, ValueHandle, WithinStepHandle, BoundedHandle])
 def test_a_handles_calls_equal_the_snapshot(handle):
     surface = {
         name: [[p.name, p.kind.name, _default(p)] for p in inspect.signature(getattr(handle, name)).parameters.values()]
         for name in HANDLE_SNAPSHOT
     }
     assert surface == HANDLE_SNAPSHOT, "`add`, `read` and `write` are the surface a layer calls"
+
+
+def test_set_start_equals_the_snapshot():
+    surface = [[p.name, p.kind.name, _default(p)] for p in inspect.signature(ArrayHandle.set_start).parameters.values()]
+    assert surface == [
+        ["self", "POSITIONAL_OR_KEYWORD", None], ["start", "POSITIONAL_OR_KEYWORD", None],
+    ], "`set_start` is the call a submodule makes at bind for a Value's start state"
 
 
 def test_every_field_after_the_first_is_keyword_only():

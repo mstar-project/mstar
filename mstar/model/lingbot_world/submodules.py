@@ -27,9 +27,9 @@ the engine counts them, and at small output sizes the pool admits many
 rollouts, so the model refuses a config that runs more than one at a time
 (``LingBotWorldModel.validate_config_yaml``).
 
-Numerics are the model's, not the engine's: ``LingBotWorldModel.get_autocast_dtype``
-returns None, the DiT enters the reference's bf16 autocast itself, and the VAE
-encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
+Numerics are the model's, not the engine's: ``LingBotWorldModel.get_node_precision``
+runs no node under autocast, the DiT enters the reference's bf16 autocast itself,
+and the VAE encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
 unless ``reference_numerics``.
 """
 
@@ -233,6 +233,7 @@ class LingBotDitSubmodule(NodeSubmodule):
         if encoder_vae is not None and fast:
             wan_vae.encoder_to_channels_last(encoder_vae)
         if vae is not None and fast:
+            # as LingBotWorldModel.vae_decode_dtype, whose fp32_modules keep the choice
             self._decode_dtype = wan_vae_decode_dtype()
             if self._decode_dtype == torch.bfloat16:
                 vae.to(torch.bfloat16)
