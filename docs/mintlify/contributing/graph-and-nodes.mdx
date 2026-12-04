@@ -9,7 +9,7 @@ Before loading weights, trace one example from input to output on paper. At each
 
 ## Build the walks {#graph-walks}
 
-`get_graph_walk_graphs()` returns a mapping from walk names to graph sections. Use `GraphNode` for one submodule, `Sequential` or `Parallel` to compose nodes, and `Loop` for repeated work. If the same node name appears in several walks, those walks use the same submodule and its state.
+`get_graph_walk_graphs()` returns a mapping from [walk](/adding_models#overview) names to graph sections. Use `GraphNode` for one submodule, `Sequential` or `Parallel` to compose nodes, and `Loop` for repeated work. If the same node name appears in several walks, those walks use the same submodule and its state.
 
 In [Orpheus](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py), the LLM’s decode node has two outputs on each iteration. One edge routes the sampled token to the LLM as the next input. A streaming edge sends the token to the SNAC audio decoder. The decoder’s output targets `EMIT_TO_CLIENT` with `output_modality="audio"`. An ordinary `GraphEdge` describes a possible output. A forward may produce a subset, as BAGEL does when a prefill updates its cache without sampling text. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py)
 

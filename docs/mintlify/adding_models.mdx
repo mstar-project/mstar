@@ -11,7 +11,7 @@ Start with one prompt, one output and a single GPU. For Orpheus, a speech model,
 
 ## Overview {#overview}
 
-A model is a graph of nodes, such as an encoder, an LLM and a decoder. A request follows a series of walks through that graph, and each node on a walk runs a forward pass. Walks are grouped into partitions. Each partition has its own walk plan, moves forward on its own and streams its outputs to the others, which is how a speech model plays audio while its LLM is still generating. See [How a request runs](/architecture).
+A model is a graph of nodes, such as an encoder, an LLM and a decoder. A walk is a named path through some of those nodes, such as prefill or decode. A request runs a series of walks, and each node on a walk runs a forward pass. Walks are grouped into partitions. Each partition has its own walk plan, moves forward on its own and streams its outputs to the others, which is how a speech model plays audio while its LLM is still generating. See [How a request runs](/architecture).
 
 ### Before you start {#before-you-start}
 

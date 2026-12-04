@@ -18,7 +18,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `validate_config_yaml(config: dict, config_path: str) → None`. Check a proposed deployment at load time. Return normally on success or raise ValueError with the incompatible setting.
 
-- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Validate the placement, then split each walk by its applicable `node_groups`. A worker can participate in several returned graphs.
+- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Validate the placement, then split each [walk](/adding_models#overview) by its applicable `node_groups`. A worker can participate in several returned graphs.
 
 - `get_sharding_config(config_path: str) → ShardingConfig`. Merge the deployment’s groups and shard dimensions with the model defaults. Return the resulting ShardingConfig.
 
