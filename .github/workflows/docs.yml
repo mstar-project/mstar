@@ -42,8 +42,8 @@ jobs:
 
       - name: Build redirects
         env:
-          # the published Mintlify site; a MINTLIFY_URL repository variable (a custom domain) overrides it
-          MINTLIFY_URL: ${{ vars.MINTLIFY_URL || 'https://m-star-labs.mintlify.site' }}
+          # unset: https://docs.m-star.org; a MINTLIFY_URL repository variable overrides it
+          MINTLIFY_URL: ${{ vars.MINTLIFY_URL }}
         run: python scripts/docs/redirect_site.py redirect-site
 
       - name: Publish to gh-pages

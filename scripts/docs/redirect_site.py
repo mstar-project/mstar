@@ -10,6 +10,8 @@ from urllib.parse import urlsplit
 
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 REPO = "https://github.com/mstar-project/mstar"
+# The published Mintlify site; the MINTLIFY_URL environment variable overrides it.
+SITE = "https://docs.m-star.org"
 # Source revision rendered by the gh-pages snapshot in old_site_paths.txt.
 SOURCE_REV = "a3cf9cf4048500ea85dcf6a731ec411d85089ebf"
 
@@ -51,19 +53,17 @@ def redirect_page(page, base, aliases):
     if page.startswith("design/"):
         return redirect_html(f"{REPO}/blob/main/docs/{page}.md", aliases)
     if page in {"index", "404", "search"}:
-        home = f"{base}/" if base else f"{REPO}/tree/main/docs/mintlify"
-        return redirect_html(home, aliases if page == "index" else None)
+        return redirect_html(f"{base}/", aliases if page == "index" else None)
     if page in {"api", "genindex", "py-modindex"} or page.startswith("_autosummary/"):
-        return redirect_html(f"{base}/api" if base else f"{REPO}/blob/main/docs/mintlify/api.mdx")
-    return redirect_html(f"{base}/{page}" if base else f"{REPO}/blob/main/docs/mintlify/{page}.mdx", aliases)
+        return redirect_html(f"{base}/api")
+    return redirect_html(f"{base}/{page}", aliases)
 
 
 def build(output, base):
     base = base.rstrip("/")
-    if base:
-        url = urlsplit(base)
-        if url.scheme not in {"http", "https"} or not url.netloc or url.query or url.fragment:
-            raise ValueError("MINTLIFY_URL must be an absolute HTTP(S) site URL")
+    url = urlsplit(base)
+    if url.scheme not in {"http", "https"} or not url.netloc or url.query or url.fragment:
+        raise ValueError("MINTLIFY_URL must be an absolute HTTP(S) site URL")
     aliases = tomllib.loads((DOCS / "redirect_fragments.toml").read_text())
     paths = (DOCS / "old_site_paths.txt").read_text().splitlines()
     for path in [*paths, "404.html"]:
@@ -77,4 +77,4 @@ def build(output, base):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("output", type=Path, help="directory to publish")
-    build(parser.parse_args().output, os.environ.get("MINTLIFY_URL", ""))
+    build(parser.parse_args().output, os.environ.get("MINTLIFY_URL") or SITE)

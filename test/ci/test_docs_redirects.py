@@ -1,4 +1,4 @@
-"""Published documentation URLs and guide links must also work before the Mintlify site goes live."""
+"""The old documentation URLs redirect to the Mintlify site, and its guide links resolve."""
 
 import hashlib
 import json
@@ -16,15 +16,21 @@ from urllib.parse import urlsplit
 DOCS = Path(__file__).resolve().parents[2] / "docs"
 SITE = DOCS / "mintlify"
 BLOB = "https://github.com/mstar-project/mstar/blob/main/docs"
+LIVE = "https://docs.m-star.org"
 GUIDE_LINK = re.compile(r'(?:\]\(|href=")([^\s)"]+)')
 
 
 def mdx_anchors(path):
     source = path.read_text()
-    github = set(re.findall(r'<a\b[^>]*\bname="([\w-]+)"', source))
-    mint = set(re.findall(r'^#+ .+ \{#([\w-]+)\}$', source, re.M))
-    mint.update(re.findall(r'<\w+\b[^>]*\bid="([\w-]+)"', source))
-    return github & mint
+    anchors = set(re.findall(r'^#+ .+ \{#([\w-]+)\}$', source, re.M))
+    anchors.update(re.findall(r'<\w+\b[^>]*\bid="([\w-]+)"', source))
+    return anchors
+
+
+def guide_file(path):
+    """The file a site path (``/models/glm``, ``/images/logo.svg``) is served from."""
+    target = SITE / (path.strip("/") or "index")
+    return target if target.suffix and target.is_file() else Path(f"{target}.mdx")
 
 
 class RedirectPage(HTMLParser):
@@ -54,14 +60,14 @@ class RedirectTests(unittest.TestCase):
         cls.paths = (DOCS / "old_site_paths.txt").read_text().splitlines()
         tmp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.sites = {}
-        for folder, base in (("fallback", ""), ("mint", "https://docs.example.org/mstar/")):
+        for folder, base in (("default", ""), ("override", "https://docs.example.org/mstar/")):
             out = tmp / folder
             env = os.environ.copy()
             env.pop("MINTLIFY_URL", None)
             if base:
                 env["MINTLIFY_URL"] = base
             subprocess.run([sys.executable, DOCS.parent / "scripts/docs/redirect_site.py", out], env=env, check=True)
-            cls.sites[base] = out
+            cls.sites[base or LIVE + "/"] = out
 
     def test_published_inventory(self):
         # Digest of the 503 content paths in gh-pages at 04f999e26b1b. This
@@ -78,8 +84,8 @@ class RedirectTests(unittest.TestCase):
             files = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
             self.assertSetEqual(files, {*self.paths, "404.html", ".nojekyll"})
             self.assertEqual((out / ".nojekyll").read_bytes(), b"")
-            home = base or f"{repo}/tree/main/docs/mintlify"
-            sdk = f"{base}api" if base else f"{BLOB}/mintlify/api.mdx"
+            home = base
+            sdk = f"{base}api"
             for path in sorted(files - {".nojekyll"}):
                 with self.subTest(path=path, base=base):
                     page = RedirectPage(out / path)
@@ -99,7 +105,7 @@ class RedirectTests(unittest.TestCase):
                         target = f"{BLOB}/{stem}.md"
                     else:
                         self.assertTrue((SITE / f"{stem}.mdx").is_file())
-                        target = f"{base}{stem}" if base else f"{BLOB}/mintlify/{stem}.mdx"
+                        target = f"{base}{stem}"
                     self.assertEqual(page.canonical, target)
                     self.assertEqual(page.refresh, f"0; url={target}")
                     self.assertEqual(page.link, target)
@@ -143,7 +149,7 @@ class RedirectTests(unittest.TestCase):
         """
         subprocess.run(["node", "-e", js], input=json.dumps(cases), text=True, check=True)
 
-    def test_links_on_github(self):
+    def test_guide_links(self):
         pages = {path.resolve(): mdx_anchors(path) for path in SITE.rglob("*.mdx")}
         for source in pages:
             for href in GUIDE_LINK.findall(source.read_text()):
@@ -151,20 +157,22 @@ class RedirectTests(unittest.TestCase):
                 if link.scheme or link.netloc:
                     continue
                 with self.subTest(page=source.relative_to(SITE), href=href):
-                    if link.path.endswith(".mdx"):
-                        # Mint strips the MDX suffix when resolving ./ and ../.
-                        self.assertTrue(link.path.startswith(("./", "../")))
-                    target = (source.parent / link.path).resolve() if link.path else source
-                    self.assertFalse(link.path.startswith("/"))
+                    # Mintlify serves pages at site paths: /page, not a relative ./page.mdx
+                    self.assertTrue(not link.path or link.path.startswith("/"), href)
+                    target = guide_file(link.path).resolve() if link.path else source
                     self.assertTrue(target.is_file(), href)
                     if target in pages and link.fragment:
                         self.assertIn(link.fragment, pages[target])
 
-    def test_pypi_readme_links(self):
+    def test_readme_links(self):
+        # README.md is also the PyPI description, so its guide links name the live site.
         for href in GUIDE_LINK.findall((DOCS.parent / "README.md").read_text()):
-            if "docs/mintlify/" in href:
-                self.assertTrue(href.startswith(BLOB + "/mintlify/"), href)
-                path, _, fragment = href.removeprefix(BLOB + "/mintlify/").partition("#")
-                self.assertTrue((SITE / path).is_file(), href)
-                if fragment:
-                    self.assertIn(fragment, mdx_anchors(SITE / path))
+            with self.subTest(href=href):
+                self.assertNotIn("docs/mintlify/", href)
+                link = urlsplit(href)
+                if f"{link.scheme}://{link.netloc}" != LIVE:
+                    continue
+                target = guide_file(link.path)
+                self.assertTrue(target.is_file(), href)
+                if link.fragment:
+                    self.assertIn(link.fragment, mdx_anchors(target))
