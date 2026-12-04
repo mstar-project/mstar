@@ -572,7 +572,10 @@ def _sp_decode(rank: int, world: int, store: str, out: str) -> None:
         vae.decoder.forward = lambda *args, **kwargs: calls.append(1) or decode(*args, **kwargs)
         with torch.no_grad():
             split = H3VideoDecoderSubmodule(vae, config)
-            _plan(split, _sp_resources(_model(), [VAE_SHARD], group), ["r0", "r1"], layout)
+            model = _model()
+            res = _sp_resources(model, [VAE_SHARD], group)
+            split.bind_node_state(node_handles(model, "vae_decoder", res))
+            _plan(split, res, ["r0", "r1"], layout).begin_calls()
             frames = split.run_batch(rows, layout)["video_output"]
             torch.save(len(calls), f"{out}.{rank}.calls")
             if rank == 0:  # at the same thread count: CPU reductions round by it
@@ -595,7 +598,8 @@ def test_sequence_parallel_decode_gives_every_rank_the_one_nodes_frames(tmp_path
     for rank in range(world):
         assert torch.equal(torch.load(f"{out}.{rank}"), want)
     calls = [torch.load(f"{out}.{rank}.calls") for rank in range(world)]
-    assert calls[-1] == (0 if world > 3 else 1) and all(calls[:3]), calls  # one tile per clip
+    # one tile per clip: each rank decodes its own share of the 3 clips and no other
+    assert calls == {2: [2, 1], 4: [1, 1, 1, 0]}[world], calls
 
 
 def _sp_cfg():
