@@ -175,6 +175,19 @@ A node may return named sets of compatible walks. The worker can then batch rows
 
 For a one-token decode loop, declare the signal the sampler holds on device. The next iteration consumes the token from that slot.
 
+### Speculative decoding (drafting and verifying) {#speculative-decoding-drafting-and-verifying}
+
+A node whose decode loop samples one token id per position through `SamplerResource` and stops through a `TokenStop` can draft `k` tokens and verify them in one target pass. The deployment's [`model_kwargs.draft` block](/serving#speculative-decoding) turns it on; the engine parses it (`DraftConfig`, unknown keys refused).
+
+- On resources, `Model.verify_nodes()` returns a `VerifyNode` per verifying node: the decode walk, the parsed config, the drafter's `DrafterNeeds` and the node's `TokenStop`. `get_node_resources()` passes the target's specs through `drafter_resources(specs, decl, nodes, config)`, which adds the drafter's resources, holds the verify slack (`DraftConfig.kv_slack`, `2(k + 1)`) past each paged pool's limit, and makes the node's sampler verify.
+- On the state contract, `declare_state` lists a `Draft` with what the model knows: the node, its KV array, its sampler, the verify walk, the input kinds and the target's `num_layers` and `hidden_size`. The drafter, its checkpoint, `k` and the mode stay in the draft block, which the model parses once in `__init__` (`DraftConfig.from_model_kwargs`) and returns from `Model.draft_config()`. `Model.drafter()` builds the drafter it names. The adapter calls `drafter_resources` and declares the `VerifyNode` under the block, and a declared `Draft` without one does nothing.
+- A verify row runs `k + 1` tokens, its last emitted token and `k` drafts. The verify walk declares that span on its KV and position steps and `AttentionStep(verify=True)`. The forward makes one call, `self.draft_verify_step(engine_inputs, input_ids, target)`, and returns `self.verify_output(result)`.
+- The submodule sets `self.drafter` to its `Drafter` in `__init__`. A drafter that reads the target's residual stream declares a `TapSpec` and names it in `DrafterNeeds.tap_key`. One that reads the target declares its shapes in `DrafterNeeds.geometry`; startup checks them against the target's `VerifyNode.target`, and its weight dtype against the node's `NodePrecision.compute_dtype`.
+- Every resource on the node states what it can't do in one `VerifyCapabilities` (a `verify_refusal`, fatal, and an `async_verify_refusal`, which keeps `mode: auto` synchronous). The spec answers from config, and each rank's built resource narrows it; the ranks agree on one mode at load.
+- The engine owns everything across steps: drafting and agreeing on rank 0's drafts, the token cut at stops and the budget, and the take-back of rejected tokens at a later admit. A verifying node never drops a request, and the drafter's checkpoint is part of every prefix-cache root on the node.
+
+[Full contract](https://github.com/mstar-project/mstar/blob/main/docs/adding_models.rst)
+
 ### Piecewise CUDA graphs (capturing an inner loop) {#piecewise-cuda-graphs-capturing-an-inner-loop}
 
 Return one capture config per inner region. With lease_before_step, replay exactly when the region has a lease in engine_inputs.piecewise_leases. The region owns its own declaration, planning and commit. Exclude its resources from the outer declaration when leased. If can_lease refuses a batch, the outer step declares the eager work.
@@ -282,7 +295,11 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 ### Resource declarations and admission {#resource-declarations-and-admission}
 
-- `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
+- `declare_state() → list[Array | Sampler | SeqShard | Draft]`. Return the model’s declared arrays, recurrent values, samplers, sequence shards and drafts. Each declaration names the nodes that share it.
+
+- `verify_nodes() → list[VerifyNode]`. Return the nodes that draft and verify tokens under the deployment’s draft block. Empty, the default, leaves speculative decoding off. A model on the state contract returns `declared_verify_nodes()`.
+
+- `draft_config() → DraftConfig | None`. Return the deployment’s draft block, parsed once in `__init__`. `drafter() → DrafterDecl` builds the drafter it names, and `draft_node_fields(draft) → dict` gives the node’s `token_stop` and `device_loopback`.
 
 - `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it; the state lint refuses it in a ported file.
 

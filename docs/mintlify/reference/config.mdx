@@ -10,7 +10,7 @@ Copy the model’s [shipped YAML](/models#matrix) before changing settings. The 
 | Key | Meaning |
 |---|---|
 | `model` | Registry key of the model ([Supported models](/models)). |
-| `max_seq_len` | Must be present; startup checks only that it is. A KV cache's length limit is that cache's own `max_seq_len` under `resources`. |
+| `max_seq_len` | Must be present. A KV cache's length limit is that cache's own `max_seq_len` under `resources`. On a node that verifies drafts that limit is still the client's (the pool holds the verify slack past it), and startup refuses a verifying pool whose limit is below this value. |
 | `node_groups` | List of placements ([node_groups entries](/reference/config#node-groups)). |
 
 ## node_groups entries {#node-groups}
@@ -60,7 +60,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 |---|---|---|
 | `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. |
 | `unpausable_outputs` | `[audio]` | Output modalities a pause would break. A request that streams one of them reserves its whole KV footprint and is never preempted once it starts. `[]` gives a faster first chunk under KV pressure, at the cost of a pause when such a request is preempted. |
-| `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker for the prompts that dropped requests are rebuilt from. `0` turns dropping off on that node. |
+| `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker for the prompts that dropped requests are rebuilt from. `0` turns dropping off on that node. A node that verifies drafts never drops a request, so it keeps no ids there. |
 | `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each from 0 to 1e6; `load: 0` with `prefix` above 0 is refused. |
 
 For sizing and preemption behavior, see [KV admission](/serving#kv-admission).

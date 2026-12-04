@@ -95,6 +95,15 @@ On Python 3.13 and later, Kokoro accepts phonemes supplied by the caller but lac
 - [Qwen3-TTS](/models/qwen3-tts#serve) requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
 - [LingBot-World](/models/world-models#serve) requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
 - [Waypoint](/models/world-models#waypoint-install) requires a pinned TAEHV decoder and can use FlashAttention-4.
+- [Speculative decoding](/serving#speculative-decoding) in asynchronous mode needs FlashAttention-3's paged kernel on Hopper (SM90). Without it, or on another GPU, a verifying node runs in synchronous mode on FlashInfer. AMD GPUs have no FA3; there `mode: auto` runs synchronously, a path that has never run on AMD hardware. `fa3-fwd` is built without paged KV, so it can't serve verify steps. PyTorch's index hosts `flash_attn_3` for `cu129`, `cu130` and `cu132`. Pick the tag from your torch's CUDA build: a `cu129` wheel next to torch `+cu132` fails with `libcudart.so.12: cannot open shared object file`.
+
+<a id="flash-attn-3-speculative-decoding-sm90"></a>
+
+```bash
+CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu132
+uv pip install --no-deps flash_attn_3==3.0.1 --index-url https://download.pytorch.org/whl/$CU
+python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
+```
 
 On torch 2.10/CUDA 13, install the matching [FlashAttention wheel by direct URL](/models/world-models#lingbot-install). With `--find-links`, the resolver can prefer a CUDA 13 build on CUDA 12. An undefined-symbol import failure usually indicates a PyTorch or CUDA ABI mismatch. The 2.8.3 kernels for Blackwell do not build with nvcc 13. When compiling for Hopper, exclude those targets.
 
