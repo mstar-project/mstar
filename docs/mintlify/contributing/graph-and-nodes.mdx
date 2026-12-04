@@ -33,10 +33,10 @@ For a new multimodal decoder, let the shared scaffold handle prompt intake. `Dec
 | `declare_step` | Describe the ordered row segments, reads, writes, and samples for this step. The engine uses it for admission and planning. |
 | `preprocess` | Arrange the selected batch into model input tensors. Keep their row order consistent with the step’s segments. |
 | `forward` / `forward_batched` | Run tensor computation. Layers access state through handles bound by the engine. |
-| `check_stop` | Inspect the outputs prepared for the host and report which loops finish. |
 | `postprocess` | On the submodule, map forward results back to named outputs. On the `Model`, encode a request’s outgoing data in the format expected by the client. |
+| `check_stop` | Inspect host copies of the step’s outputs and report which loops finish. |
 
-While step N runs, the worker already builds step N+1, assuming each loop continues. This is called speculation. A loop with a known cap ends on its last iteration and never speculates past it. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Speculative step](https://github.com/mstar-project/mstar/blob/main/mstar/worker/speculation.py)
+A step runs the submodule’s hooks in this order, and its `postprocess` runs on the GPU thread right after the forward. While step N runs, the worker already builds step N+1, assuming each loop continues. This is called speculation. The worker launches step N+1, then runs `check_stop` on host copies of step N’s outputs. A loop with a known cap ends on its last iteration and never speculates past it. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Speculative step](https://github.com/mstar-project/mstar/blob/main/mstar/worker/speculation.py)
 
 <AsyncFigure caption="With .item() in preparation, the GPU idles until step N+1 is prepared." />
 

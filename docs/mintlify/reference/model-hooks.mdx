@@ -196,7 +196,13 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 ### Completion and teardown {#completion-and-teardown}
 
+The first three hooks run on the GPU thread right after the forward. The worker then launches the next step, and the stop checks read host copies of this step’s outputs after that.
+
 - `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
+
+- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
+
+- `batch_postprocess(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. On a rows-only step, modify the batched rows in place. There are no per-request outputs. On other steps, the hook receives only requests whose `postprocess` succeeded, in input order. Raising here fails all those requests.
 
 - `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record a finished step's host tokens, for a node that keeps its token history on the host. Return no value.
 
@@ -207,9 +213,5 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 
 - `check_stop_batched(request_ids: list[str], request_infos: dict[str, CurrentForwardPassInfo], host_rows: HostRows) → dict[str, set[str]] | BatchedStopCheck | None`. Evaluate the host outputs for the whole batch and return the per-request stop decisions.
-
-- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
-
-- `batch_postprocess(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. On a rows-only step, modify the batched rows in place. There are no per-request outputs. On other steps, the hook receives only requests whose `postprocess` succeeded, in input order. Raising here fails all those requests.
 
 - `cleanup_request(request_id: str)`. Release the request’s node-local state. Overrides call the base cleanup before the handle can be reused.
