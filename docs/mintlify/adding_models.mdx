@@ -159,6 +159,9 @@ Return each node’s policy from `get_node_precision(node_name)`. The engine rea
 The default is `NodePrecision(torch.bfloat16)`. Orpheus runs its LLM in bf16 and its SNAC decoder in fp32:
 
 ```python
+import torch
+from mstar.engine.precision import NodePrecision
+
 def get_node_precision(self, node_name):
     if node_name == "LLM":
         return NodePrecision(torch.bfloat16)

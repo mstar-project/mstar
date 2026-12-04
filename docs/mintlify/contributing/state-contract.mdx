@@ -83,6 +83,12 @@ A model works with its state in four places, in this order. This section follows
 `declare_state()` returns every array, value, sampler and sequence shard the model uses, each with the nodes that use it. Every process calls it, so it must depend only on the model's config. Orpheus declares one array and one sampler for its `LLM` node. The [full declaration](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py) also sets the checkpoint's RoPE scaling.
 
 ```python
+from mstar.engine.state import (
+    Array, Attend, Causal, KVEntry,
+    Positions, Read, Rope, Sampler,
+)
+from mstar.model.orpheus.config import ATTN, KV_CACHE, SAMPLER
+
 def declare_state(self):
     c = self.config
     return [
@@ -111,6 +117,10 @@ Before a request runs, the engine needs to know how much it will write, so it ca
 Orpheus's text prompt is one span, plus one entry per decode step:
 
 ```python
+from mstar.engine.state import Layout, Span
+from mstar.model.base import ProcessPromptOutput
+
+# at the end of process_prompt
 layout = Layout(
     spans=(Span("ids", "prefill", length, length, "text_inputs"),),
     growth=(("decode_loop", 1),),
@@ -128,6 +138,9 @@ The engine turns the layout and the request's loop caps into pages. A request th
 Before each forward, `declare_step` tells the engine what the step will do, as a `SubmoduleStep`. It has one `Segment` per row, naming the request, the label and the row's span: the prompt's length in prefill, 1 in decode, or 0 to read without adding. It also lists every array and sampler the step uses, each with an `ArrayStep` or a `SampleStep`, and a call on an array the step doesn't list raises. The engine admits, plans and commits the step around the forward, so a submodule never plans or advances a cache itself. Orpheus gets its step from the [decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py):
 
 ```python
+from mstar.engine.state import ArrayStep, SampleStep, SubmoduleStep
+
+# in DeclaredTokenDecoder.node_step
 return SubmoduleStep(
     segments=segments,
     state={
@@ -155,6 +168,8 @@ A step follows four rules, and the handle raises when one breaks:
 `bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`) are free functions that take a handle as their first argument. The shared attention layer:
 
 ```python
+from mstar.engine.state import add_read, rope
+
 def bind_state(self, handles):
     self.state = handles.get(self._kv_key)
 

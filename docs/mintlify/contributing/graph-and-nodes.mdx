@@ -47,6 +47,11 @@ Calling `.item()` on a GPU tensor in preparation, or copying it to the CPU in a 
 Use a second partition when a consumer has its own walk schedule. A partition is a set of walks with its own walk plan. `get_partitions` lists them, and `get_partition_topology` connects them with a `Connection` that names the streamed edge and a chunk policy. The producer sends on a `StreamingGraphEdge` with `target_partition` set. Orpheus streams the LLM’s `new_token` to its SNAC partition:
 
 ```python
+from mstar.conductor.request_info import PartitionDefinition
+from mstar.streaming.topology import (
+    Connection, PartitionTopology, StreamingGraphEdge,
+)
+
 def get_partitions(self):
     return [
         PartitionDefinition(
