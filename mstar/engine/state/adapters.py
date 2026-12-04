@@ -2291,6 +2291,8 @@ class HoledHandle(LatentHandle):
         # each keyed by whether the step is a capture
         self._staging: dict[bool, torch.Tensor] = {}
         self._ones: dict[bool, torch.Tensor] = {}
+        # captured buffers a later capture's warm-up outgrew: a graph recorded before it may still address them
+        self._outgrown: list[torch.Tensor] = []
 
     def takes_fused(self, op: "StateOp") -> bool:
         """Never: no format names the rope slot, which a kept entry keeps at zero."""
@@ -2303,6 +2305,8 @@ class HoledHandle(LatentHandle):
                 raise self._refusal(f"a recording of {rows} rows past the captured buffers' "
                                     f"{0 if held is None else held.shape[0]}, and every kept graph records them at "
                                     "one address")
+            if self._capturing and held is not None:
+                self._outgrown.append(held)
             held = buffers[self._capturing] = make(rows)
         return held[:rows]
 

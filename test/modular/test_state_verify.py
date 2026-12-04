@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import re
 import sys
+import weakref
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -1020,6 +1021,23 @@ def test_an_eager_step_past_every_bucket_leaves_the_captured_buffers():
     h.read(0, torch.randn(8, HEADS, RANK))
     h.end_step(step)
     assert h._staging[True] is captured[0] and h._ones[True] is captured[1], "an eager step moves no captured buffer"
+
+
+def test_a_captured_buffer_a_later_warm_up_outgrows_stays_alive():
+    """An unsized capture warms each bucket just before recording it, so a larger bucket's warm-up can come after a
+    smaller bucket's recording, whose graph still writes the old buffers."""
+    h = _holed_handle()
+    step = _capture_step(h, 2, capture=True)
+    _add_all(h, 2)
+    h.read(0, torch.randn(2, HEADS, RANK))
+    h.end_step(step)
+    recorded = [weakref.ref(h._staging[True]), weakref.ref(h._ones[True])]
+    step = _capture_step(h, 6, capture=True)
+    _add_all(h, 6)
+    h.read(0, torch.randn(6, HEADS, RANK))
+    h.end_step(step)
+    gc.collect()
+    assert all(ref() is not None for ref in recorded), "a graph recorded before the warm-up would write freed memory"
 
 
 def test_the_captured_holed_buffers_never_grow_in_a_recording(monkeypatch):
