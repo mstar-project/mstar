@@ -506,8 +506,13 @@ def test_remote_fetch_stays_off_by_default(upstream, uploads, monkeypatch):
     up.routes["/a.png"] = reply(body=PNG)
     monkeypatch.delenv("MSTAR_ALLOW_REMOTE", raising=False)
     monkeypatch.setenv("MSTAR_REMOTE_ALLOWED_HOSTS", "127.0.0.1")
-    with pytest.raises(ValueError, match="Remote media fetch is disabled"):
+    with pytest.raises(ValueError) as refusal:
         media_io.resolve_media_ref(up.url("/a.png"), uploads)
+    # what to send instead, and how the operator turns fetching on
+    assert str(refusal.value) == (
+        "Remote media fetch is disabled on this server: send the media inline as a data: URL "
+        "(MSTAR_ALLOW_REMOTE=1 lets a server fetch http(s) URLs)"
+    )
     assert up.requests == []
     monkeypatch.setenv("MSTAR_ALLOW_REMOTE", "1")
     assert media_io.resolve_media_ref(up.url("/a.png"), uploads)[0] == "image"

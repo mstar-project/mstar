@@ -162,7 +162,7 @@ class _Serve:
                 spec,
                 EngineResourceInfo(
                     device=DEVICE, joint_comm_group=groups,
-                    transfer_engine_info=transfer, kv_dtype=DTYPE,
+                    transfer_engine_info=transfer, compute_dtype=DTYPE,
                     dependencies={key: by_key[key] for key in spec.depends_on()},
                 ),
             )
@@ -303,7 +303,7 @@ def test_dsa_longctx_decode_past_topk(tmp_path):
     cfg.dsa_long_context = True
     cfg.index_topk = TOPK
 
-    submodule = model.get_submodule(NODE, device="cuda", autocast_dtype=DTYPE)
+    submodule = model.get_submodule(NODE, device="cuda", precision=model.get_node_precision(NODE))
     assert isinstance(submodule, Glm52LLMSubmodule)
     # The absorbed declaration: one latent row per token, the MLA resource
     # planned over it (its torch fallback at reduced dims).

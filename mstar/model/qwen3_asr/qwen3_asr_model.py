@@ -31,42 +31,44 @@ Prompt (the reference SDK's chat template, system turn included):
 
 import logging
 from collections.abc import Mapping
+from typing import Any
 
 import torch
 
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-    RaggedAttentionConfig,
-    RaggedAttentionSpec,
-    ResourceReqConfig,
-    SamplerSpec,
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Block,
+    Causal,
+    KVEntry,
+    Positions,
+    Read,
+    Rope,
+    Sampler,
+    SampleSettings,
 )
 from mstar.model.components.audio_features import LogMelSpectrogram
 from mstar.model.components.request_kwargs import (
     GREEDY_SAMPLING,
     SAMPLING_KEYS,
     checked_request_kwargs,
-    sampler_capabilities,
+    sample_settings,
+    sampler_flags,
     sampling_config,
     sampling_defaults,
 )
 from mstar.model.multimodal import TEXT, MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import MediaIntake, MultimodalDecoderModel, PreparedMedia
+from mstar.model.multimodal_decoder import DeclaredDecoderModel, MediaIntake, PreparedMedia
 from mstar.model.qwen3_asr.config import (
     ASR_TEXT_TAG,
     ATTN,
     AUT_ATTN,
+    AUT_TOKENS,
     ENCODER_NODE,
     KV_CACHE,
     LANGUAGE_PREFIX,
     LLM_NODE,
-    ROPE,
     SAMPLER,
     Qwen3ASRModelConfig,
 )
@@ -83,7 +85,7 @@ def audio_encoder() -> MediaEncoder:
     return MediaEncoder("audio", ENCODER_NODE, ("audio",), "audio_embeds", walk="prefill")
 
 
-class Qwen3ASRModel(MultimodalDecoderModel):
+class Qwen3ASRModel(DeclaredDecoderModel):
     """Qwen3-ASR: AuT encoder + dense Qwen3 decoder."""
 
     NAME = "Qwen3-ASR"
@@ -145,53 +147,43 @@ class Qwen3ASRModel(MultimodalDecoderModel):
         frames = self.config.max_audio_samples // self.config.hop_length
         return -(-frames // self.config.audio.n_window_infer)
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        text = self.config.text
-        audio = self.config.audio
-        kv_config = PagedKVConfig(
-            num_layers=text.num_hidden_layers,
-            num_kv_heads=text.num_key_value_heads,
-            head_dim=text.head_dim,
-            max_seq_len=text.max_position_embeddings,
-            num_qo_heads=text.num_attention_heads,
-            max_num_pages=self.KV_PAGES,
-        )
+    def declare_state(self) -> list[Array | Sampler]:
+        text, audio = self.config.text, self.config.audio
         return [
-            RaggedAttentionSpec(
-                resource_key=AUT_ATTN, nodes={ENCODER_NODE},
-                config=RaggedAttentionConfig(
-                    num_qo_heads=audio.encoder_attention_heads,
-                    num_kv_heads=audio.encoder_attention_heads,
-                    head_dim=audio.head_dim,
-                    # every 8 s window of a request is its own segment
-                    max_segments_per_request=self.max_windows_per_request,
-                ),
+            Array(
+                AUT_TOKENS, nodes={ENCODER_NODE}, layers=frozenset(range(audio.encoder_layers)), max_len=0,
+                entry=KVEntry(heads=audio.encoder_attention_heads, head_dim=audio.head_dim),
+                reads={AUT_ATTN: Read(mask=Block(), op=Attend(q_heads=audio.encoder_attention_heads))},
             ),
-            KVSpec(resource_key=KV_CACHE, nodes={LLM_NODE}, config=kv_config),
-            # two query heads per KV head: the CUDA-core decode kernel wins
-            AttentionSpec(
-                resource_key=ATTN, nodes={LLM_NODE},
-                config=AttentionConfig(kv_cache=KV_CACHE, decode_tensor_cores=False),
+            Array(
+                KV_CACHE, nodes={LLM_NODE}, layers=frozenset(range(text.num_hidden_layers)),
+                entry=KVEntry(heads=text.num_key_value_heads, head_dim=text.head_dim),
+                max_len=text.max_position_embeddings, positions=Positions(rope=Rope(theta=text.rope_theta)),
+                reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=text.num_attention_heads))},
             ),
-            PositionSpec(
-                resource_key=ROPE, nodes={LLM_NODE},
-                config=PositionConfig(kv_cache=KV_CACHE, rope_theta=text.rope_theta),
-            ),
-            SamplerSpec(
-                resource_key=SAMPLER, nodes={LLM_NODE},
-                vocab_size=text.vocab_size,
-                **sampler_capabilities(self.sampling_defaults),
+            Sampler(
+                SAMPLER, nodes={LLM_NODE}, vocab_size=text.vocab_size,
+                **sampler_flags(self.sampling_defaults),
             ),
         ]
+
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        return {
+            # every 8 s window of a request is its own segment
+            AUT_ATTN: {"max_segments_per_request": self.max_windows_per_request},
+            # two query heads per KV head: the CUDA-core decode kernel wins
+            ATTN: {"decode_tensor_cores": False},
+            KV_CACHE: {"max_num_pages": self.KV_PAGES},
+        }
 
     def request_kwargs(self) -> frozenset[str]:
         return frozenset({"language", "initial_prompt", "assistant_prefix", "max_output_tokens", *SAMPLING_KEYS})
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
-    ) -> dict[str, ResourceReqConfig]:
+    ) -> dict[str, SampleSettings]:
         del input_modalities, output_modalities
-        return {SAMPLER: sampling_config(self.sampling_defaults, model_kwargs)}
+        return {SAMPLER: sample_settings(sampling_config(self.sampling_defaults, model_kwargs))}
 
     # -------------------------------------------------------------------
     # Serving config and budget
@@ -299,26 +291,30 @@ class Qwen3ASRModel(MultimodalDecoderModel):
     # Submodules
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params under bf16 autocast, for the AuT encoder and the LLM."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
+
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         if node_name == ENCODER_NODE:
-            submodule = self._create_encoder_submodule(device, dtype)
+            submodule = self._create_encoder_submodule(device, precision)
         elif node_name == LLM_NODE:
-            submodule = self._create_llm_submodule(device, tp_group, dtype)
+            submodule = self._create_llm_submodule(device, tp_group, precision)
         else:
             return None
         logger.info("Successfully loaded Qwen3-ASR submodule for %s", node_name)
         return submodule
 
-    def _create_encoder_submodule(self, device: str, dtype: torch.dtype) -> NodeSubmodule:
+    def _create_encoder_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.components.aut_encoder import AuTEncoder
         from mstar.model.loader.iterators import iter_safetensors_shards
 
         with torch.device("meta"):
-            encoder = AuTEncoder(self.config.audio, attn_key=AUT_ATTN)
-        encoder = encoder.to(dtype)
-        encoder.to_empty(device=device)
+            encoder = AuTEncoder(self.config.audio, array=AUT_TOKENS)
+        encoder = materialize(encoder, precision, device, at="encoder")
         prefix = "thinker.audio_tower."
         weights = iter_safetensors_shards(self._resolve_weights(), device=device, prefix=prefix)
         encoder.load_weights((k.removeprefix(prefix), v) for k, v in weights)
@@ -336,17 +332,14 @@ class Qwen3ASRModel(MultimodalDecoderModel):
         return None
 
     def _create_llm_submodule(
-        self, device: str, tp_group, dtype: torch.dtype,
+        self, device: str, tp_group, precision: NodePrecision,
     ) -> NodeSubmodule:
         from mstar.model.components.qwen3_lm import Qwen3DenseLM
         from mstar.model.loader.iterators import iter_safetensors_shards
 
         with torch.device("meta"):
-            llm = Qwen3DenseLM(
-                self.config.text, attn_key=ATTN, kv_key=KV_CACHE, pos_key=ROPE, comm_group=tp_group,
-            )
-        llm = llm.to(dtype)
-        llm.to_empty(device=device)
+            llm = Qwen3DenseLM(self.config.text, array=KV_CACHE, comm_group=tp_group)
+        llm = materialize(llm, precision, device, at="model")
         weights = iter_safetensors_shards(self._resolve_weights(), device=device, prefix="thinker.")
         llm.load_weights(
             (mapped, v) for k, v in weights
