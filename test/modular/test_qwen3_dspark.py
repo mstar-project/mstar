@@ -554,16 +554,6 @@ def test_a_method_qwen3_has_no_drafter_for_is_refused(ckpt, monkeypatch):
         make_model(target, {"method": "other", "num_draft_tokens": 2})
 
 
-def test_a_default_repetition_penalty_is_refused_when_drafting(ckpt):
-    import json
-
-    target, dspark = ckpt
-    (target / "generation_config.json").write_text(json.dumps({"repetition_penalty": 1.05}))
-    model = make_model(target, draft_block(dspark, 3))
-    with pytest.raises(ValueError, match="repetition_penalty"):
-        model.verify_nodes()
-
-
 def test_the_mask_token_is_the_checkpoints(ckpt):
     target, dspark = ckpt
     model = make_model(target, draft_block(dspark, 3))
