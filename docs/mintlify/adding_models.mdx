@@ -11,7 +11,7 @@ Create a package under `mstar/model/<name>/` that holds the checkpoint's config 
 
 ### Overview {#overview}
 
-A request takes a sequence of walks through a graph, and each node on a walk runs a forward. A partition makes progress on its own and exchanges streamed items with other partitions. See the [runtime architecture](/architecture).
+A model is a graph of nodes, such as an encoder, an LLM and a decoder. A request follows a series of walks through that graph, and each node on a walk runs a forward pass. Nodes are grouped into partitions: each partition moves forward on its own and streams its outputs to the others, which is how a speech model plays audio while its LLM is still generating. See [How a request runs](/architecture).
 
 ### Implement the Model class {#step-2-implement-the-model-class}
 
@@ -48,7 +48,7 @@ Every package on the state lint's `PORTED` list declares its state with the cont
 
 Write down each node’s inputs, its outputs and what ends a loop. Orpheus prefills its LLM with a voice and text, decodes audio tokens, and sends overlapping windows to a SNAC decoder. The decoder returns PCM audio. A streaming edge lets it decode one window while the LLM produces the next.
 
-Implement `process_prompt`, `get_graph_walk_graphs` and `walk_plan`, or use a scaffold that implements them. The conductor follows one plan per partition. [Implement nodes and walks](/contributing/graph-and-nodes).
+Implement `process_prompt`, `get_graph_walk_graphs` and `walk_plan`, or use a scaffold that implements them. The conductor, which moves each request through the graph, follows one walk plan per partition. [Implement nodes and walks](/contributing/graph-and-nodes).
 
 The last node of an audio walk consumes codec tokens and emits audio. The edge name must match the key its forward returns.
 
@@ -129,7 +129,7 @@ Load each node’s weights in `get_submodule`, so a worker only allocates weight
 
 ### Declare a step {#step-4a-declare-the-step}
 
-Return a step with the rows, segments, array growth and sampler operations in forward order. The engine admits it, plans its buffers and commits the updates after execution.
+In `declare_step`, return what the step will do: its rows, how much each array grows and what each sampler draws ([On each step](/contributing/state-contract#step)). The engine admits the step, plans its buffers and commits its updates after the forward.
 
 ### Reaching your state {#reaching-your-state}
 
@@ -145,7 +145,7 @@ Return each node’s policy from `get_node_precision(node_name)`. The engine rea
 | `fp32_modules` | `fnmatch` globs over module, parameter and buffer names that stay in fp32. A matched module keeps everything under it in fp32. A glob that matches nothing fails at load. |
 | `autocast` | Off by default, so every op runs in its inputs’ dtypes. Where the model needs fp32, such as a softmax, a norm or a timestep embedding, it says so in `fp32_modules` or with `.float()`. `True` wraps every forward, warm-up and capture in `torch.amp.autocast(param_dtype)`. A dtype runs a node with `param_dtype=None` under autocast in that dtype, as GLM-5.2 does. |
 
-The default is `NodePrecision(torch.bfloat16)`. Set `autocast=True` only for a node whose reference numbers depend on autocast’s implicit fp32 ops and that has not been checked without them. Under autocast, `rms_norm` and RoPE run in the autocast dtype like other ops. With autocast off, the engine shuts out any enclosing autocast. Nodes that share a module must give its tensors the same dtypes, or loading fails. Orpheus runs its LLM in bf16 and its SNAC decoder in fp32:
+The default is `NodePrecision(torch.bfloat16)`. Orpheus runs its LLM in bf16 and its SNAC decoder in fp32:
 
 ```python
 def get_node_precision(self, node_name):
@@ -154,11 +154,23 @@ def get_node_precision(self, node_name):
     return NodePrecision(torch.float32)   # snac_decoder, as the reference
 ```
 
+<Accordion title="When to turn on autocast">
+Set `autocast=True` only for a node whose reference numbers depend on autocast’s implicit fp32 ops and that has not been checked without them. Under autocast, `rms_norm` and RoPE run in the autocast dtype like other ops. With autocast off, the engine shuts out any enclosing autocast. Nodes that share a module must give its tensors the same dtypes, or loading fails.
+</Accordion>
+
 ### Loading weights {#loading-weights}
 
-`get_submodule` receives the node’s policy as `precision`: the model’s `get_node_precision` with the deployment’s `nodes.<name>.precision` block applied. Build the module on the `meta` device, then allocate it with `materialize(module, precision, device)` from `mstar.engine.precision` instead of `to_empty(device)`. Each parameter then exists in its final dtype before the checkpoint loads, so it loads unrounded. When the module is only part of the node, pass its path in the node as `at`, for example `at="model"`, because the policy’s globs name paths in the node. The engine applies the policy to the returned module and refuses a tensor that loaded narrower than the policy gives it, such as an fp32 island loaded in bf16. Pass the sharding groups from `get_submodule` through to the layers and weight loader.
+`get_submodule` receives the node’s policy as `precision`: the model’s `get_node_precision` with the deployment’s `nodes.<name>.precision` block applied. Build the module on the `meta` device, then allocate it with `materialize(module, precision, device)` from `mstar.engine.precision` instead of `to_empty(device)`. Each parameter then exists in its final dtype before the checkpoint loads, so it loads unrounded. Pass the sharding groups from `get_submodule` through to the layers and the weight loader.
+
+<Accordion title="Part of a node, and tensors that load too narrow">
+When the module is only part of the node, pass its path in the node as `at`, for example `at="model"`, because the policy’s globs name paths in the node. The engine applies the policy to the returned module and refuses a tensor that loaded narrower than the policy gives it, such as an fp32 island loaded in bf16.
+</Accordion>
 
 ### Batch rows and capture forwards {#step-5}
+
+<Note>
+Make a single row match the reference before anything in this section, then check each change against that row ([Checklist](#checklist)).
+</Note>
 
 Implement `can_batch` and `forward_batched` together. `can_batch` returns `False` by default, so each row runs alone. Check row order and values eagerly first, then return the shapes to capture from `get_accelerator_graph_configs`. [Batch rows and declare capture shapes](/contributing/batching-and-placement#capture).
 
@@ -209,21 +221,31 @@ A deployment can tighten a node’s policy under `nodes.<name>.precision` but ca
 
 Set `PREPROCESS_PARALLEL = True` on the model class once `process_prompt` and the `load_*` hooks keep no shared state. The data worker then prepares several requests at once and still hands them to the conductor in arrival order. `preprocess_workers` in the deployment sets the pool size. Only work that releases the GIL gains from it. A model with client streams prepares its requests one at a time whatever it sets.
 
-### Tensor parallelism {#tensor-parallelism}
+### Split a node across GPUs {#parallelism}
 
+A model says which nodes can be split, and the deployment says how far.
+
+<AccordionGroup>
+<a id="tensor-parallelism"></a>
+<Accordion title="Tensor parallelism">
 Name the nodes that can shard in `tp_enabled_nodes` of the `ShardingConfig` that `get_default_sharding_config` returns. A deployment sets `tp_size` on the node group. `get_submodule` then receives the node's `tp_group`, and the parallel linear layers and weight loaders shard with it.
+</Accordion>
 
-### Guidance (CFG) parallelism {#guidance-cfg-parallelism}
-
+<a id="guidance-cfg-parallelism"></a>
+<Accordion title="Guidance (CFG) parallelism">
 Map each node that can split its guidance branches to its branch count in `cfg_enabled_nodes`. A deployment sets `cfg_size` on the node group, which must divide that count. `get_submodule` then receives a `cfg_group`. Each rank runs its share of the branches, and `cfg_group.all_gather` reassembles them before guidance is combined.
+</Accordion>
 
-### Expert parallelism (MoE) {#expert-parallelism-moe}
-
+<a id="expert-parallelism-moe"></a>
+<Accordion title="Expert parallelism (MoE)">
 Name the nodes with routed experts in `ep_enabled_nodes`. A deployment sets `ep_config` on the node group, and `get_submodule` receives it as `moe_parallel`. Build the MoE layers with `instantiate_moe_block`.
+</Accordion>
 
-### Routing across data-parallel replicas {#routing-across-data-parallel-replicas}
-
+<a id="routing-across-data-parallel-replicas"></a>
+<Accordion title="Routing across data-parallel replicas">
 A model declares nothing for routing. When a node group has replicas, the conductor sends each request to the replica where it is cheapest, counting any prefix that replica can reuse, and the chosen worker still checks its own capacity. See [data parallelism](/serving#data-parallelism).
+</Accordion>
+</AccordionGroup>
 
 ### Tuned kernel configs {#tuned-kernel-configs}
 
