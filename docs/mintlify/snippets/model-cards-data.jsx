@@ -238,14 +238,6 @@ export const modelCards = [
     outputs: ["text", "image", "video", "audio", "action"],
   },
   {
-    name: "π0.5",
-    vendor: "Physical Intelligence",
-    href: "/models/world-models#run-pi05",
-    blurb: "A robot policy that turns camera images and robot state into actions.",
-    inputs: ["text", "image", "state"],
-    outputs: ["action"],
-  },
-  {
     name: "V-JEPA 2",
     vendor: "Meta",
     href: "/models/world-models#run-vjepa2",
@@ -268,5 +260,13 @@ export const modelCards = [
     blurb: "Video frames from text, an image and camera poses.",
     inputs: ["text", "image", "camera"],
     outputs: ["video"],
+  },
+  {
+    name: "π0.5",
+    vendor: "Physical Intelligence",
+    href: "/models/pi05",
+    blurb: "A robot policy that turns camera images and robot state into actions.",
+    inputs: ["text", "image", "state"],
+    outputs: ["action"],
   },
 ];

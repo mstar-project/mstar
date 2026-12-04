@@ -90,14 +90,25 @@
             ]
           },
           {
-            "group": "Images, video and world models",
+            "group": "Images and video",
             "pages": [
               "models/flux-z-image",
-              "models/cosmos3",
               "models/wan22",
               "models/ltx2-5",
-              "models/minimax-h3",
+              "models/minimax-h3"
+            ]
+          },
+          {
+            "group": "World models",
+            "pages": [
+              "models/cosmos3",
               "models/world-models"
+            ]
+          },
+          {
+            "group": "Action models",
+            "pages": [
+              "models/pi05"
             ]
           }
         ]

@@ -118,7 +118,9 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 <a id="cosmos3-edge-reasoner-and-action-loop"></a>
 <a id="cosmos3-streaming-rollout-windowed-video"></a>
 
-### Images, video and world models {#images-video-and-world-models}
+<a id="images-video-and-world-models"></a>
+
+### Images and video {#images-and-video}
 
 | Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
 | --- | --- | ---: | --- | --- | --- | --- | --- |
@@ -128,18 +130,28 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 | `wan22` | `wan22.yaml` | 1 | `wan22` | videos | Ran at a reduced size on H200, Nov 2026 | Apache-2.0 | [text, image → video](/models/wan22#run-wan22) |
 | `ltx2_5` | `ltx2_5.yaml` | 2 | `all` | videos | Beta | LTX-2.x Community License | [text → video, audio](/models/ltx2-5#run-ltx2-5) |
 | `minimax_h3` | `minimax_h3.yaml` | 4 | `all` | videos | Beta | MiniMax H3 Community License | [text, image → video, audio](/models/minimax-h3#run-minimax-h3) |
+
+### World models {#world-models}
+
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
+| --- | --- | ---: | --- | --- | --- | --- | --- |
 | `cosmos3` | `cosmos3_nano.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio, action](/models/cosmos3#run-cosmos3) |
-| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) |
 | `cosmos3_edge` | `cosmos3_edge.yaml` | 1 | `cosmos3` | chat, images, videos | Ran at a reduced size on H200, Nov 2026 | OpenMDW-1.1 | [text, image, video → text, image, video, action](/models/cosmos3#run-cosmos3-edge) |
-| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
 | `cosmos3_super` | `cosmos3_super_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image, video → image, video, audio](/models/cosmos3#run-cosmos3-super) |
 | `cosmos3_super_i2v_4step` | `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → video](/models/cosmos3#run-cosmos3-super-i2v-4step) |
 | `cosmos3_super_t2i_4step` | `cosmos3_super_t2i_4step_tp2.yaml` | 2 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text → image](/models/cosmos3#run-cosmos3-super-t2i-4step) |
 | `waypoint` | `waypoint.yaml` | 1 | `waypoint` | none |  | Apache-2.0 | [image, actions → video frames](/models/world-models#run-waypoint) |
 | `lingbot_world_1_3b` | `lingbot_world_1_3b.yaml` | 1 | `lingbot_world` | none | Ran on H200, Nov 2026 | CC-BY-NC-SA-4.0 | [text, image, camera poses → video frames](/models/world-models#run-lingbot-world-1-3b) |
-| `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Unverified | [text, image, robot state → action](/models/world-models#run-pi05) |
 | `vjepa2` | `vjepa2.yaml` | 1 | `vjepa2` | none |  | MIT | [video → embeddings](/models/world-models#run-vjepa2) |
-| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none |  | Unverified for the separately hosted AC weights | [video, actions → embeddings](/models/world-models#run-vjepa2-ac) |
+| `vjepa2_ac` | `vjepa2_ac.yaml` | 1 | `vjepa2_ac` | none |  | None stated for the AC weights | [video, actions → embeddings](/models/world-models#run-vjepa2-ac) |
+
+### Action models {#action-models}
+
+| Key | Default config | GPUs | Extra | OpenAI routes | Status | Weight license | Input → output and guide |
+| --- | --- | ---: | --- | --- | --- | --- | --- |
+| `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Gemma | [text, image, robot state → action](/models/pi05#run-pi05) |
+| `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) |
+| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
 
 ¹ Edge DROID registers the Edge chat route, but its checkpoint has no chat reasoner. Use the [Edge checkpoint](/models/cosmos3#chat) for visual chat.
 
