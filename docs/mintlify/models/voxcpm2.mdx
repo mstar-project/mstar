@@ -74,7 +74,7 @@ Deployment `model_kwargs`:
 | `compile_talker` | `true` | `false` captures the eager decode step: fast startup, lower throughput. |
 | `compile_vae` | `true` | `false` decodes the streaming VAE eagerly. |
 | `max_text_tokens` | 1365 | Longest text per request. Longer text gets a 400. |
-| `inference_timesteps` | 10 | Diffusion steps, at least 2. A request may only repeat this value. |
+| `inference_timesteps` | 10 | Diffusion steps, at least 2. A request that sets it must use the same value. |
 
 Each language model's KV cache defaults to 2,049 pages, enough for 32 requests at the full 8,192 positions and the sink page. Startup refuses a `max_concurrent_requests` the caches cannot hold, so raise `resources.base_kv.max_num_pages` and `resources.res_kv.max_num_pages` with it.
 

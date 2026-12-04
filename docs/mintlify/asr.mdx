@@ -41,11 +41,7 @@ curl --fail http://localhost:8000/v1/audio/transcriptions \
 
 Read `text` for the transcript and `words` for start and end times in seconds. Other recognizers can return one segment per audio window in a timed response format. Those segment boundaries describe chunking rather than word alignment.
 
-[Long recordings and window settings](/models/whisper-qwen-asr#options).
-
-Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points. The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM need TorchCodec and FFmpeg’s shared libraries.
-
-[Live Qwen3-ASR sessions and settings](/models/whisper-qwen-asr#options).
+Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points ([window settings](/models/whisper-qwen-asr#options)). The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM need TorchCodec and FFmpeg’s shared libraries.
 
 ## Read a live transcript {#realtime}
 
@@ -60,7 +56,7 @@ An utterance can contain up to 300 seconds. With client turn detection, commit o
 
 ## Tune window size and concurrency {#tuning}
 
-The upload route normally windows Qwen3-ASR at 30 seconds. Omnilingual consumes up to 20 seconds whole and splits longer uploads into windows up to 16 seconds. Other adapters use their model clip limit. Set `window_seconds` on an upload to choose a window from 5 seconds up to the model limit. Large windows on Qwen3-ASR increase per-request KV usage.
+The upload route normally windows Qwen3-ASR at 30 seconds. Omnilingual consumes up to 20 seconds whole and splits longer uploads into windows up to 16 seconds. Other models use their clip limit. Set `window_seconds` on an upload to choose a window from 5 seconds up to the model limit. Large windows on Qwen3-ASR increase per-request KV usage.
 
 The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. Use the file benchmark below to compare changes on your host.
 
