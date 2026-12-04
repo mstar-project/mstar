@@ -3,25 +3,31 @@ title: "OmniVoice"
 description: "Install the separate runtime and generate multilingual speech with a designed or cloned voice."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/omnivoice" />
+
 OmniVoice supports speech synthesis in more than 600 languages. It can build a voice from a description or clone a speaker. Given neither, the model picks a voice itself. Its output is 24 kHz.
 
 OmniVoice fills a grid of codec tokens, called the canvas, by masked diffusion. Each unmasking step, the backbone reveals the cells it is most confident about. The codec then decodes the tokens to audio, and the reference encoder encodes a clip to clone.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The PyPI release lacks the required `omnivoice_flashinfer` module, so install the package from git after the extra. It needs transformers 5.3 or later. The weights are under CC-BY-NC, which allows non-commercial use only. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+The PyPI release of OmniVoice lacks the `omnivoice_flashinfer` module M\* needs, so the commands install it from git. It needs transformers 5.3 or later. Check it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
 
-### `omnivoice` {#run-omnivoice}
+<a id="run-omnivoice"></a>
+<a id="configs"></a>
 
-**Text, audio → audio** · one GPU with the default `omnivoice.yaml` · [weights](https://huggingface.co/k2-fsa/OmniVoice) under CC-BY-NC
+<DeployCommand extra="omnivoice" request="synthesize" checkpoints={[
+  {"key": "omnivoice", "label": "OmniVoice", "anchor": "run-omnivoice", "weights": "https://huggingface.co/k2-fsa/OmniVoice", "setup": ["uv pip install --torch-backend=auto \"git+https://github.com/k2-fsa/OmniVoice.git\""], "note": "The weights are under CC-BY-NC, which allows non-commercial use only.",
+   "configs": [
+     {"file": "omnivoice.yaml", "gpus": 1, "name": "One worker", "layout": "Reference encoder, backbone and codec decode on one worker"},
+     {"file": "omnivoice_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec decode on a second worker on GPU 0, mps: true", "use": "The unmasking loop no longer stops for each finished request's decode."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[omnivoice]"
-uv pip install --torch-backend=auto "git+https://github.com/k2-fsa/OmniVoice.git"
-mstar serve omnivoice
-```
-
-Then [send a request](#synthesize).
+`mps: true` needs `nvidia-cuda-mps-control` on `PATH`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -52,17 +58,6 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `omnivoice.yaml` | 1 | Reference encoder, backbone and codec decode on one worker | The default. |
-| `omnivoice_split.yaml` | 1 | Codec decode on a second worker on GPU 0, `mps: true` | The unmasking loop no longer stops for each finished request's decode. |
-
-`mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

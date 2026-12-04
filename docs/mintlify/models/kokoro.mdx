@@ -3,25 +3,31 @@ title: "Kokoro"
 description: "Install the spaCy tagger for English, choose a voice and save a WAV."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/kokoro" />
+
 Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
 
 The `misaki` G2P (grapheme-to-phoneme) package turns text into phonemes. One GPU model then predicts their timing and pitch, and its vocoder renders the audio.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Text input needs Python 3.12 for the `misaki` pronunciation packages. On Python 3.13 or later, send precomputed `phonemes`. For English, install the spaCy tagger before starting.
+Text input needs Python 3.12 for the `misaki` pronunciation packages. On Python 3.13 or later, send precomputed `phonemes`. The commands also download the spaCy tagger that English text needs.
 
-### `kokoro` {#run-kokoro}
+<a id="run-kokoro"></a>
+<a id="configs"></a>
 
-**Text → audio** · one GPU with the default `kokoro.yaml` · [weights](https://huggingface.co/hexgrad/Kokoro-82M) under Apache-2.0
+<DeployCommand extra="kokoro" request="synthesize" checkpoints={[
+  {"key": "kokoro", "label": "Kokoro-82M", "anchor": "run-kokoro", "weights": "https://huggingface.co/hexgrad/Kokoro-82M", "setup": ["python -m spacy download en_core_web_sm"],
+   "configs": [
+     {"file": "kokoro.yaml", "gpus": 1, "name": "float32", "layout": "One worker, all in float32", "tested": "H200, Nov 2026"},
+     {"file": "kokoro_bf16.yaml", "gpus": 1, "name": "bfloat16 vocoder", "layout": "One worker, vocoder trunk in bfloat16", "use": "More throughput. The float32 default is the parity-tested path."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[kokoro]"
-python -m spacy download en_core_web_sm
-mstar serve kokoro
-```
-
-Then [send a request](#synthesize).
+A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -53,15 +59,6 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "af_heart"}' -o reply.wav
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `kokoro.yaml` | 1 | one worker, all in float32 | The default. |
-| `kokoro_bf16.yaml` | 1 | one worker, vocoder trunk in bfloat16 | More throughput. float32 is the parity-tested path. |
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

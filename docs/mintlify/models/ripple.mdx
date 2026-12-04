@@ -3,22 +3,29 @@ title: "Ripple-65B"
 description: "Run the BF16 reasoning checkpoint and read its text response."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/ripple" />
+
 Ripple-65B-Preview is a text-only reasoning model. Its BF16 weights occupy about 130 GB. The chat response includes the reasoning inside `<think>` tags.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Use four 80 GB GPUs with the default config, or `ripple_65b_tp2.yaml` on two 141 GB GPUs.
+Use four 80 GB GPUs with the default config, or TP2 on two 141 GB GPUs. Ripple-65B support is experimental.
 
-### `ripple_65b` {#run-ripple-65b}
+<a id="run-ripple-65b"></a>
+<a id="configs"></a>
 
-**Text → text** · four GPUs with the default `ripple_65b_tp4.yaml` · [weights](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) under Apache-2.0 · Experimental
+<DeployCommand extra="bagel" request="reply" checkpoints={[
+  {"key": "ripple_65b", "label": "Ripple-65B-Preview", "anchor": "run-ripple-65b", "weights": "https://huggingface.co/ricursiveAI/Ripple-65B-Preview",
+   "configs": [
+     {"file": "ripple_65b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "Four 80 GB GPUs."},
+     {"file": "ripple_65b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 141 GB GPUs."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve ripple_65b
-```
-
-Then [send a request](#reply).
+Both configs serve 131072 tokens a request. TP cannot go past the model's 8 KV heads. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -55,17 +62,6 @@ text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
 print(text.decode())
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `ripple_65b_tp4.yaml` | 4 | TP4 | The default: four 80 GB GPUs. |
-| `ripple_65b_tp2.yaml` | 2 | TP2 | Two 141 GB GPUs. |
-
-Both serve 131072 tokens a request. TP cannot go past the model's 8 KV heads.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

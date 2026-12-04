@@ -3,22 +3,29 @@ title: "Muse Glimmer"
 description: "Choose a one- or two-GPU layout and read the answer to an image question."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/muse-glimmer" />
+
 Muse-Glimmer-30B accepts text and images. It always reasons before it answers, and the reply text holds its reasoning followed by its answer.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Use `muse_glimmer_tp2.yaml` on two 80 GB GPUs.
+The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Pick TP2 for two 80 GB GPUs. Muse Glimmer support is in beta.
 
-### `muse_glimmer` {#run-muse-glimmer}
+<a id="run-muse-glimmer"></a>
+<a id="configs"></a>
 
-**Text, image → text** · one GPU with the default `muse_glimmer.yaml` · [weights](https://huggingface.co/meta-models/Muse-Glimmer-30B) under Apache-2.0 · Beta
+<DeployCommand extra="bagel" request="describe-image" checkpoints={[
+  {"key": "muse_glimmer", "label": "Muse-Glimmer-30B", "anchor": "run-muse-glimmer", "weights": "https://huggingface.co/meta-models/Muse-Glimmer-30B",
+   "configs": [
+     {"file": "muse_glimmer.yaml", "gpus": 1, "name": "One GPU", "use": "One 141 GB GPU."},
+     {"file": "muse_glimmer_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve muse_glimmer
-```
-
-Then [send a request](#describe-image).
+Both configs keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -59,17 +66,6 @@ text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
 print(text.decode())
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `muse_glimmer.yaml` | 1 | all on one GPU | One 141 GB GPU. |
-| `muse_glimmer_tp2.yaml` | 2 | TP2 | Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory. |
-
-Both keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

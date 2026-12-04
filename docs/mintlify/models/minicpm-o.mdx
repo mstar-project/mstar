@@ -3,24 +3,29 @@ title: "MiniCPM-o 4.5"
 description: "Get a spoken answer about a picture or recording on one NVIDIA GPU."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/minicpm-o" />
+
 MiniCPM-o 4.5 generates a text or spoken response to text, an image or an audio clip. Use the native API or the Python SDK.
 
 The image and audio encoders feed the LLM, which writes the reply. For a spoken reply, the TTS model turns the LLM's output into speech codes, and the Token2Wav vocoder (the `t2w_*` resources) turns those into audio.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting.
+The default runs three workers on one NVIDIA GPU with MPS. An offline cache must contain the vocoder files in `assets/token2wav/`, including `flow.pt` and `hift.pt`. Populate the full snapshot before starting. MiniCPM-o support is in beta.
 
-### `minicpm_o` {#run-minicpm-o}
+<a id="run-minicpm-o"></a>
+<a id="configs"></a>
 
-**Text, image, audio → text, audio** · one GPU with the default `minicpm_o.yaml` · [weights](https://huggingface.co/openbmb/MiniCPM-o-4_5) under Apache-2.0 · Beta
+<DeployCommand extra="minicpm_o" request="spoken-reply" checkpoints={[
+  {"key": "minicpm_o", "label": "MiniCPM-o-4_5", "anchor": "run-minicpm-o", "weights": "https://huggingface.co/openbmb/MiniCPM-o-4_5",
+   "configs": [{"file": "minicpm_o.yaml", "gpus": 1, "name": "One GPU", "layout": "Three workers with mps: true", "use": "The only shipped config. The LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[minicpm_o]"
-mstar serve minicpm_o
-```
-
-Then [send a request](#spoken-reply).
+The config caps `max_concurrent_requests` at 32 and gives the LLM's KV pool 512 host pages (`cpu_offload_pages`), so a full pool moves a request to the host instead of stalling.
 
 ## Send a request {#request}
 
@@ -64,14 +69,6 @@ with open("reply.pcm", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `minicpm_o.yaml` | 1 | three workers with `mps: true` | The only shipped config: the LLM and encoders, the TTS, and the vocoder each have a worker, so the vocoder's steps don't hold up the TTS's decode. |
-
-It caps `max_concurrent_requests` at 32 and gives the LLM's KV pool 512 host pages (`cpu_offload_pages`), so a full pool moves a request to the host instead of stalling.
 
 ## Settings and defaults {#options}
 

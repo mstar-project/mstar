@@ -3,61 +3,45 @@ title: "Qwen3-TTS"
 description: "Choose a built-in voice, design a voice from a description, or clone a speaker."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/qwen3-tts" />
+
 Choose a checkpoint by how you specify the speaker. `qwen3_tts` and `qwen3_tts_1p7b` use built-in voices. `qwen3_tts_voicedesign` requires a description of a voice. `qwen3_tts_base` clones a speaker from a recording.
 
 Every checkpoint has a Talker, an LLM that writes the first codebook of each 12 Hz codec frame, and a code predictor that fills in the frame's other 15 codebooks. The codec decoder turns the frames into 24 kHz audio. Base adds a RefEncoder, which encodes the reference clip.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Install `qwen-tts` with `--no-deps` to keep the serving environment’s Transformers version.
+Every checkpoint also needs `qwen-tts`. The commands install it with `--no-deps`, which keeps the serving environment's Transformers version.
 
-### `qwen3_tts` {#run-qwen3-tts}
+<a id="run-qwen3-tts"></a>
+<a id="run-qwen3-tts-1p7b"></a>
+<a id="run-qwen3-tts-voicedesign"></a>
+<a id="run-qwen3-tts-base"></a>
+<a id="configs"></a>
 
-**Text → audio** · one GPU with the default `qwen3tts.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice) under Apache-2.0
+<DeployCommand extra="qwen3_tts" request="custom-voice" checkpoints={[
+  {"key": "qwen3_tts", "label": "Qwen3-TTS-12Hz-0.6B-CustomVoice", "anchor": "run-qwen3-tts", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""],
+   "configs": [
+     {"file": "qwen3tts.yaml", "gpus": 1, "name": "One worker", "layout": "Talker and codec on one worker"},
+     {"file": "qwen3tts_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec on a second worker on GPU 0, mps: true", "use": "More throughput at high concurrency, and slower at concurrency 1."}]},
+  {"key": "qwen3_tts_1p7b", "label": "Qwen3-TTS-12Hz-1.7B-CustomVoice", "anchor": "run-qwen3-tts-1p7b", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""],
+   "configs": [
+     {"file": "qwen3tts_1p7b.yaml", "gpus": 1, "name": "One worker", "layout": "A bf16 codec, a first chunk of 4 frames and 511 codec streams", "tested": "H200, Nov 2026"},
+     {"file": "qwen3tts_1p7b_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec on a second worker on GPU 0, no MPS", "use": "Lower first-audio latency at high concurrency."}]},
+  {"key": "qwen3_tts_voicedesign", "label": "Qwen3-TTS-12Hz-1.7B-VoiceDesign", "anchor": "run-qwen3-tts-voicedesign", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""], "request": "design-voice",
+   "configs": [
+     {"file": "qwen3tts_voicedesign.yaml", "gpus": 1, "name": "One worker"}]},
+  {"key": "qwen3_tts_base", "label": "Qwen3-TTS-12Hz-1.7B-Base", "anchor": "run-qwen3-tts-base", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""], "request": "clone-voice",
+   "configs": [
+     {"file": "qwen3tts_base.yaml", "gpus": 1, "name": "One worker", "layout": "RefEncoder, Talker and codec on one worker, 2304 KV pages", "use": "Sized for an 80 GB GPU."},
+     {"file": "qwen3tts_base_split.yaml", "gpus": 1, "name": "Three workers", "layout": "Talker, codec and RefEncoder on three workers on GPU 0, mps: true", "use": "More throughput from concurrency 8 up."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
-uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
-mstar serve qwen3_tts
-```
-
-Then [send a request](#custom-voice).
-
-### `qwen3_tts_1p7b` {#run-qwen3-tts-1p7b}
-
-**Text → audio** · one GPU with the default `qwen3tts_1p7b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
-uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
-mstar serve qwen3_tts_1p7b
-```
-
-Then [send a request](#custom-voice).
-
-### `qwen3_tts_voicedesign` {#run-qwen3-tts-voicedesign}
-
-**Text → audio** · one GPU with the default `qwen3tts_voicedesign.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
-uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
-mstar serve qwen3_tts_voicedesign
-```
-
-Then [send a request](#design-voice).
-
-### `qwen3_tts_base` {#run-qwen3-tts-base}
-
-**Text, audio → audio** · one GPU with the default `qwen3tts_base.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_tts]"
-uv pip install --torch-backend=auto --no-deps "qwen-tts==0.1.1"
-mstar serve qwen3_tts_base
-```
-
-Then [send a request](#clone-voice).
+Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -152,22 +136,6 @@ with open("reply.pcm", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `qwen3tts.yaml` | 1 | Talker and codec on one worker | The 0.6B default. |
-| `qwen3tts_split.yaml` | 1 | Codec on a second worker on GPU 0, `mps: true` | 0.6B throughput at high concurrency, slower at concurrency 1. |
-| `qwen3tts_1p7b.yaml` | 1 | One worker, bf16 codec, first chunk of 4 frames, 511 codec streams | The 1.7B default. |
-| `qwen3tts_1p7b_split.yaml` | 1 | Codec on a second worker on GPU 0, no MPS | Lower first-audio latency at high concurrency. |
-| `qwen3tts_voicedesign.yaml` | 1 | One worker | The VoiceDesign default. |
-| `qwen3tts_base.yaml` | 1 | RefEncoder, Talker and codec on one worker, 2304 KV pages | The Base default, sized for an 80 GB GPU. |
-| `qwen3tts_base_split.yaml` | 1 | Talker, codec and RefEncoder on three workers on GPU 0, `mps: true` | Base throughput from concurrency 8 up. |
-
-Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

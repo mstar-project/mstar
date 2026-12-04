@@ -3,24 +3,27 @@ title: "Fish Audio S2-Pro"
 description: "Synthesize 44.1 kHz speech with a reference voice and inline prosody control."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/fish-s2-pro" />
+
 Fish Audio S2-Pro generates 44.1 kHz speech. Supply a clip and its transcript to clone the voice, or send text alone to generate speech without a reference. For prosody, put tags in square brackets inline, such as `[laugh]`. They reach the model with the text.
 
 S2-Pro has two autoregressive (AR) models. The Slow AR writes one token per codec frame, and the Fast AR fills in the frame's other nine codebooks. A DAC codec decodes the frames to audio, and the RefEncoder encodes a reference clip.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The default runs on one GPU. The [Fish Audio Research License](https://huggingface.co/fishaudio/s2-pro) limits the weights to research and non-commercial use.
+The default runs on one GPU.
 
-### `fish_s2_pro` {#run-fish-s2-pro}
+<a id="run-fish-s2-pro"></a>
+<a id="configs"></a>
 
-**Text, audio → audio** · one GPU with the default `fish_s2_pro.yaml` · [weights](https://huggingface.co/fishaudio/s2-pro) under Fish Audio Research License (non-commercial)
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[fish_s2_pro]"
-mstar serve fish_s2_pro
-```
-
-Then [send a request](#synthesize).
+<DeployCommand extra="fish_s2_pro" request="synthesize" checkpoints={[
+  {"key": "fish_s2_pro", "label": "s2-pro", "anchor": "run-fish-s2-pro", "weights": "https://huggingface.co/fishaudio/s2-pro", "note": "The Fish Audio Research License allows research and non-commercial use only.",
+   "configs": [{"file": "fish_s2_pro.yaml", "gpus": 1, "name": "One GPU", "layout": "RefEncoder and AR on one worker, codec beside them, at most 64 requests, warmup requests at startup"}]}
+]} />
 
 ## Send a request {#request}
 
@@ -63,12 +66,6 @@ with open("reply.pcm", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `fish_s2_pro.yaml` | 1 | RefEncoder and AR on one worker, codec beside them, cap 64, warmup requests | The default. |
 
 ## Settings and defaults {#options}
 

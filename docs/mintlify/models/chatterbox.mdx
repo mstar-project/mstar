@@ -3,48 +3,41 @@ title: "Chatterbox"
 description: "Choose the English, multilingual or Turbo checkpoint and clone a speaker."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/chatterbox" />
+
 Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Choose `chatterbox` for the English model, `chatterbox_multilingual` for a target language or `chatterbox_turbo` for the Turbo checkpoint.
 
 Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a second, and S3Gen turns them into audio with flow matching and a HiFT vocoder.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatterbox,chatterbox_multilingual]` and start `chatterbox_multilingual`.
+Each default runs on one GPU. The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
-The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
+<a id="run-chatterbox"></a>
+<a id="run-chatterbox-multilingual"></a>
+<a id="run-chatterbox-turbo"></a>
+<a id="configs"></a>
 
-### `chatterbox` {#run-chatterbox}
+<DeployCommand extra="chatterbox" request="synthesize" checkpoints={[
+  {"key": "chatterbox", "label": "Chatterbox", "anchor": "run-chatterbox", "weights": "https://huggingface.co/ResembleAI/chatterbox",
+   "configs": [
+     {"file": "chatterbox.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 30 requests"},
+     {"file": "chatterbox_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]},
+  {"key": "chatterbox_multilingual", "label": "Chatterbox Multilingual", "anchor": "run-chatterbox-multilingual", "weights": "https://huggingface.co/ResembleAI/chatterbox", "extras": ["chatterbox", "chatterbox_multilingual"],
+   "configs": [
+     {"file": "chatterbox_multilingual.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 30 requests"},
+     {"file": "chatterbox_multilingual_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]},
+  {"key": "chatterbox_turbo", "label": "Chatterbox-Turbo", "anchor": "run-chatterbox-turbo", "weights": "https://huggingface.co/ResembleAI/chatterbox-turbo",
+   "configs": [
+     {"file": "chatterbox_turbo.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 50 requests"},
+     {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
+]} />
 
-**Text, audio → audio** · one GPU with the default `chatterbox.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox) under MIT
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
-mstar serve chatterbox
-```
-
-Then [send a request](#synthesize).
-
-### `chatterbox_multilingual` {#run-chatterbox-multilingual}
-
-**Text, audio → audio** · one GPU with the default `chatterbox_multilingual.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox) under MIT
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox,chatterbox_multilingual]"
-mstar serve chatterbox_multilingual
-```
-
-Then [send a request](#synthesize).
-
-### `chatterbox_turbo` {#run-chatterbox-turbo}
-
-**Text, audio → audio** · one GPU with the default `chatterbox_turbo.yaml` · [weights](https://huggingface.co/ResembleAI/chatterbox-turbo) under MIT
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
-mstar serve chatterbox_turbo
-```
-
-Then [send a request](#synthesize).
+The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -73,18 +66,6 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `chatterbox.yaml`, `chatterbox_multilingual.yaml` | 1 | T3 and S3Gen on one worker, at most 30 requests | The default for each checkpoint. |
-| `chatterbox_turbo.yaml` | 1 | T3 and S3Gen on one worker, at most 50 requests | The Turbo default. |
-| `chatterbox_split.yaml`, `chatterbox_multilingual_split.yaml`, `chatterbox_turbo_split.yaml` | 1 | S3Gen on a second worker on the same GPU, with `mps: true` and the same caps | More throughput at high concurrency, with a later first chunk. |
-
-The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

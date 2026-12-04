@@ -3,22 +3,25 @@ title: "Phi-4-multimodal"
 description: "Transcribe and summarize a recording or ask a question about a picture."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/phi4mm" />
+
 Phi-4-multimodal-instruct reads text, audio or still images and returns text. Use it when the question needs both recognition and an answer, such as a summary of a recording.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The default uses one GPU. The checkpoint includes vision and speech adapters, selected automatically for the input modality.
+The default uses one GPU. The checkpoint includes vision and speech adapters, selected automatically for the input modality. Phi-4-multimodal support is in beta.
 
-### `phi4mm` {#run-phi4mm}
+<a id="run-phi4mm"></a>
+<a id="configs"></a>
 
-**Text, image, audio → text** · one GPU with the default `phi4mm.yaml` · [weights](https://huggingface.co/microsoft/Phi-4-multimodal-instruct) under MIT · Beta
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[all]"
-mstar serve phi4mm
-```
-
-Then [send a request](#describe-image).
+<DeployCommand extra="all" request="describe-image" checkpoints={[
+  {"key": "phi4mm", "label": "Phi-4-multimodal-instruct", "anchor": "run-phi4mm", "weights": "https://huggingface.co/microsoft/Phi-4-multimodal-instruct",
+   "configs": [{"file": "phi4mm.yaml", "gpus": 1, "name": "One GPU", "use": "The only shipped config. The LLM and both encoders run on one GPU, with a 131072-token context.", "tested": "H200, Nov 2026"}]}
+]} />
 
 ## Send a request {#request}
 
@@ -59,12 +62,6 @@ text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
 print(text.decode())
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `phi4mm.yaml` | 1 | all on one GPU | The only shipped config: the LLM and both encoders on one GPU, 131072-token context. |
 
 ## Settings and defaults {#options}
 

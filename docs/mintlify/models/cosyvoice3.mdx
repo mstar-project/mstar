@@ -3,24 +3,31 @@ title: "CosyVoice3"
 description: "Clone a speaker from a clip and transcript or serve a directory of preset voices."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/cosyvoice3" />
+
 CosyVoice3 needs either a reference clip or a voice preset supplied by the deployment. Use a transcript of the clip for zero-shot prompting.
 
 CosyVoice3 has three stages. A language model (LM) writes speech tokens at 25 a second, a flow-matching model turns them into mel frames, and a HiFT vocoder turns those into audio.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The default runs the language model, flow model and vocoder on one GPU. The optional `cosyvoice3_split.yaml` layout runs the flow model and vocoder on a second worker on the same GPU under NVIDIA MPS and needs about 67 GB.
+The default runs the language model, flow model and vocoder on one GPU. The optional split layout runs the flow model and vocoder on a second worker on the same GPU under NVIDIA MPS and needs about 67 GB.
 
-### `cosyvoice3` {#run-cosyvoice3}
+<a id="run-cosyvoice3"></a>
+<a id="configs"></a>
 
-**Text, audio → audio** · one GPU with the default `cosyvoice3.yaml` · [weights](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) under Apache-2.0
+<DeployCommand extra="cosyvoice3" request="synthesize" checkpoints={[
+  {"key": "cosyvoice3", "label": "Fun-CosyVoice3-0.5B-2512", "anchor": "run-cosyvoice3", "weights": "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+   "configs": [
+     {"file": "cosyvoice3.yaml", "gpus": 1, "name": "One worker", "layout": "LM, flow and vocoder on one worker, at most 32 requests"},
+     {"file": "cosyvoice3_split.yaml", "gpus": 1, "name": "Flow and vocoder apart", "layout": "Flow and vocoder on a second worker on the same GPU, batches of 16, mps: true", "use": "More throughput, at about 67 GB of GPU memory."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[cosyvoice3]"
-mstar serve cosyvoice3
-```
-
-Then [send a request](#synthesize).
+A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -63,15 +70,6 @@ with open("reply.pcm", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `cosyvoice3.yaml` | 1 | LM, flow and vocoder on one worker, cap 32 | The default. |
-| `cosyvoice3_split.yaml` | 1 | Flow and vocoder on a second worker on the same GPU, batches of 16, `mps: true` | Throughput, at about 67 GB of GPU memory. |
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

@@ -3,33 +3,42 @@ title: "BAGEL"
 description: "Ask about an image, generate one from a prompt, or edit an existing image."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/bagel" />
+
 BAGEL can answer questions about an image, generate an image from text, or edit an existing image. All three tasks use the same checkpoint.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
 Start with the single-GPU default. With classifier-free guidance (CFG), each denoising step runs up to three LLM passes, called branches: the main branch, a text-guidance branch and an image-guidance branch. To place the three branches on separate GPUs, use `bagel_cfg_parallel` with `--gpus 0,1,2`. The vision encoder falls back to PyTorch SDPA when FlashAttention is unavailable.
 
-### `bagel` {#run-bagel}
+<a id="run-bagel"></a>
+<a id="run-bagel-cfg-parallel"></a>
+<a id="configs"></a>
 
-**Text, image → text, image** · one GPU with the default `bagel_single_gpu.yaml` · [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) under Apache-2.0
+<DeployCommand extra="bagel" request="generate-image" checkpoints={[
+  {"key": "bagel", "label": "BAGEL-7B-MoT", "anchor": "run-bagel", "weights": "https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT",
+   "configs": [
+     {"file": "bagel_single_gpu.yaml", "gpus": 1, "name": "One GPU", "tested": "H200, Nov 2026"},
+     {"file": "bagel.yaml", "gpus": 2, "name": "LLM apart", "layout": "Encoders and VAE on GPU 0, LLM on GPU 1", "use": "The LLM gets a GPU of its own."},
+     {"file": "bagel_pd_disaggregated.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Prefill on GPU 0, decode and image generation on GPU 1"},
+     {"file": "bagel_img_disaggregated.yaml", "gpus": 3, "name": "Text and image apart", "layout": "Prefill, decode and image generation each on a GPU", "use": "Text and image traffic run apart."},
+     {"file": "bagel_xpu_tp2.yaml", "gpus": 3, "name": "Intel XPU", "layout": "LLM at TP2", "use": "Intel GPUs, one request at a time."}]},
+  {"key": "bagel_cfg_parallel", "label": "BAGEL-7B-MoT, CFG parallel", "anchor": "run-bagel-cfg-parallel", "weights": "https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT",
+   "configs": [
+     {"file": "bagel_cfg_parallel.yaml", "gpus": 3, "name": "A branch per GPU", "layout": "Main branch, text guidance and image guidance each on a GPU", "use": "Guided generation and edits, one branch per GPU."},
+     {"file": "bagel_cfg_parallel_2gpu.yaml", "gpus": 2, "name": "Two GPUs", "layout": "Main branch on GPU 0, both guidance branches on GPU 1", "use": "Text-to-image with guidance on two GPUs."},
+     {"file": "bagel_xpu_cfg_tp2.yaml", "gpus": 7, "name": "Intel XPU", "layout": "CFG parallel at TP2", "use": "Intel GPUs, one request at a time."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve bagel
-```
+Both keys serve the same checkpoint. For the two Intel configs, see [Intel XPU](/hardware#intel-xpu).
 
-Then [send a request](#generate-image).
+A [walk](/architecture#graph-walks) is one path a request takes through the model, such as prefill, decode or image generation. A custom config that gives the LLM's walks to different GPUs lists `image_gen_head`, `image_gen`, `image_gen_guided2` and `image_gen_guided3` under the GPU that generates images, as `configs/bagel_pd_disaggregated.yaml` does.
 
-### `bagel_cfg_parallel` {#run-bagel-cfg-parallel}
-
-**Text, image → text, image** · three GPUs with the default `bagel_cfg_parallel.yaml` · [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve bagel_cfg_parallel
-```
-
-Then [send a request](#generate-image).
+A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -59,22 +68,6 @@ curl -fsS http://localhost:8000/v1/images/generations \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
   | base64 --decode > image.png
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `bagel_single_gpu.yaml` | 1 | all on one GPU | The default. |
-| `bagel.yaml` | 2 | encoders and VAE on GPU 0, LLM on GPU 1 | The LLM on a GPU of its own. |
-| `bagel_pd_disaggregated.yaml` | 2 | prefill on GPU 0, decode and image generation on GPU 1 | Prefill apart from decode. |
-| `bagel_cfg_parallel_2gpu.yaml` | 2 | main branch on GPU 0, both guidance branches on GPU 1 | Text-to-image with guidance on two GPUs. |
-| `bagel_cfg_parallel.yaml` | 3 | main branch, text guidance and image guidance each on a GPU | Guided generation and edits, one branch per GPU. |
-| `bagel_img_disaggregated.yaml` | 3 | prefill, decode and image generation each on a GPU | Text and image traffic apart. |
-| `bagel_xpu_tp2.yaml`, `bagel_xpu_cfg_tp2.yaml` | 3, 7 | LLM at TP2, or CFG parallel at TP2 | Intel GPUs, one request at a time ([Intel XPU](/hardware#intel-xpu)). |
-
-A [walk](/architecture#graph-walks) is one path a request takes through the model, such as prefill, decode or image generation. A custom config that gives the LLM's walks to different GPUs lists `image_gen_head`, `image_gen`, `image_gen_guided2` and `image_gen_guided3` under the GPU that generates images, as `configs/bagel_pd_disaggregated.yaml` does.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 

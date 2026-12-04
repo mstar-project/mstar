@@ -3,24 +3,27 @@ title: "VoxCPM2"
 description: "Design a voice, clone a speaker or continue a recording at 48 kHz."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/voxcpm2" />
+
 VoxCPM2 generates 48 kHz speech from text. Supply a voice description for voice design, a clip to clone the speaker, or a clip and transcript to continue the recording.
 
 The Talker runs two language models, a base LM and a residual LM, that drive a small diffusion model over audio latents, 160 ms at a time. The VAE decoder turns the latents into audio, and the RefEncoder encodes a reference clip.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
 A partial Hugging Face cache can contain the model weights but omit `audiovae.pth`. Download the full checkpoint before launching the server.
 
-### `voxcpm2` {#run-voxcpm2}
+<a id="run-voxcpm2"></a>
+<a id="configs"></a>
 
-**Text, audio → audio** · one GPU with the default `voxcpm2.yaml` · [weights](https://huggingface.co/openbmb/VoxCPM2) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[voxcpm2]"
-mstar serve voxcpm2
-```
-
-Then [send a request](#synthesize).
+<DeployCommand extra="voxcpm2" request="synthesize" checkpoints={[
+  {"key": "voxcpm2", "label": "VoxCPM2", "anchor": "run-voxcpm2", "weights": "https://huggingface.co/openbmb/VoxCPM2",
+   "configs": [{"file": "voxcpm2.yaml", "gpus": 1, "name": "One GPU", "layout": "RefEncoder and Talker on one worker, with the VAE decoder on a second CUDA stream of the same worker (side_stream: true), at most 32 requests"}]}
+]} />
 
 ## Send a request {#request}
 
@@ -50,12 +53,6 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -H 'Content-Type: application/json' \
   -d '{"input": "The next stop is Central.", "response_format": "wav", "instructions": "A calm, low voice."}' -o reply.wav
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `voxcpm2.yaml` | 1 | RefEncoder and Talker on one worker, with the VAE decoder on a second CUDA stream of the same worker (`side_stream: true`). Cap 32 | The default. |
 
 ## Settings and defaults {#options}
 
