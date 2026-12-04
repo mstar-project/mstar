@@ -267,15 +267,6 @@ export const modelCards = [
     outputs: ["text", "image", "video", "audio", "action"],
   },
   {
-    name: "V-JEPA 2",
-    vendor: "Meta",
-    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
-    href: "/models/vjepa2#run-vjepa2",
-    blurb: "Video embeddings, with an action-conditioned variant.",
-    inputs: ["video", "action"],
-    outputs: ["embedding"],
-  },
-  {
     name: "Waypoint",
     vendor: "Overworld",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/60d35a0307da9c17c7270909/ZNdRiSES_ycJsV4FG3AdS.jpeg",
@@ -292,6 +283,15 @@ export const modelCards = [
     blurb: "Video frames from text, an image and camera poses.",
     inputs: ["text", "image", "camera"],
     outputs: ["video"],
+  },
+  {
+    name: "V-JEPA 2",
+    vendor: "Meta",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
+    href: "/models/vjepa2#run-vjepa2",
+    blurb: "Video embeddings, with an action-conditioned variant.",
+    inputs: ["video", "action"],
+    outputs: ["embedding"],
   },
   {
     name: "π0.5",

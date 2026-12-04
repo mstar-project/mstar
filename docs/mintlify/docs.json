@@ -27,7 +27,7 @@
           "quickstart",
           "hardware",
           "installation",
-          "upgrading"
+          "contribute"
         ]
       },
       {
@@ -44,7 +44,8 @@
               "evaluation",
               "evaluation/full-duplex"
             ]
-          }
+          },
+          "upgrading"
         ]
       },
       {
@@ -55,18 +56,18 @@
             "group": "Text and multimodal chat",
             "pages": [
               "models/qwen",
-              "models/glm",
-              "models/command-a-plus",
               "models/muse-glimmer",
-              "models/ripple",
               "models/phi4mm",
+              "models/ripple",
+              "models/command-a-plus",
+              "models/glm",
               "models/qwen3-omni",
               "models/minicpm-o",
               "models/bagel"
             ]
           },
           {
-            "group": "Speech generation and conversation",
+            "group": "Speech and voice chat",
             "pages": [
               "models/kokoro",
               "models/orpheus",
@@ -85,8 +86,8 @@
               "asr",
               "models/whisper-qwen-asr",
               "models/fastconformer-asr",
-              "models/omnilingual-asr",
-              "models/higgs-audio"
+              "models/higgs-audio",
+              "models/omnilingual-asr"
             ]
           },
           {
@@ -118,11 +119,11 @@
       {
         "group": "Build a model",
         "pages": [
-          "adding_models",
           "architecture",
+          "adding_models",
           "contributing/graph-and-nodes",
-          "contributing/batching-and-placement",
           "contributing/state-contract",
+          "contributing/batching-and-placement",
           "contributing/worked-examples",
           "evaluation/compare",
           "contributing/legacy-resources"
