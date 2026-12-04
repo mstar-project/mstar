@@ -2,20 +2,53 @@
 
 Each refusal comes from the owner of the decision: the state adapter for which pools a state-contract Array declares,
 the pool's layout for what its pages store on the node's SP ranks, and every resource over the pool for what it
-reads. A pool off the contract can be written or read from a model's forward, where no format is asked. Until a
-reader lists fp8, every fp8 deployment is refused by its reader, and none fails later on a worker.
+reads. A pool off the contract can be written or read from a model's forward, where no format is asked.
+
+FlashInfer's paged attention reads fp8 pages on fa2 alone, with the scales folded around its kernels, on an NVIDIA GPU
+of compute capability 8.9 or newer, where Triton writes e4m3. Validation refuses every other reader and setting, and
+names what blocks fp8, so none of them fails later on a worker.
 """
+
+import re
 
 import pytest
 import yaml
-from test_startup_graph_validation import ROOT, _qwen3_asr
+from test_startup_graph_validation import ROOT, _qwen3_5, _qwen3_asr, _validate
 from test_state_build_specs import _gdn
 from test_validate_deployment import _cfg, _mla_llm, _Model, _paged_llm, _problems, _refused, _shard
 
+from mstar import platforms
+from mstar.engine.resources.attn.config import AttentionConfig, AttnBackend, BlockCausalAttentionSpec
+from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
 from mstar.engine.state import Array, Attend, Bidirectional, Causal, KVEntry, PagedNHD, Read, Window
 from mstar.model.base import KVLabel
+from mstar.platforms import CudaPlatform, RocmPlatform
 
 FP8 = {"kv": {"quant": {"format": "fp8_e4m3"}}}
+FA2 = {"backend": "flashinfer", "flashinfer_backend": "fa2"}
+READS_PLAIN = (r"resources\.kv: quant stores the pool in fp8_e4m3, and resource 'attn' \(AttentionSpec\) reads it in "
+               r"bfloat16, float16, float32, float64 only")
+
+
+class _StubCuda(CudaPlatform):
+    """An NVIDIA GPU of compute capability ``capability``, with no device to ask."""
+
+    def __init__(self, capability: tuple[int, int]):
+        self.capability = capability
+
+    def cuda_capability(self, device=None):
+        return self.capability
+
+
+@pytest.fixture
+def gpu(monkeypatch):
+    """The conductor's GPU, which validation reads: an H200 unless a test sets another."""
+
+    def on(platform):
+        monkeypatch.setattr(platforms, "resolve_platform", lambda: platform)
+
+    on(_StubCuda((9, 0)))
+    return on
 
 
 class _Declaring(_Model):
@@ -109,3 +142,72 @@ def test_a_state_op_that_misspells_a_format_fails_at_import():
     with pytest.raises(ValueError, match=r"PagedNHD.formats names \['fp8_e4m'\], which are not KV formats. The "
                                          r"formats are .*, fp8_e4m3"):
         PagedNHD(formats={"fp8_e4m"})
+
+
+def test_a_declared_pool_read_by_flashinfer_on_fa2_validates_from_sm89(tmp_path, gpu):
+    gpu(_StubCuda((8, 9)))
+    _validate(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}))
+
+
+def test_qwen3_5s_shipped_config_validates_with_an_fp8_pool_read_by_flashinfer_on_fa2(tmp_path, monkeypatch, gpu):
+    """Its KV pool is an Array of its full-attention layers. Its GDN state is a pool of its own, which keys snapshots by
+    the KV pool's pages and reads none of them. The model turns decode_fmha on, so the deployment turns it off."""
+    config = yaml.safe_load((ROOT / "configs/qwen3_5_0.8b.yaml").read_text())
+    config["resources"]["kv_cache"] = {"quant": {"format": "fp8_e4m3", "scales": "unit"}}
+    config["resources"]["attn"] = {**FA2, "decode_fmha": False}
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(config))
+    _validate(_qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path))
+
+
+@pytest.mark.parametrize("attn, why", [
+    ({**FA2, "backend": "auto"}, "backend: auto, needs flashinfer"),
+    ({**FA2, "backend": "dense"}, "backend: dense, needs flashinfer"),
+    ({**FA2, "flashinfer_backend": "fa3"}, "flashinfer_backend: fa3, needs fa2"),
+    ({**FA2, "decode_fmha": True}, "decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only"),
+], ids=["auto", "dense", "fa3", "decode_fmha"])
+def test_an_attention_on_any_backend_or_kernel_but_flashinfer_fa2_is_refused_saying_which(attn, why, tmp_path, gpu):
+    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}), rf"{READS_PLAIN} \({why}\)$")
+
+
+def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, gpu):
+    resources = {"kv": {**FP8["kv"], "context_parallel": True}, "attn": FA2}
+    problems = _problems(_Declaring(_kv()), _cfg(tmp_path, resources=resources))
+    why = "context_parallel: true, whose attention doesn't fold the scales"
+    assert any(re.search(rf"{READS_PLAIN} \({why}\)$", problem) for problem in problems), problems
+
+
+@pytest.mark.parametrize("platform, why", [
+    (RocmPlatform(), "a rocm host, needs an NVIDIA GPU of compute capability 8.9"),
+    (_StubCuda((8, 0)), "compute capability 8.0, needs an NVIDIA GPU of compute capability 8.9"),
+], ids=["rocm", "sm80"])
+def test_a_gpu_that_doesnt_write_e4m3_is_refused_saying_which(platform, why, tmp_path, gpu):
+    gpu(platform)
+    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": FA2}), rf"{READS_PLAIN} \({why}\)$")
+
+
+def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
+    gpu(_StubCuda((8, 0)))
+    attn = {"backend": "dense", "flashinfer_backend": "fa3", "decode_fmha": True}
+    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}),
+             rf"{READS_PLAIN} \(backend: dense, needs flashinfer; flashinfer_backend: fa3, needs fa2; "
+             r"decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only; compute capability 8\.0, needs an "
+             r"NVIDIA GPU of compute capability 8\.9\)$")
+
+
+def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gpu):
+    block = BlockCausalAttentionSpec(
+        "attn", {"llm"}, AttentionConfig("kv", backend=AttnBackend.FLASHINFER, flashinfer_backend="fa2"), block_size=4,
+    )
+    problems = _problems(_paged_llm(block), _cfg(tmp_path, resources=FP8))
+    assert "resources.kv: quant stores the pool in fp8_e4m3, and resource 'attn' (BlockCausalAttentionSpec) reads it " \
+           "in bfloat16, float16, float32, float64 only (no GPU run has read fp8 pages through block-causal plans)" \
+           in problems, problems
+
+
+def test_a_dsa_resource_over_an_mla_pool_is_refused(tmp_path, gpu):
+    model = _mla_llm()
+    model._specs.append(DSASpec("dsa", {"llm"}, DSAConfig("kv", topk=4)))
+    problems = _problems(model, _cfg(tmp_path, resources=FP8))
+    assert "resources.kv: quant stores the pool in fp8_e4m3, and resource 'dsa' (DSASpec) reads it in bfloat16, " \
+           "float16, float32, float64 only" in problems, problems
