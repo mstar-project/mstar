@@ -12,7 +12,15 @@ from dataclasses import dataclass, field, replace
 from enum import Enum, StrEnum
 from typing import TYPE_CHECKING, NamedTuple
 
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, RoutingContext, check_sizes
+import torch
+
+from mstar.engine.resources.spec import (
+    NodeResourceSpec,
+    ResourceReqConfig,
+    RoutingContext,
+    check_sizes,
+    parse_yaml_dtype,
+)
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -48,6 +56,8 @@ class KVConfig(ABC):
     num_kv_heads: int
     head_dim: int
     num_qo_heads: int | None = None
+    # storage dtype of the pages or ring; None takes the nodes' resolved dtype
+    dtype: torch.dtype | None = None
 
     def __post_init__(self):
         if self.num_layers < 1:
@@ -94,6 +104,15 @@ class KVConfig(ABC):
         the rest raise — a paged key against a ring config is a typo, and the
         spec's contract is that a typo is loud.
         """
+
+    def capacity_problem(
+        self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
+        axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """Why ``spec``'s pool can't hold ``requests`` requests at once, each opened with ``request``, on node groups
+        of ``axis_sizes`` (as `NodeResourceSpec.capacity_problem` takes them), or None. None by default, for a pool its
+        window sizes rather than its requests."""
+        return None
 
 
 DEFAULT_PAGE_SIZE = 128
@@ -321,6 +340,41 @@ class PagedKVConfig(KVConfig):
             layout.pages(caps, group.page_size, group.retention) for group in later
         )
 
+    def capacity_problem(
+        self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
+        axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """Each request holds the pages ``request`` lays out at its caps, or one stream of ``max_seq_len`` where it
+        lays out none, next to the sink page."""
+        # In arena pages. A stream of max_seq_len holds every token of every group, a window's too, since a one-step
+        # prefill keeps its whole prompt until it commits. A pool placed by position over a node group's ranks pages
+        # its window groups as `placed_groups` does.
+        per_request = max(
+            request.pages(spec.nodes, request.loop_caps or {}, pool) if request is not None
+            else sum(-(-self.max_seq_len // group.page_size) for group in pool.groups)
+            for pool in (self, *self._placed(spec, axis_sizes))
+        )
+        need = 1 + requests * per_request
+        if need <= self.num_units:
+            return None
+        return (
+            f"{requests} concurrent requests (max_concurrent_requests) need {self.pages_of(need, round_up=True)} pages "
+            f"of resources.{spec.resource_key} ({self.pages_of(per_request, round_up=True)} per request and the sink "
+            f"page), which has {self.max_num_pages}; raise max_num_pages, or lower max_concurrent_requests or the "
+            "tokens a request may hold"
+        )
+
+    def _placed(self, spec: "KVSpec", axis_sizes: Sequence[Mapping[str, int]]) -> "list[PagedKVConfig]":
+        """This config as each node group of ``axis_sizes`` pages it, where it sets ``context_parallel``.
+        A group it can't place on is validation's to report."""
+        placed = []
+        for sizes in axis_sizes if self.context_parallel else ():
+            try:
+                placed.append(self.paged_for(spec.resource_key, sizes["tp"], sizes["sp"]))
+            except ValueError:
+                pass
+        return placed
+
     @property
     def latent_dim(self) -> int:
         """Per-token cache width under MLA."""
@@ -336,9 +390,12 @@ class PagedKVConfig(KVConfig):
         prefix_cache_salt: str | None = None,
         prefix_cache: bool | None = None,
         prefix_cache_tp: bool | None = None,
+        dtype: str | torch.dtype | None = None,
         context_parallel: bool | None = None,
     ) -> None:
-        """How much cache this deployment gets, and how it is cut up."""
+        """How much cache this deployment gets, how it is cut up, and its dtype."""
+        if dtype is not None:
+            self.dtype = parse_yaml_dtype(dtype)
         for name, value in (
             ("max_num_pages", max_num_pages),
             ("page_size", page_size),
@@ -410,13 +467,17 @@ class RingKVConfig(KVConfig):
                 "zero sessions refuses every request at admit."
             )
 
-    def apply_yaml_overrides(self, num_sessions: int | None = None, **kwargs) -> None:
-        """``num_sessions`` only. Nothing else here is a deployment knob."""
+    def apply_yaml_overrides(
+        self, num_sessions: int | None = None, dtype: str | torch.dtype | None = None, **kwargs,
+    ) -> None:
+        """``num_sessions`` and ``dtype`` only. Nothing else here is a deployment knob."""
         if kwargs:
             raise TypeError(
                 "ring KV geometry is a checkpoint fact, not a deployment tunable; "
                 f"got {sorted(kwargs)}"
             )
+        if dtype is not None:
+            self.dtype = parse_yaml_dtype(dtype)
         if num_sessions is not None:
             if (
                 not isinstance(num_sessions, int)
@@ -866,6 +927,12 @@ class KVSpec(NodeResourceSpec):
         """Forwarded to the config: which keys are legal is a property of the
         storage strategy, so the config answers for them."""
         self.config.apply_yaml_overrides(**kwargs)
+
+    def capacity_problem(
+        self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """Forwarded to the config, as `apply_yaml_overrides` is: how requests fill a pool is the storage strategy's."""
+        return self.config.capacity_problem(self, requests, request, axis_sizes)
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)

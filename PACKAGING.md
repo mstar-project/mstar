@@ -14,8 +14,13 @@ mstar --help
 ```
 
 `mstar-project` and `mstar-serve` are alias packages (under
-`packaging/aliases/`) that carry no code and just depend on `mstar-ai`, so
-`pip install mstar-project` resolves to the same thing. They mirror mstar-ai's
+`packaging/aliases/`) that carry no code and just depend on `mstar-ai` of
+their own version (from the alias release after 0.3.0; 0.3.0's and earlier
+require any `mstar-ai`), so `pip install mstar-project` resolves to the same thing
+and `pip install -U mstar-project` upgrades the engine too (with the extras a
+user installed, `pip install -U "mstar-project[all]"`, or a new release's new
+optional dependencies are left out; with both aliases installed, upgrade both
+in one command, or the one left behind holds the engine back). They mirror mstar-ai's
 extras, so `pip install "mstar-project[all]"` forwards to `mstar-ai[all]`. Keep
 their `[project.optional-dependencies]` in sync when mstar-ai's extras change.
 PyPI treats `mstar-ai`, `mstar_ai`, `mstar.ai` and `MSTAR-AI` as one name.
@@ -42,7 +47,8 @@ both with setuptools-rust only when `CIBUILDWHEEL=1`; every other build,
 including `pip install -e .`, is pure Python, and a checkout builds the Rust
 parts with maturin and cargo (docs/installation.rst). pip picks the matching
 manylinux wheel and falls back to the pure one elsewhere, which can import
-mstar but cannot serve until the extension is built (docs/installation.rst).
+mstar but cannot serve until the extension and `mstar-server` are built
+(docs/installation.rst).
 
 - **Compiler.** `rust-toolchain.toml` at the repo root pins the Rust version
   for CI, the release wheels and local builds. Bump it there.
@@ -84,13 +90,15 @@ Version lives in `pyproject.toml` (`[project] version`), and the alias
 packages carry the same version in `packaging/aliases/*/pyproject.toml`. To
 release:
 
-1. Bump the version in all three pyproject files and land it on `main`.
-2. Publish a GitHub Release with a matching tag (e.g. `v0.2.1`). The workflow
+1. Bump the version in all three pyproject files, and the aliases' `mstar-ai==` pin with it
+   (test/ci/test_alias_packages.py checks both), and land it on `main`.
+2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages
    and uploads them over Trusted Publishing (OIDC, no token stored in the
-   repo); the Linux Rust wheels above go up in a job of their own. The `pypi`
-   environment asks one of its reviewers to approve each publishing job first.
+   repo), in one `pypi` job that one reviewer of the `pypi` environment
+   approves: the Linux Rust wheels above first, then the sdist and the pure
+   wheel, then the aliases.
 
 One-time PyPI setup: each project needs a pending Trusted Publisher (owner
 `mstar-project`, repo `mstar`, workflow `release.yml`, environment `pypi`).
@@ -121,4 +129,4 @@ cibuildwheel (Docker) with the workflow's `CIBW_*` settings. The workflow
 builds and checks them without publishing, for CPython 3.12 only, on any pull
 request that touches `rust/`, the build files or the workflow, and from the
 Actions tab on any branch (`Run workflow`); only a published Release builds
-all three versions and runs the publishing jobs.
+all three versions and runs the publishing job.

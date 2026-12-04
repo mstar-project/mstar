@@ -159,7 +159,6 @@ def test_the_spec_builds_the_manager_its_config_and_its_prefix_variant():
         resource_key="pos", nodes={"LLM"},
         config=PositionConfig(kv_cache="kv", rotary_dim=ROTARY_DIM, longrope=LONGROPE),
     )
-    assert spec.request_config({}) is None and spec.prefix_variant({}) is None
     assert spec.request_config({MAX_POSITION_KWARG: 16}) == PositionReqConfig(max_position=16)
     assert spec.prefix_variant({MAX_POSITION_KWARG: 16}) is None
     assert spec.prefix_variant({MAX_POSITION_KWARG: 17}) == b"longrope-long"
@@ -168,7 +167,10 @@ def test_the_spec_builds_the_manager_its_config_and_its_prefix_variant():
     assert plain.prefix_variant({MAX_POSITION_KWARG: 17}) is None
 
     kv = SimpleNamespace(config=SimpleNamespace(max_seq_len=MAX_SEQ_LEN, head_dim=32))
-    info = SimpleNamespace(device=torch.device("cpu"), kv_dtype=torch.bfloat16, dependency=lambda key: kv)
+    info = SimpleNamespace(
+        device=torch.device("cpu"), resolve_dtype=lambda declared, key: declared or torch.bfloat16,
+        dependency=lambda key: kv,
+    )
     assert type(PositionManager.build(spec, info)) is LongRopeManager
     assert type(PositionManager.build(plain, info)) is RopeManager
 

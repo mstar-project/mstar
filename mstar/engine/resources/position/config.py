@@ -125,7 +125,7 @@ class PositionConfig:
     # about a bf16 ulp from a float32 table. CUDA needs a rotary_dim that is a
     # multiple of 32 for a table with NeoX pairing, of 16 with GPT-J pairing
     # (`check_table_rotary_dim`). XPU rotates from a table in rope_dtype or the
-    # KV dtype and refuses any other value.
+    # nodes' dtype and refuses any other value.
     rope_table_dtype: torch.dtype | None = None
 
     low_freq_factor: float | None = None
@@ -136,6 +136,12 @@ class PositionConfig:
     # table, rounded to ``rope_table_dtype`` when that is set; a request picks
     # the long one with ``MAX_POSITION_KWARG`` (`PositionSpec.request_config`).
     longrope: LongRoPE | None = None
+
+    # False when nothing rotates through `RopeManager.apply_qk`: the model applies
+    # its own RoPE (Qwen3.5's and the Cosmos3 reasoner's MRoPE), or none (learned
+    # positions), and reads only the positions. On AMD GPUs the manager then
+    # builds no cos/sin cache; a call that rotates anyway runs on the fly.
+    rotates: bool = True
 
     @property
     def llama31_params(self) -> dict[str, float]:
@@ -169,10 +175,16 @@ class PositionSpec(NodeResourceSpec):
     def request_config(self, model_kwargs: dict | None) -> "PositionReqConfig | None":
         """Under LongRoPE, the length the request's table is chosen by, from
         ``MAX_POSITION_KWARG``, which a model sets in ``process_prompt`` (the data worker
-        drops a client's); without it, the short table."""
-        length = (model_kwargs or {}).get(MAX_POSITION_KWARG)
-        if length is None or self.config.longrope is None:
+        drops a client's)."""
+        if self.config.longrope is None:
             return None
+        length = (model_kwargs or {}).get(MAX_POSITION_KWARG)
+        if length is None:
+            raise RuntimeError(
+                f"position resource {self.resource_key!r} picks each request's LongRoPE table by "
+                f"{MAX_POSITION_KWARG!r}, which the model's process_prompt didn't set, so the request would rotate "
+                "with the short table whatever its length"
+            )
         return PositionReqConfig(max_position=length)
 
     def prefix_variant(self, model_kwargs: dict | None) -> bytes | None:

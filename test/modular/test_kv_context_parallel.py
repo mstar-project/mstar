@@ -32,6 +32,7 @@ from mstar.engine import engine as engine_mod
 from mstar.engine.accelerator_graph_config import BatchedAcceleratorGraphConfig
 from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
 from mstar.engine.engine import Engine
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn import base as attn_base
 from mstar.engine.resources.attn import flashinfer as fi_mod
 from mstar.engine.resources.attn.base import AttentionManager
@@ -258,7 +259,6 @@ class _DependentSpec(NodeResourceSpec):
 
 
 class _Submodule:
-    disable_autocast = True
     forward = forward_batched = None
 
     def requires_grad_(self, flag):
@@ -266,6 +266,11 @@ class _Submodule:
 
     def bind_node_resources(self, resources):
         self.resources = resources
+
+
+def _bf16(*nodes: str) -> dict[str, NodePrecision]:
+    """Nodes that compute in bf16, the dtype their resources take."""
+    return {node: NodePrecision(torch.bfloat16) for node in nodes}
 
 
 @pytest.mark.parametrize("supports", [False, True])
@@ -284,6 +289,7 @@ def test_an_sp_placed_node_shards_heads_over_tp_and_refuses_a_dependent_without_
     engine = Engine(graph_runtime=None)
     load = lambda: engine.load_model(  # noqa: E731
         {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+        node_precisions=_bf16(NODE),
     )
     if not supports:
         with pytest.raises(ValueError, match=f"'dependent'.*does not support context parallelism.*'{KV_CACHE}'"):
@@ -329,6 +335,7 @@ def test_attention_over_a_placed_pool_that_cant_plan_it_is_refused_at_load(kv, a
     with pytest.raises(ValueError, match=f"'attn' .{manager}. does not support context parallelism.*'kv'"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            node_precisions=_bf16(NODE),
         )
 
 
@@ -352,6 +359,7 @@ def test_a_node_that_splits_its_steps_owns_its_recurrent_layers_and_refuses_what
     def load(specs):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            node_precisions=_bf16(NODE),
         )
 
     load(specs)
@@ -376,7 +384,7 @@ def test_a_node_that_splits_its_steps_refuses_block_causal_attention():
     with pytest.raises(ValueError, match="does not support steps split over SP ranks"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule()}, specs=specs, parallel_groups=_sp_groups(NODE), device=CPU,
-            transfer_engine_info=None,
+            transfer_engine_info=None, node_precisions=_bf16(NODE),
         )
 
 
@@ -399,6 +407,7 @@ def test_a_read_no_exchange_serves_on_a_node_that_splits_its_steps_is_refused_at
         engine.load_model(
             {NODE: _Submodule()}, specs=specs,
             parallel_groups=_sp_groups(NODE), device=CPU, transfer_engine_info=None, model=model,
+            node_precisions=_bf16(NODE),
         )
 
 
@@ -418,7 +427,7 @@ def test_a_resource_over_nodes_that_split_heads_differently_is_refused(monkeypat
     with pytest.raises(ValueError, match="'shared' serves nodes that split heads different ways"):
         Engine(graph_runtime=None).load_model(
             {NODE: _Submodule(), other: _Submodule()}, specs=[_SharedSpec(resource_key="shared", nodes={NODE, other})],
-            parallel_groups=groups, device=CPU, transfer_engine_info=None,
+            parallel_groups=groups, device=CPU, transfer_engine_info=None, node_precisions=_bf16(NODE, other),
         )
 
 
@@ -528,7 +537,7 @@ def _cp_attention(
         spec.shard_key = "shard"
         dependencies["shard"] = SeqShardSpec("shard", {NODE}, ("main",), 0, exchange=exchange)
     info = EngineResourceInfo(
-        device=device, joint_comm_group=joint, kv_dtype=dtype, dependencies=dependencies,
+        device=device, joint_comm_group=joint, compute_dtype=dtype, dependencies=dependencies,
         # SP placement replicates the node over the SP ranks, heads split over TP alone
         replicated_over_sp=joint.sp_group.world_size > 1,
     )
@@ -797,7 +806,7 @@ def _window_split(group: CommGroup) -> None:
         SeqShardSpec("shard", {NODE}, ("main",), 0, exchange="all_gather"),
     ])
     window = specs["window"]
-    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, replicated_over_sp=True)
+    info = EngineResourceInfo(device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, replicated_over_sp=True)
     attn = AttentionManager.build(window, replace(info, dependencies={k: specs[k] for k in window.depends_on()}))
     assert attn._split_exchange == "kv_gather"
     shard = SequenceShard.build(specs["shard"], info)
@@ -1035,6 +1044,11 @@ class _OneRank:
     def __init__(self, case: _Case):
         self.case = case
 
+    def _add_read(self, layer, q, *, keep, k, v):
+        assert keep is None, "this fake keeps every add"
+        self.add(layer, k=k, v=v)
+        return self.read(layer, q)
+
     def add(self, layer, *, k, v):
         new, at = torch.stack([k, v], 1), 0
         for kv, (context, n) in zip(self.case.keys, self.case.rows, strict=True):
@@ -1123,7 +1137,7 @@ def _layer_over_ranks(rank, world, store, split=None):
             state={KV_CACHE: ArrayStep()}, segments=tuple(
                 Segment(view.request_id, "main", new) for view, (_, new) in zip(case.views, case.rows, strict=True)
             ),
-            ctx=types.SimpleNamespace(replays=False, capture=False, graph_walk=PREFILL_TEXT),
+            ctx=types.SimpleNamespace(replays=False, capture=False, graph_walk=PREFILL_TEXT), combined_labels={},
         )
         for opened in (handle, bracket):
             opened.begin_step(step)
@@ -1352,7 +1366,8 @@ def test_a_ring_deployment_loads_with_the_pool_it_stripes_by_planned_before_its_
     ]
     apply_yaml_overrides(specs, {"resources": {"kv": {"context_parallel": True}, "a_shard": {"exchange": "ring"}}})
     engine = Engine(graph_runtime=None)
-    engine.load_model({NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None)
+    engine.load_model({NODE: _Submodule()}, specs=specs, parallel_groups=groups, device=CPU, transfer_engine_info=None,
+                      node_precisions=_bf16(NODE))
     order = engine._runner.order
     assert order.index("kv") < order.index("a_shard") < order.index("attn"), order
 
@@ -1422,7 +1437,7 @@ def _cosmos3_resources(model, joint: JointGroups) -> dict:
     by_key = resolve_spec_dependencies(specs)
     res = {
         key: build_resource(spec, EngineResourceInfo(
-            device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, nodes=frozenset(spec.nodes),
+            device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, nodes=frozenset(spec.nodes),
             dependencies={dep: by_key[dep] for dep in spec.depends_on()},
         ))
         for key, spec in by_key.items()
@@ -1776,7 +1791,8 @@ def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, ba
     """One SP-placed server hung in an fa2 prefill, cause unknown: a warning wherever an SP-placed
     pool prefills on fa2, and a TP-placed pool doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability)
+    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
+    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
     monkeypatch.setattr(attn_base, "current_platform", platform)
     if over_sp:
@@ -1785,7 +1801,7 @@ def test_fa2_over_an_sp_placed_pool(monkeypatch, caplog, over_sp, capability, ba
         joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
     with caplog.at_level(logging.WARNING, logger=fi_mod.logger.name):
         # nothing here touches the device but the check of its type, so no GPU is needed
-        _cp_attention(joint, torch.device("cuda", 0), torch.float32, flashinfer_backend=backend)
+        _cp_attention(joint, torch.device("cuda", 0), torch.bfloat16, flashinfer_backend=backend)
     assert any("fa2" in r.getMessage() for r in caplog.records) == (outcome == "warned")
 
 
@@ -1800,7 +1816,8 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     node's lockstep steps: the same rule as the placed layers, naming the attention to change. A
     TP-placed pool's window doesn't care."""
     monkeypatch.setenv("MSTAR_WORKSPACE_BUFFER_MB", "1")
-    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability)
+    # an NVIDIA GPU of this capability (AUTO asks the platform whether it is ROCm)
+    platform = types.SimpleNamespace(cuda_capability=lambda device=None: capability, is_rocm=lambda: False)
     monkeypatch.setattr(fi_mod, "current_platform", platform)
     monkeypatch.setattr(attn_base, "current_platform", platform)
     if over_sp:
@@ -1820,7 +1837,7 @@ def test_fa2_over_an_sp_placed_pool_holds_for_a_windows_layers(
     ])
     window = specs["window"]
     # nothing here touches the device but the check of its type, so no GPU is needed
-    info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, kv_dtype=torch.float32,
+    info = EngineResourceInfo(device=torch.device("cuda", 0), joint_comm_group=joint, compute_dtype=torch.bfloat16,
                               replicated_over_sp=over_sp, dependencies={"kv": kv})
     attn = AttentionManager.build(window, info)
     resources = {"kv": types.SimpleNamespace(placement=kv.config.place(joint, "kv"))}
@@ -1880,7 +1897,7 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
     from mstar.engine.state import ArrayStep
     from mstar.engine.state.adapters import node_handles, node_resources, state_steps
     from mstar.model.components import MoeParallelConfig
-    from mstar.model.qwen3_omni.components.attention import qk_norm_rope_table_kv_write
+    from mstar.model.qwen3_omni.components.attention import qk_norm_rope_table_attend
     from mstar.model.qwen3_omni.components.thinker import Qwen3OmniThinkerModel
     from mstar.model.qwen3_omni.config import (
         THINKER_ATTN,
@@ -1945,7 +1962,7 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
         def run(split: bool, compiled: bool) -> list[torch.Tensor]:
             res = {
                 key: build_resource(spec, EngineResourceInfo(
-                    device=CPU, joint_comm_group=joint, kv_dtype=torch.float32, nodes=frozenset(spec.nodes),
+                    device=CPU, joint_comm_group=joint, compute_dtype=torch.float32, nodes=frozenset(spec.nodes),
                     dependencies={dep: by_key[dep] for dep in spec.depends_on()},
                     replicated_over_sp=placed,
                 ))
@@ -1989,7 +2006,7 @@ def _thinker_over_ranks(rank, world, store, placed, exchange):
                 # on CUDA the state op fuses the write (CPU always takes its reference): never on a step that
                 # exchanges, and on the copied decode over KV stored by position, which reads only the pages
                 kv = handles[THINKER_KV]
-                kv.fused_ops = frozenset({qk_norm_rope_table_kv_write.op.name})
+                kv.fused_ops = frozenset({qk_norm_rope_table_attend.op.name})
                 if decode and placed and not splits:
                     assert kv.fused_ops
                 else:

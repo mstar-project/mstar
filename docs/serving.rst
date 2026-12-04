@@ -82,6 +82,15 @@ mstar serve
      - off
      - Serve Prometheus metrics at ``/metrics`` (see :ref:`serving-metrics`).
        Needs ``.[metrics]``.
+   * - ``--enable-nvtx``
+     - off
+     - Emit NVTX markers for CUDA profiling. Disabled on XPU and CPU.
+   * - ``--timeout``
+     - ``600``
+     - Per-request timeout (seconds).
+   * - ``--tcp-transfer-device``
+     - (auto)
+     - Network device for TCP tensor transport.
 
 Each model maps to a default config (override with ``--config``):
 
@@ -199,13 +208,13 @@ set.
 .. code-block:: bash
 
    export MSTAR_API_KEY="$(openssl rand -hex 32)"
-   mstar serve qwen3_omni            # or: mstar-serve --config ... [--rust-frontend]
+   mstar serve qwen3_omni            # or: mstar-serve --config ... [--python-frontend]
 
 With a key set, every HTTP route except ``/health`` and ``/metrics`` (see
 :ref:`serving-metrics`) answers ``401`` unless the request carries
 ``Authorization: Bearer <key>``, and WebSocket routes (``/v1/realtime``,
 ``/generate/ws``) refuse the handshake without it. The check is one middleware over the
-whole app (FastAPI and the Rust frontend alike), and the comparison takes the same time
+whole app (``mstar-server`` and the Python frontend alike), and the comparison takes the same time
 however much of the key matches. CORS preflights still get their answer, since browsers
 send them without credentials. ``--api-key`` overrides the environment variable, but
 prefer the variable: a command-line flag is visible to every local user in the process
@@ -280,7 +289,7 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
      - *(optional)* ``true`` runs the workers as clients of a CUDA MPS control daemon the
        conductor starts in a private directory, so workers that share a GPU overlap their
        kernels instead of time-slicing (the ASR ``*_split`` configs, and the speech ones:
-       ``chatterbox*_split``, ``omnivoice_split``, ``cosyvoice3_split``, ``qwen3tts_split``). NVIDIA only, and it
+       ``chatterbox*_split``, ``omnivoice_split``, ``cosyvoice3_split``, ``qwen3tts_split``, ``qwen3tts_base_split``). NVIDIA only, and it
        needs ``nvidia-cuda-mps-control`` on ``PATH``. The conductor stops the daemon on
        shutdown; on Linux the daemon also gets SIGTERM if the conductor is killed. Default
        ``false``.
@@ -324,8 +333,9 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
        55-90% as binary PCM, and digital silence to 1-2%, but compressing every frame
        costs the event loop: about 8% of it at 32 live Nemotron VoiceChat calls on
        ``/generate/ws``, whose configs turn it off. Turn it off where the server's
-       event loop, not the network, is the bottleneck. The Rust frontend
-       (``--rust-frontend``) offers no deflate, whatever this says.
+       event loop, not the network, is the bottleneck. ``mstar-server``, the default
+       frontend, offers no deflate whatever this says, so this applies only under
+       ``--python-frontend``.
    * - ``ws_max_message_mb``
      - *(optional)* The largest WebSocket message the server reads, in MiB, on every
        WebSocket route; by default the HTTP body limit, ``MSTAR_MAX_BODY_MB``. A larger one
@@ -526,12 +536,13 @@ them by that name:
      kv_cache:
        max_num_pages: 1024      # also: page_size, max_seq_len, cpu_offload_pages,
                                 # prefix_cache, prefix_cache_salt, prefix_cache_tp,
-                                # context_parallel
+                                # context_parallel, dtype
      talker_attn:
-       flashinfer_backend: fa2  # also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha
+       flashinfer_backend: fa2  # also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha,
+                                # dtype
      vit_attn:                  # a cacheless (ragged) attention resource
        max_segments_per_request: 2  # also: max_segments_per_step, max_tokens_per_request,
-                                    # flashinfer_backend
+                                    # flashinfer_backend, dtype
      seq_shard:                 # a node's sequence shard (SP ranks)
        min_tokens: 2048         # steps below this run copied on every SP rank; also: exchange
      linear_attn:               # a recurrent layer's resource (GDN, Mamba-2)
@@ -555,6 +566,35 @@ whose vocabulary is past 4096 has them by default (see ``SamplerSpec`` in
 :doc:`adding_models`), so a deployment that never samples greedily can save their capture
 memory and time this way.
 
+``dtype`` (for example ``dtype: bfloat16``) sets one resource's storage dtype: a float
+of 16 bits or more. fp8 and fp4 are refused, since a quantized cache needs scales, not a
+cast. A paged KV cache in float32 is a load error too: the attention backends that read
+paged caches take float16 and bfloat16 only. Paged and ring KV caches,
+attention, cross-attention and ragged attention accept it. Without it, a resource takes
+the dtype its model declared for it, and otherwise the dtype of the nodes that use it. An
+attention resource takes its KV cache's dtype before its nodes'. Without autocast, a node's
+dtype is its param dtype; under autocast, the autocast dtype. A resource whose nodes keep
+their build dtypes without autocast, or compute in different dtypes, and that declares no
+dtype fails at load. The full resolution order is in :doc:`adding_models`.
+
+**Node precision.** Each node runs under the precision policy its model declares: the
+dtype its params are cast to, the modules kept fp32, and whether its forward runs under
+autocast. A ``nodes:`` block tightens it for one deployment:
+
+.. code-block:: yaml
+
+   nodes:
+     LLM:
+       precision:
+         param_dtype: float32     # also: fp32_modules: [...], autocast: false
+
+YAML can turn autocast off but not on, add fp32 modules but not remove the model's, and
+cannot give a param dtype to a node pinned to its build dtype. A block that widens a
+tensor the model allocates narrower fails at load, since its weights would load already
+rounded. That includes ``param_dtype: float32``, or an added fp32 module, for a node
+whose model builds it in bfloat16 whatever the policy says.
+The old model-wide ``autocast_dtype:`` key raises an error at load. See :doc:`adding_models`.
+
 ``prefix_cache: false`` turns cross-request prefix reuse off for that cache, and
 ``prefix_cache_salt`` keeps two otherwise identical deployments off each other's
 cached pages. A single request opts out by sending ``prefix_cache=False``, which
@@ -568,9 +608,9 @@ a sliding window (``AttentionConfig.sliding_window``) has no prefix cache yet: i
 ``prefix_cache: true`` on it is refused.
 
 A node on ``sp_size`` above 1 shares each step over its SP ranks along two axes. A model that
-declares a sequence shard (a ``SeqShard``: Qwen3.5's LLM, Qwen3-Omni's Thinker and the DiTs of
-LTX-2.5, Wan2.2 and MiniMax-H3; a ``SeqShardSpec``: Cosmos3's DiT and MiniMax-H3's video
-decoder) splits a step's tokens over them; its ``min_tokens`` runs smaller steps copied on every
+declares a sequence shard (a ``SeqShard``: Qwen3.5's LLM, Qwen3-Omni's Thinker, the DiTs of
+LTX-2.5, Wan2.2 and MiniMax-H3, and MiniMax-H3's video decoder; a ``SeqShardSpec``: Cosmos3's
+DiT) splits a step's tokens over them; its ``min_tokens`` runs smaller steps copied on every
 rank instead (default 0: every step that can split does). A captured step decides from its
 bucket's size, not its prompt's. A node with a resource whose split steps run eagerly only (a
 ring, ``kv_gather``, a recurrent layer such as Qwen3.5's) never splits a captured step: the
@@ -821,7 +861,7 @@ before it spawns the workers, run every worker as its client so their kernels ov
 and quit the daemon at shutdown. The daemon uses a private pipe directory, so other
 processes on the GPU are unaffected. ``nvidia-cuda-mps-control`` (part of the NVIDIA
 driver) must be on ``PATH``. The ``*_split.yaml`` configs for Whisper, Qwen3-ASR, the three
-Chatterbox models, OmniVoice and CosyVoice3 set it, and so does ``qwen3tts_split.yaml`` (the 0.6B).
+Chatterbox models, OmniVoice and CosyVoice3 set it, and so do ``qwen3tts_split.yaml`` (the 0.6B) and ``qwen3tts_base_split.yaml``.
 
 **A light node beside a heavy one, on one worker.** ``side_stream: true`` on a node
 group runs that node's steps on a lane of their own instead of the worker's main chain:
@@ -1219,8 +1259,8 @@ Prometheus metrics at ``GET /metrics``. It needs the ``metrics`` extra
 hint. Off by default, and ``/metrics`` answers 404 then. Like ``/health``, it needs no
 API key even when one is set, the usual convention for scrape endpoints. It exposes
 request counts, latencies and the model name (never prompts or outputs); if that
-matters for a deployment, keep the port on an internal network. With
-``--rust-frontend``, ``mstar-server`` serves the same text: it asks the API server for
+matters for a deployment, keep the port on an internal network.
+``mstar-server`` serves the same text as the Python frontend: it asks the API server for
 it over the bridge, so both frontends show the same names, and it answers ``503`` if the
 bridge does not reply within two seconds, as ``/health`` does.
 
@@ -1256,8 +1296,8 @@ warmup requests. Every family has a ``model_name`` label (the config's ``model``
   ``MSTAR_MAX_CONCURRENT_REQUESTS`` cap turns a request away. ``route`` is the route's
   path as declared (``/v1/chat/completions``), ``unmatched`` when no route matches.
   A request that was submitted and then failed counts once, as an ``error`` in
-  ``mstar_requests_total``, never here. WebSocket handshakes are not counted. With
-  ``--rust-frontend``, ``mstar-server`` keeps these counts and sends them with each
+  ``mstar_requests_total``, never here. WebSocket handshakes are not counted.
+  ``mstar-server`` keeps these counts and sends them with each
   ``/metrics`` request, so the API server exports them under the same name.
 - ``mstar_request_queue_seconds{model_name, output_modalities}``: histogram over
   successful requests, from the conductor taking the request in to admitting it for

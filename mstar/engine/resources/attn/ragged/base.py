@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.attn.base import EagerSlotKey
+from mstar.engine.resources.attn.base import EagerSlotKey, sp_split_ranks
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.ragged.config import (
     KeyPrefixAttentionStep,
@@ -45,6 +45,7 @@ from mstar.engine.resources.sequence_shard import (
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.kernels.registry import describe_rows
 from mstar.kernels.table import Choice, Rows
+from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -54,10 +55,27 @@ def resolve_ragged_attn_backend(
 ) -> RaggedAttnBackend:
     """Ragged counterpart of ``attn.base.resolve_attn_backend``. ``AUTO`` is
     FlashInfer's manager; for self-attention, the ``ragged_attention`` kernel
-    table then picks the kernel it runs (``kernels``)."""
-    if backend is RaggedAttnBackend.AUTO:
-        return RaggedAttnBackend.FLASHINFER
-    return backend
+    table then picks the kernel it runs (``kernels``). On ROCm, ``AUTO`` is
+    AITER's varlen flash attention, or AMD's FlashInfer build if AITER is
+    missing."""
+    if backend is not RaggedAttnBackend.AUTO:
+        return backend
+    if current_platform.is_rocm():
+        from mstar.engine.resources.attn import aiter as rocm
+        from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
+
+        aiter_reason = rocm_ragged.aiter_varlen_unavailable_reason()
+        if aiter_reason is None:
+            return RaggedAttnBackend.AITER
+        flashinfer_reason = rocm.flashinfer_rocm_unavailable_reason()
+        if flashinfer_reason is None:
+            return RaggedAttnBackend.FLASHINFER
+        raise RuntimeError(
+            "No ragged attention backend on this ROCm install: AITER's varlen "
+            f"flash attention is not importable ({aiter_reason}), nor is AMD's "
+            f"FlashInfer build ({flashinfer_reason})."
+        )
+    return RaggedAttnBackend.FLASHINFER
 
 
 def _refuse_cudnn(spec, backend: RaggedAttnBackend, what: str) -> RaggedAttnBackend:
@@ -87,13 +105,7 @@ def _build_ragged(
         config.shard(1)
     else:
         config.shard(head_shards(joint) if ulysses else joint.tp_group.world_size)
-    dtype = config.dtype if config.dtype is not None else info.kv_dtype
-    if dtype is None:
-        raise ValueError(
-            f"ragged attention {spec.resource_key!r}: no activation dtype. Set "
-            "RaggedAttentionConfig.dtype on a node without a KV-backed attention "
-            "(the engine has no KV dtype to fall back on)."
-        )
+    dtype = info.resolve_dtype(config.dtype, spec.resource_key)
     if cudnn:
         kwargs["kernel_rows"] = cudnn_rows(
             spec.resource_key, config.num_qo_heads, config.num_kv_heads, config.head_dim, dtype, info.device,
@@ -136,6 +148,28 @@ def _build_dense_or_flashinfer(spec, info: EngineResourceInfo, dense_cls, flashi
     )
 
 
+def _auto_past_aiter(
+    spec, info: EngineResourceInfo, backend: RaggedAttnBackend, what: str | None = None,
+) -> RaggedAttnBackend:
+    """``backend`` as resolved, except where ``AUTO`` gave AITER on ROCm and the AITER managers
+    can't serve the resource: ``what`` it is (a spec kind they have no manager for), or a node
+    whose steps split over its SP ranks (they take no split steps, ``supports_split_steps``;
+    ``sp_split_ranks``). Those get ``DENSE``, the same AITER varlen kernel through main's dense
+    managers, which do both."""
+    if backend is not RaggedAttnBackend.AITER or spec.config.backend is not RaggedAttnBackend.AUTO:
+        return backend
+    ranks = 1 if what is not None else sp_split_ranks(spec, info)
+    if ranks > 1:
+        what = f"steps split over {ranks} SP ranks"
+    if what is None:
+        return backend
+    logger.info(
+        "ragged attention %r: AUTO is DENSE on ROCm for %s, which the AITER managers can't serve",
+        spec.resource_key, what,
+    )
+    return RaggedAttnBackend.DENSE
+
+
 class RaggedAttnManager(AttentionResource):
     prefix_skip_safe = True
 
@@ -143,7 +177,7 @@ class RaggedAttnManager(AttentionResource):
 
     @classmethod
     def build(cls, spec: RaggedAttentionSpec, info: EngineResourceInfo):
-        backend = resolve_ragged_attn_backend(spec.config.backend, info.device)
+        backend = _auto_past_aiter(spec, info, resolve_ragged_attn_backend(spec.config.backend, info.device))
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -165,6 +199,10 @@ class RaggedAttnManager(AttentionResource):
             )
 
             return _build_ragged(spec, info, FlashInferRaggedManager, kernel_table=_uses_kernel_table(spec.config))
+        if backend is RaggedAttnBackend.AITER:
+            from mstar.engine.resources.attn.ragged.aiter import AiterRaggedManager
+
+            return _build_ragged(spec, info, AiterRaggedManager)
         raise ValueError(f"Unknown ragged attention backend {backend!r}")
 
 
@@ -177,6 +215,7 @@ class RaggedCrossAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedCrossAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "cross-attention")
+        backend = _auto_past_aiter(spec, info, backend)
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedCrossManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -192,6 +231,10 @@ class RaggedCrossAttnManager(AttentionResource):
             )
 
             return _build_ragged(spec, info, FlashInferRaggedCrossManager)
+        if backend is RaggedAttnBackend.AITER:
+            from mstar.engine.resources.attn.ragged.aiter import AiterRaggedCrossManager
+
+            return _build_ragged(spec, info, AiterRaggedCrossManager)
         raise ValueError(f"Unknown ragged cross attention backend {backend!r}")
 
 
@@ -204,6 +247,9 @@ class RaggedBlockCausalAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedBlockCausalAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "block-causal")
+        if backend is RaggedAttnBackend.AITER and spec.config.backend is RaggedAttnBackend.AUTO:
+            # AITER's varlen has no block-causal case (same reason as DENSE below)
+            backend = RaggedAttnBackend.FLASHINFER
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import _warn_ragged_dense_fallback
 
@@ -231,6 +277,8 @@ class RaggedKeyPrefixAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedKeyPrefixAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "key-prefix")
+        # no AITER key-prefix manager; DENSE runs AITER's varlen over the key prefix
+        backend = _auto_past_aiter(spec, info, backend, "a key-prefix attention")
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedKeyPrefixManager
             from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedKeyPrefixManager

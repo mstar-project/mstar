@@ -435,7 +435,7 @@ def test_attend_refuses_misuse():
     h, d, t = 1, 16, 2
     config = BoundedKVConfig(num_layers=1, num_heads=h, head_dim=d, rows_per_request=1, min_source_len=10,
                              max_source_len=10, retention=SinkWindow(4, 8), max_slots=2)
-    mgr = BoundedKVManager(config, torch.device("cpu"))
+    mgr = BoundedKVManager(config, torch.device("cpu"), torch.float32)
     # row 1 starts from a shared source, row 2 from its own row_source entry
     step = BoundedKVStep(segments=(Segment(1, "main", t), Segment(2, "main", t)),
                          positions={1: StreamPosition(10, 0, 0), 2: StreamPosition(10, 0, -1)})
@@ -474,6 +474,12 @@ def test_kernel_refuses_a_head_dim_it_cannot_tile():
     cache = torch.zeros(1, 1, 1, 4, 48)
     with pytest.raises(ValueError):
         bounded_attention(q, q, q, cache, None, torch.zeros(1, ROW_INTS, dtype=torch.int32))
+
+
+def test_the_kernels_tile_a_head_dim_that_is_a_power_of_two_from_16():
+    from mstar.engine.resources.kv.bounded.layout import tiles_head_dim
+
+    assert [d for d in range(1, 300) if tiles_head_dim(d)] == [16, 32, 64, 128, 256]
 
 
 def test_per_query_window_config():
@@ -520,7 +526,7 @@ def test_plan_resolves_retention_once_per_source_len():
 
     config = BoundedKVConfig(num_layers=1, num_heads=1, head_dim=4, rows_per_request=1, max_source_len=0,
                              retention=retention, max_slots=4)
-    mgr = BoundedKVManager(config, torch.device("cpu"))
+    mgr = BoundedKVManager(config, torch.device("cpu"), torch.float32)
     built = len(calls)
     for t in range(3):
         step, ctx = _step([1, 2], [t, t], [1, 1])
@@ -530,7 +536,7 @@ def test_plan_resolves_retention_once_per_source_len():
     assert len(calls) == built
 
 
-def test_dtype_none_is_the_engines_kv_dtype():
+def test_dtype_none_is_the_nodes_dtype():
     from mstar.engine.resources.base import EngineResourceInfo, Resource
     from mstar.engine.resources.kv.bounded.config import BoundedKVConfig, BoundedKVSpec
     from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
@@ -538,7 +544,7 @@ def test_dtype_none_is_the_engines_kv_dtype():
     config = BoundedKVConfig(num_layers=1, num_heads=1, head_dim=4, rows_per_request=1, max_source_len=0,
                              retention=SinkWindow(0, 8), dtype=None)
     spec = BoundedKVSpec(resource_key="kv", nodes={"node"}, config=config)
-    mgr = BoundedKVManager.build(spec, EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16))
+    mgr = BoundedKVManager.build(spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16))
     assert mgr.layer(0).dtype == torch.bfloat16
     # left as declared, so the spec still equals one built from the same config
     assert config.dtype is None
@@ -554,3 +560,30 @@ def test_max_slots_override_is_checked():
     spec = BoundedKVSpec(resource_key="kv", nodes={"node"}, config=config)
     with pytest.raises(ValueError):
         spec.apply_yaml_overrides(max_slots=0)
+
+
+def test_written_counts_the_committed_entries():
+    mgr = _manager(4, True, torch.float32, "cpu", heads=1, head_dim=4)
+    assert mgr.written(1) == 0, "a request with no slot has written nothing"
+    step, ctx = _step([1], [0], [3])
+    assert mgr.admit(step, ctx).ok
+    mgr.plan(step, ctx)
+    assert mgr.written(1) == 0, "an admitted step counts nothing until it commits"
+    mgr.commit(step, ctx)
+    assert mgr.written(1) == 3
+    mgr.remove_request(1)
+    assert mgr.written(1) == 0, "a torn-down request reads 0, as one never admitted does"
+
+
+def test_a_bounded_pool_holds_as_many_requests_as_its_slots():
+    """The manager keeps no sink slot, so every one of ``max_slots`` holds a request."""
+    from mstar.engine.resources.kv.bounded.config import BoundedKVConfig, BoundedKVSpec
+
+    config = BoundedKVConfig(num_layers=1, num_heads=1, head_dim=16, rows_per_request=1, max_source_len=0,
+                             retention=SinkWindow(0, 4), max_slots=4)
+    spec = BoundedKVSpec(resource_key="enc", nodes={"enc"}, config=config)
+    assert spec.capacity_problem(4, None) is None
+    assert spec.capacity_problem(5, None) == (
+        "5 concurrent requests (max_concurrent_requests) need 5 slots of resources.enc, which holds 4; raise "
+        "max_slots or lower max_concurrent_requests"
+    )

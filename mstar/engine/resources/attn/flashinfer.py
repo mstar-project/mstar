@@ -66,6 +66,9 @@ class FlashInferManager(PlacedAttention):
         super().__init__(kv_cache, device, dtype, kv_config)
         self._splits = {split.combined_walk: split for split in splits}
         self._max_rows_in_combined = max_rows_in_combined or {}
+        # False where decode without tensor cores is faster (FlashInfer on
+        # ROCm, see `flashinfer_kwargs`)
+        self._decode_tensor_cores = decode_tensor_cores
         # FlashInfer counts preceding positions; M* counts the current token too.
         self._window_left = -1 if sliding_window is None else sliding_window - 1
         # The index of the group of the pool's layers this reads (`PagedKVConfig.groups`): the
@@ -95,7 +98,6 @@ class FlashInferManager(PlacedAttention):
             backend=backend,
             sm_scale=sm_scale,
         )
-        self._decode_tensor_cores = decode_tensor_cores
         self._decode_fmha = (
             decode_fmha and dtype == torch.bfloat16 and sliding_window is None
             and fmha_decode_applies(device)
@@ -345,16 +347,15 @@ class FlashInferManager(PlacedAttention):
                 label, slot, is_decode, dict(self._wrapper_kv_kwargs),
             )
         if wrapper is None:
-            workspace = self._workspaces.get(label, slot)
+            kwargs = dict(self._wrapper_kv_kwargs)
             if is_decode:
-                wrapper = FlashInferDecodeWrapper(
-                    workspace_buffer=workspace,
-                    use_tensor_cores=self._decode_tensor_cores,
-                    **self._wrapper_kv_kwargs,
-                )
+                cls = FlashInferDecodeWrapper
+                kwargs["use_tensor_cores"] = self._decode_tensor_cores
             else:
-                wrapper = FlashInferPrefillWrapper(workspace_buffer=workspace, **self._wrapper_kv_kwargs)
-            self._eager_plan_states[key] = wrapper
+                cls = FlashInferPrefillWrapper
+            wrapper = self._eager_plan_states[key] = cls(
+                workspace_buffer=self._workspaces.get(label, slot), **kwargs,
+            )
         return wrapper
 
     def paged_kernel(self, workspace, decode, kwargs, max_total_tokens):

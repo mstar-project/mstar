@@ -351,7 +351,7 @@ class OpenAIAdapter:
     def speech_request(self, req: SpeechRequest, upload_dir: Path) -> SubmitArgs:
         """``speech_to_request`` plus a client-sent ``speed``; the model's request_kwargs reads or logs it.
 
-        Only a sent one: ``SpeechRequest.speed`` defaults to 1.0, which would warn on every request.
+        Only a sent one: ``SpeechRequest.speed`` defaults to 1.0, which would be logged as ignored.
         """
         args = self.speech_to_request(req, upload_dir)
         if "speed" in req.model_fields_set:
@@ -1755,7 +1755,8 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "cosmos3": Cosmos3Adapter(),
     "cosmos3_droid": Cosmos3Adapter(),
     "cosmos3_edge": Cosmos3EdgeAdapter(),
-    "cosmos3_edge_droid": Cosmos3EdgeAdapter(),
+    # no chat: the policy checkpoint ships no vision encoder, so its deployment has no reasoner
+    "cosmos3_edge_droid": Cosmos3Adapter(),
     "cosmos3_super": Cosmos3Adapter(),
     "cosmos3_super_i2v_4step": Cosmos3Adapter(),
     "cosmos3_super_t2i_4step": Cosmos3Adapter(),
