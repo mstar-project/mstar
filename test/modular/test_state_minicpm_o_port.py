@@ -5,7 +5,7 @@ adapter can't pass by agreeing with itself. One edit: the vision read's spec lis
 within-step read's does for a sequence shard. The TTS's position spec is checked by its effect instead: its layers
 passed Llama 3.1's factors on every call, which picked FlashInfer's llama31 kernel, and the declared `Rope` now holds
 them.
-Token2Wav keeps its hand-written specs.
+Token2Wav's specs are held to its hand-written ones in test_state_token2wav_port.py.
 """
 
 from __future__ import annotations
