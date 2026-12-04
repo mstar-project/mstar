@@ -293,7 +293,7 @@ class RaggedCrossAttentionSpec(_RaggedSpecBase):
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, "NodeResourceSpec"],
     ) -> list[str]:
         if shard.axis == 0 or not shard.exchanges:
-            how = "splits packed tokens (axis 0)" if shard.axis == 0 else "declares exchanges=False"
+            how = "splits packed tokens (axis 0)" if shard.axis == 0 else "is independent (exchanges=False)"
             return [
                 f"ragged cross-attention {self.resource_key!r} on node {node!r}, whose sequence shard "
                 f"{shard.resource_key!r} {how}, which can leave a rank no tokens of a row to attend: split "
