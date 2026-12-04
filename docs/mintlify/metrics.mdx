@@ -53,7 +53,7 @@ The conductor and workers report once a second, so a scrape interval under a sec
 
 ## Example queries {#example-queries}
 
-These aggregate every matching series; add a `model_name` selector to look at one model. A KV cache that two nodes share shows under each node, so read [Engine workers](/metrics#engine-workers) before summing KV gauges over `component`.
+These aggregate every matching series. Add a `model_name` selector to look at one model. A KV cache that two nodes share shows under each node, so read [Engine workers](/metrics#engine-workers) before summing KV gauges over `component`.
 
 ```text
 # Requests per second by outcome
@@ -94,7 +94,7 @@ The API server renders a single registry. Its own values are current at scrape t
   - `transport`: `SHM`, `TCP`, `RDMA`.
   - `route`: a route path as declared (`/v1/chat/completions`), or `unmatched`.
   - `status`: an HTTP status code the frontend sent (a `4xx`, or `503`).
-  - `term`: `prefix`, the term of the config's `routing_weights` other than `load`.
+  - `term`: `prefix`, the one term of the config's `routing_weights` besides `load`.
 - A labeled series appears the first time it is used. For a new set of output modalities, `mstar_requests_total` exports all four outcomes at zero from that request on, and the data worker's two families start together, so a later first error shows in `rate()`. `rate()` and `increase()` miss what was counted before the first scrape that saw a series: if a set's first request fails, its error series starts at 1.
 
 ## Account for warmup and failures {#what-is-counted-from-when}
@@ -177,7 +177,7 @@ Gauge. Requests held by the conductor. `waiting` counts queued requests, `runnin
 Gauge. Running requests with an outstanding graph pass on this node. A decode loop counts once for the pass.
 
 `mstar_routing_predicted_saving_total{model_name, term}` <br />
-Counter. Unweighted routing credit on the chosen replica. For `term="prefix"`, each request adds the predicted cached share of its prompt. This differs from a token-weighted cache hit rate.
+Counter. The saving the router predicted on the replica it chose, in requests, before weighting. For `term="prefix"`, each request adds the share of its prompt predicted to be cached there, so this is not a token-weighted hit rate.
 
 `mstar_conductor_status_age_seconds{model_name}` <br />
 Gauge. Time since the latest conductor status message, or since enabling metrics if none has arrived. Read this before relying on worker and conductor gauges.
@@ -196,7 +196,7 @@ Gauge. Device KV pages available to requests in this cache.
 Gauge. Pages referenced by the prefix cache, including some also held by active requests. Pages held solely by the cache can be evicted.
 
 `mstar_kv_pages_lent{model_name, component, resource}` <br />
-Gauge. Reserved pages lent by guaranteed requests and currently occupied.
+Gauge. Pages that guaranteed requests reserved and lent to other requests, and that are in use.
 
 `mstar_rebuild_host_bytes_used{model_name, component}` <br />
 Gauge. Bytes of a worker's rebuild host pool that hold kept prompt ids and host copies, which a request dropped from the KV cache is rebuilt from.

@@ -10,7 +10,7 @@ Copy the model’s [shipped YAML](/models#matrix) before changing settings. The 
 | Key | Meaning |
 |---|---|
 | `model` | Registry key of the model ([Supported models](/models)). |
-| `max_seq_len` | Must be present; startup checks only that it is. A KV cache's length limit is that cache's own `max_seq_len` under `resources`. |
+| `max_seq_len` | Must be present, though startup checks only that it is. A KV cache's length limit is that cache's own `max_seq_len` under `resources`. |
 | `node_groups` | List of placements ([node_groups entries](/reference/config#node-groups)). |
 
 ## node_groups entries {#node-groups}
@@ -32,7 +32,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 
 | Key | Default | Meaning |
 |---|---|---|
-| `parallel` | `tp` | `tp` shards every expert over the group; `ep` gives each rank whole experts. |
+| `parallel` | `tp` | `tp` shards every expert over the group, and `ep` gives each rank whole experts. |
 | `ep_group` | `tp` | The ranks EP spans. `tp`, the group's TP ranks, is the only value. |
 | `log_expert_load_every` | `0` | Log per-rank expert load every N steps. Needs `parallel: ep`. |
 | `mask_padding` | `false` | Skip graph-capture padding rows in the routed experts. |
@@ -43,7 +43,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 |---|---|---|
 | `rank_devices` | rank `n` on device `n` | Mapping of rank to device index, so several ranks share a GPU, for example `{1: 0}`. |
 | `gpu_memory_fraction` | unset | Share of its GPU's memory a worker plans its graph captures within, for workers that share a GPU. It counts PyTorch allocations, not the CUDA context or NCCL buffers. Unset, capture plans against whatever is free. |
-| `mps` | `false` | Run the workers as clients of a CUDA MPS daemon the conductor starts. NVIDIA only; needs `nvidia-cuda-mps-control` on `PATH`. |
+| `mps` | `false` | Run the workers as clients of a CUDA MPS daemon the conductor starts. NVIDIA only, and needs `nvidia-cuda-mps-control` on `PATH`. |
 
 ## Model setup {#model-setup}
 
@@ -61,7 +61,7 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. |
 | `unpausable_outputs` | `[audio]` | Output modalities a pause would break. A request that streams one of them reserves its whole KV footprint and is never preempted once it starts. `[]` gives a faster first chunk under KV pressure, at the cost of a pause when such a request is preempted. |
 | `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker for the prompts that dropped requests are rebuilt from. `0` turns dropping off on that node. |
-| `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each from 0 to 1e6; `load: 0` with `prefix` above 0 is refused. |
+| `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each is from 0 to 1e6, and `load: 0` with `prefix` above 0 is refused. |
 
 For sizing and preemption behavior, see [KV admission](/serving#kv-admission).
 
@@ -71,7 +71,7 @@ For sizing and preemption behavior, see [KV admission](/serving#kv-admission).
 |---|---|---|
 | `max_batch_tokens` | the model's | Per node, one token budget for every budgeted walk, or a mapping of walk to budget. `null` turns a walk's chunking off ([Chunked prefill](/serving#chunked-prefill)). |
 | `min_chunk_tokens` | `128` | Fewest tokens a cut prompt runs in a step, or the whole budget if that is smaller. |
-| `batch_builder` | `fifo` | `fifo` serves prompts in the order they started; `fair_share` splits the budget max-min fair over every waiting prompt. |
+| `batch_builder` | `fifo` | `fifo` serves prompts in the order they started, and `fair_share` splits the budget max-min fair over every waiting prompt. |
 | `can_override_mixed_max_tokens` | none | Per node, `true` lets a walk inside a combined walk take its own budget under the step's. |
 | `speculate_mid_prefill` | `true` | Per node, or per walk: a prompt mid-prefill takes its next chunk in the step speculated during the current one. |
 | `speculation_mixes_walks` | on where the combined walk has a budget | Per node, or per walk: a speculation chain merges ready rows of the other walks of its combined walk. |
@@ -114,7 +114,7 @@ prefill_token_buckets:
 | `max_call_input_mb` | `512` | For a model with live client input: MiB of files, append text and appended audio one call may send over its life. |
 | `client_streams` | the model's | Per client stream, by edge name such as `audio_in`: `max_items`, to set or lower the limit the model declares. |
 | `ws_max_message_mb` | the HTTP body limit, `MSTAR_MAX_BODY_MB` | Largest WebSocket message read, in MiB. A larger one closes the socket with code `1009`. |
-| `ws_per_message_deflate` | `true` | Offer per-message deflate on WebSocket routes. Applies only under `--python-frontend`; `mstar-server` never offers it. |
+| `ws_per_message_deflate` | `true` | Offer per-message deflate on WebSocket routes. Applies only under `--python-frontend`, since `mstar-server` never offers it. |
 | `openpi` | none | For a robot policy (Pi0.5): serve openpi's policy WebSocket at `/`. Keys: `images`, `state`, `action_dims`, `metadata` ([openpi WebSocket](/reference/websocket#openpi-websocket)). |
 
 ## knobs {#knobs}

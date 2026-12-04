@@ -72,6 +72,6 @@ List the ranks of each lockstep group in ascending order. Drop a non-null `autoc
 Use the [model porting guide](/adding_models) and the [state contract](/contributing/state-contract) to check one graph walk before loading weights.
 
 - Declare state and implement `walk_plan`. Declare recognized model-specific key names in `request_kwargs()`. Return per-request resource settings from `get_request_resource_configs()`. Worker-local state uses `fwd_info.rid_handle`.
-- Use `PagedKVConfig` or `RingKVConfig` for KV storage. Rename `SamplerSpec.enable_repetion_penalty` to `enable_repetition_penalty`.
+- A package that still writes its own resource specs uses `PagedKVConfig` or `RingKVConfig` for KV storage, and renames `SamplerSpec.enable_repetion_penalty` to `enable_repetition_penalty`.
 - Rename the `cuda_graph_config` and `cuda_graph_runner` modules and `CudaGraphConfig` and `get_cuda_graph_configs` symbols to their accelerator-graph counterparts. Use `capture_batch_sizes=None` for the defaults. An empty list disables capture for that config.
 - Put plain data in request metadata. Send tensors through tensor inputs.

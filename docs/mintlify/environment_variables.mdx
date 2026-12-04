@@ -57,9 +57,9 @@ The data worker validates these limits on startup. They apply across all files i
 | `MSTAR_ZMQ_TCP_HOST` | `--host` (default `0.0.0.0`) | Host used for TCP control endpoints. |
 | `MSTAR_ZMQ_TCP_BASE_PORT` | `19000` | Base TCP control port. The API server uses the base, the conductor base+1 and worker ranks base+100+rank. |
 | `MSTAR_DEPLOYMENT_TOKEN` | random per launch | Namespaces the SHM tensor files and arena segments, so no two launches share names, also across containers that share `/dev/shm` (`--ipc=host`). The API server mints one per launch and the conductor and workers inherit it. Set it only when a launcher starts a deployment's processes separately: the same value in all of them, and a new value per launch. |
-| `MSTAR_KV_SHM_DIR` | `/dev/shm`, or `/tmp` if unavailable | Base directory for host-staged KV snapshots when remote KV transfer uses SHM. Each deployment makes a private child directory and holds a lock file there; startup removes this user's directories that no live process holds. Workers that share snapshots must see the same filesystem. On a filesystem whose `flock` is per node (GPFS), do not point deployments on different nodes at one directory. |
+| `MSTAR_KV_SHM_DIR` | `/dev/shm`, or `/tmp` if unavailable | Base directory for host-staged KV snapshots when remote KV transfer uses SHM. Each deployment makes a private child directory and holds a lock file there. Startup removes this user's directories that no live process holds. Workers that share snapshots must see the same filesystem. On a filesystem whose `flock` is per node (GPFS), do not point deployments on different nodes at one directory. |
 | `MSTAR_SHM_ARENA_SEGMENT_MB` | `256`, less on a small or crowded `/dev/shm` | Size of each committed arena segment. Check free space in `/dev/shm` before increasing it. |
-| `MSTAR_SHM_ARENA_MAX_SEGMENTS` | `32`, fewer on a small or crowded `/dev/shm` | Segments per entity (each worker and the data worker has an arena), so node-wide use can reach segments x size x entities; check `df -h /dev/shm`. With neither this nor `MSTAR_SHM_ARENA_SEGMENT_MB` set, the API server splits the free space among the arenas and logs the sizes. An entity with under 16 MiB, or on XPU or the in-progress ROCm backend, sends tensors as files. Set by hand, startup fails if one entity's ceiling exceeds `/dev/shm`. |
+| `MSTAR_SHM_ARENA_MAX_SEGMENTS` | `32`, fewer on a small or crowded `/dev/shm` | Segments per entity (each worker and the data worker has an arena), so node-wide use can reach segments x size x entities. Check `df -h /dev/shm`. With neither this nor `MSTAR_SHM_ARENA_SEGMENT_MB` set, the API server splits the free space among the arenas and logs the sizes. An entity with under 16 MiB, or on XPU or the in-progress ROCm backend, sends tensors as files. Set by hand, startup fails if one entity's ceiling exceeds `/dev/shm`. |
 | `MSTAR_SHM_ARENA_FULL_TIMEOUT_S` | `30` | Maximum wait for a full arena when spill is disabled. |
 | `MSTAR_SHM_ARENA_SPILL` | `1` | At the segment cap, `1` sends the tensor through a file. `0` waits for a slot and can time out. Waiting requires a separate thread to process acknowledgements. |
 | `MSTAR_SHM_ARENA_SPILL_AFTER_S` | `0` | Grace before spilling, for deployments where another thread frees slots concurrently. `0` spills at once. |
@@ -91,12 +91,12 @@ Per-model knobs, read when the model or its submodule is built.
 | `COSMOS3_GRAPH_MAX_LATENT_AREA` | `model_kwargs.graph_max_latent_area` (`2000`) | Maximum latent height × width eligible for captured Cosmos3 denoise. Larger tiers run eagerly. |
 | `COSMOS3_PREFILL_CAPTURE_BS` | `1` | Cosmos3: batch sizes of the prompt prefill captures. The config's `prefill_token_buckets` sets their token buckets. |
 | `COSMOS3_COMPILE_VAE` | `1` | Cosmos3: `0`, `false`, `no` or `off` stops torch.compile of the VAE decode, which otherwise traces once per new output shape. |
-| `COSMOS3_PNG_COMPRESS` | `0` | Cosmos3: zlib level of PNG image outputs. PNG is lossless at every level; a higher level trades encode time for size. |
+| `COSMOS3_PNG_COMPRESS` | `0` | Cosmos3: zlib level of PNG image outputs. PNG is lossless at every level, and a higher level trades encode time for size. |
 | `COSMOS3_X264_PRESET` | `ultrafast` | Cosmos3: libx264 preset for MP4 video outputs, encoded at CRF 18. |
 | `MSTAR_FLEX_BACKEND` | unset | Waypoint ring-cache attention implementation. Select `TRITON` or `FLASH`. Automatic selection uses flash-attn-4 when available on supported Torch, otherwise Triton. |
 | `MSTAR_KOKORO_STEP_LOG` | unset | Log Kokoro’s batch size, bucket, frame groups and time on every step. Timing synchronizes the device. |
 | `MSTAR_OMNIVOICE_MODEL_PATH` | unset | Load an architecture-compatible OmniVoice checkpoint from this directory. |
-| `WAN22_VAE_DECODE_TILING` | the Wan2.2 config's `vae_decode_tiling`, `auto` | Wan2.2 VAE decode path. `auto` decodes untiled when free GPU memory is at least 1.3 times the estimated untiled peak for the output size, and tiled otherwise; `tiled` and `untiled` force one. The chosen path is logged per request. |
+| `WAN22_VAE_DECODE_TILING` | the Wan2.2 config's `vae_decode_tiling`, `auto` | Wan2.2 VAE decode path. `auto` decodes untiled when free GPU memory is at least 1.3 times the estimated untiled peak for the output size, and tiled otherwise. `tiled` and `untiled` force one. The chosen path is logged per request. |
 
 ## Compilation {#compilation}
 
@@ -125,13 +125,13 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_DECODE_BUCKETS` | `1,2,4,8,16,32,48,64,96,128` | Comma-separated decode batch sizes for compatible sampled-token decoders. Smaller ladders save graph memory. `MSTAR_QWEN35_DECODE_BUCKETS` overrides this setting for Qwen3.5. The Cosmos3 reasoner defaults to `1,2,4,8,16,24,32,48,64`. |
 | `MSTAR_LAZY_PUBLISH` | `1` | Publish resource state only on frames or completions that require it. `0` builds publication data on every step. |
 | `MSTAR_MAX_CONSECUTIVE_SPEC_STEPS` | `1024` | Cap on back-to-back speculative steps before the leader yields to other ready work. `0` turns speculation off. A non-integer value is ignored with a warning. |
-| `MSTAR_SPEC_PEEK_FOR_FAIRNESS` | `1` | Yield the speculation chain only when another (node, walk) is ready right now; `0` uses the consecutive-step cap alone. |
-| `MSTAR_LAUNCH_WAIT_MS` | `5` | Milliseconds the speculative submitter waits off the GIL for the GPU thread to reach the launch. An unreadable, `nan` or `inf` value is ignored with a warning; a negative one becomes `0`. |
+| `MSTAR_SPEC_PEEK_FOR_FAIRNESS` | `1` | Yield the speculation chain only when another (node, walk) is ready right now. `0` uses the consecutive-step cap alone. |
+| `MSTAR_LAUNCH_WAIT_MS` | `5` | Milliseconds the speculative submitter waits off the GIL for the GPU thread to reach the launch. An unreadable, `nan` or `inf` value is ignored with a warning, and a negative one becomes `0`. |
 | `MSTAR_KV_CHAIN_LAZY_STEPS` | config's `knobs: kv_chain_lazy_steps`, else `1` | Decode steps of sampled ids the KV manager holds back before it extends the requests' prefix-cache keys, so it extends once per batch of steps. A page key then appears up to that many steps late, and a request that finishes in between may leave its last page unindexed. |
 | `MSTAR_WORKSPACE_BUFFER_MB` | `512` | Starting size of each FlashInfer attention workspace, per plan label and slot. A startup plan that asks for more grows it. Raise it when an eager step fails asking for more, since a captured graph holds the workspace's address. A ragged resource that declares `workspace_mb` (LTX-2.5) starts there and ignores this. |
 | `MSTAR_KV_PINNED_INDPTRS` | config's `knobs: kv_pinned_indptrs`, else `0` | The KV plan writes FlashInfer's index arrays into page-locked host buffers, so the copies FlashInfer's `plan` issues are asynchronous. Costs one CUDA event per plan. |
-| `MSTAR_GC_GEN0_THRESHOLD` | config's `knobs: gc_gen0_threshold`, else `0` | Generation-0 garbage-collection threshold a worker sets after warmup; `0` keeps CPython's 700. At high batch, 700 runs a collection almost every decode step and a full one every few hundred; a large value such as `50000` stops that, at the cost of holding that many young objects. |
-| `MSTAR_RESIDENT_PLANNING` | config's `knobs: resident_planning`, else `auto` | `auto` runs a node's captured decode steps off per-request tables on the device where the model and every resource of the node support it; the worker log says why a node stays on the host. `off` plans every step on the host. The tables are sized at startup from the largest capture batch and the KV pool's `max_seq_len`. |
+| `MSTAR_GC_GEN0_THRESHOLD` | config's `knobs: gc_gen0_threshold`, else `0` | Generation-0 garbage-collection threshold a worker sets after warmup. `0` keeps CPython's 700. At high batch, 700 runs a collection almost every decode step and a full one every few hundred. A large value such as `50000` stops that, at the cost of holding that many young objects. |
+| `MSTAR_RESIDENT_PLANNING` | config's `knobs: resident_planning`, else `auto` | `auto` runs a node's captured decode steps off per-request tables on the device where the model and every resource of the node support it, and the worker log says why a node stays on the host. `off` plans every step on the host. The tables are sized at startup from the largest capture batch and the KV pool's `max_seq_len`. |
 | `MSTAR_DEVICE_LOOPBACK` | config's `knobs: device_loopback`, else `1` | Keep the sampled loop-back token on device for supported decode walks with sampler graph buffers. `0` restores per-request tensor routing. |
 | `MSTAR_INGRAPH_DECODE_ROPE` | config's `knobs: ingraph_decode_rope`, else `0` | Build rotary tables inside captured Qwen3.5 text prefill and mixed steps. Captured decode already does this. |
 | `MSTAR_SAMPLER_INGRAPH_SCATTER` | config's `knobs: sampler_ingraph_scatter`, else `1` | Update offsets and sampled tokens inside compatible single-rank decode graphs. Capacity is set by `MSTAR_SAMPLER_SLOTS`. |
@@ -150,11 +150,11 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_SHM_ARENA_PLAN` | set by the API server | Per-arena segment size and count selected at startup. `0x0` selects file transfer. |
 | `MSTAR_STEP_CORE_SET` | set by the API server | Which core set the API server locked under `step_thread_core`, for the conductor and workers it starts. |
 | `MSTAR_OPENAI_ADAPTER` | set by the launcher | Selects the OpenAI adapter. Without it the adapter-backed routes return 404. |
-| `MSTAR_SAMPLE_RATE` | `24000` | Sample rate stamped on `mstar-server`'s WAV output; the launcher sets it to the model's audio output rate. |
+| `MSTAR_SAMPLE_RATE` | `24000` | Sample rate stamped on `mstar-server`'s WAV output. The launcher sets it to the model's audio output rate. |
 | `MSTAR_LIBSNDFILE` | set by the launcher | Shared library the Rust frontend opens for MP3, FLAC and Opus. WAV and PCM are available without it. |
 | `MSTAR_SERVED_MODELS` | unset | The names a request's `model` may carry, as JSON: the base model's names and the LoRA adapters served at launch. |
 | `MSTAR_TRANSCRIPTION` | unset | What `mstar-server`'s `/v1/audio/transcriptions` needs from the served model, as JSON. |
-| `MSTAR_OPENPI` | unset | The deployment's openpi policy, as JSON; unset serves no socket at `/`. |
+| `MSTAR_OPENPI` | unset | The deployment's openpi policy, as JSON. Unset serves no socket at `/`. |
 | `MSTAR_WS_MAX_BYTES` | the body limit | The largest WebSocket message `mstar-server` reads, in bytes: the config's `ws_max_message_mb`. |
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
@@ -170,4 +170,4 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_QWEN_ASR_REF` | `refs/Qwen3-ASR` | `test/asr/test_qwen3_asr_parity.py`: a checkout of the qwen-asr SDK, which the reference transcripts come from. |
 | `MSTAR_QWEN_ASR_REF_SITE` | unset | `test/asr/test_qwen3_asr_parity.py`: a directory holding transformers 4.57, put first on the path of the subprocess that runs the SDK. Unset under transformers 5, the SDK comparison is skipped. |
 
-`MSTAR_SIM` and the `MSTAR_SIM_*` variables belong to `python -m mstar_sim`, a Linux-only simulator in the checkout that runs M\* on emulated GPUs for correctness tests. Its flags set them; `mstar_sim/README.md` describes the rest.
+`MSTAR_SIM` and the `MSTAR_SIM_*` variables belong to `python -m mstar_sim`, a Linux-only simulator in the checkout that runs M\* on emulated GPUs for correctness tests. Its flags set them, and `mstar_sim/README.md` describes the rest.

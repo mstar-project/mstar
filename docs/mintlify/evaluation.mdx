@@ -6,7 +6,7 @@ sidebarTitle: "Run an evaluation"
 
 `python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
 
-The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](/installation#install-from-source)); from any other directory Python cannot find `benchmark`. Install its dependencies in the client environment:
+The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](/installation#install-from-source)). From any other directory, Python can't find `benchmark`. Install its dependencies in the client environment:
 
 ```bash
 uv pip install --torch-backend=auto -e ".[eval]"
@@ -14,7 +14,7 @@ uv pip install --torch-backend=auto -e ".[eval]"
 
 ## Measure a Kokoro deployment {#quick-start}
 
-This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](/models/kokoro#serve)); the `eval` extra does not include them. The default round-trip WER judge loads `openai/whisper-large-v3` and runs after the timed requests.
+This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](/models/kokoro#serve)), since the `eval` extra doesn't include them. The default round-trip WER judge loads `openai/whisper-large-v3` and runs after the timed requests.
 
 From the repository root:
 
@@ -28,15 +28,15 @@ python -m benchmark.eval report results/kokoro --md kokoro.md \
 
 Each load point writes a results JSON file under `results/kokoro`, and the report writes `kokoro.md` and `kokoro.png`. Read request errors, judge identity and quality scores next to latency and throughput: a faster run with failed or truncated outputs is not an equivalent result.
 
-`--serve MODEL` runs `mstar serve MODEL` with its own port, socket prefix and upload directory, waits for `GET /health`, logs to `<out>/server-<label>.log` and stops the whole process group afterwards. `--serve-python` names the serving environment's Python when the client runs in another one. `--url` measures a server that is already running, and `--serve-cmd "<command with {port}>"` launches anything else, for example another engine for a side-by-side run. `--asr-judge none` skips the WER judge; that run makes no quality claim.
+`--serve MODEL` runs `mstar serve MODEL` with its own port, socket prefix and upload directory, waits for `GET /health`, logs to `<out>/server-<label>.log` and stops the whole process group afterwards. `--serve-python` names the serving environment's Python when the client runs in another one. `--url` measures a server that is already running, and `--serve-cmd "<command with {port}>"` launches anything else, for example another engine for a side-by-side run. `--asr-judge none` skips the WER judge, so that run makes no quality claim.
 
 ## How a run is measured {#how-a-run-is-measured}
 
 A run is one suite at one or more load points. For each point the runner sends `--warmup` untimed requests at the measured concurrency, then `--repeats` passes over the items, scoring each pass on its own. A results file holds one point.
 
-- **Closed loop** (`--mode closed`, default): `--concurrency` requests in flight at all times. `--concurrency 1,4,16` sweeps; each level writes its own file.
-- **Open loop** (`--mode open --rate 1,2,4`): Poisson arrivals at each rate, seeded (`--arrival-seed`) so every system sees the same schedule. `--concurrency N` caps in-flight requests. Latency is measured from the scheduled arrival, so time spent waiting for a slot counts (`slot_wait_s`). Each request also records how late the client was against the schedule (`arrival_lateness_s`); a large `arrival_lateness_s_p99` means the client, not the server, set the pace, and the point should not be used.
-- **Repeats**: every metric is one number per repeat (a p50 over that repeat's requests, a corpus WER); the summary is the mean and sample standard deviation over repeats. Three repeats is the default.
+- **Closed loop** (`--mode closed`, default): `--concurrency` requests in flight at all times. `--concurrency 1,4,16` sweeps, and each level writes its own file.
+- **Open loop** (`--mode open --rate 1,2,4`): Poisson arrivals at each rate, seeded (`--arrival-seed`) so every system sees the same schedule. `--concurrency N` caps in-flight requests. Latency is measured from the scheduled arrival, so time spent waiting for a slot counts (`slot_wait_s`). Each request also records how late the client was against the schedule (`arrival_lateness_s`). A large `arrival_lateness_s_p99` means the client set the pace, not the server, so don't use that point.
+- **Repeats**: every metric is one number per repeat (a p50 over that repeat's requests, a corpus WER), and the summary is the mean and sample standard deviation over repeats. Three repeats is the default.
 
 ## Results and reports {#results-and-reports}
 
@@ -59,9 +59,9 @@ python -m benchmark.eval rescore results/tts --data eval-data/fleurs_en/manifest
 
 ### `tts` {#tts}
 
-Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte after the WAV header), end-to-end latency, audio seconds, RTF, and the playback stalls a real-time player fed by the stream would hit (`--stall-prebuffer-ms`, `--stall-min-ms`). Per repeat, optionally: round-trip WER (`--asr-judge`, Whisper large-v3 by default; CER for zh, ja, ko and th), speaker similarity to each item's reference clip (`--clone` sends it as `ref_audio`; `--sim-judge`) and UTMOS (`--mos`).
+Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte after the WAV header), end-to-end latency, audio seconds, RTF, and the playback stalls a real-time player fed by the stream would hit (`--stall-prebuffer-ms`, `--stall-min-ms`). Per repeat, optionally: round-trip WER (`--asr-judge`, Whisper large-v3 by default, and CER for zh, ja, ko and th), speaker similarity to each item's reference clip (`--clone` sends it as `ref_audio`; `--sim-judge`) and UTMOS (`--mos`).
 
-`--engine vllm-omni` and `--engine sglang-omni` read those servers' raw PCM streams. `--engine nanovllm-voxcpm` posts to Nano-vLLM-VoxCPM's `/generate` in the mode M\*'s VoxCPM2 runs for the same item; send `--extra cfg_value=2.0` to match M\*'s VoxCPM2 default.
+`--engine vllm-omni` and `--engine sglang-omni` read those servers' raw PCM streams. `--engine nanovllm-voxcpm` posts to Nano-vLLM-VoxCPM's `/generate` in the mode M\*'s VoxCPM2 runs for the same item. Send `--extra cfg_value=2.0` to match M\*'s VoxCPM2 default.
 
 ### `asr` {#asr}
 
@@ -77,7 +77,7 @@ The request kinds `compare` needs beyond speech (`--kind`): greedy chat with tex
 
 ### `fdb` {#fdb}
 
-[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is non-commercial only; see [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
+[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is for non-commercial use only. See [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
 
 <a id="judges-and-agreement"></a>
 
@@ -104,20 +104,19 @@ python -m benchmark.eval run asr --url http://127.0.0.1:8000 \
 |----|----|----|
 | `librispeech` | `openslr/librispeech_asr` (`--split test.clean`) | CC BY 4.0 |
 | `fleurs` | `google/fleurs` (`--lang en_us`, `cmn_hans_cn`, ...) | CC BY 4.0 |
-| `seedtts` | Seed-TTS-eval test set (target text plus prompt clip, `--locale en` or `zh`), from the Hugging Face mirror `zhaochenyang20/seed-tts-eval`, else the official Google Drive archive via gdown | research use; the EN prompts come from Common Voice, whose terms forbid trying to identify speakers |
+| `seedtts` | Seed-TTS-eval test set (target text plus prompt clip, `--locale en` or `zh`), from the Hugging Face mirror `zhaochenyang20/seed-tts-eval`, else the official Google Drive archive via gdown | research use. The EN prompts come from Common Voice, whose terms forbid trying to identify speakers |
 | `duplex-synth` | composed from an ASR manifest (`--from`) | the source's terms |
-| `fdb-v15` | Full-Duplex-Bench v1.5 (498 pairs) from the official Google Drive via gdown (`--per-category N` takes the first N of each category) | CC BY-NC 4.0, non-commercial use only; never vendored |
+| `fdb-v15` | Full-Duplex-Bench v1.5 (498 pairs) from the official Google Drive via gdown (`--per-category N` takes the first N of each category) | CC BY-NC 4.0, non-commercial use only, never vendored |
 | `e2e` | every input `compare` sends: Seed-TTS and LibriSpeech sets plus generated media | those of `seedtts` and `librispeech` |
 
 Downloads go to the Hugging Face cache, so set `HF_HOME` to a large disk on GPU hosts and reuse it across runs.
 
-[Judge inputs and agreement metrics](#quality-judges).
 
 ## Quality judges {#quality-judges}
 
 Model-based scores depend on the judge, so every results file names it. Compare only runs scored by the same judge and normalizer.
 
-- WER normalizers (`--normalizer`): `whisper` (default; Whisper's English normalizer for English items and items with no language, its basic normalizer for every other language), `whisper_en` (English only; a run with items in another language is refused before it starts), `seedtts` (the Seed-TTS-eval recipe: punctuation removed except the apostrophe), `whisper_basic`, `basic`. Both the corpus rate (`wer`) and the per-utterance mean (`wer_utt_mean`, what Seed-TTS-eval publishes) are kept.
+- WER normalizers (`--normalizer`): `whisper` (the default: Whisper's English normalizer for English items and items with no language, and its basic normalizer for every other language), `whisper_en` (English only, and a run with items in another language is refused before it starts), `seedtts` (the Seed-TTS-eval recipe: punctuation removed except the apostrophe), `whisper_basic`, `basic`. Both the corpus rate (`wer`) and the per-utterance mean (`wer_utt_mean`, what Seed-TTS-eval publishes) are kept.
 - Speaker similarity uses `microsoft/wavlm-base-plus-sv` x-vectors. Seed-TTS-eval's published SIM uses a WavLM-large ECAPA checkpoint, so absolute values differ.
 - UTMOS is UTMOS22 strong from `tarepan/SpeechMOS` on torch.hub.
 
@@ -129,7 +128,7 @@ The checkout also has single-purpose clients. Like `benchmark.eval`, they are no
 
 | Command | What it measures | Route |
 |----|----|----|
-| `python -m benchmark.runner` | Load by request type (`--request-type text_to_text`, `text_to_speech`, `image_to_text`, ...) on its dataset loaders (`--dataset`), in waves, closed loop or at a Poisson rate (`--profiling-type offline`, `closed_loop`, `online`). `--model` takes the runner's own model names; `--inference-system` also drives vLLM-Omni, SGLang-Omni and VoxServe. | `/generate` (`--inference-system ours`) or the OpenAI routes (`ours_openai`) |
+| `python -m benchmark.runner` | Load by request type (`--request-type text_to_text`, `text_to_speech`, `image_to_text`, ...) on its dataset loaders (`--dataset`), in waves, closed loop or at a Poisson rate (`--profiling-type offline`, `closed_loop`, `online`). `--model` takes the runner's own model names, and `--inference-system` also drives vLLM-Omni, SGLang-Omni and VoxServe. | `/generate` (`--inference-system ours`) or the OpenAI routes (`ours_openai`) |
 | `python -m benchmark.tts_speech_bench` | Streaming TTS from a sentence file such as `benchmark/assets/t2s.txt`: time to first audio, end-to-end latency, RTF and audio seconds per second at one `--concurrency`, for `--engine mstar`, `vllm-omni` or `sglang-omni`. | `/v1/audio/speech` |
 | `python -m benchmark.asr_bench` | ASR RTFx, p50 and p95 latency and WER per concurrency, plus one long file with `--long-form`, on the set `python -m benchmark.asr_data --out data/asr` builds. | `/v1/audio/transcriptions` |
 | `python -m benchmark.asr_realtime_bench` | Streaming ASR: partial-result latency, end-of-utterance latency and WER, with `--sessions` concurrent sessions played at `--speed`. Serve `qwen3_asr` or `qwen3_asr_realtime`. | `/v1/realtime` |
@@ -138,12 +137,7 @@ Each prints its flags with `--help`.
 
 ## Adding a suite {#adding-a-suite}
 
-Subclass `benchmark.eval.suites.base.Suite`: declare its CLI flags in `add_args`, send one request in `request` (return a row dict; keys starting with `_` stay in memory, for example decoded audio for scoring), compute one number per metric in `score`, list it in `benchmark/eval/suites/__init__.py`, and add its default table columns to `benchmark/eval/report.py`. `test/modular/test_eval_framework.py` runs every suite against a stdlib fake server on CPU; add a case there.
+Subclass `benchmark.eval.suites.base.Suite`: declare its CLI flags in `add_args`, send one request in `request` (return a row dict, where keys starting with `_` stay in memory, for example decoded audio for scoring), compute one number per metric in `score`, list it in `benchmark/eval/suites/__init__.py`, and add its default table columns to `benchmark/eval/report.py`. `test/modular/test_eval_framework.py` runs every suite against a stdlib fake server on CPU, so add a case there.
 
-### Compare a change {#base-vs-head-compare}
-
-Use the [base versus head comparison](/evaluation/compare) to run the same suite against two revisions.
-
-### Evaluate a conversation {#full-duplex-bench}
-
-Use [Full-Duplex-Bench](/evaluation/full-duplex) to score interruptions, backchannels and turn-taking.
+<a id="base-vs-head-compare"></a>
+<a id="full-duplex-bench"></a>
