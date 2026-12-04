@@ -368,6 +368,9 @@ class RecurrentStateSpec(NodeResourceSpec):
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache} if self.config.kv_cache else set()
 
+    def resolved_dtypes(self, info: "EngineResourceInfo") -> tuple[torch.dtype, ...]:
+        return tuple(block.resolved_dtype(info, self.resource_key) for block in self.config.blocks.values())
+
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         # snapshots are keyed by `kv_cache`'s pages, and kept at one rank only
         return bool(self.config.prefix_slots) and self.config.kv_cache is not None and world_size == 1

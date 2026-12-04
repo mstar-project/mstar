@@ -105,7 +105,7 @@ def _build_ragged(
         config.shard(1)
     else:
         config.shard(head_shards(joint) if ulysses else joint.tp_group.world_size)
-    dtype = info.resolve_dtype(config.dtype, spec.resource_key)
+    dtype = spec.resolved_dtypes(info)[0]
     if cudnn:
         kwargs["kernel_rows"] = cudnn_rows(
             spec.resource_key, config.num_qo_heads, config.num_kv_heads, config.head_dim, dtype, info.device,

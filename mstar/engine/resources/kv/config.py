@@ -891,6 +891,9 @@ class KVSpec(NodeResourceSpec):
 
         return KVManager
 
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        return (self.config.dtype,)
+
     @property
     def storage(self) -> "Storage | None":
         # a paged pool's (`PagedKVConfig.context_parallel`); a ring keeps every position on each rank

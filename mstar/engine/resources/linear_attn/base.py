@@ -164,7 +164,7 @@ class LinearAttnManager(AttentionResource):
                 config=spec.config,
                 geometry=Mamba2Geometry.from_blocks(pool_config.blocks),
                 num_layers=pool_config.num_layers,
-                state_dtype=pool_config.blocks["ssm"].resolved_dtype(info, spec.resource_key),
+                state_dtype=spec.resolved_dtypes(info)[0],
                 has_sink=not pool_config.disable_sink_slot,
                 device=info.device,
             )
@@ -184,14 +184,15 @@ class LinearAttnManager(AttentionResource):
                 )
             from mstar.engine.resources.linear_attn.kda import KDAManager
 
+            state_dtype, conv_dtype = spec.resolved_dtypes(info)
             return KDAManager(
                 config=spec.config,
                 geometry=geometry,
                 num_layers=pool_config.num_layers,
-                state_dtype=pool_config.blocks["state"].resolved_dtype(info, spec.resource_key),
+                state_dtype=state_dtype,
                 device=info.device,
                 speculative_tokens=DeltaNetGeometry.speculative_tokens_of(pool_config.blocks),
-                conv_dtype=pool_config.blocks["conv"].resolved_dtype(info, spec.resource_key),
+                conv_dtype=conv_dtype,
             )
 
         if backend is not LinearAttnBackend.FLASHINFER:
@@ -204,7 +205,7 @@ class LinearAttnManager(AttentionResource):
                 max_rows_in_combined=info.max_rows_in_combined,
                 geometry=geometry,
                 num_layers=pool_config.num_layers,
-                state_dtype=pool_config.blocks["state"].resolved_dtype(info, spec.resource_key),
+                state_dtype=spec.resolved_dtypes(info)[0],
                 has_sink=not pool_config.disable_sink_slot,
                 device=info.device,
             )

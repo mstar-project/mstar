@@ -106,6 +106,11 @@ class AttentionSpec(NodeResourceSpec):
             keys.add(self.shard_key)
         return keys
 
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        # the kernels are planned for the KV pages, so the cache's dtype comes before the nodes'
+        own = self.config.dtype
+        return (own if own is not None else dependencies[self.config.kv_cache].config.dtype,)
+
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         from mstar.engine.resources.sequence_shard import take_shard_edge
 
@@ -283,6 +288,11 @@ class CrossAttentionSpec(NodeResourceSpec):
         if self.config.query_kv_cache is not None:
             keys.add(self.config.query_kv_cache)
         return keys
+
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        # the kernels are planned for the context pages, so their dtype comes before the nodes'
+        own = self.config.dtype
+        return (own if own is not None else dependencies[self.config.kv_cache].config.dtype,)
 
     @property
     def resource_class(self) -> "type[Resource]":

@@ -447,6 +447,9 @@ class LoraSpec(NodeResourceSpec):
 
         return LoraAdapterPool
 
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        return (self.dtype,)
+
     def split_step_refusals(
         self, node: str, shard: SeqShardSpec, tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
     ) -> list[str]:

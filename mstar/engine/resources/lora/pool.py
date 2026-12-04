@@ -377,7 +377,7 @@ class LoraAdapterPool(Resource):
                 decides = joint.rank == 0
         return cls(
             spec, info.device, rank=rank, world_size=world_size,
-            dtype=info.resolve_dtype(spec.dtype, spec.resource_key),
+            dtype=spec.resolved_dtypes(info)[0],
             agree=agree, decides=decides,
         )
 

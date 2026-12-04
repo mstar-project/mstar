@@ -117,6 +117,9 @@ class BoundedKVSpec(NodeResourceSpec):
 
         return BoundedKVManager
 
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        return (self.config.dtype,)
+
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
     ) -> str | None:

@@ -1,7 +1,7 @@
 from __future__ import annotations
 
 from abc import ABC, abstractmethod
-from collections.abc import Mapping, Sequence
+from collections.abc import Iterable, Mapping, Sequence
 from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import IntEnum
@@ -23,6 +23,7 @@ if TYPE_CHECKING:
         PiecewiseAcceleratorGraphConfig,
         PiecewiseConfigType,
     )
+    from mstar.engine.precision import NodePrecision
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -64,6 +65,21 @@ def head_shards(group: JointGroups | None, tp_only: bool = False) -> int:
         return 1
     tp = group.tp_group.world_size
     return tp if tp_only else tp * group.sp_group.world_size
+
+
+def placed_node_dtypes(
+    spec: NodeResourceSpec, precisions: Mapping[str, "NodePrecision"],
+) -> dict[str, torch.dtype | None]:
+    """``precisions`` cover every placed node, not only one worker's, so the
+    resource's replicas on other workers resolve the same dtype."""
+    return {node: precisions[node].compute_dtype for node in spec.nodes if node in precisions}
+
+
+def common_dtype(dtypes: Iterable[torch.dtype | None]) -> torch.dtype | None:
+    """The one dtype a resource's nodes compute in (``NodePrecision.compute_dtype``),
+    or None if they differ or one has none."""
+    distinct = set(dtypes)
+    return distinct.pop() if len(distinct) == 1 else None
 
 
 @dataclass(frozen=True)

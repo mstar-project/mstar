@@ -18,7 +18,7 @@ import torch
 
 if TYPE_CHECKING:
     from mstar.engine.resources.attn.config import SpExchange
-    from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.base import EngineResourceInfo, Resource
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
@@ -127,6 +127,18 @@ class NodeResourceSpec(ABC):
         """Keys whose specs this one builds against; the engine resolves them
         into ``EngineResourceInfo.dependencies``."""
         return set()
+
+    def declared_dtypes(self, dependencies: Mapping[str, "NodeResourceSpec"]) -> tuple[torch.dtype | None, ...]:
+        """One entry per dtype the resource stores or plans in, None where the
+        resource takes its nodes' dtype. ``dependencies`` are the specs from
+        `depends_on`."""
+        return ()
+
+    def resolved_dtypes(self, info: "EngineResourceInfo") -> tuple[torch.dtype, ...]:
+        """Each dtype this resource stores or plans in. `EngineResourceInfo.resolve_dtype`
+        turns a None from `declared_dtypes` into the nodes' common dtype, or raises
+        ``ValueError`` when they have none."""
+        return tuple(info.resolve_dtype(d, self.resource_key) for d in self.declared_dtypes(info.dependencies))
 
     def combined_splits(self) -> "tuple[CombinedSplit, ...]":
         """The combined walks this resource runs on split kernels."""

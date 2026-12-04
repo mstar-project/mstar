@@ -16,6 +16,7 @@ the range here is one slice, so the same kernel over the same keys gives the
 same bits as a cache the model kept itself.
 """
 
+from collections.abc import Mapping
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
 
@@ -96,6 +97,9 @@ class RollingKVSpec(NodeResourceSpec):
         from mstar.engine.resources.kv.rolling.manager import RollingKVManager
 
         return RollingKVManager
+
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        return (self.config.dtype,)
 
     def apply_yaml_overrides(self, pool_tokens: int | None = None):
         """The pool's size is the deployment's memory trade: what it reserves at

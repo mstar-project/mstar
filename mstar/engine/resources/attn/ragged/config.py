@@ -165,6 +165,9 @@ class _RaggedSpecBase(NodeResourceSpec):
     def depends_on(self) -> set[str]:
         return set() if self.shard_key is None else {self.shard_key}
 
+    def declared_dtypes(self, dependencies: Mapping[str, NodeResourceSpec]) -> tuple[torch.dtype | None, ...]:
+        return (self.config.dtype,)
+
     def apply_yaml_overrides(
         self,
         backend: str | RaggedAttnBackend | None = None,

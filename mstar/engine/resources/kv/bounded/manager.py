@@ -60,7 +60,7 @@ class BoundedKVManager(Resource):
         if info.head_shards > 1:
             raise NotImplementedError("bounded KV does not shard heads across ranks yet")
         # resolved here, not written back: the config is the model's, shared by its specs
-        return cls(spec.config, info.device, info.resolve_dtype(spec.config.dtype, spec.resource_key))
+        return cls(spec.config, info.device, spec.resolved_dtypes(info)[0])
 
     def __init__(self, config: BoundedKVConfig, device: torch.device, dtype: torch.dtype | None = None):
         """``dtype`` is the resolved storage dtype, for ``config.dtype=None``."""

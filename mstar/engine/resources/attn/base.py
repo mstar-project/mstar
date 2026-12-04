@@ -334,12 +334,6 @@ class AttentionManager(AttentionResource):
                     f"(KV resource {spec.config.kv_cache!r})"
                 )
 
-    @staticmethod
-    def _planned_dtype(spec: AttentionSpec, info: EngineResourceInfo, kv_config) -> torch.dtype:
-        # planned against the pages, so the cache's dtype before the nodes'
-        declared = spec.config.dtype if spec.config.dtype is not None else kv_config.dtype
-        return info.resolve_dtype(declared, spec.resource_key)
-
     @classmethod
     def build(cls, spec: AttentionSpec, info: EngineResourceInfo):
         manager = cls._build_backend(spec, info)
@@ -411,7 +405,7 @@ class AttentionManager(AttentionResource):
             )
         # `shard` lives on the KVConfig base, so this is unchanged for both.
         kv_config.shard(info.head_shards)
-        dtype = cls._planned_dtype(spec, info, kv_config)
+        dtype = spec.resolved_dtypes(info)[0]
         refuse_kernel_dtype(dtype, backend, spec.resource_key, info.device)
         if isinstance(kv_config, PagedKVConfig) and kv_config.context_parallel:
             # the backends whose partials' lse base the merge is known to read right

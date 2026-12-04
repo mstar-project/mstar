@@ -10,11 +10,13 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import torch
+
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.base import EngineResourceInfo, Resource
     from mstar.engine.resources.recurrent.config import RecurrentStateConfig
     from mstar.engine.resources.sequence_shard import SeqShardSpec
 
@@ -68,6 +70,13 @@ class LinearAttnConfig:
 LinearSpExchange = Literal["ulysses", "state_passing"]
 
 
+_BLOCKS_READ = {
+    LinearAttnVariant.GDN: ("state",),
+    LinearAttnVariant.KDA: ("state", "conv"),
+    LinearAttnVariant.MAMBA2: ("ssm",),
+}
+
+
 @dataclass
 class LinearAttnSpec(NodeResourceSpec):
     config: LinearAttnConfig
@@ -79,6 +88,11 @@ class LinearAttnSpec(NodeResourceSpec):
         if self.shard_key is not None:
             keys.add(self.shard_key)
         return keys
+
+    def resolved_dtypes(self, info: "EngineResourceInfo") -> tuple[torch.dtype, ...]:
+        """The dtype of each recurrent state block in ``_BLOCKS_READ`` for this variant, in that order."""
+        blocks = info.dependency(self.config.recurrent_state).config.blocks
+        return tuple(blocks[name].resolved_dtype(info, self.resource_key) for name in _BLOCKS_READ[self.config.variant])
 
     def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
         from mstar.engine.resources.sequence_shard import take_shard_edge

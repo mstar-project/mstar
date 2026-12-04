@@ -4,6 +4,10 @@ overrides, as every worker's engine would build them."""
 from collections.abc import Iterator, Mapping, Sequence
 from typing import Any
 
+import torch
+
+from mstar.engine.precision import NodePrecision
+from mstar.engine.resources.base import EngineResourceInfo, common_dtype, placed_node_dtypes
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
 from mstar.engine.resources.lora.config import LoraSpec
 from mstar.engine.resources.position.config import PositionSpec, PosScheme
@@ -45,6 +49,30 @@ def check_resources(
     problems += _unknown_prefix_walks(model)
     problems += _undeclared_pools(specs, model)
     problems += _unservable_walks(specs, model)
+    return problems
+
+
+def resource_dtype_problems(
+    specs: Sequence[NodeResourceSpec], precisions: Mapping[str, NodePrecision],
+) -> list[str]:
+    """A problem for each resource that declares no dtype on nodes with no common
+    dtype. The engine would refuse such a resource only after the weights load.
+    ``precisions`` cover every placed node."""
+    by_key = {spec.resource_key: spec for spec in specs}
+    problems = []
+    for spec in specs:
+        node_dtypes = placed_node_dtypes(spec, precisions)
+        # A spec no placed node uses is never built. A missing dependency is reported by another check.
+        if not node_dtypes or not spec.depends_on() <= by_key.keys():
+            continue
+        info = EngineResourceInfo(
+            device=torch.device("meta"), compute_dtype=common_dtype(node_dtypes.values()), node_dtypes=node_dtypes,
+            dependencies={key: by_key[key] for key in spec.depends_on()},
+        )
+        try:
+            spec.resolved_dtypes(info)
+        except ValueError as e:
+            problems.append(str(e))
     return problems
 
 

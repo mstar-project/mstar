@@ -101,7 +101,7 @@ class RollingKVManager(Resource):
         if info.joint_comm_group is not None and info.joint_comm_group.world_size > 1:
             raise NotImplementedError("rolling KV does not shard across ranks yet")
         return cls(
-            spec.config, info.device, info.resolve_dtype(spec.config.dtype, spec.resource_key), name=spec.resource_key,
+            spec.config, info.device, spec.resolved_dtypes(info)[0], name=spec.resource_key,
         )
 
     def __init__(self, config: RollingKVConfig, device: torch.device, kv_dtype: torch.dtype | None = None,

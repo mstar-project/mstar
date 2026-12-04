@@ -79,11 +79,7 @@ class CrossAttentionManager(AttentionResource):
             spec.config.backend, info.device, kv_config.tokens_per_page,
         )
         kv_config.shard(info.head_shards)
-        # planned against the context pages, so their dtype before the nodes'
-        dtype = info.resolve_dtype(
-            spec.config.dtype if spec.config.dtype is not None else kv_config.dtype,
-            spec.resource_key,
-        )
+        dtype = spec.resolved_dtypes(info)[0]
         refuse_kernel_dtype(dtype, backend, spec.resource_key, info.device)
         if backend == AttnBackend.FLASHINFER:
             return FlashInferCrossManager(

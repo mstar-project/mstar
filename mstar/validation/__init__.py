@@ -27,7 +27,7 @@ from mstar.model.multimodal import SUPPORTED_MODALITIES
 from mstar.validation.client_streams import check_client_streams
 from mstar.validation.knobs import check_knobs
 from mstar.validation.placement import check_worker_graphs, node_groups_problems, routing_weights_problems
-from mstar.validation.resources import check_resources, resources_shape_problem
+from mstar.validation.resources import check_resources, resource_dtype_problems, resources_shape_problem
 
 
 class DeploymentError(ValueError):
@@ -134,11 +134,12 @@ def validate_deployment(
     problems += routing_weights_problems(config)
     malformed = node_groups_problems(config)
     problems += malformed
+    precisions = None
     if not malformed:
         try:
             # every placed node's precision, the deployment's blocks over the model's;
             # read only once node_groups can be
-            deployment_precisions(model, config)
+            precisions = deployment_precisions(model, config)
         except (ValueError, TypeError) as e:
             problems.append(str(e))
     deployment = None
@@ -208,6 +209,8 @@ def validate_deployment(
             # the placement checks still see the specs built whole; a per-node one (LoRA) may be what
             # failed, and reading it again would raise again
             specs = [spec for spec in specs if not spec.per_node]
+        if precisions is not None:
+            problems += _checked("checking the resource dtypes", resource_dtype_problems, specs, precisions)
     # after get_worker_graphs too: a model may shape its walks from the deployment (BAGEL)
     problems += _checked("checking the LoRA roots", _lora_root_problems, model)
     problems += _checked(

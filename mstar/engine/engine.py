@@ -56,7 +56,9 @@ from mstar.engine.resources.base import (
     KeyedWalks,
     StepAllowance,
     build_resource,
+    common_dtype,
     head_shards,
+    placed_node_dtypes,
 )
 from mstar.engine.resources.context_parallel import position_pools
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
@@ -178,13 +180,6 @@ def _outside_steps(submodule_mgmt) -> Iterator[None]:
         for key in submodule_mgmt.lean_keys:
             stack.enter_context(submodule_mgmt.resources[key].outside_step())
         yield
-
-
-def _common_dtype(dtypes: Iterable[torch.dtype | None]) -> torch.dtype | None:
-    """The one dtype a resource's nodes compute in (``NodePrecision.compute_dtype``),
-    or None if they differ or one has none."""
-    distinct = set(dtypes)
-    return distinct.pop() if len(distinct) == 1 else None
 
 
 def checkpoint_identity(path: str | Path) -> bytes:
@@ -843,11 +838,7 @@ class Engine:
                     "positions over its SP ranks and another keeps KV by head over them"
                 )
             joint_comm_group = parallel_groups.get_joint_group_for_node(first_node)
-            # Every placed node of the spec, not only this worker's, so its replicas on other
-            # workers resolve the same dtype.
-            node_dtypes = {
-                node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions
-            }
+            node_dtypes = placed_node_dtypes(spec, self._node_precisions)
             # heads over TP alone on a node whose pools place positions, and for a pool every SP rank
             # stores whole or a resource over such pools alone (`NodeResourceSpec.storage`)
             storages = (
@@ -861,7 +852,7 @@ class Engine:
                     device=device,
                     joint_comm_group=joint_comm_group,
                     transfer_engine_info=transfer_engine_info,
-                    compute_dtype=_common_dtype(node_dtypes.values()),
+                    compute_dtype=common_dtype(node_dtypes.values()),
                     node_dtypes=node_dtypes,
                     needs_remote_transfer=(
                         parallel_groups.resource_needs_remote_transfer(
