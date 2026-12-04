@@ -119,6 +119,21 @@ def test_a_removed_request_takes_its_results_with_it_and_a_recycled_handle_start
     assert all(not rows for rows in _due(ledger, [1]).values())
 
 
+def test_a_returning_row_brings_due_only_its_own_results():
+    """Rows 1 and 2 share step S; row 2 is offloaded and admitted again at S + 1. Its results are due then
+    (`mark_offloaded`), but row 1, which didn't move, keeps the two-step rule: its result from S waits for S + 2."""
+    ledger = VerifyLedger("LLM", synchronous=False)
+    s1 = _commit(ledger, [1, 2])
+    ledger.record(s1, (1, 2), np.array([0, 0]))
+    ledger.mark_offloaded(2)
+    assert _due(ledger, [1, 2]) == {"kv": {2: K}, "rope": {2: K}}
+    assert ledger.pending(1) and not ledger.pending(2)
+    _commit(ledger, [1])
+    # at S + 2 its result from S comes due; the one from S + 1 still waits
+    assert _due(ledger, [1]) == {"kv": {1: K}, "rope": {1: K}}
+    assert ledger.pending(1)
+
+
 def test_a_result_past_the_counted_span_raises():
     ledger = VerifyLedger("LLM", synchronous=True)
     s1 = _commit(ledger, [1], span=2)
