@@ -60,10 +60,12 @@ class DSAManager(Resource):
         if info.device.type == "cuda":
             from mstar.engine.resources.attn.flashinfer_mla import _flashinfer_at_least
 
-            if info.kv_dtype != torch.bfloat16:
+            # planned against the cache's pages, so the cache's dtype before the nodes'
+            dtype = info.resolve_dtype(kv_config.dtype, spec.resource_key)
+            if dtype != torch.bfloat16:
                 # the kernels take bf16; the torch paths sync with the host and capture nothing
-                raise ValueError(f"DSA serves a bf16 KV cache on CUDA, not {info.kv_dtype}: set "
-                                 "the node's dtype to bfloat16")
+                raise ValueError(f"DSA serves a bf16 KV cache on CUDA, not {dtype}: declare "
+                                 f"{spec.config.kv_cache}'s dtype as bfloat16")
             if not _flashinfer_at_least("0.6.18"):
                 raise ValueError("DSA needs FlashInfer >= 0.6.18, whose "
                                  "top_k_page_table_transform takes a page_size")

@@ -28,9 +28,10 @@ from test_gdn_tensor_parallel import tiny_config
 from mstar.distributed.communication import CommGroup
 from mstar.engine.accelerator_graph_config import PiecewisePackedConfig
 from mstar.engine.accelerator_graph_runner import PiecewiseAcceleratorGraphRunner
-from mstar.engine.node_dtype import resolve_model_dtype
+from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnConfig,
@@ -38,7 +39,6 @@ from mstar.engine.resources.linear_attn.config import (
     LinearAttnStep,
     LinearAttnVariant,
 )
-from mstar.engine.resources.lora.config import LORA_RESOURCE_KEY
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
@@ -47,6 +47,7 @@ from mstar.engine.resources.recurrent.config import (
     RecurrentStep,
 )
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep, SamplingReqConfig
+from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.spec import CombinedSplit, apply_yaml_overrides
 from mstar.engine.resources.step import ResourceStep, Segment, StepContext, SubmoduleStep
 from mstar.engine.state import Array, ArrayStep, Layout, Span
@@ -54,6 +55,8 @@ from mstar.engine.state.adapters import (
     PAGED,
     VALUE,
     WITHIN_STEP,
+    StateSetup,
+    _resolve,
     build_handle,
     kv_layouts,
     node_handles,
@@ -67,7 +70,6 @@ from mstar.model.base import (
     LabelLayout,
     ProcessPromptOutput,
     enabled_resources,
-    parse_autocast_dtype,
     serving_resources,
 )
 from mstar.model.command_a_plus import config as command_a_plus_config
@@ -75,9 +77,16 @@ from mstar.model.command_a_plus.command_a_plus_model import CommandAPlusModel
 from mstar.model.command_a_plus.submodules import CommandAPlusLLMSubmodule
 from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
 from mstar.model.components.request_kwargs import sampler_capabilities
-from mstar.model.keys import MIXED, ROPE
-from mstar.model.multimodal import vision_encoder
-from mstar.model.multimodal_decoder import MultimodalDecoderModel
+from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
+from mstar.model.keys import MIXED, PREFILL_TEXT, ROPE
+from mstar.model.multimodal import media_walk_names, vision_encoder
+from mstar.model.multimodal_decoder import DeclaredDecoderModel, MultimodalDecoderModel
+from mstar.model.muse import config as muse_config
+from mstar.model.muse.components.vision import MuseGlimmerVisionModel
+from mstar.model.muse.config import MuseGlimmerConfig, MuseGlimmerVisionConfig
+from mstar.model.muse.glimmer_model import MuseGlimmerModel
+from mstar.model.muse.submodules import LLMSubmodule as GlimmerLLMSubmodule
+from mstar.model.muse.submodules import VisionEncoderSubmodule as GlimmerEncoderSubmodule
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM, Qwen3_5LanguageModel
 from mstar.model.qwen3_5.config import (
     ATTN,
@@ -87,6 +96,7 @@ from mstar.model.qwen3_5.config import (
     KV_CACHE,
     LINEAR_ATTENTION,
     LINEAR_ATTN,
+    LLM_SHARD,
     SAMPLER,
     VISION_ATTN,
     VISION_TOKENS,
@@ -96,6 +106,10 @@ from mstar.model.qwen3_5.config import (
 from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
 from mstar.model.qwen3_5.submodules import LLMSubmodule, VisionEncoderSubmodule
 from mstar.model.registry import MODEL_REGISTRY
+from mstar.model.ripple import config as ripple_config
+from mstar.model.ripple.config import RippleConfig
+from mstar.model.ripple.ripple_model import RippleModel
+from mstar.model.ripple.submodules import RippleLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, engine_step
 
 _MIXED_SPLIT = CombinedSplit(MIXED, prefill_walks=("prefill_text",))
@@ -145,7 +159,7 @@ def _qwen3_5_state_dtype(config) -> torch.dtype:
 
 # Less the opt-in LoRA spec, which `enabled_resources` builds only when a deployment names it. It holds callables, so
 # a second build wouldn't equal it.
-def _qwen3_5_reference(config) -> list:
+def _qwen3_5_reference(config, encoders=()) -> list:
     return [
         KVSpec(
             resource_key=KV_CACHE, nodes={"LLM"},
@@ -161,7 +175,8 @@ def _qwen3_5_reference(config) -> list:
             resource_key=ATTN, nodes={"LLM"},
             config=AttentionConfig(kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,), decode_fmha=True),
         ),
-        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE)),
+        # The layers apply their own MRoPE, so nothing rotates through the position resource.
+        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False)),
         RecurrentStateSpec(
             resource_key=GDN_STATE, nodes={"LLM"},
             config=RecurrentStateConfig(
@@ -185,6 +200,10 @@ def _qwen3_5_reference(config) -> list:
         SamplerSpec(
             resource_key=SAMPLER, nodes={"LLM"}, vocab_size=config.vocab_size, enable_repetition_penalty=True,
         ),
+        SeqShardSpec(
+            LLM_SHARD, {"LLM"}, labels=("main",), axis=0, walks=(PREFILL_TEXT, *media_walk_names(encoders), MIXED),
+            exchange="none",
+        ),
     ]
 
 
@@ -196,6 +215,12 @@ class _StubResource:
 
     def block(self, name, i):
         return torch.empty(0)
+
+    def set_start(self, start):
+        pass
+
+    def run(self, q, k=None, v=None, label=None):
+        return q
 
 
 def _bind(node, model, node_name="LLM"):
@@ -219,11 +244,23 @@ def _assert_steps_equal(step: SubmoduleStep, reference: SubmoduleStep) -> None:
         assert actual == expected, f"{key} differs from the hand-written step"
 
 
+def _compute_dtype(model, deployment, specs) -> torch.dtype | None:
+    """The dtype every node of ``specs`` computes in under ``deployment``, which stores a block that declares none,
+    or None when the nodes differ."""
+    nodes = {node for spec in specs for node in spec.nodes}
+    dtypes = {precision.compute_dtype for precision in deployment_precisions(model, deployment, nodes).values()}
+    return dtypes.pop() if len(dtypes) == 1 else None
+
+
 def _stored(spec, kv_dtype: torch.dtype | None):
     """``spec`` with each block's dtype as the pool stores it, which is how a hand-written spec states it."""
     if not isinstance(spec, RecurrentStateSpec):
         return spec
-    blocks = {name: replace(block, dtype=block.resolved_dtype(kv_dtype)) for name, block in spec.config.blocks.items()}
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)
+    blocks = {
+        name: replace(block, dtype=block.resolved_dtype(info, spec.resource_key))
+        for name, block in spec.config.blocks.items()
+    }
     return replace(spec, config=replace(spec.config, blocks=blocks))
 
 
@@ -251,7 +288,7 @@ def test_the_published_configs_are_found():
 @pytest.mark.parametrize("size", QWEN3_5)
 def test_qwen3_5_specs_equal_the_hand_written_ones(size):
     model = _qwen3_5(**QWEN3_5[size])
-    _assert_equal_per_key(enabled_resources(model, {}), _qwen3_5_reference(model.config))
+    _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _qwen3_5_reference(model.config))
 
 
 # The `resources:` blocks of configs/qwen3_5_9b.yaml, with its commented-out state_dtype on.
@@ -275,7 +312,7 @@ def test_qwen3_5_specs_equal_the_hand_written_ones_on_every_published_config(pat
     model = _qwen3_5(**QWEN3_5[_QWEN3_5_GEOMETRY[deployment["model"]]])
     reference = _qwen3_5_reference(model.config)
     apply_yaml_overrides(reference, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, reference)
     _assert_equal_per_key(serving_resources(model, deployment), reference, kv_dtype)
 
 
@@ -291,13 +328,15 @@ def test_qwen3_5_stored_dtype_equals_the_hand_written_rule(ssm_dtype, head_k_dim
         **QWEN3_5["9B"], "mamba_ssm_dtype": ssm_dtype, "linear_key_head_dim": head_k_dim,
         "linear_value_head_dim": head_v_dim,
     })
-    _assert_equal_per_key(enabled_resources(model, {}), _qwen3_5_reference(model.config))
+    _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _qwen3_5_reference(model.config))
 
 
 def test_qwen3_5_conv_follows_the_engine_dtype_and_its_state_does_not():
     blocks = {spec.resource_key: spec for spec in node_resources(_qwen3_5(**QWEN3_5["9B"]))}[GDN_STATE].config.blocks
-    assert blocks["conv"].resolved_dtype(torch.float16) is torch.float16, "the conv would run on bf16 in an fp16 model"
-    assert blocks["state"].resolved_dtype(torch.float16) is torch.float32, "the state's dtype comes from the checkpoint"
+    fp16 = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float16)
+    conv, state = (blocks[name].resolved_dtype(fp16, GDN_STATE) for name in ("conv", "state"))
+    assert conv is torch.float16, "the conv would run on bf16 in an fp16 model"
+    assert state is torch.float32, "the state's dtype comes from the checkpoint"
 
 
 # Qwen/Qwen3.5-9B cut to 4 layers, all full attention, so no layer reads the GDN pool, whose axes may then be 0.
@@ -311,7 +350,7 @@ _ALL_FULL_SHAPES = pytest.mark.parametrize(
 @_ALL_FULL_SHAPES
 def test_qwen3_5_all_full_specs_equal_the_hand_written_ones(overrides):
     model = _qwen3_5(**{**_ALL_FULL, **overrides})
-    specs = enabled_resources(model, {})
+    specs = enabled_resources(model, {}, StateSetup())
     _assert_equal_per_key(specs, _qwen3_5_reference(model.config))
     assert {spec.resource_key: spec for spec in specs}[GDN_STATE].config.num_layers == 0, "not the all-full shape"
 
@@ -335,9 +374,8 @@ def test_qwen3_5_refuses_a_shape_that_cant_run(overrides, where):
         _qwen3_5(**{**QWEN3_5["9B"], **overrides}).declare_state()
 
 
-def test_qwen3_5_writes_only_lora_by_hand():
-    model = _qwen3_5(**QWEN3_5["9B"])
-    assert {spec.resource_key for spec in model.get_node_resources()} == {LORA_RESOURCE_KEY}
+def test_qwen3_5_writes_no_spec_by_hand():
+    assert _qwen3_5(**QWEN3_5["9B"]).get_node_resources() == []
 
 
 # The tower of Qwen/Qwen3.5-9B's `config.json`
@@ -361,7 +399,7 @@ def _qwen3_5_vision_reference(model) -> RaggedAttentionSpec:
     vision, processor = model.vision_config, model.image_processor
     min_patches = processor.size["shortest_edge"] // processor.patch_size ** 2
     return RaggedAttentionSpec(
-        resource_key=VISION_ATTN, nodes={"vision_encoder"},
+        resource_key=VISION_ATTN, nodes={"vision_encoder"}, labels={"main"},
         config=RaggedAttentionConfig(
             num_qo_heads=vision.num_heads,
             num_kv_heads=vision.num_heads,
@@ -373,15 +411,15 @@ def _qwen3_5_vision_reference(model) -> RaggedAttentionSpec:
 
 def test_qwen3_5_vision_spec_equals_the_hand_written_one(monkeypatch):
     model = _qwen3_5_vision(monkeypatch)
-    reference = [*_qwen3_5_reference(model.config), _qwen3_5_vision_reference(model)]
-    _assert_equal_per_key(enabled_resources(model, {}), reference)
+    reference = [*_qwen3_5_reference(model.config, model.encoders), _qwen3_5_vision_reference(model)]
+    _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), reference)
     assert state_declaration_problems(model) == []
 
 
 def test_a_yaml_override_of_the_vision_ceiling_still_holds(monkeypatch):
     model = _qwen3_5_vision(monkeypatch)
     overrides = {"resources": {VISION_ATTN: {"max_segments_per_step": 3}}}
-    reference = [*_qwen3_5_reference(model.config), _qwen3_5_vision_reference(model)]
+    reference = [*_qwen3_5_reference(model.config, model.encoders), _qwen3_5_vision_reference(model)]
     apply_yaml_overrides(reference, overrides)
     specs = serving_resources(model, overrides)
     _assert_equal_per_key(specs, reference)
@@ -600,6 +638,24 @@ def test_qwen3_5_hands_on_the_scaffolds_keyed_spans(monkeypatch):
     assert converted == {KV_CACHE: {"main": scaffold}}, "the leading text span would be keyed"
 
 
+@pytest.mark.parametrize("keyed", [None, 0], ids=["text", "media"])
+def test_a_decoder_model_on_the_contract_returns_its_layout_under_state_layout(monkeypatch, keyed):
+    span = Span("ids", "prefill_text", 3, 3, "text_inputs")
+    scaffold = LabelLayout(spans=(span,), growth=(("decode_loop", 1),), scratch=2, keyed_spans=keyed)
+    monkeypatch.setattr(
+        MultimodalDecoderModel, "process_prompt",
+        lambda *args, **kwargs: ProcessPromptOutput({}, {"kv_layout": {KV_CACHE: {"main": scaffold}}}),
+    )
+    metadata = object.__new__(DeclaredDecoderModel).process_prompt("hello", ["text"], ["text"]).metadata
+    assert metadata["state_layout"] == {
+        KV_CACHE: {"main": Layout(spans=(span,), growth=(("decode_loop", 1),), scratch=2)},
+    }, "the scaffold's layout would reach the data worker changed"
+    assert "kv_layout" not in metadata, "the data worker would read the scaffold's layout and not the state layout"
+    assert metadata.get("keyed_spans") == (None if keyed is None else {KV_CACHE: {"main": keyed}}), (
+        "a label that keys every span would carry a count, or one that keys none would lose it"
+    )
+
+
 def test_qwen3_5_request_settings_equal_the_hand_written_config():
     model = _qwen3_5(**QWEN3_5["9B"])
     kwargs = {"temperature": 0.0, "top_p": 0.5, "top_k": 3, "repetition_penalty": 1.3, "ignore_eos": True, "seed": 9}
@@ -684,8 +740,9 @@ def _qwen3_5_stack(blocks: int = 2):
     stack.config, stack.vision_config = config, None
     declared = {d.name: d for d in stack.declare_state()}
     kv_array, gdn_array = declared[KV_CACHE], declared[GDN_STATE]
-    kv = build_handle(kv_array, {KV_CACHE: _QwenKV(kv_array), ATTN: _QwenAttn(), ROPE: None})
-    gdn = build_handle(gdn_array, {GDN_STATE: _QwenPool(gdn_array), CONV: None, LINEAR_ATTN: _QwenLinear()})
+    resolved = _resolve([kv_array, gdn_array], StateSetup())
+    kv = build_handle(kv_array, {KV_CACHE: _QwenKV(kv_array), ATTN: _QwenAttn(), ROPE: None}, resolved)
+    gdn = build_handle(gdn_array, {GDN_STATE: _QwenPool(gdn_array), LINEAR_ATTN: _QwenLinear()}, resolved)
     for module in model.modules():
         if hasattr(module, "bind_state"):
             module.bind_state({KV_CACHE: kv, GDN_STATE: gdn})
@@ -780,8 +837,10 @@ def test_qwen3_5_takes_each_rows_last_token_on_a_prefill_only(monkeypatch, walk,
     llm.kv, llm.sampler = object(), object()
     monkeypatch.setattr(LLMSubmodule, "_rope_in_graph", lambda *args: False)
     taken = []
-    monkeypatch.setattr("mstar.model.qwen3_5.submodules.at_last_token", lambda h, x: taken.append(h) or x[-1:])
-    monkeypatch.setattr("mstar.model.qwen3_5.submodules.sample", lambda s, logits: logits)
+    monkeypatch.setattr(
+        "mstar.model.components.sampled_token_decoder.at_last_token", lambda h, x: taken.append(h) or x[-1:],
+    )
+    monkeypatch.setattr("mstar.model.components.sampled_token_decoder.sample", lambda s, logits: logits)
     logits = llm._forward(walk, None, torch.tensor([1, 2, 3]), cos_3d=torch.ones(1), sin_3d=torch.ones(1))
     assert (taken == [llm.kv]) is last_token
     assert logits.shape[0] == (1 if last_token else 3)
@@ -795,9 +854,11 @@ def _qwen3_5_open_step(llm) -> SubmoduleStep:
 
 
 def test_a_qwen3_5_step_that_never_samples_through_its_handle_is_refused():
-    step = _qwen3_5_open_step(_qwen3_5_llm(_qwen3_5(**QWEN3_5["9B"])))
+    llm = _qwen3_5_llm(_qwen3_5(**QWEN3_5["9B"]))
+    step = _qwen3_5_open_step(llm)
+    # no forward runs, so only the sampler's count is checked: the arrays would refuse a step with no adds
     with pytest.raises(ValueError, match=r"Sampler 'sampler': a step listing it sampled 0 times, and draws is 1"):
-        step.check_calls()
+        llm.sampler.check_step(step)
     step.end_calls()
 
 
@@ -806,9 +867,21 @@ def test_a_qwen3_5_step_counts_the_scaffolds_draw_through_its_handle():
     llm.sampler.resource = SimpleNamespace(sample=lambda rows, logits: logits)
     step = _qwen3_5_open_step(llm)
     llm.sample_tokens(None, torch.zeros(1, 4))
-    step.check_calls()
+    llm.sampler.check_step(step)
     assert llm.sampler._drawn == 1, "the scaffold's forward should sample through the handle"
     step.end_calls()
+
+
+def test_the_handle_path_binds_and_steps_the_array_its_class_names():
+    class _Node(DeclaredTokenDecoder):
+        KV_CACHE = "kv"
+
+    node = _Node(None, SimpleNamespace(stop_token_ids=frozenset()))
+    kv, sampler = object(), object()
+    node.bind_state({"kv": kv, SAMPLER: sampler})
+    assert node.kv is kv and node.sampler is sampler, "the node would bind another array than its class names"
+    step = node.node_step([Segment(1, "main", 1)], {}, None)
+    assert step.state.keys() == {"kv", SAMPLER}, "the node would step another array than the one it binds"
 
 
 _FIXTURE = Path("mstar/model/command_a_plus/tests/fixtures/tiny_config.json")
@@ -962,6 +1035,40 @@ def test_command_a_plus_steps_equal_the_hand_written_ones(tmp_path, walk, length
     _assert_steps_equal(step, _command_a_plus_reference_step(walk, rids, inputs))
 
 
+class _StubMasters:
+    """Each request's last sampled token, as a sampler's slot masters hold it."""
+
+    has_slot_masters = True
+
+    def __init__(self, tokens: dict[int, int]):
+        self.tokens = tokens
+
+    def loopback_tokens(self, rids):
+        return torch.tensor([self.tokens[rid] for rid in rids])
+
+
+def test_a_node_given_a_loop_back_by_step_repeats_reads_its_token_through_the_samplers_handle(tmp_path):
+    """Command A+ reads the routed token until a deployment's ``step_repeats:`` gives its decode walk a loop-back.
+    Its decode step then reads each row's token through the sampler's handle, where `SampledTokenDecoder` reads it
+    off the engine's inputs."""
+    model = _command_a_plus(tmp_path)
+    node = _bind(CommandAPlusLLMSubmodule(torch.nn.Module(), model.config, (model.image_encoder,)), model)
+    masters = _StubMasters({3: 41, 5: 43})
+    node.sampler.resource = masters
+    node.node_resources = {SAMPLER: masters}
+    assert node.uniform_row_inputs(node.DECODE_WALK, has_loopback=True) is None, "the node would loop back unasked"
+    node.enable_repeats({node.DECODE_WALK})
+    rids, inputs = [5, 3], [node.uniform_row_inputs(node.DECODE_WALK, has_loopback=True)] * 2
+    step = engine_step(node, graph_walk=node.DECODE_WALK, request_ids=rids, inputs=inputs)
+    step.set_ctx(StepContext(tuple(rids), node.DECODE_WALK, 0, True))
+    step.begin_calls()
+    # The engine's inputs carry another sampler, so a read past the handle returns that sampler's tokens.
+    engine_inputs = SimpleNamespace(request_ids=rids, resources={SAMPLER: _StubMasters({3: 7, 5: 9})})
+    ids = node.preprocess(node.DECODE_WALK, engine_inputs, inputs)["input_ids"]
+    step.end_calls()
+    assert ids.tolist() == [43, 41], "a repeated decode step would read its token past the sampler's handle"
+
+
 def test_command_a_plus_layout_converts_to_the_hand_written_one(tmp_path):
     model = _command_a_plus(tmp_path)
     span = Span("ids", "prefill", 7, 7, "text_inputs")
@@ -971,3 +1078,340 @@ def test_command_a_plus_layout_converts_to_the_hand_written_one(tmp_path):
     reference = {KV_CACHE: {"main": LabelLayout(spans=(span,), growth=(("decode_loop", 1),))}}
     assert converted == reference
     assert converted[KV_CACHE]["main"].row() == reference[KV_CACHE]["main"].row()
+
+
+# Ripple-65B: one cache read through a window on its sliding layers and causally on the rest, as Command A+'s is
+
+
+_RIPPLE = dict(
+    model_type="ricursive", hidden_act="silu", use_valres=True, use_gated_attention=True, gate_full_precision=True,
+    tie_word_embeddings=False, vocab_size=64, hidden_size=32, intermediate_size=48, num_hidden_layers=10,
+    num_attention_heads=4, num_key_value_heads=2, head_dim=16,
+    layer_types=(["sliding_attention"] * 4 + ["full_attention"]) * 2, sliding_window=5,
+    max_position_embeddings=128, rope_theta=10000.0, rms_norm_eps=1e-6, embed_scale=4.0, ffn_clamp_threshold=0.5,
+    eos_token_id=[1, 2],
+)
+
+
+def _ripple(**overrides) -> RippleModel:
+    model = RippleModel.__new__(RippleModel)
+    model.config = RippleConfig.from_dict({**_RIPPLE, **overrides})
+    model.sampling_defaults = {"temperature": 1.0}
+    return model
+
+
+def _ripple_reference(model: RippleModel) -> list:
+    config = model.config
+    sliding = tuple(i for i, s in enumerate(config.is_sliding) if s)
+    return [
+        KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
+            num_layers=config.num_hidden_layers, num_kv_heads=config.num_key_value_heads, head_dim=config.head_dim,
+            max_seq_len=config.max_position_embeddings, num_qo_heads=config.num_attention_heads,
+        )),
+        AttentionSpec(resource_key=ripple_config.ATTN_SLIDING, nodes={"LLM"}, config=AttentionConfig(
+            kv_cache=KV_CACHE, sliding_window=config.sliding_window, layers=sliding, splits=(_MIXED_SPLIT,),
+        )),
+        AttentionSpec(resource_key=ripple_config.ATTN_FULL, nodes={"LLM"}, config=AttentionConfig(
+            kv_cache=KV_CACHE, splits=(_MIXED_SPLIT,),
+        )),
+        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(
+            kv_cache=KV_CACHE, rotary_dim=config.head_dim, rope_theta=config.rope_theta,
+            rope_table_dtype=torch.bfloat16,
+        )),
+        SamplerSpec(resource_key=SAMPLER, nodes={"LLM"}, vocab_size=config.vocab_size,
+                    enable_repetition_penalty=True, enable_min_p=False),
+    ]
+
+
+def test_ripple_specs_equal_the_hand_written_ones():
+    model = _ripple()
+    _assert_equal_per_key(node_resources(model), _ripple_reference(model))
+
+
+@pytest.mark.parametrize("path", _published("RippleModel"), ids=lambda path: path.stem)
+def test_ripple_specs_equal_the_hand_written_ones_on_every_published_config(path):
+    deployment = yaml.safe_load(path.read_text())
+    model = _ripple()
+    reference = _ripple_reference(model)
+    apply_yaml_overrides(reference, deployment)
+    specs = serving_resources(model, deployment)
+    _assert_equal_per_key(specs, reference)
+    kv = {spec.resource_key: spec for spec in specs}[KV_CACHE].config
+    expected = {spec.resource_key: spec for spec in reference}[KV_CACHE].config
+    assert kv.groups == expected.groups, "groups don't compare in the dataclass, and they hold the window's layers"
+
+
+def test_ripple_refuses_query_heads_off_its_kv_heads():
+    with pytest.raises(ValueError, match=re.escape("Array 'kv_cache'.reads['attn_sliding'].op")):
+        _ripple(num_attention_heads=6, num_key_value_heads=4).declare_state()
+
+
+def test_ripple_writes_no_spec_by_hand():
+    assert _ripple().get_node_resources() == []
+
+
+def test_ripple_declarations_have_no_problems():
+    assert state_declaration_problems(_ripple()) == []
+
+
+def test_ripple_request_settings_convert_to_the_hand_written_ones():
+    model = _ripple()
+    kwargs = {"temperature": 0.5, "top_p": 0.9}
+    converted = sampling_configs(model.get_request_resource_configs([], [], kwargs), model.declare_state())
+    assert converted == MultimodalDecoderModel.get_request_resource_configs(model, [], [], kwargs)
+
+
+def _ripple_reference_step(rids, inputs, prefill_tokens) -> SubmoduleStep:
+    return SubmoduleStep(
+        segments=[
+            Segment(request_id=rid, label="main", span=inp.input_seq_len)
+            for rid, inp in zip(rids, inputs, strict=True)
+        ],
+        steps={
+            KV_CACHE: KVStep(),
+            ripple_config.ATTN_SLIDING: AttentionStep(causal=True),
+            ripple_config.ATTN_FULL: AttentionStep(causal=True),
+            SAMPLER: SamplerStep(apply_penalty=True, prefill_tracked_tokens=prefill_tokens),
+            ROPE: PositionStep(),
+        },
+    )
+
+
+@pytest.mark.parametrize("walk, rows", [
+    ("prefill_text", [(5, None), (2, None)]), ("decode", [(1, None)] * 3),
+    (MIXED, [(5, "prefill_text"), (1, "decode")]),
+])
+def test_ripple_steps_equal_the_hand_written_ones(walk, rows):
+    model = _ripple()
+    node = _bind(RippleLLMSubmodule(torch.nn.Module(), model.config), model)
+    rids = list(range(len(rows)))
+    inputs = [ARNodeInputs(input_ids=torch.arange(n), input_seq_len=n, graph_walk=row_walk) for n, row_walk in rows]
+    prefill = {
+        rid: inp.input_ids for rid, inp in zip(rids, inputs, strict=True) if (inp.graph_walk or walk) != "decode"
+    }
+    step = engine_step(node, graph_walk=walk, request_ids=rids, inputs=inputs)
+    _assert_steps_equal(step, _ripple_reference_step(rids, inputs, prefill))
+
+
+# Muse Glimmer: Ripple's cache, read at the checkpoint's softmax scale, and a tower whose windows and frames are two
+# arrays on one ragged resource
+
+
+_MUSE_TEXT = dict(
+    num_hidden_layers=8, hidden_size=64, intermediate_size=96, num_attention_heads=4, num_key_value_heads=2,
+    head_dim=16, vocab_size=64, layer_types=(["sliding_attention"] * 3 + ["full_attention"]) * 2,
+    layer_rope_theta=([5e5] * 3 + [0.0]) * 2, sliding_window=5, max_position_embeddings=128, rms_norm_eps=1e-5,
+    post_norm_eps=1e-8, image_token_id=9,
+)
+_MUSE_VISION = dict(
+    hidden_size=16, intermediate_size=32, num_attention_heads=2, num_hidden_layers=4, patch_size=14, patch_temporal=2,
+    merge_size=2, pos_emb_height=4, pos_emb_width=4, layer_types=["window_attention"] * 3 + ["full_attention"],
+    out_hidden_size=64, projector_hidden_size=32, text_hidden_size=64,
+)
+
+
+def _muse(**overrides) -> MuseGlimmerModel:
+    model = MuseGlimmerModel.__new__(MuseGlimmerModel)
+    model.config = MuseGlimmerConfig(**{**_MUSE_TEXT, **overrides})
+    model.vision_config = MuseGlimmerVisionConfig(**_MUSE_VISION)
+    model.media = (SimpleNamespace(encoder=vision_encoder()),)
+    model.sampling_defaults = {"temperature": 1.0}
+    return model
+
+
+def _muse_reference(model: MuseGlimmerModel) -> list:
+    config, vision = model.config, model.vision_config
+    sliding = tuple(i for i, s in enumerate(config.is_sliding) if s)
+    top_bucket = GlimmerEncoderSubmodule.BLOCK_LOOP_PATCH_BUCKETS[-1]
+    return [
+        KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
+            num_layers=config.num_hidden_layers, num_kv_heads=config.num_key_value_heads, head_dim=config.head_dim,
+            max_seq_len=config.max_position_embeddings, num_qo_heads=config.num_attention_heads,
+        )),
+        AttentionSpec(resource_key=muse_config.ATTN_SLIDING, nodes={"LLM"}, config=AttentionConfig(
+            kv_cache=KV_CACHE, sliding_window=config.sliding_window, layers=sliding, sm_scale=config.attn_scale,
+            splits=(_MIXED_SPLIT,),
+        )),
+        AttentionSpec(resource_key=muse_config.ATTN_FULL, nodes={"LLM"}, config=AttentionConfig(
+            kv_cache=KV_CACHE, sm_scale=config.attn_scale, splits=(_MIXED_SPLIT,),
+        )),
+        PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(
+            kv_cache=KV_CACHE, rope_theta=config.rope_theta,
+        )),
+        SamplerSpec(resource_key=SAMPLER, nodes={"LLM"}, vocab_size=config.vocab_size,
+                    enable_repetition_penalty=True, enable_min_p=False),
+        # labels, which only a sequence shard reads (`RaggedAttentionSpec.derive`), and the tower's node has none
+        RaggedAttentionSpec(
+            resource_key=VISION_ATTN, nodes={"vision_encoder"},
+            labels={muse_config.VISION_WINDOW, muse_config.VISION_FULL},
+            config=RaggedAttentionConfig(
+                num_qo_heads=vision.num_attention_heads, num_kv_heads=vision.num_attention_heads,
+                head_dim=vision.head_dim, max_segments_per_step=4 * (top_bucket // vision.window_patches ** 2),
+            ),
+        ),
+    ]
+
+
+def test_muse_specs_equal_the_hand_written_ones():
+    model = _muse()
+    _assert_equal_per_key(node_resources(model), _muse_reference(model))
+
+
+@pytest.mark.parametrize("path", _published("MuseGlimmerModel"), ids=lambda path: path.stem)
+def test_muse_specs_equal_the_hand_written_ones_on_every_published_config(path):
+    deployment = yaml.safe_load(path.read_text())
+    model = _muse()
+    reference = _muse_reference(model)
+    apply_yaml_overrides(reference, deployment)
+    specs = serving_resources(model, deployment)
+    _assert_equal_per_key(specs, reference)
+    kv = {spec.resource_key: spec for spec in specs}[KV_CACHE].config
+    expected = {spec.resource_key: spec for spec in reference}[KV_CACHE].config
+    assert kv.groups == expected.groups, "groups don't compare in the dataclass, and they hold the window's layers"
+
+
+def test_a_yaml_override_of_muse_s_vision_ceiling_still_holds():
+    model = _muse()
+    overrides = {"resources": {VISION_ATTN: {"max_segments_per_step": 3}}}
+    reference = _muse_reference(model)
+    apply_yaml_overrides(reference, overrides)
+    specs = serving_resources(model, overrides)
+    _assert_equal_per_key(specs, reference)
+    assert {spec.resource_key: spec for spec in specs}[VISION_ATTN].config.max_segments_per_step == 3
+
+
+def test_muse_refuses_query_heads_off_its_kv_heads():
+    with pytest.raises(ValueError, match=re.escape("Array 'kv_cache'.reads['attn_sliding'].op")):
+        _muse(num_attention_heads=6, num_key_value_heads=4).declare_state()
+
+
+def test_muse_writes_no_spec_by_hand():
+    assert _muse().get_node_resources() == []
+
+
+def test_muse_declarations_have_no_problems():
+    assert state_declaration_problems(_muse()) == []
+
+
+def test_muse_request_settings_convert_to_the_hand_written_ones():
+    model = _muse()
+    kwargs = {"temperature": 0.5, "top_p": 0.9}
+    converted = sampling_configs(model.get_request_resource_configs([], [], kwargs), model.declare_state())
+    assert converted == MultimodalDecoderModel.get_request_resource_configs(model, [], [], kwargs)
+
+
+def _muse_reference_step(rids, inputs, prefill_tokens, advance) -> SubmoduleStep:
+    return SubmoduleStep(
+        segments=[
+            Segment(request_id=rid, label="main", span=inp.input_seq_len)
+            for rid, inp in zip(rids, inputs, strict=True)
+        ],
+        steps={
+            KV_CACHE: KVStep(),
+            muse_config.ATTN_SLIDING: AttentionStep(causal=True),
+            muse_config.ATTN_FULL: AttentionStep(causal=True),
+            SAMPLER: SamplerStep(apply_penalty=True, prefill_tracked_tokens=prefill_tokens),
+            ROPE: PositionStep(advance=advance),
+        },
+    )
+
+
+@pytest.mark.parametrize("walk, rows, advance", [
+    ("prefill_text", [(5, None, None), (2, None, None)], None), ("decode", [(1, None, None)] * 3, None),
+    (MIXED, [(5, "prefill_text", None), (1, "decode", None)], None), ("prefill_vision", [(4, None, 6)], (6,)),
+])
+def test_muse_llm_steps_equal_the_hand_written_ones(walk, rows, advance):
+    model = _muse()
+    llm = _bind(GlimmerLLMSubmodule(torch.nn.Module(), model.config, (vision_encoder(),)), model)
+    rids = list(range(len(rows)))
+    inputs = [
+        ARNodeInputs(input_ids=torch.arange(n), input_seq_len=n, graph_walk=row_walk, resource_step_info=info)
+        for n, row_walk, info in rows
+    ]
+    prefill = {
+        rid: inp.input_ids for rid, inp in zip(rids, inputs, strict=True) if (inp.graph_walk or walk) != "decode"
+    }
+    step = engine_step(llm, graph_walk=walk, request_ids=rids, inputs=inputs)
+    _assert_steps_equal(step, _muse_reference_step(rids, inputs, prefill, advance))
+
+
+def _muse_encoder() -> GlimmerEncoderSubmodule:
+    model = _muse()
+    encoder = GlimmerEncoderSubmodule(torch.nn.Linear(1, 1), model.vision_config, "vision_embeds")
+    return _bind(encoder, model, "vision_encoder")
+
+
+def _assert_vision_steps_equal(step: SubmoduleStep, reference: SubmoduleStep) -> None:
+    """As `_assert_steps_equal`, with the hand-written attention's segments as a tuple: the two arrays' segments on
+    the one resource join into a tuple, where the hand-written step held the step's own list."""
+    attention = reference.steps[VISION_ATTN]
+    reference.steps[VISION_ATTN] = replace(attention, segments=tuple(attention.segments))
+    _assert_steps_equal(step, reference)
+
+
+def test_muse_vision_step_equals_the_hand_written_one():
+    """Each array lays out its own label's segments, and the resource they share plans both, as the one step did."""
+    window, full = muse_config.VISION_WINDOW, muse_config.VISION_FULL
+    inputs = [SimpleNamespace(resource_step_info={window: (4, 4), full: (8,)})]
+    step = engine_step(_muse_encoder(), graph_walk="prefill_vision", request_ids=[1], inputs=inputs)
+    reference = SubmoduleStep(
+        segments=[Segment(1, window, 4), Segment(1, window, 4), Segment(1, full, 8)],
+        steps={VISION_ATTN: AttentionStep(causal=False)},
+    )
+    _assert_vision_steps_equal(step, reference)
+
+
+class _StubRagged(_StubResource):
+    """Records the label each read runs under."""
+
+    def __init__(self):
+        self.labels = []
+
+    def run(self, q, k=None, v=None, label=None):
+        self.labels.append(label)
+        return q
+
+
+def test_muse_tower_layers_attend_within_windows_or_frames_as_their_type_says():
+    """The hand-written blocks passed their own label to `run`. Here the label comes from the array a block adds to,
+    which must also declare the block's layer."""
+    model, window, full = _muse(), muse_config.VISION_WINDOW, muse_config.VISION_FULL
+    vision, ragged = model.vision_config, _StubRagged()
+    encoder = GlimmerEncoderSubmodule(MuseGlimmerVisionModel(vision), vision, "vision_embeds")
+    encoder.bind_node_state(node_handles(model, "vision_encoder", {VISION_ATTN: ragged}))
+    inputs = [SimpleNamespace(resource_step_info={window: (4, 4), full: (8,)})]
+    step = engine_step(encoder, graph_walk="prefill_vision", request_ids=[1], inputs=inputs)
+    step.set_ctx(StepContext((1,), "prefill_vision", 0, False))
+    step.begin_calls()
+    cos, sin = torch.ones(8, vision.head_dim), torch.zeros(8, vision.head_dim)
+    encoder.model.encode(torch.zeros(8, vision.hidden_size), cos, sin)
+    step.end_calls()
+    expected = [window if kind == muse_config.WINDOW_ATTENTION else full for kind in vision.layer_types]
+    assert ragged.labels == expected, "a tower layer attended under the other layer type's label"
+
+
+def test_muse_vision_region_steps_equal_the_hand_written_ones():
+    encoder = _muse_encoder()
+    config = encoder.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.bfloat16)[VISION_BLOCK_LOOP]
+    runner = object.__new__(PiecewiseAcceleratorGraphRunner)
+    runner._config, runner._segment_keys, runner._state_handles = config, (), encoder.state_handles
+    window, full = muse_config.VISION_WINDOW, muse_config.VISION_FULL
+    reference = SubmoduleStep(
+        segments=[Segment(7, window, 3), Segment(7, window, 5), Segment(7, full, 3), Segment(7, full, 5)],
+        steps={VISION_ATTN: AttentionStep(causal=False)},
+    )
+    _assert_vision_steps_equal(runner._region_step([7], [3, 5]), reference)
+
+
+def test_muse_leased_vision_step_declares_none_as_it_did():
+    leases = {VISION_BLOCK_LOOP: object()}
+    step = engine_step(
+        _muse_encoder(), graph_walk="prefill_vision", request_ids=[1], inputs=[], piecewise_leases=leases,
+    )
+    assert step is None
+
+
+def test_muse_vision_capture_check_reads_the_ceiling_in_effect():
+    encoder = _muse_encoder()
+    encoder.vision.reads[VISION_ATTN].max_segments_per_step = 2
+    assert encoder._fits_replay(16, 2) and not encoder._fits_replay(16, 3), "a YAML override should hold"

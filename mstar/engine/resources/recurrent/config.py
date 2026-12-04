@@ -6,16 +6,18 @@ layer, so capacity is a slot count and a fork is a fixed-size copy.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, check_sizes
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.base import EngineResourceInfo, Resource
+    from mstar.engine.resources.spec import Storage
 
 
 @dataclass
@@ -39,10 +41,14 @@ class RecurrentBlockConfig:
         self.shape = tuple(self.shape)
         self._unsharded_shape = self.shape
 
-    def resolved_dtype(self, kv_dtype: torch.dtype | None) -> torch.dtype:
-        """The dtype the pool stores this block in; a resource planned against
-        the pool reads it here rather than from ``dtype``."""
-        return self.dtype or kv_dtype or torch.get_default_dtype()
+    def resolved_dtype(self, info: "EngineResourceInfo", resource_key: str) -> torch.dtype:
+        """The dtype the pool stores this block in: its own, else its nodes' common one
+        (`EngineResourceInfo.resolve_dtype`). A resource planned against the pool reads
+        it here rather than from ``dtype``. A declared fp8 is kept: the linear-attention
+        kernels that take one read it as is (GDN on Blackwell), with no scales to lose."""
+        if self.dtype is not None:
+            return self.dtype
+        return info.resolve_dtype(None, resource_key)
 
     def shard(self, num_shards: int) -> None:
         from mstar.distributed.utils import divide
@@ -339,9 +345,19 @@ class RecurrentStateConfig:
             block.shard(num_shards)
 
 
+# the blocks holding a pool's recurrent state, which ``state_dtype`` in YAML retypes
+STATE_BLOCKS = ("state", "ssm")
+
+
 @dataclass
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
+
+    @property
+    def storage(self) -> "Storage":
+        # heads over TP, every SP rank the whole state: decode reads it with no collective, and a
+        # split step leaves every replica the same bytes (`linear_attn.base`)
+        return "copied"
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -360,6 +376,20 @@ class RecurrentStateSpec(NodeResourceSpec):
     def restores_prefix(self) -> bool:
         return True
 
+    def capacity_problem(
+        self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
+        state = self.config
+        need = requests * len(state.labels)
+        if need <= state.usable_slots:
+            return None
+        return (
+            f"{requests} concurrent requests (max_concurrent_requests) need {need} slots of resources."
+            f"{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of its "
+            f"{state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
+        )
+
     def apply_yaml_overrides(
         self, max_slots: int | None = None, state_dtype: str | None = None,
         prefix_slots: int | None = None,
@@ -377,21 +407,15 @@ class RecurrentStateSpec(NodeResourceSpec):
             self.config.prefix_slots = prefix_slots
         self.config.check_slots()
         if state_dtype is not None:
-            try:
-                dtype = getattr(torch, state_dtype)
-            except AttributeError:
-                dtype = None
-            if not isinstance(dtype, torch.dtype):
+            dtype = parse_yaml_dtype(state_dtype)
+            # the recurrent state: DeltaNet's "state", Mamba2's "ssm"
+            name = next((n for n in STATE_BLOCKS if n in self.config.blocks), None)
+            if name is None:
                 raise ValueError(
-                    f"state_dtype {state_dtype!r} is not a torch dtype"
+                    "state_dtype was set but this pool has no state block "
+                    f"({' or '.join(map(repr, STATE_BLOCKS))}); it has {sorted(self.config.blocks)}"
                 )
-            block = self.config.blocks.get("state")
-            if block is None:
-                raise ValueError(
-                    "state_dtype was set but this pool has no 'state' block; "
-                    f"it has {sorted(self.config.blocks)}"
-                )
-            self.config.blocks["state"] = replace(block, dtype=dtype)
+            self.config.blocks[name] = replace(self.config.blocks[name], dtype=dtype)
 
 
 @dataclass(frozen=True)

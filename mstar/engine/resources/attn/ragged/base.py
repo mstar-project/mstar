@@ -7,6 +7,7 @@ segments of one packed forward. There is nothing to page, nothing to advance,
 and nothing to carry between steps: the resource holds only planned wrappers.
 """
 
+import functools
 import itertools
 import logging
 import weakref
@@ -17,23 +18,34 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.attn.base import EagerSlotKey
+from mstar.engine.resources.attn.base import EagerSlotKey, sp_split_ranks
 from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
 from mstar.engine.resources.attn.ragged.config import (
+    KeyPrefixAttentionStep,
     RaggedAttentionConfig,
     RaggedAttentionSpec,
     RaggedAttnBackend,
     RaggedBlockCausalAttentionSpec,
     RaggedCrossAttentionSpec,
     RaggedCrossAttentionStep,
+    RaggedKeyPrefixAttentionSpec,
     cross_label,
 )
 from mstar.engine.resources.attn.ragged.kernels import RAGGED_ATTENTION, cudnn_rows, kernel_rows
 from mstar.engine.resources.attn.ragged.wrappers import _RaggedPrefillBase
-from mstar.engine.resources.base import AttentionResource, CGSlotKey, EngineResourceInfo
+from mstar.engine.resources.base import AttentionResource, CGSlotKey, EngineResourceInfo, head_shards
+from mstar.engine.resources.sequence_shard import (
+    SeqShardPlan,
+    SequenceShard,
+    check_shard_plan,
+    head_slice,
+    sharded_key_merge,
+    ulysses,
+)
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
 from mstar.kernels.registry import describe_rows
 from mstar.kernels.table import Choice, Rows
+from mstar.platforms import current_platform
 
 logger = logging.getLogger(__name__)
 
@@ -43,10 +55,27 @@ def resolve_ragged_attn_backend(
 ) -> RaggedAttnBackend:
     """Ragged counterpart of ``attn.base.resolve_attn_backend``. ``AUTO`` is
     FlashInfer's manager; for self-attention, the ``ragged_attention`` kernel
-    table then picks the kernel it runs (``kernels``)."""
-    if backend is RaggedAttnBackend.AUTO:
-        return RaggedAttnBackend.FLASHINFER
-    return backend
+    table then picks the kernel it runs (``kernels``). On ROCm, ``AUTO`` is
+    AITER's varlen flash attention, or AMD's FlashInfer build if AITER is
+    missing."""
+    if backend is not RaggedAttnBackend.AUTO:
+        return backend
+    if current_platform.is_rocm():
+        from mstar.engine.resources.attn import aiter as rocm
+        from mstar.engine.resources.attn.ragged import aiter as rocm_ragged
+
+        aiter_reason = rocm_ragged.aiter_varlen_unavailable_reason()
+        if aiter_reason is None:
+            return RaggedAttnBackend.AITER
+        flashinfer_reason = rocm.flashinfer_rocm_unavailable_reason()
+        if flashinfer_reason is None:
+            return RaggedAttnBackend.FLASHINFER
+        raise RuntimeError(
+            "No ragged attention backend on this ROCm install: AITER's varlen "
+            f"flash attention is not importable ({aiter_reason}), nor is AMD's "
+            f"FlashInfer build ({flashinfer_reason})."
+        )
+    return RaggedAttnBackend.FLASHINFER
 
 
 def _refuse_cudnn(spec, backend: RaggedAttnBackend, what: str) -> RaggedAttnBackend:
@@ -66,17 +95,17 @@ def _build_ragged(
     hand it cuDNN's one row, refused here if cuDNN can't run the geometry."""
     config = spec.config
     joint = info.joint_comm_group
-    if config.shard_over_sp or joint is None:
-        config.shard(info.head_shards)
+    # Ulysses hands each rank 1/(TP x SP) of the heads, whatever the node's KV pools store by (its own
+    # exchange, not theirs); any other ragged attention, or one whose node never splits
+    # (`SeqShardSpec.splits`, so it runs copied), splits them over TP
+    ulysses = (
+        spec.sp_exchange == "ulysses" and spec.shard_key is not None and info.dependency(spec.shard_key).splits
+    )
+    if joint is None:
+        config.shard(1)
     else:
-        config.shard(joint.tp_group.world_size)
-    dtype = config.dtype if config.dtype is not None else info.kv_dtype
-    if dtype is None:
-        raise ValueError(
-            f"ragged attention {spec.resource_key!r}: no activation dtype. Set "
-            "RaggedAttentionConfig.dtype on a node without a KV-backed attention "
-            "(the engine has no KV dtype to fall back on)."
-        )
+        config.shard(head_shards(joint) if ulysses else joint.tp_group.world_size)
+    dtype = info.resolve_dtype(config.dtype, spec.resource_key)
     if cudnn:
         kwargs["kernel_rows"] = cudnn_rows(
             spec.resource_key, config.num_qo_heads, config.num_kv_heads, config.head_dim, dtype, info.device,
@@ -85,9 +114,12 @@ def _build_ragged(
         rows = kernel_rows(config.num_qo_heads, config.num_kv_heads, config.head_dim, dtype, info.device)
         if rows is not None:
             kwargs["kernel_rows"] = rows
-    return manager_cls(
+    manager = manager_cls(
         device=info.device, dtype=dtype, config=config, key=spec.resource_key, **kwargs,
     )
+    manager._shard_key = spec.shard_key
+    manager._ulysses = ulysses
+    return manager
 
 
 def _uses_kernel_table(config: RaggedAttentionConfig) -> bool:
@@ -116,6 +148,28 @@ def _build_dense_or_flashinfer(spec, info: EngineResourceInfo, dense_cls, flashi
     )
 
 
+def _auto_past_aiter(
+    spec, info: EngineResourceInfo, backend: RaggedAttnBackend, what: str | None = None,
+) -> RaggedAttnBackend:
+    """``backend`` as resolved, except where ``AUTO`` gave AITER on ROCm and the AITER managers
+    can't serve the resource: ``what`` it is (a spec kind they have no manager for), or a node
+    whose steps split over its SP ranks (they take no split steps, ``supports_split_steps``;
+    ``sp_split_ranks``). Those get ``DENSE``, the same AITER varlen kernel through main's dense
+    managers, which do both."""
+    if backend is not RaggedAttnBackend.AITER or spec.config.backend is not RaggedAttnBackend.AUTO:
+        return backend
+    ranks = 1 if what is not None else sp_split_ranks(spec, info)
+    if ranks > 1:
+        what = f"steps split over {ranks} SP ranks"
+    if what is None:
+        return backend
+    logger.info(
+        "ragged attention %r: AUTO is DENSE on ROCm for %s, which the AITER managers can't serve",
+        spec.resource_key, what,
+    )
+    return RaggedAttnBackend.DENSE
+
+
 class RaggedAttnManager(AttentionResource):
     prefix_skip_safe = True
 
@@ -123,7 +177,7 @@ class RaggedAttnManager(AttentionResource):
 
     @classmethod
     def build(cls, spec: RaggedAttentionSpec, info: EngineResourceInfo):
-        backend = resolve_ragged_attn_backend(spec.config.backend, info.device)
+        backend = _auto_past_aiter(spec, info, resolve_ragged_attn_backend(spec.config.backend, info.device))
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -145,6 +199,10 @@ class RaggedAttnManager(AttentionResource):
             )
 
             return _build_ragged(spec, info, FlashInferRaggedManager, kernel_table=_uses_kernel_table(spec.config))
+        if backend is RaggedAttnBackend.AITER:
+            from mstar.engine.resources.attn.ragged.aiter import AiterRaggedManager
+
+            return _build_ragged(spec, info, AiterRaggedManager)
         raise ValueError(f"Unknown ragged attention backend {backend!r}")
 
 
@@ -157,6 +215,7 @@ class RaggedCrossAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedCrossAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "cross-attention")
+        backend = _auto_past_aiter(spec, info, backend)
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import DenseRaggedCrossManager
             from mstar.engine.resources.attn.ragged.flashinfer import (
@@ -172,6 +231,10 @@ class RaggedCrossAttnManager(AttentionResource):
             )
 
             return _build_ragged(spec, info, FlashInferRaggedCrossManager)
+        if backend is RaggedAttnBackend.AITER:
+            from mstar.engine.resources.attn.ragged.aiter import AiterRaggedCrossManager
+
+            return _build_ragged(spec, info, AiterRaggedCrossManager)
         raise ValueError(f"Unknown ragged cross attention backend {backend!r}")
 
 
@@ -184,6 +247,9 @@ class RaggedBlockCausalAttnManager(AttentionResource):
     @classmethod
     def build(cls, spec: RaggedBlockCausalAttentionSpec, info: EngineResourceInfo):
         backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "block-causal")
+        if backend is RaggedAttnBackend.AITER and spec.config.backend is RaggedAttnBackend.AUTO:
+            # AITER's varlen has no block-causal case (same reason as DENSE below)
+            backend = RaggedAttnBackend.FLASHINFER
         if backend is RaggedAttnBackend.DENSE:
             from mstar.engine.resources.attn.ragged.dense import _warn_ragged_dense_fallback
 
@@ -200,6 +266,29 @@ class RaggedBlockCausalAttnManager(AttentionResource):
                 spec, info, FlashInferRaggedBlockCausalManager, block_size=spec.block_size,
             )
         raise ValueError(f"Unknown ragged block-causal attention backend {backend!r}")
+
+
+class RaggedKeyPrefixAttnManager(AttentionResource):
+    """Cacheless self-attention over a prefix of each span's keys; see
+    ``RaggedKeyPrefixAttentionSpec``."""
+
+    prefix_skip_safe = True
+
+    @classmethod
+    def build(cls, spec: RaggedKeyPrefixAttentionSpec, info: EngineResourceInfo):
+        backend = _refuse_cudnn(spec, resolve_ragged_attn_backend(spec.config.backend, info.device), "key-prefix")
+        # no AITER key-prefix manager; DENSE runs AITER's varlen over the key prefix
+        backend = _auto_past_aiter(spec, info, backend, "a key-prefix attention")
+        if backend is RaggedAttnBackend.DENSE:
+            from mstar.engine.resources.attn.ragged.dense import DenseRaggedKeyPrefixManager
+            from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedKeyPrefixManager
+
+            return _build_dense_or_flashinfer(spec, info, DenseRaggedKeyPrefixManager, FlashInferRaggedKeyPrefixManager)
+        if backend is RaggedAttnBackend.FLASHINFER:
+            from mstar.engine.resources.attn.ragged.flashinfer import FlashInferRaggedKeyPrefixManager
+
+            return _build_ragged(spec, info, FlashInferRaggedKeyPrefixManager)
+        raise ValueError(f"Unknown ragged key-prefix attention backend {backend!r}")
 
 
 # Live managers by op key, which is how the custom op below names one: an op
@@ -237,6 +326,12 @@ class _RaggedManagerBase:
     extra constructor args (a workspace, a kernel backend) go in ``_build_wrapper``."""
 
     wrapper_class: type[_RaggedPrefillBase]
+    # the sequence shard over its node (`RaggedAttentionSpec.derive`), and whether this
+    # resource's heads are split over SP for Ulysses; set by `_build_ragged`
+    _shard_key: str | None = None
+    _ulysses = False
+    # the shard, when it can split (`bind_dependencies`)
+    _shard: SequenceShard | None = None
 
     def __init__(
         self,
@@ -269,6 +364,18 @@ class _RaggedManagerBase:
             num_kv_heads=config.num_kv_heads,
             head_dim=config.head_dim,
             sm_scale=config.sm_scale,
+        )
+
+    def depends_on(self) -> set[str]:
+        return set() if self._shard_key is None else {self._shard_key}
+
+    def bind_dependencies(self, resources) -> None:
+        if self._shard_key is None or not resources[self._shard_key].can_split:
+            return
+        self._shard = resources[self._shard_key]
+        logger.info(
+            "%s %r takes split steps over %d SP ranks%s", type(self).__name__, self._key,
+            self._shard.group.world_size, " (Ulysses)" if self._ulysses else "",
         )
 
     @property
@@ -394,7 +501,13 @@ class _RaggedManagerBase:
         # them off, so an undeclared label is unattendable. Clear rather than
         # update, so last step's wrapper can't be attended through by mistake.
         plan_states.clear()
-        self._plan_layouts(step, ctx, plan_states)
+        shard_plan = None
+        if self._shard_key is not None:
+            shard_plan = check_shard_plan(f"ragged attention {self._key!r}", self._shard_key, ctx)
+            if self._shard is None:
+                # one SP rank: nothing splits
+                shard_plan = None
+        self._plan_layouts(step, ctx, plan_states, shard_plan)
 
         self._preplanned = ctx.is_preplan
 
@@ -413,7 +526,16 @@ class _RaggedManagerBase:
         """Real (unpadded) segment count this step planned under ``label``."""
         return self._wrapper(label).num_segments
 
-    def _plan_layouts(self, step, ctx: StepContext, plan_states: dict[str, _RaggedPrefillBase]) -> None:
+    def _plan_layouts(
+        self, step, ctx: StepContext, plan_states: dict[str, _RaggedPrefillBase], shard_plan: SeqShardPlan | None,
+    ) -> None:
+        """Plan each label's wrapper into ``plan_states``, against ``shard_plan`` (this step's split,
+        None at one SP rank) where the node's sequence shard can split."""
+        raise NotImplementedError
+
+    def _exchange(self, label: str) -> Callable | None:
+        """The exchange ``label``'s ``run`` goes through on this step, ``(run, q, k, v)``, read off
+        the shard's current plan (as the paged ``AttentionManager.exchange`` does); None for none."""
         raise NotImplementedError
 
     def _wrapper(self, label: str | None) -> _RaggedPrefillBase:
@@ -448,9 +570,21 @@ class _RaggedManagerBase:
 
     @torch.compiler.disable
     def _run(self, q, k, v, label, return_lse=False):
+        if label is None:
+            label = self._default_label
+        wrapper = self._wrapper(label)
+        exchange = None if self._shard is None else self._exchange(label)
+        if exchange is None:
+            if return_lse:
+                return wrapper.run(q, k, v, return_lse=True)
+            return wrapper.run(q, k, v)
         if return_lse:
-            return self._wrapper(label).run(q, k, v, return_lse=True)
-        return self._wrapper(label).run(q, k, v)
+            raise ValueError(
+                f"ragged attention {self._key!r}: label {label!r} reaches its kernel through an exchange over SP "
+                "ranks this step (a split label, or any label of a Ulysses resource), which returns the "
+                "attention without its log-sum-exp"
+            )
+        return exchange(wrapper.run, q, k, v)
 
 
 def _flashinfer_wrapper(manager, label: str, slot: int, config, **graph_kwargs) -> _RaggedPrefillBase:
@@ -541,11 +675,13 @@ class _RaggedSelfManagerBase(_RaggedManagerBase, RaggedAttnManager):
                     config.num_kv_heads, config.head_dim, str(dtype).removeprefix("torch."),
                     describe_rows(kernel_rows))
 
+    supports_split_steps = True
+
     def plan(self, step: AttentionStep, ctx: StepContext):
         refuse_context_only(step, type(self).__name__)
         super().plan(step, ctx)
 
-    def _plan_layouts(self, step: AttentionStep, ctx: StepContext, plan_states) -> None:
+    def _plan_layouts(self, step: AttentionStep, ctx: StepContext, plan_states, shard_plan) -> None:
         for label, segments in self._group_segments_by_label(step.segments or ()).items():
             cu_seqlens = self._cu_seqlens(segments)
             if self._kernel_rows is None:
@@ -554,6 +690,18 @@ class _RaggedSelfManagerBase(_RaggedManagerBase, RaggedAttnManager):
                 wrapper = self._table_wrapper(ctx.slot_lease, ctx.slot, label, [seg.span for seg in segments], step)
             wrapper.plan(cu_seqlens=cu_seqlens, causal=step.causal)
             plan_states[label] = wrapper
+            if shard_plan is not None and label in shard_plan.ranges and not self._ulysses:
+                raise ValueError(
+                    f"ragged attention {self._key!r} doesn't list label {label!r}, which this step splits over "
+                    "SP ranks: list it in its spec's labels"
+                )
+
+    def _exchange(self, label: str) -> Callable | None:
+        r = self._shard.split_range(label)
+        if r is not None:
+            self._shard.check_scattered(label)
+            return functools.partial(ulysses, r=r)
+        return functools.partial(head_slice, group=self._shard.group) if self._ulysses else None
 
     def _table_wrapper(
         self, lease: SlotLease | None, slot: int, label: str, spans: list[int], step: AttentionStep,
@@ -590,8 +738,16 @@ class _RaggedCrossManagerBase(_RaggedManagerBase, RaggedCrossAttnManager):
     """Cross-attention: each ``(q_label, kv_label)`` pair of the step is one plan,
     run under ``cross_label(q_label, kv_label)``."""
 
-    def _plan_layouts(self, step: RaggedCrossAttentionStep, ctx: StepContext, plan_states) -> None:
+    supports_split_steps = True
+
+    def __init__(self, *args, **kwargs):
+        super().__init__(*args, **kwargs)
+        # plan label -> its pair's key label, a fixed fact of the label, for `_exchange`
+        self._kv_labels: dict[str, str] = {}
+
+    def _plan_layouts(self, step: RaggedCrossAttentionStep, ctx: StepContext, plan_states, shard_plan) -> None:
         by_label = self._group_segments_by_label(step.segments or ())
+        split = shard_plan is not None and shard_plan.split
         for q_label, kv_label in step.pairs:
             q_segments, kv_segments = by_label[q_label], by_label[kv_label]
             if [s.request_id for s in q_segments] != [s.request_id for s in kv_segments]:
@@ -600,6 +756,58 @@ class _RaggedCrossManagerBase(_RaggedManagerBase, RaggedCrossAttnManager):
                     "must be declared for the same requests in the same order"
                 )
             label = cross_label(q_label, kv_label)
+            self._kv_labels[label] = kv_label
+            if split:
+                # load refuses this pair for a read declared through the state contract
+                # (`split_read_problems`); a hand-written spec reaches here at its first split step
+                q_range, kv_range = shard_plan.ranges.get(q_label), shard_plan.ranges.get(kv_label)
+                if q_range is not None and kv_range is not None:
+                    raise ValueError(
+                        f"cross-attention {q_label!r} <- {kv_label!r} splits both sides, which no exchange serves"
+                    )
+                if q_range is not None:
+                    # each rank's queries over every key, each replicated; load refuses a packed
+                    # (axis 0) split, so each row keeps ``count`` of its queries
+                    q_segments = [s._replace(span=q_range.count) for s in q_segments]
+                elif kv_range is not None:
+                    kv_segments = [s._replace(span=kv_range.count) for s in kv_segments]
             wrapper = self._wrapper_for(ctx.slot_lease, ctx.slot, label)
             wrapper.plan(self._cu_seqlens(q_segments), self._cu_seqlens(kv_segments))
+            plan_states[label] = wrapper
+
+    def _exchange(self, label: str) -> Callable | None:
+        # split queries attend their rank's share locally; split keys merge every rank's partial
+        # (load refuses both split)
+        kv_label = self._kv_labels[label]
+        r = self._shard.split_range(kv_label)
+        if r is None:
+            return None
+        self._shard.check_scattered(kv_label)
+        return functools.partial(_merged_over_keys, r=r)
+
+
+def _merged_over_keys(run, q, k, v, r):
+    """``sharded_key_merge`` over a ragged wrapper's ``run``, asked for its log-sum-exp."""
+    return sharded_key_merge(functools.partial(run, return_lse=True), q, k, v, r)
+
+
+class _RaggedKeyPrefixManagerBase(_RaggedManagerBase, RaggedKeyPrefixAttnManager):
+    """Key-prefix self-attention: every label in the step is its own layout, each
+    segment attending the first ``key_lens`` of its own tokens."""
+
+    def _plan_layouts(self, step: KeyPrefixAttentionStep, ctx: StepContext, plan_states, shard_plan) -> None:
+        # its spec derives no sequence shard, so no step splits it (shard_plan is None)
+        segments = list(step.segments or ())
+        if len(step.key_lens) != len(segments):
+            raise ValueError(
+                f"KeyPrefixAttentionStep: {len(step.key_lens)} key lengths for {len(segments)} segments"
+            )
+        by_label: dict[str, tuple[list[Segment], list[int]]] = {}
+        for seg, key_len in zip(segments, step.key_lens, strict=True):
+            segs, lens = by_label.setdefault(seg.label, ([], []))
+            segs.append(seg)
+            lens.append(key_len)
+        for label, (segs, lens) in by_label.items():
+            wrapper = self._wrapper_for(ctx.slot_lease, ctx.slot, label)
+            wrapper.plan_key_prefix(self._cu_seqlens(segs), lens)
             plan_states[label] = wrapper
