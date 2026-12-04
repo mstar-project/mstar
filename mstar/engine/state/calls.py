@@ -8,7 +8,7 @@ the graph: a compiled frame of a walk the shard never splits traces them straigh
 
 from abc import abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, overload
 
 import torch
 
@@ -22,6 +22,7 @@ from mstar.engine.state.contract import (
     GatedDeltaNet,
     Mamba2,
     Op,
+    Reached,
     Sampler,
     SeqShard,
 )
@@ -73,7 +74,7 @@ class ArrayHandle(StepHandle):
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
         # `_kept` holds the layers whose kept add has run, `_scratch` those with a scratch add, `_read` those read,
-        # and `_updated` the update calls run.
+        # `_read_unwritten` those read before any add of theirs, and `_updated` the update calls run.
         # `_region_rows` holds the rows a region's replay gave entries inside `_step`, the open step.
         self._step = None
         self._region_rows: set[tuple[int, str]] = set()
@@ -86,6 +87,7 @@ class ArrayHandle(StepHandle):
         self._kept: set[int] = set()
         self._scratch: set[int] = set()
         self._read: set[int] = set()
+        self._read_unwritten: set[int] = set()
         self._updated: set[tuple[str, int]] = set()
 
     def _refusal(self, cause: str) -> ValueError:
@@ -119,7 +121,7 @@ class ArrayHandle(StepHandle):
         # on a replay too, whose `eager_add` adds still run
         self._keep = declared.keep
         self._capturing = step.ctx.capture
-        for calls in (self._kept, self._scratch, self._read, self._updated):
+        for calls in (self._kept, self._scratch, self._read, self._read_unwritten, self._updated):
             calls.clear()
         # before the replay's return, since a captured step's writes reach this on a replay
         if declared.host:
@@ -213,8 +215,9 @@ class ArrayHandle(StepHandle):
         if layer not in self.array.layers:
             raise self._refusal(f"add on layer {layer}, which the array doesn't declare")
         kept = self._keep and keep is not False
-        if kept and layer in self._read:
-            raise self._refusal(f"a kept add on layer {layer} after a read in the same layer")
+        if kept and layer in self._read_unwritten:
+            raise self._refusal(f"a kept add on layer {layer} after a read that no add of the layer came before, which "
+                                "read the step's entries before they were written")
         if layer in self._kept:
             raise self._refusal(f"an add on layer {layer} after its kept add")
         if keep and not self._keep:
@@ -227,6 +230,8 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        if layer not in self._scratch and layer not in self._kept:
+            self._read_unwritten.add(layer)
         self._read.add(layer)
 
     def _record_update(self, field: str, layer: int) -> None:
@@ -256,20 +261,30 @@ class ArrayHandle(StepHandle):
 
     def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
         """Append each row's span at its next log positions. A kept add happens once per layer per step, as the
-        layer's last add. ``keep`` False is scratch: it can repeat, after a read too, and lasts until the next add or
-        the end of the step. None takes the step's ``keep``. The resources keep or drop a step's adds as a whole, so a
-        step that keeps needs each layer to end on a kept add, or each row it lists at span 1 or more to get its adds
-        from a region whose own step lists it, and a step with ``keep`` False refuses ``keep=True``."""
+        layer's last add, and follows a read of the layer only where an add came before that read, as a world model's
+        scratch passes do. ``keep`` False is scratch: it can repeat, and lasts until the next add or the end of the
+        step. None takes the step's ``keep``. The resources keep or drop a step's adds as a whole, so a step that keeps
+        needs each layer to end on a kept add, or each row it lists at span 1 or more to get its adds from a region
+        whose own step lists it, and a step with ``keep`` False refuses ``keep=True``."""
         raise self._unsupported("add")
 
-    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+    @overload
+    def read(self, layer: int | torch.Tensor, q: torch.Tensor, **mask_args: Any) -> torch.Tensor: ...
+
+    @overload
+    def read(self, layer: int | torch.Tensor, q: None = None, **mask_args: Any) -> Reached: ...
+
+    def read(
+        self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any,
+    ) -> torch.Tensor | Reached:
         """Attend ``q`` through the read declared for ``layer``: kept entries from earlier steps, plus this layer's
-        latest add, at the positions its mask reaches."""
+        latest add, at the positions its mask reaches. A read that declares no op takes no ``q`` and returns the
+        entries it reaches."""
         raise self._unsupported("read")
 
     def _add_read(
         self, layer: int | torch.Tensor, q: torch.Tensor | None, *, keep: bool | None, **keywords: Any,
-    ) -> torch.Tensor:
+    ) -> torch.Tensor | Reached:
         self._check_add_read("add_read")
         fields = self.array.entry.tensors
         self.add(layer, keep=keep, **{name: keywords.pop(name) for name in fields if name in keywords})
@@ -287,6 +302,11 @@ class ArrayHandle(StepHandle):
         if self._write_refused is not None:
             raise self._refusal(self._write_refused)
         raise self._unsupported("write")
+
+    def clear(self, layer: int | torch.Tensor, *fields: str) -> None:
+        """Drop ``fields`` for the step's row and give their bytes back, on a sized Value. A cleared field stays unset
+        for the rest of the request."""
+        raise self._unsupported("clear")
 
     def set_start(self, start: Mapping[str, torch.Tensor]) -> None:
         """What a row of this Value reads while it has nothing written, has span 0 or pads a step: ``start``'s tensor
@@ -415,13 +435,26 @@ class ShardHandle(StepHandle):
         self.label = self.walk = None
 
 
+@overload
+def add_read(
+    h: ArrayHandle, layer: int | torch.Tensor, q: torch.Tensor, *, keep: bool | None = None, **keywords: Any,
+) -> torch.Tensor: ...
+
+
+@overload
+def add_read(
+    h: ArrayHandle, layer: int | torch.Tensor, q: None = None, *, keep: bool | None = None, **keywords: Any,
+) -> Reached: ...
+
+
 @torch.compiler.disable
 def add_read(
     h: ArrayHandle, layer: int | torch.Tensor, q: torch.Tensor | None = None, *, keep: bool | None = None,
     **keywords: Any,
-) -> torch.Tensor:
+) -> torch.Tensor | Reached:
     """`add` then `read` on ``layer`` behind one graph break, for a layer with nothing traced between them, so it
-    compiles no frame for the gap. A keyword that names an entry field goes to `add`, and any other to `read`."""
+    compiles no frame for the gap. A keyword that names an entry field goes to `add`, and any other to `read`. As
+    `read`, a read with no op takes no ``q`` and returns the entries it reaches."""
     return h._add_read(layer, q, keep=keep, **keywords)
 
 
