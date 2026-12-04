@@ -561,6 +561,14 @@ def test_teardown_purges_the_ledger_before_the_streams():
     assert order.index("ledger") < order.index("kv")
 
 
+def test_another_drafter_checkpoint_roots_the_prefix_cache_elsewhere():
+    """A prompt page holds the drafter's KV layers beside the target's, so pages cached under one drafter must not
+    be reused under another: the drafter's checkpoint, as the draft block names it, is in the cache's root. The
+    same block gives the same root."""
+    roots = [engine(3, oracle, drafter=name)._resources["kv"]._prefix_root for name in ("a", "a", "b")]
+    assert roots[0] is not None and roots[0] == roots[1] and roots[0] != roots[2]
+
+
 def test_a_request_decodes_to_exactly_the_client_limit():
     """Synchronous mode on the engine: 256 positions, every draft accepted."""
     prompt = [1, 2, 3, 4, 5, 6, 7, 8, 9]

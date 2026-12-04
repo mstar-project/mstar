@@ -207,10 +207,12 @@ class ToyLM(ARNodeSubmodule):
 class ToyModel:
     """What `Engine.load_model` and validation read of a model."""
 
-    def __init__(self, k: int, mode: str = "synchronous", stop=None, needs: DrafterNeeds | None = None):
+    def __init__(
+        self, k: int, mode: str = "synchronous", stop=None, needs: DrafterNeeds | None = None, drafter: str = "toy",
+    ):
         self.k = k
         self.needs = needs or DrafterNeeds(chunk_boundary=ChunkBoundary.NONE)
-        self.config = DraftConfig.parse({"method": "dspark", "model": "toy", "num_draft_tokens": k, "mode": mode})
+        self.config = DraftConfig.parse({"method": "dspark", "model": drafter, "num_draft_tokens": k, "mode": mode})
         self._stop = stop
 
     def verify_nodes(self):
@@ -276,15 +278,16 @@ def specs(k: int, max_num_pages: int = 256, greedy_capture: bool | None = None):
 
 def engine(
     k: int, drafter_factory=oracle, mode: str = "synchronous", greedy_capture: bool | None = None,
-    max_num_pages: int = 256,
+    max_num_pages: int = 256, drafter: str = "toy",
 ) -> Engine:
-    """``greedy_capture``: the sampler's lean switch, which its narrow vocabulary leaves off."""
+    """``greedy_capture``: the sampler's lean switch, which its narrow vocabulary leaves off. ``drafter``: the
+    drafter's checkpoint as the draft block names it."""
     sub = ToyLM(k, drafter_factory)
     eng = Engine(graph_runtime=None)
     eng.load_model(
         {NODE: sub}, specs(k, max_num_pages, greedy_capture), WorkerParallelGroups(num_workers=1, global_rank=0),
         torch.device("cpu"), transfer_engine_info=None, node_precisions={NODE: NodePrecision(torch.float32)},
-        model=ToyModel(k, mode, sub.token_stop, sub.drafter.needs),
+        model=ToyModel(k, mode, sub.token_stop, sub.drafter.needs, drafter),
     )
     # what a capture's buffers would build: the sampler's slot masters, the loop-back slots
     eng._resources["sampler"].build_accelerator_graph_buffers([], 8, 256)

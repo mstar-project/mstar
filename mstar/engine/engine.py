@@ -1512,8 +1512,8 @@ class Engine:
         shared = [
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
             model.preprocess_fingerprint() if model is not None else "",
-            # a drafter whose KV layers share the target's pages: its weights name them too
-            *(checkpoint_identity(decl.checkpoint) for decl in _verify_nodes(model) if decl.checkpoint),
+            # a drafter whose KV layers share the target's pages: it names them too
+            *(decl.config.drafter_identity() for decl in _verify_nodes(model)),
         ]
         declared = keyed_labels(model) if model is not None else {}
         # A verify step commits its whole block before its result is known, so a page it

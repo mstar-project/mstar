@@ -141,7 +141,8 @@ def _applying_chunking(build):
     return get_graph_walk_graphs
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.draft.drafter import VerifyNode
+    from mstar.engine.resources.draft.config import DraftConfig
+    from mstar.engine.resources.draft.drafter import DrafterDecl, VerifyNode
     from mstar.model.components.moe_parallel import MoeParallelConfig
 
 if TYPE_CHECKING:
@@ -1041,7 +1042,11 @@ class Model(ABC):
         return []
 
     def declared_verify_nodes(self) -> "list[VerifyNode]":
-        """One verify node per `Draft` the model declares, its drafter from `drafter`."""
+        """One verify node per `Draft` the model declares, under its `draft_config`, its drafter from `drafter`;
+        none without a draft block."""
+        config = self.draft_config()
+        if config is None:
+            return []
         from mstar.engine.state import Draft
 
         declarations = self.declare_state()
@@ -1050,13 +1055,20 @@ class Model(ABC):
             return []
         from mstar.engine.state.adapters import verify_node
 
+        drafter = self.drafter()
         return [
-            verify_node(draft, declarations, self.drafter(draft), **self.draft_node_fields(draft)) for draft in drafts
+            verify_node(draft, declarations, drafter, config, **self.draft_node_fields(draft)) for draft in drafts
         ]
 
-    def drafter(self, draft: "Draft") -> Any:
-        """The drafter's own declaration (a draft-package `DrafterDecl`) that ``draft`` names: built by the model,
-        whose family's code it needs (its config's refusals, its tokenizer, its taps), from ``draft`` alone."""
+    def draft_config(self) -> "DraftConfig | None":
+        """The deployment's ``model_kwargs.draft`` block, which a model that drafts parses once in ``__init__``
+        (`DraftConfig.from_model_kwargs`). The drafter, its checkpoint, ``k`` and the mode are read from it, never
+        from a declaration. None, the default, leaves speculative decoding off."""
+        return None
+
+    def drafter(self) -> "DrafterDecl":
+        """The declaration (a draft-package `DrafterDecl`) of the drafter `draft_config` names, built by the model,
+        whose family's code it needs (its config's refusals, its tokenizer, its taps)."""
         raise NotImplementedError(f"{type(self).__name__} declares a Draft but builds no drafter")
 
     def draft_node_fields(self, draft: "Draft") -> dict:

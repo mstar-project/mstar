@@ -11,6 +11,8 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable, Mapping
 
+import torch
+
 from mstar.engine.resources.draft.config import DraftMode
 from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode
 from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
@@ -82,14 +84,19 @@ def submodule_problems(decl: VerifyNode, submodule) -> list[str]:
     return problems
 
 
-def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+def geometry_problems(
+    decl: VerifyNode, specs: Mapping[str, NodeResourceSpec], compute_dtype: torch.dtype | None,
+) -> list[str]:
     """Whether the drafter fits its target: the taps it reads are the node's
     `TapSpec` and inside the target's layers, the layer set it joins the
     target's KV pool with is there (`drafter_resources`; the join itself
     refuses another storage geometry), its attention's query heads are the
     ones the pool's attention plans, its RoPE base is the node's positions',
-    and the width it reads, its vocabulary and its dtype are the target's. A
-    mismatched drafter would load and draft garbage: correct output, no speedup."""
+    and the width it reads and its vocabulary are the target's. Its weight
+    dtype is the one the node computes in, ``compute_dtype``, the node's
+    resolved `NodePrecision` (None, a node that keeps its build dtypes, checks
+    nothing). A mismatched drafter would load and draft garbage: correct
+    output, no speedup."""
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
     from mstar.engine.resources.position.config import PositionSpec
     from mstar.engine.resources.taps.config import TapSpec
@@ -162,12 +169,14 @@ def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
                         or spec.config.longrope is not None):
                     problems.append(f"{where}: the drafter rotates with plain RoPE; positions "
                                     f"{spec.resource_key!r} scale theirs")
-        for field, what in (
-            ("hidden_size", "residual width"), ("vocab_size", "vocabulary"), ("dtype", "dtype"),
-        ):
+        for field, what in (("hidden_size", "residual width"), ("vocab_size", "vocabulary")):
             mine, theirs = getattr(drafter, field), getattr(target, field)
             if mine != theirs:
                 problems.append(f"{where}: the drafter's {what} is {mine}; the target's is {theirs}")
+        dtype = drafter.dtype
+        if dtype is not None and compute_dtype is not None and getattr(torch, dtype, None) != compute_dtype:
+            problems.append(f"{where}: the drafter's dtype is {dtype}; the node computes in "
+                            f"{str(compute_dtype).removeprefix('torch.')}")
     return problems
 
 
@@ -281,12 +290,14 @@ def chunking_problem(decl: VerifyNode, chunks_prompts: bool) -> str | None:
 
 def node_problems(
     decl: VerifyNode, token_stop, specs: Mapping[str, NodeResourceSpec], chunks_prompts: bool,
-    combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None,
+    combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None, *,
+    compute_dtype: torch.dtype | None,
 ) -> list[str]:
     """Every problem with one verifying node that its declaration and its resources show: the one list both
     `check_deployment` (before workers spawn, ``max_seq_len`` the serving config's) and the engine at load (with
-    the built submodule's ``token_stop``) run, so the two can't disagree."""
-    problems = shape_problems(decl, token_stop, specs) + geometry_problems(decl, specs)
+    the built submodule's ``token_stop``) run, so the two can't disagree. ``compute_dtype`` is the node's
+    resolved `NodePrecision.compute_dtype`."""
+    problems = shape_problems(decl, token_stop, specs) + geometry_problems(decl, specs, compute_dtype)
     problems += resource_problems(decl, specs)
     for problem in (chunking_problem(decl, chunks_prompts), combined_problem(decl, combined_walk_of or {})):
         if problem is not None:
@@ -305,15 +316,19 @@ def check_deployment(
     decls: Iterable[VerifyNode], specs: Mapping[str, NodeResourceSpec],
     streaming_out: Mapping[str, bool], side_lane: Iterable[str], async_scheduling: Mapping[str, tuple[bool, str]],
     resident_planning: bool, chunked: Iterable[str] = (),
-    combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None,
+    combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None, *,
+    compute_dtypes: Mapping[str, torch.dtype | None],
 ) -> list[str]:
     """`validate_deployment`'s share: every problem with every verifying node,
-    and each node's mode logged."""
+    and each node's mode logged. ``compute_dtypes`` is each placed node's
+    resolved `NodePrecision.compute_dtype` (`deployment_precisions`)."""
     problems = []
     side = set(side_lane)
     for decl in decls:
-        problems += node_problems(decl, decl.token_stop, specs, decl.node in set(chunked), combined_walk_of,
-                                  max_seq_len)
+        problems += node_problems(
+            decl, decl.token_stop, specs, decl.node in set(chunked), combined_walk_of, max_seq_len,
+            compute_dtype=compute_dtypes.get(decl.node),
+        )
         if streaming_out.get(decl.node):
             problems.append(f"node {decl.node!r}: an outgoing streaming edge expects one item a step")
         if decl.node in side:

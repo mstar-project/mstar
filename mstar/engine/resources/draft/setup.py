@@ -53,7 +53,7 @@ def set_up_draft(
     stop = getattr(submodule, "token_stop", None)
     # the submodule's own, which is what runs
     decl = decl._replace(device_loopback=getattr(submodule, "device_loopback", None))
-    problems = node_problems(decl, stop, specs_by_key, chunks, combined)
+    problems = node_problems(decl, stop, specs_by_key, chunks, combined, compute_dtype=mgmt.precision.compute_dtype)
     if problems:
         raise RuntimeError("speculative decoding: " + "; ".join(problems))
     mode, reason = agreed_mode(decl, mgmt, specs_by_key, async_scheduling, resource_nodes)

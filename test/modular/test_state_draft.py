@@ -1,10 +1,11 @@
 """A drafter declared through the state contract (`Draft`) builds what the draft package builds for one by hand.
 
-A `Draft` names the node's KV array, its sampler and the walks it verifies on, the drafter by its draft-block key
-and checkpoint, the draft settings and the target's geometry, all plain values. The adapter checks the settings as a
-draft block (`DraftConfig`), takes the drafter's declaration from the model (`Model.drafter`), joins it to the specs
-the arrays build (`drafter_resources`) and declares the verify node (`VerifyNode`); the engine marks the verify walk's
-attentions and its one-row sampler (`drafter_step`), which a node on the contract can't declare.
+A `Draft` holds what the model knows: the node, its KV array, its sampler, the walk it verifies on, the input
+kinds and the target's geometry, all plain values. The drafter, its checkpoint, ``k`` and the mode are the
+deployment's draft block, which the model parses once (`Model.draft_config`). Under it the adapter takes the
+drafter's declaration from the model (`Model.drafter`), joins it to the specs the arrays build
+(`drafter_resources`) and declares the verify node (`VerifyNode`); the engine marks the verify walk's attentions and
+its one-row sampler (`drafter_step`), which a node on the contract can't declare.
 """
 from __future__ import annotations
 
@@ -35,7 +36,7 @@ from mstar.engine.resources.position.config import PositionStep  # noqa: E402
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep  # noqa: E402
 from mstar.engine.resources.step import Segment, SubmoduleStep  # noqa: E402
 from mstar.engine.state import Array, Attend, Causal, Draft, KVEntry, Positions, Read, Rope, Sampler  # noqa: E402
-from mstar.engine.state.adapters import build_specs, draft_config, node_resources, verify_node  # noqa: E402
+from mstar.engine.state.adapters import build_specs, node_resources, verify_node  # noqa: E402
 from mstar.engine.state.analysis import declaration_digests, state_declaration_problems  # noqa: E402
 from mstar.model.base import Model  # noqa: E402
 
@@ -73,21 +74,27 @@ def _arrays() -> list:
 
 
 def _draft(**overrides) -> Draft:
-    fields = dict(
-        nodes={NODE}, array="kv_cache", sampler="sampler", walk="decode", method="dspark", model="toy",
-        checkpoint="/drafter", num_draft_tokens=K, num_layers=6, hidden_size=32, dtype="bfloat16",
-    )
+    fields = dict(nodes={NODE}, array="kv_cache", sampler="sampler", walk="decode", num_layers=6, hidden_size=32)
     return Draft("draft", **{**fields, **overrides})
 
 
-def _model(declarations) -> SimpleNamespace:
+def _model(declarations, config: DraftConfig | None = None) -> SimpleNamespace:
+    """A model declaring ``declarations``, deployed with ``config`` as its draft block (the toy's by default)."""
+    config = _config() if config is None else config
     return SimpleNamespace(
         declare_state=lambda: declarations, kernel_settings=lambda: {}, get_combined_graph_walks=lambda: {},
         get_node_resources=lambda: [], draft_node_fields=lambda draft: {"token_stop": "stop"},
-        drafter=lambda draft: _Decl(),
+        draft_config=lambda: config, drafter=_Decl,
         get_graph_walk_graphs=lambda: {walk: SimpleNamespace(get_nodes=lambda: [NODE]) for walk in WALKS},
         kv_labels=lambda: {}, get_chunking_policies=lambda: {}, rebuild_policies=lambda: {},
     )
+
+
+def _undeployed(declarations) -> SimpleNamespace:
+    """``declarations`` on a deployment with no draft block."""
+    model = _model(declarations)
+    model.draft_config = lambda: None
+    return model
 
 
 def test_a_drafts_specs_are_the_draft_packages_over_the_declared_ones():
@@ -105,23 +112,30 @@ def test_without_a_draft_the_specs_are_the_arrays_alone():
     assert not next(spec for spec in specs if isinstance(spec, SamplerSpec)).verifies
 
 
+def test_a_declared_draft_without_a_draft_block_does_nothing():
+    """The model declares what it can draft on; the deployment's block alone turns it on."""
+    model = _undeployed([*_arrays(), _draft()])
+    assert node_resources(model) == build_specs(_arrays())
+    assert Model.declared_verify_nodes(model) == []
+
+
 def test_the_verify_node_reads_the_targets_geometry_off_the_declarations():
     declarations = [*_arrays(), _draft()]
-    node = verify_node(declarations[-1], declarations, _Decl(), token_stop="stop")
-    # the target's depth is declared: on a hybrid model the KV array holds only some of its layers
+    node = verify_node(declarations[-1], declarations, _Decl(), _config(), token_stop="stop")
+    # the target's depth is declared: on a hybrid model the KV array holds only some of its layers. Its dtype is
+    # the node's resolved precision, which startup reads, so the geometry names none
     assert node == VerifyNode(
         NODE, "decode", _config(), _Decl.needs, token_stop="stop",
-        target=ModelGeometry(
-            num_layers=6, num_kv_heads=2, head_dim=16, hidden_size=32, vocab_size=97, dtype="bfloat16",
-        ),
-        checkpoint="/drafter", prefill_steps={"own": KVStep()}, verify_steps={"own": PositionStep()},
+        target=ModelGeometry(num_layers=6, num_kv_heads=2, head_dim=16, hidden_size=32, vocab_size=97),
+        prefill_steps={"own": KVStep()}, verify_steps={"own": PositionStep()},
     )
 
 
-def test_a_model_declares_its_verify_nodes_by_its_drafts():
-    model = _model([*_arrays(), _draft()])
+def test_a_model_declares_its_verify_nodes_by_its_drafts_under_its_draft_block():
+    config = _config(k=5)
+    model = _model([*_arrays(), _draft()], config)
     (node,) = Model.declared_verify_nodes(model)
-    assert node.node == NODE and node.token_stop == "stop" and node.config == _config()
+    assert node.node == NODE and node.token_stop == "stop" and node.config is config
     assert Model.declared_verify_nodes(_model(_arrays())) == []
 
 
@@ -134,18 +148,20 @@ def test_a_model_that_drafts_nothing_never_reads_its_declarations_for_it():
 
 
 def test_a_draft_is_a_value_the_digests_read():
-    """Every field is a plain value, so two processes that build it from one block digest it alike."""
+    """Every field is a plain value, so two processes that build it digest it alike."""
     digest = declaration_digests([_draft()])["draft"]
     assert digest == declaration_digests([_draft()])["draft"]
-    assert digest != declaration_digests([_draft(num_draft_tokens=K + 1)])["draft"]
+    assert digest != declaration_digests([_draft(num_layers=7)])["draft"]
     assert hash(_draft()) == hash(_draft()) and _draft() == _draft()
     json.dumps(digest)
 
 
-def test_its_settings_are_checked_as_a_draft_block():
-    assert draft_config(_draft()) == _config()
-    with pytest.raises(ValueError, match="method"):
-        draft_config(_draft(method="medusa"))
+def test_a_draft_holds_no_deployment_setting():
+    """The drafter, its checkpoint, k and the mode come from the draft block alone, so a declaration can't
+    disagree with it."""
+    for name in ("method", "model", "checkpoint", "num_draft_tokens", "mode", "dtype"):
+        with pytest.raises(TypeError):
+            _draft(**{name: None})
 
 
 def test_a_draft_names_what_its_node_declares():
@@ -156,9 +172,8 @@ def test_a_draft_names_what_its_node_declares():
 
 @pytest.mark.parametrize("fields, message", [
     (dict(nodes={NODE, "other"}), "must name one node"),
-    (dict(num_draft_tokens=0), "num_draft_tokens must be a positive int"),
+    (dict(hidden_size=0), "hidden_size must be a positive int"),
     (dict(num_layers=True), "num_layers must be a positive int"),
-    (dict(mode="fast"), "mode must be"),
 ])
 def test_a_draft_refuses_a_shape_it_cant_serve(fields, message):
     with pytest.raises(ValueError, match=message):

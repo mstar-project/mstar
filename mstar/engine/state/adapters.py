@@ -157,8 +157,9 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand, then each `Draft`'s
-    drafter joined to them as the draft package joins one (`drafter_resources`)."""
+    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand, then, under the
+    deployment's draft block (`Model.draft_config`), each `Draft`'s drafter joined to them as the draft package
+    joins one (`drafter_resources`)."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
     specs = build_specs(
@@ -166,34 +167,32 @@ def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list
         combined_walks=model.get_combined_graph_walks(),
     )
     specs += list(model.get_node_resources() or [])
-    for draft in (declared for declared in declarations if isinstance(declared, Draft)):
-        specs = drafter_resources(specs, model.drafter(draft), set(draft.nodes), draft_config(draft))
+    drafts = [declared for declared in declarations if isinstance(declared, Draft)]
+    config = model.draft_config() if drafts else None
+    if config is not None:
+        drafter = model.drafter()
+        for draft in drafts:
+            specs = drafter_resources(specs, drafter, set(draft.nodes), config)
     return specs
 
 
-def draft_config(draft: Draft) -> DraftConfig:
-    """``draft``'s settings as the draft package's `DraftConfig`, checked as a serving config's draft block is."""
-    return DraftConfig.parse(
-        {"method": draft.method, "model": draft.model, "num_draft_tokens": draft.num_draft_tokens, "mode": draft.mode},
-    )
-
-
-def verify_node(draft: Draft, declarations: Sequence[Any], decl: Any, **node_fields: Any) -> "VerifyNode":
-    """The draft package's `VerifyNode` for ``draft`` and its drafter's declaration ``decl`` (`Model.drafter`), the
-    target's `ModelGeometry` read off ``draft`` and ``declarations``. ``node_fields`` are what the node's class
-    declares (its ``token_stop``, ``device_loopback``)."""
+def verify_node(
+    draft: Draft, declarations: Sequence[Any], decl: Any, config: DraftConfig, **node_fields: Any,
+) -> "VerifyNode":
+    """The draft package's `VerifyNode` for ``draft`` under the deployment's ``config`` and its drafter's
+    declaration ``decl`` (`Model.drafter`), the target's `ModelGeometry` read off ``draft`` and ``declarations``.
+    ``node_fields`` are what the node's class declares (its ``token_stop``, ``device_loopback``)."""
     from mstar.engine.resources.draft.drafter import ModelGeometry, VerifyNode
 
     by_name = {declared.name: declared for declared in declarations}
     heads, head_dim, _ = _kv_entry(by_name[draft.array], "PagedKVConfig")
     target = ModelGeometry(
         num_layers=draft.num_layers, num_kv_heads=heads, head_dim=head_dim, hidden_size=draft.hidden_size,
-        vocab_size=by_name[draft.sampler].vocab_size, dtype=draft.dtype,
+        vocab_size=by_name[draft.sampler].vocab_size,
     )
     return VerifyNode(
-        next(iter(draft.nodes)), draft.walk, draft_config(draft), decl.needs, input_kinds=draft.input_kinds,
-        target=target, checkpoint=draft.checkpoint, prefill_steps=decl.prefill_steps(),
-        verify_steps=decl.verify_steps(), **node_fields,
+        next(iter(draft.nodes)), draft.walk, config, decl.needs, input_kinds=draft.input_kinds, target=target,
+        prefill_steps=decl.prefill_steps(), verify_steps=decl.verify_steps(), **node_fields,
     )
 
 

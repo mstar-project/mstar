@@ -744,14 +744,16 @@ class SeqShard:
 
 @dataclass(frozen=True)
 class Draft:
-    """Speculative decoding on one node. A step of ``walk`` runs each row's last token and ``num_draft_tokens`` drafts,
-    ``k + 1`` entries on ``array``, and keeps the run ``sampler`` verifies. The drafter's layers join ``array``'s pool
-    after the target's, as a layer set the target never reads.
+    """Speculative decoding on one node: what the model knows of it. A step of ``walk`` runs each row's last token
+    and the drafts, ``k + 1`` entries on ``array``, and keeps the run ``sampler`` verifies. A drafter's layers join
+    ``array``'s pool after the target's, as a layer set the target never reads.
 
-    The drafter is named by its draft-block key (``method``) and checkpoint (``model``, and ``checkpoint``, the
-    directory it resolves to), and the model builds it from them (`Model.drafter`). The target's geometry is the
-    array's entry, the sampler's vocabulary, and ``num_layers``, ``hidden_size`` and ``dtype`` here: on a hybrid model
-    the KV array holds only some of the layers, and a drafter's taps are checked against all of them.
+    Which drafter, its checkpoint, ``k`` and the mode are the deployment's (``model_kwargs.draft``, parsed once by
+    `DraftConfig.from_model_kwargs`), so they are not here: the model hands them over as `Model.draft_config` and
+    builds the drafter they name (`Model.drafter`). Without a draft block the declaration does nothing. The target's
+    geometry is the array's entry, the sampler's vocabulary, and ``num_layers`` and ``hidden_size`` here: on a hybrid
+    model the KV array holds only some of the layers, and a drafter's taps are checked against all of them. Its dtype
+    is the node's resolved precision (`NodePrecision.compute_dtype`).
     """
 
     name: str
@@ -760,14 +762,8 @@ class Draft:
     array: str
     sampler: str
     walk: str
-    method: str                         # the draft block's method (`DRAFT_METHODS`)
-    model: str                          # the drafter's checkpoint as the draft block names it
-    checkpoint: str                     # its directory, which a cached prefix's pages also hold
-    num_draft_tokens: int
     num_layers: int                     # the target's depth
     hidden_size: int                    # the target's residual width, which a drafter reading it must match
-    dtype: str                          # the target's weight dtype, as its config.json names it
-    mode: Literal["auto", "synchronous", "asynchronous"] = "auto"
     input_kinds: frozenset[str] = frozenset({"text"})
 
     def __post_init__(self):
@@ -776,11 +772,9 @@ class Draft:
         where = f"Draft {self.name!r}"
         if len(self.nodes) != 1:
             raise ValueError(f"{where}.nodes must name one node, got {sorted(self.nodes)}")
-        for name in ("num_draft_tokens", "num_layers", "hidden_size"):
+        for name in ("num_layers", "hidden_size"):
             if not _is_positive(getattr(self, name)):
                 raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
-        if self.mode not in ("auto", "synchronous", "asynchronous"):
-            raise ValueError(f"{where}.mode must be auto, synchronous or asynchronous, got {self.mode!r}")
 
 
 @dataclass(frozen=True, kw_only=True)

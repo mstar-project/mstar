@@ -41,20 +41,21 @@ class ChunkBoundary(Enum):
 
 class ModelGeometry(NamedTuple):
     """A model's shapes. A target's: startup checks a drafter's taps against its
-    layers, and the residual width, vocabulary and weight dtype against the
-    drafter's (`geometry_problems`). A drafter's: its own layers, KV heads and
-    head size, which make the layer set it joins the target's KV pool with
-    (`layer_set`; the join refuses another KV storage geometry), the residual
-    width it reads, the vocabulary it drafts in, its weight dtype, and the query
-    heads and RoPE base of its attention, checked against the pool's attention
-    and the node's positions."""
+    layers, and the residual width and vocabulary against the drafter's
+    (`geometry_problems`). A drafter's: its own layers, KV heads and head size,
+    which make the layer set it joins the target's KV pool with (`layer_set`;
+    the join refuses another KV storage geometry), the residual width it reads,
+    the vocabulary it drafts in, its weight dtype, and the query heads and RoPE
+    base of its attention, checked against the pool's attention and the node's
+    positions."""
     num_layers: int
     num_kv_heads: int
     head_dim: int
     hidden_size: int
     vocab_size: int
-    # as HF's config.json names it ("bfloat16")
-    dtype: str
+    # a drafter's weight dtype, as HF's config.json names it ("bfloat16"), which startup checks against the dtype
+    # its node computes in (`NodePrecision.compute_dtype`); a target's is that dtype, so it leaves this None
+    dtype: str | None = None
     # a drafter's: its attention plans over the pool it joins, and rotates through
     # the node's position resource; None checks nothing
     num_qo_heads: int | None = None
@@ -228,9 +229,6 @@ class VerifyNode(NamedTuple):
     input_kinds: frozenset[str] = frozenset({"text"})
     # the target's shapes, for a drafter that declares its own (`DrafterNeeds.geometry`)
     target: ModelGeometry | None = None
-    # the drafter's own checkpoint directory, when it has one: prompt pages hold its KV
-    # layers too, so the prefix cache is rooted in its weights as well as the target's
-    checkpoint: str | None = None
     # the steps of the drafter's own resources on the node's prompt and verify steps, which the engine adds
     # to the model's (`drafter_step`)
     prefill_steps: Mapping[str, ResourceStep] = MappingProxyType({})

@@ -270,8 +270,7 @@ def test_a_new_op_brings_its_own_check():
     lambda: _array(max_len=0, reads={"r": _read(mask=Block())}),
     lambda: Sampler("s", nodes={"LLM"}, vocab_size=8, eos_ids=(1, 2), draws=15),
     lambda: Draft(
-        "draft", nodes={"LLM"}, array="kv", sampler="s", walk="decode", method="dspark", model="m", checkpoint="/m",
-        num_draft_tokens=3, num_layers=4, hidden_size=8, dtype="bfloat16",
+        "draft", nodes={"LLM"}, array="kv", sampler="s", walk="decode", num_layers=4, hidden_size=8,
     ),
 ])
 def test_a_declaration_hashes_and_equals_one_built_the_same(build):
