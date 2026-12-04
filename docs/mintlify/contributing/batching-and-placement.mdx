@@ -4,13 +4,13 @@ description: "Choose compatible rows, replay the right graph, and place the same
 sidebarTitle: "Batch, capture and place"
 ---
 
-Start with one correct eager forward. Then batch two requests with different inputs and check each output against its single-request result. Capture and multi-rank placement add constraints to the same forward.
+Start with one correct eager forward. Then batch two requests with different inputs and check each output against its single-request result. Capture and placing a node on several GPUs each add rules the same forward has to follow.
 
 ## Choose a batch {#batching}
 
 The worker chooses which ready rows to run. The model describes which rows are compatible in `can_batch`, sets `input_seq_len` in `prepare_inputs`, and implements `forward_batched`. Include any distinction that changes the forward, such as an image grid, a guidance branch, or a different tensor layout. Stack or pack the selected rows in `preprocess`.
 
-For decode, a batch usually contains one token per row. Packed prefill rows have different token lengths. A combined walk can execute prefill and decode rows in the same step. Keep the segment order, attention layout, positions, and returned rows consistent. Under chunked prefill, a submodule whose sampled token only matters on the final chunk should keep only the final chunk’s sample. [Decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py) · [Scheduler tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_micro_scheduler.py)
+For decode, a batch usually contains one token per row. Packed prefill rows have different token lengths. A combined walk can execute prefill and decode rows in the same step. Keep the segments, attention layout, positions and returned rows in the same row order. Under chunked prefill, a submodule whose sampled token only matters on the final chunk should keep only the final chunk’s sample. [Decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py) · [Scheduler tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_micro_scheduler.py)
 
 ## Declare capture shapes {#capture}
 
@@ -22,11 +22,11 @@ For decode, a batch usually contains one token per row. Packed prefill rows have
 
 Capture inputs must exercise the same operations as a real replay. If two rows with the same count can follow different forwards, include that distinction in the capture key. For BAGEL, guided and unguided decode need separate captures. The submodule’s `cg_key_info` and the step’s matching capture metadata must describe the same bucket. Before the step is declared, the engine picks the bucket and the double-buffer slot it will replay on. A batch that fits no bucket runs eagerly. The [capture tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_accelerator_graph_capture.py) cover bucket matching, and the [config types](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_config.py) list every field.
 
-Keep raw graph capture and resource allocation in the engine. A buffer rewritten on a planning stream can race with a previous forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must address the resource’s sink and cannot advance a real request. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
+Leave graph capture and resource allocation to the engine. A buffer rewritten on a planning stream can race with a previous forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
 
 ## Place nodes on ranks {#placement}
 
-A `node_groups` entry names graph nodes, ranks, and optionally the walks on which that placement applies. A single-rank configuration can place several nodes together. Giving different nodes different ranks allows requests to overlap or different stages to stream. A rank list alone does not teach a model how to shard its weights.
+A `node_groups` entry names graph nodes, ranks, and optionally the walks on which that placement applies. A single-rank configuration can place several nodes together. Giving different nodes different ranks allows requests to overlap or different stages to stream. Listing several ranks doesn't make a model shard its weights. The model has to support each kind of split:
 
 | Deployment choice | What the model must support |
 | --- | --- |
@@ -42,4 +42,4 @@ Before benchmarking, check the actual [single-GPU BAGEL config](https://github.c
 
 Override capacities by declared name under `resources:` in YAML. This is where a deployment chooses KV pages and host offload, the attention backend, or sampler capacity. The model declares the geometry needed for correctness. See the [state reference](/contributing/state-contract#resources) for how names map to the resources.
 
-The model can set preprocessing thread defaults for host work. Measure with the model’s actual media inputs before changing a limit. For kernel choices, add rows to the tuned tables, one per GPU and keyed by shape, instead of branching on the device name in a model ([Tuned kernel configs](/adding_models#tuned-kernel-configs)). Capture variants and larger buckets cost startup time and memory. Compare throughput, latency, and startup at the target concurrency, with a second workload to catch regressions. [Kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables) · [Evaluation](/evaluation)
+The model can let several threads prepare requests on the host ([Preprocessing threads](/adding_models#preprocessing-threads)). Measure with the model’s actual media inputs before changing a limit. For kernel choices, add rows to the tuned tables, one per GPU and keyed by shape, instead of branching on the device name in a model ([Tuned kernel configs](/adding_models#tuned-kernel-configs)). Capture variants and larger buckets cost startup time and memory. Compare throughput, latency, and startup at the target concurrency, with a second workload to catch regressions. [Kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables) · [Evaluation](/evaluation)
