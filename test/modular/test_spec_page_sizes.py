@@ -1,10 +1,10 @@
-"""Speculative decoding's FA3 wrappers at the pool's page sizes: 16 and 32 as well as main's default 128.
+"""Speculative decoding's FA3 paged verify wrapper at the pool's page sizes: 16 and 32 as well as main's default 128.
 
 A smaller page leaves a prefix hit fewer tokens to recompute, but more of each row's keys sit in a last page it
-only partly fills. Every slot a row doesn't own holds NaN here: the sink page (a padding row's) and the slots past
-each row's length in its last page. So a kernel that reads one key too many, or a padding row that leaks into a
-real one, fails loudly. Real rows must be finite and match a dense fp32 reference, eager and replayed, on the
-verify wrapper (spans 4 and 8, a hidden last key for DSpark).
+only partly fills. Every slot a row doesn't own holds NaN here, at every page size: the sink page (a padding row's)
+and the slots past each row's length in its last page. So a kernel that reads one key too many, even one it then
+masks to zero probability, or a padding row that leaks into a real one, fails loudly. Real rows must be finite and
+match a dense fp32 reference, eager and replayed (spans 4 and 8, a hidden last key for DSpark).
 
 Needs CUDA and FA3's paged kernel (Hopper).
 """
@@ -37,10 +37,8 @@ def _need_fa3():
 
 
 def _cache(totals, page):
-    """A pool whose sink page holds NaN, and each row's pages (none the sink). Past a row's length its last page holds
-    NaN too at 16 and 32; at 128 it holds finite keys, as a pool's stale slots do: FA3's ragged kernel at 128-token
-    pages loads the last page's whole tile and masks the scores past the length, so a NaN there would reach the row
-    through the zeroed probabilities, though a finite stale key contributes exactly nothing."""
+    """A pool whose sink page holds NaN, and each row's pages (none the sink), whose last page holds NaN past the
+    row's length: a stale NaN a kernel loaded and masked would still reach the row, as 0 times NaN."""
     torch.manual_seed(0)
     pages_per = [-(-t // page) for t in totals]
     total = sum(pages_per) + 1
@@ -51,7 +49,7 @@ def _cache(totals, page):
     for i, (t, count) in enumerate(zip(totals, pages_per, strict=True)):
         pages_of[i] = [p + 1 for p in perm[at: at + count]]
         at += count
-        if t % page and page < 128:
+        if t % page:
             cache[pages_of[i][-1], :, t % page:] = float("nan")
     return cache, pages_of
 
