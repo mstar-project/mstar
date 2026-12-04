@@ -25,10 +25,11 @@ from mstar.model.components.quant_linear import (
     QuantizableLinears,
     QuantLinear,
     StepDtypes,
-    apply_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
+    check_linear_kwargs,
     quant_capability,
+    quantize_at_load,
     select_linears,
 )
 from mstar.model.flux2_klein.components.transformer import QUANTIZABLE_LINEARS, Flux2DiT
@@ -281,7 +282,19 @@ class _Block(nn.Module):
             nn.init.normal_(param, std=0.05)
 
 
-_DECLARED = QuantizableLinears(candidates=("fused", "plain"), keep_bf16=("keep",), input_amax={"plain": 6000.0})
+_DECLARED = QuantizableLinears(
+    candidates=("fused", "plain"), keep_bf16=("keep",), input_amax={"plain": 6000.0},
+    formats=frozenset({"mxfp8", "nvfp4"}),
+)
+
+
+def _settings(dtype, declaration=_DECLARED, keep=None):
+    return check_linear_kwargs(declaration, dtype, keep, None, "transformer")
+
+
+def _apply(block, dtype, declaration=_DECLARED, keep=None):
+    """`quantize_at_load` with the kwargs a model checks; the names it replaced."""
+    return list(quantize_at_load(block, _settings(dtype, declaration, keep)).names)
 
 
 @pytest.fixture
@@ -294,21 +307,21 @@ def block_gemm_gpu(monkeypatch):
 def test_bf16_changes_nothing():
     block = _Block()
     before = dict(block.named_modules())
-    assert apply_linear_dtype(block, "bf16", _DECLARED) == []
+    assert _apply(block, "bf16") == []
     assert dict(block.named_modules()) == before
 
 
 def test_unknown_dtype_is_refused():
     with pytest.raises(ValueError, match="linear_dtype must be one of"):
-        apply_linear_dtype(_Block(), "fp3", _DECLARED)
+        _apply(_Block(), "fp3")
 
 
-def test_a_gpu_without_the_gemm_stays_bf16(monkeypatch, caplog):
+def test_a_gpu_without_the_gemm_is_refused_before_anything_is_replaced(monkeypatch):
     monkeypatch.setattr(Mxfp8Format, "unavailable_reason", lambda self, device: "no block-scaled GEMM here")
     block = _Block()
-    with caplog.at_level(logging.WARNING):
-        assert apply_linear_dtype(block, "mxfp8", _DECLARED) == []
-    assert isinstance(block.plain, nn.Linear) and "no block-scaled GEMM here" in caplog.text
+    with pytest.raises(ValueError, match="transformer: linear_dtype mxfp8 can't run on cpu: no block-scaled GEMM here"):
+        _apply(block, "mxfp8")
+    assert isinstance(block.plain, nn.Linear), "a deployment that asked for mxfp8 would have served bf16"
 
 
 @pytest.mark.usefixtures("block_gemm_gpu")
@@ -316,7 +329,7 @@ def test_a_gpu_without_the_gemm_stays_bf16(monkeypatch, caplog):
 def test_declared_linears_move_and_kept_ones_dont(dtype):
     block = _Block()
     fused_weight = block.fused.weight.data.clone()
-    moved = apply_linear_dtype(block, dtype, _DECLARED)
+    moved = _apply(block, dtype)
     assert moved == ["fused", "plain"]
     assert isinstance(block.keep, nn.Linear)
     assert isinstance(block.fused, QuantLinear) and isinstance(block.plain, QuantLinear)
@@ -345,9 +358,9 @@ def test_a_linear_is_replaced_before_the_next_is_quantized(monkeypatch):
         return real(cls, linear, fmt, input_amax)
 
     monkeypatch.setattr(QuantLinear, "from_linear", classmethod(spy))
-    apply_linear_dtype(block, "mxfp8", _DECLARED)
+    _apply(block, "mxfp8")
     assert seen == [0, 1]
-    selection = select_linears(_Block(), "mxfp8", _DECLARED)
+    selection = select_linears(_Block(), _settings("mxfp8"))
     assert all(isinstance(name, str) for name in selection.names), "a selection holds names, not modules"
 
 
@@ -355,7 +368,7 @@ def test_a_linear_is_replaced_before_the_next_is_quantized(monkeypatch):
 def test_keep_patterns_win_for_one_deployment(caplog):
     block = _Block()
     with caplog.at_level(logging.INFO):
-        assert apply_linear_dtype(block, "mxfp8", _DECLARED, keep=("plain",)) == ["fused"]
+        assert _apply(block, "mxfp8", keep=["plain"]) == ["fused"]
     assert isinstance(block.plain, nn.Linear)
     assert "'plain' keeps 1 linears bf16: plain" in caplog.text
 
@@ -367,10 +380,10 @@ def test_keep_list_validation():
         check_linear_keep([3])
     assert check_linear_keep(None) == ()
     with pytest.raises(ValueError, match="'nothing.here' names none of its candidate linears"):
-        select_linears(_Block(), "mxfp8", _DECLARED, keep=("nothing.here",))
+        select_linears(_Block(), _settings("mxfp8", keep=["nothing.here"]))
     # a declared-bf16 linear isn't a candidate, so keeping it again names nothing
     with pytest.raises(ValueError, match="'keep' names none"):
-        select_linears(_Block(), "bf16", _DECLARED, keep=("keep",))
+        select_linears(_Block(), _settings("bf16", keep=["keep"]))
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         Flux2KleinModel(skip_weight_loading=True, linear_keep_bf16="*")
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
@@ -386,7 +399,7 @@ def test_patterns_match_segment_by_segment_with_index_ranges():
 
 def test_an_undeclared_linear_is_refused():
     with pytest.raises(ValueError, match="neither a low-precision candidate nor kept"):
-        apply_linear_dtype(_Block(), "mxfp8", QuantizableLinears(candidates=("fused",), keep_bf16=("keep",)))
+        _apply(_Block(), "mxfp8", QuantizableLinears(("fused",), ("keep",), formats=frozenset({"mxfp8"})))
 
 
 @pytest.mark.usefixtures("block_gemm_gpu")
@@ -394,7 +407,7 @@ def test_a_candidate_kind_without_the_capability_is_refused_by_name():
     block = _Block()
     block.plain = _OwnForward(128, 256, dtype=torch.bfloat16)
     with pytest.raises(ValueError, match="'plain' can't run mxfp8: _OwnForward subclasses nn.Linear"):
-        apply_linear_dtype(block, "mxfp8", _DECLARED)
+        _apply(block, "mxfp8")
     assert isinstance(block.fused, FusedColumnLinear), "nothing is replaced before every candidate is checked"
 
 
@@ -440,8 +453,8 @@ def test_z_image_declaration_classifies_every_linear_and_its_widths_pass_the_gua
 
 
 def test_knobs_default_to_bf16_and_refuse_a_typo():
-    assert Flux2KleinModel(skip_weight_loading=True).linear_dtype == "bf16"
-    assert ZImageModel(skip_weight_loading=True).linear_dtype == "bf16"
+    assert Flux2KleinModel(skip_weight_loading=True).linear_settings.dtype == "bf16"
+    assert ZImageModel(skip_weight_loading=True).linear_settings.dtype == "bf16"
     with pytest.raises(ValueError, match="linear_dtype must be one of"):
         Flux2KleinModel(skip_weight_loading=True, linear_dtype="mxfp4")
 
@@ -579,7 +592,7 @@ def _tiny_klein(monkeypatch, available: bool, **kwargs):
             copies.append(x)
         return real_deepcopy(x, memo)
 
-    monkeypatch.setattr("mstar.model.flux2_klein.flux2_klein_model.copy.deepcopy", spy)
+    monkeypatch.setattr("mstar.model.components.quant_linear.copy.deepcopy", spy)
     return model._create_submodule("dit", torch.device("cpu")), copies
 
 
@@ -595,10 +608,9 @@ def test_the_twin_is_a_copy_taken_before_quantizing_and_only_when_something_was(
     for kwargs in ({"linear_dtype": "mxfp8"}, {"linear_dtype": "bf16", "linear_dtype_steps": 1}):
         sub, copies = _tiny_klein(monkeypatch, available=True, **kwargs)
         assert not copies and sub.bf16_transformer is None and sub.step_dtypes is None
-    # no GEMM on this GPU: every step is bf16, so no twin and no schedule
-    sub, copies = _tiny_klein(monkeypatch, available=False, linear_dtype="mxfp8", linear_dtype_steps=1)
-    assert not copies and sub.bf16_transformer is None and sub.step_dtypes is None
-    assert not sub.split_batches_by_capture_key("image_gen")
+    # no GEMM on this GPU: refused before any copy
+    with pytest.raises(ValueError, match="can't run on cpu"):
+        _tiny_klein(monkeypatch, available=False, linear_dtype="mxfp8", linear_dtype_steps=1)
     # the keep list covering every candidate quantizes nothing either
     keep = ["double_blocks.*.*.*", "double_blocks.*.*_ff.*", "single_blocks.*.*"]
     sub, copies = _tiny_klein(monkeypatch, available=True, linear_dtype="mxfp8", linear_dtype_steps=1,

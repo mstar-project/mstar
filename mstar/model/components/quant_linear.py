@@ -11,13 +11,14 @@ Three pieces, each declared once:
 - a model declares which of its linears may go low precision and which stay bf16 (``QuantizableLinears``), and a
   deployment can keep more of them bf16 (``linear_keep_bf16``).
 
-``apply_linear_dtype`` swaps the selected linears for ``QuantLinear``s once, at load, after any LoRA merge and
+``quantize_at_load`` swaps the selected linears for ``QuantLinear``s once, at load, after any LoRA merge and
 before compile. The output moves from the bf16 model's by the format's rounding, so it is a per-model quality call
 and off by default.
 """
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import importlib
 import logging
@@ -260,11 +261,13 @@ class QuantizableLinears:
     new layer can't change dtype silently; ``keep_bf16`` wins where both match.
 
     ``input_amax`` maps patterns to the largest input magnitude measured on those linears, for a format whose
-    activation scale has a range to place (NVFP4's). The first matching pattern counts."""
+    activation scale has a range to place (NVFP4's). The first matching pattern counts. ``formats`` are the formats
+    the model was measured in, the only ones a deployment may ask of it."""
 
     candidates: tuple[str, ...]
     keep_bf16: tuple[str, ...]
     input_amax: Mapping[str, float] = field(default_factory=dict)
+    formats: frozenset[str] = frozenset()
 
     def selected(self, name: str, keep: tuple[str, ...] = ()) -> bool:
         if any(matches(name, pattern) for pattern in (*self.keep_bf16, *keep)):
@@ -277,24 +280,45 @@ class QuantizableLinears:
         return next((amax for pattern, amax in self.input_amax.items() if matches(name, pattern)), None)
 
 
+class LinearSettings(NamedTuple):
+    """A model's three ``linear_*`` kwargs, checked in its constructor. ``what`` names the module in messages."""
+
+    declaration: QuantizableLinears
+    dtype: str
+    keep_bf16: tuple[str, ...]
+    steps: StepDtypes | None
+    what: str
+
+
+def check_linear_kwargs(
+    declaration: QuantizableLinears, linear_dtype: str, linear_keep_bf16: Sequence[str] | None,
+    linear_dtype_steps: int | Sequence[str] | None, what: str,
+) -> LinearSettings:
+    """The three ``linear_*`` kwargs as one `LinearSettings`. Raises ValueError for a format ``declaration`` doesn't
+    list."""
+    dtype = check_linear_dtype(linear_dtype)
+    if dtype != BF16 and dtype not in declaration.formats:
+        listed = ", ".join(sorted(declaration.formats)) or "none"
+        raise ValueError(f"{what}: linear_dtype {dtype} is not among the formats it was measured in ({listed})")
+    keep = check_linear_keep(linear_keep_bf16)
+    return LinearSettings(declaration, dtype, keep, check_linear_dtype_steps(linear_dtype_steps, dtype), what)
+
+
 class LinearSelection(NamedTuple):
-    """What ``select_linears`` picked: the format, and the names to quantize with each one's declared input amax;
-    empty when nothing will be."""
+    """What ``select_linears`` picked: the format, the names to quantize with each one's declared input amax, and the
+    device their weights are on; empty when nothing will be."""
 
     fmt: LinearFormat | None
     names: tuple[str, ...]
     input_amax: tuple[float | None, ...] = ()
+    device: torch.device | None = None
 
 
-def select_linears(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
-    what: str = "transformer",
-) -> LinearSelection:
-    """The linears of ``module`` (weights loaded) that ``linear_dtype`` would replace, checked: a keep pattern that
-    names none of the candidates, or a selected linear whose kind or widths the format can't take, raises before
-    anything is replaced. ``bf16``, or a GPU without the format's GEMM, selects nothing."""
-    check_linear_dtype(linear_dtype)
-    keep = check_linear_keep(keep)
+def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelection:
+    """The linears of ``module`` (weights loaded) that ``settings`` would replace, checked: a keep pattern that names
+    none of the candidates, a GPU without the format's GEMM, or a selected linear whose kind or widths the format
+    can't take, raises before anything is replaced. ``bf16`` selects nothing."""
+    linear_dtype, declaration, keep, what = settings.dtype, settings.declaration, settings.keep_bf16, settings.what
     linears: dict[str, nn.Module] = {}
     for name, child in module.named_modules():
         if quant_capability(child) is not None:
@@ -312,10 +336,10 @@ def select_linears(
     if not names:
         logger.info("%s: linear_dtype %s selects no linear; staying bf16", what, linear_dtype)
         return LinearSelection(fmt, ())
-    reason = fmt.unavailable_reason(linears[names[0]].weight.device)
+    device = linears[names[0]].weight.device
+    reason = fmt.unavailable_reason(device)
     if reason is not None:
-        logger.warning("%s: linear_dtype %s requested, but %s; its linears stay bf16", what, linear_dtype, reason)
-        return LinearSelection(fmt, ())
+        raise ValueError(f"{what}: linear_dtype {linear_dtype} can't run on {device}: {reason}")
     for name in names:
         capability = quant_capability(linears[name])
         if not capability.capable:
@@ -325,7 +349,7 @@ def select_linears(
             fmt.check(out_features, in_features, linears[name].weight.dtype)
         except ValueError as error:
             raise ValueError(f"{what}: {name!r}: {error}") from None
-    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names))
+    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names), device)
 
 
 def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]:
@@ -340,10 +364,21 @@ def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]
     return list(selection.names)
 
 
-def apply_linear_dtype(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
-    what: str = "transformer",
-) -> list[str]:
-    """``select_linears`` then ``quantize_linears``: serve ``module``'s declared linears in ``linear_dtype``.
-    Returns the names replaced, empty when nothing was."""
-    return quantize_linears(module, select_linears(module, linear_dtype, declaration, keep, what))
+class AppliedLinears(NamedTuple):
+    """What `quantize_at_load` replaced, and under a step schedule the schedule and the bf16 copy its bf16 steps run.
+    Both are None when nothing was replaced, since every step is then bf16."""
+
+    names: tuple[str, ...]
+    steps: StepDtypes | None
+    bf16_twin: nn.Module | None
+
+
+def quantize_at_load(module: nn.Module, settings: LinearSettings) -> AppliedLinears:
+    """Replace ``module``'s selected linears with ``QuantLinear``s, once its weights have loaded and any LoRA merged.
+    Under a step schedule, the bf16 steps get a copy of ``module`` taken before quantizing."""
+    selection = select_linears(module, settings)
+    if not selection.names:
+        return AppliedLinears((), None, None)
+    selection.fmt.prepare_device(selection.device)
+    twin = copy.deepcopy(module) if settings.steps is not None else None
+    return AppliedLinears(tuple(quantize_linears(module, selection)), settings.steps, twin)

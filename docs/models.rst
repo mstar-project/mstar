@@ -2610,9 +2610,9 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    is one op (``mstar::mxfp8_linear`` / ``mstar::nvfp4_linear``) that quantizes the activation
    with a Triton kernel and runs cuBLASLt's block-scaled GEMM. Modulation, timestep, patch and
    caption embedders and the final projection stay bf16. A GPU below compute capability 10.0
-   stays on bf16 with a warning, and a linear whose K isn't a whole number of scale tiles (MXFP8
+   is refused at load, and so is a linear whose K isn't a whole number of scale tiles (MXFP8
    128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (a
-   tensor-parallel linear) is refused at load.
+   tensor-parallel linear).
 
    NVFP4 quantizes an activation's 16-value blocks with e4m3 scales in units of a per-linear
    tensor scale ``s``, so a block clips above ``2688 * s``. Over the 100 protocol prompts,
@@ -2646,7 +2646,7 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    One leading bf16 step takes klein 4B MXFP8 from a median 22.3 dB to 27.0 dB, lowest 16.0 dB,
    at a 26.0 ms step (24.4 ms MXFP8, 31.4 ms bf16); at 8 concurrent requests it serves 17% more
    images per second than bf16, against MXFP8's 25%. Ignored when nothing is quantized (``bf16``,
-   or no block-scaled GEMM).
+   or a ``linear_keep_bf16`` that keeps every candidate).
 
 ``max_image_area``
    Pixels, default 2048². Bounds the output size a request may ask for; larger requests
