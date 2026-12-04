@@ -61,6 +61,12 @@ MAIN_ATTN = RaggedAttentionConfig(num_qo_heads=12, num_kv_heads=12, head_dim=128
 MAIN_CHUNK, MAIN_WINDOW, MAIN_TEXT = "chunk", "window", "text"
 
 
+@pytest.fixture(autouse=True)
+def _decode_in_bf16(monkeypatch):
+    """The caches as a cuDNN with fast bf16 conv3d (9.16 on) declares them, whatever cuDNN this process links."""
+    monkeypatch.setattr(submodules, "wan_vae_decode_dtype", lambda: torch.bfloat16)
+
+
 def _model(**kwargs) -> LingBotWorldModel:
     return LingBotWorldModel(skip_weight_loading=True, **kwargs)
 
@@ -605,6 +611,16 @@ def test_a_rollout_reserves_662208_bytes_a_latent_pixel():
     (caches,) = (spec for spec in serving_resources(_model(), {"resources": {}}) if spec.resource_key == VAE_CACHES)
     assert caches.config.bytes_at({"lat_h": 58, "lat_w": 104}) == 662208 * 58 * 104
     assert caches.config.budget == 662208 * 90 * 160, "the default budget should hold one rollout at 720x1280"
+
+
+def test_a_decode_in_fp32_declares_and_budgets_the_decoder_s_cache_in_fp32(monkeypatch):
+    """Before cuDNN 9.16 the decode runs fp32, as on `main`, and the decoder's cache it writes is declared and
+    budgeted in fp32: 302,656 more bytes a latent pixel."""
+    monkeypatch.setattr(submodules, "wan_vae_decode_dtype", lambda: torch.float32)
+    fields = vae_cache_entry(_tiny()).tensors
+    assert {field.dtype for name, field in fields.items() if name.startswith(f"{DECODER}_")} == {torch.float32}
+    (caches,) = (spec for spec in serving_resources(_model(), {"resources": {}}) if spec.resource_key == VAE_CACHES)
+    assert caches.config.bytes_at({"lat_h": 58, "lat_w": 104}) == (662208 + 302656) * 58 * 104
 
 
 def test_a_chunk_of_one_latent_is_refused_at_declaration():
