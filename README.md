@@ -1,5 +1,8 @@
 <p align="center">
-  <img src="https://raw.githubusercontent.com/mstar-project/mstar/main/assets/mstar-logo.svg" alt="M*" width="300">
+  <picture>
+    <source media="(prefers-color-scheme: dark)" srcset="https://raw.githubusercontent.com/mstar-project/mstar/main/assets/mstar-logo-dark.svg">
+    <img src="https://raw.githubusercontent.com/mstar-project/mstar/main/assets/mstar-logo.svg" alt="M-star" width="300">
+  </picture>
 </p>
 
 <h3 align="center">A universal serving system for composite, any-to-any multimodal models</h3>
@@ -12,28 +15,22 @@
   <a href="#quickstart"><b>Quickstart</b></a> &nbsp;·&nbsp;
   <a href="#supported-models"><b>Models</b></a> &nbsp;·&nbsp;
   <a href="#how-it-works"><b>How it works</b></a> &nbsp;·&nbsp;
-  <a href="https://m-star.org/mstar/"><b>Docs</b></a> &nbsp;·&nbsp;
+  <a href="https://docs.m-star.org"><b>Docs</b></a> &nbsp;·&nbsp;
+  <a href="https://discord.gg/9J2NgcHGPq"><b>Discord</b></a> &nbsp;·&nbsp;
   <a href="https://m-star.org/"><b>Blog</b></a> &nbsp;·&nbsp;
   <a href="https://arxiv.org/abs/2606.12688"><b>Paper</b></a>
 </p>
 
 <p align="center">
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-7b61ff.svg" alt="License: Apache 2.0"></a>
-  <img src="https://img.shields.io/badge/python-3.12-22d3ee.svg" alt="Python 3.12">
-  <img src="https://img.shields.io/badge/modalities-text_image_audio_video_action-6a8cff.svg" alt="Modalities">
-  <a href="https://m-star.org/mstar/"><img src="https://img.shields.io/badge/docs-online-3b82f6.svg" alt="Docs"></a>
+  <a href="LICENSE"><img src="https://img.shields.io/badge/License-Apache_2.0-12284c.svg" alt="License: Apache 2.0"></a>
+  <img src="https://img.shields.io/badge/python-3.12-12284c.svg" alt="Python 3.12">
+  <img src="https://img.shields.io/badge/modalities-text_image_audio_video_action-12284c.svg" alt="Modalities">
+  <a href="https://docs.m-star.org"><img src="https://img.shields.io/badge/docs-online-12284c.svg" alt="Docs"></a>
+  <a href="https://discord.gg/9J2NgcHGPq"><img src="https://img.shields.io/badge/Discord-join-5865f2.svg?logo=discord&logoColor=white" alt="Discord"></a>
   <a href="https://arxiv.org/abs/2606.12688"><img src="https://img.shields.io/badge/paper-arXiv-b31b1b.svg" alt="Paper (arXiv)"></a>
 </p>
 
 ---
-
-<p align="center">
-  <img src="https://raw.githubusercontent.com/mstar-project/mstar/main/assets/mstar_headline.png" alt="M* performance across models and modalities — M* matches or beats state-of-the-art inference systems" width="100%">
-</p>
-
-<p align="center">
-  <em>One runtime that matches or beats state-of-the-art inference systems. Full methodology and current numbers in the <a href="https://m-star.org/">blog post</a> and <a href="https://arxiv.org/abs/2606.12688">paper</a>.</em>
-</p>
 
 ## What is M*?
 
@@ -154,7 +151,7 @@ _Note_: The **first request(s) on a fresh environment can be slow** — often te
 
 Every model is reachable through the SDK and the native `/generate` endpoint; the OpenAI-compatible
 routes cover the chat, speech, transcription, image, and video models. Registry keys, configs and
-per-model notes are in [docs/models.rst](https://m-star.org/mstar/models.html).
+per-model notes are in the [model catalog](https://docs.m-star.org/models).
 
 ## How it works
 
@@ -183,8 +180,8 @@ From a checkout, build it with [maturin](https://www.maturin.rs): `uv pip instal
 `cargo build --release --manifest-path rust/server/Cargo.toml`.
 The Linux wheels of `mstar-ai` on PyPI carry both, the extension with libzmq 4.3.4 statically linked under
 LGPL-3.0-or-later and its static-linking exception ([PACKAGING.md](https://github.com/mstar-project/mstar/blob/main/PACKAGING.md) has where its source is).
-See the [installation docs](https://m-star.org/mstar/installation.html) and
-[environment variables](https://m-star.org/mstar/environment_variables.html).
+See the [installation docs](https://docs.m-star.org/installation) and
+[environment variables](https://docs.m-star.org/environment_variables).
 
 ## Performance
 
@@ -202,8 +199,10 @@ that go stale, we keep the current results and full methodology in the
 
 Issues and pull requests are welcome. Found a bug, or want a model or feature supported?
 **[Open an issue](https://github.com/mstar-project/mstar/issues).** To add a model yourself,
-follow the [Adding a New Model](https://m-star.org/mstar/adding_models.html) guide.
+follow the [Adding a New Model](https://docs.m-star.org/adding_models) guide.
 PRs to `main` go through review and CI (`ruff`).
+
+Questions, ideas or something you built? Come say hi on [Discord](https://discord.gg/9J2NgcHGPq).
 
 ## Citation
 
