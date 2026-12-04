@@ -113,7 +113,7 @@ prefill_token_buckets:
 
 | Key | Default | Meaning |
 |---|---|---|
-| `preprocess_workers` | from the CPU count, at most 8 | Requests the data worker prepares at once. It applies to models that can prepare requests in parallel (Qwen3-Omni, Cosmos3, Pi0.5, V-JEPA2, Parakeet and Omnilingual ASR), except models that take live input. `1` prepares inline. Must be a positive integer. |
+| `preprocess_workers` | from the CPU count, at most 8 | Requests the data worker prepares at once. It applies to models that can prepare requests in parallel (Qwen3-Omni, Cosmos3, Pi0.5, V-JEPA2, Parakeet, Nemotron ASR and Omnilingual ASR), except models that take live input. `1` prepares inline. Must be a positive integer. |
 | `preprocess_torch_threads` | the model's, else a quarter of the unpinned CPUs, at most 4 | Torch intra-op threads of the API server process, which preprocesses media. `null` keeps torch's default. |
 | `max_call_input_mb` | `512` | For a model with live client input: MiB of files, append text and appended audio one call may send over its life. |
 | `client_streams` | the model's | Per client stream, by edge name such as `audio_in`: `max_items`, to set or lower the limit the model declares. |

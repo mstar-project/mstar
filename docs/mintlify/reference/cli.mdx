@@ -95,4 +95,4 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
-Dynamo registers the routes declared by the model’s OpenAI adapter, or the tensor interface for `pi05` and `vjepa2_ac`. If neither is available, as with `command_a_plus`, the worker exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
+Dynamo registers chat, speech, image, video and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as an ASR model or `command_a_plus`, exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)

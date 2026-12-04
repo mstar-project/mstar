@@ -11,7 +11,7 @@ import { BarsFigure } from "/snippets/fig-bars.jsx";
 
 A multimodal model is several networks, and each task uses them differently. An image question to BAGEL runs its vision encoder, then decodes text with its language model. Image generation loops the same language model over 49 denoising steps by default and ends at a VAE decoder. LLM servers are built for one network in one loop.
 
-M\* serves a model as a graph of its networks, called nodes. Each node gets its own GPUs, batching and caches, and a request runs only the nodes its task needs. In the [M\* paper](https://arxiv.org/abs/2606.12688), M\* was as fast as or faster than vLLM-Omni, SGLang-Omni, VoxServe and the V-JEPA 2 reference code on every multimodal workload it measured. [Limits](#not-for) covers text-only LLMs.
+M\* serves a model as a graph of its networks, called nodes. Each node gets its own GPUs, batching and caches, and a request runs only the nodes its task needs. In the [M\* paper](https://arxiv.org/abs/2606.12688), M\* was as fast as or faster than vLLM-Omni, SGLang-Omni, VoxServe and the V-JEPA 2 reference code on every multimodal workload it measured. [Limits](#not-for) covers text-only workloads.
 
 ## One deployment serves every task {#graph}
 
@@ -109,4 +109,4 @@ The [M\* paper](https://arxiv.org/abs/2606.12688) has the full setups for these 
 
 ## Limits {#not-for}
 
-On Qwen3.5, the text-only LLM measured against vLLM and SGLang, M\* is faster on chat traffic and level or behind on long random prompts. vLLM and SGLang support more models and more of the OpenAI API, including tool calling. M\* runs on Linux with a GPU. AMD support is in progress, and Intel GPUs run BAGEL only. See [hardware](/hardware).
+On Qwen3.5 with text prompts, measured against vLLM and SGLang, M\* is faster on chat traffic and level or behind on long random prompts. vLLM and SGLang support more models and more of the OpenAI API, including tool calling. M\* runs on Linux with a GPU. AMD support is in progress, and Intel GPUs run BAGEL only. See [hardware](/hardware).

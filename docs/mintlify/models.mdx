@@ -24,7 +24,7 @@ The GPU count is how many GPUs the default config uses, which is where it puts t
 
 Status gives the model's maturity label, Beta or Experimental, and the GPU and month of the last run of its recipe. A blank cell means neither is recorded.
 
-Every model takes native `/generate` requests. The OpenAI column lists the OpenAI-style routes it also serves: `chat` is `/v1/chat/completions`, `speech` is `/v1/audio/speech` and `transcriptions` is `/v1/audio/transcriptions`. [Clients](/clients) has the image, video and realtime requests.
+Every model takes native `/generate` requests. The OpenAI column lists the OpenAI-style routes it also serves: `chat` is `/v1/chat/completions`, `speech` is `/v1/audio/speech` and `transcriptions` is `/v1/audio/transcriptions`. The [routes reference](/reference/http-api) covers the image, video, voice and realtime routes, and [Clients](/clients) has example requests.
 
 <a id="qwen3-5-qwen3-8-qwen3-5-qwen3-8-27b"></a>
 <a id="muse-glimmer-muse-glimmer"></a>
@@ -151,13 +151,11 @@ Every model takes native `/generate` requests. The OpenAI column lists the OpenA
 | --- | --- | ---: | --- | --- | --- | --- | --- |
 | `pi05` | `pi05.yaml` | 1 | `pi05` | none |  | Gemma | [text, image, robot state → action](/models/pi05#run-pi05) |
 | `cosmos3_droid` | `cosmos3_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-droid) |
-| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | chat¹, images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
-
-¹ Edge DROID registers the Edge chat route, but its checkpoint has no chat reasoner. Use the [Edge checkpoint](/models/cosmos3#chat) for visual chat.
+| `cosmos3_edge_droid` | `cosmos3_edge_droid.yaml` | 1 | `cosmos3` | images, videos |  | OpenMDW-1.1 | [text, image → action, video](/models/cosmos3#run-cosmos3-edge-droid) |
 
 ## Native-only models {#no-openai-adapter}
 
-Use the native client for Command A+, MiniCPM-o, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
+Use the native client for Command A+, MiniCPM-o, π0.5, Waypoint, LingBot-World, V-JEPA 2 and V-JEPA 2-AC. The pi0.5 DROID layout also speaks the [openpi policy protocol](/reference/websocket#openpi-websocket). Nemotron VoiceChat supports [OpenAI Realtime](/clients#realtime-conversation).
 
 ## Size a deployment {#gpu-memory}
 

@@ -37,13 +37,13 @@ Serving needs a GPU. The CPU tests run without one.
 
 A few fast paths only exist on newer GPUs. The MXFP8 and NVFP4 layers for FLUX.2 klein and Z-Image need compute capability 10.0 (Blackwell) or later, and some kernels, like the fused Qwen3-TTS depth kernel and GLM's block-scale GEMM, are written for Hopper. The [kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables) have per-GPU measurements.
 
-On Blackwell `sm_100` or `sm_103`, M\* first tries the ptxas bundled with PyTorch. If a launch still warns about Triton's assembler, point `TRITON_PTXAS_BLACKWELL_PATH` at ptxas 13.1.115 or newer.
+On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, M\* points Triton at PyTorch's. If a launch still warns about Triton's assembler, point `TRITON_PTXAS_BLACKWELL_PATH` at ptxas 13.1.115 or newer.
 
 ## AMD Instinct {#amd}
 
 AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
 
-NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as `qwen3tts_split.yaml`, stops at startup there. Remove `mps: true` or give each worker its own GPU.
+NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as the default `minicpm_o` config, stops at startup there. Remove `mps: true` or give each worker its own GPU.
 
 ## Intel XPU {#intel-xpu}
 

@@ -9,7 +9,7 @@ M\* is a serving system for multimodal models: speech, image and video generatio
 See the [supported models](/models) and their recipes, which show how to start each one and send it a request.
 
 <CardGroup cols={2}>
-  <Card title="Run your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and send it a request.</Card>
+  <Card title="Serve your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and send it a request.</Card>
   <Card title="Find a model" icon="table" href="/models">What each model takes in and returns, and how many GPUs its default config uses.</Card>
   <Card title="Connect an application" icon="plug" href="/clients">Send requests and stream outputs from Python, curl or an OpenAI client.</Card>
   <Card title="Port a model" icon="code" href="/adding_models">Add a new model to M\* and check its outputs against the reference.</Card>
@@ -32,7 +32,7 @@ The same server also [generates images](https://github.com/mstar-project/mstar/b
 
 M\* is built for models made of several networks, such as an encoder, a language model and an audio or image decoder. Each network runs as its own node with its own GPUs and batch, and nodes stream outputs to each other, so a speech model returns audio while it is still generating text.
 
-M\* also serves text-only LLMs such as Qwen3.5. On Qwen3.5 it is faster than vLLM and SGLang on chat traffic, and level or behind on long random prompts. vLLM and SGLang support more models and more of the OpenAI API, including tool calling. [Why M\*](/why-mstar) describes the design and the measured results.
+M\* also serves LLMs such as Qwen3.5. With text prompts on Qwen3.5, it is faster than vLLM and SGLang on chat traffic, and level or behind on long random prompts. vLLM and SGLang support more models and more of the OpenAI API, including tool calling. [Why M\*](/why-mstar) describes the design and the measured results.
 
 To change where a deployment runs, see [Configure a deployment](/serving). For slow startup, see [Server startup](/cold-start), and for metrics, [Monitor a deployment](/metrics). If something in these docs is wrong or doesn't work on your setup, tell us on [Discord](https://discord.gg/9J2NgcHGPq) or open an [issue](https://github.com/mstar-project/mstar/issues).
 

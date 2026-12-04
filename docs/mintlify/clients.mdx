@@ -70,7 +70,7 @@ print(reply.choices[0].message.content)
 - Tool calling is refused: a non-empty `tools` (or `functions`) unless `tool_choice` (or `function_call`) is `"none"`, a `tool_choice` of `"required"`, or a named function. An empty `tools` and `tool_choice: "auto"` are accepted.
 - `parallel_tool_calls`, `user`, `store`, `metadata` and `service_tier` are accepted and change nothing.
 - `stream_options: {"include_usage": true}` ends a stream with one chunk whose `choices` is empty and which carries `usage`.
-- On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge` and `cosmos3_edge_droid`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
+- On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
 - `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed. A stream sends `pcm16`.
 
 </Accordion>

@@ -3,7 +3,7 @@ title: "Environment variables"
 description: "Defaults and effects of server, transport, model and worker settings."
 ---
 
-Set deployment-wide variables before starting the server. Most placement, batching and capacity settings belong in the [deployment YAML](/reference/config). For a configuration knob with an environment override, an explicitly set variable takes precedence.
+Set deployment-wide variables before starting the server. Most placement, batching and capacity settings belong in the [deployment YAML](/reference/config). For a configuration knob with an environment override, a nonempty variable takes precedence.
 
 ## HTTP, authentication and tokenization {#serving-api-server}
 
@@ -121,7 +121,7 @@ Per-model knobs, read when the model or its submodule is built.
 | `MSTAR_RECOMPILE_LIMIT` | `84` | Dynamo's recompile limit, clamped to \[8, 256\]. Raise it if the logs show `hit config.recompile_limit`. |
 | `MSTAR_KERNEL_TABLES` | unset | Search directories for kernel tuning tables, separated by the platform path separator. Use the same tables on all ranks. |
 | `MSTAR_COMPILE_DETERMINISTIC` | config's `knobs: compile_deterministic`, else `0` | Enable deterministic Inductor mode for Qwen3.5 decode captures. Its prefill, mixed and vision captures already use this mode. |
-| `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 miscompiles some integer floor divisions on sm_103, and Triton 3.7.1 bundles 13.1.80. If you leave it unset and only torch's ptxas is new enough, the conductor sets it to `torch/bin/ptxas` for its workers. The conductor also adds `-ptxas-blackwell-<version>` to `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse kernels from another ptxas. |
+| `TRITON_PTXAS_BLACKWELL_PATH` | torch's ptxas, when needed | Triton's variable: the ptxas it runs for sm_100 and newer. ptxas before 13.1.115 miscompiles some integer floor divisions on sm_100 and sm_103, and Triton 3.7.1 bundles 13.1.80. If you leave it unset and only torch's ptxas is new enough, the conductor sets it to `torch/bin/ptxas` for its workers. The conductor also adds `-ptxas-blackwell-<version>` to `TORCH_COMPILE_CACHE_KEY_TAG`, so the compile cache does not reuse kernels from another ptxas. |
 | `TORCHINDUCTOR_CACHE_DIR` | `$XDG_CACHE_HOME/mstar/torchinductor` (`~/.cache/mstar/torchinductor`) | Persistent compiled-graph and autotuning cache. Set a writable path before launch. [Compile cache](/cold-start#compile-cache) |
 | `TRITON_CACHE_DIR` | `$TORCHINDUCTOR_CACHE_DIR/triton` | Persistent Triton kernel cache. An explicit value overrides the default derived from the Inductor cache. |
 

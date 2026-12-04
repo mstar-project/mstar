@@ -36,7 +36,7 @@ python -c 'import mstar_rust; print(mstar_rust.__version__)'
 python -c 'from mstar.api_server.rust_frontend import find_server_binary; print(find_server_binary())'
 ```
 
-The first command prints the version of the Rust extension. The second prints the path of the HTTP server that M\* starts, which for a wheel is inside your environment. If both work, [start a server and send a request](/quickstart).
+The first command checks that the Rust extension imports and prints its crate version, which differs from the package version. The second prints the path of the HTTP server that M\* starts, which for a wheel is inside your environment. If both work, [start a server and send a request](/quickstart).
 
 <a id="optional-dependencies"></a>
 <a id="gpu-libraries"></a>
@@ -99,7 +99,7 @@ This installs M\* in editable mode and builds its two Rust components: the Pytho
 
 ### Rebuild after pulling {#rust}
 
-Rebuild both Rust components whenever their sources change, such as after you pull main. Otherwise the server stops at startup with a source-hash mismatch that names the stale component.
+Rebuild both Rust components whenever their sources change, such as after you pull main. Otherwise the server stops at startup with a source-hash mismatch that names the stale component. A binary you name with `MSTAR_SERVER_BIN` or `--rust-frontend-bin` starts anyway, with a warning.
 
 <Accordion title="Custom build directories, a second mstar-rust, and the Rust tests">
 If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the server binary in its `release` directory. You can also pass the path with `--rust-frontend-bin` on the [launcher CLI](/reference/cli). To see the hash of the server you built, run `rust/server/target/release/mstar-server --source-hash` from the repository root.
