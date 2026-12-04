@@ -41,6 +41,8 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
   ]}
 />
 
+<AccordionGroup>
+<Accordion title="Graph for Edge">
 <ModelGraphFigure
   caption="Edge"
   nodes={[
@@ -64,7 +66,8 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
     { from: "dit", to: "vae_decoder_ar", kind: "stream" },
   ]}
 />
-
+</Accordion>
+<Accordion title="Graph for DROID policies and four-step image-to-video">
 <ModelGraphFigure
   caption="DROID policies and four-step image-to-video"
   nodes={[
@@ -81,6 +84,8 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
     { from: "dit", to: "vae_decoder" },
   ]}
 />
+</Accordion>
+</AccordionGroup>
 
 ## Deploy {#serve}
 

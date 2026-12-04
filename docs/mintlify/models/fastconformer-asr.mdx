@@ -22,6 +22,8 @@ Choose `parakeet` to transcribe 25 European languages without naming the languag
   edges={[{ from: "audio_encoder", to: "transducer" }]}
 />
 
+<AccordionGroup>
+<Accordion title="Graph for Canary">
 <ModelGraphFigure
   caption="Canary"
   nodes={[
@@ -31,7 +33,8 @@ Choose `parakeet` to transcribe 25 European languages without naming the languag
   ]}
   edges={[{ from: "audio_encoder", to: "decoder" }]}
 />
-
+</Accordion>
+<Accordion title="Graph for Canary-Qwen">
 <ModelGraphFigure
   caption="Canary-Qwen"
   nodes={[
@@ -41,6 +44,8 @@ Choose `parakeet` to transcribe 25 European languages without naming the languag
   ]}
   edges={[{ from: "audio_encoder", to: "llm" }]}
 />
+</Accordion>
+</AccordionGroup>
 
 ## Deploy {#serve}
 
