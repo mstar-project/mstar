@@ -40,9 +40,19 @@ A run is one suite at one or more load points. For each point the runner sends `
 
 ## Results and reports {#results-and-reports}
 
-Each results file (`schema: "mstar-eval/1"`) has `config` (everything that decides the numbers: data slice, load, repeats, request fields, judges), `meta` (git commit and dirty flag, GPUs, driver, Python, torch and CUDA versions, the `MSTAR_*` environment, the server's `/v1/models` identity and launch settings, the CLI command), `repeats` (per-repeat metrics and per-request rows) and `summary` (mean, std, min, max and n per metric).
+Each results file holds everything needed to compare it with another run.
 
-The serializer redacts values under secret-looking keys and non-loopback hosts under host-like keys and scrubs home-directory names, remote URLs and non-loopback IP addresses from strings. It records a fingerprint for `--serve-cmd`, and flag names and a fingerprint for `--serve-arg`. Inspect transcripts before sharing results. Names, private text and credentials in free text can survive scrubbing.
+<Accordion title="What a results file holds">
+Each results file (`schema: "mstar-eval/1"`) has `config` (everything that decides the numbers: data slice, load, repeats, request fields, judges), `meta` (git commit and dirty flag, GPUs, driver, Python, torch and CUDA versions, the `MSTAR_*` environment, the server's `/v1/models` identity and launch settings, the CLI command), `repeats` (per-repeat metrics and per-request rows) and `summary` (mean, std, min, max and n per metric).
+</Accordion>
+
+<Warning>
+Read the transcripts in a results file before you share it. The runner removes what looks like a secret, a host, a home directory, a remote URL or an IP address, but names, private text and credentials written in free text can survive.
+</Warning>
+
+<Accordion title="What the runner removes before writing">
+The runner redacts values under keys that look like secrets, and hosts that aren't loopback under keys that look like hosts. It scrubs home-directory names, remote URLs and non-loopback IP addresses from strings. For `--serve-cmd` it records a fingerprint, and for `--serve-arg` the flag names and a fingerprint.
+</Accordion>
 
 A failed request keeps only an error category (`HTTP 503` or an exception type). The message goes to `<out>/errors-<suite>-<label>-<load>.log` next to the server log.
 
@@ -57,27 +67,36 @@ python -m benchmark.eval rescore results/tts --data eval-data/fleurs_en/manifest
 
 ## Suites {#suites}
 
-### `tts` {#tts}
+A suite is one kind of request and the scores that go with it.
 
+<AccordionGroup>
+<a id="tts"></a>
+<Accordion title="tts: streaming speech">
 Streaming `/v1/audio/speech`. Per request: time to first audio (first PCM byte after the WAV header), end-to-end latency, audio seconds, RTF, and the playback stalls a real-time player fed by the stream would hit (`--stall-prebuffer-ms`, `--stall-min-ms`). Per repeat, optionally: round-trip WER (`--asr-judge`, Whisper large-v3 by default, and CER for zh, ja, ko and th), speaker similarity to each item's reference clip (`--clone` sends it as `ref_audio`, scored by `--sim-judge`) and UTMOS (`--mos`).
 
 `--engine vllm-omni` and `--engine sglang-omni` read those servers' raw PCM streams. `--engine nanovllm-voxcpm` posts to Nano-vLLM-VoxCPM's `/generate` in the mode M\*'s VoxCPM2 runs for the same item. Send `--extra cfg_value=2.0` to match M\*'s VoxCPM2 default.
+</Accordion>
 
-### `asr` {#asr}
-
+<a id="asr"></a>
+<Accordion title="asr: transcription">
 `/v1/audio/transcriptions`. Corpus WER (CER for character languages) against the manifest, latency percentiles, RTFx (audio seconds per wall second), and with `--stream` the time to the first transcript delta. A failed request scores as an empty transcript, so errors never lower the WER.
+</Accordion>
 
-### `duplex` {#duplex}
-
+<a id="duplex"></a>
+<Accordion title="duplex: full-duplex turn-taking">
 Streamed `/generate` for frame-synchronous speech-to-speech models (`nemotron_duplex`). The output is time-aligned with the input, so latencies are measured in interaction time from a replay: response latency after the user stops, whether the agent took the turn, and on barge-in clips the stop latency and whether it yielded, plus wall time per frame and whether each session kept up with real time. `data duplex-synth` builds turn-taking and barge-in clips from a 16 kHz ASR manifest.
+</Accordion>
 
-### `e2e` {#e2e}
-
+<a id="e2e"></a>
+<Accordion title="e2e: the requests the compare tool sends">
 The request kinds `compare` needs beyond speech (`--kind`): greedy chat with text, image, audio or video in and optionally speech out, seeded image and video generation, voice-clone uploads, VLA actions and streamed world-model frames. It reports latency percentiles, time to first output and requests per second, and saves the kept repeat's outputs for `compare` to diff. It builds its own prompts, so `--data` is optional, and `--media` points at the `media/` directory `data e2e` builds.
+</Accordion>
 
-### `fdb` {#fdb}
-
+<a id="fdb"></a>
+<Accordion title="fdb: Full-Duplex-Bench v1.5">
 [Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is for non-commercial use only. See [Evaluate a full-duplex model](/evaluation/full-duplex).
+</Accordion>
+</AccordionGroup>
 
 <a id="judges-and-agreement"></a>
 
