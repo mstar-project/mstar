@@ -893,10 +893,8 @@ class AcceleratorGraphRunner:
             # of their kernels; `prepare_for_capture` keeps those whose step drives them.
             # A twin shares its bucket's compiled forward, static buffers and padding rows.
             config_type = config.get_config_type()
-            # a verifying node's mixed capture twins as a batched one (`MixedVerifyGraphConfig`)
-            verify_twins = getattr(config, "verify_lean_twins", False)
             leans = (frozenset(), *lean_subsets(
-                [key for key in lean_keys if verify_twins or self._resources[key].lean_captures(config_type)]
+                [key for key in lean_keys if self._resources[key].lean_captures(config_type)]
             ))
             for bs in self._batch_sizes(config):
                 for num_tokens in config.get_total_tokens(bs):
@@ -1581,11 +1579,6 @@ class AcceleratorGraphRunner:
         Captures are agreed across the ranks of an instance
         (`_buckets_captured_everywhere`), so every rank answers alike."""
         return [key for key, bucket in self._buckets.items() if key.graph_walk == graph_walk and bucket.slots]
-
-    def token_capacity(self, key: BucketKey) -> int:
-        """The most input tokens a step replaying ``key`` may carry: `select_bucket` scales a
-        step's tokens by its config's multiplier."""
-        return key.num_tokens // self._buckets[key].config.total_tokens_multiplier
 
     def max_captured_bs(self, graph_walk: str) -> int:
         """The widest of `captured_buckets`, 0 when none was captured."""

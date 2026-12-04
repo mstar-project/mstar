@@ -96,7 +96,6 @@ SNAPSHOT = {
         ["hidden_size", "KEYWORD_ONLY", None],
         ["dtype", "KEYWORD_ONLY", None],
         ["mode", "KEYWORD_ONLY", "'auto'"],
-        ["mixed_walk", "KEYWORD_ONLY", 'None'],
         ["input_kinds", "KEYWORD_ONLY", "frozenset({'text'})"],
     ],
     "Entry": [

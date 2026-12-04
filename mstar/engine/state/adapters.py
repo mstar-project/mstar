@@ -193,7 +193,7 @@ def verify_node(draft: Draft, declarations: Sequence[Any], decl: Any, **node_fie
     return VerifyNode(
         next(iter(draft.nodes)), draft.walk, draft_config(draft), decl.needs, input_kinds=draft.input_kinds,
         target=target, checkpoint=draft.checkpoint, prefill_steps=decl.prefill_steps(),
-        verify_steps=decl.verify_steps(), mixed_walk=draft.mixed_walk, **node_fields,
+        verify_steps=decl.verify_steps(), **node_fields,
     )
 
 

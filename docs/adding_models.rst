@@ -2129,8 +2129,8 @@ What the model writes, and nothing more:
   refused for now.
 - A model on the state contract writes neither of the two above. ``declare_state`` lists a
   ``Draft`` beside the node's arrays and sampler, all plain values: the node, the paged KV
-  array the drafter's layers join, the sampler that verifies, the verify walk (and a mixed
-  walk, when the node runs one), the drafter by its draft-block ``method``, ``model`` and
+  array the drafter's layers join, the sampler that verifies, the verify walk, the drafter
+  by its draft-block ``method``, ``model`` and
   resolved ``checkpoint`` directory, ``num_draft_tokens`` and ``mode``, and the target's
   ``num_layers``, ``hidden_size`` and weight ``dtype`` (HF's name). The adapter checks the
   settings as a draft block (``draft_config``), takes the drafter's declaration from
@@ -2181,15 +2181,6 @@ What the model writes, and nothing more:
 - A node that prefills prompts in chunks needs a drafter that declares its rule at a chunk
   boundary (``DrafterNeeds.chunk_boundary``): ``NONE`` when its state at a row depends on that
   row alone (DSpark).
-- A node may run its prompts inside its verify steps (mixed prompt-plus-verify steps): the model
-  names the combined walk (``VerifyNode.mixed_walk``), and the drafter's passes run over such a
-  step's tokens (``DrafterNeeds.mixed``). The verify rows lead, ``k + 1`` tokens each, then the
-  prompt rows (``MixedRows``), and the step's plans cover every token, so a drafter's pass does
-  too: a prompt row's drafts go unread, and what the drafter writes there before the target is
-  rewritten after it (``draft_mixed_step``). A prompt row tests no draft and samples its first
-  token from its last position's logits, leaving with accepted 0; the verify rows alone enter the
-  ledger. Such a node verifies in either mode: an asynchronous mixed step's verify rows run on
-  the resident tables (``ResidentPlanner.mixed_walks``), and its prompt rows on the host plan.
 
 **Drafter resources.** A drafter is declared from config alone (``DrafterDecl``): its
 ``needs`` and ``node_resources(nodes)``, the resources it adds to the node (DSpark's attention

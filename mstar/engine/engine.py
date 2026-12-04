@@ -60,7 +60,7 @@ from mstar.engine.resources.base import (
     head_shards,
 )
 from mstar.engine.resources.context_parallel import position_pools
-from mstar.engine.resources.draft.startup import model_combined_walks, model_kv_labels, node_chunks_prompts
+from mstar.engine.resources.draft.startup import model_combined_walks, node_chunks_prompts
 from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
 from mstar.engine.resources.kv.keys import fingerprint
@@ -798,9 +798,6 @@ class Engine:
         self._graph_runtime = graph_runtime
         # chunked prefill: per-walk policies and budgets, and rows mid-prefill
         self._chunking = ChunkingManagement(self._submodules)
-        # an asynchronous verifying node -> the widest mixed bucket capture kept that holds its
-        # worst mixed step (`_fit_mixed_steps_to_captures`); empty on every other node
-        self._mixed_envelope: dict[str, BucketKey] = {}
 
         # The moves on the nodes this rank leads since the last ``take_resident_delta``,
         # or None when it leads none. One for the lockstep instance, which a worker's
@@ -1039,7 +1036,6 @@ class Engine:
                 decl, specs_by_key, (async_scheduling or {}).get(decl.node, (True, "")),
                 chunks=node_chunks_prompts(model, decl.node),
                 combined=model_combined_walks(model) if model is not None else {},
-                kv_labels=model_kv_labels(model),
             )
             for decl in _verify_nodes(model) if decl.node in self._submodules
         }
@@ -1115,7 +1111,6 @@ class Engine:
     def _set_up_draft(
         self, decl: "VerifyNode", specs_by_key: Mapping[str, NodeResourceSpec], async_scheduling: tuple[bool, str],
         chunks: bool = False, combined: Mapping[tuple[str, str], str] | None = None,
-        kv_labels: Mapping[str, Collection[str]] | None = None,
     ) -> "NodeDraft":
         """Check a verifying node again against what was built, pick its mode,
         and bind what its verify steps read: the sampler's ``k``, the ledger, and
@@ -1136,7 +1131,7 @@ class Engine:
         # the submodule's own, which is what runs
         decl = decl._replace(device_loopback=getattr(submodule, "device_loopback", None))
         # from config and the built submodule: the same on every rank, so a raise here is every rank's
-        problems = node_problems(decl, stop, specs_by_key, chunks, combined, kv_labels=kv_labels)
+        problems = node_problems(decl, stop, specs_by_key, chunks, combined)
         if problems:
             raise RuntimeError("speculative decoding: " + "; ".join(problems))
         mode, reason = self._agreed_mode(decl, mgmt, specs_by_key, async_scheduling)
@@ -1156,13 +1151,8 @@ class Engine:
         # every step the engine declares for the node, capture's and each replay's, carries its drafter's share
         submodule.bind_draft(DrafterShare(
             decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
-            decl.prefill_steps, decl.verify_steps, decl.mixed_walk,
+            decl.prefill_steps, decl.verify_steps,
         ))
-        if decl.mixed_walk is not None:
-            # a mixed step's verify rows lead, its prompt rows after them (`MixedRows`)
-            key = (decl.node, decl.mixed_walk)
-            if self._split_prompt_walks.setdefault(key, frozenset(stop.prefill_walks)) != stop.prefill_walks:
-                raise ValueError(f"{decl.node}: a split of {decl.mixed_walk!r} orders other prompt walks last")
         return draft
 
     def _refuse_uncaptured_verify(self, ag_runners: Mapping[str, AcceleratorGraphRunner]) -> None:
@@ -1210,83 +1200,6 @@ class Engine:
                     "asynchronous verify step can't prove exact. Declare the walk's attention with "
                     "AttentionStep(verify=True), or set model_kwargs.draft.mode: synchronous"
                 )
-
-    def _fit_mixed_steps_to_captures(self, ag_runners: Mapping[str, AcceleratorGraphRunner]) -> None:
-        """An asynchronous verifying node runs a mixed prompt-plus-verify step only on a capture,
-        whose verify rows read the resident tables; one that finds none raises and fails its rows.
-        Capture may leave the widest mixed buckets out, so cap the mixed walk's rows and token
-        budget at the widest kept bucket that holds the worst step the scheduler builds under those
-        caps: its verify rows of a block each, and a prompt row at the budget's `min_chunk_tokens`
-        floor. The captured buckets are agreed across the instance, so every rank fits alike. A
-        bucket's `cg_key_info` doesn't enter the fit: the envelope is read off (bs, tokens) alone.
-
-        Refused: a mixed walk with no token budget, or with a prompt walk whose chunking a serving
-        override turned off (either way a prompt would run whole, past any capture), and one where no
-        kept bucket holds that worst step."""
-        for node_name, draft in self._drafts.items():
-            mixed = draft.mixed_walk
-            if not draft.asynchronous or mixed is None:
-                continue
-            budget = self._chunking.max_batch_tokens(node_name, mixed)
-            if budget is None or self._chunking.max_step_tokens(node_name, mixed, 1) is None:
-                raise RuntimeError(
-                    f"speculative decoding on {node_name}: an asynchronous mixed step ({mixed!r}) runs only on "
-                    "a capture, and with no token budget on that walk, or its prompts' chunking turned off, a "
-                    "prompt runs whole past every capture; give the walk a max_batch_tokens, or set "
-                    "model_kwargs.draft.mode: synchronous"
-                )
-            runner = ag_runners.get(node_name)
-            block, align = draft.decl.config.block, self.chunk_alignment(node_name)
-            fits, room = [], 0
-            for key in runner.captured_buckets(mixed) if runner is not None else ():
-                if key.lean:
-                    continue
-                tokens = runner.token_capacity(key)
-                room = max(room, tokens - (key.bs - 1) * block)
-                if self._holds_mixed_step(key.bs, tokens, block, budget, align):
-                    fits.append((key.bs, tokens, key))
-            left_out = [] if runner is None else [key for key in runner.dropped_buckets if key.graph_walk == mixed]
-            dropped = [str(key) for key in left_out]
-            if not fits:
-                ways = ["set model_kwargs.draft.mode: synchronous"]
-                if room >= align:
-                    # a kept bucket holds the verify rows beside a shorter chunk
-                    ways.append(f"lower min_chunk_tokens to at most {room - room % align}")
-                # a left-out bucket may not be registered: its key's token count bounds what it holds
-                freeable = [
-                    str(key) for key in left_out if self._holds_mixed_step(key.bs, key.num_tokens, block, budget, align)
-                ]
-                if freeable:
-                    ways.append(
-                        f"free memory for the buckets capture left out that would hold one, {freeable} "
-                        "(lower max_num_pages)"
-                    )
-                raise RuntimeError(
-                    f"speculative decoding on {node_name}: no captured {mixed!r} bucket holds a mixed step's "
-                    f"verify rows and a prompt chunk of min_chunk_tokens "
-                    f"({self._chunking.min_chunk_tokens(budget, align)}); " + ", or ".join(ways)
-                )
-            # BucketKey has no order: rank by (bs, tokens) alone
-            rows, tokens, envelope = max(fits, key=lambda fit: fit[:2])
-            self._mixed_envelope[node_name] = envelope
-            if tokens < budget:
-                self._chunking.cap_budget(node_name, mixed, tokens)
-                self._check_chunk_alignment()
-            mgmt = self._submodules[node_name]
-            ladder = mgmt.capture_runner.max_batch_size_for(mixed) if mgmt.capture_runner is not None else None
-            lowered = tokens < budget or (ladder is not None and rows < ladder)
-            if lowered and (mgmt.joint_comm_group is None or mgmt.joint_comm_group.rank == 0):
-                # the instance's leader, once: every rank caps alike
-                logger.warning(
-                    "speculative decoding on %s: mixed steps capped at %d rows (configured %s) and %d tokens "
-                    "(budget %d), the widest captured bucket that holds one (%s); capture left out %s",
-                    node_name, rows, ladder, min(tokens, budget), budget, envelope, dropped or "none",
-                )
-
-    def _holds_mixed_step(self, bs: int, tokens: int, block: int, budget: int, align: int) -> bool:
-        """Whether a mixed bucket of ``bs`` rows and ``tokens`` holds the worst step under ``budget``: a verify
-        block on every row but one, and a prompt chunk at the `min_chunk_tokens` floor."""
-        return tokens >= (bs - 1) * block + self._chunking.min_chunk_tokens(min(budget, tokens), align)
 
     def _agreed_mode(
         self, decl: "VerifyNode", mgmt: SubmoduleManagement, specs_by_key: Mapping[str, NodeResourceSpec],
@@ -1394,9 +1307,6 @@ class Engine:
                 # and one with unrecorded results keeps its slot
                 submodule_mgmt.resident.pending = draft.ledger.pending
                 submodule_mgmt.resident.unrecorded = draft.ledger.unrecorded
-                if draft.asynchronous and draft.decl.mixed_walk is not None:
-                    # a mixed step's verify rows run on the tables, its prompt rows on the host plan
-                    submodule_mgmt.resident.mixed_walks = frozenset({draft.decl.mixed_walk})
         runner.bind_resident(submodule_mgmt.resident)
 
     def _bind_foreign_planners(self) -> None:
@@ -1594,7 +1504,6 @@ class Engine:
             for bs, tokens in runner.dropped_shapes
         ])
         self._refuse_uncaptured_verify(ag_runners)
-        self._fit_mixed_steps_to_captures(ag_runners)
 
         fail_if_graphs_required([
             f"{node_name} {key}"
@@ -1982,11 +1891,9 @@ class Engine:
         # a verify row runs its last token and k drafts: a row whose own prepare (its first verify
         # step, before it loops back) declares another span would reserve and commit too few slots
         draft = self._drafts.get(batch.node_name) if self._drafts else None
-        verify_walk = None if draft is None else draft.walk
+        block = draft.decl.config.block if draft is not None and walk == draft.walk and not mixed else None
         for i, rid in enumerate(batch.request_ids):
             row_walk = walk_of(rid) if mixed else walk
-            # a mixed step's verify rows run their blocks too
-            block = draft.decl.config.block if row_walk == verify_walk else None
             probe_prefix = (row_walk in keyed_walks) if mixed else step_probes
             chunk = batch.chunk_ranges.get(rid)
             try:
@@ -2057,9 +1964,8 @@ class Engine:
         rebuild = batch.step_context.rebuild_rids
         rids = [rid for rid in batch.request_ids if rid not in rebuild] if rebuild else batch.request_ids
         draft = self._drafts.get(batch.node_name) if self._drafts else None
-        if draft is not None and draft.verifies(batch.step_context.graph_walk):
-            # the verify wrote each row's bonus token to its loop-back slot in the graph (a mixed step's
-            # prompt rows their first token, which their first verify step reads)
+        if draft is not None and batch.step_context.graph_walk == draft.walk:
+            # the verify wrote each row's bonus token to its loop-back slot in the graph
             steps.update(dict.fromkeys(rids, (batch.node_name, draft.walk)))
         elif batch.rows_only:
             steps.update(dict.fromkeys(
@@ -2714,9 +2620,9 @@ class Engine:
         try:
             draft = self._drafts.get(batch.node_name)
             admit_outcome = self._runner.admit(step) if draft is None else self._runner.admit(step, draft.ledger)
-            if draft is not None and kv_manager._DEBUG_ASSERTS and draft.verifies(ctx.graph_walk):
+            if draft is not None and kv_manager._DEBUG_ASSERTS and ctx.graph_walk == draft.walk:
                 # the step's own rows: another row may be offloaded mid-flight
-                draft.check_offsets(self._submodules[batch.node_name].resources, draft.verify_rids(ctx), step)
+                draft.check_offsets(self._submodules[batch.node_name].resources, batch.request_ids, step)
         finally:
             phase_end("engine.admit", t0)
             if nvtx:
@@ -2821,21 +2727,12 @@ class Engine:
                 )
             step.set_ctx(ctx)
             draft = self._drafts.get(batch.node_name)
-            if draft is not None and ctx.request_walks and not draft.verifies(ctx.graph_walk) and any(
+            if draft is not None and ctx.request_walks and ctx.graph_walk != draft.walk and any(
                 walk == draft.walk for walk in ctx.request_walks.values()
             ):
                 # its rows would commit k + 1 tokens no ledger entry ever takes back
                 raise RuntimeError(f"{batch.node_name}: verify walk {draft.walk!r} rows inside a combined step")
-            if draft is not None and draft.verifies(ctx.graph_walk) and ctx.graph_walk != draft.walk:
-                if draft.asynchronous and (ctx.resident is None or ctx.graph_walk not in ctx.resident.mixed_walks):
-                    # its verify rows' lengths are on the device until their results are recorded, so only a
-                    # capture whose verify rows read the resident tables (`ResidentPlanner.mixed_walks`) runs it
-                    raise RuntimeError(
-                        f"{batch.node_name}: an asynchronous mixed prompt-plus-verify step of {len(request_ids)} "
-                        "rows found no resident capture"
-                    )
-                draft.refuse_step(step, frozenset(draft.verify_rids(ctx)))
-            elif draft is not None and ctx.graph_walk == draft.walk:
+            if draft is not None and ctx.graph_walk == draft.walk:
                 if draft.asynchronous and ctx.resident is None:
                     # a host plan reads the reserved length as the attention length and write slot
                     raise RuntimeError(
@@ -2970,18 +2867,17 @@ class Engine:
                         planner.note_foreign_step(step, ctx)
                 draft = self._drafts.get(batch.node_name)
                 if draft is not None:
-                    if batch.verify_seq is not None and draft.verifies(ctx.graph_walk):
+                    if batch.verify_seq is not None and ctx.graph_walk == draft.walk:
                         # one result a step: a batch run row by row would commit several
                         raise RuntimeError(f"{batch.node_name}: a verify step runs batched, not row by row")
                     # numbered before the commit event the next pre-plan waits on; nested in engine.commit
                     t1 = phase_start()
-                    verify_rids = request_ids if ctx.graph_walk == draft.walk else draft.verify_rids(ctx)
                     batch.verify_seq = draft.committed(
-                        ctx.graph_walk, verify_rids, step, submodule_mgmt.resources,
+                        ctx.graph_walk, request_ids, step, submodule_mgmt.resources,
                     )
                     phase_end("engine.verify.commit", t1)
-                    if kv_manager._DEBUG_ASSERTS and draft.verifies(ctx.graph_walk):
-                        draft.check_offsets(submodule_mgmt.resources, verify_rids, step)
+                    if kv_manager._DEBUG_ASSERTS and ctx.graph_walk == draft.walk:
+                        draft.check_offsets(submodule_mgmt.resources, request_ids, step)
             finally:
                 phase_end("engine.commit", t0)
                 if nvtx:
@@ -3609,9 +3505,7 @@ class Engine:
         step runs eager at a size the capture budget never measured, so the
         scheduler splits instead. Splitting is the scheduler's job, not the
         engine's: the pieces then pipeline like any other batch instead of
-        running back to back. On an asynchronous verifying node, two more: its
-        verify walk at the widest bucket captured, and its mixed walk at the
-        widest that holds a mixed step (`_fit_mixed_steps_to_captures`).
+        running back to back.
         """
         submodule_mgmt = self._submodules[node_name]
         caps = [submodule_mgmt.submodule.max_batch_size(graph_walk)]
@@ -3625,11 +3519,6 @@ class Engine:
             # largest bucket captured, which the ranks agreed on, caps the step
             runner = submodule_mgmt.accelerator_graph_runner
             caps.append(runner.max_captured_bs(graph_walk) if runner is not None else 0)
-        elif draft is not None and draft.asynchronous and graph_walk == draft.mixed_walk:
-            # nor may a mixed step outgrow the capture that holds it (`_fit_mixed_steps_to_captures`)
-            envelope = self._mixed_envelope.get(node_name)
-            if envelope is not None:
-                caps.append(envelope.bs)
         capped = [cap for cap in caps if cap is not None]
         return min(capped) if capped else None
 
@@ -3650,7 +3539,7 @@ class Engine:
         None. After capture: its node must run the walk on resident tables,
         carry every loop-back signal, and every resource must allow it."""
         draft = self._drafts.get(node_name)
-        if draft is not None and draft.verifies(graph_walk):
+        if draft is not None and graph_walk == draft.walk:
             # the ledger numbers a verify step by the node's commit and records one accepted count a
             # row (`VerifyLedger.record`): a launch of several replays commits once, so its take-back
             # would undo one block's rejected tokens of every replay's. From config, alike on every rank.
@@ -4622,7 +4511,7 @@ class Engine:
 
     def _verify_step(self, batch: ExecutingBatch) -> "NodeDraft | None":
         draft = self._drafts.get(batch.node_name)
-        if draft is None or batch.verify_seq is None or not draft.verifies(batch.step_context.graph_walk):
+        if draft is None or batch.verify_seq is None or batch.step_context.graph_walk != draft.walk:
             return None
         return draft
 
@@ -4666,14 +4555,7 @@ class Engine:
             )
         # nested in the worker's prematerialize stage, whose stopwatch it doesn't move
         t0 = phase_start()
-        ctx = batch.step_context
-        prompt_rows = frozenset()
-        if ctx.graph_walk != draft.walk:
-            # a mixed step's prompt rows
-            prompt_rows = frozenset(rid for rid in host_rows.request_ids if ctx.walk_of(rid) != draft.walk)
-        cut = draft.cut(
-            batch.verify_seq, host_rows, batch.per_request_info, prompt_rows, frozenset(ctx.chunk_tokens_after),
-        )
+        cut = draft.cut(batch.verify_seq, host_rows, batch.per_request_info)
         name = draft.token_stop.buffer
         per_rid = outputs.per_rid_outputs
         for rid, count in zip(cut.request_ids, cut.counts.tolist(), strict=True):

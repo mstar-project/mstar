@@ -68,11 +68,11 @@ def state_declaration_problems(model: "Model") -> list[str]:
         elif isinstance(declared, SeqShard):
             problems += _shard_problems(declared, arrays, walks, combined)
         elif isinstance(declared, Draft):
-            problems += _draft_problems(declared, declarations, walks, combined)
+            problems += _draft_problems(declared, declarations, walks)
     return problems
 
 
-def _draft_problems(draft: Draft, declarations, walks: Mapping[str, set[str]], combined: set[str]) -> list[str]:
+def _draft_problems(draft: Draft, declarations, walks: Mapping[str, set[str]]) -> list[str]:
     """A draft names a paged array and a sampler of its node, and walks the node steps on."""
     where, (node,) = f"Draft {draft.name!r}", draft.nodes
     by_name = {declared.name: declared for declared in declarations}
@@ -84,8 +84,6 @@ def _draft_problems(draft: Draft, declarations, walks: Mapping[str, set[str]], c
         problems.append(f"{where}.sampler: {draft.sampler!r} is not a sampler of {node!r}")
     if node not in walks.get(draft.walk, ()):
         problems.append(f"{where}.walk: {node!r} steps on no walk {draft.walk!r}")
-    if draft.mixed_walk is not None and draft.mixed_walk not in combined:
-        problems.append(f"{where}.mixed_walk: {draft.mixed_walk!r} is not a combined walk of the model")
     return problems
 
 

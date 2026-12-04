@@ -106,7 +106,7 @@ def test_without_a_draft_the_specs_are_the_arrays_alone():
 
 
 def test_the_verify_node_reads_the_targets_geometry_off_the_declarations():
-    declarations = [*_arrays(), _draft(mixed_walk="mixed")]
+    declarations = [*_arrays(), _draft()]
     node = verify_node(declarations[-1], declarations, _Decl(), token_stop="stop")
     # the target's depth is declared: on a hybrid model the KV array holds only some of its layers
     assert node == VerifyNode(
@@ -115,7 +115,6 @@ def test_the_verify_node_reads_the_targets_geometry_off_the_declarations():
             num_layers=6, num_kv_heads=2, head_dim=16, hidden_size=32, vocab_size=97, dtype="bfloat16",
         ),
         checkpoint="/drafter", prefill_steps={"own": KVStep()}, verify_steps={"own": PositionStep()},
-        mixed_walk="mixed",
     )
 
 
@@ -157,7 +156,6 @@ def test_a_draft_names_what_its_node_declares():
 
 @pytest.mark.parametrize("fields, message", [
     (dict(nodes={NODE, "other"}), "must name one node"),
-    (dict(mixed_walk="decode"), "names its verify walk"),
     (dict(num_draft_tokens=0), "num_draft_tokens must be a positive int"),
     (dict(num_layers=True), "num_layers must be a positive int"),
     (dict(mode="fast"), "mode must be"),
@@ -177,7 +175,7 @@ def _share(**given) -> DrafterShare:
 
 SHARE = _share(
     verify_walk="decode", sampler_key="sampler", num_draft_tokens=K, prompt_walks=frozenset({"prefill"}),
-    prompt_steps={}, verify_steps={"own": PositionStep()}, mixed_walk="mixed",
+    prompt_steps={}, verify_steps={"own": PositionStep()},
 )
 
 
@@ -197,20 +195,6 @@ def test_a_verify_step_runs_its_attention_on_the_verify_kernel_and_samples_a_row
     assert step.steps["attn"] == replace(declared.steps["attn"], verify=True)
     assert step.steps["sampler"] == replace(declared.steps["sampler"], segments=ROWS)
     assert step.steps["kv_cache"] == declared.steps["kv_cache"] and step.steps["own"].segments == declared.segments
-
-
-def test_a_mixed_step_verifies_its_attention_and_keeps_its_samplers_rows():
-    declared = _step()
-    step = drafter_step(declared, "mixed", SHARE)
-    assert step.steps["attn"].verify and step.steps["sampler"] == declared.steps["sampler"]
-
-
-def test_a_mixed_step_runs_its_drafters_attentions_on_the_verify_kernel_its_prompt_ones_included():
-    """A drafter attention declared for prompt steps alone also runs on a mixed step, beside its verify rows:
-    left off the verify kernel, it would plan their attention on the host, over their reserved lengths."""
-    share = SHARE._replace(prompt_steps={"draft_attn": AttentionStep(causal=True)})
-    assert drafter_step(_step(), "mixed", share).steps["draft_attn"].verify
-    assert not drafter_step(_step(), "prefill", share).steps["draft_attn"].verify
 
 
 def test_a_prompt_step_and_a_node_without_a_drafter_are_left_alone():

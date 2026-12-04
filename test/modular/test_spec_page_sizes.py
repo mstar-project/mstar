@@ -4,8 +4,7 @@ A smaller page leaves a prefix hit fewer tokens to recompute, but more of each r
 only partly fills. Every slot a row doesn't own holds NaN here: the sink page (a padding row's) and the slots past
 each row's length in its last page. So a kernel that reads one key too many, or a padding row that leaks into a
 real one, fails loudly. Real rows must be finite and match a dense fp32 reference, eager and replayed, on the
-verify wrapper (spans 4 and 8, a hidden last key for DSpark) and on the ragged mixed wrapper (verify rows beside
-prompt rows whose new tokens are no multiple of the page). A replay's padding queries come out zero.
+verify wrapper (spans 4 and 8, a hidden last key for DSpark).
 
 Needs CUDA and FA3's paged kernel (Hopper).
 """
@@ -20,10 +19,9 @@ sys.path.insert(0, ".")
 
 from mstar.engine.resources.attn.fa3_paged import (  # noqa: E402
     FA3PagedWrapper,
-    FA3RaggedWrapper,
     fa3_paged_unavailable_reason,
 )
-from mstar.engine.resources.kv.plan import SequenceView, build_paged_indptrs, hide_tail_views  # noqa: E402
+from mstar.engine.resources.kv.plan import SequenceView, build_paged_indptrs  # noqa: E402
 
 HEADS, KV_HEADS, DIM = 32, 8, 128
 SINK = 0
@@ -124,53 +122,3 @@ def test_verify_rows_over_small_pages_read_only_their_own_keys(page, span, hide)
     graph.replay()
     torch.cuda.synchronize()
     _check(out[: q.shape[0]], want, f"replayed, page {page}")
-
-
-# prompt rows' (cached, new): tails of 1 to page-1 new tokens past a cached prefix, and a prompt of its own
-PROMPTS = [(1024, 1), (1088, 15), (96, 33), (0, 127), (2048, 9)]
-
-
-@pytest.mark.parametrize("page", PAGES)
-@pytest.mark.parametrize("block,hide", [(4, 0), (8, 1)], ids=["eagle3", "dspark"])
-def test_mixed_rows_over_small_pages_read_only_their_own_keys_and_pad_with_zeros(page, block, hide):
-    _need_fa3()
-    causal = hide == 0
-    verify = VERIFY[:4]
-    totals = [n + block for n in verify] + [c + n for c, n in PROMPTS]
-    cache, pages_of = _cache(totals, page)
-    views = [SequenceView(request_id=i, label="main", page_idxs=pages_of[i], length=totals[i], to_compute=block)
-             for i in range(len(verify))]
-    views += [SequenceView(request_id=len(verify) + j, label="main", page_idxs=pages_of[len(verify) + j],
-                           length=c + n, to_compute=n) for j, (c, n) in enumerate(PROMPTS)]
-    if hide:
-        views = hide_tail_views(views[: len(verify)], hide, page) + views[len(verify):]
-    rows = [(block, n + block - hide) for n in verify] + [(n, c + n) for c, n in PROMPTS]
-    kv = [_keys(cache, pages_of[i]) for i in range(len(totals))]
-    n_q = sum(r[0] for r in rows)
-    q = torch.randn(n_q, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
-    want = _dense(q, rows, kv, causal)
-    device = torch.device("cuda", torch.cuda.current_device())
-    eager = FA3RaggedWrapper(page_size=page, table_width=4096 // page, device=device, causal=causal)
-    eager.plan(dtype=torch.bfloat16, **build_paged_indptrs(views, page).to_kwargs_dict())
-    _check(eager.run(q, cache), want, f"eager, page {page}")
-
-    pad_rows, pad_tokens = 2, 37
-    bs, max_tokens = len(views) + pad_rows, n_q + pad_tokens
-    padding = [SequenceView(request_id=-1, label="main", page_idxs=[], length=0, to_compute=0)] * pad_rows
-    captured = FA3RaggedWrapper(page_size=page, table_width=4096 // page, device=device, batch_size=bs,
-                                max_tokens=max_tokens, accelerator_graph=True, causal=causal)
-    q_static = torch.full((max_tokens, HEADS, DIM), float("nan"), device=device, dtype=torch.bfloat16)
-    captured.plan(dtype=torch.bfloat16, **build_paged_indptrs(views + padding, page).to_kwargs_dict())
-    torch.cuda.synchronize()
-    stream = torch.cuda.Stream()
-    with torch.cuda.stream(stream):
-        captured.run(q_static, cache)
-    torch.cuda.synchronize()
-    graph = torch.cuda.CUDAGraph()
-    with torch.cuda.graph(graph, stream=stream):
-        out = captured.run(q_static, cache)
-    q_static[:n_q] = q
-    graph.replay()
-    torch.cuda.synchronize()
-    _check(out[:n_q], want, f"replayed, page {page}")
-    assert out[n_q:].eq(0).all(), "a replay's padding queries must come out zero"

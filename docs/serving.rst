@@ -1035,21 +1035,6 @@ refuses unknown keys, and a block on a model that serves none. Requests on such 
 deployment can't ask for ``repetition_penalty`` other than 1, ``repetition_window``,
 ``min_tokens``, ``return_logprobs`` or ``penalize_prompt: false`` (see :doc:`clients`).
 
-A drafting node can run arriving prompts inside its verify steps (a mixed step; the model
-declares it). Run asynchronously, a mixed step runs only on a capture, so at startup the
-engine caps the mixed walk's rows and token budget at the widest captured mixed bucket that
-holds the worst step: every verify row's block plus a prompt chunk of ``min_chunk_tokens``.
-It logs the cap when it lowers either. The cap covers every step under that combined walk,
-prompt-only ones included, and a node-level ``max_batch_tokens`` override above it. Startup
-refuses an asynchronous mixed walk with no token budget, or with a prompt walk in it whose
-chunking the serving config turned off (a null ``max_batch_tokens``), since either way a
-prompt runs whole, past every capture. It refuses one no captured bucket holds: the message
-gives the floor no kept bucket holds, ``min_chunk_tokens`` capped at the budget and rounded up
-to the node's chunk alignment, and the ways to start, ``mode: synchronous`` and, where they
-apply, a lower ``min_chunk_tokens`` or memory for a bucket capture left out that would hold the
-step. In either mode, it also refuses a mixed walk over a KV pool the model writes under more
-than one label, since a mixed step plans one.
-
 Per-request knobs (``temperature``, ``voice``, ``max_output_tokens``, …) are sent by the
 client instead — see :doc:`clients`, and :ref:`generation-parameters` for what each
 sampling knob means.
@@ -1062,10 +1047,7 @@ log-probs enabled on its node, on eager and captured steps alike. Every other sa
 text LLM, and Fish S2 Pro's 4,097-token semantic head) draws through FlashInfer, which
 reads the first row's seed for the whole batch and folds each row's batch position into
 its random stream, so there the same seed and settings sample the same tokens only in the
-same batch, such as a request sent alone. On a node that drafts (``model_kwargs.draft``),
-every token, the first included, is drawn from a stream keyed by the request's seed and its
-own row, so a seed fixes the reply whatever the request is batched with, up to rounding
-differences in the target's and drafter's logits between batch shapes.
+same batch, such as a request sent alone.
 
 Restarts and the compile cache
 ------------------------------

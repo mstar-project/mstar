@@ -745,9 +745,8 @@ class SeqShard:
 @dataclass(frozen=True)
 class Draft:
     """Speculative decoding on one node. A step of ``walk`` runs each row's last token and ``num_draft_tokens`` drafts,
-    ``k + 1`` entries on ``array``, and keeps the run ``sampler`` verifies; a step of ``mixed_walk`` also carries
-    prompt rows, after its verify rows. The drafter's layers join ``array``'s pool after the target's, as a layer set
-    the target never reads.
+    ``k + 1`` entries on ``array``, and keeps the run ``sampler`` verifies. The drafter's layers join ``array``'s pool
+    after the target's, as a layer set the target never reads.
 
     The drafter is named by its draft-block key (``method``) and checkpoint (``model``, and ``checkpoint``, the
     directory it resolves to), and the model builds it from them (`Model.drafter`). The target's geometry is the
@@ -769,7 +768,6 @@ class Draft:
     hidden_size: int                    # the target's residual width, which a drafter reading it must match
     dtype: str                          # the target's weight dtype, as its config.json names it
     mode: Literal["auto", "synchronous", "asynchronous"] = "auto"
-    mixed_walk: str | None = None
     input_kinds: frozenset[str] = frozenset({"text"})
 
     def __post_init__(self):
@@ -778,8 +776,6 @@ class Draft:
         where = f"Draft {self.name!r}"
         if len(self.nodes) != 1:
             raise ValueError(f"{where}.nodes must name one node, got {sorted(self.nodes)}")
-        if self.mixed_walk is not None and self.mixed_walk == self.walk:
-            raise ValueError(f"{where}.mixed_walk names its verify walk {self.walk!r}")
         for name in ("num_draft_tokens", "num_layers", "hidden_size"):
             if not _is_positive(getattr(self, name)):
                 raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
