@@ -152,9 +152,9 @@ class PagedDSAManager(Resource):
             if kv.cpu_offload_pages:
                 raise ValueError(f"PagedDSA keys over {spec.config.kv_cache!r}: cpu_offload_pages moves a request's "
                                  "pages, and the keys on them stay behind")
-        # an entry of dtype None holds the compute dtype, whatever the cache's
+        # an entry of dtype None holds the nodes' compute dtype, whatever the cache's (`resolve_dtype`)
         return cls(spec.config, page_size=kv.tokens_per_page, num_pages=kv.max_num_pages, max_len=kv.max_seq_len,
-                   device=info.device, dtype=info.compute_dtype or info.kv_dtype)
+                   device=info.device, dtype=info.resolve_dtype(None, spec.resource_key))
 
     def __init__(self, config: PagedDSAConfig, page_size: int, num_pages: int, max_len: int, device: torch.device,
                  dtype: torch.dtype = torch.bfloat16):

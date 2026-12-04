@@ -17,6 +17,7 @@ from jinja2 import TemplateError
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
     Causal,
@@ -312,14 +313,22 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
 
         return ShardingConfig(groups=[], tp_enabled_nodes={"LLM"}, shard_dim={})
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """Built bf16 with what the reference keeps in fp32 re-widened by the loader (``restore_fp32_params``), so
+        the engine casts nothing, and the forward runs under bf16 autocast; the fp32 parts turn it off themselves."""
+        del node_name
+        return NodePrecision(None, autocast=torch.bfloat16)
+
     def get_submodule(self, node_name: str, device: str = "cpu", tp_group=None,
-                      autocast_dtype: torch.dtype | None = None) -> NodeSubmodule | None:
+                      precision: NodePrecision = NodePrecision(None)) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device, tp_group, autocast_dtype)
+            # built in the dtype the forward autocasts to, as the engine's autocast dtype built it before NodePrecision
+            self._submodule_cache[node_name] = self._create_submodule(
+                node_name, device, tp_group, precision.compute_dtype)
         return self._submodule_cache[node_name]
 
     def _create_submodule(self, node_name: str, device: str, tp_group=None,
-                          autocast_dtype: torch.dtype | None = None) -> NodeSubmodule | None:
+                          dtype: torch.dtype | None = None) -> NodeSubmodule | None:
         if node_name != "LLM":
             return None
         source = resolve_checkpoint(self.model_path_hf, self.cache_dir)
@@ -333,8 +342,8 @@ class Hy4FlashModel(ByteLevelTextOutput, Model):
 
         with torch.device("meta"):
             language_model = Hy4FlashForCausalLM(self.config, comm_group=tp_group)
-        if autocast_dtype is not None:
-            language_model = language_model.to(autocast_dtype)
+        if dtype is not None:
+            language_model = language_model.to(dtype)
         restore_fp32_params(language_model)
         language_model.to_empty(device=device)
         load_checkpoint(language_model, self.config, source, device, tp_group)

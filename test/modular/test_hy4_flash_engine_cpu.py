@@ -106,6 +106,7 @@ def _checkpoint_of(model: Hy4FlashForCausalLM) -> dict[str, torch.Tensor]:
 
 def _resources(cfg: Hy4FlashConfig, rids: list[str]):
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
+    from mstar.engine.resources.base import EngineResourceInfo
     from mstar.engine.resources.dsa.paged import PagedDSAManager
     from mstar.engine.resources.kv import manager as manager_mod
     from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
@@ -150,7 +151,7 @@ def _resources(cfg: Hy4FlashConfig, rids: list[str]):
         resources[key] = PagedDSAManager(specs[key].config, page_size=PAGE, num_pages=PAGES, max_len=cfg.max_seq_len,
                                          device=device, dtype=torch.float32)
     resources[ENGRAM_HIST] = RecurrentStatePool(device=device, config=specs[ENGRAM_HIST].config, name=ENGRAM_HIST,
-                                                kv_dtype=torch.float32)
+                                                info=EngineResourceInfo(device=device, compute_dtype=torch.float32))
     resources[SAMPLER] = _Recording()
     runner = StepRunner(resources, node_resources={"LLM": list(resources)})
     for rid in rids:
