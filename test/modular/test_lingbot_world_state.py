@@ -236,7 +236,7 @@ def test_the_layout_keeps_the_sink_and_the_window(image_hw, frame):
     assert model.config.frame_tokens(lat_h, lat_w) == frame
     (layout,) = kv_layouts(model.declare_state(), model.state_layout(lat_h, lat_w), {})[DIT_KV].values()
     assert layout.growth == ((ROLLOUT_LOOP_NAME, 4 * frame),)
-    assert layout.retention == RetentionPolicy(context_budget=8 * frame, protected_prefix=6 * frame, exact=True)
+    assert layout.retention == RetentionPolicy(context_budget=8 * frame, protected_prefix=6 * frame)
 
 
 def test_a_window_with_no_frame_is_refused_when_the_model_sizes_its_pool():

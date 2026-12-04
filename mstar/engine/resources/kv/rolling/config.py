@@ -107,7 +107,7 @@ class RollingKVSpec(NodeResourceSpec):
         rows = ((model_kwargs or {}).get("kv_layout") or {}).get(self.resource_key)
         if not rows:
             return None
-        ((_, growth, _, (window, sink, _), *_),) = rows.values()
+        ((_, growth, _, (window, sink), *_),) = rows.values()
         ((_, per_iteration),) = growth
         return RollingKVReqConfig(tokens=sink + window + per_iteration, sink=sink)
 
