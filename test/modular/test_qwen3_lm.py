@@ -562,6 +562,8 @@ def test_a_layer_whose_steps_may_split_writes_its_kv_through_the_exchange(monkey
         attn = types.SimpleNamespace(reads_step_kv=lambda: False, run=lambda q, kv_cache_layer: q)
         kv = types.SimpleNamespace(write_target=lambda: (None, None, None, 4), layer_view=lambda: None)
 
+        norm_rope_kv = AttentionCallable.norm_rope_kv
+
         def _exchanges(self):
             return splits
 

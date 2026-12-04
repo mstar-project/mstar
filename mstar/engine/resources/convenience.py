@@ -107,21 +107,33 @@ class AttentionCallable:
         normed and rotated. Where ``__call__`` goes through the attention's exchange (a split
         step, or a node that splits over KV stored by head), so do the write and the attention (the
         unfused branch); a copied decode step over KV stored by position keeps the fused write."""
+        # the fused kernel leaves k as it was, so a step that attends its k and v needs them normed and rotated
+        if not self.norm_rope_kv(q, k, v, q_norm, k_norm, pos_ids, rope_theta, keep_kv=self.attn.reads_step_kv()):
+            return self(q, k, v)
+        return self.attn.run(q, kv_cache_layer=self.kv.layer_view())
+
+    def norm_rope_kv(
+        self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_norm: torch.nn.Module, k_norm: torch.nn.Module,
+        pos_ids: torch.Tensor, rope_theta: float, *, keep_kv: bool = False,
+    ) -> bool:
+        """The norm and RoPE `norm_rope_attend` and a drafter's context write (`norm_rope_write`) share: True when
+        the step's K/V were written into the pool in the same launch (``qk_norm_rope_kv_write``), False when q
+        and k were normed and rotated in place instead, for the caller to write (and attend) through ``__call__``
+        or `write`. In place where the attention's exchange runs, which writes the tokens and heads this rank
+        stores, or where the caller needs the normed K/V (``keep_kv``). A ``q`` of no heads norms and rotates k
+        alone."""
         from mstar.utils.attention import qk_norm_rope_inplace, qk_norm_rope_kv_write
 
         eps = _norm_eps(q_norm, k_norm)
-        # the fused kernel leaves k as it was, so a step that attends its k and v needs them
-        # normed and rotated in place; so does an exchange, which writes and attends the tokens and
-        # heads this rank stores
-        if self._exchanges() or self.attn.reads_step_kv():
+        if keep_kv or self._exchanges():
             qk_norm_rope_inplace(q, k, q_norm.weight, k_norm.weight, pos_ids, *eps, rope_theta)
-            return self(q, k, v)
+            return False
         layer, page_idx, slot_idx, n = self.kv.write_target()
         qk_norm_rope_kv_write(
-            q, k, v, q_norm.weight, k_norm.weight, pos_ids, layer, page_idx, slot_idx, min(n, q.shape[0]),
+            q, k, v, q_norm.weight, k_norm.weight, pos_ids, layer, page_idx, slot_idx, min(n, k.shape[0]),
             *eps, rope_theta,
         )
-        return self.attn.run(q, kv_cache_layer=self.kv.layer_view())
+        return True
 
 
 def _norm_eps(q_norm: torch.nn.Module, k_norm: torch.nn.Module) -> tuple[float, float]:
