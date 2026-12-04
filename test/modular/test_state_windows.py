@@ -93,6 +93,8 @@ def _read(mask, **fields) -> Read:
 
 @pytest.mark.parametrize(("make", "message"), [
     (lambda: Bidirectional(kept_window=1), "Bidirectional.kept_window must be a bool, got 1"),
+    (lambda: Bidirectional(kept_window=True, whole_pages=1), "Bidirectional.whole_pages must be a bool, got 1"),
+    (lambda: Bidirectional(whole_pages=True), "Bidirectional.whole_pages cuts a kept window, and kept_window is False"),
     (lambda: KeptWindow(-1, window=4), "KeptWindow.sink must be an int >= 0, got -1"),
     (lambda: KeptWindow(2, window=-1), "KeptWindow.window must be an int >= 1, got -1"),
     (lambda: KeptWindow(2, window=0), "KeptWindow.window must be an int >= 1, got 0"),
@@ -103,8 +105,8 @@ def _read(mask, **fields) -> Read:
     (lambda: FrameWindow(512, frames=16, stride=0), "FrameWindow.stride must be a positive int, got 0"),
     (lambda: FrameWindow(512, frames=12, stride=8), "FrameWindow.frames must be a multiple of stride 8, got 12"),
 ], ids=[
-    "kept_window_int", "sink_negative", "window_negative", "window_zero", "sink_float", "sink_bool", "tokens_zero",
-    "frames_zero", "stride_zero", "frames_off_stride",
+    "kept_window_int", "whole_pages_int", "whole_pages_alone", "sink_negative", "window_negative", "window_zero",
+    "sink_float", "sink_bool", "tokens_zero", "frames_zero", "stride_zero", "frames_off_stride",
 ])
 def test_a_window_refuses_its_own_bad_fields(make, message):
     with pytest.raises(ValueError, match=f"^{message}$"):
@@ -149,7 +151,7 @@ def test_a_rebuild_refuses_a_kept_window_on_its_decode_walks():
     """A rebuild recomputes the decode steps in prefill rows, where a kept window cuts other entries than each step
     saw. Only the kept window takes the loop's walks."""
     kept = _array(reads={"attn": _read(Bidirectional(kept_window=True), walks={"decode"})})
-    assert state_declaration_problems(_Model(kept, rebuilt=True)) == [
+    assert state_declaration_problems(_Model(kept, rebuilt=True, kv_labels={"kv": {"main": KVLabel()}})) == [
         "Array 'kv'.reads['attn']: Bidirectional on walk 'decode', which dit's rebuild policy replaces with its "
         "prefill rows. A kept window cuts other entries from a prefill row than from the steps it replaces, so drop "
         "the rebuild policy"
@@ -387,13 +389,13 @@ def _text_pool(**config) -> KVSpec:
 def test_the_engine_refuses_a_ring_on_sp_ranks():
     """A ring declares nothing about sequence parallelism and refuses nothing about it. Alone on SP ranks, its node
     is refused as any node that neither splits its steps nor places a pool. Beside a pool whose attention takes
-    split steps, a shard splits the node's steps, and the engine's build refuses the ring by name."""
+    split steps, a shard splits the node's steps, and the ring's spec refuses them by name."""
     with pytest.raises(ValueError, match="node 'dit' runs on 2 SP ranks but neither splits tokens"):
         _load_on_sp_ranks([build_specs([_ring_array()])[0]])
     attention = AttentionSpec(resource_key="text_attn", nodes={"dit"},
                               config=AttentionConfig("text_kv", backend=AttnBackend.FLASHINFER))
-    with pytest.raises(ValueError, match=r"resource 'kv' \(RingKVManager\) does not support steps split over SP "
-                                         r"ranks, and node 'dit' splits them"):
+    with pytest.raises(ValueError, match=r"KV 'kv' is a ring, which takes no split steps, so node 'dit' can't split "
+                                         r"them"):
         _load_on_sp_ranks([
             build_specs([_ring_array()])[0], _text_pool(), attention, SeqShardSpec("shard", {"dit"}, ("main",), 0),
         ])
