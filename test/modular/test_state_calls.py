@@ -652,6 +652,20 @@ def test_the_kept_add_still_ends_a_layer():
     _refused(r"Array 'kv': an add on layer 0 after its kept add", lambda: h.add(0, keep=False, k=k, v=v))
 
 
+def test_a_kept_add_after_a_read_with_no_add_before_it_raises():
+    """A read before any add of its layer attends the step's slots before anything wrote them, which no later add
+    can repair; only a read that a scratch add came before may precede the kept add."""
+    h = _kv_handle()
+    _begin(h)
+    q, k, v = _tensors()
+    h.read(0, q)
+    _refused(r"Array 'kv': a kept add on layer 0 after a read that no add of the layer came before",
+             lambda: h.add(0, k=k, v=v))
+    h.add(1, keep=False, k=k, v=v)
+    h.read(1, q)
+    h.add(1, k=k, v=v)
+
+
 def test_a_kept_add_after_a_read_leaves_its_own_entries_on_the_pages():
     """On a kernel that reads the pages, the scratch pass writes the step's slots and the kept add writes them again."""
     kv = _StubKV()

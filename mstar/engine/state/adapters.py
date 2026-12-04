@@ -11,7 +11,6 @@ from functools import partial
 from itertools import groupby
 from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, Protocol
 
-import numpy as np
 import torch
 
 from mstar.engine.resources.attn.base import AttentionManager
@@ -24,7 +23,6 @@ from mstar.engine.resources.attn.config import (
     CrossAttentionSpec,
 )
 from mstar.engine.resources.attn.ragged.config import (
-    KeptWindowAttentionSpec,
     RaggedAttentionConfig,
     RaggedAttentionSpec,
     RaggedCrossAttentionSpec,
@@ -51,7 +49,6 @@ from mstar.engine.resources.kv.config import (
     RingKVStep,
 )
 from mstar.engine.resources.kv.manager import _DEBUG_ASSERTS
-from mstar.engine.resources.kv.plan import stage_reach
 from mstar.engine.resources.kv.ring.cache import fits_block_mask
 from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVSpec, RollingKVStep, RollingPosition
 from mstar.engine.resources.kv.rolling.manager import row_layout
@@ -794,7 +791,7 @@ class PagedAttend(OpBinding):
 
     @property
     def kept_window_binding(self) -> OpBinding:
-        return KEPT_WINDOW_ATTEND
+        return PAGED_KEPT_WINDOW
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         windowed = isinstance(read.mask, Window)
@@ -896,14 +893,43 @@ class KeptWindowBinding(OpBinding):
         kept = layout.kept_windows.get(key)
         if kept is None:
             raise RuntimeError(f"state_layout: kept_windows gives no sizes for the kept-window read {key!r}")
-        return RetentionPolicy(context_budget=kept.window, protected_prefix=kept.sink, exact=True)
+        return RetentionPolicy(context_budget=kept.window, protected_prefix=kept.sink)
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.reads[key] = run
 
 
-class KeptWindowAttend(KeptWindowBinding):
-    """`Attend` through a kept window: a ragged kernel over each row's reach, gathered from the pages."""
+class PagedKeptWindow(OpBinding):
+    """A kept window on a paged array, which `for_mask` binds for a read with an op and for one without, and which
+    nothing runs: the rolling store holds a kept window (`storage_of`)."""
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        raise _no_layout(array, f"reads[{key!r}] keeps a window, which only the rolling store holds: an array of one "
+                                "label and no positions, whose one read names no walks and no queries")
+
+
+PAGED_KEPT_WINDOW = PagedKeptWindow()
+
+
+class PagedNoOp(OpBinding):
+    """A read with no op on a paged array, which nothing runs; one through a kept window is refused as a kept window
+    (`PagedKeptWindow`)."""
+
+    @property
+    def kept_window_binding(self) -> OpBinding:
+        return PAGED_KEPT_WINDOW
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        raise _no_binding(PAGED, array, f"reads[{key!r}].op", update=False)
+
+
+# the labels of a rolling read's ragged plan: the step's queries, and the one range of the store they attend
+_QUERIES, _REACH = "queries", "reach"
+
+
+class RollingAttend(KeptWindowBinding):
+    """`Attend` through a kept window on the rolling store: the ragged cross kernel over the one range the store keeps
+    each row's sink, window and step in, which its storage plans with the store's step."""
 
     def check(self, array: Array, key: str, read: Read) -> None:
         super().check(array, key, read)
@@ -913,63 +939,9 @@ class KeptWindowAttend(KeptWindowBinding):
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         heads, head_dim, dtype = _kv_entry(array, "RaggedAttentionConfig")
-        return [KeptWindowAttentionSpec(
-            resource_key=key, nodes=array.nodes, kv_cache=array.name, config=RaggedAttentionConfig(
-                num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype,
-                sm_scale=read.op.scale,
-            ),
-        )]
-
-    def steps(
-        self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
-    ) -> None:
-        steps[key] = AttentionStep(segments=segments)
-
-
-KEPT_WINDOW_ATTEND = KeptWindowAttend()
-
-
-class PagedReach(KeptWindowBinding):
-    """A read with no op through a kept window: the entries it reaches, gathered from the pages. It runs on the pool
-    itself, whose plan holds the views, so it builds no spec and no step."""
-
-    takes_queries = False
-
-    def resource(self, array: Array, key: str) -> str:
-        return array.name
-
-    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "ReachRead":
-        if resources[key].placement is not None:
-            raise _no_layout(array, "a read with no op gathers its reach from this rank's pages, and "
-                                    f"resources.{key} sets context_parallel, which stripes each page's slots over the "
-                                    "node's ranks; run the node on one SP rank, with context_parallel off")
-        return ReachRead(array, resources[key])
-
-
-class PagedNoOp(OpBinding):
-    """A read with no op on a paged array, which only a kept window binds (`PagedReach`)."""
-
-    @property
-    def kept_window_binding(self) -> OpBinding:
-        return PAGED_REACH
-
-    def check(self, array: Array, key: str, read: Read) -> None:
-        raise _no_binding(PAGED, array, f"reads[{key!r}].op", update=False)
-
-
-PAGED_REACH = PagedReach()
-
-# the labels of a rolling read's ragged plan: the step's queries, and the one range of the store they attend
-_QUERIES, _REACH = "queries", "reach"
-
-
-class RollingAttend(KeptWindowAttend):
-    """`Attend` through a kept window on the rolling store: the ragged cross kernel over the one range the store keeps
-    each row's sink, window and step in, which its storage plans with the store's step."""
-
-    def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
-        (kept_window,) = super().specs(array, key, read)
-        return [RaggedCrossAttentionSpec(resource_key=key, nodes=array.nodes, config=kept_window.config)]
+        return [RaggedCrossAttentionSpec(resource_key=key, nodes=array.nodes, config=RaggedAttentionConfig(
+            num_qo_heads=read.op.q_heads, num_kv_heads=heads, head_dim=head_dim, dtype=dtype, sm_scale=read.op.scale,
+        ))]
 
     def steps(
         self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
@@ -1004,36 +976,6 @@ class PagedRead(Protocol):
 
     @abstractmethod
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor: ...
-
-
-class ReachRead(PagedRead):
-    """What a read with no op runs: each row's reach on one layer, gathered from the pages as `Reached`. Every add
-    writes the pages, so the reach holds this step's adds too."""
-
-    requires_kv_write = True
-
-    def __init__(self, array: Array, kv: Any):
-        self._array = array
-        self._kv = kv
-        # the views the staged reach was computed for, once per step
-        self._views: list | None = None
-
-    def reads_step_kv(self, label: str | None = None) -> bool:
-        return False
-
-    def run(self, q: None, label: str, kv_cache_layer: torch.Tensor, k=None, v=None, layer_idx: int = 0) -> Reached:
-        views = self._kv.views(label)
-        if views is not self._views:
-            device = kv_cache_layer.device
-            self._reach = stage_reach(views, self._kv.config.tokens_per_page, device)
-            ends = np.cumsum([0, *self._reach.lengths]).astype(np.int32)
-            self._row_offsets = torch.from_numpy(ends).to(device)
-            self._views = views
-        reach = self._kv.kv_cache.read_tokens(layer_idx, self._reach.pages, self._reach.offsets)
-        return Reached({"k": reach[:, 0], "v": reach[:, 1]}, row_offsets=self._row_offsets)
-
-    def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
-        raise _no_layout(self._array, "at_last_token on an array whose read has no op, which lays out no queries")
 
 
 class PagedLatentAttend(OpBinding):
@@ -1626,13 +1568,6 @@ class PagedArrayHandle(ArrayHandle):
         }
         self._kv = resources[array.name]
         self._views = {layer: self._kv.layer_view(i) for layer, i in self._pool_layer.items()}
-        # the layers whose read takes no q and returns `Reached`
-        self._reached = frozenset(
-            layer for bound in bindings if not bound.binding.takes_queries
-            for layer in read_layers(array, bound.declared)
-        )
-        # the reads through a kept window, which each request's layout sizes for the labels it opens
-        self._windowed = [bound.key for bound in bindings if bound.binding.keeps_window]
         # each op with its resource, built once since `state_steps` runs on every step, replays too
         self._ops = [(resolved.resource_of[bound.key], bound) for bound in bindings]
 
@@ -1657,8 +1592,6 @@ class PagedArrayHandle(ArrayHandle):
                                 "combined plan holds one segment per row and label")
 
     def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
-        if self._reached and ctx.capture:
-            raise self._no_layout("a read with no op in a captured step, whose reach changes length every step")
         # A capture's dummy rows open only the default label.
         if ctx.capture:
             return
@@ -1679,16 +1612,6 @@ class PagedArrayHandle(ArrayHandle):
         self._combined = bool(combined)
         if combined:
             self.label = next(iter(combined.values()))
-        if not self._windowed or not self._segments or step.ctx.replays:
-            return
-        placeholders = step.state[self.name].placeholders
-        for view in self._kv.views(self.label):
-            if view.retention is None and (view.request_id, view.label) not in placeholders:
-                key = self._windowed[0]
-                raise self._refusal(
-                    f"request {view.request_id} keeps no window on label {view.label!r}, so reads[{key!r}] would "
-                    f"reach every entry; state_layout[{self.name!r}][{view.label!r}] must be a Layout that gives "
-                    f"kept_windows[{key!r}]")
 
     def check_step(self, step) -> None:
         # in the step's forward, before its commit: the last add, if its layer went unread
@@ -1745,18 +1668,14 @@ class PagedArrayHandle(ArrayHandle):
         return _exchanges(attn, self.label) or attn.reads_step_kv(self.label)
 
     @torch.compiler.disable
-    def read(
-        self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any,
-    ) -> torch.Tensor | Reached:
+    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+        if q is None:
+            raise self._no_layout("a read with no op")
         if "distance_bias" in mask_args:
             raise self._no_layout("distance_bias on a paged read")
         if mask_args:
             raise self._no_layout(f"mask arguments {sorted(mask_args)}, which no mask defines")
         layer = self._layer_id(layer)
-        if q is None and layer not in self._reached:
-            raise self._no_layout(f"a read with no op, on layer {layer}, whose read declares one")
-        if q is not None and layer in self._reached:
-            raise self._refusal(f"a read of layer {layer} with q, whose read declares no op and returns Reached")
         self._record_read(layer)
         return self._run(layer, q)
 
@@ -2086,6 +2005,10 @@ class RingHandle(ArrayHandle):
         if other is not None:
             raise self._no_layout(f"row {other.request_id} adds {other.span} entries, and a ring step adds one frame "
                                   f"of {tokens} per row")
+        rows = [segment.request_id for segment in segments]
+        if rows != list(ctx.request_ids):
+            raise self._no_layout(f"a step lists rows {rows} on a ring, whose plan and commit take the step's rows "
+                                  f"{list(ctx.request_ids)}, in their order")
         if declared.forks:
             raise self._no_layout("a step forks a ring, whose sessions hold one request each")
         if not declared.keep:
@@ -2170,6 +2093,13 @@ class RollingHandle(ArrayHandle):
         if len(segments) > 1:
             raise self._no_layout(f"a step of {len(segments)} rows, and the read's kernel takes one range of the "
                                   "store, which holds each row's apart")
+        for segment in segments:
+            # the store keeps the window beside one step of the layout's growth, so a step of another size would read
+            # more or fewer entries than the window
+            wants = self._kv.declared(segment.request_id)
+            if wants is not None and wants.step is not None and segment.span != wants.step:
+                raise self._refusal(f"row {segment.request_id} adds {segment.span} entries, and its layout grows "
+                                    f"{wants.step} a step, the one step the store holds beside the window")
         super()._check_storage(declared, segments, ctx)
 
     @torch.compiler.disable
@@ -2914,14 +2844,13 @@ class PagedStorage(Storage):
         if joined:
             raise _no_layout(array, f"labels {joined} hold a '+', which joins the labels of a step over several labels "
                                     "into the name of its plan")
-        # a read with no op runs no kernel, and with none the pool takes its KV heads
-        q_heads = {read.op.q_heads for read in array.reads.values() if read.op is not None}
+        q_heads = {read.op.q_heads for read in array.reads.values()}
         if len(q_heads) > 1:
             raise _no_layout(array, f"reads have q_heads {sorted(q_heads)}, and PagedKVConfig has one num_qo_heads")
         return KVSpec(
             resource_key=array.name, nodes=array.nodes,
             leader=_leader(array, walks) if self.takes_leader(array) else None,
-            config=self._pool_config(array, geometry, q_heads.pop() if q_heads else None),
+            config=self._pool_config(array, geometry, q_heads.pop()),
         )
 
     def _geometry(self, array: Array) -> tuple:
@@ -2944,11 +2873,7 @@ class PagedStorage(Storage):
         specs: dict[str, NodeResourceSpec] = {}
         resource_of: dict[str, str] = {}
         for key, read, binding in bound:
-            built = binding.specs(array, key, read)
-            if not built:
-                resource_of[key] = binding.resource(array, key)
-                continue
-            (spec,) = built
+            (spec,) = binding.specs(array, key, read)
             resource_of[key] = next((
                 first for first, shared in specs.items() if shared.config == spec.config and not any(
                     array.reads[member].mask != read.mask and _share_a_walk(array.reads[member], read)

@@ -72,7 +72,8 @@ def vae_cache_entry(config: LingBotWorldConfig) -> Entry:
             f"LingBotWorldConfig.chunk_size is {config.chunk_size}, and a chunk of one latent ends with diffusers' "
             f"'Rep' marker in the decoder's temporal upsamples, which {VAE_CACHES!r} has no field for; make it at "
             "least 2")
-    decode = torch.float32 if config.reference_numerics else torch.bfloat16
+    # as LingBotDitSubmodule picks its decode's dtype
+    decode = torch.float32 if config.reference_numerics else wan_vae_decode_dtype()
     return Entry({
         **wan_vae.stream_cache_fields("encoder", torch.float32, ENCODER),
         STEADY: TensorType(
@@ -221,14 +222,14 @@ class LingBotDitSubmodule(NodeSubmodule):
         if encoder_vae is not None and fast:
             wan_vae.encoder_to_channels_last(encoder_vae)
         if vae is not None and fast:
-            # as LingBotWorldModel.vae_decode_dtype, whose fp32_modules keep the choice
+            # as LingBotWorldModel.vae_decode_dtype, whose fp32_modules keep the choice, and `vae_cache_entry`, which
+            # declares the decoder's cache in it
             self._decode_dtype = wan_vae_decode_dtype()
-            if self._decode_dtype != torch.bfloat16:
-                raise RuntimeError(
-                    f"LingBot-World decodes in bf16, the dtype {VAE_CACHES!r} declares its decoder cache in, and "
-                    f"cuDNN {torch.backends.cudnn.version()} has no fast bf16 conv3d; serve it with cuDNN 9.16 or "
-                    "later, or with `reference_numerics`, which decodes in fp32")
-            vae.to(torch.bfloat16)
+            if self._decode_dtype == torch.bfloat16:
+                vae.to(torch.bfloat16)
+            else:
+                logger.info("LingBot-World: decoding fp32, cuDNN %s has no fast bf16 conv3d (9.16 does)",
+                            torch.backends.cudnn.version())
         self._decoder = wan_vae.FastDecoder(vae, channels_last=fast, compile=fast) if vae is not None else None
         if vae is not None:
             # the de-normalize's constants, fp32 on the decoder's device
