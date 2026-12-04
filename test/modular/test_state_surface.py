@@ -54,6 +54,7 @@ SNAPSHOT = {
     ],
     "Attend": [
         ["q_heads", "POSITIONAL_OR_KEYWORD", None],
+        ["scale", "KEYWORD_ONLY", 'None'],
     ],
     "Bidirectional": [],
     "Block": [],
@@ -78,6 +79,7 @@ SNAPSHOT = {
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
         ["head_dim", "KEYWORD_ONLY", None],
+        ["dtype", "KEYWORD_ONLY", 'None'],
     ],
     "Layout": [
         ["spans", "KEYWORD_ONLY", '()'],
@@ -173,6 +175,7 @@ SNAPSHOT = {
         ["labels", "KEYWORD_ONLY", "frozenset({'main'})"],
         ["walks", "KEYWORD_ONLY", 'None'],
         ["exchange", "KEYWORD_ONLY", "'auto'"],
+        ["independent", "KEYWORD_ONLY", 'False'],
     ],
     "SlotLease": [
         ["slot", "POSITIONAL_OR_KEYWORD", None],

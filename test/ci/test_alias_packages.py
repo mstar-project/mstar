@@ -38,7 +38,7 @@ class AliasPackagesTest(unittest.TestCase):
             with self.subTest(alias=path.parent.name):
                 alias = project(path)
                 self.assertEqual(alias["dependencies"], [f"mstar-ai=={self.engine['version']}"])
-                self.assertEqual(alias["urls"]["Homepage"], "https://github.com/mstar-project/mstar")
+                self.assertEqual(alias["urls"]["Repository"], "https://github.com/mstar-project/mstar")
 
 
 if __name__ == "__main__":

@@ -92,7 +92,8 @@ def _post(port, path, body, timeout=15):
 def test_the_launcher_names_the_registry_s_adapter_class():
     assert openai_adapter_class("qwen3_5_0.8b") == "Qwen3_5Adapter"
     assert openai_adapter_class("qwen3_8_27b") == "Qwen3_5Adapter"
-    assert openai_adapter_class("cosmos3_edge_droid") == "Cosmos3EdgeAdapter"
+    assert openai_adapter_class("cosmos3_edge") == "Cosmos3EdgeAdapter"
+    assert openai_adapter_class("cosmos3_edge_droid") == "Cosmos3Adapter"  # no reasoner, so no chat
     assert openai_adapter_class("pi05") == ""
 
 

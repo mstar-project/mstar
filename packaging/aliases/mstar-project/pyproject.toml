@@ -52,7 +52,9 @@ glm = ["mstar-ai[glm]"]
 all = ["mstar-ai[all]"]
 
 [project.urls]
-Homepage = "https://github.com/mstar-project/mstar"
+Homepage = "https://m-star.org"
+Documentation = "https://docs.m-star.org"
+Repository = "https://github.com/mstar-project/mstar"
 
 [tool.setuptools]
 packages = []

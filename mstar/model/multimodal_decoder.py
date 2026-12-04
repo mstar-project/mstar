@@ -20,7 +20,7 @@ Not in ``multimodal.py``: ``mstar.model.base`` imports that module, so a
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any, NamedTuple
@@ -29,6 +29,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig
 from mstar.engine.resources.spec import CombinedSplit, ResourceReqConfig
 from mstar.engine.state import SampleSettings
@@ -484,13 +485,13 @@ class MultimodalDecoderModel(Model):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
             # the weights' dtype, and the fused kernel's: they must agree
-            dtype = autocast_dtype or torch.bfloat16
+            dtype = precision.param_dtype or torch.bfloat16
             self._submodule_cache[node_name] = self._create_submodule(
-                node_name, device, dtype, tp_group,
+                node_name, device, replace(precision, param_dtype=dtype), tp_group,
             )
             if tp_group is not None and tp_group.world_size > 1:
                 # the LLM's norms reduce its row-parallel partial sums in one
@@ -499,19 +500,21 @@ class MultimodalDecoderModel(Model):
         return self._submodule_cache[node_name]
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
-        """The node's submodule with its weights loaded in ``dtype``, or None
-        for a node this model does not run."""
+        """The node's submodule with its weights loaded in ``precision``, whose
+        ``param_dtype`` is set, or None for a node this model does not run."""
         raise NotImplementedError
 
     @staticmethod
-    def _build(make, dtype: torch.dtype, device: str) -> torch.nn.Module:
-        """Construct under `dtype` so no fp32 copy of the weights is
-        allocated. fp32-only parameters restore themselves in `_apply`."""
-        torch.set_default_dtype(dtype)
+    def _build(make, precision: NodePrecision, device: str, at: str) -> torch.nn.Module:
+        """Construct under ``precision``'s param dtype so no fp32 copy of the
+        weights is allocated, then apply the policy before the weights load, so
+        its fp32 islands receive the checkpoint's values unrounded. ``at`` is the
+        module's path in the node's submodule, which the policy's globs name."""
+        torch.set_default_dtype(precision.param_dtype)
         try:
-            return make().to(device)
+            return apply_precision(make().to(device), precision, at)
         finally:
             torch.set_default_dtype(torch.float32)
 
