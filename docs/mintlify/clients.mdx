@@ -55,7 +55,7 @@ print(reply.choices[0].message.content)
 
 - `api_key` can be any string unless the server sets a key ([API key](/serving#api-key)), and the client sends it as `Authorization: Bearer <key>`.
 - The `model` field is read only when the deployment serves LoRA adapters, where it names one ([LoRA adapters](/models/lora)).
-- The routes a model serves are in the [OpenAI coverage table](/reference/http-api#openai-coverage). A route the model does not serve answers 404, so use `/generate` or the SDK for it.
+- The OpenAI column of the [model matrix](/models#matrix) lists the routes each model serves. A route the model does not serve answers 404, so use `/generate` or the SDK for it.
 - A field that is not an OpenAI field (`top_k`, `repetition_penalty`, a model's own knob) goes in `extra_body` and reaches the model as `model_kwargs` ([Generation parameters](/reference/generation-parameters)).
 - Media references (`image_url` parts, a video route's `image` or `video`) are data URLs. An `http(s)` URL is fetched only when the server sets `MSTAR_ALLOW_REMOTE=1`.
 - Image and video results come back inline as `b64_json`, and `response_format: "url"` is refused.
