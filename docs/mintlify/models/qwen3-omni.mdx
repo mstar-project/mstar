@@ -36,7 +36,7 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
      {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "Prompts up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair."}]}
 ]} />
 
-Every config except the long-prompt one serves 32768 tokens a request. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+Every config except the long-prompt one serves 32768 tokens a request.
 
 ## Send a request {#request}
 

@@ -32,7 +32,7 @@ Each key has a one-GPU default.
    "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "One GPU", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
 ]} />
 
-Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
 
 ## Send a request {#request}
 

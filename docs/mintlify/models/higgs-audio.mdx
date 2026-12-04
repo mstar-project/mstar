@@ -23,8 +23,6 @@ The audio encoder and language model share one GPU. Offline deployments need bot
    "configs": [{"file": "higgs_audio.yaml", "gpus": 1, "name": "One GPU", "layout": "The audio encoder and the LLM on one worker", "tested": "H200, Nov 2026"}]}
 ]} />
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

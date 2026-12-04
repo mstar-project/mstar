@@ -37,7 +37,7 @@ Each default runs on one GPU. The multilingual extra installs the Japanese and C
      {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
 ]} />
 
-The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+The split configs help only because CUDA MPS lets the two workers' kernels overlap. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
 
 ## Send a request {#request}
 

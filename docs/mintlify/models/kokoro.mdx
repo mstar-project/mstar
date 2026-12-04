@@ -27,8 +27,6 @@ Text input needs Python 3.12 for the `misaki` pronunciation packages. On Python 
      {"file": "kokoro_bf16.yaml", "gpus": 1, "name": "bfloat16 vocoder", "layout": "One worker, vocoder trunk in bfloat16", "use": "More throughput. The float32 default is the parity-tested path."}]}
 ]} />
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

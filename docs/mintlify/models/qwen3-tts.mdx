@@ -41,7 +41,7 @@ Every checkpoint also needs `qwen-tts`. The commands install it with `--no-deps`
      {"file": "qwen3tts_base_split.yaml", "gpus": 1, "name": "Three workers", "layout": "Talker, codec and RefEncoder on three workers on GPU 0, mps: true", "use": "More throughput from concurrency 8 up."}]}
 ]} />
 
-Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. `mps: true` is NVIDIA only and needs `nvidia-cuda-mps-control` on `PATH`.
 
 ## Send a request {#request}
 

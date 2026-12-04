@@ -27,8 +27,6 @@ The default runs the language model, flow model and vocoder on one GPU. The opti
      {"file": "cosyvoice3_split.yaml", "gpus": 1, "name": "Flow and vocoder apart", "layout": "Flow and vocoder on a second worker on the same GPU, batches of 16, mps: true", "use": "More throughput, at about 67 GB of GPU memory."}]}
 ]} />
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

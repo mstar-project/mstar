@@ -38,8 +38,6 @@ Both keys serve the same checkpoint. For the two Intel configs, see [Intel XPU](
 
 A [walk](/architecture#graph-walks) is one path a request takes through the model, such as prefill, decode or image generation. A custom config that gives the LLM's walks to different GPUs lists `image_gen_head`, `image_gen`, `image_gen_guided2` and `image_gen_guided3` under the GPU that generates images, as `configs/bagel_pd_disaggregated.yaml` does.
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

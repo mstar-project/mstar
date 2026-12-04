@@ -115,6 +115,10 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
         {config.tested && <span>Ran on {config.tested}</span>}
         <a href={"#" + (checkpoint.request || request)}>Send a request</a>
       </p>
+      <p className="mstar-deploy-own">
+        These configs are in the repo's configs folder. To start from one with the wheel installed, or to
+        write your own, see <a href="/serving#custom-configs">Use your own config</a>.
+      </p>
     </div>
   );
 };

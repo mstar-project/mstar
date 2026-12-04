@@ -33,8 +33,6 @@ Both configs set `max_concurrent_requests: 16`. Every per-session resource is si
 Raise the cap together with the `max_slots` of `mamba_state`, `encoder_state`, `encoder_front`, `codec_state` and `talker_prev` (the cap plus one spare slot that padding rows use), `encoder_kv` (the cap), and the `max_num_pages` of `nano_kv` and `talker_kv`. The server refuses to start with a cap one of them cannot hold.
 </Accordion>
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

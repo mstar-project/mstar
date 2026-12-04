@@ -29,7 +29,7 @@ Request access to both Hugging Face repositories, [the fine-tuned weights](https
      {"file": "orpheus_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "LLM at TP2"}]}
 ]} />
 
-`mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`. Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+`mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`. Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
 
 ## Send a request {#request}
 

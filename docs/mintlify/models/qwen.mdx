@@ -41,7 +41,7 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
    "configs": [{"file": "qwen3_8_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs."}]}
 ]} />
 
-Every config sets `max_seq_len: 32768` and warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+Every config sets `max_seq_len: 32768` and warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
 
 ## Send a request {#request}
 

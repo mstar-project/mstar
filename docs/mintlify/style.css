@@ -397,6 +397,11 @@ table td:last-child {
   margin: 0;
 }
 
+.mstar-recipe-summary .mstar-card-io {
+  margin: 0;
+  padding: 0;
+}
+
 /* The checkpoint and config picker on a recipe page (snippets/deploy-command.jsx). */
 .mstar-deploy {
   margin: 12px 0 24px;
@@ -489,11 +494,19 @@ table td:last-child {
   font-size: 0.8rem;
 }
 
-.mstar-deploy-meta a {
+.mstar-deploy-meta a,
+.mstar-deploy-own a {
   color: #2f5597;
   font-weight: 600;
 }
 
-.dark .mstar-deploy-meta a {
+.mstar-deploy-own {
+  margin: 8px 0 0;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+}
+
+.dark .mstar-deploy-meta a,
+.dark .mstar-deploy-own a {
   color: #a9bce0;
 }

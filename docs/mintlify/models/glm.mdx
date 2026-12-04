@@ -37,8 +37,6 @@ The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights
      {"file": "glm5_next_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step. It serves greedy requests only."}]}
 ]} />
 
-A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Send a request {#request}
 
 Once `/health` returns 200, run either example from a second terminal.

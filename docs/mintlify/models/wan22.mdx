@@ -25,7 +25,7 @@ Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this mod
      {"file": "wan22_cfg2_sp2_4gpu.yaml", "gpus": 4, "name": "CFG2 × SP2", "layout": "cfg_size: 2 and sp_size: 2", "use": "The lowest latency for one request. Split the guidance branches first, then add sp_size."}]}
 ]} />
 
-`sp_size` must divide the DiT's 24 attention heads. [Choose a layout](/serving#placement) explains what each layout does. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+`sp_size` must divide the DiT's 24 attention heads. [Choose a layout](/serving#placement) explains what each layout does.
 
 ## Send a request {#request}
 

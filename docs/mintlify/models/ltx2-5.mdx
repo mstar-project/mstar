@@ -26,7 +26,7 @@ Put `ffmpeg` on the server’s path to mux audio and video. The video generation
      {"file": "ltx2_5_sp2.yaml", "gpus": 2, "name": "SP2", "layout": "sp_size: 2 on the DiT", "use": "For single requests, where it was the fastest layout on two H100s. Each GPU holds the whole DiT and half the video tokens. It captures 544x960 only."}]}
 ]} />
 
-[Choose a layout](/serving#placement) explains what each layout does. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
+[Choose a layout](/serving#placement) explains what each layout does.
 
 ## Send a request {#request}
 
