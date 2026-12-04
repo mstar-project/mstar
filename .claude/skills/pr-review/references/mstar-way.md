@@ -199,8 +199,8 @@ Paths are on `main`; grep the symbol if a file has moved.
   their consumer walk (AGENTS.md invariant 12).
 - Streaming readiness (`is_ready_for_streaming`, `mstar/graph/base.py`): a node missing only
   streaming inputs is ready when a chunk arrives. That is how "waiting for more input" is expressed.
-- Initial inputs: `process_prompt` and `get_initial_forward_pass_args` (`mstar/model/base.py`) turn
-  the API request into the first edges, once.
+- Initial inputs: `process_prompt` (`mstar/model/base.py`) turns the API request into the first
+  edges, once.
 - Examples: Qwen3-Omni (thinker → talker), `nemotron_duplex`, Orpheus, fish_s2_pro.
 
 **State** (`mstar/engine/resources/`)
@@ -248,7 +248,7 @@ Paths are on `main`; grep the symbol if a file has moved.
   partitions and a streaming edge with a chunk policy. No coordinator object.
 - **A flow or diffusion denoiser:** a fixed step count known at ingestion, so a `Loop` with the
   overshoot step exited early in `prepare_inputs`.
-- **Chunked prefill (#365).** A node re-queued for the same request, a cursor in `ChunkProgress`,
+- **Chunked prefill (#365).** A node re-queued for the same request, a cursor in a ChunkProgress record,
   outputs held until the last chunk, plus flags to stop speculation and a special row type to patch
   what the runtime couldn't see: a graph loop built outside the graph runtime, first reviewed as a
   cleanup of scattered state.

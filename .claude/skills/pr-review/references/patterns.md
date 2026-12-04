@@ -32,7 +32,7 @@ Partly AGENTS.md invariant 1 (resources, capture).
 Partly AGENTS.md S4.
 - Separate preprocess functions for captured and eager paths where only one part differs (#121).
   Two RNG offset counters for the eager and graph samplers where one row could serve both (#312).
-  A near-copy of `agree_across_ranks` differing only in `amax` vs `amin` (#341).
+  A near-copy of a helper named agree_across_ranks differing only in `amax` vs `amin` (#341).
 - Also: drop a legacy "no partitions" path for one default partition (#26); one lockstep-instance
   interface instead of combining TP and SP on the fly (#143); loop over specs instead of repeated
   if/else (#216).
@@ -94,7 +94,7 @@ and shared adapters.
 - Shared logic between speculative and non-speculative paths (#224); a block better as `__eq__` on
   its dataclass (#185); hoisted `columns.*.append` calls better as `columns.add_row(...)` (#368).
 - Also: an abort that also does the cleanup instead of callers calling both (#136); a setter
-  instead of reaching into `cache_manager._plan_states` (#82).
+  instead of reaching into the cache manager's private _plan_states (#82).
 - Look for: long inline blocks in big loops (`worker.py`); callers that must call two things in
   order; code touching another class's private fields; multi-field comparisons inline.
 
@@ -121,8 +121,8 @@ Usually P3 with "Nit:", unless the issue hides a bug.
 
 ### B1. Names are accurate and general
 Ruff does not check this. Report a name only when it is wrong, not for taste: shared code named
-after one model, protocol or parallelism mode (`mrope_pos_advance` → `custom_pos_advance`, #82;
-`local_uuids` rather than a protocol-specific name, #156); a clash with an existing component (a
+after one model, protocol or parallelism mode (#82 asked for custom_pos_advance over a helper named mrope_pos_advance;
+local_uuids rather than a protocol-specific name, #156); a clash with an existing component (a
 "conductor" that isn't the conductor, #169; `stats` vs `_arena.stats`, #168); a name left after its
 meaning changed (`tp_groups` once SP joined, #143); a hook named for less than it does (#286).
 
@@ -192,7 +192,7 @@ AGENTS.md invariant 9: a row in `docs/environment_variables.rst` (#164, #185).
   loop that exits before `synchronize` and `commit_done.set()` (#275); a hard-coded "server_error"
   where `_fail_request` maps `ValueError` to 400 (#296); swallowed errors (`.ok()`,
   `unwrap_or_default`) and a failed stream ending with `finish_reason: stop` (#169); missing
-  `abort_step` on error paths (#275). Also security: path traversal through upload filenames and
+  calls to a helper named abort_step on error paths (#275). Also security: path traversal through upload filenames and
   arbitrary delete in a frontend (#169). Look at new `except` blocks, early returns inside loops
   holding events or locks, hard-coded error types, and each route's exception-to-status mapping.
 - **C2. Run it.** Reviewers ran PRs on GPUs, sent malformed requests at both frontends, ran soak
@@ -227,3 +227,9 @@ AGENTS.md invariant 9: a row in `docs/environment_variables.rst` (#164, #185).
 - **C16. Port natively instead of wrapping upstream** (#150).
 - **Benchmark honesty.** Dropping EOS undercounts `ignore_eos` throughput (#340); default configs
   should match the concurrency behind the numbers (#251).
+
+## Design patterns that have worked (not rules; don't cite)
+
+**One hook that returns a policy object, rather than several parallel hooks.** Chunked prefill first added four methods to the submodule base class (whether a walk is chunkable, its token budget, how its outputs accumulate, whether it reuses a cached prefix). They became one get_chunking_policy(graph_walk) -> ChunkingPolicy (#365, open PR), a frozen dataclass with a callable field for the one dynamic case, which the engine caches per (node, walk). A submodule author implements one thing per concern and sees every option in one place, and the engine doesn't rebuild the answer every step.
+
+**If a structural restriction can be enforced at startup, enforce it at startup.** Speculating into a chunkable (node, walk) isn't safe, since chunks are cut at schedule time from lengths a speculative batch doesn't know yet. Rather than the worker filtering speculation targets at runtime, the chunkable pairs are computed once when submodules load and passed to the graph runtime's constructor (#365, open PR), and the runtime never returns them from `speculate_node`. A component that can't produce the forbidden thing is safer than call sites that each have to remember to check.

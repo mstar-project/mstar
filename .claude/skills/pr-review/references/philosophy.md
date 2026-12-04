@@ -1,7 +1,7 @@
 # The mstar philosophy
 
 mstar's design principles, each with the questions to ask of a diff. AGENTS.md states the rules
-(invariants 1–14, style rules S1–S4) and [patterns.md](patterns.md) the concrete review checks
+(invariants 1–15, style rules S1–S4) and [patterns.md](patterns.md) the concrete review checks
 (A1–A10, B1–B13, C1–C16). This file is why those exist, plus the values neither writes down; a
 section AGENTS.md already says in full points there. The philosophy pass (SKILL.md §4.10) applies
 it. Cite a miss as "mstar philosophy §N".
@@ -206,8 +206,8 @@ Maps to: AGENTS.md "Testing" (`CPU_TEST_PATHS` and `NOT_CPU_CORE` in
 
 A hook a model must implement isn't finished until `docs/adding_models.rst` says what it returns
 and when. Comments are short, explain the non-obvious, and are written for someone who didn't see
-the debugging session. Names describe the general concept (`custom_pos_advance`, not
-`mrope_pos_advance`). Aggregates are typed.
+the debugging session. Names describe the general concept (#82 asked for custom_pos_advance over a
+shared helper named mrope_pos_advance). Aggregates are typed.
 
 Maps to: S1, S2; invariant 9; B1, B3, B6, B8, B10, B13, C5.
 
@@ -232,7 +232,7 @@ resolution below, and ask why if the PR doesn't say.
   architectures competes with flexibility across backends, architectures win.
 - **A fast path for one model vs. a model-agnostic design.** Welcome the optimization, but as an
   opt-in helper or declared policy the engine provides, not in one model's code (invariant 1's
-  `keep_final_chunk_samples` example).
+  keep_final_chunk_samples example, #365, open PR).
 - **Determinism and parity vs. speed.** Parity with the reference is required; bit-exact
   determinism across batch compositions is not bought at a large cost (20% slower decode is not
   worth it). An output change is a finding if `main` doesn't show it, not if it is within the noise

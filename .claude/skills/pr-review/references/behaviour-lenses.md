@@ -100,8 +100,8 @@ For every new reliance on something outside the diff, find where it is pinned an
   description cites. CPU CI never imports them, so they rot unnoticed. Trace each assertion such a
   harness makes through the code it hits on the merged tree. Check each test fake or stub
   against the real class it stands in for, since a fake that still has a method `main` removed hides
-  the crash. (#822's harnesses called `enter_compute` and `prefix_key_streams` after `main` changed
-  both; #948 called `get_sp_config_for_node` after `main` removed it, and a test stub hid that;
+  the crash. (#822's harnesses called enter_compute and prefix_key_streams after `main` changed
+  both; #948 called get_sp_config_for_node after `main` removed it, and a test stub hid that;
   #870, #871 and #873 measured before #938 and #1075 flipped defaults they depend on.)
 
   Check too that every base-class hook the PR overrides, and every registry it adds to, still

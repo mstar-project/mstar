@@ -17,61 +17,28 @@ Invariant 10 in [AGENTS.md](../../../AGENTS.md) is the rule this skill serves: a
 source .venv/bin/activate
 ```
 
-FlashInfer JIT-compiles kernels on first use and shells out to `ninja`, which lives in `.venv/bin/`. Off `PATH`, the server starts fine and then every request fails with `FileNotFoundError: 'ninja'`. The JIT cache is shared across branches, so the first run on a cold cache pays a one-time compile cost — let warmup absorb it before trusting numbers.
+FlashInfer JIT-compiles kernels on first use and shells out to `ninja`, which lives in `.venv/bin/`. Off `PATH`, the server starts fine and then every request fails with `FileNotFoundError: 'ninja'`. The JIT cache is shared across branches, so a cold cache pays a one-time compile; let warmup absorb it.
 
-On a shared box: pick explicit GPUs and check `nvidia-smi` first, then again during the run to catch someone else double-booking. Check the port is free before claiming it (`--port`).
+On a shared box, pick explicit GPUs and check `nvidia-smi` before and during the run to catch someone else double-booking.
 
 ## Start a server
 
-**Start and stop every server through [`scripts/server.sh`](scripts/server.sh)**, M*'s and the competitors' alike. It refuses a busy port, records the real server PID rather than a wrapper's, fails fast with the log tail if the server dies during startup, checks that the process answering `/health` is the one it started, and on `stop` escalates from SIGINT to the process group and reaps the session's leftovers. Each of those has cost a run (or a whole A/B) when done by hand:
+**Start and stop every server through [`scripts/server.sh`](scripts/server.sh)**, M*'s and the competitors' alike; its header says what it guards against (a busy port, a wrapper PID, a crash during startup, orphaned workers) and how to call it. Each of those has cost a run, or a whole A/B, when done by hand.
 
 ```
 CUDA_HOME=... PYTHONPATH=$WT .claude/skills/benchmarking/scripts/server.sh start main 8100 -- mstar serve <model> --gpus 0
-.claude/skills/benchmarking/scripts/server.sh start vllm 8200 --timeout 1200 -- vllm serve <model> ...
-.claude/skills/benchmarking/scripts/server.sh status
 .claude/skills/benchmarking/scripts/server.sh stop main
 ```
 
-`server.sh mps-start <gpu>` / `mps-stop <gpu>` run a per-user MPS daemon for one GPU. Several worker processes on one GPU (M*'s per-node workers, vllm-omni's stages) otherwise time-slice it instead of overlapping kernels; measure with and without, and give the competitor the same. MPS clients see the daemon's GPU as device 0, so a client launched with `CUDA_VISIBLE_DEVICES=<physical index>` finds no GPU.
+`server.sh mps-start <gpu>` runs a per-user MPS daemon for one GPU. Several worker processes on one GPU (M*'s per-node workers, vllm-omni's stages) otherwise time-slice it instead of overlapping kernels; measure with and without, and give the competitor the same. MPS clients see the daemon's GPU as device 0, so a client launched with `CUDA_VISIBLE_DEVICES=<physical index>` finds no GPU.
 
-The rest of this section is what the script does for you, and why.
+`--gpus` must supply at least as many devices as the config's `ranks:` lists use (a `tp2_sp2` config wants four); the YAML is the authority.
 
-```bash
-mstar serve <model> --gpus 0,1          # mstar serve -h lists the models
-mstar serve <model> --gpus 0,1 --config configs/<name>.yaml
-```
+**Transport:** benchmark over SHM, the default `--tensor-comm-protocol`. A tensor that does not fit the arena spills to a per-tensor file, with an `ARENA: spilling` warning in the server log; the arena's sizing knobs are in `docs/environment_variables.rst`. **TCP is very high variance — never use it for numbers**, though an occasional untimed smoke test over TCP confirms the path works.
 
-The default config is the standard one; the others in `configs/` cover stress testing and the TP configurations. `--gpus` must supply at least as many devices as the config's rank list uses — check the `ranks:` lists in the YAML, which is the authority (a `tp2_sp2` config wants four).
+**If you stop a server by hand,** never `pkill -f`: a pattern that also appears in your own command line kills your shell. And a non-graceful kill leaves the conductor and workers (`multiprocessing` spawns) holding GPU memory and IPC handles, so confirm with `nvidia-smi` that the memory came back before the next start.
 
-**Poll `/health` for readiness. Do not grep the log for "Application startup complete".**
-
-```bash
-curl -sf http://127.0.0.1:$PORT/health
-```
-
-If another server still holds the port, the Python frontend (`--python-frontend`) logs startup-complete and only *afterwards* logs `[Errno 98] address already in use`. A log-grep readiness check sails straight past that and every request then fails with connection-refused. `mstar-server`, the default, stops with `mstar-server: could not listen on http://…: Address already in use` and `mstar serve` exits 3, but a `/health` poll still answers from whatever holds the port, so check the port is free before starting.
-
-**Transport:** benchmark over SHM, which is the default `--tensor-comm-protocol` and the safe single-node choice. SHM is the Rust shared-memory arena. Its segment size and count come from the size of `/dev/shm` unless `MSTAR_SHM_ARENA_SEGMENT_MB` / `MSTAR_SHM_ARENA_MAX_SEGMENTS` are set (each process logs them at startup), and a tensor that does not fit spills to a per-tensor file, with an `ARENA: spilling` warning in the server log. **TCP is very high variance — never use it for numbers.** Do run an untimed functional smoke test with `--tensor-comm-protocol TCP` occasionally to confirm the path works.
-
-## Stop a server
-
-**Never `pkill -f`.** List with `ps` / `pgrep -a`, pick the PID, and signal it (`kill -INT <pid>`, or `kill -INT -- -<pgid>` for its process group).
-
-`SIGINT` (Ctrl-C) on the `mstar` process shuts the whole deployment down gracefully. Give it up to a minute. You normally do not need to clean up processes individually.
-
-`pkill -f` / `pgrep -f` with a pattern that also appears in your own command line match your own shell: the kill takes the shell down, and a watcher loop polling `pgrep -f` never exits. Likewise a bare `wait` in a script that started the server with `&` waits on the server forever.
-
-**But killing it non-gracefully does not kill its workers.** The conductor and workers are `multiprocessing` spawns; orphaned, they hold both their GPU memory and their IPC handles, and the next server fails to start. After any hard kill, reap the tree:
-
-```bash
-pgrep -a -u "$USER" -f 'mstar.cli.main serve'
-pgrep -a -u "$USER" -f 'multiprocessing'
-pgrep -a -u "$USER" -f 'torch/_inductor/compile_worker'
-```
-
-Then confirm with `nvidia-smi` that the memory actually came back. Tens of GB in use with no server of yours running means orphans. Leftover IPC socket files under `/tmp/mstar_${USER}_<port>/` (or `--socket-path-prefix`) are harmless and persist between runs — what breaks a new server is a *live* process still holding one.
-
-**`benchmark.worker_phases.server` starts the server in its own process group**, separate from the wrapper's. Signalling the wrapper's group leaves the server running; the next arm's wrapper then refuses to start, and a client that doesn't check keeps benchmarking the previous arm's server. In a scripted A/B, stop both groups, check the port is free before each arm, and log which checkout each arm imported (`python -c 'import mstar; print(mstar.__file__)'` with the arm's environment) so you can verify every number came from the build you think it did.
+**`benchmark.worker_phases.server` starts the server in its own process group**, separate from the wrapper's. Signalling the wrapper's group leaves the server running; the next arm's wrapper then refuses to start, and a client that doesn't check keeps benchmarking the previous arm's server. In a scripted A/B, stop both groups, check the port is free before each arm, and log which checkout each arm imported (`python -c 'import mstar; print(mstar.__file__)'` with the arm's environment).
 
 ## Run a benchmark
 
@@ -103,13 +70,13 @@ Give every run its own `--output-dir` — the example scripts hardcode `.bench_o
 
 **Always check `failed` in `results.json` before believing a number.** A run where every request returned HTTP 500 still produces a plausible wall time and throughput.
 
-**Prefer output-length-agnostic metrics.** How much text or audio gets produced varies run to run, because it depends on how requests happened to batch. TTFT, RTF for audio, and throughput in tok/s or audio-sec/s are robust; req/s and total benchmark time are not.
+**Prefer output-length-agnostic metrics.** How much text or audio gets produced varies run to run with how requests batched. TTFT, RTF for audio, and throughput in tok/s or audio-sec/s are robust; req/s and total benchmark time are not.
 
-This holds across systems even when the input is identical. Against a competitor, report speech throughput as audio-sec/s, never req/s: two systems reading the *same words* can produce different amounts of audio (different TTS sampling, conditioning or voice), and req/s rewards the one that says less. MiniCPM-o vs vllm-omni on a read-aloud set made this concrete: M* produced 4-9% more audio per request for identical text, so req/s understated it by that much. Also check the systems are producing the same content at all: thinker-talker models given different system prompts write different replies (vllm-omni's ran ~40% longer), and then neither metric compares serving. A read-aloud prompt set ("read this text aloud exactly") fixes the words; compare each side's audio length against the reference model's on the same text to know whose speech rate is faithful.
+Against a competitor, report speech throughput as audio-sec/s, never req/s: two systems reading the *same words* can produce different amounts of audio, and req/s rewards the one that says less. MiniCPM-o vs vllm-omni on a read-aloud set made this concrete: M* produced 4-9% more audio per request for identical text, so req/s understated it by that much. Also check the systems are producing the same content at all: thinker-talker models given different system prompts write different replies (vllm-omni's ran ~40% longer), and then neither metric compares serving. A read-aloud prompt set ("read this text aloud exactly") fixes the words; compare each side's audio length against the reference model's on the same text to know whose speech rate is faithful.
 
 ## CPU-bound or GPU-bound
 
-Answer this before optimizing anything. It is what `benchmark/worker_phases/` is for (see its [README](../../../benchmark/worker_phases/README.md)):
+Answer this before optimizing anything, with `benchmark/worker_phases/`. Its [README](../../../benchmark/worker_phases/README.md) says how to run it, which phases are waits and which are work, and how to read `event_sync`; read that table before drawing any conclusion.
 
 ```bash
 python -m benchmark.worker_phases.server \
@@ -117,19 +84,13 @@ python -m benchmark.worker_phases.server \
     --period 100 --server-log /tmp/run.log
 ```
 
-Reading the table:
+Patterns the README doesn't spell out:
 
-- **`event_sync` is the only real GPU wait.** Near zero → you are **CPU-bound**. A sizeable value → there is a **GPU-bound** component, and the next step is profiling kernels, not shaving Python. For a firm answer, measure GPU busy time from an nsys capture (the README says how); it cannot be derived from the table.
-- **`await_gpu` is not that signal.** It is waiting for the CPU part of the GPU thread.
-- **`check_stop` is a side-stream D2H**, not pure Python/Rust CPU work.
-- **A host sync hides in whatever phase encloses it** and makes `event_sync` look smaller. An unexpectedly expensive `prepare_inputs` is the usual tell.
 - **ITL ≈ k × `iter_total` at steady concurrency** means rows alternate between steps: something keeps them out of speculation (see the async-worker skill).
 - **A worker's `gpu_exec` mean ≫ median** means a few huge steps (an eager fallback, a batch split into tiny groups, a recompile), not general slowness. Check the batch sizes the step actually runs.
 - **Workers sharing a GPU time-slice it** unless MPS is on. Sum `gpu_exec` per worker against wall time: a stage stepping at small batch can starve one at large batch.
 
-The README's table of which phases are waits and which are work is worth reading before you draw any conclusion. Summing a wait into a work total is the most common way to misread this output.
-
-Prefer this over `mstar/profile/` for worker-level timing — the profile output is per-request and much harder to read. If you suspect the slowdown is *above* the worker, at the API server, then `--log-stats` (which is `mstar/profile/`) is the only thing that sees it.
+If you suspect the slowdown is *above* the worker, at the API server, then `--log-stats` (which is `mstar/profile/`) is the only thing that sees it.
 
 ## A/B a branch against main
 
@@ -146,15 +107,11 @@ find mstar -name __pycache__ -type d -prune -exec rm -rf {} +
 python -c "import mstar, mstar.conductor.conductor, mstar.worker.worker"
 ```
 
-**Report a delta only from arms run back to back in one allocation**, two or more repetitions each. A comparison across allocations or nodes is not evidence.
+**Report a delta only from arms run back to back in one allocation**, two or more repetitions each; a comparison across allocations or nodes is not evidence. Across several models, run branch and main for one model before moving to the next, so drift in machine load isn't attributed to the code.
 
 **Two arms never share a GPU at the same time.** That covers a reference/oracle run against the server as much as two builds: when nothing is being timed, run them in parallel on different GPUs; when something is, run them back to back.
 
-**A sweep pins the code it measures.** A background sweep that starts a server per cell imports whatever is in the tree at that moment, so editing the tree mid-sweep makes later cells run new code against configs meant for the old (or fail to start). Run long sweeps from a separate worktree, and don't touch that worktree until the sweep finishes.
-
-Never run two things that touch the repo at once — a `git checkout` racing a server start produces exactly this failure.
-
-Keep the two sides **adjacent in time**: run branch and main for one model back to back before moving to the next model, so drift in machine load doesn't get attributed to the code change.
+**A sweep pins the code it measures.** A background sweep that starts a server per cell imports whatever is in the tree at that moment, so editing the tree mid-sweep makes later cells run new code against configs meant for the old (or fail to start). Run long sweeps from a separate worktree, and don't touch that worktree until the sweep finishes; a `git checkout` racing a server start fails the same way.
 
 ## Profiling a gap against another engine
 
@@ -174,7 +131,7 @@ Comparing against vLLM or SGLang has its own ways to go wrong.
 
 ## Three traps that produce fake regressions
 
-**1. Kernel selection changes across server processes.** Compilation tunes kernels at startup (`-O1`: coordinate descent; `-O2`: also the GEMM template search; `COMPILE_LEVELS` in `mstar/engine/accelerator_graph_runner.py`). Inductor benchmarks candidate kernels at compile time and keeps the fastest by measured wall time — and those measurements are noisy, so two processes running *identical* code can select different kernels. That changes float accumulation order and perturbs logits in the low bits. Greedy stages are unaffected (argmax rarely flips), but any sampled stage can flip a token, and one flipped token changes the whole downstream generation. Observed on qwen3-omni: identical byte totals across repeats within one process, but mean audio duration 55.6s vs 59.0s across two processes of the same code. It moves throughput too, not only sampled output: the same Whisper code over four restarts gave 368–455 RTFx at c=32, while c=1 stayed within ~1%. So don't attribute a cross-process difference to the branch; sample several processes per side, and treat a high-concurrency delta under ~10% as noise until it survives several restarts. When the change can be switched at runtime, run both arms on one build rather than two. A warm compile cache reloads the previous process's picks instead of drawing new ones, so for any cross-process A/B or restart sampling give every boot a fresh empty `TORCHINDUCTOR_CACHE_DIR` (Triton's kernels follow it unless `TRITON_CACHE_DIR` is already set, e.g. inherited from a launcher that imported `mstar.engine`; unset it too. FlashInfer's JIT cache stays warm): Qwen3-TTS at `-O1` showed a fake −5.8% at c=1 with a warm cache per arm, and overlapping ranges with fresh caches per boot. One cache shared by both arms holds only the kernels the branch didn't change fixed; a changed kernel is still one draw per arm.
+**1. Kernel selection changes across server processes.** Compilation tunes kernels at startup (`-O1`: coordinate descent; `-O2`: also the GEMM template search; `COMPILE_LEVELS` in `mstar/engine/accelerator_graph_runner.py`). Inductor keeps the fastest candidate by noisy measured wall time, so two processes running *identical* code can select different kernels, with a different float accumulation order. Greedy stages rarely flip, but any sampled stage can flip a token, and one flipped token changes the whole downstream generation. Observed on qwen3-omni: identical byte totals across repeats within one process, but mean audio duration 55.6s vs 59.0s across two processes of the same code. It moves throughput too, not only sampled output: the same Whisper code over four restarts gave 368–455 RTFx at c=32, while c=1 stayed within ~1%. So sample several processes per side, and treat a high-concurrency delta under ~10% as noise until it survives several restarts. When the change can be switched at runtime, run both arms on one build. A warm compile cache reloads the previous process's picks, so for any cross-process A/B give every boot a fresh empty `TORCHINDUCTOR_CACHE_DIR` (Triton's kernels follow it unless `TRITON_CACHE_DIR` is already set, e.g. inherited from a launcher that imported `mstar.engine`; unset it too. FlashInfer's JIT cache stays warm): Qwen3-TTS at `-O1` showed a fake −5.8% at c=1 with a warm cache per arm, and overlapping ranges with fresh caches per boot. One cache shared by both arms holds only the kernels the branch didn't change fixed; a changed kernel is still one draw per arm.
 
 **2. The first request of a new shape pays compilation, not inference.** That cost lands entirely on one request and reads like a tail regression. Concrete case: in the VBench I2V set, `req7` is the first landscape image (1024x672; req0-6 are portrait) and takes ~23s where its neighbours take ~7s. `req9` is also landscape and is *not* slow, because req7 already paid. Re-running confirms it — req7 drops from 23.8s to 6.7s. When a p95 or p99 moves on a generation benchmark, check whether one request is carrying a compile, and compare compile cost and steady-state cost separately: a branch can be slower to compile and faster to run.
 
@@ -205,4 +162,4 @@ How many repeats, and how large a delta counts as real, depend on the model and 
 - **Size a readiness wait for the slowest model's cold compile, not the one you developed against.** A 15-minute `/health` poll was ample for orpheus and expired midway through qwen3-omni's first Inductor compile, which then left the server running and holding its GPUs after the harness had given up on it.
 - **`--ignore-eos` isn't safe for every model.** It's the right default for plain text output, but Qwen3-Omni's talker has undefined behavior past EOS and crashes on stale SHM reads, which looks like a regression.
 - **Two servers on one machine need distinct socket prefixes.** The default prefix is keyed on the port (`/tmp/mstar_<user>_<port>/`), so distinct ports are enough when `--socket-path-prefix` is left unset. Two servers given the same explicit prefix share the ZMQ IPC sockets, and one server's handshake gets taken by the other.
-- **A stale Rust build is refused at startup** in a checkout, the extension and `mstar-server` alike (a binary named by `--rust-frontend-bin` or `MSTAR_SERVER_BIN` only gets a warning, so check the log). Run the printed rebuild command after merging or rebasing onto a `main` that touched `rust/`, and after copying a tree over (`git archive | tar x`, `rsync -a`): its `touch` makes cargo rebuild sources that kept old mtimes.
+- **A stale Rust build stops the server at startup**; run the rebuild command it prints, as given (AGENTS.md "Testing").
