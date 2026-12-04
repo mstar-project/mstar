@@ -11,6 +11,7 @@ from jinja2 import TemplateError
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -56,6 +57,7 @@ from mstar.model.glm5_next.config import (
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
+    ByteLevelTextOutput,
     capture_ladder,
     check_loaded,
     load_snapshot_tokenizer,
@@ -75,7 +77,7 @@ DEFAULT_SAMPLING = MappingProxyType({"temperature": 1.0, "top_p": 0.95})
 QUANT_METHODS = ("fp8",)
 
 
-class Glm5NextModel(Model):
+class Glm5NextModel(ByteLevelTextOutput, Model):
     """GLM-5.3-Flash: 320B hybrid KDA/MLA MoE causal LM, text in / text out."""
 
     DECODE_LOOP = "decode_loop"
@@ -138,7 +140,6 @@ class Glm5NextModel(Model):
         # "byte" maps UTF-8 bytes to token ids for reduced serve (no HF IO).
         self._tokenizer_mode = kwargs.get("tokenizer_mode", "hf")
         self._tokenizer = None
-        self._detokenizer = None
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         self.sampling_defaults = sampling_defaults(
             generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
@@ -191,6 +192,8 @@ class Glm5NextModel(Model):
                     layout=KVLayout.MLA,
                     kv_lora_rank=self.config.kv_lora_rank,
                     qk_rope_head_dim=self.config.mla_cache_kpe,
+                    # the LLM runs outside autocast; its latents are in the trunk's dtype
+                    dtype=self.kda_conv_dtype,
                 ),
             ),
             AttentionSpec(
@@ -437,19 +440,7 @@ class Glm5NextModel(Model):
         **kwargs,
     ) -> bytes:
         if modality == "text":
-            token_ids = output.flatten().tolist()
-            if self._tokenizer_mode == "byte":
-                # Synthetic reduced models emit arbitrary byte ids; never
-                # touch the HF tokenizer.
-                return bytes((t & 0xFF) for t in token_ids)
-            # The tokens' raw bytes (byte-level BPE): a character split across
-            # tokens reaches the client whole, where decoding each token alone
-            # gives U+FFFD. Special tokens drop, as with skip_special_tokens.
-            if self._detokenizer is None:
-                from mstar.model.utils import ByteLevelDetokenizer
-
-                self._detokenizer = ByteLevelDetokenizer(self.tokenizer)
-            return self._detokenizer.to_bytes(token_ids)
+            return super().postprocess(output, modality, **kwargs)
         raise ValueError(f"Unsupported modality for GLM-5.3-Flash: {modality!r}")
 
     # -------------------------------------------------------------------
@@ -465,15 +456,23 @@ class Glm5NextModel(Model):
     # Model ABC: submodule loading
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """The dtypes the LLM is built and loaded in (bf16, with the params the
+        checkpoint stores fp32 re-widened), without autocast: the KDA conv and
+        delta rule, the router and mHC run in fp32 on purpose. No load cast also
+        keeps the KDA projections views into their fused weight."""
+        del node_name
+        return NodePrecision(None)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
-        sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
-            node_name, device, tp_group=tp_group, autocast_dtype=autocast_dtype,
+            # bf16: the node's policy keeps its build dtypes, so its param dtype is None
+            node_name, device, tp_group=tp_group, dtype=precision.param_dtype or torch.bfloat16,
         )
         self._submodule_cache[node_name] = submodule
         return submodule
@@ -483,7 +482,7 @@ class Glm5NextModel(Model):
         node_name: str,
         device: str,
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
         if node_name != "LLM":
             return None
@@ -505,8 +504,8 @@ class Glm5NextModel(Model):
         # fp32 params (restore_fp32_params)
         with torch.device("meta"):
             language_model = Glm5NextForCausalLM(self.config, comm_group=tp_group)
-        if autocast_dtype is not None:
-            language_model = language_model.to(autocast_dtype)
+        if dtype is not None:
+            language_model = language_model.to(dtype)
         language_model.to_empty(device=device)
         self._load_checkpoint(language_model, source, device, tp_group)
         process_weights_after_loading(language_model, torch.device(device))

@@ -11,7 +11,7 @@ import torch
 
 from mstar.distributed.communication import JointGroups
 from mstar.engine.resources.resident_hooks import ResidentHooks
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, require_unscaled_dtype
 from mstar.engine.resources.step import ADMIT_OK, AdmitOutcome, BucketKey, ResourceStep, StepContext
 
 if TYPE_CHECKING:
@@ -24,6 +24,7 @@ if TYPE_CHECKING:
         PiecewiseConfigType,
     )
     from mstar.engine.resources.attn.workspace import WorkspacePool
+    from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
 
 
@@ -54,6 +55,17 @@ class CGSlotKey:
     label: str
 
 
+def head_shards(group: JointGroups | None, tp_only: bool = False) -> int:
+    """How many ways a node's ranks split its attention heads: its TP and SP ranks (CFG ranks run
+    whole branches, every head), or TP alone (``tp_only``) where its pools place positions over the
+    SP ranks (``PagedKVConfig.context_parallel``), or for a resource over pools every SP rank
+    stores whole (``NodeResourceSpec.storage``)."""
+    if group is None:
+        return 1
+    tp = group.tp_group.world_size
+    return tp if tp_only else tp * group.sp_group.world_size
+
+
 @dataclass(frozen=True)
 class EngineResourceInfo:
     """What the engine has to offer a resource at build time.
@@ -65,10 +77,11 @@ class EngineResourceInfo:
     device: torch.device
     joint_comm_group: JointGroups | None = None
     transfer_engine_info: "TransferEngineInfo | None" = None
-    kv_dtype: torch.dtype = torch.bfloat16
-    # the dtype this resource's nodes compute in (their autocast dtype); None when they
-    # disagree or run outside autocast
+    # the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:
+    # autocast's, else the params'), on every worker; None when they disagree or one has none
     compute_dtype: torch.dtype | None = None
+    # each of its nodes' resolved dtype, to name them when there is no common one
+    node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
     # this resource's local nodes
@@ -85,15 +98,40 @@ class EngineResourceInfo:
     # the prefix caches this engine opens (`opening_prefix_caches`), decided
     # before any resource is built, for one that sizes itself by its own
     prefix_caches: frozenset[str] = frozenset()
+    # whether every SP rank holds this resource's heads whole, so they split over TP alone: its
+    # nodes' pools place positions over the SP ranks (``PagedKVConfig.context_parallel``), or it is
+    # a pool stored ``copied`` or a resource over such pools alone (``NodeResourceSpec.storage``)
+    replicated_over_sp: bool = False
+    # what each step may still copy to the host once its outputs are sent, or on a pass that runs no step
+    host_allowance: StepAllowance | None = None
 
     @property
     def head_shards(self) -> int:
-        """How many ways the node's ranks split its attention heads, which each
-        builder sizes head counts by: its TP × SP ranks (CFG ranks run whole
-        branches, every head). A ragged resource declaring
-        ``RaggedAttentionConfig.shard_over_sp=False`` splits over TP only."""
-        group = self.joint_comm_group
-        return 1 if group is None else group.tp_group.world_size * group.sp_group.world_size
+        """How many ways the node's ranks split its attention heads, which each builder sizes head
+        counts by (`head_shards`). A ragged resource splits over TP only, unless it attends a label
+        its node's sequence shard splits (``RaggedAttentionSpec.sp_exchange``, derived): over TP x SP
+        then, even where the node's pools place positions."""
+        return head_shards(self.joint_comm_group, self.replicated_over_sp)
+
+    def resolve_dtype(self, declared: torch.dtype | None, resource_key: str) -> torch.dtype:
+        """A resource's storage dtype: its spec's, else its nodes' common dtype.
+
+        Never the engine-wide dtype, never a silent fp32, and never a quantized
+        dtype: fp8 KV needs scales, so it arrives through a quant config.
+        """
+        if declared is not None:
+            return require_unscaled_dtype(declared, f"resource {resource_key!r} dtype")
+        if self.compute_dtype is not None:
+            return self.compute_dtype
+        dtypes = {node: str(dtype) for node, dtype in sorted(self.node_dtypes.items())}
+        if len(set(self.node_dtypes.values())) > 1:
+            reason = f"its nodes run in different dtypes {dtypes}"
+        else:
+            reason = f"its nodes {dtypes} keep their build dtypes without autocast"
+        raise ValueError(
+            f"resource {resource_key!r} declares no dtype and {reason}; set "
+            "`dtype` on its config, or `resources.<key>.dtype` in YAML"
+        )
 
     def dependency(self, key: str) -> NodeResourceSpec:
         spec = self.dependencies.get(key)
@@ -116,6 +154,14 @@ class CachedPrefix(NamedTuple):
     position: int
 
 
+@dataclass
+class CachedLease:
+    """Rank 0's lease of a stream's cached prefix, which a TP follower takes as given: its ``pages``, and the
+    ones it ``lent``, which another request holds and so take no room."""
+    pages: list[int]
+    lent: list[int]
+
+
 class Residency(IntEnum):
     """Where a request's state on a node is: on the device, copied to the host, or dropped for a rebuild
     from its ids. Ordered by how far the state is from the device."""
@@ -125,10 +171,36 @@ class Residency(IntEnum):
 
 
 class Rebuild(NamedTuple):
-    """What a rebuild row writes for a dropped request: ``ids`` without the last one, under ``walk``.
-    The last id is the one the next decode step reads."""
-    walk: str
-    ids: Sequence[int]
+    """What a dropped request's rebuild writes past its layout: the ids it ``sampled`` since the layout was laid out,
+    but the newest, which the next decode step reads."""
+    sampled: Sequence[int]
+
+
+# What a step may queue for the host. The device has one device-to-host copy engine, which runs copies in the order
+# they were queued whatever their stream or priority, and the copies queue behind the step's own output copy. This
+# bounds how long a step's copies to the host hold the copy engine before the next step's output copy can run (about
+# 1 ms on an H100).
+_WRITE_BYTES_PER_STEP = 32 << 20
+
+
+class StepAllowance:
+    """What a step may still queue for the host once its outputs are sent, shared by every copy to the host on the
+    device: the worker's host copies for rebuilds first, then each pool's cached pages. The engine refills it once
+    the pools have taken theirs, and the worker refills it for its host copies on a pass of its loop that runs no
+    step, once its last copy has landed."""
+
+    def __init__(self, nbytes: int = _WRITE_BYTES_PER_STEP) -> None:
+        self._per_step = nbytes
+        self.left = nbytes
+
+    def spend(self, nbytes: int) -> int:
+        """Take up to ``nbytes`` of what is left, and return how many were taken."""
+        taken = min(nbytes, self.left)
+        self.left -= taken
+        return taken
+
+    def refill(self) -> None:
+        self.left = self._per_step
 
 
 class KeyedWalks(NamedTuple):
@@ -136,6 +208,21 @@ class KeyedWalks(NamedTuple):
     writes are keyed, and the growth walks whose sampled ids extend the keys."""
     writes: tuple[str, ...]
     growth: tuple[str, ...] = ()
+
+
+class MoveKind(IntEnum):
+    """A kind of move that rank 0 of a TP node makes on a request and each TP follower replays."""
+    OFFLOAD = 0
+    RELOAD = 1
+    RESERVE = 2
+    UNRESERVE = 3
+    EARMARK = 4
+    DROP = 5
+    LAND = 6
+    GUARANTEE = 7
+    ALLOT = 8
+    WAIT = 9
+    FORGET = 10
 
 
 class Resource(ResidentHooks, ABC):
@@ -184,12 +271,23 @@ class Resource(ResidentHooks, ABC):
     # Whether this resource's step on a node is the node's own segments
     # (``SubmoduleStep.segments``: a request's span of tokens each, in the order the node
     # packs its rows), so the node declares nothing for it: ``engine_step`` adds a
-    # ``ResourceStep`` of them under the resource's key (the LoRA pool, whose rows are the
-    # node's tokens).
+    # ``ResourceStep`` of them (and of its ``combined_labels``) under the resource's key (the
+    # LoRA pool, whose rows are the node's tokens; the sequence shard).
     steps_from_segments: bool = False
 
     # stays correct when a hit skips the front of a request; required of every resource on a keyed node
     prefix_skip_safe: bool = False
+    # stays correct when a pool it depends on has a `placement`; the engine refuses to load it otherwise
+    supports_context_parallel: bool = False
+    # stays correct on a node whose steps split over its SP ranks (`SeqShardSpec`); the engine
+    # refuses to load it on one otherwise
+    supports_split_steps: bool = False
+
+    @property
+    def placement(self) -> "ContextParallel | None":
+        """How this resource places token positions over ranks (`PagedKVConfig.context_parallel`);
+        None for one that doesn't."""
+        return None
 
     def enable_prefix_cache(self, root: bytes, walks: dict[str, KeyedWalks] | None = None) -> None:
         """Open whatever this resource keeps across requests, under ``root``. The
@@ -261,15 +359,15 @@ class Resource(ResidentHooks, ABC):
         """Called for a walk the cache served whole, since that walk never admits or commits."""
         return
 
-    def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> list[int] | None:
+    def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> CachedLease | None:
         """On rank 0 of a TP node, lease the request's cached prefix as its step is sent and
-        return the pages, or None."""
+        return the lease, or None."""
         return None
 
     def adopt_cached_prefix(
-        self, rid: str, node_name: str, graph_walk: str, pages: list[int], caught_up: bool,
+        self, rid: str, node_name: str, graph_walk: str, lease: CachedLease, caught_up: bool,
     ) -> bool:
-        """On a TP follower, lease ``pages`` as rank 0 did. False until this rank holds them too, and
+        """On a TP follower, take rank 0's ``lease``. False until this rank holds its pages too, and
         raises if it still lacks them once ``caught_up``."""
         return True
 
@@ -277,9 +375,10 @@ class Resource(ResidentHooks, ABC):
         """Give back what `lease_cached_prefix` or `adopt_cached_prefix` took, for a step that will not run."""
         return
 
-    def page_trail(self) -> tuple[int, int] | None:
-        """How many page allocations this resource has made and a hash of their pages in
-        order, for a TP follower to check against rank 0's. None where it keeps no trail."""
+    def page_trail(self) -> tuple[int, ...] | None:
+        """What a TP follower checks against rank 0's before each step, such as how many page
+        allocations this resource has made and a hash of their pages in order. None where it
+        keeps no trail."""
         return None
 
     @classmethod
@@ -344,6 +443,19 @@ class Resource(ResidentHooks, ABC):
         """Take what ``rid`` asked for and return None, or return a mark of what it didn't fit
         against for `grew_since`."""
         return None
+
+    def reserve_past(
+        self, rid: str, node_name: str, graph_walk: str, published: "PublishedInfo | None",
+    ) -> object | None:
+        """`reserve` for ``rid`` ahead of an earlier request that can't start: take what ``rid`` asked for, or
+        return a mark. When this resource refused that request and hasn't grown since, it leaves that request what
+        it needs. The runner calls it only while ``rid`` passes, or takes nothing, at the resource that refused that
+        request, or whose queue the oldest request holds back while it waits to return. The base refuses, so a
+        resource that doesn't override it admits in order.
+
+        A resource that overrides it asks nothing more of a waiting request (`ask` returns None) only once `reserve`
+        would take nothing for it, and the request may then start wherever it stands in this resource's queue."""
+        return 0
 
     def unreserve(self, rid: str) -> None:
         """Give back what `reserve` took, because another resource ``rid`` asks didn't fit."""
@@ -461,7 +573,8 @@ class Resource(ResidentHooks, ABC):
         return snapshot
 
     def reset_request(self, rid: str, free: bool=False):
-        """For clearing dummy RIDs during cuda graph capture"""
+        """Clear a dummy rid's state: during accelerator graph capture, after each replayed step
+        and when a pre-plan is discarded."""
         return
 
     # Pre-planning
@@ -515,9 +628,9 @@ class Resource(ResidentHooks, ABC):
         """Move the request's state off-device. Returns what was reclaimed."""
         return 0
 
-    def check_drop(self, rid: str, tokens: int) -> None:
-        """Raise if ``drop`` would refuse ``rid``, whose rebuild writes ``tokens`` tokens. Changes nothing."""
-        return
+    def check_drop(self, rid: str, tokens: int) -> str | None:
+        """Why ``drop`` would refuse ``rid``, whose rebuild writes ``tokens`` tokens, or None. Changes nothing."""
+        return None
 
     def drop(self, rid: str, tokens: int) -> int:
         """Discard the request's state that can be recomputed from the ``tokens``
@@ -529,11 +642,17 @@ class Resource(ResidentHooks, ABC):
         return
 
     def land_rebuild(self, rid: str) -> None:
-        """The dropped request's rebuild has run its last chunk."""
+        """The dropped request's rebuild has run its last chunk, and that chunk's commit has run, so the resource
+        holds everything the rebuild wrote."""
         return
 
     def reload(self, rid: str) -> bool:
         """Bring it back. False when it doesn't fit on device yet."""
+        return True
+
+    def can_offload(self, rid: str) -> bool:
+        """Whether the request may be moved off the device to free room. If this is False, the request is no
+        eviction candidate however much it holds."""
         return True
 
     def can_reload(self, rid: str) -> bool:
@@ -560,6 +679,12 @@ class Resource(ResidentHooks, ABC):
         return 0.0
 
     # Engine lifecycle
+
+    def check_captures(self, node: str, configs: list[AcceleratorGraphConfig], piecewise: Mapping) -> None:
+        """Raise ``ValueError`` for a capture of ``node`` this resource can't replay, before any
+        is taken: ``configs`` its whole-forward capture configs, ``piecewise`` its piecewise
+        runners by region."""
+        return
 
     def build_accelerator_graph_buffers(
         self, slots: list[CGSlotSpec],

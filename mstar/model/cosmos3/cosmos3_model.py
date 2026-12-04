@@ -62,6 +62,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -75,8 +76,10 @@ from mstar.engine.resources import (
     ResourceReqConfig,
     SamplerSpec,
     SamplingReqConfig,
+    SeqShardSpec,
 )
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec, RaggedAttnBackend
+from mstar.engine.resources.spec import CombinedSplit
 from mstar.engine.windowing import WindowSchedule
 from mstar.graph.base import (
     GraphEdge,
@@ -91,7 +94,7 @@ from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
 from mstar.model.base import KVLabel, LabelLayout, Model, ProcessPromptOutput, Span, WalkStep
 from mstar.model.components.diffusion.unipc import SOLVER_STATE
 from mstar.model.components.mrope import layout_extent
-from mstar.model.components.video_encode import encode_mp4
+from mstar.model.components.video_encode import encode_mp4, encode_mp4_chunked
 from mstar.model.cosmos3 import constants
 from mstar.model.cosmos3.components.packing import (
     ACTION_MODE_FORWARD_DYNAMICS,
@@ -104,15 +107,19 @@ from mstar.model.cosmos3.config import Cosmos3Config
 from mstar.model.cosmos3.submodules import (
     ACTION_GEN_LOOP,
     ACTION_VIDEO_GEN_LOOP,
+    ACTION_WALKS,
     ATTN,
     ATTN_GEN,
     COND_LABEL,
     DENOISE_LOOP_FOR_WALK,
+    GEN_WALKS,
     IMAGE_GEN_LOOP,
     KV_CACHE,
     REASONER_DECODE_LOOP,
     REASONER_LABEL,
     SAMPLER,
+    SEQ_SHARD,
+    SOUND_WALKS,
     UNCOND_LABEL,
     VIDEO_GEN_AR_LOOP,
     VIDEO_GEN_LOOP,
@@ -128,7 +135,7 @@ from mstar.model.cosmos3.submodules import (
     latent_frames,
     sound_frames,
 )
-from mstar.model.keys import ROPE, VISION_ATTN
+from mstar.model.keys import MIXED, ROPE, VISION_ATTN
 from mstar.model.media_limits import UndecodableMediaError, VideoBudget
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
@@ -139,14 +146,28 @@ from mstar.model.multimodal import (
     media_prefill_step,
     media_walks,
     parts_from_modalities,
-    text_combined_walks,
 )
-from mstar.model.multimodal_decoder import MIXED_SPLIT
+from mstar.model.submodule_base import ChunkingPolicy
 from mstar.model.utils import load_generation_defaults
 from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
 
 logger = logging.getLogger(__name__)
+
+# The transformer's serving dtypes, relative to its root: bf16 but the timestep
+# embedder, which diffusers keeps fp32 (``_keep_in_fp32_modules``); the
+# multi-step video denoise scrambles when it runs in bf16.
+TRANSFORMER_PRECISION = NodePrecision(torch.bfloat16, fp32_modules=("time_embedder",), autocast=False)
+
+
+def _under(attr: str, precision: NodePrecision) -> NodePrecision:
+    """``precision`` for a module the node holds as ``attr``."""
+    return NodePrecision(
+        precision.param_dtype,
+        fp32_modules=tuple(f"{attr}.{glob}" for glob in precision.fp32_modules),
+        autocast=precision.autocast,
+    )
+
 
 DIT_NODE = "dit"
 VAE_ENCODER_NODE = "vae_encoder"
@@ -154,6 +175,10 @@ VAE_DECODER_NODE = "vae_decoder"
 AUDIO_DECODER_NODE = "audio_decoder"
 VAE_DECODER_AR_NODE = "vae_decoder_ar"
 VISION_ENCODER_NODE = "vision_encoder"
+# A mixed step's prompt rows, text or media, take the prefill kernels
+REASONER_MIXED_SPLIT = CombinedSplit(
+    MIXED, prefill_walks=(constants.REASONER_PREFILL_WALK, constants.REASONER_PREFILL_VISION_WALK),
+)
 REASONER_NODE = "reasoner"
 
 # every request key the model reads; the Cosmos3 adapters map onto these names
@@ -413,6 +438,11 @@ class Cosmos3Model(Model):
         ``attention_backend="flashinfer"`` skips the dense spec, which leaves
         every step on the paged path.
 
+        On SP ranks the sequence shard splits a generation step's tokens
+        (each guidance branch's, or the batched pack's) over them; the
+        attentions trade them for heads around the kernel, the pool storing
+        K/V by head. Prefills and the reasoner's steps run whole on each rank.
+
         The two specs share one ``PagedKVConfig`` object on purpose: a deployment
         that resizes the cache through ``apply_yaml_overrides`` has to resize
         what the wrappers are planned against too.
@@ -435,9 +465,14 @@ class Cosmos3Model(Model):
                 nodes=kv_nodes,
                 config=AttentionConfig(
                     kv_cache=KV_CACHE, backend=AttnBackend.AUTO,
-                    # only the reasoner runs mixed (text prefill + decode) steps
-                    splits=(MIXED_SPLIT,) if self._reasoner_enabled() else (),
+                    # only the reasoner runs mixed (prompt + decode) steps
+                    splits=(REASONER_MIXED_SPLIT,) if self._reasoner_enabled() else (),
                 ),
+            ),
+            # over every node of the pool: the attentions over it depend on it
+            SeqShardSpec(
+                resource_key=SEQ_SHARD, nodes=kv_nodes, labels=(COND_LABEL, UNCOND_LABEL), axis=0,
+                walks=(*GEN_WALKS, *SOUND_WALKS, *ACTION_WALKS),
             ),
         ]
         if self._reasoner_enabled():
@@ -445,7 +480,7 @@ class Cosmos3Model(Model):
             # The reasoner's position counter. Its layers apply the 3D mRoPE
             # themselves, from these positions or a media prompt's own.
             specs.append(PositionSpec(
-                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE),
+                resource_key=ROPE, nodes={REASONER_NODE}, config=PositionConfig(kv_cache=KV_CACHE, rotates=False),
             ))
             specs.append(self._vision_attention_spec())
         if self.config.attention_backend == "dense_gen":
@@ -492,12 +527,32 @@ class Cosmos3Model(Model):
                 # (three pads, a zero fill and a slice a layer). Falls back to
                 # FlashInfer where FA3 can't load.
                 backend=RaggedAttnBackend.DENSE,
+                # the tower keeps its own bf16 and runs outside autocast
+                dtype=Cosmos3VisionEncoderSubmodule.BLOCK_LOOP_DTYPE,
             ),
         )
 
     def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
-        # the reasoner's text prefill and decode rows share a step
-        return text_combined_walks(node=REASONER_NODE) if self._reasoner_enabled() else {}
+        # the reasoner's text and media prompt rows share steps with its decode rows
+        if not self._reasoner_enabled():
+            return {}
+        return {REASONER_NODE: {MIXED: set(REASONER_MIXED_SPLIT.prefill_walks) | {self.REASONER_DECODE_WALK}}}
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        # the reasoner's text and media prompts split by its token budget; the
+        # mixed walk carries it for the steps a chunk shares with decode rows
+        if not self._reasoner_enabled():
+            return {}
+        from mstar.model.cosmos3.submodules import Cosmos3ReasonerSubmodule
+
+        budget = Cosmos3ReasonerSubmodule.MAX_BATCH_TOKENS
+        return {REASONER_NODE: (
+            ChunkingPolicy(
+                walks=(self.REASONER_PREFILL_WALK, self.REASONER_PREFILL_VISION_WALK),
+                chunkable=True, max_batch_tokens=budget,
+            ),
+            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
+        )}
 
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
         return {**super().get_loop_caps(**model_kwargs), **(model_kwargs.get(self.DENOISE_CAP) or {})}
@@ -569,11 +624,7 @@ class Cosmos3Model(Model):
         """The reasoner's one medium: the vision encoder's tokens fill the
         prompt's image and video pads, in prompt order, on the scaffold's
         ``prefill_vision`` walk (beside the DiT's own ``prefill*`` walks)."""
-        r = self.config.reasoner
-        return MediaEncoder(
-            "vision", VISION_ENCODER_NODE, ("pixel_values",), "vision_embeds",
-            (r.image_token_id, r.video_token_id),
-        )
+        return MediaEncoder("vision", VISION_ENCODER_NODE, ("pixel_values",), "vision_embeds")
 
     def _reasoner_enabled(self) -> bool:
         """Whether the reasoner walks (and the vision_encoder + reasoner
@@ -603,11 +654,9 @@ class Cosmos3Model(Model):
         # the MLP intermediate dim shard across ranks, the residual stream stays
         # full, and the row-parallel out/down projections all-reduce. Signals
         # between nodes stay replicated (empty shard_dim) — the sharding is
-        # in-module, Megatron-style. The VAE decoder runs un-sharded on one rank.
-        return ShardingConfig(
-            groups=[], tp_enabled_nodes={DIT_NODE}, shard_dim={},
-            sp_enabled_nodes={DIT_NODE},
-        )
+        # in-module, Megatron-style. The VAE decoder can split its decode by
+        # rows over a TP group too (``HeightShardedDecoder``).
+        return ShardingConfig(groups=[], tp_enabled_nodes={DIT_NODE, VAE_DECODER_NODE}, shard_dim={})
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         # prefill: the understanding tower runs over the text prompt and writes
@@ -1276,10 +1325,9 @@ class Cosmos3Model(Model):
                 for i in ids
             )
         if modality == "image":
-            import io
             import os
 
-            from PIL import Image
+            from mstar.model.components.diffusion.image_io import uint8_to_png
 
             # The decoder emits 8-bit frames [B, C, T, H, W]; take the first one.
             x = output
@@ -1287,17 +1335,12 @@ class Cosmos3Model(Model):
                 x = x[0, :, 0]
             elif x.ndim == 4:
                 x = x[0]
-            arr = x.permute(1, 2, 0).cpu().numpy()  # H, W, C uint8
-            buf = io.BytesIO()
             # PNG is lossless at every compression level, so the level only trades
-            # encode time for file size. PIL defaults to 6, which spends ~0.75 s on a
-            # 720p frame and dominates the serving latency. Level 0 (no deflate) is
-            # the fastest and matches what the OpenAI image endpoint emits at full
-            # quality; the decoded pixels are identical regardless. Override with
-            # COSMOS3_PNG_COMPRESS for A/B.
+            # encode time for file size; level 0 (stored) is the fastest. The shared
+            # writer also skips PIL's adaptive scanline filters, which cost ~110 ms
+            # at 1024^2 even at level 0. Override with COSMOS3_PNG_COMPRESS for A/B.
             compress_level = int(os.environ.get("COSMOS3_PNG_COMPRESS", "0"))
-            Image.fromarray(arr).save(buf, format="PNG", compress_level=compress_level)
-            return buf.getvalue()
+            return uint8_to_png(x, compress_level=compress_level)
         if modality == "video":
             import os
 
@@ -1317,26 +1360,21 @@ class Cosmos3Model(Model):
             fps = float((request_kwargs or {}).get("fps", self.config.fps))
             preset = os.environ.get("COSMOS3_X264_PRESET", "ultrafast")
             try:
-                # Preferred: torchcodec (torchvision >= 0.27 removed write_video).
-                from torchcodec.encoders import VideoEncoder
-
-                encoded = VideoEncoder(frames, frame_rate=fps).to_tensor(
-                    "mp4",
-                    codec="libx264",
-                    crf=18,
-                    preset=preset,
-                    extra_options={"threads": "0"},
-                )
-                data = encoded.numpy().tobytes()
+                # Preferred: torchcodec (torchvision >= 0.27 removed write_video),
+                # the clip's frames in parallel pieces, a keyframe at each.
+                data = encode_mp4_chunked(frames, fps, crf=18, preset=preset)
             except Exception as exc:  # noqa: BLE001 — torchcodec raises RuntimeError/OSError without FFmpeg
                 # Fallback for environments without a loadable torchcodec (no
                 # FFmpeg shared libraries on the host, or the older
-                # decode-only build that lacks VideoEncoder): PyAV, whose
-                # wheel bundles FFmpeg with libx264, at the same CRF/preset.
-                if not isinstance(exc, ImportError):
+                # decode-only build that lacks VideoEncoder), or a failed
+                # chunked encode: PyAV, whose wheel bundles FFmpeg with
+                # libx264, at the same CRF/preset, in one piece.
+                # torchcodec simply not installed is the expected fallback; any
+                # other failure (PyAV missing for the chunked mux included) says so
+                if not (isinstance(exc, ImportError) and (exc.name or "").startswith("torchcodec")):
                     logger.warning(
-                        "Cosmos3 video encode: torchcodec unavailable (%s); encoding with PyAV",
-                        str(exc).splitlines()[0][:160],
+                        "Cosmos3 video encode: the torchcodec encode failed (%s: %s); encoding with PyAV",
+                        type(exc).__name__, str(exc).splitlines()[0][:160] if str(exc) else "",
                     )
                 # NTSC rates exactly (encode_mp4's denominator is 1001)
                 data = encode_mp4(
@@ -1893,28 +1931,44 @@ class Cosmos3Model(Model):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under autocast: the towers run native bf16, as the
+        reference pipeline does (autocast's fp32 norms perturb the velocity
+        ~1 ULP/step, amplified over the multi-step video denoise).
+
+        The dit and the reasoner share one transformer, so one policy, rooted
+        where each holds it. The encode VAE and the sound tokenizer are bf16, as
+        built. The decode VAEs keep the cuDNN-gated dtype
+        ``Cosmos3VAEDecoderSubmodule`` casts them to.
+        """
+        if node_name == DIT_NODE:
+            return _under("transformer", TRANSFORMER_PRECISION)
+        if node_name == REASONER_NODE:
+            return _under("model.transformer", TRANSFORMER_PRECISION)
+        if node_name == VISION_ENCODER_NODE:
+            # the tower is built bf16 and runs so, norms included: autocast's
+            # fp32 norm outputs cost ~18% of its block loop for the same rounding
+            return NodePrecision(None)
+        if node_name in (VAE_DECODER_NODE, VAE_DECODER_AR_NODE):
+            return NodePrecision(None)
+        return NodePrecision(torch.bfloat16)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, sp_group=None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # autocast_dtype is accepted for interface parity (the engine manager
-        # passes it to every model). Cosmos3 already casts the meta module to
-        # bf16 before to_empty in _build_transformer, so params are allocated
-        # directly in the checkpoint dtype and the hint is redundant here.
-        # sp_group is the DiT's sequence-parallel comm group (trivial unless the
-        # config sets sp_size > 1); it is orthogonal to the tp_group.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, tp_group, sp_group)
+        submodule = self._create_submodule(node_name, device, precision, tp_group)
         self._submodule_cache[node_name] = submodule
         if submodule is not None:
             logger.info("Loaded Cosmos3 submodule for %s", node_name)
         return submodule
 
-    def _create_submodule(self, node_name: str, device: str, tp_group=None, sp_group=None):
+    def _create_submodule(self, node_name: str, device: str, precision: NodePrecision, tp_group=None):
         if node_name == DIT_NODE:
             return Cosmos3DiTSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group, sp_group=sp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group),
                 config=self.config,
                 scheduler=self._build_scheduler(),
                 # Chained windows re-encode the frames they continue from: the
@@ -1930,13 +1984,21 @@ class Cosmos3Model(Model):
             )
         if node_name == VAE_DECODER_NODE:
             # The fast decode converts its VAE to channels-last in place, so it
-            # takes the decoder-only copy rather than the shared instance.
-            vae = (
-                self._build_decoder_only_vae(device)
-                if self.config.vae_decode_fast
-                else self._build_vae(device)
+            # takes the decoder-only copy rather than the shared instance. A
+            # decode split over several ranks also switches its layers to their
+            # row-band classes, which no other node on the device may see (a
+            # windowed decoder or the DiT's chained head would hand them whole
+            # frames), so it loads a copy of its own.
+            sharded = tp_group is not None and tp_group.world_size > 1
+            if sharded:
+                vae = self._load_decoder_only_vae(device)
+            elif self.config.vae_decode_fast:
+                vae = self._build_decoder_only_vae(device)
+            else:
+                vae = self._build_vae(device)
+            return Cosmos3VAEDecoderSubmodule(
+                vae=vae, config=self.config, fast=self.config.vae_decode_fast, tp_group=tp_group,
             )
-            return Cosmos3VAEDecoderSubmodule(vae=vae, config=self.config, fast=self.config.vae_decode_fast)
         if node_name == VAE_DECODER_AR_NODE:
             return Cosmos3VAEDecoderARSubmodule(vae=self._build_streaming_decode_vae(device), config=self.config)
         if node_name == AUDIO_DECODER_NODE:
@@ -1947,7 +2009,7 @@ class Cosmos3Model(Model):
             # The same transformer instance as the DiT node (built once, cached
             # below): one copy of the text weights, shared kv/attn resources.
             return Cosmos3ReasonerSubmodule(
-                transformer=self._build_transformer(device, tp_group=tp_group, sp_group=sp_group),
+                transformer=self._build_transformer(device, precision, tp_group=tp_group),
                 config=self.config,
                 encoders=(self._vision_encoder(),),
             )
@@ -1975,14 +2037,14 @@ class Cosmos3Model(Model):
             return diffusers.UniPCMultistepScheduler
         raise ValueError(f"Unsupported Cosmos3 scheduler class {name!r}")
 
-    def _build_transformer(self, device: str, tp_group=None, sp_group=None):
+    def _build_transformer(self, device: str, precision: NodePrecision, tp_group=None):
         # Built once per process: the DiT and the reasoner nodes share it.
         if self._transformer is not None:
             return self._transformer
-        self._transformer = self._build_transformer_uncached(device, tp_group=tp_group, sp_group=sp_group)
+        self._transformer = self._build_transformer_uncached(device, precision, tp_group=tp_group)
         return self._transformer
 
-    def _build_transformer_uncached(self, device: str, tp_group=None, sp_group=None):
+    def _build_transformer_uncached(self, device: str, precision: NodePrecision, tp_group=None):
         from mstar.model.cosmos3.components.transformer import Cosmos3OmniTransformer
         from mstar.model.cosmos3.loader import load_transformer_weights
 
@@ -1991,25 +2053,19 @@ class Cosmos3Model(Model):
         # target device and overwrite with the checkpoint weights — the same
         # path the other model packages use. bf16 matches the published
         # checkpoint exactly and halves resident weight memory vs the float32
-        # meta default; the engine additionally runs the forward under a bf16
-        # autocast (a no-op here).
-        # Always meta: both branches below call ``to_empty``, which re-allocates
-        # uninitialized storage and drops whatever construction produced, so
-        # building on CPU only pays for allocation + parameter init that is then
-        # thrown away (seconds per billion params on the skip_weight_loading
-        # path). Same shape as the orpheus / higgs_audio builders.
+        # meta default.
+        # Always meta: ``materialize`` re-allocates uninitialized storage and
+        # drops whatever construction produced, so building on CPU only pays
+        # for allocation + parameter init that is then thrown away (seconds per
+        # billion params on the skip_weight_loading path). Same shape as the
+        # orpheus / higgs_audio builders.
         with torch.device("meta"):
-            model = Cosmos3OmniTransformer(self.config, comm_group=tp_group, sp_group=sp_group)
-        model = model.to(torch.bfloat16)
+            model = Cosmos3OmniTransformer(self.config, comm_group=tp_group)
+        model = materialize(model, precision, device, at="transformer")
         if self.skip_weight_loading:
-            return model.to_empty(device=device)
+            return model
 
-        model.to_empty(device=device)
         load_transformer_weights(model, self._ensure_repo(), device=device)
-        # Keep the timestep embedder in fp32, like diffusers'
-        # ``_keep_in_fp32_modules=["time_embedder"]`` (the upcast is lossless from
-        # the bf16 checkpoint and matches diffusers' numerics).
-        model.time_embedder.to(torch.float32)
         model.eval()
         return model
 
@@ -2039,12 +2095,18 @@ class Cosmos3Model(Model):
         if self.skip_weight_loading:
             return None
         if device not in self._decoder_only_vaes:
-            from diffusers import AutoencoderKLWan
-
-            vae = AutoencoderKLWan.from_pretrained(str(self._ensure_repo() / "vae"))
-            vae.encoder = None
-            self._decoder_only_vaes[device] = vae.to(device).eval()
+            self._decoder_only_vaes[device] = self._load_decoder_only_vae(device)
         return self._decoder_only_vaes[device]
+
+    def _load_decoder_only_vae(self, device: str):
+        """A new decoder-only instance on ``device``, shared with nothing."""
+        if self.skip_weight_loading:
+            return None
+        from diffusers import AutoencoderKLWan
+
+        vae = AutoencoderKLWan.from_pretrained(str(self._ensure_repo() / "vae"))
+        vae.encoder = None
+        return vae.to(device).eval()
 
     def _build_encode_vae(self, device: str):
         # The encoder node keeps its own instance instead of sharing the
@@ -2069,7 +2131,8 @@ class Cosmos3Model(Model):
 
         with torch.device("meta"):
             model = Cosmos3VisionModel(self.config.reasoner)
-        model = model.to(torch.bfloat16)
+        # bf16 throughout, norms included; cast on meta so storage is allocated once
+        apply_precision(model, NodePrecision(torch.bfloat16, autocast=False))
         if self.skip_weight_loading:
             return model.to_empty(device=device)
         model.to_empty(device=device)

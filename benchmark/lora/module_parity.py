@@ -43,7 +43,9 @@ Adapters: Orpheus has a PEFT ecosystem on the Hub (``DEFAULT_ADAPTERS``: rank 64
 and a rank-16 one on the pretrained base). The others have none known, so ``--synthetic
 N`` (the default for them) writes N random PEFT adapters of the real shapes over every
 target but the vocabulary-sized ones, each with an ``adapter_config.json`` (rank 16,
-alpha 32), which every phase reads alike.
+alpha 32), which every phase reads alike. Every target the model declares is served,
+the opt-in experts targets included (the Qwen3-Omni Thinker's routed experts: a synthetic
+adapter there holds an A and B for every expert, about 3.3 GB in fp32 at rank 16).
 """
 
 from __future__ import annotations
@@ -56,6 +58,7 @@ import re
 import sys
 import tempfile
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -136,6 +139,74 @@ def _stub_attention(root, lengths, rope=None) -> None:
             module.attend = _Attend(lengths)
             if rope is not None:
                 module._apply_rope = lambda q, k, label, rope=rope: rope(q, k)
+
+
+class _AttendCore:
+    """``_Attend`` as the KV array's read runs it, on the k and v its add held."""
+
+    requires_kv_write = False
+
+    def __init__(self, lengths):
+        self.attend = _Attend(lengths)
+
+    def reads_step_kv(self, label=None):
+        return True
+
+    def run(self, q, *, label, kv_cache_layer, k, v, layer_idx):
+        return self.attend(q, k, v)
+
+
+class _Positions:
+    """``rope(q, k)`` in place of the array's position resource (None leaves positions out)."""
+
+    def __init__(self, rope):
+        self.rope = rope
+
+    def apply_qk(self, q, k, *, label, rope_dtype):
+        return (q, k) if self.rope is None else self.rope(q, k)
+
+
+class _RowPositions(_Positions):
+    """``_Positions`` for layers that rotate inside their state op from the step's position ids: each row's from 0
+    with ``rope``, all 0 (no rotation) without."""
+
+    def __init__(self, rope, device):
+        super().__init__(rope)
+        self.device = device
+
+    def pos_ids(self, label):
+        import torch
+
+        positions = _POSITIONS["positions"].to(self.device)
+        return positions if self.rope is not None else torch.zeros_like(positions)
+
+
+class _Unread:
+    """The KV pages, which the stubbed read never reads."""
+
+    def layer_view(self, i):
+        return None
+
+    def opens_label(self, rid, label):
+        return True
+
+
+@contextmanager
+def _step_over(sub, lengths, array: str):
+    """A step of one row per ``lengths`` with ``sub``'s handle on ``array`` open, as the engine opens it around a
+    forward."""
+    from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
+    from mstar.engine.state import ArrayStep
+
+    segments = [Segment(rid, "main", n) for rid, n in enumerate(lengths)]
+    step = SubmoduleStep(segments=segments, state={array: ArrayStep()})
+    step.set_state_handles((sub.state_handles[array],))
+    step.set_ctx(StepContext(tuple(range(len(lengths))), "prefill", 0, False))
+    step.begin_calls()
+    try:
+        yield
+    finally:
+        step.end_calls()
 
 
 def _last(hidden, lengths):
@@ -268,12 +339,29 @@ def _orpheus() -> ModelSpec:
 
 
 def _higgs() -> ModelSpec:
+    from mstar.engine.state.adapters import node_handles
+    from mstar.model.higgs_audio.config import ATTN
+    from mstar.model.higgs_audio.higgs_audio_model import HiggsAudioModel
+    from mstar.model.keys import KV_CACHE, ROPE, SAMPLER
     from mstar.model.submodule_base import engine_step
 
+    def bind(sub, lengths, rope=None):
+        """``sub``'s handles on Higgs's declared state, over the SDPA stub and ``rope``."""
+        declaring = object.__new__(HiggsAudioModel)
+        declaring.config = sub.config
+        sub.bind_node_state(node_handles(declaring, "LLM", {
+            KV_CACHE: _Unread(), ATTN: _AttendCore(lengths), ROPE: _RowPositions(rope, sub.get_device()), SAMPLER: None,
+        }))
+
     def run(sub, ids, lengths, rope=None):
-        _stub_attention(sub.model, lengths, rope)
-        hidden = sub.model(input_embeds=sub.model.embed_tokens(ids), label="main")
+        bind(sub, lengths, rope)
+        with _step_over(sub, lengths, KV_CACHE):
+            hidden = sub.model(sub.model.embed_tokens(ids))
         return sub.model.lm_head(_last(hidden, lengths)).float()
+
+    def declare(sub, rids, ids):
+        bind(sub, [len(i) for i in ids])
+        return engine_step(sub, "prefill_audio", rids, _ar_inputs(ids))
 
     def hf(model):
         """transformers' Qwen3 over the checkpoint's text weights: the LLM Higgs runs."""
@@ -305,8 +393,7 @@ def _higgs() -> ModelSpec:
         )
 
     return ModelSpec(
-        "LLM", lambda model: [model.tokenizer(t, return_tensors="pt").input_ids[0] for t in TEXTS], run,
-        lambda sub, rids, ids: engine_step(sub, "prefill_text", rids, _ar_inputs(ids)),
+        "LLM", lambda model: [model.tokenizer(t, return_tensors="pt").input_ids[0] for t in TEXTS], run, declare,
         config="configs/higgs_audio.yaml",
         request={"output_modalities": "text", "model_kwargs": {"temperature": 0.0}, "audio": True},
         hf=hf,
@@ -314,12 +401,33 @@ def _higgs() -> ModelSpec:
 
 
 def _qwen3_omni() -> ModelSpec:
+    from mstar.distributed.communication import CommGroup
+    from mstar.engine.resources.sequence_shard import SequenceShard
+    from mstar.engine.state.adapters import node_handles
+    from mstar.model.qwen3_omni.config import THINKER_ATTN, THINKER_KV, THINKER_POS, THINKER_SAMPLER, THINKER_SHARD
+    from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
     from mstar.model.submodule_base import engine_step
 
+    def bind(sub, lengths, rope=None):
+        """``sub``'s handles on the Thinker's declared state, over the SDPA stub and ``rope``."""
+        declaring = object.__new__(Qwen3OmniModel)
+        declaring.config, declaring.local_dir = sub.config, None
+        sub.bind_node_state(node_handles(declaring, "Thinker", {
+            THINKER_KV: _Unread(), THINKER_ATTN: _AttendCore(lengths), THINKER_POS: _Positions(rope),
+            THINKER_SAMPLER: None,
+            # one SP rank's shard, whose bracket traces straight through
+            THINKER_SHARD: SequenceShard(("main",), 0, None, 0, CommGroup.trivial()),
+        }))
+
     def run(sub, ids, lengths, rope=None):
-        _stub_attention(sub.model, lengths, rope)
-        hidden, _, _ = sub.model(input_embeds=sub.model.model.embed_tokens(ids), label="main")
+        bind(sub, lengths, rope)
+        with _step_over(sub, lengths, THINKER_KV):
+            hidden, _, _ = sub.model(input_embeds=sub.model.model.embed_tokens(ids))
         return sub.model.lm_head(_last(hidden, lengths)).float()
+
+    def declare(sub, rids, ids):
+        bind(sub, [len(i) for i in ids])
+        return engine_step(sub, "prefill_text", rids, _ar_inputs(ids))
 
     def hf(model):
         import torch
@@ -344,8 +452,7 @@ def _qwen3_omni() -> ModelSpec:
         )
 
     return ModelSpec(
-        "Thinker", lambda model: _random_ids(150000), run,
-        lambda sub, rids, ids: engine_step(sub, "prefill_text", rids, _ar_inputs(ids)),
+        "Thinker", lambda model: _random_ids(150000), run, declare,
         config="configs/qwen3omni_colocated.yaml",
         request={"output_modalities": "text", "model_kwargs": {"temperature": 0.0}},
         hf=hf,
@@ -353,12 +460,31 @@ def _qwen3_omni() -> ModelSpec:
 
 
 def _qwen3_tts() -> ModelSpec:
+    import torch
+
+    from mstar.engine.state.adapters import node_handles
+    from mstar.model.qwen3_tts.config import CODE_PRED_SAMPLER, TALKER_ATTN, TALKER_KV, TALKER_SAMPLER
+    from mstar.model.qwen3_tts.qwen3_tts_model import Qwen3TTSModel
     from mstar.model.submodule_base import engine_step
 
+    def bind(sub, lengths, rope=None):
+        """``sub``'s handles on the Talker's declared state, over the SDPA stub and ``rope``."""
+        declaring = object.__new__(Qwen3TTSModel)
+        declaring.config, declaring.codec_dtype = sub.config, torch.float32
+        sub.bind_node_state(node_handles(declaring, "Talker", {
+            TALKER_KV: _Unread(), TALKER_ATTN: _AttendCore(lengths),
+            "talker_pos": _RowPositions(rope, sub.get_device()), TALKER_SAMPLER: None, CODE_PRED_SAMPLER: None,
+        }))
+
     def run(sub, ids, lengths, rope=None):
-        _stub_attention(sub.model, lengths, rope)
-        hidden = sub.model(sub.model.model.codec_embedding(ids), label="main")
+        bind(sub, lengths, rope)
+        with _step_over(sub, lengths, TALKER_KV):
+            hidden = sub.model(sub.model.model.codec_embedding(ids))
         return sub.model.codec_head(_last(hidden, lengths)).float()
+
+    def declare(sub, rids, ids):
+        bind(sub, [len(i) for i in ids])
+        return engine_step(sub, "talker_prefill", rids, _ar_inputs(ids))
 
     def hf(model):
         """transformers' Qwen3 over the Talker's checkpoint tensors (the codec embedding as
@@ -396,8 +522,7 @@ def _qwen3_tts() -> ModelSpec:
         )
 
     return ModelSpec(
-        "Talker", lambda model: _random_ids(2048), run,
-        lambda sub, rids, ids: engine_step(sub, "talker_prefill", rids, _ar_inputs(ids)),
+        "Talker", lambda model: _random_ids(2048), run, declare,
         config="configs/qwen3tts.yaml",
         # greedy on every codebook: temperature alone leaves groups 1-15 sampling, unseeded
         request={"output_modalities": "audio", "model_kwargs": {"temperature": 0.0, "subtalker_dosample": False}},
@@ -406,16 +531,29 @@ def _qwen3_tts() -> ModelSpec:
 
 
 def _chatterbox() -> ModelSpec:
+    from mstar.engine.state.adapters import node_handles
+    from mstar.model.chatterbox.chatterbox_model import ChatterboxModel
+    from mstar.model.chatterbox.config import T3_ATTN, T3_KV, T3_NODE, T3_POS, T3_SAMPLER
     from mstar.model.submodule_base import engine_step
 
+    def bind(sub, lengths, rope=None):
+        """``sub``'s handles on T3's declared state, over the SDPA stub and ``rope``."""
+        declaring = object.__new__(ChatterboxModel)
+        declaring.config = sub.config
+        sub.bind_node_state(node_handles(declaring, T3_NODE, {
+            T3_KV: _Unread(), T3_ATTN: _AttendCore(lengths), T3_POS: _Positions(rope), T3_SAMPLER: None,
+        }))
+
     def run(sub, ids, lengths, rope=None):
-        _stub_attention(sub.model, lengths, rope)
-        hidden = sub.model.hidden(sub.model.speech_emb(ids), label="main")
+        bind(sub, lengths, rope)
+        with _step_over(sub, lengths, T3_KV):
+            hidden = sub.model.hidden(sub.model.speech_emb(ids))
         return sub.model.logits(_last(hidden, lengths)).float()
 
     def declare(sub, rids, ids):
         from mstar.model.submodule_base import ARNodeInputs
 
+        bind(sub, [len(i) for i in ids])
         # without guidance, a row per request (the CPU test covers guidance's two)
         return engine_step(sub, "prefill", rids, [
             ARNodeInputs(input_seq_len=len(i), input_embeds=sub.model.speech_emb(i), resource_step_info=False)
@@ -485,10 +623,10 @@ def _model(name: str):
 
 
 def _lora_spec(model):
-    """The model's LoRA spec, declared beside its other resources."""
-    from mstar.engine.resources.lora.serving import lora_spec
+    """The model's LoRA spec, as the bridge builds it from its roots."""
+    from mstar.model.components.lora.modules import declared_lora_spec
 
-    return lora_spec(model.get_node_resources())
+    return declared_lora_spec(model.lora_roots())
 
 
 def _submodule(model, node: str):
@@ -496,7 +634,9 @@ def _submodule(model, node: str):
 
     from mstar.distributed.communication import CommGroup
 
-    sub = model.get_submodule(node, device="cuda", tp_group=CommGroup.trivial(), autocast_dtype=torch.bfloat16)
+    sub = model.get_submodule(
+        node, device="cuda", tp_group=CommGroup.trivial(), precision=model.get_node_precision(node),
+    )
     return sub.to(torch.bfloat16).requires_grad_(False).eval()
 
 
@@ -527,7 +667,7 @@ def _synthetic(spec, directory: Path, count: int, rank: int = 16, alpha: float =
         g = torch.Generator().manual_seed(1000 + n)
         tensors, modules = {}, set()
         for path, ref in module_map.bindings.items():
-            target = spec.targets[ref.target]
+            target = _declared(spec)[ref.target]
             if target.kind == "embedding" or target.per_segment:
                 continue
             for name, rows in _checkpoint_names(module_map, path, target):
@@ -547,12 +687,21 @@ def _synthetic(spec, directory: Path, count: int, rank: int = 16, alpha: float =
 
 def _checkpoint_names(module_map, path: str, target) -> list[tuple[str, int]]:
     """The checkpoint modules that load ``path``'s slices: each loader rule turned back
-    (and the checkpoint prefix restored), kept when the map places it on this path."""
+    (and the checkpoint prefix restored), kept when the map places it on this path. An
+    experts target's are the per-expert ``experts.<N>.<slice>_proj`` modules (the HF MoE
+    layout), each slice of each expert."""
     prefix = module_map.rules.prefix
-    stems = [(path, None)] if target.num_slices == 1 else [
-        (path.replace(rule.target_suffix, rule.source_suffix), rule.shard_id)
-        for rule in module_map.rules.stacked_params if path.endswith(rule.target_suffix)
-    ]
+    if target.experts > 1:
+        stem = path.rsplit(".", 1)[0]
+        stems = [(f"{stem}.{e}.{name}_proj", f"{name}:{e}")
+                 for e in range(target.experts) for name in target.slice_names]
+    elif target.num_slices == 1:
+        stems = [(path, None)]
+    else:
+        stems = [
+            (path.replace(rule.target_suffix, rule.source_suffix), rule.shard_id)
+            for rule in module_map.rules.stacked_params if path.endswith(rule.target_suffix)
+        ]
     names = []
     for stem, shard in stems:
         for candidate in (prefix + stem, stem):
@@ -563,6 +712,20 @@ def _checkpoint_names(module_map, path: str, target) -> list[tuple[str, int]]:
     if not names:
         raise SystemExit(f"no checkpoint name places {path}; pass real adapters for this model")
     return names
+
+
+def _declared(spec) -> dict:
+    """Every target the model declares, the opt-in experts targets (``dropped_targets``)
+    included."""
+    return {**spec.targets, **spec.dropped_targets}
+
+
+def _experts_opt_in(spec) -> dict:
+    """The ``lora:`` block's ``targets``, naming every target when the model declares opt-in
+    experts targets; else nothing, so the API server narrows to what the adapters touch."""
+    if spec.dropped_targets:
+        return {"targets": sorted(_declared(spec))}
+    return {}
 
 
 def _max_rank(adapters: dict[str, str]) -> int:
@@ -598,7 +761,9 @@ def _lora_logits(spec_: ModelSpec, model, adapters: dict[str, str], prompts, rop
     from mstar.engine.resources.step import StepContext
 
     spec = _lora_spec(model)
-    spec.apply_yaml_overrides(max_slots=len(adapters), max_rank=_max_rank(adapters), adapters=adapters)
+    # every target the model declares, the opt-in experts targets included
+    spec.apply_yaml_overrides(max_slots=len(adapters), max_rank=_max_rank(adapters), adapters=adapters,
+                              targets=sorted(_declared(spec)))
     spec.adapter_digests = check_adapters(spec)  # as the API server pins them
     spec.dtype = torch.bfloat16
     pool = LoraAdapterPool(spec, "cuda")
@@ -637,8 +802,13 @@ def _merge_into(sub, spec, path: str) -> None:
         if spec.ignored_modules is not None and spec.ignored_modules(name):
             continue
         ref = module_map(name)
-        target = spec.targets[ref.target]
-        weight = modules[prefix + by_ref[(ref.target, ref.layer)]].weight
+        target = _declared(spec)[ref.target]
+        bound = by_ref[(ref.target, ref.layer)]
+        if ref.param is None:
+            weight = modules[prefix + bound].weight
+        else:  # one expert's matrix of a stacked parameter
+            stacked = getattr(modules[prefix + bound.removesuffix(f".{ref.param}")], ref.param)
+            weight = stacked[target.expert_of(ref.shard_id)]
         a, b = layer.a.float().reshape(layer.a.shape[0], -1), layer.b.float().reshape(layer.b.shape[0], -1)
         delta = (layer.alpha / a.shape[0]) * (b.cuda() @ a.cuda())
         with torch.no_grad():
@@ -775,7 +945,7 @@ def serve(args, spec_: ModelSpec) -> int:
         lora_config = {**base_config, "resources": {
             **(base_config.get("resources") or {}),
             "lora": {"max_slots": max(1, len(args.adapters) - 1), "max_rank": _max_rank(args.adapters),
-                     "adapters": dict(args.adapters)},
+                     "adapters": dict(args.adapters), **_experts_opt_in(_lora_spec(_model(args.model)))},
         }}
         path = Path(tmp) / "lora.yaml"
         path.write_text(yaml.safe_dump(lora_config))

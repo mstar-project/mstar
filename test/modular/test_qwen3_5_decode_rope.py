@@ -15,6 +15,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from mstar.engine.precision import NodePrecision
 from mstar.model.qwen3_5.components.rope import compute_3d_cos_sin, compute_inv_freq, compute_text_cos_sin
 
 
@@ -84,6 +85,7 @@ def _captured_engine(monkeypatch, root):
     from mstar.engine.engine import Engine
     from mstar.engine.resources.kv import manager as manager_mod
     from mstar.engine.resources.kv.config import KVSpec
+    from mstar.engine.state.adapters import node_resources
     from mstar.model.qwen3_5 import qwen3_5_model
     from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
     from mstar.model.qwen3_5.submodules import LLMSubmodule
@@ -100,7 +102,7 @@ def _captured_engine(monkeypatch, root):
     monkeypatch.setattr(LLMSubmodule, "MIXED_TOKEN_BUCKETS", [64, 256])
     model = qwen3_5_model.Qwen3_5DenseModel(model_path_hf=str(root))
 
-    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), torch.float32, "cpu")
+    lm = model._build(lambda: Qwen3_5ForCausalLM(model.config, None), NodePrecision(torch.float32), "cpu", "model")
     gen = torch.Generator().manual_seed(0)
     with torch.no_grad():
         for name, p in lm.named_parameters():
@@ -113,7 +115,7 @@ def _captured_engine(monkeypatch, root):
     lm = lm.eval().to(device="cuda", dtype=torch.bfloat16)
     sub = LLMSubmodule(lm, model.config, model.vision_config, model.encoders)
 
-    specs = model.get_node_resources()
+    specs = node_resources(model)
     for spec in specs:
         if isinstance(spec, KVSpec):
             spec.config.page_size = 16

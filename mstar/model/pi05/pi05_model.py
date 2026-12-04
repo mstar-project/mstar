@@ -4,22 +4,16 @@ Pi0.5 is a robotics VLA model. It takes camera images, a text task prompt,
 and a robot proprioceptive state vector as inputs, and produces a 50-step
 robot action trajectory through flow-matching denoising.
 
-Architecture (2 nodes):
-    vit_encoder  (enc_dec) - SigLIP So400m/14 + linear connector
-    LLM          (ar)      - PaliGemma prefix expert + action expert.
-                             A single fat node hosts both Gemma weight sets;
-                             they share KV-cache dimensions so the action
-                             expert can attend to the prefix KV cache that
-                             PaliGemma writes during prefill.
+Architecture (3 nodes):
+    vit_encoder    (enc_dec) - SigLIP So400m/14 + linear connector
+    LLM            (ar)      - PaliGemma prefix expert: writes the KV cache.
+    action_expert  (ar)      - reads that KV cache and runs the 10-step
+                               flow-matching loop in one step, with adaRMS
+                               timestep conditioning, and emits the actions.
 
-Graph walks (2):
-    prefill    - SigLIP encodes camera images, then PaliGemma prefills the
-                 prefix [image_tokens, language_tokens, state_tokens] with
-                 bidirectional attention and writes the KV cache.
-    action_gen - 10-iteration flow-matching loop. Each iteration the action
-                 expert reads the frozen prefix KV cache, predicts a velocity
-                 with adaRMS timestep conditioning, and applies one Euler
-                 step. The final iteration emits the denoised action tensor.
+One graph walk, so the action step follows the prefix on the worker with no
+round trip through the conductor. The two experts share KV-cache dimensions and
+one KV cache, so both nodes have to be in one node group.
 """
 
 import json
@@ -30,31 +24,21 @@ import torch
 from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    NodeResourceSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-)
+from mstar.engine.precision import NodePrecision
+from mstar.engine.state import Array, Attend, Bidirectional, KVEntry, Layout, Positions, Read, Rope, Span
 from mstar.graph.base import (
     GraphEdge,
     GraphNode,
     GraphSection,
-    Loop,
     Sequential,
     TensorPointerInfo,
 )
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.base import (
     KVLabel,
-    LabelLayout,
     Model,
     ProcessPromptOutput,
     RobotIO,
-    Span,
     TensorAndMetadata,
     WalkStep,
 )
@@ -67,13 +51,14 @@ from mstar.model.pi05.components.paligemma import Pi05PaliGemmaExpert
 from mstar.model.pi05.components.siglip import Pi05SiglipEncoder
 from mstar.model.pi05.components.tokenization import Pi05Tokenizer, pi05_prompt
 from mstar.model.pi05.config import (
+    CHUNK_WALK,
     LLM_ATTN,
     LLM_KV,
-    LLM_POS,
+    LLM_NODES,
     Pi05Config,
     load_pi05_config,
 )
-from mstar.model.pi05.submodules import Pi05LLMSubmodule, Pi05ViTEncoderSubmodule
+from mstar.model.pi05.submodules import Pi05ActionSubmodule, Pi05LLMSubmodule, Pi05ViTEncoderSubmodule
 from mstar.model.submodule_base import NodeSubmodule
 
 logger = logging.getLogger(__name__)
@@ -174,9 +159,12 @@ class Pi05Model(Model):
     """Pi0.5 vision-language-action model implementation."""
 
     PREPROCESS_ONLY_KWARGS = ("robot_state",)
+    # load_image and process_prompt share only the fast tokenizer, called without padding or truncation
+    PREPROCESS_PARALLEL = True
+    # load_image is a PNG decode per camera, and only that
+    PREPROCESS_PARALLEL_IMAGES = True
 
-    PREFILL_WALK = "prefill"
-    ACTION_GEN_WALK = "action_gen"
+    CHUNK_WALK = CHUNK_WALK
 
     def __init__(
         self,
@@ -436,32 +424,31 @@ class Pi05Model(Model):
     # Model ABC: structure
     # ------------------------------------------------------------------
 
-    def get_node_resources(self) -> list[NodeResourceSpec]:
-        """LLM paged KV + attention/position. vit_encoder is stateless.
+    def declare_state(self) -> list[Array]:
+        """One cache for both experts. PaliGemma keeps the prefix, image rows and text ids in one segment that sees
+        itself whole, and the action expert adds its tokens as scratch, which see the prefix and each other. vit_encoder
+        is stateless, and actions come from flow matching, so there is no sampler."""
+        c = self.config
+        return [Array(
+            LLM_KV, nodes=set(LLM_NODES), layers=frozenset(range(c.num_layers)),
+            entry=KVEntry(heads=c.num_kv_heads, head_dim=c.head_dim), max_len=c.max_position_embeddings,
+            # Factors of 1 scale nothing, and setting them picks flashinfer's Llama 3.1 kernel over its plain one.
+            positions=Positions(rope=Rope(
+                theta=c.rope_theta, low_freq_factor=1.0, high_freq_factor=1.0, old_context_len=8192,
+            )),
+            reads={LLM_ATTN: Read(mask=Bidirectional(), op=Attend(q_heads=c.num_qo_heads))},
+        )]
 
-        No sampler: actions come from flow matching, not token sampling. The
-        action expert shares this KV cache with PaliGemma (same head dims), and
-        ``action_gen`` reads the frozen prefix read-only via ``KVStep(commit=
-        False)`` while ``prefill`` commits it.
-        """
-        kv_config = PagedKVConfig(
-            num_layers=self.config.num_layers,
-            num_kv_heads=self.config.num_kv_heads,
-            head_dim=self.config.head_dim,
-            max_seq_len=self.config.max_position_embeddings,
-            num_qo_heads=self.config.num_qo_heads,
-        )
-        return [
-            KVSpec(resource_key=LLM_KV, nodes={"LLM"}, config=kv_config),
-            AttentionSpec(
-                resource_key=LLM_ATTN, nodes={"LLM"},
-                config=AttentionConfig(kv_cache=LLM_KV),
-            ),
-            PositionSpec(
-                resource_key=LLM_POS, nodes={"LLM"},
-                config=PositionConfig(kv_cache=LLM_KV),
-            ),
-        ]
+    def validate_config_yaml(self, config: dict, config_path: str) -> None:
+        """The action step follows the prefix on the worker only inside one node group.
+        A group on other ranks would also hold its own KV cache, where the action expert
+        attends over an empty prefix and answers without error."""
+        groups = config.get("node_groups")
+        if groups and not any(set(LLM_NODES) <= set(group.get("node_names", [])) for group in groups):
+            raise ValueError(
+                f"{config_path}: node_groups must list {' and '.join(LLM_NODES)} in one entry, "
+                "so the action step follows the prefix on the worker that holds its KV cache"
+            )
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         # Pi0.5 encodes the robot state as a decimal-string suffix on the
@@ -470,7 +457,10 @@ class Pi05Model(Model):
         # tokenizer. So the model only ever sees a single "text_inputs"
         # stream — there are no separate state-bin tokens. This matches
         # lerobot's processor_pi05.Pi05PrepareStateTokenizerProcessorStep.
-        prefill = Sequential(
+        # One walk, so the action step follows the prefix KV write on the worker
+        # with no round trip through the conductor. ``prefix_done`` only orders
+        # the two: the action step reads the prefix through the shared KV.
+        chunk = Sequential(
             [
                 GraphNode(
                     name="vit_encoder",
@@ -480,44 +470,24 @@ class Pi05Model(Model):
                 GraphNode(
                     name="LLM",
                     input_names=["img_emb", "text_inputs"],
-                    outputs=[],
+                    outputs=[GraphEdge(next_node="action_expert", name="prefix_done")],
+                ),
+                GraphNode(
+                    name="action_expert",
+                    input_names=["prefix_done"],
+                    outputs=[
+                        GraphEdge(
+                            next_node=EMIT_TO_CLIENT,
+                            name="actions",
+                            output_modality="action",
+                        ),
+                    ],
                 ),
             ]
         )
 
-        # NOTE: The Loop's terminal ``outputs`` are matched into the section's
-        # node outputs by **name** (see Loop._replace_outputs_for_final_iter
-        # in mstar/graph/base.py): on the final iteration, any section-output
-        # edge whose name matches a terminal output's name is replaced with
-        # the terminal version. This is the same convention BAGEL's image_gen
-        # uses (section returns ``latents`` looping back to LLM, terminal
-        # output is ``name="latents" → vae_decoder``). So our terminal output
-        # MUST be named ``noisy_actions`` to match the section's loop-back
-        # edge — the name is just a graph-internal key, while the actual
-        # client-facing modality bucket is determined by ``output_modality``.
-        action_gen = Loop(
-            section=GraphNode(
-                name="LLM",
-                input_names=["noisy_actions", "timestep_index"],
-                outputs=[
-                    GraphEdge(next_node="LLM", name="noisy_actions"),
-                    GraphEdge(next_node="LLM", name="timestep_index"),
-                ],
-            ),
-            max_iters=self.config.num_flow_steps,
-            outputs=[
-                GraphEdge(
-                    next_node=EMIT_TO_CLIENT,
-                    name="noisy_actions",
-                    output_modality="action",
-                    persist=True,
-                ),
-            ],
-        )
-
         return {
-            self.PREFILL_WALK: prefill,
-            self.ACTION_GEN_WALK: action_gen,
+            self.CHUNK_WALK: chunk,
         }
 
     # ------------------------------------------------------------------
@@ -568,14 +538,14 @@ class Pi05Model(Model):
         if not images:
             raise ValueError("a pi0.5 request needs at least one camera image")
         image_rows = images * (cfg.vit_image_size // cfg.vit_patch_size) ** 2
-        layout = LabelLayout(
+        layout = Layout(
             spans=(
-                Span("rows", self.PREFILL_WALK, image_rows, image_rows, "img_emb"),
-                Span("ids", self.PREFILL_WALK, text_ids.numel(), text_ids.numel(), "text_inputs"),
+                Span("rows", self.CHUNK_WALK, image_rows, image_rows, "img_emb"),
+                Span("ids", self.CHUNK_WALK, text_ids.numel(), text_ids.numel(), "text_inputs"),
             ),
             scratch=cfg.action_horizon,
         )
-        return ProcessPromptOutput({"text_inputs": [text_ids]}, {"kv_layout": {LLM_KV: {"main": layout}}})
+        return ProcessPromptOutput({"text_inputs": [text_ids]}, {"state_layout": {LLM_KV: {"main": layout}}})
 
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
         """The decoded RGB camera image, left uint8 ``(C, H, W)``: the ViT step
@@ -645,34 +615,44 @@ class Pi05Model(Model):
         input_signals: dict[str, list[TensorPointerInfo]],
         model_kwargs: dict,
     ) -> list[WalkStep]:
-        """The prefill over the camera images and the prompt, then the action
-        flow, whose first iteration the LLM submodule seeds (Gaussian noise and
-        timestep 0)."""
+        """One walk: SigLIP over the camera images, the prefill over them and the
+        prompt, then the action expert's flow, whose initial noise it draws."""
         # The prefill's LLM waits on the images' embeddings, so a request without
         # them could never finish. process_prompt always emits the prompt's tokens.
         if not input_signals.get("image_inputs"):
             raise ValueError("Pi0.5 requires camera images (image_inputs)")
-        return [WalkStep(self.PREFILL_WALK), WalkStep(self.ACTION_GEN_WALK)]
+        return [WalkStep(self.CHUNK_WALK)]
 
     # ------------------------------------------------------------------
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """openpi's precision (``to_bfloat16_for_selected_params``). SigLIP is
+        bf16 but for its patch and position embeddings, without autocast. The
+        two experts are bf16 under bf16 autocast, with the norms (whose
+        rounding compounds across the layers) and the time MLP stored fp32."""
+        if node_name == "vit_encoder":
+            return NodePrecision(
+                torch.bfloat16,
+                fp32_modules=("*embeddings.patch_embedding", "*embeddings.position_embedding"),
+                autocast=False,
+            )
+        expert = "paligemma" if node_name == "LLM" else "action_expert"
+        fp32 = (f"{expert}.layers.*.input_layernorm", f"{expert}.layers.*.post_attention_layernorm", f"{expert}.norm")
+        if node_name == "action_expert":
+            fp32 += ("time_mlp",)
+        return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=True)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
-        # NOTE: ``autocast_dtype`` is accepted for interface parity but
-        # deliberately NOT applied at param allocation. Pi0.5's submodules
-        # (Pi05ViTEncoderSubmodule / Pi05LLMSubmodule) override ``to()`` to
-        # keep precision-sensitive params in fp32 — the SigLIP vision tower
-        # entirely, and the transformer norm params — matching lerobot's
-        # ``to_bfloat16_for_selected_params``. Meta-casting to bf16 before
-        # ``to_empty`` would load those weights into bf16 storage and lose
-        # precision that the post-load fp32 upcast cannot recover (~0.2 abs
-        # delta on final actions). So we load in fp32 and let the submodule
-        # ``to()`` overrides do the selective down-cast. Pi0.5 (~14 GB) does
-        # not hit the load-time OOM this hint addresses.
+        # ``precision`` is not applied at allocation: everything loads in fp32
+        # and the engine narrows to it after, which rounds exactly as a meta
+        # cast would and keeps the fp32 params the checkpoint's values. Pi0.5
+        # (~14 GB) does not hit the load-time peak that allocating in the
+        # param dtype avoids.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)
@@ -694,6 +674,11 @@ class Pi05Model(Model):
             return Pi05LLMSubmodule(
                 embed_tokens=self.embed_tokens,
                 paligemma=self.paligemma,
+                config=self.config,
+            )
+        if node_name == "action_expert":
+            self._init_llm_components(device)
+            return Pi05ActionSubmodule(
                 action_expert=self.action_expert,
                 action_in_proj=self.action_in_proj,
                 action_out_proj=self.action_out_proj,

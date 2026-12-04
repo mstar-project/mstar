@@ -9,30 +9,35 @@ import torch
 
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.distributed.base import ShardingConfig
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-    SamplerSpec,
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Causal,
+    KVEntry,
+    Layout,
+    Positions,
+    Read,
+    Rope,
+    Sampler,
+    Span,
+    Window,
 )
 from mstar.graph.base import GraphEdge, GraphNode, Loop, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
-from mstar.model.base import KVLabel, LabelLayout, Model, ProcessPromptOutput, Span, WalkStep
+from mstar.model.base import KVLabel, Model, ProcessPromptOutput, WalkStep
 from mstar.model.command_a_plus.assets import resolve_metadata
 from mstar.model.command_a_plus.config import (
     GLOBAL_ATTN,
     KV_CACHE,
     LOCAL_ATTN,
-    ROPE,
     SAMPLER,
     CommandAPlusConfig,
 )
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
-    sampler_capabilities,
+    sample_settings,
+    sampler_flags,
     sampling_config,
     sampling_defaults,
 )
@@ -40,6 +45,7 @@ from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     MediaEncoder,
     MediaPads,
+    MediaRun,
     expand_media_pads,
     media_layout,
     media_walk_name,
@@ -69,9 +75,7 @@ class CommandAPlusModel(Model):
         self.vision_config = config.vision_config
         # the image tower, whose output fills the image pads in prompt order;
         # it names the image walk, `prefill_image`
-        self.image_encoder = MediaEncoder(
-            "image", "vision_encoder", ("pixel_values",), "image_embeds", (self.vision_config.image_token_id,),
-        )
+        self.image_encoder = MediaEncoder("image", "vision_encoder", ("pixel_values",), "image_embeds")
         self.image_walk = media_walk_name((self.image_encoder,))
         self.max_seq_len = min(8192, self.config.max_position_embeddings) if max_seq_len is None else max_seq_len
         if type(self.max_seq_len) is not int or not 0 < self.max_seq_len <= self.config.max_position_embeddings:
@@ -124,31 +128,30 @@ class CommandAPlusModel(Model):
         # one prefill over the prompt, then decode until the stop check ends it
         return [prefill, WalkStep("decode", bind={"text_inputs": "new_token"})]
 
-    def get_node_resources(self):
+    def declare_state(self) -> list[Array | Sampler]:
         config = self.config
-        local = tuple(i for i, kind in enumerate(config.layer_types) if kind == "sliding_attention")
+        every = frozenset(range(config.num_hidden_layers))
+        local = frozenset(i for i, kind in enumerate(config.layer_types) if kind == "sliding_attention")
+        attend = Attend(q_heads=config.num_attention_heads)
         return [
-            KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
-                num_layers=config.num_hidden_layers, num_qo_heads=config.num_attention_heads,
-                num_kv_heads=config.num_key_value_heads, head_dim=config.head_dim,
-                max_seq_len=self.max_seq_len,
-            )),
-            AttentionSpec(resource_key=LOCAL_ATTN, nodes={"LLM"}, config=AttentionConfig(
-                kv_cache=KV_CACHE, sliding_window=config.sliding_window, layers=local,
-            )),
-            AttentionSpec(resource_key=GLOBAL_ATTN, nodes={"LLM"}, config=AttentionConfig(
-                kv_cache=KV_CACHE,
-            )),
-            PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(
-                kv_cache=KV_CACHE, rotary_dim=config.head_dim, interleave=True,
-                rope_theta=config.rope_theta,
-            )),
-            SamplerSpec(resource_key=SAMPLER, nodes={"LLM"}, vocab_size=config.vocab_size,
-                        **sampler_capabilities(self.sampling_defaults)),
+            Array(
+                KV_CACHE, nodes={"LLM"}, layers=every,
+                entry=KVEntry(heads=config.num_key_value_heads, head_dim=config.head_dim),
+                max_len=self.max_seq_len,
+                positions=Positions(rope=Rope(theta=config.rope_theta, rotary_dim=config.head_dim, interleave=True)),
+                reads={
+                    LOCAL_ATTN: Read(mask=Window(config.sliding_window), op=attend, layers=local),
+                    GLOBAL_ATTN: Read(mask=Causal(), op=attend, layers=every - local),
+                },
+            ),
+            Sampler(
+                SAMPLER, nodes={"LLM"}, vocab_size=config.vocab_size,
+                **sampler_flags(self.sampling_defaults),
+            ),
         ]
 
     def get_request_resource_configs(self, input_modalities, output_modalities, model_kwargs):
-        return {SAMPLER: sampling_config(self.sampling_defaults, model_kwargs)}
+        return {SAMPLER: sample_settings(sampling_config(self.sampling_defaults, model_kwargs))}
 
     def request_kwargs(self):
         return frozenset({"messages", "max_output_tokens", *SAMPLING_KEYS})
@@ -159,13 +162,14 @@ class CommandAPlusModel(Model):
     def get_default_sharding_config(self):
         return ShardingConfig(groups=[], tp_enabled_nodes={"LLM"}, shard_dim={})
 
-    def get_submodule(
-        self, node_name, device="cpu", tp_group=None, autocast_dtype=None, sp_group=None,
-    ):
+    def get_node_precision(self, node_name):
+        """bf16 params under bf16 autocast, for the LLM and the vision encoder."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
+
+    def get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name not in ("LLM", "vision_encoder"):
             raise ValueError(f"Unknown Command A+ node: {node_name!r}")
-        if sp_group is not None and sp_group.world_size != 1:
-            raise ValueError("Command A+ sequence parallelism is not implemented")
         from mstar.model.command_a_plus.components.language_model import CommandAPlusForCausalLM
         from mstar.model.command_a_plus.components.vision import CommandAPlusVisionEncoder
         from mstar.model.command_a_plus.submodules import CommandAPlusLLMSubmodule, CommandAPlusVisionSubmodule
@@ -186,20 +190,19 @@ class CommandAPlusModel(Model):
                 f"before starting workers. Missing shards: {missing[:3]}"
             )
 
-        dtype = autocast_dtype if autocast_dtype is not None else torch.float32
         # Stream source tensors through CPU; loaders copy just this rank's slice.
         weights = chain.from_iterable(
             iter_safetensors_shards(self.local_dir, device="cpu", prefix=prefix) for prefix in prefixes
         )
         if node_name == "vision_encoder":
             with torch.device("meta"):
-                encoder = CommandAPlusVisionEncoder(self.vision_config, self.config.hidden_size).to(dtype=dtype)
-            encoder.to_empty(device=device)
+                encoder = CommandAPlusVisionEncoder(self.vision_config, self.config.hidden_size)
+            encoder = materialize(encoder, precision, device, at="encoder")
             encoder.load_weights(weights)
             return CommandAPlusVisionSubmodule(encoder).eval()
         with torch.device("meta"):
-            language_model = CommandAPlusForCausalLM(self.config, tp_group).to(dtype=dtype)
-        language_model.to_empty(device=device)
+            language_model = CommandAPlusForCausalLM(self.config, tp_group)
+        language_model = materialize(language_model, precision, device, at="model")
         language_model.load_weights(weights)
         language_model.eval()
         if torch.device(device).type == "cuda":
@@ -262,10 +265,10 @@ class CommandAPlusModel(Model):
         # Image rows are not keyed by the placeholder ids they replace.
         span = Span("rows" if pixel_values else "ids", self.image_walk if pixel_values else "prefill",
                     ids.numel(), ids.numel(), "text_inputs")
-        layout = LabelLayout(spans=(span,), growth=(("decode_loop", 1),))
+        layout = Layout(spans=(span,), growth=(("decode_loop", 1),))
         # always set, so a layout the client sent never reaches the LLM
-        media = media_layout(pads, {self.image_encoder.pad_ids[0]: self.image_encoder.output})
-        return ProcessPromptOutput(result, {MEDIA_LAYOUT: media, "kv_layout": {KV_CACHE: {"main": layout}}})
+        media = media_layout(pads)
+        return ProcessPromptOutput(result, {MEDIA_LAYOUT: media, "state_layout": {KV_CACHE: {"main": layout}}})
 
     @staticmethod
     def _chat_messages(prompt, input_modalities, prompt_parts, messages):
@@ -292,7 +295,7 @@ class CommandAPlusModel(Model):
         """Tile each image and write its one ``<|IMG_PATCH|>`` placeholder out as
         the processor lays it out: the image's start, each tile's pads ending
         in a line break, the image's end. Each tile is one run of pads."""
-        pad = self.image_encoder.pad_ids[0]
+        pad = self.vision_config.image_token_id
         positions = (ids == pad).nonzero().flatten().tolist()
         if len(positions) != len(images):
             raise ValueError(f"The prompt has {len(positions)} image placeholders for {len(images)} images")
@@ -318,7 +321,7 @@ class CommandAPlusModel(Model):
             pixel_values.append(tiles.to(torch.bfloat16))
             start = position + 1
         pieces.append(ids[start:])
-        runs = [tokens] * sum(len(tiles) for tiles in pixel_values)
+        runs = [MediaRun(tokens, self.image_encoder.output)] * sum(len(tiles) for tiles in pixel_values)
         return expand_media_pads(torch.cat(pieces), {pad: runs}), pixel_values
 
     def postprocess(self, output, modality, request_kwargs=None):

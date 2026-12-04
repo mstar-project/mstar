@@ -369,13 +369,51 @@ def test_a_request_removed_mid_prompt_drops_its_prepared_input():
             pass
 
     engine = _engine_with(_Sub(10))
-    engine._loopback_steps = {}
+    engine._loopback_steps, engine._resident_delta = {}, None
     engine._runner = SimpleNamespace(remove_request=lambda rid: None)
     engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(0, 4, 10, 4))
 
     engine.remove_request(0)
 
     assert not engine._chunking.prepared
+
+
+def test_a_prompts_input_set_aside_leaves_its_key_to_an_earlier_step_and_comes_back_whole():
+    """A request dropped mid-prefill in a later step of its prompt reruns the steps before it first, and each of
+    those prepares its own input under the request's key."""
+    sub = _Prompt(10)
+    engine = _engine_with(sub)
+    engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(0, 4, 10, 4))
+
+    engine.set_aside_chunk_inputs(0, "LLM")
+    sub.n = 6
+    earlier = engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(0, 6, 6, 6))
+    engine.release_chunk_inputs(0, "LLM")
+    engine.restore_chunk_inputs(0, "LLM")
+    resumed = engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(4, 10, 10, 6))
+
+    assert earlier.chunk_total == 6, "the earlier step would be cut from the prompt's input"
+    assert resumed.chunk_total == 10 and resumed.input_ids.tolist() == list(range(4, 10)), (
+        "the prompt's next chunk would find no input, or the earlier step's"
+    )
+
+
+def test_a_request_removed_while_its_prompts_input_is_set_aside_drops_it():
+    from types import SimpleNamespace
+
+    class _Sub(_Prompt):
+        def cleanup_request(self, request_id):
+            pass
+
+    engine = _engine_with(_Sub(10))
+    engine._loopback_steps = {}
+    engine._runner = SimpleNamespace(remove_request=lambda rid: None)
+    engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(0, 4, 10, 4))
+    engine.set_aside_chunk_inputs(0, "LLM")
+
+    engine.remove_request(0)
+
+    assert not engine._chunking.aside, "a removed request's prompt input would stay on the device"
 
 
 # ── engine: a chunked row starts past its cached prefix ────────────────
@@ -490,6 +528,24 @@ def test_a_hit_that_lands_after_the_row_was_measured_is_declined_not_dropped():
     assert engine._runner.applied == [(0, 10, 0)]
 
 
+def test_a_rebuild_of_a_prompt_mid_prefill_is_cut_from_the_prompts_input_and_leaves_it():
+    """The prompt ran its first chunk and was dropped. Its rebuild runs that chunk again from the input prepared for
+    it, applying the cached prefix it starts past, and the prompt's next chunk is cut from the same input."""
+    sub = _KeyedPrompt(10)
+    engine = _keyed_engine(sub, matched=0)
+    engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(0, 4, 10, 4))
+    rebuild = _batch()
+
+    rerun = engine._prepare_chunk(rebuild, 0, "prefill", ChunkRange(0, 4, 4, 4))
+    resumed = engine._prepare_chunk(_batch(), 0, "prefill", ChunkRange(4, 10, 10, 6))
+
+    assert sub.prepares == 1 and not rebuild.first_chunk_rids, "a refused rebuild would release the prompt's input"
+    assert rerun.input_ids.tolist() == [0, 1, 2, 3] and resumed.input_ids.tolist() == list(range(4, 10))
+    assert engine._runner.applied == [(0, 10, 0), (0, 10, 0)], (
+        "the rebuild would write over the pages the drop left cached, unprobed"
+    )
+
+
 def test_a_first_chunk_past_a_prefix_its_inputs_cannot_skip_fails():
     import pytest
 
@@ -598,9 +654,9 @@ def _budgeted_engine(align: int = 1):
 
     from mstar.model.submodule_base import ChunkingPolicy
     from mstar.testing_utils.engine import make_engine, make_mgmt
+    from mstar.testing_utils.resource import make_resource
 
-    state = SimpleNamespace(chunk_alignment=align, force_double_buffer=False, supports_preplan=False,
-                            lean_capture=False)
+    state = make_resource(chunk_alignment=align)
     engine = make_engine(_submodules={"LLM": make_mgmt(submodule=SimpleNamespace(), resources={"state": state})})
     engine.set_chunking_policies({
         ("LLM", "prefill"): ChunkingPolicy(walks=("prefill",), max_batch_tokens=512),
@@ -794,7 +850,7 @@ def _captured_buckets(submodule, walk, ladders, engine, bs=1) -> list[int]:
     runner = AcceleratorGraphRunner(
         submodule_name="LLM", submodule=submodule, resources={}, step_runner=None,
         device=torch.device("cpu"), autocast_dtype=None,
-        joint_comm_group=SimpleNamespace(world_size=1), num_slots=1,
+        joint_comm_group=SimpleNamespace(world_size=1), num_slots=1, head_shards=1,
         token_ladders=ladders, step_tokens=functools.partial(engine._chunking.max_step_tokens, "LLM"),
     )
     return sorted({
@@ -986,6 +1042,8 @@ def _tower_with_ladder(tower: str, ladder: list[int], walk: str | None = None):
     config's ``ladder`` (or, with ``walk``, the ladder named for that walk instead)
     and its attention resource sized from the class's own top bucket, as the models
     declare it: the node and its region's runner."""
+    from mstar.engine.state import Array, Attend, Block, KVEntry, Read
+    from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
     from mstar.model.components.aut_encoder import AuTEncoderConfig
     from mstar.model.components.aut_submodule import AuTEncoderSubmodule
     from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP, PackedBlockLoopEncoder
@@ -1000,9 +1058,16 @@ def _tower_with_ladder(tower: str, ladder: list[int], walk: str | None = None):
     else:
         config = AuTEncoderConfig()
         node = type("Encoder", (AuTEncoderSubmodule,), {"prepare_inputs": None})(
-            SimpleNamespace(config=config), "audio_attn")
-        node.node_resources = {"audio_attn": SimpleNamespace(
-            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config))}
+            SimpleNamespace(config=config), "audio_tokens")
+        read = Read(mask=Block(), op=Attend(q_heads=1))
+        tokens = Array("audio_tokens", nodes={"node"}, layers=frozenset({0}), max_len=0,
+                       entry=KVEntry(heads=1, head_dim=4), reads={"audio_attn": read})
+        # the ragged resource as the node's lease check sees it: its windows per row
+        ragged = SimpleNamespace(
+            max_segments_per_request=AuTEncoderSubmodule.max_windows_per_replay(config), run=lambda q, k, v, label: q,
+        )
+        resolved = _resolve([tokens], StateSetup())
+        node.bind_node_state({"audio_tokens": build_handle(tokens, {"audio_attn": ragged}, resolved)})
         label = "aut_encode"
     named = {"token_ladders": {walk: ladder}} if walk else {"region_ladders": {label: ladder}}
     mgmt = make_mgmt(node, joint_comm_group=SimpleNamespace(world_size=1), **named)
@@ -1021,7 +1086,7 @@ def test_an_audio_clip_past_the_window_ceiling_runs_eagerly_however_long_the_lad
     with more than a replay's plan holds takes no lease, so its stack runs eagerly
     rather than overflowing the plan."""
     node, runner = _tower_with_ladder("audio", [64, 16384])
-    windows = node.node_resources["audio_attn"].max_segments_per_request
+    windows = node.max_segments_per_request()
     rows = [SimpleNamespace(input_seq_len=104 * n) for n in (windows, windows + 1)]
     assert runner.can_lease(rows[:1], ["a"])
     assert not runner.can_lease(rows[1:], ["b"])
