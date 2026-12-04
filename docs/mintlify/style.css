@@ -367,3 +367,19 @@
 @media (prefers-reduced-motion: reduce) {
   .mfig-node, .mfig-button { transition: none; }
 }
+
+/* Mintlify gives every table cell a 150 px minimum, so a one-digit GPUs column takes
+   as much room as a description and four-column tables overflow the page. Let the
+   columns size to their content, keep the names in the first column on one line, and
+   give the last column, usually the description, room to read. */
+table td {
+  min-width: 0 !important;
+}
+
+table td:first-child code {
+  white-space: nowrap;
+}
+
+table td:last-child {
+  min-width: 11rem !important;
+}
