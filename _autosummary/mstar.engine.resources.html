@@ -5845,9 +5845,10 @@ whatever this one is: a window attention gathers the step’s keys (<code class=
 layer the one its head counts allow. So does a ragged attention, by Ulysses wherever it plans a
 label this shard lists (<code class="docutils literal notranslate"><span class="pre">RaggedAttentionSpec.labels</span></code>); a shard that never splits stops them
 all splitting.</p>
-<p><code class="docutils literal notranslate"><span class="pre">exchanges=False</span></code> declares that no op on the node mixes a listed label’s units (a video
-decoder’s independent clips): nothing exchanges them, so the node needs no attention, and a
-rank may get an empty range (fewer units than ranks still splits; <code class="docutils literal notranslate"><span class="pre">gather</span></code> takes it).</p>
+<p><code class="docutils literal notranslate"><span class="pre">exchanges=False</span></code> (an independent <cite>SeqShard</cite>) declares that no op on the node mixes a listed
+label’s units (a video decoder’s clips): nothing exchanges them, so the node needs no attention,
+and a rank may get an empty range (fewer units than ranks still splits; <code class="docutils literal notranslate"><span class="pre">gather</span></code> takes it).
+Its <code class="docutils literal notranslate"><span class="pre">exchange</span></code>, the model’s or a deployment’s, is <code class="docutils literal notranslate"><span class="pre">auto</span></code> or <code class="docutils literal notranslate"><span class="pre">none</span></code>.</p>
 <p>The attention and position resources on the node take this as a dependency in their own
 <code class="docutils literal notranslate"><span class="pre">derive</span></code>. A model declares no step for it: its step is the node’s segments and
 <code class="docutils literal notranslate"><span class="pre">combined_labels</span></code> (<code class="docutils literal notranslate"><span class="pre">Resource.steps_from_segments</span></code>), so a combined plan label gets a range

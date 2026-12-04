@@ -1439,9 +1439,9 @@ a sliding window (<code class="docutils literal notranslate"><span class="pre">A
 <code class="docutils literal notranslate"><span class="pre">prefix_cache</span></code> goes off (logged at info), and a serving config that sets
 <code class="docutils literal notranslate"><span class="pre">prefix_cache:</span> <span class="pre">true</span></code> on it is refused.</p>
 <p>A node on <code class="docutils literal notranslate"><span class="pre">sp_size</span></code> above 1 shares each step over its SP ranks along two axes. A model that
-declares a sequence shard (a <code class="docutils literal notranslate"><span class="pre">SeqShard</span></code>: Qwen3.5’s LLM, Qwen3-Omni’s Thinker and the DiTs of
-LTX-2.5, Wan2.2 and MiniMax-H3; a <code class="docutils literal notranslate"><span class="pre">SeqShardSpec</span></code>: Cosmos3’s DiT and MiniMax-H3’s video
-decoder) splits a step’s tokens over them; its <code class="docutils literal notranslate"><span class="pre">min_tokens</span></code> runs smaller steps copied on every
+declares a sequence shard (a <code class="docutils literal notranslate"><span class="pre">SeqShard</span></code>: Qwen3.5’s LLM, Qwen3-Omni’s Thinker, the DiTs of
+LTX-2.5, Wan2.2 and MiniMax-H3, and MiniMax-H3’s video decoder; a <code class="docutils literal notranslate"><span class="pre">SeqShardSpec</span></code>: Cosmos3’s
+DiT) splits a step’s tokens over them; its <code class="docutils literal notranslate"><span class="pre">min_tokens</span></code> runs smaller steps copied on every
 rank instead (default 0: every step that can split does). A captured step decides from its
 bucket’s size, not its prompt’s. A node with a resource whose split steps run eagerly only (a
 ring, <code class="docutils literal notranslate"><span class="pre">kv_gather</span></code>, a recurrent layer such as Qwen3.5’s) never splits a captured step: the

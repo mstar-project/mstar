@@ -1120,9 +1120,10 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    label this shard lists (``RaggedAttentionSpec.labels``); a shard that never splits stops them</span>
 <span class="sd">    all splitting.</span>
 
-<span class="sd">    ``exchanges=False`` declares that no op on the node mixes a listed label's units (a video</span>
-<span class="sd">    decoder's independent clips): nothing exchanges them, so the node needs no attention, and a</span>
-<span class="sd">    rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).</span>
+<span class="sd">    ``exchanges=False`` (an independent `SeqShard`) declares that no op on the node mixes a listed</span>
+<span class="sd">    label's units (a video decoder's clips): nothing exchanges them, so the node needs no attention,</span>
+<span class="sd">    and a rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).</span>
+<span class="sd">    Its ``exchange``, the model's or a deployment's, is ``auto`` or ``none``.</span>
 
 <span class="sd">    The attention and position resources on the node take this as a dependency in their own</span>
 <span class="sd">    ``derive``. A model declares no step for it: its step is the node's segments and</span>
@@ -1218,6 +1219,10 @@ window.runMermaid = runMermaid;</script>
         <span class="bp">self</span><span class="o">.</span><span class="n">stripe_pool</span> <span class="o">=</span> <span class="n">pools</span><span class="p">[</span><span class="mi">0</span><span class="p">]</span> <span class="k">if</span> <span class="nb">len</span><span class="p">(</span><span class="n">pools</span><span class="p">)</span> <span class="o">==</span> <span class="mi">1</span> <span class="k">else</span> <span class="kc">None</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">eager</span> <span class="o">=</span> <span class="nb">any</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">splits_eagerly</span><span class="p">(</span><span class="n">specs</span><span class="p">)</span> <span class="k">for</span> <span class="n">spec</span> <span class="ow">in</span> <span class="n">ours</span><span class="p">)</span>
         <span class="n">nodes</span> <span class="o">=</span> <span class="nb">sorted</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">nodes</span><span class="p">)</span>
+        <span class="c1"># as `SeqShard` refuses for the model's default, so for a deployment's override</span>
+        <span class="k">if</span> <span class="ow">not</span> <span class="bp">self</span><span class="o">.</span><span class="n">exchanges</span> <span class="ow">and</span> <span class="bp">self</span><span class="o">.</span><span class="n">exchange</span> <span class="ow">not</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"auto"</span><span class="p">,</span> <span class="s2">"none"</span><span class="p">):</span>
+            <span class="k">return</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"an independent shard (exchanges=False) exchanges nothing, so its exchange is auto or none, not "</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">exchange</span><span class="si">!r}</span><span class="s2">"</span><span class="p">]</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">exchange</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"all_gather"</span><span class="p">,</span> <span class="s2">"ring"</span><span class="p">)</span> <span class="ow">and</span> <span class="ow">not</span> <span class="n">by_position</span><span class="p">:</span>
             <span class="k">return</span> <span class="p">[</span>
                 <span class="sa">f</span><span class="s2">"exchange </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">exchange</span><span class="si">!r}</span><span class="s2"> attends split steps over KV stored by position, and no KV pool on "</span>
@@ -2064,8 +2069,8 @@ window.runMermaid = runMermaid;</script>
     <span class="k">if</span> <span class="ow">not</span> <span class="n">shard</span><span class="o">.</span><span class="n">exchanges</span><span class="p">:</span>
         <span class="k">if</span> <span class="nb">any</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">resolve_exchange</span><span class="p">(</span><span class="n">by_key</span><span class="p">)</span> <span class="o">!=</span> <span class="s2">"none"</span> <span class="k">for</span> <span class="n">spec</span> <span class="ow">in</span> <span class="n">specs</span><span class="p">):</span>
             <span class="n">refusals</span><span class="o">.</span><span class="n">append</span><span class="p">(</span>
-                <span class="sa">f</span><span class="s2">"node </span><span class="si">{</span><span class="n">node</span><span class="si">!r}</span><span class="s2"> declares SeqShardSpec </span><span class="si">{</span><span class="n">shard</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> with exchanges=False, which can hand "</span>
-                <span class="s2">"a rank no tokens, beside an attention that exchanges split tokens"</span>
+                <span class="sa">f</span><span class="s2">"node </span><span class="si">{</span><span class="n">node</span><span class="si">!r}</span><span class="s2">'s sequence shard </span><span class="si">{</span><span class="n">shard</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> is independent (exchanges=False), which can "</span>
+                <span class="s2">"hand a rank no tokens, beside an attention that exchanges split tokens"</span>
             <span class="p">)</span>
     <span class="k">for</span> <span class="n">spec</span> <span class="ow">in</span> <span class="n">specs</span><span class="p">:</span>
         <span class="n">refusals</span> <span class="o">+=</span> <span class="n">spec</span><span class="o">.</span><span class="n">split_step_refusals</span><span class="p">(</span><span class="n">node</span><span class="p">,</span> <span class="n">shard</span><span class="p">,</span> <span class="n">tp</span><span class="p">,</span> <span class="n">sp</span><span class="p">,</span> <span class="n">by_key</span><span class="p">)</span>

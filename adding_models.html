@@ -1570,7 +1570,7 @@ recorded into the captured graph. <code class="docutils literal notranslate"><sp
 sampler makes, by <code class="docutils literal notranslate"><span class="pre">sample</span></code> or <code class="docutils literal notranslate"><span class="pre">drew</span></code>. Each is a fresh draw that advances each kept row’s
 sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
 above one draw.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">SeqShard(name,</span> <span class="pre">nodes=,</span> <span class="pre">labels=,</span> <span class="pre">walks=,</span> <span class="pre">exchange=)</span></code>: the node’s steps may split over its
+<li><p><code class="docutils literal notranslate"><span class="pre">SeqShard(name,</span> <span class="pre">nodes=,</span> <span class="pre">labels=,</span> <span class="pre">walks=,</span> <span class="pre">exchange=,</span> <span class="pre">independent=)</span></code>: the node’s steps may split over its
 SP ranks. It extends the state contract of #1232 to sequence parallelism, and the engine
 builds a <code class="docutils literal notranslate"><span class="pre">SeqShardSpec</span></code> from it under <code class="docutils literal notranslate"><span class="pre">name</span></code> (see <strong>Sequence and context parallelism</strong>
 under <a class="reference internal" href="#tuning-resources-per-deployment">Tuning resources per deployment</a>). Per step the engine decides whether the tokens of
@@ -1588,9 +1588,11 @@ on the shard’s handle (<a class="reference internal" href="#reaching-your-stat
 Wan2.2 and MiniMax-H3) and an axis other than the shard’s (<code class="docutils literal notranslate"><span class="pre">dim=</span></code>); the reads and updates of the
 node’s arrays exchange what a split step needs by themselves. Loading checks <code class="docutils literal notranslate"><span class="pre">walks</span></code> against the model’s
 walks and the shard’s nodes, and refuses a label no array on those nodes opens, and a shard
-of more than one label, since its handle brackets one. A node with no arrays can’t declare a
-<code class="docutils literal notranslate"><span class="pre">SeqShard</span></code>, since its label has none to match: it declares a <code class="docutils literal notranslate"><span class="pre">SeqShardSpec</span></code> directly, as
-MiniMax-H3’s video decoder does.</p></li>
+of more than one label, since its handle brackets one. <code class="docutils literal notranslate"><span class="pre">independent=True</span></code> declares that no
+op on the nodes mixes the label’s units, as MiniMax-H3’s video decoder’s clips, so no array
+there opens it. The shard splits the segments the node’s steps declare, each request’s units
+as one row, exchanges none of them, and may give a rank none. Its <code class="docutils literal notranslate"><span class="pre">exchange</span></code> is <code class="docutils literal notranslate"><span class="pre">auto</span></code> or
+<code class="docutils literal notranslate"><span class="pre">none</span></code>.</p></li>
 </ul>
 <p>Qwen3.5’s declaration shows both kinds of state, its sequence shard and its ViT:</p>
 <div class="highlight-python notranslate"><div class="highlight"><pre><span></span><span class="k">def</span><span class="w"> </span><span class="nf">declare_state</span><span class="p">(</span><span class="bp">self</span><span class="p">):</span>
@@ -1682,10 +1684,8 @@ declared names. A model that hasn’t moved to declarations still writes them by
 <code class="docutils literal notranslate"><span class="pre">[]</span></code> by default. A new model package declares its state through the contract and is listed
 in <code class="docutils literal notranslate"><span class="pre">PORTED</span></code> in <code class="docutils literal notranslate"><span class="pre">test/modular/test_state_lint.py</span></code>, which fails a package that is on
 neither <code class="docutils literal notranslate"><span class="pre">PORTED</span></code> nor its frozen <code class="docutils literal notranslate"><span class="pre">UNPORTED</span></code> list. <code class="docutils literal notranslate"><span class="pre">get_node_resources</span></code> remains for the
-packages on <code class="docutils literal notranslate"><span class="pre">UNPORTED</span></code>. A ported file defines it only for a spec the contract can’t
-declare, such as the sequence shard on MiniMax-H3’s video decoder, a node with no arrays, and
-the lint lists that function with its reason. When the contract can’t declare a model’s state
-yet, the mask or op and its binding in <code class="docutils literal notranslate"><span class="pre">adapters.py</span></code> land first, in their own PR. Every spec
+packages on <code class="docutils literal notranslate"><span class="pre">UNPORTED</span></code>, and the lint refuses it in a ported file. When the contract can’t
+declare a model’s state yet, the mask or op and its binding in <code class="docutils literal notranslate"><span class="pre">adapters.py</span></code> land first, in their own PR. Every spec
 has these common members:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">resource_key</span></code> is the name of this resource. Three places use this name, and all three
@@ -4041,12 +4041,12 @@ its own floor at load, one past each walk’s largest captured bucket, so a capt
 copied and only a bigger, eager step splits (<code class="docutils literal notranslate"><span class="pre">min_tokens</span></code> only raises it). Declare
 the spec over every node of the attention resources that depend on it: a resource spanning
 nodes the shard doesn’t cover is refused, as is a KV pool whose attentions depend on two specs.
-<code class="docutils literal notranslate"><span class="pre">exchanges=False</span></code> declares that no op on the node mixes the label’s units, so nothing
-exchanges them: the node needs no attention, and a rank may get none of them (fewer units
-than ranks still splits). MiniMax-H3’s video decoder splits each
-request’s clips this way, reading <code class="docutils literal notranslate"><span class="pre">shard.split_range(label)</span></code> for its range and gathering the
-decoded clips with <code class="docutils literal notranslate"><span class="pre">shard.gather</span></code> (<code class="docutils literal notranslate"><span class="pre">mstar/model/minimax_h3/submodules.py</span></code>); such a shard
-is refused beside an attention that takes split steps.</p></li>
+<code class="docutils literal notranslate"><span class="pre">exchanges=False</span></code> (an independent <code class="docutils literal notranslate"><span class="pre">SeqShard</span></code>) declares that no op on the node mixes the
+label’s units, so nothing exchanges them: the node needs no attention, and a rank may get none
+of them (fewer units than ranks still splits). MiniMax-H3’s video decoder splits each
+request’s clips this way, reading <code class="docutils literal notranslate"><span class="pre">split_range</span></code> on its shard’s handle for its range and
+gathering the decoded clips with <code class="docutils literal notranslate"><span class="pre">gather</span></code> (<code class="docutils literal notranslate"><span class="pre">mstar/model/minimax_h3/submodules.py</span></code>); such a
+shard is refused beside an attention that takes split steps.</p></li>
 <li><p>The model declares <strong>no step</strong> for the shard: its step is the node’s segments and
 <code class="docutils literal notranslate"><span class="pre">combined_labels</span></code> (<code class="docutils literal notranslate"><span class="pre">SubmoduleStep</span></code>, as <code class="docutils literal notranslate"><span class="pre">Resource.steps_from_segments</span></code> says), added at any
 SP size (at one rank its plan is a constant), so a combined plan label gets a range too. A step
