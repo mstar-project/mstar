@@ -21,6 +21,8 @@ resources:
   kv_cache:
     # target and drafter KV in one pool: 36 + 5 layers x 8 KV heads x 128 dims x K and V x bf16
     # = 164 KiB a token
+    # main's default 128-token pages; the single-GPU config uses 32. Which serves better without
+    # mixed steps is pending a GPU A/B, so neither changes yet.
     max_num_pages: 1024
     # host pages to preempt into, ~5.1 GiB of pinned host memory a rank (each holds half
     # the KV heads): a verifying node never drops a request, so with none every request is
