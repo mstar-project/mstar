@@ -2,7 +2,8 @@
 (`PagedKVConfig.join`, `drafter_resources`).
 
 The expected values below (Qwen3 + DSpark) pin the pool's layout and its
-prefix identity.
+fingerprint. Its prefix root names the drafter by its draft block's ``model``, here a
+temporary path, so the test pins only that two builds agree on it.
 """
 from __future__ import annotations
 
@@ -19,7 +20,6 @@ EXPECTED = {
     "shape": [5, 512, 2, 4, 2, 16], "stride": [131072, 256, 128, 32, 16, 1],
     "num_units": 512, "request_pages": 511, "tokens_per_page": 4, "groups": [([0, 1, 2, 3, 4], 4)],
     "fingerprint": "4d9df2247faa7e8125bb0bc0599021b2a7a752085508aac3560508673cdff786",
-    "root": "bcb265ef0b159ecd9691f2868fc958d4406c61b2a8672a2e5e677badeec8ef07",
     "first_layer": 3,
 }
 
@@ -37,7 +37,7 @@ def _facts(eng, first_layer: int) -> dict:
         "num_units": config.num_units, "request_pages": config.request_pages,
         "tokens_per_page": config.tokens_per_page,
         "groups": [(list(group.layers), group.page_size) for group in config.groups],
-        "fingerprint": kv.fingerprint().hex(), "root": kv._prefix_root.hex(),
+        "fingerprint": kv.fingerprint().hex(),
         "first_layer": first_layer,
     }
 
@@ -49,6 +49,8 @@ def test_a_dspark_drafters_pool_layout(tmp_path):
     drafter = eng._submodules["LLM"].submodule.drafter
     assert eng._resources["kv_cache"].config.layer_sets == {"target": (0, 3), "dspark": (3, 2)}
     assert _facts(eng, drafter.backbone.layers[0].self_attn.attend._layer_offset) == EXPECTED
+    root = eng._resources["kv_cache"]._prefix_root
+    assert root is not None and engine(model, prefix_cache=True)._resources["kv_cache"]._prefix_root == root
 
 
 @pytest.mark.parametrize("page_size", [32, 128])

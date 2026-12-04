@@ -20,7 +20,6 @@ from jinja2 import TemplateError
 
 from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import Array, Attend, Causal, Draft, KVEntry, Positions, Read, Rope, Sampler
-from mstar.model.hf_config import hf_weight_dtype
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, ROPE, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.multimodal_decoder import DeclaredDecoderModel
@@ -52,7 +51,7 @@ class Qwen3Model(DeclaredDecoderModel):
         self.hf_config = hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
-        self.draft = self.draft_config(draft)
+        self.draft = self.parse_draft(draft)
         self.drafter_decl = None if self.draft is None else self._drafter(self.draft)
 
     def _drafter(self, draft):
@@ -61,9 +60,7 @@ class Qwen3Model(DeclaredDecoderModel):
 
         if draft.method != "dspark":
             raise ValueError(f"Qwen3 drafts with method dspark, not {draft.method!r}")
-        directory = self._drafter_dir = resolve_snapshot_dir(
-            draft.model, cache_dir=self.cache_dir, allow_patterns=["*.json"],
-        )
+        directory = resolve_snapshot_dir(draft.model, cache_dir=self.cache_dir, allow_patterns=["*.json"])
         dspark = DSparkConfig.from_hf(json.loads((directory / "config.json").read_text()))
         if max(dspark.taps) >= self.config.num_hidden_layers:
             # its checkpoint names the last layer's output, HF's hidden_states[L], which is after
@@ -73,9 +70,11 @@ class Qwen3Model(DeclaredDecoderModel):
                 "which it was trained on after the final norm; the target's taps read the stream before it"
             )
         # its query heads and RoPE base are checked at startup (`geometry_problems`)
+        # `checkpoint` is what `build` downloads; `checkpoint_dir`, the local directory the hub id resolved to,
+        # is what the prefix-cache root reads (`drafter_identity`)
         return DSpark(
             dspark, draft.num_draft_tokens, kv_key=KV_CACHE, pos_key=ROPE, checkpoint=draft.model,
-            cache_dir=self.cache_dir,
+            cache_dir=self.cache_dir, checkpoint_dir=str(directory),
         )
 
     @functools.cached_property
@@ -119,13 +118,11 @@ class Qwen3Model(DeclaredDecoderModel):
             ),
         ]
         if self.drafter_decl is not None:
-            # the drafter's layers join the array's pool after the target's, with the verify slack past the context
+            # the drafter's layers join the array's pool after the target's, with the verify slack past the context;
+            # which drafter, k and the mode are the draft block's (`draft_config`)
             state.append(Draft(
                 "draft", nodes=nodes, array=KV_CACHE, sampler=SAMPLER, walk=self.llm_node_class().DECODE_WALK,
-                method=self.draft.method, model=self.draft.model, checkpoint=str(self._drafter_dir),
-                num_draft_tokens=self.draft.num_draft_tokens, mode=self.draft.mode.value,
-                num_layers=cfg.num_hidden_layers, hidden_size=cfg.hidden_size,
-                dtype=hf_weight_dtype(self.hf_config), input_kinds={TEXT},
+                num_layers=cfg.num_hidden_layers, hidden_size=cfg.hidden_size, input_kinds={TEXT},
             ))
         return state
 

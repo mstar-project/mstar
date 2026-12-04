@@ -69,6 +69,8 @@ class DSpark(HostedDrafterDecl):
     # the checkpoint (a Hugging Face id or a path) and its cache, for ``build``
     checkpoint: str | None = None
     cache_dir: str | None = None
+    # the local directory ``checkpoint`` resolved to, which the prefix-cache root reads (`DrafterDecl`)
+    checkpoint_dir: str | None = None
 
     def __post_init__(self):
         if not 1 <= self.num_draft_tokens <= self.config.block_size:
@@ -82,7 +84,7 @@ class DSpark(HostedDrafterDecl):
         cfg = self.config
         geometry = ModelGeometry(
             num_layers=cfg.num_layers, num_kv_heads=cfg.num_key_value_heads, head_dim=cfg.head_dim,
-            hidden_size=cfg.target_hidden_size, vocab_size=cfg.vocab_size, dtype=cfg.dtype,
+            hidden_size=cfg.target_hidden_size, vocab_size=cfg.vocab_size,
             # its attention plans over the target's pool, and it rotates through the target's positions
             num_qo_heads=cfg.num_attention_heads, rope_theta=cfg.rope_theta,
         )

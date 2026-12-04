@@ -29,10 +29,9 @@ from mstar.engine.resources.position.config import PositionConfig, PositionSpec,
 from mstar.engine.resources.sampler.config import SamplerStep  # noqa: E402
 from mstar.engine.resources.step import Segment, SubmoduleStep  # noqa: E402
 from mstar.engine.state import Draft  # noqa: E402
-from mstar.engine.state.adapters import StateSetup, draft_config, node_handles, node_resources  # noqa: E402
+from mstar.engine.state.adapters import StateSetup, node_handles, node_resources  # noqa: E402
 from mstar.engine.state.analysis import declaration_digests  # noqa: E402
 from mstar.model.base import enabled_resources, serving_resources  # noqa: E402
-from mstar.model.hf_config import hf_weight_dtype  # noqa: E402
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, ROPE, SAMPLER  # noqa: E402
 from mstar.model.multimodal import TEXT  # noqa: E402
 from mstar.model.qwen3.config import ATTN, LLM_NODE  # noqa: E402
@@ -94,9 +93,9 @@ def test_the_verify_node_equals_the_hand_written_one(model):
         input_kinds=frozenset({TEXT}),
         target=ModelGeometry(
             num_layers=cfg.num_hidden_layers, num_kv_heads=cfg.num_key_value_heads, head_dim=cfg.head_dim,
-            hidden_size=cfg.hidden_size, vocab_size=cfg.vocab_size, dtype=hf_weight_dtype(model.hf_config),
+            hidden_size=cfg.hidden_size, vocab_size=cfg.vocab_size,
         ),
-        checkpoint=str(model._drafter_dir),
+        checkpoint_dir=decl.checkpoint_dir,
         prefill_steps=decl.prefill_steps(), verify_steps=decl.verify_steps(),
     )
     assert model.verify_nodes() == [reference]
@@ -160,10 +159,11 @@ def test_a_verify_step_equals_the_hand_written_one(model):
 
 
 def test_the_declared_draft_names_the_models_drafter_and_block(model):
-    """The adapter checks the Draft's settings as the draft block they came from and builds what the model built."""
+    """The Draft holds what the model knows; the block it parsed and the drafter it built come from the hooks."""
     (draft,) = [declared for declared in model.declare_state() if isinstance(declared, Draft)]
-    assert draft_config(draft) == model.draft and model.drafter(draft) is model.drafter_decl
-    assert draft.checkpoint == str(model._drafter_dir) and draft.num_layers == model.config.num_hidden_layers
+    assert model.draft_config() is model.draft and model.drafter() is model.drafter_decl
+    assert draft.num_layers == model.config.num_hidden_layers
+    assert model.drafter_decl.checkpoint_dir is not None
 
 
 def test_a_drafting_deployment_builds_its_specs_handles_and_digests(model):

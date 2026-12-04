@@ -434,7 +434,6 @@ def _problems(model):
 @pytest.mark.parametrize("change, message", [
     ({"target_hidden_size": 64}, "residual width is 64"),
     ({"vocab_size": 101}, "vocabulary is 101"),
-    ({"dtype": "bfloat16"}, "dtype is bfloat16"),
     # it rotates through the target's positions, and its attention plans over the target's pool
     ({"rope_parameters": {"rope_theta": 1e6, "rope_type": "default"}}, "rope_theta is 1000000.0"),
     ({"num_attention_heads": 8, "head_dim": 16}, "has 8 query heads"),
@@ -746,19 +745,21 @@ def test_the_taps_are_kept_in_the_dtype_the_node_runs_in(ckpt):
 
 
 def test_the_prefix_cache_is_rooted_in_the_drafters_weights(tmp_path):
-    """Prompt pages hold the drafter's KV layers: another drafter checkpoint
-    (same shapes) must not hit them."""
-    roots = []
-    for name, markov_rank in (("a", 8), ("b", 8), ("c", 16)):
-        target, dspark = write_checkpoints(tmp_path / name, dspark={"markov_rank": markov_rank})
+    """Prompt pages hold the drafter's KV layers: another drafter checkpoint (same shapes) must not hit them. The
+    model hands the engine the local directory its draft block resolved to (`DrafterDecl.checkpoint_dir`), and the
+    root reads it as it reads the target's: another drafter, or the same one with a shard resized, roots apart."""
+    def root(target, dspark):
         model = make_model(target, draft_block(dspark, 3))
-        assert model.verify_nodes()[0].checkpoint == str(dspark)
-        if name == "b":
-            # same shapes, other weights: a shard of another size
-            (dspark / "model.safetensors").write_bytes(b"x" * 10)
-        eng = engine(model, prefix_cache=True)
-        roots.append(eng._resources["kv_cache"]._prefix_root)
-    assert len(set(roots)) == 3
+        assert model.verify_nodes()[0].checkpoint_dir == str(dspark)
+        return engine(model, prefix_cache=True)._resources["kv_cache"]._prefix_root
+
+    target, a = write_checkpoints(tmp_path / "a", dspark={"markov_rank": 8})
+    _, c = write_checkpoints(tmp_path / "c", dspark={"markov_rank": 16})
+    first = root(target, a)
+    assert root(target, a) == first
+    assert root(target, c) != first
+    (a / "model.safetensors").write_bytes(b"x" * 10)  # the same path, a shard of another size
+    assert root(target, a) != first
 
 
 # min_tokens and repetition_window: the scaffold forwards neither (`SAMPLING_KEYS`)

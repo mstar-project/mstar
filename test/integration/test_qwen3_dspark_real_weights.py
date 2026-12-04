@@ -254,7 +254,7 @@ def _run(tmp_path_factory, drafter: Drafter, name: str, *, sampled_too: bool = F
                 run["sampled"] = _all_at_once(url, PROMPTS, sampled=True)
                 run["tau_sampled"] = _tau(conc, _counters(url))
     if kw.get("draft_mode"):
-        # the mode the node runs in, as its startup line states it (`_set_up_draft`): a silent
+        # the mode the node runs in, as its startup line states it (`set_up_draft`): a silent
         # fallback from asynchronous to synchronous would pass the sync == async comparison
         log = Path(server.log_path).read_text()
         modes = set(re.findall(rf"speculative decoding on LLM: {drafter.method}, k=\d+, (\w+) mode", log))

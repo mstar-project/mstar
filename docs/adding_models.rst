@@ -2200,18 +2200,18 @@ What the model writes, and nothing more:
 only for a node given a drafter, so a model without a draft block runs as before.
 Qwen3 (``mstar/model/qwen3``), on the state contract, is the example. The model:
 
-- sets ``draft`` (``self.draft_config(block)``) and ``drafter_decl`` in its ``__init__``;
+- parses the block once in its ``__init__`` (``self.parse_draft(block)``, which is
+  ``DraftConfig.from_model_kwargs``) into ``draft``, and builds ``drafter_decl`` from it, with the
+  drafter's local checkpoint directory as ``checkpoint_dir``; the base returns them from
+  ``draft_config()`` and ``drafter()``;
 - declares its KV array and sampler as for a plain deployment, the attention's splits
-  ``self.mixed_splits()`` as a kernel setting, and a ``Draft`` (see above) naming its
-  drafter by the block's ``method`` and ``model`` and the resolved checkpoint directory, with
-  the block's ``num_draft_tokens`` and ``mode``, its decode walk, and the target's
-  ``num_layers``, ``hidden_size`` and weight dtype; the base's ``drafter(draft)`` returns the
-  ``drafter_decl`` the model built from the same block;
+  ``self.mixed_splits()`` as a kernel setting, and a ``Draft`` (see above) with its decode walk
+  and the target's ``num_layers`` and ``hidden_size``, and nothing of the block;
 - returns its LLM node's class from ``llm_node_class()``, whose ``node_token_stop`` and
   ``node_device_loopback`` the base adds to the verify node (``draft_node_fields``).
 
 A model on the scaffold still on resources writes ``verify_node_fields()`` (``input_kinds``,
-the target's ``ModelGeometry``, and a hosted drafter's checkpoint and steps), declares its
+the target's ``ModelGeometry``, and a hosted drafter's ``checkpoint_dir`` and steps), declares its
 attention resources with ``splits=self.mixed_splits()``, and passes its specs through
 ``drafter_resources(specs, self.drafter_decl, nodes, self.draft)`` itself.
 

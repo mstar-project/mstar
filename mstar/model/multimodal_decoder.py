@@ -468,9 +468,14 @@ class MultimodalDecoderModel(Model):
         return self.drafter_decl is not None and self.drafter_decl.needs.chunk_boundary != ChunkBoundary.UNDECLARED
 
     @staticmethod
-    def draft_config(block: Mapping[str, Any] | None) -> DraftConfig | None:
-        """The ``model_kwargs.draft`` block a model's ``__init__`` takes, parsed; None without one."""
+    def parse_draft(block: Mapping[str, Any] | None) -> DraftConfig | None:
+        """The ``model_kwargs.draft`` block a model's ``__init__`` takes, parsed once
+        (`DraftConfig.from_model_kwargs`); None without one."""
         return DraftConfig.from_model_kwargs({"draft": block})
+
+    def draft_config(self) -> DraftConfig | None:
+        """The draft block ``__init__`` parsed (`Model.draft_config`)."""
+        return self.draft
 
     def verify_nodes(self) -> list[VerifyNode]:
         if self.draft is None:
@@ -490,8 +495,8 @@ class MultimodalDecoderModel(Model):
                 f"the checkpoint defaults repetition_penalty to {penalty}, which speculative decoding can't apply"
             )
 
-    def drafter(self, draft) -> Any:
-        """The drafter's declaration ``draft`` names, which the model built in ``__init__`` from the same block."""
+    def drafter(self) -> Any:
+        """The drafter's declaration, which the model built in ``__init__`` from its draft block."""
         return self.drafter_decl
 
     def draft_node_fields(self, draft) -> dict:
@@ -510,8 +515,8 @@ class MultimodalDecoderModel(Model):
 
     def verify_node_fields(self) -> dict:
         """The model's own `VerifyNode` fields (its ``input_kinds``, the
-        target's geometry, the drafter's checkpoint and steps). A drafting
-        model sets them."""
+        target's geometry, the drafter's ``checkpoint_dir`` and steps). A
+        drafting model sets them."""
         raise NotImplementedError(f"{self.NAME} drafts but declares no verify node fields")
 
     # -----------------------------------------------------------------------
@@ -587,12 +592,12 @@ class DeclaredDecoderModel(MultimodalDecoderModel):
     resources."""
 
     def verify_nodes(self) -> list[VerifyNode]:
-        """The model's declared `Draft` (`Model.declared_verify_nodes`), when its draft block is given, on the
-        scaffold's refusals."""
-        if self.draft is None:
-            return []
-        self._refuse_draft_defaults()
-        return self.declared_verify_nodes()
+        """The model's declared `Draft` (`Model.verify_nodes`, none without a draft block), on the scaffold's
+        refusals."""
+        nodes = self.declared_verify_nodes()
+        if nodes:
+            self._refuse_draft_defaults()
+        return nodes
 
     def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
         out = super().process_prompt(*args, **kwargs)
