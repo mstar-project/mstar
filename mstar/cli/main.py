@@ -78,6 +78,9 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "minimax_h3": "minimax_h3.yaml",
     # bf16 fits one 141 GB GPU; muse_glimmer_tp2.yaml for two 80 GB ones
     "muse_glimmer": "muse_glimmer.yaml",
+    # bf16 on one 141 GB GPU each
+    "gemma4_31b": "gemma4_31b.yaml",
+    "gemma4_26b_a4b": "gemma4_26b_a4b.yaml",
     # bf16 on four 80 GB GPUs; ripple_65b_tp2.yaml for two 141 GB ones
     "ripple_65b": "ripple_65b_tp4.yaml",
     "flux2_klein_9b": "flux2_klein_9b.yaml",

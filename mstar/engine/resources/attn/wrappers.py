@@ -69,7 +69,26 @@ def _direct_plan_supported() -> bool:
 # worst -- run and return wrong values: head_dim 72 gives max |diff| 2.25
 # against a torch reference where 128 gives 0.004 (FlashInfer 0.6.18, H100,
 # 2026-09-20; 192 computes exactly but has no merge kernel). Refuse them up front.
-FLASHINFER_HEAD_DIMS = frozenset({64, 128, 256})
+# 512 (Gemma 4's global layers) builds on fa2 only: FA3 tops out at 256 and its
+# 512 module fails to compile. On fa2 the paged prefill, both decode kernels and
+# their split-KV merge match an fp32 reference as closely as 256 does (FlashInfer
+# 0.7.2, H200, 2026-12-01).
+FLASHINFER_HEAD_DIMS = frozenset({64, 128, 256, 512})
+FA3_MAX_HEAD_DIM = 256
+
+
+def flashinfer_kernel_for_head_dim(backend: str, head_dim: int) -> str:
+    """``backend`` (a FlashInfer prefill backend name) for ``head_dim``: past
+    `FA3_MAX_HEAD_DIM`, ``auto`` is fa2, which FlashInfer's own ``auto`` would
+    not pick on SM90, and any other kernel is refused."""
+    if head_dim <= FA3_MAX_HEAD_DIM:
+        return backend
+    if backend not in ("auto", "fa2"):
+        raise ValueError(
+            f"FlashInfer paged attention: head_dim {head_dim} builds on fa2 only, not "
+            f"flashinfer_backend={backend!r} (FA3 stops at {FA3_MAX_HEAD_DIM})"
+        )
+    return "fa2"
 
 
 def check_flashinfer_head_dim(head_dim: int, device: torch.device | None = None) -> None:
@@ -200,6 +219,7 @@ class FlashInferPrefillWrapper(PagedKernel):
         sm_scale: float | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
+        backend = flashinfer_kernel_for_head_dim(backend, head_dim)
         self.device = device
         self.accelerator_graph = accelerator_graph
         self.enable_nvtx = enable_nvtx
@@ -542,6 +562,7 @@ class FlashInferDecodeWrapper(PagedKernel):
         sm_scale: float | None = None,
     ):
         check_flashinfer_head_dim(head_dim, device)
+        backend = flashinfer_kernel_for_head_dim(backend, head_dim)
         self.device = device
         self.accelerator_graph = accelerator_graph
         self.enable_nvtx = enable_nvtx

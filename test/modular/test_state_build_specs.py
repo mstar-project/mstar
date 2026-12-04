@@ -167,6 +167,14 @@ def test_a_read_s_scale_is_its_attention_s_softmax_scale():
     assert specs["global"].config.sm_scale is None
 
 
+def test_a_within_step_read_s_scale_is_its_ragged_attention_s_softmax_scale():
+    within_step = Array(
+        "vis", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+        reads={"vis_attn": Read(mask=Block(), op=Attend(q_heads=4, scale=0.5))},
+    )
+    assert _by_key(within_step)["vis_attn"].config.sm_scale == 0.5
+
+
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
     specs = _by_key(_kv(), _gdn())
     assert set(specs) == {"kv", "attn", "gdn", "delta"}, "a CausalConv runs through the delta's spec and has none"

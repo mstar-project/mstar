@@ -353,9 +353,12 @@ class SlidingWindowTests(unittest.TestCase):
         # the backend as it resolves, whatever was declared when the pool resolved
         with self.assertRaisesRegex(ValueError, "flashinfer"):
             build_manager(None, kv_config=window_pool(), backend=AttnBackend.DENSE)
-        # a window over a pool its specs never resolved would plan as if it kept every page
+        # a window over some layers of a pool its specs never resolved would plan as if it kept
+        # every page (a window over all of them keeps every page)
+        unresolved = PagedKVConfig(num_layers=3, num_qo_heads=4, num_kv_heads=2, head_dim=128,
+                                   max_seq_len=64, page_size=16, max_num_pages=6)
         with self.assertRaisesRegex(ValueError, "resolve"):
-            build_manager(WINDOW, kv_config=geometry(), layers=(0,))
+            build_manager(WINDOW, kv_config=unresolved, layers=(1, 2))
         # a window turns the prefix cache off, unless the serving config asked for it
         cfg = PagedKVConfig(num_layers=2, num_qo_heads=4, num_kv_heads=2, head_dim=128,
                             max_seq_len=64, page_size=16, max_num_pages=6)
@@ -398,6 +401,39 @@ class SlidingWindowTests(unittest.TestCase):
             with self.subTest(name):
                 self.assertTrue(derive_kv_groups("kv", cfg, specs))
                 self.assertEqual(len(cfg.groups), 1)
+
+    def test_a_window_over_every_layer_of_a_pool_keeps_every_token(self):
+        """A pool only windowed layers read (Gemma 4's sliding pool, apart from its global layers'
+        pool): no group keeps every token for the window to sit beside, so the pool keeps every
+        token and the attention, built over it, masks to the window."""
+        cfg = PagedKVConfig(num_layers=3, num_kv_heads=2, head_dim=128, max_seq_len=64, page_size=16)
+        kv = KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg)
+        local = AttentionSpec(resource_key="local", nodes={"LLM"},
+                              config=AttentionConfig("kv", sliding_window=WINDOW, layers=(0, 1, 2)))
+        self.assertEqual([], derive_kv_groups("kv", cfg, {"kv": kv, "local": local}))
+        self.assertEqual(cfg.groups, (KVGroup((0, 1, 2), 16),))
+        manager = build_manager(WINDOW, kv_config=cfg, layers=(0, 1, 2))
+        self.assertEqual(manager._window_left, WINDOW - 1)
+
+        def pool(**extra):
+            return PagedKVConfig(num_layers=3, num_kv_heads=2, head_dim=128, max_seq_len=64, page_size=16, **extra)
+
+        def attn(key, layers):
+            return AttentionSpec(resource_key=key, nodes={"LLM"},
+                                 config=AttentionConfig("kv", sliding_window=WINDOW, layers=layers))
+
+        # two readers whose layers together cover the pool: each builds over what the pool resolved to
+        cfg = pool()
+        readers = {"a": attn("a", (0,)), "b": attn("b", (1, 2))}
+        self.assertEqual([], derive_kv_groups("kv", cfg, {"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
+                                                          **readers}))
+        for layers in ((0,), (1, 2)):
+            build_manager(WINDOW, kv_config=cfg, layers=layers)
+        # context parallelism would stripe the one group by position, and apply no window
+        cfg = pool(context_parallel=True)
+        problems = derive_kv_groups("kv", cfg, {"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=cfg),
+                                                "local": attn("local", (0, 1, 2))})
+        self.assertTrue(any("context_parallel" in p for p in problems), problems)
 
     def test_a_window_as_long_as_the_context_keeps_every_token(self):
         cfg = PagedKVConfig(num_layers=3, num_kv_heads=2, head_dim=128, max_seq_len=1024)

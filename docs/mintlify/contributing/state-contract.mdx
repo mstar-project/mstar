@@ -76,7 +76,7 @@ For Whisper’s 128-token pages, a 448-token decoder needs four pages per reques
 
 ### Pick an attention read {#attention}
 
-Use `Read(mask=Causal(), op=Attend(...))` for ordinary self-attention. `Attend` takes the query head count, a multiple of the entry’s heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context. Whisper adds that context once with `eager_add=True` and reuses the resident pages on later steps. A finite paged array with a `Window(N)` read retains the recent window for those layers. The engine can pick different implementations for the same read on different accelerators.
+Use `Read(mask=Causal(), op=Attend(...))` for ordinary self-attention. `Attend` takes the query head count, a multiple of the entry’s heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context. Whisper adds that context once with `eager_add=True` and reuses the resident pages on later steps. A finite paged array with a `Window(N)` read retains the recent window for those layers. An array whose every layer is read only through the window, such as Gemma 4’s sliding layers, keeps every token instead: its attention still masks to the window, and context parallelism is refused for it. The engine can pick different implementations for the same read on different accelerators.
 
 AMD ROCm support is in progress. The AMD rows describe backend selection on that development path.
 

@@ -33,7 +33,7 @@ PORTED = (
     "mstar/model/canary_qwen", "mstar/model/qwen3_asr", "mstar/model/parakeet", "mstar/model/fish_s2_pro",
     "mstar/model/qwen3_tts",
     "mstar/model/pi05", "mstar/model/vjepa2", "mstar/model/canary", "mstar/model/components/encoder_decoder.py",
-    "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
+    "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm", "mstar/model/gemma4",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
     "mstar/model/components/fastconformer_stream.py",
     "mstar/model/ripple", "mstar/model/muse",
@@ -147,6 +147,8 @@ _HOOKS = frozenset({
 # The handle hooks a ported scaffold node still writes itself, by file, class and method.
 OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "node_step"): "the GDN state's step, beside the KV cache's",
+    ("mstar/model/gemma4/submodules.py", "LLMSubmodule", "node_step"):
+        "the global layers' array's step, beside the sliding layers' (the scaffold's KV cache)",
 }
 
 

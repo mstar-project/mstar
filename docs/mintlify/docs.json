@@ -60,6 +60,7 @@
               "models/command-a-plus",
               "models/muse-glimmer",
               "models/ripple",
+              "models/gemma4",
               "models/phi4mm",
               "models/qwen3-omni",
               "models/minicpm-o",

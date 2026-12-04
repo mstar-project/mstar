@@ -75,6 +75,14 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``meta-models/Muse-Glimmer-30B``
      - Meta's 30B dense agentic VLM (text + image in, text out): sliding-window and
        NoPE global attention layers 3:1, plus a windowed ViT perception encoder.
+   * - ``gemma4_31b`` *(Beta)*
+     - ``google/gemma-4-31B-it``
+     - Google's Gemma 4 31B dense LLM (text in, text out; vision not served yet):
+       sliding-window (head dim 256) and global (head dim 512) layers 5:1.
+   * - ``gemma4_26b_a4b`` *(Beta)*
+     - ``google/gemma-4-26B-A4B-it``
+     - Gemma 4 26B-A4B: the 31B's attention layout with 128 routed experts (top 8)
+       beside each layer's dense MLP, about 4B active.
    * - ``ripple_65b`` *(Experimental)*
      - ``ricursiveAI/Ripple-65B-Preview``
      - Ricursive's 65B dense text LLM: sliding-window and NoPE global attention layers
@@ -631,6 +639,30 @@ is the model's channel stream as generated: reasoning addressed ``to=self``,
 then the answer ``to=user``. Tool calls are refused for now. Images resize with the
 reference's antialiased Lanczos, which torchvision has from 0.27 (torch 2.12); an older
 torchvision falls back to PIL's Lanczos with a warning, and its pixels differ slightly.
+
+Gemma 4 (``gemma4_31b``, ``gemma4_26b_a4b``)
+---------------------------------------------
+
+Google's Gemma 4 31B (dense) and 26B-A4B (128 experts, 8 active, beside a dense
+MLP): text chat on ``POST /generate`` and ``/v1/chat/completions``. Images,
+audio and the 12B / E4B / E2B checkpoints are not served yet. bf16 needs one
+141 GB GPU::
+
+    mstar serve gemma4_31b --gpus 0
+    mstar serve gemma4_26b_a4b --gpus 0
+
+Five in six layers attend a 1024-token sliding window (head dim 256); the rest
+are global (head dim 512, fewer KV heads, and V is the key projection before its
+norm and rotation). The two kinds can't share a pool, so each keeps its own
+array: ``kv_cache`` for the sliding layers and ``kv_global`` for the global ones.
+The sliding pool keeps every token for now (a pool whose every layer keeps a
+window has no full group to sit beside), and its attention masks to the window.
+Neither pool prefix caches yet, so the configs set ``prefix_cache: false``. The
+global layers' head dim 512 runs on FlashInfer's FA2 kernels (FA3 stops at 256).
+Attention runs at softmax scale 1, the q and k norms carrying the scale, and the
+logits are soft-capped at 30. Sampling defaults to the checkpoint's (temperature
+1, top_p 0.95, top_k 64); ``enable_thinking: true`` asks the chat template for a
+thinking turn.
 
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------

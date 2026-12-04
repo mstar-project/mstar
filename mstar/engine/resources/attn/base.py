@@ -16,6 +16,7 @@ import torch
 from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
+    FA3_MAX_HEAD_DIM,
     FlashInferDecodeWrapper,
     FlashInferPrefillWrapper,
     PagedKernel,
@@ -375,7 +376,11 @@ class AttentionManager(AttentionResource):
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
-        keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+        # a window every layer of the pool is read through keeps every token (`derive_kv_groups`)
+        keeps_window = (
+            isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+            and kv_config.whole_pool_window != window
+        )
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
             raise ValueError(
@@ -426,6 +431,12 @@ class AttentionManager(AttentionResource):
                 # before it degrades to FlashInfer on some hosts, so a config loads on none
                 (f"backend {backend.value!r}", backend == AttnBackend.DENSE),
                 (f"flashinfer_backend {flashinfer_backend!r}", flashinfer_backend not in lse_known),
+                # the own-token ragged wrapper pads head dims up to 256 only; MLA's 576 is its latent
+                # width, and its manager refuses context parallelism itself
+                (
+                    f"head_dim {kv_config.head_dim}",
+                    kv_config.head_dim > FA3_MAX_HEAD_DIM and backend != AttnBackend.FLASHINFER_MLA,
+                ),
             ) if refused]
             if unsupported:
                 raise ValueError(

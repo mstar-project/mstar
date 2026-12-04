@@ -521,9 +521,10 @@ class Qwen3OmniAdapter(OpenAIAdapter):
 
 
 class Qwen3_5Adapter(OpenAIAdapter):
-    """The VLM chat models (Qwen3.5, Qwen3.8, Muse Glimmer and Phi-4-multimodal):
-    text, image, video and audio chat (``image_url`` / ``video_url`` /
-    ``audio_url`` / ``input_audio`` parts, as the model takes them), text out.
+    """The VLM chat models (Qwen3.5, Qwen3.8, Muse Glimmer and Phi-4-multimodal)
+    and Gemma 4's text models: text, image, video and audio chat (``image_url`` /
+    ``video_url`` / ``audio_url`` / ``input_audio`` parts, as the model takes
+    them), text out.
 
     Chat only; the other ``/v1/*`` surfaces stay 404. Sampling keys:
     ``temperature``, ``top_p``, ``max_output_tokens`` and ``seed``, plus
@@ -533,9 +534,11 @@ class Qwen3_5Adapter(OpenAIAdapter):
       checkpoint's generation_config sets one.
     * ``repetition_penalty`` — counts the prompt's tokens as well as the
       generated ones unless ``penalize_prompt`` is false.
-    * ``enable_thinking`` (default true) — Qwen's template opens a ``<think>``
-      block; for Muse Glimmer false means reasoning strength low.
-    * ``reasoning_effort`` — Muse Glimmer's reasoning strength.
+    * ``enable_thinking`` — Qwen's template opens a ``<think>`` block (default
+      true); for Muse Glimmer false means reasoning strength low; Gemma 4's
+      template opens a thinking turn (default off).
+    * ``reasoning_effort`` — Muse Glimmer's reasoning strength; the others
+      ignore it.
 
     ``chat_template_kwargs`` keys are read as flat ones, and a flat key wins.
     """
@@ -1783,6 +1786,9 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "glm5_next": TextChatAdapter(),
     # chat with images; reasoning_effort and the sampling defaults are the model's
     "muse_glimmer": Qwen3_5Adapter(),
+    # chat; enable_thinking and the sampling defaults are the model's
+    "gemma4_31b": Qwen3_5Adapter(),
+    "gemma4_26b_a4b": Qwen3_5Adapter(),
     # chat with images and audio (image_url, audio_url and input_audio parts)
     "phi4mm": Qwen3_5Adapter(),
     "ripple_65b": TextChatAdapter(),
