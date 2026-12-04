@@ -9,7 +9,7 @@ Start with `GET /v1/models` to identify the deployed base model and any LoRA ada
 
 | Route | Serves | Guide |
 |---|---|---|
-| `POST /generate` | A native request from form fields, with a JSON or NDJSON reply. Every model. | [Native /generate](/clients#native-generate) |
+| `POST /generate` | A native request from form fields, with a JSON or NDJSON reply. Every model. | [Native requests](#generate) |
 | `WS /generate/ws` | `/generate` requests over one socket, JSON or msgpack frames. Every model. Live input on models that take it. | [WebSocket](/reference/websocket#websocket-generatews) |
 | `WS /` | openpi's policy protocol, on a deployment whose config has an `openpi:` block. | [openpi](/reference/websocket#openpi-websocket) |
 | `GET /healthz` | openpi's health probe, plain `OK`, or 404 without an `openpi:` block. | [Health](#health) |
@@ -37,6 +37,42 @@ With bearer authentication enabled, `/health`, `/metrics` and openpi’s `/healt
 | Rust frontend at `MSTAR_MAX_CONCURRENT_REQUESTS` (default 512) | HTTP 503 on a generation POST. Health, metrics and model discovery bypass the cap. |
 | WebSocket message above `ws_max_message_mb` | Close code `1009`. |
 | Duplicate active native `request_id` | HTTP 409, or an in-band WebSocket error. |
+
+## Native requests {#generate}
+
+`POST /generate` takes form fields, as `multipart/form-data` (needed for file uploads) or `application/x-www-form-urlencoded`. Any other content type gets a 400. It returns one JSON document or an NDJSON stream.
+
+| Field | Default | Meaning |
+|----|----|----|
+| `text` | none | Text prompt (optional if media is provided). |
+| `files` | none | One or more media uploads. Each file's modality is inferred from its extension. |
+| `input_modalities` | auto | Comma-separated input modalities, one entry per prompt element in order. Auto-detected from the uploads and text when omitted, which keeps the ordering and the count of same-modality attachments. An explicit list replaces it. |
+| `output_modalities` | `text` | Comma-separated desired outputs (`text`, `image`, `audio`, `video`, `video_frame`, `action`). A model that makes no text, such as Kokoro or FLUX.2 klein, refuses the default, so send the modality it makes. `video_frame` is streaming-only raw RGB24. |
+| `streaming` | `true` | `true` returns an NDJSON stream of chunks, and `false` returns one JSON document. |
+| `model_kwargs` | none | JSON object of model-specific parameters (`{"voice": "tara"}`). |
+| `request_id` | generated | Optional client id. An id whose request is still in flight is refused with `409`. It is free again once that request finished, failed or was aborted. |
+
+A client `request_id` is at most 128 characters from `[A-Za-z0-9._:-]`, and any other is refused with `400` (on [`/generate/ws`](/reference/websocket#websocket-generatews), with an error frame). An empty `request_id` counts as none: the server mints a fresh one.
+
+A non-streaming response groups outputs by modality, each payload base64-encoded:
+
+```json
+{
+  "request_id": "…",
+  "outputs": {
+    "text":  [{"data": "<base64>",     "metadata": {}}],
+    "image": [{"data": "<base64-png>", "metadata": {}}]
+  }
+}
+```
+
+A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it.
+
+<Accordion title="Binary frames for large video payloads">
+A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
+</Accordion>
+
+Streamed `text` chunks (`/generate` and `/generate/ws`) are the raw UTF-8 bytes of each token, so one character can be split across two chunks. Decode the stream incrementally (`codecs.getincrementaldecoder("utf-8")`, as the Python SDK does) or join the chunks before decoding.
 
 ## OpenAI compatibility {#openai-coverage}
 

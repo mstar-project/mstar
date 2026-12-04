@@ -110,7 +110,7 @@ A dataset is a JSONL manifest, one item per line, with paths relative to the man
 {"id": "1089-134686-0000", "text": "...", "audio_path": "audio/1089-134686-0000.wav", "lang": "en"}
 ```
 
-`ref_audio` and `ref_text` add a voice-clone prompt, and `extra` carries suite fields (duplex `category`, `speech_end_s`, `interrupt_s`). An `id` names the item's saved audio, so it must be a plain name (letters, digits, `.`, `_`, `-`). To evaluate ASR, build LibriSpeech and point the `asr` suite at a running ASR server ([Speech recognition](/asr)):
+`ref_audio` and `ref_text` add a voice-clone prompt, and `extra` carries suite fields (duplex `category`, `speech_end_s`, `interrupt_s`). An `id` names the item's saved audio, so it must be a plain name (letters, digits, `.`, `_`, `-`). To evaluate ASR, build LibriSpeech and point the `asr` suite at a running ASR server ([Transcribe speech](/asr)):
 
 ```bash
 python -m benchmark.eval data librispeech --out ~/eval-data/ls_clean --n 200

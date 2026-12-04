@@ -59,8 +59,8 @@ List the ranks of each lockstep group in ascending order. 0.3.0 refuses a non-nu
 ## Check clients {#requests-and-responses}
 
 - Send files as uploads or `data:` URLs. Remote image and audio URLs require server-side opt-in. See [request and media limits](/environment_variables#request-media).
-- Send form fields to `/generate`. Check a streaming request’s HTTP status before consuming its body. Unsupported OpenAI fields and invalid generation parameters can now produce a 400. [HTTP routes](/reference/http-api) · [Generation parameters](/reference/generation-parameters)
-- Read streamed PCM as raw 16-bit samples. Request WAV if the reader needs a header. Long transcriptions use parallel windows by default. Whisper can request sequential decoding, and Qwen3-ASR can set its window length. [Speech recognition](/asr)
+- Send form fields to `/generate`. Check a streaming request’s HTTP status before consuming its body. Unsupported OpenAI fields and invalid generation parameters can now produce a 400. [HTTP and WebSocket routes](/reference/http-api) · [Generation parameters](/reference/generation-parameters)
+- Read streamed PCM as raw 16-bit samples. Request WAV if the reader needs a header. Long transcriptions use parallel windows by default. Whisper can request sequential decoding, and Qwen3-ASR can set its window length. [Transcribe speech](/asr)
 - Match a server fault to its error ID in the server log. Applications should branch on the status code. Internal exception text stays on the server.
 
 ## Compare output {#outputs}

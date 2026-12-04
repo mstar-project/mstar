@@ -136,6 +136,7 @@
           "reference/config",
           "environment_variables",
           "reference/http-api",
+          "reference/metrics",
           "reference/websocket",
           "reference/generation-parameters",
           "reference/model-hooks",

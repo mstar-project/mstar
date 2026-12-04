@@ -5,7 +5,7 @@ description: "The shared sampling and generation knobs, their allowed values, an
 
 The shared sampling parameters have the meanings below on models that use them. Send them in `model_kwargs` on `/generate` and `/generate/ws`, and as keyword arguments to the [Python client](/api). On the OpenAI routes they are body fields, and a field OpenAI lacks, such as `top_k`, goes in `extra_body` in the OpenAI SDK ([OpenAI-compatible API](/clients#openai-compatible-api)).
 
-The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Model guides](/models)
+The server checks their ranges at intake and returns HTTP 400 for an invalid value, including on streaming requests. Models can narrow those ranges. CosyVoice3 accepts `top_k` from 1 to 128 and nonnegative seeds. Chatterbox caps `temperature` at 5 and `repetition_penalty` at 2. [Supported models](/models)
 
 | Knob | Allowed | Meaning |
 |----|----|----|

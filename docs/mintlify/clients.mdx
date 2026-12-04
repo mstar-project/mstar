@@ -3,7 +3,7 @@ title: "Connect a client"
 description: "Send requests to a running server with the Python SDK, the native /generate routes, or an OpenAI client."
 ---
 
-A running server takes requests three ways. The Python SDK wraps the native route for Python callers. The OpenAI-compatible `/v1` routes work with OpenAI clients, for models that have an OpenAI adapter. The native `/generate` route works with every model, including outputs the OpenAI API has no format for, such as robot actions. The [HTTP API](/reference/http-api) reference lists every route and the models that serve it.
+A running server takes requests three ways. The Python SDK wraps the native route for Python callers. The OpenAI-compatible `/v1` routes work with OpenAI clients, for models that have an OpenAI adapter. The native `/generate` route works with every model, including outputs the OpenAI API has no format for, such as robot actions. The [HTTP and WebSocket routes](/reference/http-api) reference lists every route and the models that serve it.
 
 Send requests once `GET /health` returns 200 with `{"status": "healthy"}`. Until the server is up, the connection is refused. After that it returns 503 when the backend doesn't respond or the server is shutting down ([Health](/reference/http-api#health)).
 
@@ -106,7 +106,7 @@ An upload longer than the model's clip is cut into windows at quiet points, and 
 | `parakeet`, `nemotron_asr` | 600 s |
 | `qwen3_asr`, `qwen3_asr_realtime` | 1200 s, cut into 30 s windows by default |
 
-In `extra_body`, `window_seconds` (5 up to the clip) sets the window length for one request, and `long_form: "sequential"` runs the windows in order, passing each one the transcript so far as `initial_prompt` on a model that reads it. Per-model language and timestamp support is in [Speech recognition](/asr).
+In `extra_body`, `window_seconds` (5 up to the clip) sets the window length for one request, and `long_form: "sequential"` runs the windows in order, passing each one the transcript so far as `initial_prompt` on a model that reads it. Per-model language and timestamp support is in [Transcribe speech](/asr).
 </Accordion>
 
 For Whisper, set `task=translate` for English output. For Canary, set `language` to the source language, `target_language` to the translation target and `punctuation` to control punctuation.
@@ -168,39 +168,7 @@ M\* reads `input_audio_format: "pcm16"` as 16 kHz, while OpenAI reads it as 24 k
 
 ## Native `/generate` {#native-generate}
 
-`POST /generate` takes form fields, as `multipart/form-data` (needed for file uploads) or `application/x-www-form-urlencoded`. Any other content type gets a 400. It returns one JSON document or an NDJSON stream.
-
-| Field | Default | Meaning |
-|----|----|----|
-| `text` | none | Text prompt (optional if media is provided). |
-| `files` | none | One or more media uploads. Each file's modality is inferred from its extension. |
-| `input_modalities` | auto | Comma-separated input modalities, one entry per prompt element in order. Auto-detected from the uploads and text when omitted, which keeps the ordering and the count of same-modality attachments. An explicit list replaces it. |
-| `output_modalities` | `text` | Comma-separated desired outputs (`text`, `image`, `audio`, `video`, `video_frame`, `action`). A model that makes no text, such as Kokoro or FLUX.2 klein, refuses the default, so send the modality it makes. `video_frame` is streaming-only raw RGB24. |
-| `streaming` | `true` | `true` returns an NDJSON stream of chunks, and `false` returns one JSON document. |
-| `model_kwargs` | none | JSON object of model-specific parameters (`{"voice": "tara"}`). |
-| `request_id` | generated | Optional client id. An id whose request is still in flight is refused with `409`. It is free again once that request finished, failed or was aborted. |
-
-A client `request_id` is at most 128 characters from `[A-Za-z0-9._:-]`, and any other is refused with `400` (on `/generate/ws`, with the in-band error below). An empty `request_id` counts as none: the server mints a fresh one.
-
-A non-streaming response groups outputs by modality, each payload base64-encoded:
-
-```json
-{
-  "request_id": "…",
-  "outputs": {
-    "text":  [{"data": "<base64>",     "metadata": {}}],
-    "image": [{"data": "<base64-png>", "metadata": {}}]
-  }
-}
-```
-
-A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it.
-
-<Accordion title="Binary frames for large video payloads">
-A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
-</Accordion>
-
-Streamed `text` chunks (`/generate` and `/generate/ws`) are the raw UTF-8 bytes of each token, so one character can be split across two chunks. Decode the stream incrementally (`codecs.getincrementaldecoder("utf-8")`, as the Python SDK does) or join the chunks before decoding.
+Send form fields to `POST /generate`. [Native requests](/reference/http-api#generate) lists every field and the reply format.
 
 ```bash
 # text in, text out, one JSON document (mstar serve bagel)

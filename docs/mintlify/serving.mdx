@@ -17,7 +17,7 @@ To start Qwen3-Omni on its default two GPUs, reachable only from this machine:
 mstar serve qwen3_omni --gpus 0,1 --host 127.0.0.1
 ```
 
-The banner prints before the weights load, so wait until `curl -fsS http://127.0.0.1:8000/health` returns `{"status":"healthy"}` before sending requests. [Cold start](/cold-start) has typical timings and what to do when startup fails.
+The banner prints before the weights load, so wait until `curl -fsS http://127.0.0.1:8000/health` returns `{"status":"healthy"}` before sending requests. [Server startup](/cold-start) has typical timings and what to do when startup fails.
 
 A second deployment can run on the same machine with its own GPUs and its own port. M\* derives a separate socket directory from the port, so the two don't collide.
 
@@ -74,7 +74,7 @@ To turn prefix reuse off, set `prefix_cache: false` on the cache, or send `prefi
 <Accordion title="Store a cache in another dtype">
 A resource's `dtype` sets the dtype it stores in, or for attention, the dtype its kernels plan in, for example `dtype: bfloat16` (`torch.bfloat16` works too). Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. It has to be a float type of at least 16 bits, so fp8 and fp4 fail at load, since a quantized cache needs scales, not a cast. FlashInfer and dense attention only take float16 and bfloat16, so a float32 paged cache read through them fails at load too.
 
-Without `dtype`, a resource uses what the model declares for it, then, for an attention, its KV cache's dtype, then the dtype its nodes compute in. Recurrent state uses `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype) has the details.
+Without `dtype`, a resource uses what the model declares for it, then, for an attention, its KV cache's dtype, then the dtype its nodes compute in. Recurrent state uses `state_dtype` instead. [Resource dtypes](/reference/config#resource-dtype) has the details.
 </Accordion>
 
 ### Set a node's precision {#node-precision}
@@ -98,7 +98,7 @@ You can turn autocast off but not on, and add fp32 modules but not remove the mo
 
 `max_concurrent_requests` caps how many requests the server works on at once. Without it there is no cap. Past the cap, ordinary requests wait in a queue, while a request with open input, such as a live voice call, gets a 503 right away. Pick a positive cap that fits your prompt and output lengths. `MSTAR_MAX_CONCURRENT_REQUESTS` is a separate limit on HTTP requests at the Rust frontend. See [admission settings](/reference/config#admission) and [HTTP limits](/reference/http-api#routes).
 
-When a running request needs KV pages that other requests hold, M\* can preempt one of them. A preempted request either moves to host memory, which `cpu_offload_pages` sizes, or gives up its pages and is rebuilt later from its token ids, which a host pool sized by `rebuild_host_mb` keeps. A streamed output listed in `unpausable_outputs` (`[audio]` by default) can't pause, so its request reserves every page it will grow into before it starts and is never preempted. A request that M\* can neither move nor rebuild is reserved the same way. The metrics call both kinds guaranteed requests. They lend reserved pages they aren't using yet and take them back when they need them. When tuning this, compare queue time, page use and preemptions on the [metrics](/metrics#engine-workers) page.
+When a running request needs KV pages that other requests hold, M\* can preempt one of them. A preempted request either moves to host memory, which `cpu_offload_pages` sizes, or gives up its pages and is rebuilt later from its token ids, which a host pool sized by `rebuild_host_mb` keeps. A streamed output listed in `unpausable_outputs` (`[audio]` by default) can't pause, so its request reserves every page it will grow into before it starts and is never preempted. A request that M\* can neither move nor rebuild is reserved the same way. The metrics call both kinds guaranteed requests. They lend reserved pages they aren't using yet and take them back when they need them. When tuning this, compare queue time, page use and preemptions on the [metrics](/reference/metrics#engine-workers) page.
 
 ### Set the prefill budget {#chunked-prefill}
 
@@ -109,7 +109,7 @@ max_batch_tokens:
   LLM: 512
 ```
 
-A node can also take a budget per walk. A walk is a path a request takes through the model's nodes, such as prefill or decode. A model that runs prompt chunks and generation in one step has a walk for that step, and that walk's budget caps the mixed step. Qwen3-Omni's is `thinker_mixed`, so it takes `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Nodes split with sequence parallelism (`sp_size` above one) always process whole prompts. The [scheduling keys](/reference/config#scheduling) list the rest.
+A node can also take a budget per [walk](/architecture), such as prefill or decode. A model that runs prompt chunks and generation in one step has a walk for that step, and that walk's budget caps the mixed step. Qwen3-Omni's is `thinker_mixed`, so it takes `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Nodes split with sequence parallelism (`sp_size` above one) always process whole prompts. The [scheduling keys](/reference/config#scheduling) list the rest.
 
 ### Set model defaults {#model-kwargs}
 
@@ -189,7 +189,7 @@ Both launchers listen on `0.0.0.0` by default, which means anyone who can reach 
 `--api-key` on the command line overrides the environment, even when it's empty. An `--api-key` that expands to nothing in the shell turns authentication off. The server warns at startup whenever authentication is off.
 </Warning>
 
-The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP routes](/reference/http-api#routes) for which routes are protected.
+The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP and WebSocket routes](/reference/http-api#routes) for which routes are protected.
 
 ## Move tensors between workers {#tensor-transport}
 
@@ -232,7 +232,7 @@ Timeline:
 
 The first chunk went out 198.6 ms after the request arrived (62.6 + 2.3 + 133.7), and the stream ran another 683.3 ms after that. The timeline is wall time.
 
-The same spans appear as histograms on the [metrics](/metrics#request-stages) page. `recv → preprocess done` is `mstar_request_preprocess_seconds`, the span from `conductor ingest` to `conductor done` is `mstar_request_engine_seconds`, and `conductor done → finish` is `mstar_request_delivery_seconds`. `preprocess done → conductor ingest` includes the admission wait that `mstar_request_queue_seconds` counts.
+The same spans appear as histograms on the [metrics](/reference/metrics#request-stages) page. `recv → preprocess done` is `mstar_request_preprocess_seconds`, the span from `conductor ingest` to `conductor done` is `mstar_request_engine_seconds`, and `conductor done → finish` is `mstar_request_delivery_seconds`. `preprocess done → conductor ingest` includes the admission wait that `mstar_request_queue_seconds` counts.
 
 Below the timeline, the full output has two more sections. Graph timings, per node and walk, count CPU work and kernel launches. Tensor transfer shows the time spent reading or registering tensors on each edge between nodes. Postprocessing can overlap the next step, and transfers can overlap the graph timings, so neither section adds up to the timeline.
 

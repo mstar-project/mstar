@@ -96,7 +96,7 @@ In `declare_state`, declare each array and sampler under a name and list the nod
 
 ### Resource specs {#resource-specs}
 
-The engine builds a resource from each declaration. A deployment tunes it under the declaration's name in `resources:`, except an array's attention read, which is tuned under the read's key. The [deployment override table](/contributing/state-contract#resource-notes) lists the resource and the keys for each declaration. Each resource resolves one dtype at load, from its declaration or from the nodes that use it. See [resource dtypes](/contributing/state-contract#resource-dtype).
+The engine builds a resource from each declaration. A deployment tunes it under the declaration's name in `resources:`, except an array's attention read, which is tuned under the read's key. The [deployment override table](/reference/config#resource-keys) lists the resource and the keys for each declaration. Each resource resolves one dtype at load, from its declaration or from the nodes that use it. See [resource dtypes](/reference/config#resource-dtype).
 
 ### Layouts {#layouts}
 
@@ -241,7 +241,7 @@ Each node gets its own group on rank 0, and `graph_walks` lists the walks that g
 
 ### Tuning resources per deployment {#tuning-resources-per-deployment}
 
-Set capacities under `resources` using the keys in the [override table](/contributing/state-contract#resource-notes). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
+Set capacities under `resources` using the keys in the [override table](/reference/config#resource-keys). Once a request works, see [placement and parallelism](/contributing/batching-and-placement#placement) to split the nodes across GPUs.
 
 ### Tuning a node’s precision {#tuning-a-nodes-precision}
 

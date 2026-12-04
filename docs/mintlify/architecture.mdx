@@ -45,7 +45,7 @@ When paged KV is full, a worker can offload a request to configured host pages o
 
 ## Startup and process failures {#process-failures}
 
-The conductor validates the deployment before starting workers. Workers load weights, compile, and capture. The API server runs configured warmups before the frontend binds. Until then, a refused connection is normal. Use the [cold-start guide](/cold-start) to distinguish progress from a startup failure.
+The conductor validates the deployment before starting workers. Workers load weights, compile, and capture. The API server runs configured warmups before the frontend binds. Until then, a refused connection is normal. Use the [server startup page](/cold-start) to distinguish progress from a startup failure.
 
 | Failure | What a caller or operator sees |
 | --- | --- |
