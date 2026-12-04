@@ -499,11 +499,12 @@ there is no FA3: under ``mode: auto`` the node runs in synchronous mode on AMD's
 on AMD hardware (see *Speculative decoding (drafting and verifying)* in :doc:`adding_models`). ``fa3-fwd``, which
 ``.[cosmos3]`` and ``.[all]`` install, is built without paged KV, so it can't serve them.
 
-PyTorch's index hosts the official wheel, one per CUDA build (``cu129``, ``cu130`` and
-``cu132``), built against torch's stable ABI. Install the one whose tag is your torch's CUDA,
-``torch.version.cuda`` without the dot: ``--torch-backend=auto`` on a CUDA 13.2 driver installs
-torch ``+cu132``, and the ``cu129`` wheel next to it fails to import with
-``libcudart.so.12: cannot open shared object file``.
+PyTorch's index hosts the official wheel, one per CUDA build (``cu126`` through ``cu132``), built
+against torch's stable ABI. Install the one whose tag is the CUDA of the torch you have,
+``torch.version.cuda`` without the dot, rather than one read off the driver: on a CUDA 13
+driver ``--torch-backend=auto`` can pick a build newer than the ``cu130`` named above (``+cu132``
+on a 13.2 driver), and a wheel for another CUDA fails to import (a ``cu129`` one next to a CUDA 13
+torch with ``libcudart.so.12: cannot open shared object file``).
 
 .. code-block:: bash
 

@@ -95,15 +95,7 @@ On Python 3.13 and later, Kokoro accepts phonemes supplied by the caller but lac
 - [Qwen3-TTS](/models/qwen3-tts#serve) requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
 - [LingBot-World](/models/world-models#serve) requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
 - [Waypoint](/models/world-models#waypoint-install) requires a pinned TAEHV decoder and can use FlashAttention-4.
-- [Speculative decoding](/serving#speculative-decoding) in asynchronous mode needs FlashAttention-3's paged kernel on Hopper (SM90). Without it, or on another GPU, a verifying node runs in synchronous mode on FlashInfer. AMD GPUs have no FA3; there `mode: auto` runs synchronously, a path that has never run on AMD hardware. `fa3-fwd` is built without paged KV, so it can't serve verify steps. PyTorch's index hosts `flash_attn_3` for `cu129`, `cu130` and `cu132`. Pick the tag from your torch's CUDA build: a `cu129` wheel next to torch `+cu132` fails with `libcudart.so.12: cannot open shared object file`.
-
-<a id="flash-attn-3-speculative-decoding-sm90"></a>
-
-```bash
-CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu132
-uv pip install --no-deps flash_attn_3==3.0.1 --index-url https://download.pytorch.org/whl/$CU
-python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
-```
+- [Speculative decoding](/serving#speculative-decoding) in asynchronous mode needs [FlashAttention-3's paged kernel](#flash-attn-3-speculative-decoding-sm90) on Hopper.
 
 On torch 2.10/CUDA 13, install the matching [FlashAttention wheel by direct URL](/models/world-models#lingbot-install). With `--find-links`, the resolver can prefer a CUDA 13 build on CUDA 12. An undefined-symbol import failure usually indicates a PyTorch or CUDA ABI mismatch. The 2.8.3 kernels for Blackwell do not build with nvcc 13. When compiling for Hopper, exclude those targets.
 
@@ -113,6 +105,20 @@ A FlashAttention wheel must match Python, PyTorch, CUDA, and the platform. For a
 uv pip install psutil
 FLASH_ATTN_CUDA_ARCHS=90 uv pip install flash-attn==2.8.3.post1 --no-build-isolation
 ```
+
+### FlashAttention-3 for speculative decoding {#flash-attn-3-speculative-decoding-sm90}
+
+A node that drafts and verifies tokens runs its verify steps in asynchronous mode only on FlashAttention-3's paged kernel, which reads each request's KV length on the device. Without it, or on an NVIDIA GPU other than SM90, the node runs in synchronous mode on FlashInfer, which is correct and plans each verify step after the one before it was post-processed. AMD GPUs have no FA3: under `mode: auto` the node runs in synchronous mode on AMD's FlashInfer build, and `mode: asynchronous` and `verify_backend: fa3` are refused there. That path has never run on AMD hardware. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV, so it can't serve verify steps.
+
+PyTorch's index hosts the official wheel, one per CUDA build (`cu126` through `cu132`), built against torch's stable ABI. Install the one whose tag is the CUDA of the torch you have, `torch.version.cuda` without the dot, rather than one read off the driver: on a CUDA 13 driver `--torch-backend=auto` can pick a build newer than `cu130` (`+cu132` on a 13.2 driver), and a wheel for another CUDA fails to import (a `cu129` one next to a CUDA 13 torch with `libcudart.so.12: cannot open shared object file`).
+
+```bash
+CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu132
+uv pip install --no-deps flash_attn_3==3.0.1 --index-url https://download.pytorch.org/whl/$CU
+python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
+```
+
+It is a wheel of prebuilt kernels (about 400 MB); nothing compiles. The attention resource's `verify_backend` pins a kernel: `fa3` refuses to load where the wheel or the GPU can't run it, and `flashinfer` keeps the node synchronous.
 
 <a id="matching-your-cuda-toolkit"></a>
 
