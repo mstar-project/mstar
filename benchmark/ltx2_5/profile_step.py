@@ -42,7 +42,7 @@ def denoise_step(config, dit, shape, batch, device, joint, attention):
     sdpa = {key: {"backend": "sdpa"} for key in on_sdpa} if attention == "sdpa" else {}
     setup, _ = state_setup({"resources": sdpa}, model.declare_state())
     specs = resolve_spec_dependencies(node_resources(model, setup=setup))
-    info = EngineResourceInfo(device=device, kv_dtype=torch.bfloat16, joint_comm_group=joint)
+    info = EngineResourceInfo(device=device, compute_dtype=torch.bfloat16, joint_comm_group=joint)
     res = {
         key: build_resource(spec, dataclasses.replace(info, dependencies={k: specs[k] for k in spec.depends_on()}))
         for key, spec in specs.items()

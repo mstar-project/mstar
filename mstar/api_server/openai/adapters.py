@@ -1758,7 +1758,8 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "cosmos3": Cosmos3Adapter(),
     "cosmos3_droid": Cosmos3Adapter(),
     "cosmos3_edge": Cosmos3EdgeAdapter(),
-    "cosmos3_edge_droid": Cosmos3EdgeAdapter(),
+    # no chat: the policy checkpoint ships no vision encoder, so its deployment has no reasoner
+    "cosmos3_edge_droid": Cosmos3Adapter(),
     "cosmos3_super": Cosmos3Adapter(),
     "cosmos3_super_i2v_4step": Cosmos3Adapter(),
     "cosmos3_super_t2i_4step": Cosmos3Adapter(),

@@ -189,7 +189,7 @@ You must implement these abstract methods:
    Qwen3.5 (through ``MultimodalDecoderModel``), Z-Image, Orpheus and Chatterbox are
    references.
 
-``get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None, moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
+``get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None), moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
    Build and return the ``NodeSubmodule`` for ``node_name``, and cache the result. Load
    weights here, on ``device``. Return ``None`` for dummy mode.
 
@@ -204,12 +204,48 @@ You must implement these abstract methods:
    ``MoeParallelConfig``. It is passed only to an EP-enabled node whose group sets one,
    so a model without MoE layers never receives it. See `Expert parallelism (MoE)`_.
 
-   ``autocast_dtype`` is the dtype in which the node's parameters must be allocated. If
-   you build the module on the ``meta`` device, cast it to this dtype before calling
-   ``to_empty(device)``. Casting after ``to_empty`` allocates every parameter in float32
-   first, which doubles the peak VRAM during loading.
+   ``precision`` is the node's policy as the deployment resolved it: ``get_node_precision``
+   with the YAML's ``nodes.<name>.precision`` over it. Allocate each parameter in its
+   final dtype before the checkpoint loads, so it loads unrounded, usually by building
+   the module on the ``meta`` device and calling ``materialize(module, precision, device)``
+   (from ``mstar.engine.precision``) in place of ``to_empty(device)``. When the
+   module is only a part of the node, pass its path in the submodule as ``at``
+   (``at="model"``), since the policy's globs name paths in the submodule. The engine
+   applies the policy to the module you return and refuses a tensor loaded narrower than
+   the policy gives it, such as an fp32 island loaded in bfloat16.
 
    See `Step 4 — Implement the submodules`_.
+
+``get_node_precision(self, node_name) -> NodePrecision``
+   How the node's numbers are stored and computed. ``NodePrecision`` has three fields:
+
+   - ``param_dtype`` is the dtype the node's floating parameters and buffers are cast to:
+     float32, bfloat16 or float16. ``None`` keeps the dtype the node was built in. An fp8
+     or fp4 dtype is refused: it needs scales and a kernel that reads them, not a cast. A
+     tensor already in such a format (from a pre-quantized checkpoint) is left as it is.
+   - ``fp32_modules`` is a tuple of ``fnmatch`` globs over the node's module, parameter
+     and buffer names. Whatever they match stays fp32, a module with everything under it.
+     A glob that matches nothing is a load error.
+   - ``autocast`` wraps every forward, warm-up and capture in
+     ``torch.amp.autocast(param_dtype)``. It defaults to ``False``: every op runs in its
+     inputs' dtypes, so where the model needs fp32 (a softmax, a norm, a timestep
+     embedding) it says so in ``fp32_modules`` or with an explicit ``.float()``. Keep
+     ``autocast=True`` only for a node whose reference numerics depend on autocast's
+     implicit fp32 ops and that has not been checked without them. ``autocast`` may also
+     name a dtype, for a node that keeps the dtypes it builds itself in
+     (``param_dtype=None``) but runs under autocast. Under autocast, ``rms_norm`` and
+     RoPE take the autocast dtype, as other ops do.
+
+   The policy is known before the submodule exists, so ``get_submodule`` can build in
+   it. The default is ``NodePrecision(torch.bfloat16)``. Nodes that share a module must
+   agree on its dtypes; the engine refuses to load otherwise. A deployment can tighten
+   a node's policy in YAML (see :ref:`Step 6 <config-yaml>`). Orpheus runs its LLM in
+   bf16 and its vocoder in fp32::
+
+      def get_node_precision(self, node_name):
+          if node_name == "LLM":
+              return NodePrecision(torch.bfloat16)
+          return NodePrecision(torch.float32)   # snac_decoder, as the reference
 
 .. note::
 
@@ -252,7 +288,7 @@ You must implement these abstract methods:
 The following methods have defaults and are optional to override:
 ``text_output``, ``postprocess`` and ``postprocess_inline`` (described next),
 ``get_request_resource_configs`` (described below), ``get_sampling_config``,
-``get_max_output_tokens``, ``get_autocast_dtype``, ``load_image``, ``load_audio``,
+``get_max_output_tokens``, ``get_node_precision``, ``load_image``, ``load_audio``,
 ``load_video``, ``load_decoded_image``, and the partition methods described at the end
 of this page. The default ``load_audio`` decodes an upload to mono at the class attribute
 ``AUDIO_INPUT_RATE`` (16 kHz) and refuses one longer than ``MAX_AUDIO_SECONDS`` (30
@@ -746,10 +782,8 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   tokens see. A keyed walk whose node doesn't take ``PrefixKeys.tensor``, as BAGEL's ``LLM`` on
   ``prefill_vit``, is checked per request instead: an ids span, or a digest span that shares its
   step, on such a walk fails the request.
-  ``Attend(q_heads=)`` is attention with the model's query heads, a multiple of
-  the entry's heads. ``Attend(..., scale=)`` sets the softmax scale (default ``head_dim ** -0.5``):
-  the paged and within-step (ragged, cross included) reads take it, and the bounded, SDPA and
-  paged cross reads refuse it. Gemma 4 attends at scale 1.
+  ``Attend(q_heads=, scale=)`` is attention with the model's query heads, a multiple of
+  the entry's heads, at softmax scale ``scale``, ``head_dim ** -0.5`` when None.
 - ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
   as a recurrent state. ``updates`` names the kernels that read and write one of its fields
   in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
@@ -781,7 +815,7 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   sampler makes, by ``sample`` or ``drew``. Each is a fresh draw that advances each kept row's
   sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
   above one draw.
-- ``SeqShard(name, nodes=, labels=, walks=, exchange=)``: the node's steps may split over its
+- ``SeqShard(name, nodes=, labels=, walks=, exchange=, independent=)``: the node's steps may split over its
   SP ranks. It extends the state contract of #1232 to sequence parallelism, and the engine
   builds a ``SeqShardSpec`` from it under ``name`` (see **Sequence and context parallelism**
   under `Tuning resources per deployment`_). Per step the engine decides whether the tokens of
@@ -799,9 +833,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   Wan2.2 and MiniMax-H3) and an axis other than the shard's (``dim=``); the reads and updates of the
   node's arrays exchange what a split step needs by themselves. Loading checks ``walks`` against the model's
   walks and the shard's nodes, and refuses a label no array on those nodes opens, and a shard
-  of more than one label, since its handle brackets one. A node with no arrays can't declare a
-  ``SeqShard``, since its label has none to match: it declares a ``SeqShardSpec`` directly, as
-  MiniMax-H3's video decoder does.
+  of more than one label, since its handle brackets one. ``independent=True`` declares that no
+  op on the nodes mixes the label's units, as MiniMax-H3's video decoder's clips, so no array
+  there opens it. The shard splits the segments the node's steps declare, each request's units
+  as one row, exchanges none of them, and may give a rank none. Its ``exchange`` is ``auto`` or
+  ``none``.
 
 Qwen3.5's declaration shows both kinds of state, its sequence shard and its ViT:
 
@@ -903,10 +939,8 @@ declared names. A model that hasn't moved to declarations still writes them by h
 ``[]`` by default. A new model package declares its state through the contract and is listed
 in ``PORTED`` in ``test/modular/test_state_lint.py``, which fails a package that is on
 neither ``PORTED`` nor its frozen ``UNPORTED`` list. ``get_node_resources`` remains for the
-packages on ``UNPORTED``. A ported file defines it only for a spec the contract can't
-declare, such as the sequence shard on MiniMax-H3's video decoder, a node with no arrays, and
-the lint lists that function with its reason. When the contract can't declare a model's state
-yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
+packages on ``UNPORTED``, and the lint refuses it in a ported file. When the contract can't
+declare a model's state yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
 has these common members:
 
 - ``resource_key`` is the name of this resource. Three places use this name, and all three
@@ -1239,6 +1273,38 @@ dropped bucket: its steps replay the plain bucket. Lean resources: the LoRA pool
 steps none of whose rows names an adapter, in every kind of capture; and a sampler (see
 ``SamplingReqConfig``), for steps whose rows all sample greedily, in batched captures. A
 model declares nothing for these.
+
+**Resource dtype.** ``KVConfig`` (paged and ring), ``BoundedKVConfig``,
+``AttentionConfig``, ``CrossAttentionConfig``, ``RaggedAttentionConfig`` and ``LoraSpec``
+each take an optional ``dtype``, as does each ``RecurrentBlockConfig`` of a recurrent pool.
+For a cache or pool, ``dtype`` is the storage dtype; for a LoRA pool, its slot weights'. For an attention resource, it is the dtype the
+kernel is planned in. The engine resolves each resource's dtype once, at load:
+
+1. the spec's own ``dtype``, if set;
+2. for ``AttentionSpec`` and ``CrossAttentionSpec`` only, the ``dtype`` of the KV cache
+   they read, because the kernel is planned against those pages;
+3. otherwise, the dtype that every local node of the resource computes in: its autocast
+   dtype if it runs under autocast, else its ``param_dtype``.
+
+If none of these gives a dtype, loading fails. This happens when one of the resource's
+nodes keeps its build dtypes without autocast (``param_dtype=None``, ``autocast=False``),
+or when the nodes compute in different dtypes. The engine never silently allocates fp32.
+Declare the dtype on the spec in those cases. A node that keeps its build dtypes but runs
+under autocast, as GLM-5.2 does (``NodePrecision(None, autocast=torch.bfloat16)``), gives
+its resources the autocast dtype.
+
+A resource can also store in a different dtype from the one its nodes compute in. A node
+in fp32 whose KV declares ``KVEntry(..., dtype=torch.bfloat16)`` gets bf16 pages, and its
+attention is planned in bf16. ``dtype`` is a plain storage dtype (float16, bfloat16,
+float32, or float64 for a CPU reference run): an fp8 or fp4 cache needs scales and a kernel that reads them, so a quantized
+dtype is a load error here, as is an integer or bool one. The FlashInfer, FlashInfer MLA
+and dense attention backends have kernels for float16 and bfloat16 only, so an attention
+on one of them that resolves to float32 is a load error. Of the CUDA backends, only flex,
+which reads ring caches, takes float32.
+
+RoPE has no storage dtype on CUDA. Its ``rope_dtype`` and ``rope_table_dtype`` set the
+rotation's math and table; on XPU, the cos/sin cache is stored in ``rope_dtype``, else in
+the nodes' dtype.
 
 Orpheus's declarations build four specs for its one autoregressive node, a ``KVSpec``, an
 ``AttentionSpec``, a ``PositionSpec`` and a ``SamplerSpec``. Its ``snac_decoder`` node appears
@@ -1807,9 +1873,8 @@ placed exactly as weights are.
   LoRA capture when the twin was not captured. The choice reads only which adapter each
   request named, the same on every rank, and the pool checks it again at plan;
   ``cg_key_info`` and ``declare_step`` still state only the node's own key.
-- **dtype.** The slot weights take the nodes' compute dtype (the serving config's
-  ``autocast_dtype``, e.g. ``float16``). A node that runs outside autocast sets
-  ``LoraSpec.dtype`` to its weights' dtype.
+- **dtype.** The slot weights take the dtype their nodes compute in. A node that keeps
+  its build dtypes without autocast sets ``LoraSpec.dtype`` to its weights' dtype.
 
 A request takes its adapter's slot on its first admit and holds it until it is removed.
 Slot 0 is a zero adapter (rank 0) that base-model rows and capture padding rows address,
@@ -2056,11 +2121,11 @@ methods are:
    ``fullgraph`` still compiles in model code. Qwen3.5's vision encoder and
    Omnilingual ASR are examples.
 
-   Some submodules must run in their own parameter dtype. One example is an fp32 vocoder
-   that is numerically sensitive. Such a submodule sets ``disable_autocast = True``. The
-   engine then does not cast its parameters to the autocast dtype, does not wrap its
-   forward in autocast, and explicitly disables any enclosing autocast. These two class
-   attributes replace the removed ``get_stateless_flavor`` method.
+   A submodule's dtypes are not its own attribute: the model declares them for its node
+   with ``get_node_precision`` (see `Step 2 — Implement the ``Model`` class`_). A numerically
+   sensitive fp32 vocoder, for example, is a node with ``NodePrecision(torch.float32)``.
+   With autocast off, the engine also shuts out any enclosing autocast, so the forward
+   runs in exactly the dtypes it was given.
 
    The engine runs float32 matmuls as TF32 in every process
    (``torch.set_float32_matmul_precision("high")``). A node that needs full fp32, for
@@ -2646,11 +2711,11 @@ Loading weights
 can the same code load both a single-GPU checkpoint and a tensor-parallel shard. See
 :ref:`Step 6 <tensor-parallelism>`. There are three layers:
 
-1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, materialize it
-   with ``to_empty(device=...)``, then call ``load_weights(module, source, device=...)``
-   from ``mstar.model.loader``. This function selects the correct safetensors iterator,
-   for a single file or for a sharded Hugging Face directory, and then calls
-   ``module.load_weights(weights)``.
+1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, allocate it
+   with ``materialize(module, precision, device)``, then call
+   ``load_weights(module, source, device=...)`` from ``mstar.model.loader``. This
+   function selects the correct safetensors iterator, for a single file or for a
+   sharded Hugging Face directory, and then calls ``module.load_weights(weights)``.
 2. Your module implements ``load_weights(self, weights)`` and delegates to
    ``load_hf_weights(self, weights, stacked_params=..., name_remapper=...)``. That
    function streams the ``(name, tensor)`` pairs and dispatches each pair to the
@@ -2664,11 +2729,11 @@ can the same code load both a single-GPU checkpoint and a tensor-parallel shard.
 .. code-block:: python
 
    # in the Model: build on meta, materialize, hand off to the driver
-   def _create_llm_submodule(self, device, tp_group=None):
+   def _create_llm_submodule(self, device, precision, tp_group=None):
        from mstar.model.loader import load_weights
        with torch.device("meta"):
            language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
-       language_model.to_empty(device=device)
+       language_model = materialize(language_model, precision, device, at="model")
        load_weights(language_model, local_dir, device=device)  # → module.load_weights(...)
        ...
 
@@ -2953,11 +3018,11 @@ Both types share the base ``PiecewiseCudaGraphConfig`` fields:
   replay, it copies your real tensors into them by name. ``shape`` provides ``bs``,
   ``seq_lens`` and ``total_tokens`` for the bucket being built. Allocate each buffer in the
   dtype of the tensor you pass for it, which for a hidden state is usually
-  ``autocast_dtype``. The copy before replay casts a value into a wider dtype of its kind
-  (int32 token ids into an int64 buffer, a bf16 table into an fp32 one). A value the
-  buffer may round (a narrower dtype, such as an fp32 hidden state into a bf16 buffer, or
-  an integer into a floating-point or complex buffer) is refused with a ``ValueError``
-  naming the buffer.
+  ``autocast_dtype`` (the node's param dtype, float32 for a node that keeps its build
+  dtype). The copy before replay casts a value into a wider dtype of its kind (int32 token
+  ids into an int64 buffer, a bf16 table into an fp32 one). A value the buffer may round (a
+  narrower dtype, such as an fp32 hidden state into a bf16 buffer, or an integer into a
+  floating-point or complex buffer) is refused with a ``ValueError`` naming the buffer.
 - ``forward_kwargs`` holds static keyword arguments that are passed to ``capture_fn`` on
   every call, for example a layer count or an ``is_causal`` flag.
 - ``required`` refuses to start the worker when any of the region's shapes is left out of
@@ -3191,9 +3256,9 @@ that a misspelled setting is never silently ignored:
      - Accepts
    * - ``KVSpec`` with ``PagedKVConfig``
      - ``max_num_pages``, ``page_size``, ``max_seq_len``, ``cpu_offload_pages``,
-       ``prefix_cache``, ``prefix_cache_salt``, ``context_parallel`` (see below)
+       ``prefix_cache``, ``prefix_cache_salt``, ``context_parallel`` (see below), ``dtype``
    * - ``KVSpec`` with ``RingKVConfig``
-     - ``num_sessions``
+     - ``num_sessions``, ``dtype``
    * - ``BoundedKVSpec``
      - ``max_slots``
    * - ``RollingKVSpec``
@@ -3204,23 +3269,25 @@ that a misspelled setting is never silently ignored:
        draw takes each row's argmax in a step whose rows all sample greedily, in a twin of
        each batched capture)
    * - ``RecurrentStateSpec``
-     - ``max_slots``, ``state_dtype`` (on a ``Value``, only with a ``GatedDeltaNet``),
+     - ``max_slots``, ``state_dtype`` (on a ``Value`` with a ``GatedDeltaNet`` or ``Mamba2``: DeltaNet's
+       ``state`` or Mamba2's ``ssm``),
        ``prefix_slots`` (see **Cross-request prefix reuse**).
        ``max_slots`` counts the sink unless ``disable_sink_slot``; a value that leaves no
        slot for a request is refused at startup.
    * - ``AttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``flex`` /
        ``xpu_paged``), ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``),
-       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``)
+       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``
    * - ``CrossAttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``), ``flashinfer_backend``
-       (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``)
+       (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``),
+       ``dtype``
    * - ``RaggedAttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``cudnn``), ``flashinfer_backend``
        (unset by default: a self-attention reads the ``ragged_attention`` kernel table; any name,
        ``auto`` / ``fa2`` / ``fa3`` / ``cudnn`` / ``cutlass``, runs that FlashInfer backend and no
        table), ``max_segments_per_request``,
-       ``max_segments_per_step``, ``max_tokens_per_request``. The ceilings size CUDA-graph
+       ``max_segments_per_step``, ``max_tokens_per_request``, ``dtype``. The ceilings size CUDA-graph
        buckets, which is a memory-against-coverage trade the deployment makes, not the model.
        A resource sized per step refuses ``max_segments_per_request``, which it would ignore.
    * - ``SeqShardSpec``
@@ -3238,8 +3305,14 @@ that a misspelled setting is never silently ignored:
        left with none gets no pool, while a YAML list keeping none at all is an error), ``runtime_updates`` (default false: serve
        ``/v1/load_lora_adapter`` and ``/v1/unload_lora_adapter``),
        ``runtime_update_timeout_s`` (default 120: how long the conductor waits for every
-       worker to answer one before giving up on it). The one ``lora:`` block sizes the
-       pool of every node the model's spec reaches
+       worker to answer one before giving up on it), ``dtype`` (the slot weights'; by
+       default the dtype the nodes compute in). The one ``lora:`` block sizes the pool of
+       every node the model's spec reaches
+
+``dtype`` takes a torch dtype name, such as ``bfloat16`` or ``torch.bfloat16``, and sets
+the resource's dtype as if the model had declared it on the spec (see
+:ref:`Step 2a <Step 2a — Declare your resources>`). A name that is not a torch dtype, or a
+dtype that is not a float of 16 bits or more, is a load error.
 
 Tune the cache shape on the KV resource, not on the attention resource that reads it. For
 example, ``configs/qwen3tts.yaml`` selects FA2 under ``talker_attn``,
@@ -3307,12 +3380,12 @@ Splitting is declared in four places:
   copied and only a bigger, eager step splits (``min_tokens`` only raises it). Declare
   the spec over every node of the attention resources that depend on it: a resource spanning
   nodes the shard doesn't cover is refused, as is a KV pool whose attentions depend on two specs.
-  ``exchanges=False`` declares that no op on the node mixes the label's units, so nothing
-  exchanges them: the node needs no attention, and a rank may get none of them (fewer units
-  than ranks still splits). MiniMax-H3's video decoder splits each
-  request's clips this way, reading ``shard.split_range(label)`` for its range and gathering the
-  decoded clips with ``shard.gather`` (``mstar/model/minimax_h3/submodules.py``); such a shard
-  is refused beside an attention that takes split steps.
+  ``exchanges=False`` (an independent ``SeqShard``) declares that no op on the node mixes the
+  label's units, so nothing exchanges them: the node needs no attention, and a rank may get none
+  of them (fewer units than ranks still splits). MiniMax-H3's video decoder splits each
+  request's clips this way, reading ``split_range`` on its shard's handle for its range and
+  gathering the decoded clips with ``gather`` (``mstar/model/minimax_h3/submodules.py``); such a
+  shard is refused beside an attention that takes split steps.
 - The model declares **no step** for the shard: its step is the node's segments and
   ``combined_labels`` (``SubmoduleStep``, as ``Resource.steps_from_segments`` says), added at any
   SP size (at one rank its plan is a constant), so a combined plan label gets a range too. A step
@@ -3606,6 +3679,27 @@ request's lease, pages and index entries at dispatch, an item's end inside a pag
 them, and exists only where a walk keying the cache runs and ``opening_prefix_caches``
 says the workers open it.
 
+Tuning a node's precision
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``nodes:`` block, keyed by node name, overrides the model's ``get_node_precision`` for
+one deployment:
+
+.. code-block:: yaml
+
+   nodes:
+     LLM:
+       precision:
+         param_dtype: float32          # or bfloat16 / float16
+         fp32_modules: ["*.norm"]       # added to the model's islands
+         autocast: false
+
+A deployment may tighten a policy but not loosen it: it may turn autocast off but never
+on, add fp32 modules but not drop the model's, and change ``param_dtype`` only on a node
+that has one (``None`` pins the dtype the node is built in). A node the deployment does
+not place, or an unknown key, is a load error. The model-wide ``autocast_dtype:`` key is
+no longer read; it raises an error naming this block.
+
 Preprocessing threads
 ~~~~~~~~~~~~~~~~~~~~~
 
@@ -3862,13 +3956,13 @@ Llama 3.2 3B LLM emits audio tokens, and a SNAC decoder converts them into 24 kH
 
 The two nodes have different needs. The LLM declares a paged array and a sampler, shown under
 `Resource specs`_. No declaration names ``snac_decoder``, so that node receives no state. The
-SNAC decoder instead declares how it must be run, using two class attributes on the submodule:
+SNAC decoder runs in fp32 (its policy, shown under ``get_node_precision`` above) and without
+compilation, a class attribute on the submodule:
 
 .. code-block:: python
 
    class SNACDecoderSubmodule(NodeSubmodule):
-       disable_torch_compile = True   # runs in fp32, without compilation
-       disable_autocast = True
+       disable_torch_compile = True
 
 There are three graph walks: ``prefill`` and a ``decode`` ``Loop`` on the LLM, plus a
 ``snac_chunk`` node that emits audio to the client:
@@ -4395,8 +4489,9 @@ A tower builds on the pieces in ``mstar/model/components/qwen3_vit.py``:
 ``bilinear_table_taps`` (the learned position table resampled onto a patch grid),
 ``VisionRotaryEmbedding`` (axial 2D rope; ``keep_fp32`` keeps its frequencies fp32
 through the node's dtype cast) and ``VisionBlock``, whose attention runs over the packed
-patches through the ragged resource under the block's ``label`` (Qwen3.5's frames;
-Muse Glimmer's windows and frames), q, k and v as one projection a split checkpoint
+patches, adding to the block's ``array`` at its ``layer`` and reading it there (Qwen3.5's
+frames; Muse Glimmer's windows and frames, two arrays on one ragged resource), q, k and v
+as one projection a split checkpoint
 loads by stacked-param rules. An encoder of another medium need only send its ``MediaEncoder.output``,
 a row per pad in prompt order: Higgs-Audio's audio tower and Qwen3-ASR's packed AuT
 encoder are plain ``NodeSubmodule`` s on the audio walk. That walk is ``prefill_audio``

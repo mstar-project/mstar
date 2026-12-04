@@ -65,3 +65,20 @@ def test_version_prints_the_installed_mstar_ai(monkeypatch, capsys, version, pri
         cli.main(["--version"])
     assert exit_.value.code == 0
     assert capsys.readouterr().out.strip() == printed
+
+
+def test_the_launch_banner_says_the_server_is_starting_and_how_to_tell_it_serves(launched, capsys):
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro", "--port", "8123"]))
+    banner = capsys.readouterr().err
+    assert "mstar is starting 'kokoro' on http://localhost:8123" in banner
+    assert "GET http://localhost:8123/health returns 200" in banner
+    assert "serving" not in banner.split("Python SDK:")[0]
+
+
+@pytest.mark.parametrize(("host", "url"), [
+    ("0.0.0.0", "http://localhost:8000"), ("::", "http://localhost:8000"), ("::1", "http://[::1]:8000"),
+    ("[::1]", "http://[::1]:8000"), ("10.0.0.5", "http://10.0.0.5:8000"),
+])
+def test_the_banner_url_is_one_a_client_can_open(launched, capsys, host, url):
+    cli._serve(cli.build_parser().parse_args(["serve", "kokoro", "--host", host]))
+    assert f"GET {url}/health returns 200" in capsys.readouterr().err

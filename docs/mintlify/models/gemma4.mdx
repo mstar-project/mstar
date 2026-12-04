@@ -11,7 +11,7 @@ The BF16 weights are about 62 GB (31B) and 52 GB (26B-A4B). Each default layout 
 
 ### `gemma4_31b` {#run-gemma4-31b}
 
-Text → text. The default `gemma4_31b.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+Text → text. The default `gemma4_31b.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/google/gemma-4-31B-it) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -22,7 +22,7 @@ mstar serve gemma4_31b
 
 ### `gemma4_26b_a4b` {#run-gemma4-26b-a4b}
 
-Text → text. The default `gemma4_26b_a4b.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+Text → text. The default `gemma4_26b_a4b.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/google/gemma-4-26B-A4B-it) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -37,7 +37,7 @@ Run either client example in a second terminal after `/health` returns 200.
 
 ### Chat {#chat}
 
-Ask a question and read the reply. Replace `gemma4_31b` with `gemma4_26b_a4b` for the other launcher.
+Ask a question and read the text answer. The same request works with either launcher, and `/v1/chat/completions` takes the same question as a chat message.
 
 **Python SDK**
 
@@ -45,21 +45,26 @@ Ask a question and read the reply. Replace `gemma4_31b` with `gemma4_26b_a4b` fo
 from mstar import MStarClient
 
 client = MStarClient("http://localhost:8000")
-print(client.chat("What is the capital of France? Answer in one sentence.").text)
+print(client.generate(
+    text='What is the capital of France? Answer in one sentence.',
+    output_modalities=('text',),
+).text)
 ```
 
-**OpenAI**
+**curl**
 
-```python
-from openai import OpenAI
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=What is the capital of France? Answer in one sentence.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="unused")
-reply = client.chat.completions.create(
-    model="gemma4_31b",
-    messages=[{"role": "user", "content": "What is the capital of France? Answer in one sentence."}],
-    max_tokens=64,
-)
-print(reply.choices[0].message.content)
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
 ```
 
 ## Deployment configs {#configs}
@@ -69,9 +74,9 @@ print(reply.choices[0].message.content)
 | `configs/gemma4_31b.yaml` | 1 | none | One 141 GB GPU. |
 | `configs/gemma4_26b_a4b.yaml` | 1 | none | One 141 GB GPU. |
 
-Each model keeps two KV pools: `kv_cache` for the sliding-window layers (head dim 256) and `kv_global` for the global layers (head dim 512). Both configs set `prefix_cache: false`.
+Five in six layers attend a 1024-token sliding window, and the rest are global. Each model keeps two KV pools: `kv_cache` for the sliding-window layers (head dim 256) and `kv_global` for the global layers (head dim 512). The global layers run on FlashInfer's FA2 kernels, since FA3 stops at head dim 256. Both configs set `prefix_cache: false`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, copy the shipped YAML out of `mstar.default_configs` and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

@@ -17,6 +17,7 @@ import torch
 from jinja2 import TemplateError
 from transformers import AutoTokenizer
 
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, Window
 from mstar.model.base import KVLabel, ProcessPromptOutput
 from mstar.model.gemma4.config import (
@@ -141,18 +142,27 @@ class Gemma4Model(DeclaredDecoderModel):
     # Submodules
     # -----------------------------------------------------------------------
 
-    def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype, tp_group) -> NodeSubmodule | None:
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 under bf16 autocast, as the model has served; the global layers' RoPE
+        frequencies stay fp32 (bf16 puts a global angle off by radians a few thousand
+        positions in)."""
+        del node_name
+        return NodePrecision(torch.bfloat16, fp32_modules=("*.global_inv_freq",), autocast=True)
+
+    def _create_submodule(
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
+    ) -> NodeSubmodule | None:
         if node_name != "LLM":
             return None
         from mstar.model.gemma4.components.language_model import Gemma4ForCausalLM
         from mstar.model.gemma4.submodules import LLMSubmodule
         from mstar.model.gemma4.weight_loader import load_text_weights
 
-        if dtype != torch.bfloat16:
+        if precision.param_dtype != torch.bfloat16:
             # the sliding RoPE table rounds to bf16, as the reference's cos/sin do (`declare_state`)
-            raise NotImplementedError(f"Gemma 4 runs in bfloat16, not {dtype}")
+            raise NotImplementedError(f"Gemma 4 runs in bfloat16, not {precision.param_dtype}")
         text = self.config.text
-        model = self._build(lambda: Gemma4ForCausalLM(text, tp_group), dtype, device)
+        model = self._build(lambda: Gemma4ForCausalLM(text, tp_group), precision, device, "model")
         load_text_weights(model, self._resolve_weights(), text, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded the Gemma 4 LLM onto %s", device)
