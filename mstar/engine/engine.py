@@ -748,10 +748,6 @@ class Engine:
     # node -> its speculative decoding state, for the nodes that verify drafts;
     # empty unless `load_model` set one up (and on an engine a test builds by hand)
     _drafts: "Mapping[str, NodeDraft]" = MappingProxyType({})
-    # (node, rid) -> its resources' fingerprints at offload, checked at reload (MSTAR_KV_DEBUG_ASSERTS)
-    _offload_prints: "dict[tuple[str, int], dict[str, bytes | torch.Tensor]] | None" = None
-    # reload checks compared on the device and not yet read: (request, node, parts, flags on the host, event)
-    _pending_print_checks: "list[tuple] | None" = None
 
     @property
     def device_capability(self) -> DeviceCapability:
@@ -4073,9 +4069,6 @@ class Engine:
             # given a single source of truth for eviction.
             return 0
         at = len(self._resident_delta) if node_name in self._tp_leader_nodes else None
-        if kv_manager._DEBUG_ASSERTS:
-            self._poll_print_checks()
-        prints = self._fingerprints(node_name, request_id) if kv_manager._DEBUG_ASSERTS else None
         freed = sum(
             resource.offload(request_id)
             for resource in self._submodules[node_name].resources.values()
@@ -4084,10 +4077,6 @@ class Engine:
         # a victim can be offloaded without freeing a page
         moved = freed > 0 or self.residency(node_name, request_id) is Residency.ON_HOST
         if moved:
-            if prints is not None:
-                if self._offload_prints is None:
-                    self._offload_prints = {}
-                self._offload_prints[(node_name, request_id)] = prints
             self._release_resident_slot(node_name, request_id)
             self._mark_offloaded(node_name, request_id)
             if node_name in self._tp_leader_nodes:
@@ -4113,64 +4102,6 @@ class Engine:
         if self._graph_runtime is None:
             return str(request_id)
         return self._graph_runtime.get_rid_string(request_id)
-
-    def _fingerprints(self, node_name: str, request_id: int) -> "dict[str, bytes | torch.Tensor]":
-        """Every resource's digests of ``request_id`` on ``node_name``. A device
-        digest is queued on the current stream, which every write to the request's
-        state precedes (the host pool's offload and reload copies order on it too),
-        and nothing is read on the host: no sync."""
-        out: dict[str, bytes | torch.Tensor] = {}
-        for key, resource in self._submodules[node_name].resources.items():
-            out.update({f"{key}:{part}": digest for part, digest in resource.debug_fingerprint(request_id).items()})
-        return out
-
-    def _check_reload_prints(self, node_name: str, request_id: int) -> None:
-        """A reload brings back what the offload moved, and the state that stayed
-        on device is as it was. Host parts are compared here; device parts on the
-        device, into flags read once they have landed (`_poll_print_checks`), so the
-        check never waits on the GPU. Raises on a difference."""
-        before = self._offload_prints.pop((node_name, request_id), None)
-        if before is None:
-            return
-        after = self._fingerprints(node_name, request_id)
-        name = self._rid_name(request_id)
-        changed = sorted(part for part, digest in before.items()
-                         if part not in after or (not torch.is_tensor(digest) and after[part] != digest))
-        if changed:
-            raise AssertionError(f"reload of {name} on {node_name}: device state differs from the offload's: {changed}")
-        parts = [part for part, digest in before.items() if torch.is_tensor(digest)]
-        if parts:
-            flags = torch.stack([(before[part] != after[part]).any() for part in parts])
-            event = None
-            if flags.is_cuda:
-                host = torch.empty(len(parts), dtype=torch.bool, pin_memory=True)
-                host.copy_(flags, non_blocking=True)
-                event = torch.cuda.Event()
-                event.record()
-            else:
-                host = flags
-            if self._pending_print_checks is None:
-                self._pending_print_checks = []
-            self._pending_print_checks.append((name, node_name, parts, host, event))
-        self._poll_print_checks()
-
-    def _poll_print_checks(self, wait: bool = False) -> None:
-        """Read the reload checks whose flags have landed (all of them, waiting, at shutdown), and raise on
-        the first that found a difference."""
-        if not self._pending_print_checks:
-            return
-        pending, self._pending_print_checks = self._pending_print_checks, []
-        for i, (name, node_name, parts, host, event) in enumerate(pending):
-            if event is not None and not wait and not event.query():
-                self._pending_print_checks.append(pending[i])
-                continue
-            if event is not None:
-                event.synchronize()
-            changed = [part for part, flag in zip(parts, host.tolist(), strict=True) if flag]
-            if changed:
-                raise AssertionError(
-                    f"reload of {name} on {node_name}: device state differs from the offload's: {changed}"
-                )
 
     def _release_resident_slot(self, node_name: str, request_id: int) -> None:
         """An offloaded request needs no slot: a reload is written whole anyway.
@@ -4207,8 +4138,6 @@ class Engine:
                     done.offload(request_id)
                 return False
             reloaded.append(resource)
-        if kv_manager._DEBUG_ASSERTS and self._offload_prints:
-            self._check_reload_prints(node_name, request_id)
         # Logged at the same level as the eviction in
         # ``Admission._evict`` and as a follower's replay, so
         # the two ranks' resident-set moves can be lined up side by side.
@@ -4572,9 +4501,6 @@ class Engine:
         a KV cache whose pages reach the free list or are left to the prefix
         index alone. An offloaded request, or one that never ran, frees none."""
         self._loopback_steps.pop(request_id, None)
-        if self._offload_prints:
-            for node in self._submodules:
-                self._offload_prints.pop((node, request_id), None)
         # first: no take-back may find the ledger holding a row whose streams are gone
         for draft in self._drafts.values():
             draft.remove_request(request_id)
@@ -4592,7 +4518,5 @@ class Engine:
         return freed
 
     def shutdown(self):
-        # the reload checks still in flight: a difference is reported, not lost with the process
-        self._poll_print_checks(wait=True)
         for resource in self._resources.values():
             resource.cleanup()

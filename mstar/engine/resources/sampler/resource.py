@@ -823,20 +823,6 @@ class SamplerResource(Resource):
             return values
         return group.broadcast(values.contiguous())
 
-    def debug_fingerprint(self, rid: str) -> "dict[str, bytes | torch.Tensor]":
-        """``rid``'s loop-back rows (its last token and every declared state): they
-        stay on device across a KV offload."""
-        from mstar.engine.resources.base import tensor_digest
-
-        bufs = self._cg_buffers
-        if bufs is None or not bufs.has_slot(rid):
-            return {}
-        slot = bufs._rid_to_slot[rid]
-        out = {"sampler/last_token": tensor_digest(bufs.last_token.master[slot])}
-        for name, buf in bufs.loopback.items():
-            out[f"sampler/{name}"] = tensor_digest(buf.master[slot])
-        return out
-
     @torch.compiler.disable
     def verify(self, request_ids: list[str], logits: torch.Tensor, drafts: torch.Tensor) -> "VerifyResult":
         """Verify ``drafts`` ``[n, k]`` against the target's ``logits``

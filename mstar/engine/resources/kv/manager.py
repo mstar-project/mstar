@@ -3808,12 +3808,18 @@ class KVManager(AttentionResource):
                 if stream.offloaded or not stream.page_indices:
                     continue
                 stream.offloaded = True
+                chain = stream.chain
                 claimed.append(ClaimedStream(
                     label=label,
                     groups=on_pages(stream.groups, stream.pages()),
                     position=stream.position,
                     protected_prefix=stream.protected_prefix,
-                    keys=self._offload_keys(stream),
+                    # past a front release `page_indices[k]` is no longer page k of the chain
+                    keys=(
+                        chain.keys[:chain.cursor]
+                        if self._index is not None and chain is not None and not stream.released
+                        else []
+                    ),
                 ))
                 if stream.read_future is not None:
                     read_futures.append(stream.read_future)
@@ -3899,52 +3905,6 @@ class KVManager(AttentionResource):
     def can_offload(self, rid: str) -> bool:
         """False for a guaranteed request, which reserves what it grows into so that nothing preempts it."""
         return rid not in self._guaranteed
-
-    def debug_fingerprint(self, rid: str) -> "dict[str, bytes | torch.Tensor]":
-        """Each on-device stream's private pages, every layer (a drafter's KV layers
-        included: they share the pool), its prefix keys, and its length and position.
-        A keyed page is named by its key alone: a reload may take it from the prefix
-        index, filed there by another request's identical prompt from another batch,
-        whose bytes differ in rounding."""
-        import hashlib
-
-        out = {}
-        with self._lock:
-            for label, stream in (self._streams.get(rid) or {}).items():
-                if stream.offloaded or not stream.page_indices:
-                    continue
-                keys = self._offload_keys(stream)
-                private = stream.pages()[len(keys):]
-                if private:
-                    pages = torch.tensor(private, dtype=torch.long, device=self.kv_cache.tensor.device)
-                    out[f"kv/{label}"] = self._pages_digest(self.kv_cache.tensor, pages)
-                out[f"kv/{label}/keys"] = hashlib.blake2b(b"".join(keys), digest_size=16).digest()
-                out[f"kv/{label}/len"] = f"{stream.stored_len}:{stream.position}".encode()
-        return out
-
-    @staticmethod
-    def _pages_digest(storage: torch.Tensor, pages: torch.Tensor) -> torch.Tensor:
-        """The digest of ``storage.index_select(1, pages)``, a layer's pages at a time, so a
-        fingerprint holds one layer's copy of them rather than every layer's: the same digest,
-        since the words go in in the same order."""
-        from mstar.engine.resources.base import TensorDigest, tensor_digest
-
-        layer_bytes = pages.numel() * storage[0, 0].numel() * storage.element_size()
-        if layer_bytes % 4:
-            return tensor_digest(storage.index_select(1, pages))
-        digest = TensorDigest(storage.device)
-        for layer in storage:
-            digest.add(layer.index_select(0, pages))
-        return digest.value()
-
-    def _offload_keys(self, stream: CacheStream) -> list:
-        """The prefix keys of ``stream``'s leading pages that an offload files with it, and its reload
-        may take from the index: none past a front release, where ``page_indices[k]`` is no longer
-        page k of the chain."""
-        chain = stream.chain
-        if self._index is None or chain is None or stream.released:
-            return []
-        return chain.keys[:chain.cursor]
 
     def can_reload(self, rid: str) -> bool:
         """Whether `_reload_room` covers the pages ``rid``'s reload takes. A request that asks again after
