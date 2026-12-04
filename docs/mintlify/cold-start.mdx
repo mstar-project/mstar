@@ -14,14 +14,14 @@ curl -fsS http://localhost:8000/health
 
 1. The launcher resolves the deployment YAML and checks for a usable `mstar-server` binary.
 2. The conductor validates the deployment and starts one worker per rank.
-3. Workers load model weights, compile forwards and capture graphs for the configured shapes. `All workers ready` marks completion of worker setup.
+3. Workers load model weights, compile forwards and capture graphs for the configured shapes. The log line `All workers ready` means worker setup is done.
 4. The server runs any `warmup_requests`, then starts the HTTP frontend. Look for its listening address.
 
-A refused connection is expected before the frontend binds. After binding, a 503 from `/health` indicates a problem with the serving process or its backend. Check the launcher and worker logs. [Health](/reference/http-api#health) has the response details.
+Until the frontend is listening, a refused connection is normal. After that, a 503 from `/health` means the serving process or its backend has a problem. Check the launcher and worker logs. [Health](/reference/http-api#health) has the response details.
 
 ## Estimate startup time {#first-start-time}
 
-On one H200, BAGEL at `-O1` took 516 seconds from launch to the first successful `/health` with downloaded weights and an empty compile cache. A restart with the compile cache warm took 68 seconds. Include storage and CPU allocation when setting startup timeouts.
+On one H200, BAGEL at `-O1` took 516 seconds from launch to the first successful `/health` with downloaded weights and an empty compile cache. A restart with the compile cache warm took 68 seconds. Slow storage or few CPUs make startup longer, so allow for them when you set a startup timeout.
 
 ## Choose a compile level {#compile-levels}
 
@@ -72,4 +72,4 @@ Use a separate compile cache for each GPU model and software stack. After a driv
 
 ## Interpret compiler warnings {#harmless-log-lines}
 
-Autotuning may discard a candidate kernel for exceeding shared memory and continue with another. An optional attention backend can also report a fallback. Check whether the worker subsequently reached readiness. For a required model feature or unexpectedly slow execution, confirm the selected backend in the model guide and startup logs.
+Autotuning can drop a candidate kernel that needs too much shared memory and try the next one, and an optional attention backend can log that it fell back to another. These lines are harmless if the worker goes on to report ready. If a feature the model needs is missing, or the model runs slower than expected, check the backend in the startup log against the model's recipe.

@@ -27,7 +27,7 @@ On Blackwell `sm_100` or `sm_103`, M\* first tries the ptxas bundled with PyTorc
 
 ## AMD Instinct {#amd}
 
-AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for eligible paged, cross and ragged attention, and AMD's FlashInfer fork for windowed attention and some page sizes.
+AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
 
 Configs that share one GPU between workers with NVIDIA MPS need a different placement on AMD.
 
