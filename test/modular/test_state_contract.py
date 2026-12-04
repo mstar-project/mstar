@@ -310,6 +310,18 @@ def test_a_paged_format_is_a_value_whatever_set_it_is_given():
     assert hash(PagedNHD(formats={"bfloat16"})) == hash(PagedNHD(formats=["bfloat16"]))
 
 
+@pytest.mark.parametrize("formats, refusal", [
+    ({"bf16"}, r"PagedNHD.formats names \['bf16'\], which are not KV formats"),
+    ({torch.bfloat16, torch.float16}, r"PagedNHD.formats names \['torch.bfloat16', 'torch.float16'\], which are not"),
+    (None, "PagedNHD.formats must be a set of format names, got None"),
+])
+def test_a_paged_format_refuses_none_and_names_that_arent_formats(formats, refusal):
+    """A state op builds its `PagedNHD` at import, so a misspelt name fails there, and not as an op that runs its
+    reference on every pool."""
+    with pytest.raises(ValueError, match=refusal):
+        PagedNHD(formats=formats)
+
+
 def test_a_fork_refuses_a_time_it_doesnt_have():
     assert Fork(src="main", dst="cfg", at="end").at == "end"
     with pytest.raises(ValueError, match="Fork.at must be 'start' or 'end', got 'begin'"):

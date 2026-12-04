@@ -34,7 +34,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionSpec,
     RaggedCrossAttentionSpec,
 )
-from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, RingKVConfig, RingKVLayerConfig
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateConfig, RecurrentStateSpec
 from mstar.engine.resources.sequence_shard import SeqShardSpec, sequence_parallel_refusals
@@ -338,6 +338,14 @@ def _paged_llm(*extra, node="llm", kv_heads=2, **kw) -> _Model:
     return _Model(specs=[kv, *extra], kv_labels={"kv": {"main": KVLabel()}}, **kw)
 
 
+def _ring_llm() -> _Model:
+    """A model whose ``llm`` holds a ring KV pool."""
+    kv = KVSpec(resource_key="kv", nodes={"llm"}, config=RingKVConfig(
+        num_layers=1, num_kv_heads=2, head_dim=8, tokens_per_frame=4, layers=(RingKVLayerConfig(2, 1, 1),),
+    ))
+    return _Model(specs=[kv])
+
+
 def _shard(node="llm", **kw) -> SeqShardSpec:
     return SeqShardSpec("shard", {node}, ("main",), 0, **kw)
 
@@ -375,6 +383,13 @@ def _linear(k_heads=2, v_heads=4, k_dim=8, v_dim=8, variant=LinearAttnVariant.GD
         RecurrentStateSpec("state", {"llm"}, RecurrentStateConfig(num_layers=1, blocks=geometry.to_blocks())),
         LinearAttnSpec("linear", {"llm"}, LinearAttnConfig(recurrent_state="state", variant=variant)),
     ]
+
+
+@pytest.mark.parametrize("model", [_paged_llm, _ring_llm], ids=["paged", "ring"])
+def test_a_kv_pool_that_names_a_quantized_dtype_is_refused(model, tmp_path):
+    """Refused at validation with the deployment's other problems, rather than by each worker as it builds the pool."""
+    _refused(model(), _cfg(tmp_path, resources={"kv": {"dtype": "float8_e4m3fn"}}),
+             r"resources\.kv: dtype is torch\.float8_e4m3fn, a quantized dtype")
 
 
 @pytest.mark.parametrize("model,group,kv,pattern", [
