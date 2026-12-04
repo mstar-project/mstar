@@ -2098,8 +2098,10 @@ Speculative decoding (drafting and verifying)
 
 A node whose decode loop samples one token id per position through ``SamplerResource`` and
 stops through a ``TokenStop`` can draft ``k`` tokens and verify them in one target pass. The
-deployment turns it on with a ``model_kwargs.draft`` block, which the engine parses
-(``DraftConfig``; unknown keys are refused) and without which nothing changes:
+deployment turns it on with a ``model_kwargs.draft`` block, without which nothing changes.
+The model parses it once in ``__init__`` (``DraftConfig.from_model_kwargs``; unknown keys are
+refused), and ``validate_deployment`` parses it again from the serving config and refuses a
+model whose copy differs:
 
 .. code-block:: yaml
 
