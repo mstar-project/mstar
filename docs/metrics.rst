@@ -345,7 +345,7 @@ TP, SP or CFG instance count once: the instance's first rank reports.
 
 ``mstar_spec_verify_rows_total{model_name, component}``
    Counter. Verify rows, one per request per step. The acceptance length τ is
-   ``(accepted + rows) / rows``; near-zero acceptance with correct output means a
+   ``(accepted + rows) / rows``; near-zero acceptance with correct output suggests a
    mismatched drafter.
 
 ``mstar_spec_accepted_per_row{model_name, component}``

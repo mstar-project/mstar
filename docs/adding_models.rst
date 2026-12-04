@@ -2235,8 +2235,9 @@ load before the mode is agreed, with no side effects); every rank folds both int
 agreement. A resource with per-token state implements ``Resource.take_back(rids, counts,
 label)``, which the runner calls once per result. A resource can also override
 ``Resource.bind_verify_walk(walk, block, slack)``, a no-op by default, called once at load after
-the mode is agreed: pick its kernels (FlashInfer chooses FA3 here), record the verify walk, size
-for the reserved ``slack``. It never refuses; a refusal belongs in ``verify_capabilities``.
+the mode is agreed: pick its kernels (FlashInfer chooses FA3 here) and size for the reserved
+``slack``; ``walk`` and ``block`` are for a resource whose verify kernels depend on them, such as
+a recurrent state's. It never refuses; a refusal belongs in ``verify_capabilities``.
 ``mode: auto`` picks asynchronous mode (step N+1 planned while N runs, needing FA3's
 paged kernel, ``verify_backend`` on the attention resource, and resident planning) when every
 resource allows it and logs why it falls back to synchronous otherwise; ``validate_deployment``
@@ -2246,7 +2247,7 @@ captured verify bucket was planned on the host (an attention without ``Attention
 on the verify walk), since that plan could attend over the reserved lengths.
 A context-parallel KV pool, a sequence shard (``SeqShardSpec``, which keeps the base refusal)
 and repeated decode on the verify walk (``Engine.repeat_refusal``) are refused for now.
-A verifying node never drops a request: ``Engine.rebuild_policies`` leaves it out of the model's
+A verifying node never drops a request: ``rebuild_policies_of`` leaves it out of the model's
 rebuild policies, which the engine's checks and the worker's rebuilds both read, so a model needs
 no drafting case in ``rebuild_policies``. With no host pool (``cpu_offload_pages`` 0) every request on the
 node is then guaranteed, and reserves its whole footprint at admission; startup warns about it, and a drafting
