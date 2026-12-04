@@ -210,7 +210,7 @@ class LLMDriver:
         transfer = TransferEngineInfo("h", "h", LocalTransferEngine("h"))
         self.resources = {
             spec.resource_key: build_resource(spec, EngineResourceInfo(
-                device=device, joint_comm_group=groups, transfer_engine_info=transfer, kv_dtype=torch.bfloat16,
+                device=device, joint_comm_group=groups, transfer_engine_info=transfer, compute_dtype=torch.bfloat16,
                 dependencies={key: by_key[key] for key in spec.depends_on()},
             ))
             for spec in specs
@@ -262,8 +262,8 @@ def run_mstar(args, snapshot: str) -> dict:
 
     device = torch.device("cuda")
     model = DeepseekOCRModel(snapshot, max_crops=args.max_crops)
-    vision = model.get_submodule("vision_encoder", device="cuda", autocast_dtype=torch.bfloat16)
-    llm = model.get_submodule("LLM", device="cuda", autocast_dtype=torch.bfloat16)
+    vision = model.get_submodule("vision_encoder", device="cuda", precision=model.get_node_precision("vision_encoder"))
+    llm = model.get_submodule("LLM", device="cuda", precision=model.get_node_precision("LLM"))
     driver = LLMDriver(model, llm, device)
     stop = set(model.text_output().stop_token_ids)
     # the logits of each step, as the node's forward hands them to the sampler

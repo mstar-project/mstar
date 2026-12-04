@@ -13,6 +13,7 @@ from itertools import chain
 
 import torch
 
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -119,7 +120,15 @@ class DeepseekOCRModel(MultimodalDecoderModel):
     # ------------------------------------------------------------------
     # weights
 
-    def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype, tp_group) -> NodeSubmodule | None:
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """Both nodes in bf16 under bf16 autocast, as the model card's ``infer``
+        runs and as the parity rows were measured: DeepEncoder's op order and
+        its LayerNorms' dtypes follow the reference under autocast."""
+        return NodePrecision(torch.bfloat16, autocast=True)
+
+    def _create_submodule(
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
+    ) -> NodeSubmodule | None:
         if node_name not in ("LLM", "vision_encoder"):
             return None
         from mstar.model.deepseek_ocr.components.deepencoder import DeepEncoder
@@ -137,14 +146,14 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         if node_name == "vision_encoder":
             with torch.device("meta"):
                 encoder = DeepEncoder(self.full_config.projector_input_dim, self.full_config.projector_dim)
-            encoder = encoder.to(dtype=dtype).to_empty(device=device)
+            encoder = materialize(encoder, precision, device, at="encoder")
             _load_strict(encoder, weights, "DeepEncoder")
             mode = self.image_mode
             sizes = (mode.global_size, mode.image_size) if mode.crop_mode else (mode.global_size,)
             return DeepseekOCRVisionSubmodule(encoder, self.encoder(node_name).output, view_sizes=sizes).eval()
         with torch.device("meta"):
             language_model = DeepseekOCRLanguageModel(self.config, tp_group)
-        language_model = language_model.to(dtype=dtype).to_empty(device=device)
+        language_model = materialize(language_model, precision, device, at="model")
         language_model.load_weights(weights)
         return DeepseekOCRLLMSubmodule(
             language_model.eval(), self.config, self.encoders, max_prompt_tokens=self.max_prompt_tokens(),
