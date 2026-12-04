@@ -30,6 +30,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
+from mstar.engine.resources.dsa.config import DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.kv.bounded.config import (
     BoundedKVConfig,
     BoundedKVSpec,
@@ -48,10 +49,12 @@ from mstar.engine.resources.kv.config import (
     RingKVLayerConfig,
     RingKVStep,
 )
+from mstar.engine.resources.kv.manager import _DEBUG_ASSERTS
 from mstar.engine.resources.kv.ring.cache import fits_block_mask
 from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVSpec, RollingKVStep, RollingPosition
 from mstar.engine.resources.kv.rolling.manager import row_layout
 from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
     LinearAttnConfig,
     LinearAttnSpec,
     LinearAttnStep,
@@ -83,7 +86,7 @@ from mstar.engine.state.analysis import (
     shard_axis,
     written_by_step,
 )
-from mstar.engine.state.calls import ArrayHandle, SamplerHandle, ShardHandle, pool_layers, segments_of
+from mstar.engine.state.calls import ArrayHandle, SamplerHandle, ShardHandle, VerifyRun, pool_layers, segments_of
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
@@ -98,10 +101,18 @@ from mstar.engine.state.contract import (
     FrameWindow,
     GatedDeltaNet,
     KeptWindow,
+    KimiDelta,
+    KimiDeltaWeights,
+    LatentAttend,
+    LatentEntry,
     Layout,
     Mamba2,
     Mask,
     Op,
+    PagedFormat,
+    PagedLatent,
+    PagedLatentTarget,
+    PagedNHD,
     PagedNHDTarget,
     Positions,
     Reached,
@@ -110,9 +121,11 @@ from mstar.engine.state.contract import (
     Sampler,
     SampleSettings,
     SampleStep,
+    Selected,
     SeqShard,
     Size,
     TensorType,
+    TopK,
     Window,
     is_value,
     read_layers,
@@ -123,6 +136,11 @@ from mstar.model.components.diffusion.attention import FrameSDPA, joint_attentio
 if TYPE_CHECKING:
     from mstar.engine.state.state_op import StateOp
     from mstar.model.base import LabelLayout, Model
+
+
+# A holed array writes HOLE into a rejected entry's 64-wide rope slot, the slot FlashInfer's MLA kernel takes beside
+# rank 512. Its reads pass a rope query of ones, so the entry scores 64 * HOLE and softmax takes it to zero.
+HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
@@ -672,11 +690,20 @@ def sampling_configs(
 # Bindings
 
 
+@dataclass(frozen=True)
+class Verify:
+    """The key of an array's verify steps in `BINDINGS`, bound after its positions where its ``verify_span``,
+    ``span``, is above 1."""
+
+    span: int
+
+
 class BoundOp(NamedTuple):
-    """One of an array's reads or updates, or its positions, under its key, with the binding that runs it."""
+    """One of an array's reads or updates, its positions or its verify steps, under its key, with the binding that
+    runs it."""
 
     key: str
-    declared: Read | Op | Positions
+    declared: Read | Op | Positions | Verify
     binding: "OpBinding"
 
 
@@ -792,6 +819,18 @@ class OpBinding:
         (``keeps``), where the binding builds a second kernel under the read's own key; None where it runs on the
         paged spec its read is grouped into."""
         return None
+
+    def layout(self, field: str) -> "OpBinding":
+        """The binding whose `block`, `stored` and `from_stored` lay out ``field``, one the op writes."""
+        return self
+
+    def verify_blocks(self, array: Array) -> Mapping[str, RecurrentBlockConfig]:
+        """The pool blocks beyond ``array``'s fields that the op, a Value's update, keeps between verify steps."""
+        return EMPTY
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        """Settle this verify step on ``run``, the update's: row r keeps what its first ``kept[r]`` tokens ran."""
+        raise ValueError(f"{type(self).__name__} keeps no verify blocks, so it settles no verify step")
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """Set ``settings``, the op's `kernel_settings`, on ``spec``, its resource's."""
@@ -1101,6 +1140,129 @@ class PagedRead(Protocol):
     def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor: ...
 
 
+class PagedLatentAttend(OpBinding):
+    """`LatentAttend` on a latent array: FlashInfer's MLA attention over the array's pool."""
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        if not isinstance(read.mask, Causal | Selected):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal or Selected, the masks a latent read plans")
+        if read.walks is not None:
+            raise _no_layout(array, f"reads[{key!r}].walks must be None, since FlashInfer's MLA plan has no walk")
+        if not read.packed:
+            raise _no_layout(array, f"reads[{key!r}] declares packed=False, and FlashInfer's MLA kernel takes packed "
+                                    "queries")
+
+    def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
+        return [AttentionSpec(
+            resource_key=key, nodes=array.nodes,
+            config=AttentionConfig(kv_cache=array.name, backend=AttnBackend.FLASHINFER_MLA, sm_scale=read.op.scale),
+        )]
+
+    def steps(
+        self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any],
+    ) -> None:
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
+
+    def for_mask(self, mask: Mask) -> OpBinding:
+        return SELECTED_LATENT_ATTEND if isinstance(mask, Selected) else self
+
+    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_LatentRead":
+        return _LatentRead(array, resources[key])
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        handle.reads[key] = run
+
+
+class _LatentRead:
+    """What a latent array's read runs: the MLA resource's absorbed attention, which reads the pages alone and takes
+    the rope query in place of k and v."""
+
+    def __init__(self, array: Array, attn: Any):
+        self._array = array
+        self._attn = attn
+
+    @property
+    def requires_kv_write(self) -> bool:
+        return self._attn.requires_kv_write
+
+    def run(
+        self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
+        selected: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if selected is not None:
+            raise ValueError(f"Array {self._array.name!r}: selected, on a read whose mask picks no positions")
+        return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+
+    def select_last_hidden(self, x: torch.Tensor, label: str = "main") -> torch.Tensor:
+        return self._attn.select_last_hidden(x, label=label)
+
+
+class HoledLatentAttend(PagedLatentAttend):
+    """`LatentAttend` on a holed array."""
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        if not isinstance(read.mask, Causal):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, the one mask a holed array's marks are "
+                                    "written for")
+        super().check(array, key, read)
+
+    def for_mask(self, mask: Mask) -> OpBinding:
+        return self
+
+
+class SelectedLatentAttend(PagedLatentAttend):
+    """`LatentAttend` through a `Selected` mask: DSA's attention over each row's picks, on the DSA resource of the array
+    ``of`` names, and FlashInfer's MLA plan for a step whose rows reach no more than they pick."""
+
+    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_SelectedRead":
+        # ``key`` is the first read on this resource, and the reads sharing it share its mask and scale
+        read = array.reads[key]
+        return _SelectedRead(array, resources[key], resources[read.mask.of], read.op.scale)
+
+
+SELECTED_LATENT_ATTEND = SelectedLatentAttend()
+
+
+class _SelectedRead(_LatentRead):
+    """A latent read through a `Selected` mask, which runs the dense plan where the model passes no picks."""
+
+    def __init__(self, array: Array, attn: Any, dsa: Any, scale: float):
+        super().__init__(array, attn)
+        self._dsa, self._scale = dsa, scale
+
+    def run(
+        self, q: torch.Tensor, *, label: str, kv_cache_layer: torch.Tensor, q_pe: torch.Tensor,
+        selected: torch.Tensor | None = None,
+    ) -> torch.Tensor:
+        if selected is None:
+            return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
+        if _DEBUG_ASSERTS:
+            self._check_distinct(selected)
+        return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label)
+
+    def _check_distinct(self, selected: torch.Tensor) -> None:
+        picks = selected.sort(dim=1).values
+        twice = ((picks[:, 1:] == picks[:, :-1]) & (picks[:, 1:] >= 0)).any(dim=1)
+        if twice.any():
+            raise ValueError(f"Array {self._array.name!r}: selected names a position twice in row "
+                             f"{int(twice.nonzero()[0])}")
+
+
+class DsaTopK(OpBinding):
+    """`TopK` on a key array: today's DSA resource, whose spec and step the key storage builds."""
+
+    def check(self, array: Array, key: str, read: Read) -> None:
+        if not isinstance(read.mask, Causal):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, the reach DSA's selection scores")
+        if read.walks is not None:
+            raise _no_layout(array, f"reads[{key!r}].walks must be None, since DSA's plan has no walk")
+        if not read.packed:
+            raise _no_layout(array, f"reads[{key!r}] declares packed=False, and DSA's selection takes packed queries")
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+
 class PositionsBinding(OpBinding):
     """An array's `Positions`, which a position resource keeps per request under `position_key`, with the `Rope` its
     calls rotate by."""
@@ -1151,8 +1313,294 @@ class _Counter:
     def pos_ids(self, label: str) -> torch.Tensor:
         raise _no_layout(self._array, "positions(), and its positions are a count with no ids")
 
-    def apply_qk(self, q: torch.Tensor, k: torch.Tensor, *, label: str, rope_dtype: torch.dtype) -> tuple:
+    def apply_qk(
+        self, q: torch.Tensor, k: torch.Tensor | None, *, label: str, rope_dtype: torch.dtype,
+        pos_ids: torch.Tensor | None = None,
+    ) -> tuple:
         raise _no_layout(self._array, "rope(), and its positions declare no Rope")
+
+
+class Rewind(OpBinding):
+    """Verify steps on a paged pool. The pool keeps each verify block whole, and the KV and position resources each
+    move their stream back by what its row didn't keep, before anything reads its length again."""
+
+    def check(self, array: Array, key: str, verify: Verify) -> None:
+        windowed = sorted(name for name, read in array.reads.items() if isinstance(read.mask, Window))
+        if windowed:
+            raise _no_layout(array, f"verify_span {verify.span} beside Window reads {windowed}, whose pool keeps KV "
+                                    "groups, and `KVManager.correct_len` moves no grouped stream")
+        if len(array.nodes) > 1:
+            raise _no_layout(array, f"verify_span {verify.span} on nodes {sorted(array.nodes)}: a step publishes its "
+                                    "lengths before the next admit takes its rejected entries back, so another node "
+                                    "would read them")
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
+        handle.verify = RewindRun(handle, run)
+
+
+class _CountTable:
+    """A verify step's counts on the host, row 0 the step's number and row r the count of its row r, copied there
+    from ``staging`` on the device by a copy a capture records. Past its rows it holds every one of ``ranks`` TP
+    ranks' counts, where the debug compare gathers them. ``landed`` is recorded right after the copies, in the graph
+    when captured, so a read waits for the counts and not for the rest of the forward."""
+
+    def __init__(self, rows: int, ranks: int, device: torch.device):
+        self.rows, self.ranks = rows, ranks
+        self.host = torch.zeros(1 + rows * (1 + ranks), dtype=torch.int64, pin_memory=device.type == "cuda")
+        self.staging = torch.zeros(rows, dtype=torch.int64, device=device)
+        self.landed = torch.cuda.Event(external=True) if device.type == "cuda" else None
+
+
+class _Counts:
+    """A verify step's `Correction`: each request of ``rows`` moves back by the entries of its row's verify block it
+    didn't keep. The counts are read from the step's table when the first request is applied. A read that raises
+    keeps nothing, so every later read of the step's rows raises too."""
+
+    def __init__(self, table: _CountTable, number: int, label: str, spans: tuple[int, ...], rows: dict[Any, int]):
+        self._table, self._number, self._spans, self._done = table, number, spans, table.landed
+        self.label, self.rids, self._rows = label, rows.keys(), rows
+        self._kept: list[int] | None = None
+
+    def delta(self, rid: Any) -> int:
+        if self._kept is None:
+            if self._done is not None:
+                self._done.synchronize()
+            number = int(self._table.host[0])
+            if number != self._number:
+                raise RuntimeError(f"the count table of verify step {self._number} was overwritten by step {number} "
+                                   "before its counts were applied")
+            kept = self._table.host[1:len(self._spans) + 1].tolist()
+            self._compare_ranks(kept)
+            self._kept = kept
+        row = self._rows[rid]
+        return self._kept[row] - self._spans[row]
+
+    def _compare_ranks(self, kept: list[int]) -> None:
+        table = self._table
+        if not table.ranks:
+            return
+        start = 1 + table.rows
+        ranks = table.host[start:start + table.ranks * len(self._spans)].view(table.ranks, -1).tolist()
+        if any(counts != kept for counts in ranks):
+            raise RuntimeError(f"the TP ranks settled verify step {self._number} differently, {ranks}, and each "
+                               "would move its own pages by its own counts")
+
+
+class RewindRun(VerifyRun):
+    """The verify steps of a paged array. Each settles into a count table on the host: one per capture slot, made at
+    capture, and two for eager steps, by the parity of the step's number."""
+
+    def __init__(self, handle: ArrayHandle, kv: Any):
+        super().__init__(handle)
+        self._kv = kv
+        self._device = kv.layer_view(0).device
+        # under MSTAR_KV_DEBUG_ASSERTS, the pool's TP group, whose ranks must settle the same counts
+        self._group = kv.tp_group if _DEBUG_ASSERTS else None
+        self._ranks = 0 if self._group is None or self._group.world_size == 1 else self._group.world_size
+        self._tables: dict[tuple, _CountTable] = {}
+        self._number = 0
+        # this step's table while it verifies, its segments and its context
+        self._table: _CountTable | None = None
+        self._segments: Sequence[Segment] = ()
+        self._ctx = None
+        self._settled = False
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        self._table = None
+        if not declared.verify:
+            return
+        refusal = self.handle._refusal
+        if ctx.repeats > 1:
+            raise refusal(f"a verify step whose capture replays {ctx.repeats} times, and its count table holds one "
+                          "step's counts")
+        if not ctx.replays:
+            self._check(declared, segments)
+        lease = ctx.slot_lease
+        captured = lease is not None and lease.bucket is not None
+        key = (lease.slot, lease.bucket) if captured else ("eager", (self._number + 1) % 2)
+        table = self._tables.get(key)
+        if table is None or (not captured and table.rows < len(segments)):
+            table = self._tables[key] = _CountTable(len(segments), self._ranks, self._device)
+        elif table.rows < len(segments):
+            raise refusal(f"a verify step of {len(segments)} rows on capture slot {lease.slot}, and its slot's count "
+                          f"table holds {table.rows}")
+        self._number += 1
+        # a capture leaves the number to its replays, each of which writes its own before its launch
+        if not ctx.capture:
+            table.host[0] = self._number
+        self._table, self._segments, self._ctx, self._settled = table, segments, ctx, False
+
+    def _check(self, declared: ArrayStep, segments: Sequence[Segment]) -> None:
+        refusal = self.handle._refusal
+        if not declared.keep or declared.forks or declared.placeholders:
+            raise refusal("a verify step with keep=False, forks or placeholders, and a settle cuts only the blocks a "
+                          "step keeps on the streams it adds to")
+        if declared.advance is not None or declared.position_ids is not None:
+            raise refusal("a verify step with advance or position_ids, and a settle moves each row's position back by "
+                          "what its block didn't keep, as if it advanced by its span")
+        span = self.handle.array.verify_span
+        for segment in segments:
+            if not 1 <= segment.span <= span:
+                raise refusal(f"a verify step adds {segment.span} entries for row {segment.request_id}, and a verify "
+                              f"block holds 1 to verify_span {span}")
+        if len({segment.label for segment in segments}) > 1:
+            raise refusal("a verify step over several labels, and its count table holds one row per request")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        refusal = self.handle._refusal
+        if self._table is None:
+            raise refusal("settle on a step that doesn't verify")
+        if self._settled:
+            raise refusal("a second settle in one verify step")
+        rows = len(self._segments)
+        if _DEBUG_ASSERTS and not self._ctx.capture:
+            for segment, count in zip(self._segments, kept[:rows].tolist(), strict=True):
+                if self._ctx.is_real_row(segment.request_id) and not 1 <= count <= segment.span:
+                    raise refusal(f"settle keeps {count} entries of row {segment.request_id}, whose verify block "
+                                  f"holds {segment.span}")
+        self._settled = True
+        self._table.staging[:rows].copy_(kept[:rows])
+        self._table.host[1:rows + 1].copy_(self._table.staging[:rows], non_blocking=True)
+        if self._ranks:
+            # on the forward's stream, where every rank reaches it between the model's own collectives
+            gathered = self._group.all_gather(self._table.staging[:rows], dim=0)
+            start = 1 + self._table.rows
+            self._table.host[start:start + gathered.numel()].copy_(gathered, non_blocking=True)
+        if self._table.landed is not None:
+            self._table.landed.record()
+
+    def end(self, ctx) -> None:
+        if self._table is not None and not self._settled:
+            raise self.handle._refusal("a verify step ends with no settle, and its pages keep every entry it added")
+
+    def commit(self, ctx) -> None:
+        if self._table is None or ctx.capture:
+            return
+        rows: dict[Any, int] = {}
+        for row, segment in enumerate(self._segments):
+            if ctx.is_real_row(segment.request_id):
+                assert segment.request_id not in rows, (
+                    f"a verify step with two rows of request {segment.request_id}, and its count table holds one row "
+                    "per request"
+                )
+                rows[segment.request_id] = row
+        if not rows:
+            return
+        spans = tuple(segment.span for segment in self._segments)
+        # one object for the step, which both resources hold until they apply it
+        counts = _Counts(self._table, self._number, self._segments[0].label, spans, rows)
+        self._kv.defer_correct_len(counts)
+        if self.handle.positions is not None:
+            self.handle.positions.defer_correct_len(counts)
+
+
+class Holes(OpBinding):
+    """Verify steps on a holed array, whose pages keep each verify block whole."""
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        handle.verify = HolesRun(handle, run)
+
+
+class HolesRun(VerifyRun):
+    """The verify steps of a holed array. Settle marks the entries each row didn't keep as holes, on every layer added
+    so far, and an add after it marks its own layer, all in device ops a capture records, so no count reaches the
+    host and nothing is rewound."""
+
+    def __init__(self, handle: "HoledHandle", kv: Any):
+        super().__init__(handle)
+        self._kv = kv
+        # this step's verify block and, once it has settled, each entry's mark, (rows * block, 1)
+        self._block: int | None = None
+        self._marks: torch.Tensor | None = None
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        self._block = self._marks = None
+        if not declared.verify or ctx.replays:
+            return
+        spans, span = sorted({segment.span for segment in segments}), self.handle.array.verify_span
+        if len(spans) != 1 or not 1 <= spans[0] <= span:
+            raise self.handle._refusal(f"a verify step whose rows add {spans} entries, and a holed array marks one "
+                                       f"block of 1 to verify_span {span} on every row")
+        self._block = spans[0]
+
+    def settle(self, kept: torch.Tensor) -> None:
+        h = self.handle
+        if self._block is None:
+            raise h._refusal("settle on a step that doesn't verify")
+        if self._marks is not None:
+            raise h._refusal("a second settle in one verify step")
+        keep = torch.arange(self._block, device=kept.device) < kept[:, None]
+        self._marks = torch.where(keep.reshape(-1, 1), 0.0, HOLE)
+        for layer in sorted(h._kept):
+            self.mark(layer)
+
+    def mark(self, layer: int) -> None:
+        """Write this step's marks into the rope slot of ``layer``'s entries, once the step has settled."""
+        if self._marks is None:
+            return
+        pages, offsets = self._kv.write_slots(self.handle.label)
+        cache = self._kv.layer_view(self.handle._pool_layer[layer])
+        cache[pages, offsets, self.handle._rank:] = self._marks.to(cache.dtype).expand(-1, HOLE_SLOT)
+
+    def end(self, ctx) -> None:
+        if self._block is not None and self._marks is None:
+            raise self.handle._refusal("a verify step ends with no settle, and its rejected entries stay unmarked")
+
+
+class UpdateSettle(OpBinding):
+    """Verify steps on a Value, which the update that keeps verify blocks settles in the graph."""
+
+    def check(self, array: Array, key: str, verify: Verify) -> None:
+        _settling_update(array)
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        handle.verify = UpdateSettleRun(handle)
+
+
+class UpdateSettleRun(VerifyRun):
+    """The verify steps of a Value. Between them part of the entry lives in the settling update's verify blocks, so
+    the Value is never read whole."""
+
+    def __init__(self, handle: "ValueHandle"):
+        super().__init__(handle)
+        settling = _settling_update(handle.array)
+        self._binding, self._run = settling.binding, handle._runners[type(settling.declared)]
+        self._verifying = self._settled = False
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        self._verifying, self._settled = declared.verify, False
+
+    def check_read(self) -> None:
+        raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its update's "
+                                     "verify blocks between verify steps")
+
+    def check_update(self) -> None:
+        if self._settled:
+            raise self.handle._refusal("an update after this verify step's settle")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        h = self.handle
+        if not self._verifying:
+            raise h._refusal("settle on a step that doesn't verify")
+        if self._settled:
+            raise h._refusal("a second settle in one verify step")
+        updated = set(h.array.entry.tensors) - h._step_written
+        unrun = sorted({(field, layer) for field in updated for layer in h.array.layers} - h._updated)
+        if unrun:
+            raise h._refusal(f"settle before the updates of {unrun}, and it comes after the step's last update")
+        self._settled = True
+        self._binding.settle(self._run, kept, h.label)
+
+    def end(self, ctx) -> None:
+        if self._verifying and not self._settled:
+            raise self.handle._refusal("a verify step ends with no settle, and its update keeps every token it ran")
 
 
 class BoundedAttend(OpBinding):
@@ -1316,6 +1764,135 @@ class GDN(LinearAttnBinding):
         return stored.transpose(-1, -2)
 
 
+class KDA(LinearAttnBinding):
+    """`KimiDelta` on a Value: one `LinearAttnSpec` whose kernels read and write ``conv`` and ``state`` together."""
+
+    kernel_settings = frozenset()
+
+    def check(self, array: Array, key: str, op: KimiDelta) -> None:
+        if set(array.entry.tensors) != set(op.writes):
+            raise _no_layout(array, "entry must be exactly conv and state, the blocks the KDA kernels read")
+        dtype = array.entry.tensors["state"].dtype
+        if dtype is not torch.float32:
+            raise _no_layout(array, f"state of dtype {dtype}, and the KDA kernels keep the recurrence in float32")
+        unsplit = sorted(field for field in op.writes if array.entry.tensors[field].shard != 0)
+        if array.verify_span > 1 and unsplit:
+            raise _no_layout(array, f"verify_span {array.verify_span} beside {unsplit} not sharded on axis 0, and the "
+                                    "verify blocks split the heads across TP ranks")
+
+    def specs(self, array: Array, key: str, op: KimiDelta) -> list[NodeResourceSpec]:
+        return [LinearAttnSpec(
+            resource_key=key, nodes=array.nodes,
+            config=LinearAttnConfig(
+                recurrent_state=array.name, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
+            ),
+        )]
+
+    def steps(
+        self, array: Array, key: str, op: KimiDelta, declared: ArrayStep, segments, steps: dict[str, Any],
+    ) -> None:
+        steps[key] = LinearAttnStep(segments=segments, speculative=declared.verify)
+
+    def layout(self, field: str) -> OpBinding:
+        return K_LAST_STATE if field == "state" else OpBinding()
+
+    def verify_blocks(self, array: Array) -> Mapping[str, RecurrentBlockConfig]:
+        """The last verify block's inputs and the conv window before it, on two sides, and each slot's count and side,
+        which the next step replays from."""
+        if array.verify_span == 1:
+            return EMPTY
+        conv, state = array.entry.tensors["conv"], array.entry.tensors["state"]
+        heads, head_dim = state.shape[0], state.shape[1]
+        blocks = DeltaNetGeometry(
+            num_k_heads=heads, num_v_heads=heads, head_k_dim=head_dim, head_v_dim=head_dim,
+            conv_kernel_size=conv.shape[1] + 1,
+        ).to_blocks(conv_dtype=conv.dtype, speculative_tokens=array.verify_span - 1)
+        return {name: block for name, block in blocks.items() if name.startswith("spec_")}
+
+    def settle(self, run: "_KimiDeltaRun", kept: torch.Tensor, label: str) -> None:
+        """Write each row's kept count and flip the side it replays from, at the plan's slots. Device ops, so a capture
+        records them, and padding rows write the sink."""
+        plan = run.kda.settle_verify(label)
+        slots = plan.slot_ids[:plan.num_rows].long()
+        spec_len, spec_side = run.pool.block("spec_len"), run.pool.block("spec_side")
+        spec_len.index_copy_(0, slots, kept[:plan.num_rows].to(torch.int32).unsqueeze(1))
+        spec_side.index_copy_(0, slots, 1 - spec_side.index_select(0, slots))
+
+    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_KimiDeltaRun":
+        op = array.updates[key]
+        resources[key].bind_layer(lower_bound=op.lower_bound, full_rank_output_gate=op.full_rank_gate)
+        return _KimiDeltaRun(array, op, resources[key], resources[array.name])
+
+
+class KLastState(OpBinding):
+    """A delta rule's ``state``, stored K-last, (h, d_v, d_k), where the op declares (h, d_k, d_v), since the KDA
+    kernels read it that way."""
+
+    def block(self, tensor: TensorType) -> RecurrentBlockConfig:
+        h, d_k, d_v = tensor.shape
+        shard = None if tensor.shard is None else (0, 2, 1)[tensor.shard]
+        return _block(TensorType((h, d_v, d_k), dtype=tensor.dtype, shard=shard))
+
+    def stored(self, value: torch.Tensor) -> torch.Tensor:
+        return value.transpose(-1, -2)
+
+    def from_stored(self, stored: torch.Tensor) -> torch.Tensor:
+        return stored.transpose(-1, -2)
+
+
+K_LAST_STATE = KLastState()
+
+
+class _KimiDeltaRun:
+    """`KDAManager.run` for `kimi_delta`, with each layer's kernel parameters built once per `KimiDeltaWeights`
+    object, so weights rebuilt after a move rebuild them, and its verify blocks looked up once."""
+
+    def __init__(self, array: Array, op: KimiDelta, kda: Any, pool: Any):
+        self._name = array.name
+        self._op = op
+        self.kda, self.pool = kda, pool
+        # pool layer -> the weights its parameters were built from, and the parameters
+        self._params: dict[int, tuple[KimiDeltaWeights, Any]] = {}
+        self._spec: dict[int, Any] = {}
+
+    def run(
+        self, i: int, qkv: torch.Tensor, g: torch.Tensor, beta: torch.Tensor, conv: torch.Tensor, state: torch.Tensor,
+        weights: KimiDeltaWeights, *, gate: torch.Tensor | None, label: str,
+    ) -> torch.Tensor:
+        built = self._params.get(i)
+        if built is None or built[0] is not weights:
+            self._check_gate(weights, gate)
+            built = self._params[i] = (weights, self._kernel_params(weights, state))
+        spec = None
+        if self.kda.speculative_tokens:
+            spec = self._spec.get(i)
+            if spec is None:
+                from mstar.engine.resources.linear_attn.kda import SpecBlocks
+
+                spec = self._spec[i] = SpecBlocks.of(self.pool, i)
+        return self.kda.run(qkv, g, beta, conv, state, built[1], gate=gate, label=label, spec=spec)
+
+    def _check_gate(self, weights: KimiDeltaWeights, gate: torch.Tensor | None) -> None:
+        full = self._op.full_rank_gate
+        given = {"gate": gate, "g_b": weights.g_b, "norm_weight": weights.norm_weight}
+        wrong = sorted(name for name, value in given.items() if (value is not None) == full)
+        if wrong:
+            raise ValueError(f"Array {self._name!r}: kimi_delta under full_rank_gate={full} takes "
+                             f"{'no' if full else 'a'} gate, g_b and norm_weight, and got {wrong} "
+                             f"{'set' if full else 'None'}")
+
+    def _kernel_params(self, weights: KimiDeltaWeights, state: torch.Tensor) -> Any:
+        from mstar.engine.resources.linear_attn.kda import KDAParams
+
+        heads, head_dim = state.shape[1], state.shape[-1]
+        return KDAParams(
+            conv_weight=weights.conv, A_log=weights.a_log, dt_bias=weights.dt_bias, lower_bound=self._op.lower_bound,
+            # the torch kernels scale by this too, from the query's width
+            num_heads=heads, head_dim=head_dim, scale=head_dim ** -0.5,
+            f_b=weights.f_b, g_b=weights.g_b, norm_weight=weights.norm_weight, norm_eps=weights.norm_eps,
+        )
+
+
 class SSD(LinearAttnBinding):
     """`Mamba2` on a Value: a `LinearAttnSpec` of the Mamba-2 variant over the Value's pool, which stores ``ssm`` as
     declared."""
@@ -1377,6 +1954,9 @@ class PagedArrayHandle(ArrayHandle):
     `Resolved` gives it."""
 
     _write_refused = "write on an append-only array"
+    # the one class of formats a state op's kernel addresses these pages in, and the pool layout it takes
+    page_format: ClassVar[type[PagedFormat]] = PagedNHD
+    page_layout: ClassVar[KVLayout] = KVLayout.NHD
 
     def __init__(
         self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
@@ -1585,16 +2165,19 @@ class PagedArrayHandle(ArrayHandle):
         return self._ops
 
     def takes_fused(self, op: "StateOp") -> bool:
-        """An op that adds to the array, on a pool in one of its formats, while no layer's read takes k and v at its
-        kernel, which would never see the pages the op writes. A step whose reads attend its own k and v also runs
-        the reference (``fused_ops``)."""
+        """An op that adds to the array, in a format of the handle's one class that takes the pool's pages, while no
+        layer's read takes k and v at its kernel, which would never see the pages the op writes. A step whose reads
+        attend its own k and v also runs the reference (``fused_ops``)."""
         cache = self._kv.kv_cache
-        dtype, device = cache.dtype, cache.device.type
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
-        return bool(op.adds) and cache.layout is KVLayout.NHD and not dense and any(
-            (fmt.dtypes is None or dtype in fmt.dtypes) and (fmt.devices is None or device in fmt.devices)
+        return bool(op.adds) and cache.layout is self.page_layout and not dense and any(
+            type(fmt) is self.page_format and fmt.matches(cache.dtype, cache.device.type) and self._takes_format(fmt)
             for fmt in op.formats
         )
+
+    def _takes_format(self, fmt: PagedFormat) -> bool:
+        """Whether the handle has what ``fmt`` asks for past its pages' dtype and device."""
+        return True
 
     @property
     def fused_ops(self) -> frozenset[str]:
@@ -1613,6 +2196,14 @@ class PagedArrayHandle(ArrayHandle):
         """Record ``layer``'s add, which a fused op makes, and give where it writes the step's entries."""
         self._record_add(layer, None)
         return PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
+
+    def _pages(self) -> torch.Tensor:
+        return self._kv.kv_cache.tensor
+
+    def _slots(self, layer: int) -> tuple:
+        target = PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
+        pages, slots = target.page_of_token[:target.count], target.slot_of_token[:target.count]
+        return self._pool_layer[layer], pages, slice(None), slots
 
 
 class PagedByWalkHandle(PagedArrayHandle):
@@ -1707,6 +2298,169 @@ class PagedCrossHandle(PagedArrayHandle):
         self._check_open("at_last_token")
         raise self._refusal(f"at_last_token lays x out by this array's segments, and its read's queries are laid out "
                             f"by {self.queries.array.name!r}; call it on that array")
+
+
+class LatentHandle(PagedArrayHandle):
+    """Adds and reads through the MLA pages of a latent array. An add joins ``ckv`` and ``kpe`` into one row and
+    writes it, and a read attends the pages with ``q`` and ``q_pe``, so the handle holds nothing between them."""
+
+    page_format = PagedLatent
+    page_layout = KVLayout.MLA
+
+    def __init__(
+        self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
+    ):
+        super().__init__(array, resources, bindings, resolved)
+        self._rank, self._rope_dim = self.storage._latent(array)
+        self._fields = {"ckv", "kpe"} if self._rope_dim else {"ckv"}
+
+    def _check_labels(self, labels: set[str], segments) -> None:
+        raise self._no_layout(f"a step touches labels {sorted(labels)}, and an MLA plan holds one label")
+
+    def _needs_step_kv(self, attn: Any) -> bool:
+        """Never: the absorbed read attends the pages alone."""
+        return False
+
+    def _takes_format(self, fmt: PagedLatent) -> bool:
+        # the fused prep turns interleaved pairs from the position resource's own table
+        positions = self.positions
+        return not fmt.rope_table or (
+            positions is not None and positions.cos_sin_table is not None and positions.interleave
+        )
+
+    def fused_target(self, layer: int) -> PagedLatentTarget:
+        self._record_add(layer, None)
+        pages, slots = self._kv.write_slots(label=self.label)
+        table = None if self.positions is None else self.positions.cos_sin_table
+        return PagedLatentTarget(self._views[layer], pages, slots, pages.shape[0], table)
+
+    def _slots(self, layer: int) -> tuple:
+        pages, slots = self._kv.write_slots(label=self.label)
+        return self._pool_layer[layer], pages, slots
+
+    @torch.compiler.disable
+    def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
+        layer = self._layer_id(layer)
+        if fields.keys() != self._fields:
+            raise self._refusal(f"an add of fields {sorted(fields)}, and the latent entry holds {sorted(self._fields)}")
+        self._record_add(layer, keep)
+        row = torch.cat([fields["ckv"], fields["kpe"]], -1) if self._rope_dim else fields["ckv"]
+        self._kv.write_kv(row, None, layer_idx=self._pool_layer[layer], label=self.label)
+
+    @torch.compiler.disable
+    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+        """Attend ``q``, (tokens, q_heads, rank), with ``q_pe``, (tokens, q_heads, rope_dim), which a latent with no
+        ``kpe`` takes none of. ``selected`` goes to the layer's read, whose mask says whether it takes one."""
+        layer = self._layer_id(layer)
+        if q is None:
+            raise self._no_layout("a read with no op")
+        unknown = sorted(mask_args.keys() - {"q_pe", "selected"})
+        if unknown:
+            raise self._no_layout(f"read arguments {unknown}, which neither LatentAttend nor a mask defines")
+        q_pe = mask_args.pop("q_pe", None)
+        if (q_pe is None) == bool(self._rope_dim):
+            raise self._refusal(f"a read with{'out' if q_pe is None else ''} q_pe, on a latent of rope_dim "
+                                f"{self._rope_dim}, which takes q_pe exactly when it holds kpe")
+        self._record_read(layer)
+        if q_pe is None:
+            q_pe = q.new_empty(*q.shape[:2], 0)
+        return self._attn[layer].run(q, label=self.label, kv_cache_layer=self._views[layer], q_pe=q_pe, **mask_args)
+
+
+class HoledHandle(LatentHandle):
+    """Adds and reads through the MLA pages of a holed array. An add copies ``ckv`` into staging rows whose rope slot
+    stays zero, a kept entry's mark, and a read passes a rope query of ones. A captured step and an eager step each
+    have their own buffers, so an eager step that outgrows the captured ones never moves what a graph recorded."""
+
+    def __init__(
+        self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
+    ):
+        super().__init__(array, resources, bindings, resolved)
+        # each keyed by whether the step is a capture
+        self._staging: dict[bool, torch.Tensor] = {}
+        self._ones: dict[bool, torch.Tensor] = {}
+        # captured buffers a later capture's warm-up outgrew: a graph recorded before it may still address them
+        self._outgrown: list[torch.Tensor] = []
+
+    def takes_fused(self, op: "StateOp") -> bool:
+        """Never: no format names the rope slot, which a kept entry keeps at zero."""
+        return False
+
+    def _rows(self, buffers: dict[bool, torch.Tensor], rows: int, make: Callable[[int], torch.Tensor]) -> torch.Tensor:
+        held = buffers.get(self._capturing)
+        if held is None or held.shape[0] < rows:
+            if self._capturing and torch.cuda.is_available() and torch.cuda.is_current_stream_capturing():
+                raise self._refusal(f"a recording of {rows} rows past the captured buffers' "
+                                    f"{0 if held is None else held.shape[0]}, and every kept graph records them at "
+                                    "one address")
+            if self._capturing and held is not None:
+                self._outgrown.append(held)
+            held = buffers[self._capturing] = make(rows)
+        return held[:rows]
+
+    @torch.compiler.disable
+    def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
+        layer = self._layer_id(layer)
+        if fields.keys() != {"ckv"}:
+            raise self._refusal(f"an add of fields {sorted(fields)}, and the latent entry holds ['ckv']")
+        self._record_add(layer, keep)
+        ckv = fields["ckv"]
+        staging = self._rows(self._staging, ckv.shape[0], lambda rows: ckv.new_zeros(rows, self._rank + HOLE_SLOT))
+        staging[:, :self._rank].copy_(ckv)
+        self._kv.write_kv(staging, None, layer_idx=self._pool_layer[layer], label=self.label)
+        if layer in self._kept:
+            self.verify.mark(layer)
+
+    @torch.compiler.disable
+    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+        """Attend ``q``, (tokens, q_heads, rank), with the rope query of ones."""
+        layer = self._layer_id(layer)
+        if q is None:
+            raise self._no_layout("a read with no op")
+        if mask_args:
+            raise self._no_layout(f"read arguments {sorted(mask_args)}, which a holed array's read takes none of")
+        self._record_read(layer)
+        ones = self._rows(self._ones, q.shape[0], lambda rows: q.new_ones(rows, q.shape[1], HOLE_SLOT))
+        return self._attn[layer].run(q, label=self.label, kv_cache_layer=self._views[layer], q_pe=ones)
+
+
+class DsaKeyHandle(ArrayHandle):
+    """Adds and reads DSA index keys through today's DSA resource, which keeps each request's keys in its own store
+    and picks each row's top positions over them."""
+
+    def __init__(
+        self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
+    ):
+        super().__init__(array, resources)
+        self._bindings = bindings
+        (bound,) = bindings
+        self._dsa = bound.binding.bind(array, resolved.resource_of[bound.key], resources)
+
+    def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
+        if not declared.keep or declared.forks:
+            raise self._refusal("a step sets keep=False or forks, and the key store appends every add to its request")
+        super()._check_storage(declared, segments, ctx)
+
+    @torch.compiler.disable
+    def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
+        layer = self._layer_id(layer)
+        if fields.keys() != {"k"}:
+            raise self._refusal(f"an add of fields {sorted(fields)}, and the key entry holds ['k']")
+        self._record_add(layer, keep)
+        self._dsa.store_keys(self._pool_layer[layer], fields["k"], label=self.label)
+
+    @torch.compiler.disable
+    def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
+        """Each row's `TopK` picks for ``q``, with the head ``weights``."""
+        layer = self._layer_id(layer)
+        if q is None or mask_args.keys() != {"weights"}:
+            raise self._refusal(f"a read with q {'None' if q is None else 'given'} and arguments {sorted(mask_args)}, "
+                                "and TopK takes q and weights")
+        self._record_read(layer)
+        return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label)
+
+    def _selects(self) -> bool:
+        return self._dsa.needs_selection(self.label)
 
 
 class RingHandle(ArrayHandle):
@@ -1879,13 +2633,15 @@ class ValueHandle(ArrayHandle):
             field: {layer: self._pool.block(field, i) for layer, i in self._pool_layer.items()}
             for field in array.entry.tensors
         }
-        self._runners = {
-            type(bound.declared): bound.binding.bind(array, resolved.resource_of[bound.key], resources)
-            for bound in bindings
-        }
+        # the updates' runs; the verify entry, under the array's own name, attaches the run of its verify steps
+        runs = {bound.key: bound.binding.bind(array, resolved.resource_of[bound.key], resources) for bound in bindings}
+        self._runners = {type(bound.declared): runs[bound.key] for bound in bindings if bound.key != array.name}
         self._layouts = _field_layouts(array, bindings)
         # `_step_written` holds the fields a kept step writes itself, and `_written` those each layer's write set.
         self._step_written = written_by_step(array)
+        for bound in bindings:
+            if bound.key == array.name:
+                bound.binding.attach(self, bound.key, runs[bound.key])
         self._written: dict[int, set[str]] = {}
         self._stepped = False
 
@@ -1923,6 +2679,7 @@ class ValueHandle(ArrayHandle):
         if q is not None or mask_args:
             given = sorted({*mask_args, *(("q",) if q is not None else ())})
             raise self._refusal(f"a Value's read takes no q and no keyword, and got {given}")
+        self.verify.check_read()
         self._record_read(layer)
         if layer in self._written or any(updated == layer for _, updated in self._updated):
             raise self._refusal(f"a read of layer {layer} after its write or update in this step")
@@ -1979,14 +2736,18 @@ class ValueHandle(ArrayHandle):
             stored = self._stored(field, layer, value, value.shape[1:], "write")
             self._pool.scatter_(field, stored, self._pool_layer[layer], label=self.label)
 
-    def _update(self, kind: type[Op], layer: int) -> tuple[Any, torch.Tensor]:
+    def _update(self, kind: type[Op], layer: int) -> tuple[Any, tuple[torch.Tensor, ...]]:
         runner = self._runners.get(kind)
         if runner is None:
             raise self._refusal(f"an update of type {kind.__name__}, which the array doesn't declare")
-        (field,) = kind.writes
-        view = self.block(field, layer)
-        self._record_update(field, layer)
-        return runner, view
+        self.verify.check_update()
+        views = tuple(self.block(field, layer) for field in kind.writes)
+        for field in kind.writes:
+            self._record_update(field, layer)
+        return runner, views
+
+    def _openable(self) -> int:
+        return self._pool.num_free_slots
 
 
 class SizedValueHandle(ArrayHandle):
@@ -2575,7 +3336,7 @@ class PagedStorage(Storage):
         return len(array.nodes) > 1
 
     def _pool(self, array: Array, walks: "Walks", kept_window: bool) -> KVSpec:
-        heads, head_dim, dtype = _kv_entry(array, "PagedKVConfig")
+        geometry = self._geometry(array)
         if not array.reads:
             raise _no_layout(array, "reads is empty, and PagedKVConfig needs num_qo_heads from an Attend read")
         joined = sorted(label for label in array.labels if "+" in label)
@@ -2588,10 +3349,19 @@ class PagedStorage(Storage):
         return KVSpec(
             resource_key=array.name, nodes=array.nodes,
             leader=_leader(array, walks) if self.takes_leader(array) else None, kept_window=kept_window,
-            config=PagedKVConfig(
-                num_layers=len(array.layers), num_qo_heads=q_heads.pop(),
-                num_kv_heads=heads, head_dim=head_dim, max_seq_len=array.max_len, dtype=dtype,
-            ),
+            config=self._pool_config(array, geometry, q_heads.pop()),
+        )
+
+    def _geometry(self, array: Array) -> tuple:
+        """What the pool takes from ``array``'s entry, refused where the entry holds anything else: its heads, head dim
+        and dtype."""
+        return _kv_entry(array, "PagedKVConfig")
+
+    def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
+        heads, head_dim, dtype = geometry
+        return PagedKVConfig(
+            num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
+            max_seq_len=array.max_len, dtype=dtype,
         )
 
     def _read_specs(
@@ -2764,6 +3534,84 @@ class PagedCrossStorage(PagedStorage):
         super().steps(handle, declared, step, segments, steps)
 
 
+class LatentStorage(PagedStorage):
+    """An append-only array of MLA latents, in a pool of KV pages in FlashInfer's MLA layout, one row per token."""
+
+    handle_class = LatentHandle
+
+    @staticmethod
+    def _latent(array: Array) -> tuple[int, int]:
+        """``array``'s ``(rank, rope_dim)``, which its pool and its handle take."""
+        ckv, kpe = array.entry.tensors["ckv"], array.entry.tensors.get("kpe")
+        rank = ckv.shape[0] if len(ckv.shape) == 1 else 0
+        rope_dim = kpe.shape[0] if kpe is not None and len(kpe.shape) == 1 else 0
+        if not rank or array.entry != LatentEntry(rank=rank, rope_dim=rope_dim, dtype=ckv.dtype):
+            raise _no_layout(array, "entry must be a LatentEntry, all the MLA layout holds")
+        return rank, rope_dim
+
+    def _geometry(self, array: Array) -> tuple:
+        return *self._latent(array), array.entry.tensors["ckv"].dtype
+
+    def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
+        rank, rope_dim, dtype = geometry
+        return PagedKVConfig(
+            num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_dim,
+            max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_dim,
+            dtype=dtype,
+        )
+
+
+class HoledStorage(LatentStorage):
+    """A latent array with no ``kpe`` that verifies. Each verify step keeps its whole block in the pages, and the
+    entries a row didn't keep stay as holes, marked in the rope slot such a latent leaves free, so a request holds up
+    to ``max_len * verify_span`` rows."""
+
+    handle_class = HoledHandle
+
+    def _pool_config(self, array: Array, geometry: tuple, q_heads: int | None) -> PagedKVConfig:
+        rank, _, dtype = geometry
+        return PagedKVConfig(
+            num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + HOLE_SLOT,
+            max_seq_len=array.max_len * array.verify_span, layout=KVLayout.MLA, kv_lora_rank=rank,
+            qk_rope_head_dim=HOLE_SLOT, dtype=dtype,
+        )
+
+
+class DsaKeyStorage(Storage):
+    """An append-only array of DSA index keys, which today's DSA resource keeps per request in its own store, outside
+    any pages, for the one latent array whose `Selected` read names it."""
+
+    handle_class = DsaKeyHandle
+
+    def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
+        resolved = Resolved({}, {}, {}, {})
+        for array in arrays:
+            resolved.bound[array.name] = _bindings(self, array)
+            if len(array.reads) > 1:
+                raise _no_layout(array, f"reads {sorted(array.reads)}, and a DSA resource runs one TopK read")
+            if array.entry.tensors.keys() != {"k"} or array.entry.host:
+                raise _no_layout(array, "an entry other than k alone, which is all a DSA key store holds")
+            if len(array.labels) > 1:
+                raise _no_layout(array, f"labels {sorted(array.labels)}, and a DSA plan holds one label")
+            latents = [
+                other.name for other in declared
+                if any(isinstance(read.mask, Selected) and read.mask.of == array.name for read in other.reads.values())
+            ]
+            if len(latents) != 1:
+                raise _no_layout(array, f"latent arrays {latents} pick through it, and a DSA resource serves one pool")
+            ((key, read),) = array.reads.items()
+            resolved.specs[array.name] = [DSASpec(
+                resource_key=array.name, nodes=array.nodes, config=DSAConfig(kv_cache=latents[0], topk=read.op.count),
+            )]
+            resolved.resource_of[key] = array.name
+        return resolved
+
+    def steps(
+        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
+    ) -> None:
+        steps[handle.name] = DSAStep()
+
+
 class RingStorage(Storage):
     """An append-only array whose reads are all frame windows, in a ring of frame slots per layer that keeps only what
     the layer's window reaches. Its reads share one flex attention resource, which stages every layer's mask from the
@@ -2871,7 +3719,7 @@ class ValueStorage(Storage):
     """A rewritable array of one entry, in a recurrent state pool."""
 
     handle_class = ValueHandle
-    kernel_settings = frozenset({"max_slots"})
+    kernel_settings = frozenset({"max_slots", "max_slots_of"})
 
     def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
         resolved = Resolved({}, {}, {}, {})
@@ -2893,11 +3741,14 @@ class ValueStorage(Storage):
                                         f"{[other.name for other in holders]}")
             kv_cache = holders[0].name
         layouts = _field_layouts(array, bound)
+        blocks = {field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()}
+        for each in bound:
+            blocks.update(each.binding.verify_blocks(array))
         pool = RecurrentStateSpec(
             resource_key=array.name, nodes=array.nodes,
             config=RecurrentStateConfig(
                 num_layers=len(array.layers),
-                blocks={field: layouts[field].block(tensor) for field, tensor in array.entry.tensors.items()},
+                blocks=blocks,
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
             ),
@@ -3042,6 +3893,9 @@ class BoundedStorage(Storage):
 PAGED = PagedStorage()
 PAGED_BY_WALK = PagedByWalkStorage()
 PAGED_CROSS = PagedCrossStorage()
+LATENT = LatentStorage()
+HOLED = HoledStorage()
+DSA_KEYS = DsaKeyStorage()
 RING = RingStorage()
 ROLLING = RollingStorage()
 VALUE = ValueStorage()
@@ -3072,6 +3926,10 @@ def storage_of(array: Array) -> Storage:
         return WITHIN_STEP
     if array.reads and all(isinstance(read.mask, FrameWindow) for read in array.reads.values()):
         return RING
+    if array.reads and all(isinstance(read.op, TopK) for read in array.reads.values()):
+        return DSA_KEYS
+    if array.reads and all(isinstance(read.op, LatentAttend) for read in array.reads.values()):
+        return HOLED if array.verify_span > 1 and "kpe" not in array.entry.tensors else LATENT
     if keeps_one_window(array):
         return ROLLING
     if any(read.queries is not None for read in array.reads.values()):
@@ -3088,14 +3946,21 @@ def _keeps_window(mask: Mask) -> bool:
 # storage and op type. A read's mask can still swap the binding, through `OpBinding.for_mask`, by its type
 # (`BlockCausal`) or a field (a kept window). The `SDPA` table below is the deployment's swap, and `EAGER_DENSE` the
 # model's, through its kernel settings.
-BINDINGS: dict[tuple[Storage, type[Op | Positions | None]], OpBinding] = {
+BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] = {
     (PAGED, Attend): PagedAttend(),
     (PAGED, type(None)): PagedNoOp(),
     (PAGED, Positions): PositionsBinding(),
+    (PAGED, Verify): Rewind(),
     (PAGED_BY_WALK, Attend): PagedAttend(),
     (PAGED_BY_WALK, Positions): PositionsBinding(),
     (PAGED_CROSS, Attend): PagedCrossAttend(),
     (PAGED_CROSS, Positions): PositionsBinding(),
+    (LATENT, LatentAttend): PagedLatentAttend(),
+    (LATENT, Positions): PositionsBinding(),
+    (LATENT, Verify): Rewind(),
+    (HOLED, LatentAttend): HoledLatentAttend(),
+    (HOLED, Verify): Holes(),
+    (DSA_KEYS, TopK): DsaTopK(),
     (RING, Attend): FlexAttend(),
     (RING, Positions): CounterPositions(),
     (ROLLING, Attend): RollingAttend(),
@@ -3106,6 +3971,8 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | None]], OpBinding] = {
     (VALUE, GatedDeltaNet): GDN(),
     (VALUE, Mamba2): SSD(),
     (VALUE, CausalConv): ConvOnLinearAttn(),
+    (VALUE, KimiDelta): KDA(),
+    (VALUE, Verify): UpdateSettle(),
 }
 # What `backend: sdpa` binds in place of the default, for each storage and op type SDPA can run.
 SDPA: dict[tuple[Storage, type[Op]], OpBinding] = {(WITHIN_STEP, Attend): SdpaAttend()}
@@ -3142,9 +4009,9 @@ def _default_binding(storage: Storage, read: Read) -> OpBinding | None:
 def _bindings(
     storage: Storage, array: Array, chosen: Mapping[str, OpBinding] = EMPTY,
 ) -> tuple[BoundOp, ...]:
-    """``array``'s reads, then its updates, then its positions, each with the binding that runs it on ``storage``:
-    ``chosen``'s for a read it names, and `BINDINGS`' for the rest. Each binding checks its op. Refuses a pair
-    `BINDINGS` has no entry for, and a second update of one type."""
+    """``array``'s reads, then its updates, then its positions and its verify steps, each with the binding that runs it
+    on ``storage``: ``chosen``'s for a read it names, and `BINDINGS`' for the rest. Each binding checks its op.
+    Refuses a pair `BINDINGS` has no entry for, and a second update of one type."""
     bound = []
     for key, read in array.reads.items():
         binding = _default_binding(storage, read)
@@ -3164,11 +4031,31 @@ def _bindings(
     if array.positions is not None:
         binding = BINDINGS.get((storage, Positions))
         if binding is None:
-            raise _no_layout(array, "positions, which only an append-only array that keeps entries holds")
+            raise _no_layout(array, f"positions, which today's resources don't keep on {type(storage).__name__}")
         bound.append(BoundOp(position_key(array), array.positions, binding))
+    if array.verify_span > 1:
+        binding = BINDINGS.get((storage, Verify))
+        if binding is None:
+            raise _no_layout(array, f"verify_span {array.verify_span}, which today's resources settle on no "
+                                    f"{type(storage).__name__}")
+        bound.append(BoundOp(array.name, Verify(array.verify_span), binding))
     for each in bound:
         each.binding.check(array, each.key, each.declared)
     return tuple(bound)
+
+
+def _settling_update(array: Array) -> BoundOp:
+    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding keeps
+    verify blocks."""
+    storage = storage_of(array)
+    settling = [
+        BoundOp(key, op, BINDINGS[(storage, type(op))]) for key, op in array.updates.items()
+        if BINDINGS[(storage, type(op))].verify_blocks(array)
+    ]
+    if len(settling) != 1:
+        raise _no_layout(array, f"a Value verifies through one update that keeps verify blocks, and the array has "
+                                f"{[each.key for each in settling]}")
+    return settling[0]
 
 
 def _no_binding(storage: Storage, array: Array, where: str, *, update: bool) -> ValueError:
@@ -3195,5 +4082,8 @@ def _op_specs(array: Array, bound: Sequence[BoundOp]) -> list[NodeResourceSpec]:
 def _field_layouts(array: Array, bound: Sequence[BoundOp]) -> dict[str, OpBinding]:
     """Each of ``array``'s fields with the binding that lays it out in the pool: the update's that writes it, or the
     base binding's layout as declared."""
-    written = {field: each.binding for each in bound for field in each.declared.writes}
+    written = {
+        field: each.binding.layout(field) for each in bound if isinstance(each.declared, Op)
+        for field in each.declared.writes
+    }
     return {field: written.get(field, OpBinding()) for field in array.entry.tensors}

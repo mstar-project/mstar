@@ -20,6 +20,8 @@ from mstar.engine.state.contract import (
     ArrayStep,
     CausalConv,
     GatedDeltaNet,
+    KimiDelta,
+    KimiDeltaWeights,
     Mamba2,
     Op,
     Reached,
@@ -39,6 +41,34 @@ def segments_of(declared: ArrayStep, step) -> Sequence[Segment]:
 def pool_layers(array: Array) -> dict[int, int]:
     """Each of ``array``'s layers to its index in the array's pool, which holds only those layers, in order."""
     return {layer: i for i, layer in enumerate(sorted(array.layers))}
+
+
+class VerifyRun:
+    """What runs an array's verify steps, which the handle opens and closes with each step. This base is the run of an
+    array whose storage binds no verify entry, and it refuses a verify step and `settle`."""
+
+    def __init__(self, handle: "ArrayHandle"):
+        self.handle = handle
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        """Refuse what ``declared`` asks of a verify step that this run can't settle, replays aside."""
+        if declared.verify:
+            raise self.handle._refusal("a verify step, and the array declares no verify span")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        raise self.handle._refusal("settle, and the array declares no verify span")
+
+    def check_read(self) -> None:
+        """Refuse a read of the whole entry, where part of it lives elsewhere between verify steps."""
+
+    def check_update(self) -> None:
+        """Refuse an update after this step's settle."""
+
+    def end(self, ctx) -> None:
+        """Refuse a verify step whose calls didn't settle it, in an eager step or at capture."""
+
+    def commit(self, ctx) -> None:
+        """Hand the resources what a committed verify step kept."""
 
 
 class ArrayHandle(StepHandle):
@@ -70,6 +100,8 @@ class ArrayHandle(StepHandle):
         self.label = "main"
 
         self._pool_layer = pool_layers(array)
+        # replaced by the run of the array's verify entry, where its storage binds one
+        self.verify = VerifyRun(self)
 
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
@@ -126,12 +158,16 @@ class ArrayHandle(StepHandle):
         # before the replay's return, since a captured step's writes reach this on a replay
         if declared.host:
             self._check_host_writes(declared, step.ctx)
+        self.verify.begin(declared, self._segments, step.ctx)
         if step.ctx.replays:
             return
         self._check_step(declared, self._segments, step.ctx)
 
     def check_step(self, step) -> None:
-        if step.ctx.replays or not self._keep:
+        if step.ctx.replays:
+            return
+        self.verify.end(step.ctx)
+        if not self._keep:
             return
         only_scratch = self._scratch - self._kept
         if only_scratch:
@@ -171,6 +207,7 @@ class ArrayHandle(StepHandle):
                 (segment.request_id, segment.label)
                 for segment in segments_of(step.state[self.name], step) if segment.span
             )
+        self.verify.commit(step.ctx)
 
     def end_step(self, step) -> None:
         self._open = False
@@ -327,6 +364,18 @@ class ArrayHandle(StepHandle):
         """Whether ``op``'s fused kernel writes this array itself, in place of its reference running the calls."""
         return False
 
+    def fused_target(self, layer: int) -> Any:
+        """Record ``layer``'s add, which a fused op makes, and give where its kernel writes the step's entries."""
+        raise self._unsupported("fused_target")
+
+    def _pages(self) -> torch.Tensor:
+        """The whole pool a fused op writes into, which the debug check and `conformance_problems` copy."""
+        raise self._unsupported("_pages")
+
+    def _slots(self, layer: int) -> tuple:
+        """An index of this step's slots on ``layer`` into any tensor shaped as `_pages`."""
+        raise self._unsupported("_slots")
+
     def _check_capture(self, walks: Collection[str]) -> None:
         """Raise if a capture replayed on ``walks`` would plan this array's reads differently on some of them."""
 
@@ -346,13 +395,19 @@ class ArrayHandle(StepHandle):
                                 f"{sorted(binding.read_back) or 'none'}")
         return getattr(self.reads[read], field)
 
-    def _update(self, kind: type[Op], layer: int) -> tuple[Any, torch.Tensor]:
-        """Record the update of type ``kind`` on ``layer``'s field that ``kind`` writes, and return the resource that
-        runs it and the field's view."""
+    def _update(self, kind: type[Op], layer: int) -> tuple[Any, tuple[torch.Tensor, ...]]:
+        """Record the update of type ``kind`` on each of ``layer``'s fields that ``kind`` writes, and return the
+        resource that runs it and the fields' views, in the order of ``kind.writes``."""
         raise self._unsupported(f"an update of type {kind.__name__}")
+
+    def _openable(self) -> int:
+        raise self._unsupported("openable")
 
     def _host(self, request: int, label: str, layer: int) -> Mapping[str, object]:
         raise self._unsupported("host")
+
+    def _selects(self) -> bool:
+        raise self._unsupported("selects")
 
 
 class SamplerHandle(StepHandle):
@@ -471,7 +526,7 @@ def causal_conv(
     bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """The declared `CausalConv` over ``x``, which reads and writes ``layer``'s ``conv`` field in place."""
-    run, conv = h._update(CausalConv, h._layer_id(layer))
+    run, (conv,) = h._update(CausalConv, h._layer_id(layer))
     return run.run_conv(x, conv_layer=conv, weight=weight, bias=bias, label=h.label)
 
 
@@ -481,8 +536,24 @@ def gated_delta_net(
     b: torch.Tensor, a_log: torch.Tensor, dt_bias: torch.Tensor,
 ) -> torch.Tensor:
     """The declared `GatedDeltaNet`, which reads and writes ``layer``'s ``state`` field in place."""
-    run, state = h._update(GatedDeltaNet, h._layer_id(layer))
+    run, (state,) = h._update(GatedDeltaNet, h._layer_id(layer))
     return run.run(q, k, v, a, b, state_layer=state, a_log=a_log, dt_bias=dt_bias, label=h.label)
+
+
+@torch.compiler.disable
+def kimi_delta(
+    h: ArrayHandle, layer: int | torch.Tensor, qkv: torch.Tensor, g: torch.Tensor, beta: torch.Tensor,
+    weights: KimiDeltaWeights, *, gate: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """The declared `KimiDelta`, which reads and writes ``layer``'s ``conv`` and ``state`` in place. ``qkv`` is (tokens,
+    3 * heads * head_dim) before the conv, ``g`` (tokens, head_dim) the forget gate's low-rank factor, ``beta`` (tokens,
+    heads) before its sigmoid, and ``gate`` (tokens, head_dim) the output gate's low-rank factor. The fused Triton
+    kernels read ``beta``, ``g`` and ``gate`` from the columns after ``qkv`` in one projection row, q | k | v | beta |
+    f_a | g_a, and refuse them as separate tensors. Returns (tokens, heads * head_dim) gated and normed, or (tokens,
+    heads, head_dim) under ``full_rank_gate``."""
+    layer = h._layer_id(layer)
+    run, (conv, state) = h._update(KimiDelta, layer)
+    return run.run(h._pool_layer[layer], qkv, g, beta, conv, state, weights, gate=gate, label=h.label)
 
 
 @torch.compiler.disable
@@ -492,7 +563,7 @@ def mamba2(
 ) -> torch.Tensor:
     """The declared `Mamba2`, which reads and writes ``layer``'s ``ssm`` field in place. ``x`` is (tokens, heads,
     head_dim), ``dt`` (tokens, heads) before its bias and softplus, and ``b`` and ``c`` (tokens, groups, state_size)."""
-    run, ssm = h._update(Mamba2, h._layer_id(layer))
+    run, (ssm,) = h._update(Mamba2, h._layer_id(layer))
     return run.run(x, dt, b, c, ssm_layer=ssm, a_log=a_log, d=d, dt_bias=dt_bias, label=h.label)
 
 
@@ -519,6 +590,12 @@ def host(h: ArrayHandle, request: int, label: str, layer: int | torch.Tensor) ->
     return h._host(request, label, h._layer_id(layer))
 
 
+def openable(h: ArrayHandle) -> int:
+    """How many more requests ``h``'s array can open a label for now, on the host. A Value holds one entry per request
+    and label. At bind, before any request holds a slot, it is the Value's capacity."""
+    return h._openable()
+
+
 def _positions(h: ArrayHandle, cause: str = "the array declares no positions") -> Any:
     if h.positions is None:
         raise h._refusal(cause)
@@ -537,10 +614,34 @@ def positions(h: ArrayHandle) -> torch.Tensor:
     return _positions(h).pos_ids(h.label)
 
 
-def rope(h: ArrayHandle, q: torch.Tensor, k: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
-    """``q`` and ``k`` rotated at this step's positions with the declared `Rope`."""
+def rope(
+    h: ArrayHandle, q: torch.Tensor, k: torch.Tensor | None, *, at: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """``q`` and ``k`` rotated with the declared `Rope`, at this step's positions, or at ``at``, (tokens,) on the
+    device, for a pass that sits elsewhere. ``k`` None rotates ``q`` alone."""
     h._check_open("rope")
-    return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=h.rope_dtype or q.dtype)
+    rope_dtype = h.rope_dtype or q.dtype
+    if at is None:
+        return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=rope_dtype)
+    return _positions(h).apply_qk(q, k, label=h.label, rope_dtype=rope_dtype, pos_ids=at)
+
+
+def selects(h: ArrayHandle) -> bool:
+    """Whether some row of this step reaches more entries than ``h``'s `TopK` read picks, on the host. When none does,
+    each row's pick is its `Causal` reach, and the read can be skipped."""
+    h._check_open("selects")
+    return h._selects()
+
+
+@torch.compiler.disable
+def settle(h: ArrayHandle, kept: torch.Tensor) -> None:
+    """End this verify step's block on ``h``'s array: row r keeps the first ``kept[r]`` entries its adds wrote this
+    step, and the rest are as if never added. ``kept`` is (rows,) int on the device, padding rows included.
+
+    On a Value, the entry is as if the step's updates had run over each row's first ``kept[r]`` tokens. It comes after
+    the step's last update, and no read follows it."""
+    h._check_open("settle")
+    h.verify.settle(kept)
 
 
 @torch.compiler.disable

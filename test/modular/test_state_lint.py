@@ -39,10 +39,13 @@ PORTED = (
     "mstar/model/components/fastconformer_stream.py",
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/ripple", "mstar/model/muse",
     "mstar/model/cosyvoice3", "mstar/model/cosmos3",
+    "mstar/model/glm52",
+    "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
+    "mstar/model/components/mla.py",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
-    "mstar/model/glm52", "mstar/model/glm5_next", "mstar/model/minicpm_o",
+    "mstar/model/minicpm_o",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -59,10 +62,10 @@ _CAPTURE = "a capture's buckets and compile mode, which the engine doesn't pick 
 ALLOWED = {
     ("mstar.engine.accelerator_graph_config", name): _CAPTURE
     for name in (
-        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DETERMINISTIC_COMPILE_MODE",
-        "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig", "PiecewiseBatchedConfig",
-        "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig", "decode_rows_then_prompt",
-        "check_inductor_options", "geometric_batch_sizes",
+        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DEFAULT_CAPTURE_BATCH_SIZES",
+        "DETERMINISTIC_COMPILE_MODE", "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig",
+        "PiecewiseBatchedConfig", "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig",
+        "decode_rows_then_prompt", "check_inductor_options", "distribute_tokens", "geometric_batch_sizes",
     )
 } | {
     ("mstar.engine.accelerator_graph_runner", "compile_kwargs"): _CAPTURE,
@@ -101,6 +104,13 @@ ALLOWED_IN: dict[tuple[str, str, str], str] = {
         ("mstar.engine.accelerator_graph_backend", "CapturedGraph"),
         ("mstar.engine.accelerator_graph_runner", "capture_into_graph"),
     )
+} | {
+    ("mstar/model/components/kda.py", "mstar.engine.resources.linear_attn.kda_torch", name):
+        "the layer's torch oracle (`prefill`, `decode_step`), which the KDA tests compare `kimi_delta` against"
+    for name in (
+        "causal_conv1d_prefill", "causal_conv1d_update", "chunk_kda", "forget_gate", "gated_rms_norm",
+        "recurrent_kda_step",
+    )
 }
 # Exceptions each scoped to one function and one attribute, by file, the function's qualified name in that file, and
 # the attribute: a graph break (`disable`) or a forbidden read the function may keep.
@@ -117,6 +127,17 @@ ALLOWED_IN_FUNCTION = {
         "the ViT's eager varlen attention, flash-attn or a masked SDPA, which keeps no state",
     ("mstar/model/bagel/submodules.py", "ViTEncoderSubmodule._replay_block_loop", "disable"):
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
+    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._broadcast", "disable"):
+        "the TP broadcast of the verdict, which dynamo can't trace in place; no state call sits behind it",
+    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._stage_verdict", "disable"):
+        "the model's own verdict mailbox, whose pinned table a captured replay keeps; no state call sits behind it",
+    ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._forward_decode", "disable"):
+        "the fused fp8 MoE decode's Triton launches with PDL, which keep no state",
+    ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._dispatch_prefill", "disable"):
+        "the fused fp8 MoE prefill's Triton launches, which keep no state",
+    ("mstar/model/glm52/components/attention.py", "Glm52MLAAttention._index_pass", "disable"):
+        "the key array's add and top-k read, with the branch on `selects` and the indexer's query between them, "
+        "which stay out of the compiled frame as DSA steps run eager",
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}

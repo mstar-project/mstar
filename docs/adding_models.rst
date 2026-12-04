@@ -765,13 +765,22 @@ share one namespace. Existing models define them as module-level constants in ``
 deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`).
 
 - ``Array(name, nodes=, layers=, entry=, max_len=, reads=, updates=, rewritable=, labels=,
-  positions=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
+  positions=, verify_span=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
   own layer ids. Layer sets of different arrays may overlap. ``labels`` names the streams a
   request may open, ``{"main"}`` by default.
+  ``verify_span``, 1 by default, is the most entries one verify step adds per row (see
+  ``ArrayStep``).
 - ``Entry({field: TensorType(shape, dtype=, shard=)})``: what one entry holds. Shapes are
   global, before sharding. ``dtype=None`` is the engine's compute dtype, and ``shard`` is
   the axis split across TP ranks, ``None`` when every GPU holds all of it.
   ``KVEntry(heads=, head_dim=)`` builds an entry of ``k`` and ``v`` sharded on their heads.
+  ``LatentEntry(rank=, rope_dim=)`` builds an MLA latent: ``ckv`` of ``rank`` and, with
+  ``rope_dim`` above 0, the decoupled RoPE key ``kpe``, neither sharded, since every query head
+  reads both.
+  A ``LatentEntry`` with ``rope_dim=0`` on an array whose ``verify_span`` is above 1, as GLM-5.3's
+  with MTP, keeps each verify block whole, so the next step's plan doesn't wait on this step's
+  counts: ``settle`` marks a row's rejected entries, which every later read skips. Its pool holds
+  ``max_len * verify_span`` entries a request, and it keeps no positions.
 - ``Read(mask=, op=, layers=, walks=)``: how a layer reads the array. Each row reads through
   the one read declared for its layer and walk, and loading refuses two reads over one
   layer and walk. ``Causal()`` sees every entry up to the query's own, ``Window(size)`` the
@@ -814,11 +823,26 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   step, on such a walk fails the request.
   ``Attend(q_heads=, scale=)`` is attention with the model's query heads, a multiple of
   the entry's heads, at softmax scale ``scale``, ``head_dim ** -0.5`` when None.
-- ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
-  as a recurrent state. ``updates`` names the kernels that read and write one of its fields
-  in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
-  ``GatedDeltaNet()`` a field ``state`` of shape ``(h_v, d_k, d_v)``, and ``Mamba2()`` a field
-  ``ssm`` of shape ``(heads, head_dim, state_size)``.
+  ``LatentAttend(q_heads=, scale=)`` is absorbed MLA over a ``LatentEntry``. The model folds
+  the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
+  value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
+  which the absorbed width doesn't give. ``TopK(count=, heads=)`` is DSA's indexer over an
+  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
+  each query's ``count`` best positions. ``Selected(of=)`` sees only the positions passed as
+  ``selected``, which the ``TopK`` read of array ``of`` picked, and with ``selected=None`` what
+  ``Causal()`` sees. The two arrays hold an entry at the same positions, so analysis refuses
+  them with different ``verify_span``.
+- ``Value(name, nodes=, layers=, entry=, updates=, verify_span=1)``: a rewritable array of one
+  entry, such as a recurrent state. ``updates`` names the kernels that read and write one of its
+  fields in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
+  ``GatedDeltaNet()`` a field ``state`` of shape ``(h_v, d_k, d_v)``, ``Mamba2()`` a field
+  ``ssm`` of shape ``(heads, head_dim, state_size)``, and ``KimiDelta(lower_bound=)`` both, ``conv`` of shape ``(3 * h * d, kernel - 1)`` and a float32
+  ``state`` of shape ``(h, d, d)``, as one update a layer runs through ``kimi_delta``. A
+  ``verify_span`` above 1 lets the ``Value`` take verify steps through the one update that keeps
+  verify blocks, ``KimiDelta``. The step's ``settle`` comes after that update, and the
+  ``Value`` can't be read whole, since part of its entry lives in those blocks between steps.
+  ``openable`` gives how many more requests can open a label on the ``Value``, which at bind is
+  its capacity.
 - ``max_len=0``: the array keeps nothing between steps, for attention within this step only.
   Its one read uses ``Block()``, which sees only the entries of the token's own segment. See
   `Cacheless attention (encoder towers)`_.
@@ -956,7 +980,10 @@ a refused admit draws the same noise.
 ``splits`` on a ``GatedDeltaNet``, and ``max_segments_per_request``, ``max_segments_per_step``,
 ``compile_op``, ``workspace_mb`` and ``backend`` on a ``Block`` read. Under an array's name it sets the default size of the array's pool, ``max_num_pages``
 on a paged array and ``max_slots`` on a ``Value`` with tensor fields or an unbounded array, which a deployment's
-``resources:`` block overrides. A cross read on an array that keeps entries takes
+``resources:`` block overrides. ``max_slots_of`` names the pool a ``Value``'s pool takes its size from, for state
+every request holds beside its state there: a paged array, whose pages give it a slot per label for each request
+they could hold, or another ``Value``, whose pool size it takes, so a deployment that sizes that pool sizes both.
+A cross read on an array that keeps entries takes
 ``decode_tensor_cores`` alone, and two reads that share a resource can't set one field to two
 values. It refuses anything else.
 
@@ -1130,18 +1157,21 @@ The spec types are:
        (replicas included) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
-     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step
-       declares ``DSAStep()``, and the resource takes each request's rows from the KV plan.
-       The model's indexer layers store their index keys (``store_keys``) and pick each
-       query's top ``topk`` positions by the indexer's score (``select``); a layer that
-       reuses an earlier layer's pick reads it with ``shared_selection``. ``attend`` runs
-       absorbed MLA over just the picked latents. The keys sit in per-request buffers
-       outside the paged pool and the selection runs per request on the host, so the
-       resource is eager only, a prompt must fit in ``topk`` and past ``topk`` a request
-       decodes one row per step. Once one row of a batch passes ``topk``, every row of it
-       attends its pick. GLM-5.2 declares it under ``dsa_long_context``. Planned: the keys
-       move onto the MLA cache's pages under its page table, so the allocator, eviction and
-       prefix caching cover them, and selection gets fixed-shape buffers so decode captures.
+     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step declares
+       ``DSAStep()``, and the resource takes each request's rows from the KV plan. The
+       model's indexer layers store their index keys (``store_keys``) and pick each query's
+       top ``topk`` positions by the indexer's score (``select``); a layer that reuses an
+       earlier layer's pick takes the last full pick, which the model carries. ``attend``
+       runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
+       outside the paged pool and the selection runs per request on the host, so the resource
+       can't capture: the runner drops each graph config whose step reaches it and logs the
+       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
+       row per step. Once one row of a batch passes ``topk``, every row of it attends its
+       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
+       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
+       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
+       table, so the allocator, eviction and prefix caching cover them, and selection gets
+       fixed-shape buffers so decode captures.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for
@@ -1259,21 +1289,20 @@ The spec types are:
      - Linear attention planned against a ``RecurrentStateSpec`` pool that holds its
        state: gated DeltaNet (``LinearAttnVariant.GDN``), Kimi delta attention (``KDA``:
        fused Triton kernels on CUDA, a torch reference elsewhere) or Mamba-2. A layer
-       calls gated DeltaNet through ``causal_conv`` and ``gated_delta_net``, Mamba-2
-       through ``causal_conv`` and ``mamba2``, and KDA through ``KDACallable``
-       (``mstar/engine/resources/convenience.py``), which hands the kernels the layer's
-       blocks of the pool, so the layer never names one. A KDA pool built with
+       calls gated DeltaNet through ``causal_conv`` and ``gated_delta_net``, Kimi delta
+       attention through ``kimi_delta`` on a ``Value`` with a ``KimiDelta``, and Mamba-2
+       through ``causal_conv`` and ``mamba2``. A KDA pool built with
        ``DeltaNetGeometry.to_blocks(speculative_tokens=k)`` also runs verify steps
-       (``LinearAttnStep(speculative=True)``), and ``KDACallable.set_prefix_len``
-       settles each one's accepted drafts. The layers are shared:
-       ``ParallelGatedDeltaNet`` and ``ParallelKimiDeltaAttention``
-       (``mstar/model/components/distributed/``, over ``KDAConfig``). A KDA layer tells
-       the resource its gates as it binds: with Kimi K3's full-rank output gate
-       (``full_rank_output_gate``) the resource runs the torch reference. Where the fused
+       (``LinearAttnStep(speculative=True)``), which a ``Value`` declares with
+       ``verify_span=k + 1``, and ``settle`` keeps each one's accepted drafts. The layers are
+       shared: ``ParallelGatedDeltaNet`` and ``ParallelKimiDeltaAttention``
+       (``mstar/model/components/distributed/``, over ``KDAConfig``). A ``KimiDelta``
+       declares its gates: with Kimi K3's full-rank output gate (``full_rank_gate``) the
+       resource runs the torch reference. Where the fused
        kernels run, activations other than bf16 or a forget-gate bound below -5 are a
        ValueError at load. The torch reference's prefill can't be captured
-       (``KDAManager.prefill_capturable`` is False), so the resource refuses a prefill
-       bucket on it and the model leaves those buckets out.
+       (``KDAManager.prefill_capturable`` is False), so ``KDAManager.can_capture``
+       refuses a prefill step on it and the runner drops that capture config, logging it.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
        slots, a pinned host tier, and the per-step addressing a LoRA kernel reads.
@@ -1376,8 +1405,10 @@ The rows below name specs where a declaration doesn't reach them yet.
        ``Bidirectional()`` read whose ``queries`` names the first; see `Cross-attention
        (encoder-decoder models)`_.
    * - An LLM with DeepSeek sparse attention (GLM-5.2)
-     - The specs above over an MLA cache (``KVLayout.MLA``, ``AttnBackend.FLASHINFER_MLA``),
-       plus a ``DSASpec`` over the same cache.
+     - An ``Array`` with a ``LatentEntry``, ``Positions`` and a ``LatentAttend`` read. Under
+       DSA its mask is ``Selected(of=...)``, naming a key ``Array`` of ``k`` with a ``TopK``
+       read. With MTP, ``verify_span`` is ``k + 1`` and a ``Value`` carries the next verify step's
+       input token and the draft's seed, so the decode loop carries only the count.
    * - A node that carries per-request state between steps of a loop (an RNN-T
        decoder, recurrent attention)
      - A ``Value`` with tensor fields, read and written whole, and for a linear-attention
@@ -2394,12 +2425,18 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   branches through one attention call. Every ``ResourceStep`` gets the mapping, so the KV
   plan and a sequence shard read the same grouping; positions take their packing from the
   KV plan, and ``PositionStep`` keys its ``pos_ids`` by the combined label.
-- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=)``.
+- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=, verify=)``.
   A step lists every array it touches, and a call on one it doesn't list raises. ``segments``
   gives one array its own spans, ``None`` being the step's. ``keep=False`` makes every add
   this step scratch. ``advance`` moves each row's position counter by something other than
   its span, for a prompt whose grid covers fewer positions than tokens, and ``position_ids``
   passes explicit ids.
+  ``verify=True`` makes each row's adds a verify block of 1 to ``verify_span`` entries, on one
+  label, kept, with no forks or placeholders. The forward calls ``settle(h, kept)`` once, and
+  row r keeps the first ``kept[r]`` entries of its block, the rest being as if never added. A
+  verify step that ends without a ``settle`` raises. The pool and the position counter apply
+  the counts at their next admit, or sooner where an offload, a drop or ``position()`` needs
+  them.
 - ``SampleStep(apply_penalty=, apply_filters=, prompt_tokens=, kept_rows=)``.
   ``prompt_tokens`` initializes the repetition-penalty mask with the prompt tokens. Only the
   prefill step passes them, because the sampler tracks every token it samples afterwards.
@@ -2558,6 +2595,9 @@ The rest are free functions in ``mstar.engine.state``:
    p    = position(self.kv, fwd_info.rid_handle, label)                    # a request's next position, on the host
    ids  = positions(self.kv)                  # this step's ids, on the device
    q, k = rope(self.kv, q, k)                 # rotate at this step's ids with the declared Rope
+   q, _ = rope(self.kv, q, None, at=ids)      # rotate q alone, at ids the model passes
+   needed = selects(self.index)               # whether some row reaches more than TopK picks
+   settle(self.kv, kept)                      # end a verify step: row r keeps kept[r] adds
    tokens = sample(self.sampler, logits)      # one token per row, each a fresh draw
    last = at_last_token(self.kv, hidden)      # each row's last token in this step
    ids  = last_sampled(self.sampler)          # each row's last sampled token, for a DeviceLoopback
@@ -2606,6 +2646,13 @@ attend its own ``k`` and ``v`` (a context-parallel pool's multi-token step) runs
 its reference on each listed format, what it returns included, and ``MSTAR_KV_DEBUG_ASSERTS=1``
 checks that an eager call writes nothing outside the step's slots.
 
+A latent array's state op takes ``PagedLatent`` and writes at a ``PagedLatentTarget``: the layer's
+pages of ``rank + rope_dim`` and, with ``rope_table=True``, the cos and sin rows of the step's
+positions. The handle takes that format only where the array's ``Rope`` declares a ``table_dtype``
+and interleaves, and the reference runs otherwise. GLM-5.2's ``mla_prep_attend``
+(``mstar/model/components/mla.py``) normalizes, rotates and writes its latents in one launch this
+way.
+
 Between steps, a model may keep a memo of a pure function of request inputs, whose loss costs time
 and changes no output, and scratch buffers that it makes at load and that no step reads before
 writing. Anything else it keeps between steps is declared state or an edge. This rests on the
@@ -2637,9 +2684,10 @@ Value (issue #1447).
 - ``per_request_states`` is a ``Mapping`` that is resolved on first read.
 - ``piecewise_runners`` holds the piecewise CUDA-graph runners, keyed by region name.
 
-The shared layers take their layer id in the constructor. ``ParallelGatedDeltaNet`` takes a
-handle, and ``Attention``, ``ParallelAttention`` and ``VisionAttention`` pick their path at
-bind from what they receive: a handle under their key, or the resources.
+The shared layers take their layer id in the constructor. ``ParallelGatedDeltaNet`` and
+``ParallelKimiDeltaAttention`` take a handle, and ``Attention``, ``ParallelAttention`` and
+``VisionAttention`` pick their path at bind from what they receive: a handle under their key,
+or the resources.
 
 A model that hasn't moved reads ``engine_inputs.resources`` in the forward, keyed by
 ``resource_key``. In a layer, resources are resolved once at load time. The engine calls
@@ -3298,8 +3346,10 @@ that a misspelled setting is never silently ignored:
        draw takes each row's argmax in a step whose rows all sample greedily, in a twin of
        each batched capture)
    * - ``RecurrentStateSpec``
-     - ``max_slots``, ``state_dtype`` (on a ``Value`` with a ``GatedDeltaNet`` or ``Mamba2``: DeltaNet's
-       ``state`` or Mamba2's ``ssm``),
+     - ``max_slots``, ``max_slots_of`` (a paged KV pool, whose ``max_num_pages`` size this
+       one, or another recurrent pool, whose ``max_slots`` it takes, unless its block sets
+       ``max_slots``), ``state_dtype`` (on a ``Value`` with a ``GatedDeltaNet`` or ``Mamba2``:
+       DeltaNet's ``state`` or Mamba2's ``ssm``),
        ``prefix_slots`` (see **Cross-request prefix reuse**).
        ``max_slots`` counts the sink unless ``disable_sink_slot``; a value that leaves no
        slot for a request is refused at startup.
@@ -3650,8 +3700,8 @@ refused at load: a replay's padding rows would sit between its real ones.
 A step of one token a row attends the pages after its KV write (in TP mode on tensor cores
 whatever ``decode_tensor_cores`` says). Any other step attends its stored context on the pages
 and its own tokens from the ``k`` and ``v`` the layer passes ``run``, so a layer that calls
-``attn.run`` itself passes them (``AttentionCallable`` and ``MLAAttention`` without
-``mla_absorb`` do). A fused K/V write that leaves ``k`` unrotated asks ``reads_step_kv()`` first
+``attn.run`` itself passes them (``AttentionCallable`` does).
+A fused K/V write that leaves ``k`` unrotated asks ``reads_step_kv()`` first
 and rotates it when the step attends it (``AttentionCallable.norm_rope_attend``); a state op's fused
 kernel doesn't run on such a step, so its reference's ``add`` hands the handle ``k`` and ``v``.
 In SP mode, rank ``r`` attends only the step's
