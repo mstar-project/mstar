@@ -81,6 +81,13 @@ command_a_plus = [
     "safetensors",
     "transformers>=5.17",
 ]
+qwen3 = [
+    "flashinfer-python==0.7.2",
+    "huggingface-hub>=1.5",
+    "ninja",
+    "safetensors",
+    "transformers>=5.17",
+]
 
 dev = [
     "ruff<=0.16",

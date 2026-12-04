@@ -648,6 +648,8 @@ cap), fewer where its prompt leaves less room, and a prompt past the context is 
 Rope scaling, sliding windows and attention biases are refused at startup rather than
 ignored.
 
+Install with ``pip install -e '.[qwen3]'`` and serve with ``mstar serve qwen3_8b --gpus 0``.
+
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------
 
