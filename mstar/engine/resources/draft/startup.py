@@ -104,9 +104,9 @@ def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
     ones the pool's attention plans, its RoPE base is the node's positions',
     and the width it reads and its vocabulary are the target's. A mismatched
     drafter would load and draft garbage: correct output, no speedup. Its
-    dtype is not checked: the drafter is built in the node's `NodePrecision`,
-    whatever its checkpoint names, and a load that would widen a tensor is
-    refused there."""
+    dtype is not checked: the drafter is materialized under its node's
+    precision policy whatever its checkpoint names, so a policy wider than
+    the checkpoint (fp32 params over a bf16 drafter) is an exact widening."""
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
     from mstar.engine.resources.position.config import PositionSpec
     from mstar.engine.resources.taps.config import TapSpec

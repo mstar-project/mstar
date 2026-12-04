@@ -67,7 +67,7 @@ class VerifyLedger:
 
     `pending` and `unrecorded` read without it: the resident planner calls
     them per row per step (`ResidentPlanner.pending`, `.unrecorded`), where a
-    lock would cost per row. `returning` does too, for a single check. Each is
+    lock would cost per row. Each is
     one membership test of a dict or set keyed by an int handle, which runs
     atomically under the GIL, and the writers change those containers only
     by inserting, overwriting or deleting one key at a time under the lock, so
@@ -105,7 +105,8 @@ class VerifyLedger:
 
     def returning(self, rid: int) -> bool:
         """``rid`` was offloaded since its last admit, so everything it holds
-        is due at its next (`mark_offloaded`)."""
+        is due at its next (`mark_offloaded`). For tests: production reads it
+        with `pending`, under the lock (`pending_not_returning`)."""
         return rid in self._returning
 
     def unrecorded(self, rid: int) -> bool:

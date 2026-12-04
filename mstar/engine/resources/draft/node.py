@@ -95,9 +95,10 @@ class TokenCut:
 class NodeDraft:
     """One verifying node on this engine: its mode, its ledger, and the calls
     the engine and worker make for it at admit, commit and postprocess; the
-    ledger is reached directly (``.ledger``). Built by `set_up_draft`. The token cut keeps each request's
-    emitted count, handle-keyed and purged on removal, since a verify step's
-    budget is in tokens and the decode loop counts iterations."""
+    ledger is reached directly (``.ledger``). Built by `set_up_draft`. The
+    token cut keeps each request's emitted count, handle-keyed and purged on
+    removal, since a verify step's budget is in tokens and the decode loop
+    counts iterations."""
 
     def __init__(
         self, decl: VerifyNode, mode: DraftMode, reason: str, sampler_key: str,
