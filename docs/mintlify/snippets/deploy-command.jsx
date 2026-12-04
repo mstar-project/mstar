@@ -2,12 +2,14 @@
 //
 //   <DeployCommand extra="bagel" request="describe-image" checkpoints={[...]} />
 //
-// Each checkpoint is {key, label, anchor, weights, license, configs, extras?, request?,
-// note?}: extras and request override the page's for one checkpoint, and note is a
-// line to read before serving it. configs[0] is the one `mstar serve <key>` loads. Each config is {file, gpus, name, layout?,
-// use?, tested?}: name labels its button, layout says where the parts run, use says
-// when to pick it, and tested names the hardware and month it last ran on. Write the list as JSON, because
-// test/ci/test_model_recipes.py reads it to check the keys, configs and GPU counts.
+// Each checkpoint is {key, label, anchor, weights, configs, extras?, request?, note?}.
+// weights is its Hugging Face URL. extras and request override the page's for one
+// checkpoint, and note is a line to read before serving it. configs[0] is the one
+// `mstar serve <key>` loads. Each config is {file, gpus, name, layout?, use?, tested?}:
+// name labels its button, layout says where the parts run, use says when to pick it,
+// and tested names the hardware and month it last ran on. Write the list as JSON,
+// because test/ci/test_model_recipes.py reads it to check the keys, configs and GPU
+// counts.
 // A page lists an <a id> for each anchor so links to a checkpoint resolve, and this
 // component selects the checkpoint the URL names. Styles are in style.css.
 
@@ -104,9 +106,7 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
       </div>
       <p className="mstar-deploy-meta">
         <code>{config.file}</code>
-        <span>
-          <a href={checkpoint.weights}>Weights</a> under {checkpoint.license}
-        </span>
+        <a href={checkpoint.weights}>{checkpoint.weights.replace("https://huggingface.co/", "")}</a>
         {config.tested && <span>Ran on {config.tested}</span>}
         <a href={"#" + (checkpoint.request || request)}>Send a request</a>
       </p>

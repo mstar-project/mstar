@@ -21,7 +21,7 @@ The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config
 <a id="configs"></a>
 
 <DeployCommand extra="qwen3_omni" request="spoken-reply" checkpoints={[
-  {"key": "qwen3_omni", "label": "Qwen3-Omni-30B-A3B-Instruct", "anchor": "run-qwen3-omni", "weights": "https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct", "license": "Apache-2.0",
+  {"key": "qwen3_omni", "label": "Qwen3-Omni-30B-A3B-Instruct", "anchor": "run-qwen3-omni", "weights": "https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct",
    "configs": [
      {"file": "qwen3omni_2gpu.yaml", "gpus": 2, "name": "Default", "layout": "Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0", "use": "1,024 Thinker KV pages (128k tokens) plus 1,024 host pages.", "tested": "2× H200, Nov 2026"},
      {"file": "qwen3omni_colocated.yaml", "gpus": 1, "name": "One GPU", "layout": "Every stage on one GPU", "use": "One 80 GB GPU. Its 176-page Thinker pool holds about 22k tokens of prompt and output, shared by all requests."},

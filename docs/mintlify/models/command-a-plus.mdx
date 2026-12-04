@@ -11,9 +11,7 @@ Point `CUDA_HOME` at a toolkit matching PyTorch. Download the checkpoint before 
 
 ### `command_a_plus` {#run-command-a-plus}
 
-**Text, image → text** · four GPUs with the default `command_a_plus_tp4.yaml` · [weights](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) under Apache-2.0 · Experimental
-
-Greedy decoding has been run on four GB200s at TP4 ([#379](https://github.com/mstar-project/mstar/pull/379)).
+The default `command_a_plus_tp4.yaml` splits the model over four GPUs. Support is experimental: greedy decoding has been run on four GB200s at TP4 ([#379](https://github.com/mstar-project/mstar/pull/379)).
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[command_a_plus]"
