@@ -123,7 +123,7 @@ Open a group to see each family's labels, its type and what it counts.
 <a id="requests"></a>
 <Accordion title="Requests">
 `mstar_requests_total{model_name, output_modalities, outcome}` <br />
-Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort.
+Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` under `mstar-server`, the default frontend, because the frontend cancels it. `timeout` counts the requests the API server times out itself: a live call that gets no input for `--timeout` seconds, and any request under `--python-frontend`.
 
 `mstar_requests_in_flight{model_name}` <br />
 Gauge. Requests submitted and still held by the API server at scrape time.
