@@ -152,6 +152,26 @@ with open("features.f32", "wb") as file:
 '
 ```
 
+### Score candidate actions {#score-actions}
+
+Model predictive control (MPC) plans a robot's next move by predicting where each of several candidate action sequences leads, then picking the one that ends closest to a goal. With `mpc: true`, V-JEPA 2-AC predicts the features for K candidates in one pass and scores each against the goal's features. Send the context clip as in the example above, with these `model_kwargs`:
+
+| Field | Shape | Contents |
+|---|---|---|
+| `mpc` | | `true` |
+| `actions`, `states` | `[K, T, 7]` | K candidate trajectories. T is half the frames the encoder reads, and it reads at most 64. An eight-frame clip gives 4. |
+| `goal_hidden` | `[N, 1408]` or `[1, N, 1408]` | The goal's features. N is the context clip's token count, 256 per pair of frames, so 1024 for eight frames. |
+
+Get `goal_hidden` from an encoder-only call (`skip_predictor: true`) on a clip of the goal with as many frames as the context clip. The AC model asks for `actions` and `states` on that call too, and doesn't use them. The goal travels as JSON in `model_kwargs`, so keep clips short: a 64-frame goal is about 11.5 million numbers. For a smoke test, `goal_hidden_fill` takes one number and fills a goal the size of a 64-frame clip with it.
+
+Ask for `output_modalities` `scalar,tensor,video`. Each output comes back as raw bytes:
+
+| Output | Modality | Contents |
+|---|---|---|
+| `best_index` | `scalar` | The candidate with the lowest cost, one int64. |
+| `costs` | `tensor` | One float32 per candidate: the mean absolute difference between its predicted features and the goal's. |
+| `predicted_hidden` | `video` | Every candidate's predicted features, `[K, N, 1408]` float32. |
+
 ## Limits {#limits}
 
 - V-JEPA 2 returns embeddings for sampled video frames, not a playable video. So does V-JEPA 2-AC, which also needs action and state trajectories at least as long as its rollout horizon.
