@@ -21,9 +21,16 @@ from test_nemotron_duplex_submodules import _make_nano
 from test_nemotron_duplex_talker_batch import TINY
 from test_nemotron_duplex_talker_pool import fwd as _fwd
 from test_nemotron_duplex_talker_pool import make_sub as _make_talker_sub
-from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _bind, _published, _stored, _StubResource
+from test_state_ports import (
+    _assert_equal_per_key,
+    _assert_steps_equal,
+    _bind,
+    _compute_dtype,
+    _published,
+    _stored,
+    _StubResource,
+)
 
-from mstar.engine.node_dtype import resolve_model_dtype
 from mstar.engine.resources import (
     AttentionConfig,
     AttentionSpec,
@@ -54,7 +61,7 @@ from mstar.engine.resources.step import StepContext
 from mstar.engine.state import ArrayStep
 from mstar.engine.state.adapters import kv_layouts, node_handles, state_steps
 from mstar.engine.state.analysis import declaration_digests, state_declaration_problems
-from mstar.model.base import LabelLayout, Span, parse_autocast_dtype, serving_resources
+from mstar.model.base import LabelLayout, Span, serving_resources
 from mstar.model.components.fastconformer import (
     ConvModule,
     FastConformerConfig,
@@ -171,7 +178,7 @@ def test_duplex_specs_equal_main_s(deployment):
     apply_yaml_overrides(expected, deployment)
     main_pos = next(spec for spec in expected if spec.resource_key == TALKER_POS)
     by_key[TALKER_POS] = replace(pos, config=replace(pos.config, rotary_dim=main_pos.config.rotary_dim))
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, expected)
     # main left the codec's and the encoder's conv in the compute dtype too (dtype None), so both sides are stored
     _assert_equal_per_key(list(by_key.values()), [_stored(spec, kv_dtype) for spec in expected], kv_dtype)
 
@@ -381,7 +388,9 @@ def test_mamba2_and_causal_conv_on_the_device_equal_the_mixer_s_own_math():
     resources = {}
     for key in (MAMBA_STATE, MAMBA):
         resources[key] = build_resource(specs[key], EngineResourceInfo(
-            device=device, kv_dtype=torch.float32, dependencies={dep: specs[dep] for dep in specs[key].depends_on()}))
+            device=device, compute_dtype=torch.float32,
+            dependencies={dep: specs[dep] for dep in specs[key].depends_on()},
+        ))
     handle = build_handle(value, resources, _resolve([value], StateSetup()))
     layer.bind_state({MAMBA_STATE: handle})
     runner = StepRunner(resources)

@@ -6,6 +6,7 @@ from jinja2 import TemplateError
 from transformers import AutoTokenizer
 
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
     Attend,
@@ -49,6 +50,7 @@ from mstar.model.qwen3_5.config import (
     CONV,
     GDN_STATE,
     KV_CACHE,
+    LINEAR_ATTENTION,
     LINEAR_ATTN,
     LLM_SHARD,
     SAMPLER,
@@ -412,16 +414,25 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast: the norms compute in fp32 themselves and
+        every kernel takes its dtype explicitly. FlashInfer's GDN kernels assert
+        on the three gated-delta-net params, so they stay fp32."""
+        fp32 = ()
+        if node_name == "LLM" and LINEAR_ATTENTION in self.config.layer_types:
+            fp32 = ("*.self_attn.A_log", "*.self_attn.dt_bias", "*.self_attn.norm.weight")
+        return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=False)
+
     @staticmethod
-    def _build(make, dtype: torch.dtype, device: str) -> torch.nn.Module:
+    def _build(make, precision: NodePrecision, device: str, at: str) -> torch.nn.Module:
         """`MultimodalDecoderModel._build`, constructed on ``device`` rather than on the host
         and copied over. The ``.to`` still runs, for the modules whose ``_apply`` keeps their
         fp32 parameters fp32."""
         with torch.device(device):
-            return DeclaredDecoderModel._build(make, dtype, device)
+            return DeclaredDecoderModel._build(make, precision, device, at)
 
     def _create_submodule(
-        self, node_name: str, device: str, dtype: torch.dtype, tp_group,
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
         from mstar.model.qwen3_5.submodules import (
             LLMSubmodule,
@@ -445,9 +456,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                     "deployment asked for a vision_encoder node. Drop it from "
                     "`node_groups`."
                 )
-            tower = self._build(
-                lambda: Qwen3_5VisionModel(self.vision_config), dtype, device,
-            )
+            tower = self._build(lambda: Qwen3_5VisionModel(self.vision_config), precision, device, "model")
             load_qwen3_5_vision_weights(tower, weights_dir, device=device)
             tower.requires_grad_(False).eval()
             logger.info("Loaded Qwen3.5 vision tower onto %s", device)
@@ -458,7 +467,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights
 
         model = self._build(
-            lambda: Qwen3_5ForCausalLM(self.config, tp_group, self._moe_parallel), dtype, device,
+            lambda: Qwen3_5ForCausalLM(self.config, tp_group, self._moe_parallel), precision, device, "model",
         )
         load_qwen3_5_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
@@ -486,7 +495,7 @@ class Qwen3_5MoeModel(Qwen3_5DenseModel):
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, moe_parallel: MoeParallelConfig | None = None,
+        precision: NodePrecision = NodePrecision(None), moe_parallel: MoeParallelConfig | None = None,
     ) -> NodeSubmodule | None:
         if moe_parallel is not None and (moe_parallel.mask_padding or moe_parallel.log_expert_load_every):
             # neither reaches this stack's layers: the forward has no valid-token count to
@@ -494,4 +503,4 @@ class Qwen3_5MoeModel(Qwen3_5DenseModel):
             raise ValueError("Qwen3.5 MoE's ep_config takes `parallel` only, not mask_padding or log_expert_load_every")
         if node_name == "LLM":
             self._moe_parallel = moe_parallel
-        return super().get_submodule(node_name, device, tp_group, autocast_dtype)
+        return super().get_submodule(node_name, device, tp_group, precision)
