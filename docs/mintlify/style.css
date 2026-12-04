@@ -199,3 +199,133 @@
     transform: none;
   }
 }
+
+/* Figures (snippets/fig-*.jsx). Each part of a model has its own hue, drawn as a thin
+   outline over a faint tint of that hue. Connectors are thin blue lines. The tokens
+   switch with the site's dark mode, so one component serves both themes. */
+
+.mfig-wrap {
+  margin: 28px 0;
+}
+
+.mfig {
+  --fig-bg: #ffffff;
+  --fig-ink: #1d2433;
+  --fig-muted: #6b7280;
+  --fig-rule: #e6e8eb;
+  --fig-wire: #3b78bd;
+  --fig-grid: #eef0f2;
+  --fig-enc: #3d8a39;
+  --fig-enc-tint: rgba(61, 138, 57, 0.07);
+  --fig-llm: #23808a;
+  --fig-llm-tint: rgba(35, 128, 138, 0.08);
+  --fig-dec: #b25a41;
+  --fig-dec-tint: rgba(178, 90, 65, 0.07);
+  --fig-ctl: #8b95a3;
+  --fig-ctl-tint: rgba(139, 149, 163, 0.08);
+  --fig-s2: #8f98a3;
+  --fig-s3: #c3c9d0;
+  position: relative;
+  overflow-x: auto;
+  padding: 28px 28px 24px;
+  border: 1px solid var(--fig-rule);
+  border-radius: 12px;
+  background: var(--fig-bg);
+  color: var(--fig-ink);
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.dark .mfig {
+  --fig-bg: #0b0c0c;
+  --fig-ink: #e6e8eb;
+  --fig-muted: #959ca5;
+  --fig-rule: #24272b;
+  --fig-wire: #82bbe8;
+  --fig-grid: #1b1e21;
+  --fig-enc: #63ae4c;
+  --fig-enc-tint: rgba(99, 174, 76, 0.1);
+  --fig-llm: #3fa1a1;
+  --fig-llm-tint: rgba(63, 161, 161, 0.1);
+  --fig-dec: #c4664b;
+  --fig-dec-tint: rgba(196, 102, 75, 0.1);
+  --fig-ctl: #646b75;
+  --fig-ctl-tint: rgba(120, 128, 140, 0.09);
+  --fig-s2: #7d848d;
+  --fig-s3: #4a5058;
+}
+
+.mfig-caption {
+  margin-top: 10px;
+  color: rgb(100, 116, 139);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+.mfig-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.mfig-node {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  border: 1px solid var(--c, var(--fig-ctl));
+  border-radius: 6px;
+  background: var(--t, var(--fig-ctl-tint));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: opacity 0.2s ease;
+}
+
+.mfig-node[data-role="enc"] { --c: var(--fig-enc); --t: var(--fig-enc-tint); }
+.mfig-node[data-role="llm"] { --c: var(--fig-llm); --t: var(--fig-llm-tint); }
+.mfig-node[data-role="dec"] { --c: var(--fig-dec); --t: var(--fig-dec-tint); }
+.mfig-node[data-role="ctl"] { --c: var(--fig-ctl); --t: var(--fig-ctl-tint); }
+
+.mfig-muted {
+  color: var(--fig-muted);
+}
+
+.mfig-wire {
+  color: var(--fig-wire);
+}
+
+.mfig-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 22px;
+}
+
+.mfig-button {
+  padding: 4px 11px;
+  border: 1px solid var(--fig-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fig-muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.mfig-button:hover {
+  color: var(--fig-ink);
+}
+
+.mfig-button[aria-pressed="true"] {
+  border-color: var(--fig-wire);
+  color: var(--fig-ink);
+}
+
+.mfig-button:focus-visible {
+  outline: 2px solid var(--fig-wire);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mfig-node, .mfig-button { transition: none; }
+}

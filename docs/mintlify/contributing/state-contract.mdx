@@ -3,6 +3,10 @@ title: "Declare and use state"
 description: "What a model declares about the state it keeps, what the engine does with it, and where the model writes it."
 ---
 
+import { ArrayFigure } from "/snippets/fig-array.jsx";
+import { MasksFigure } from "/snippets/fig-masks.jsx";
+import { TouchpointsFigure } from "/snippets/fig-touchpoints.jsx";
+
 State is what a model keeps from one forward pass to the next, such as its KV cache, a recurrent state or a sampler's random stream. A model running alone keeps it in a Python variable. Once M\* serves the model, every request's state sits in GPU memory that all requests share, and the engine places it, finds it on each step and frees it when the request ends.
 
 The engine does more with that state than keep it. Prefix reuse has to know when two requests' entries are identical, and admission has to know how much a request will write before it starts. Offload, forks for guidance and tensor parallelism each need a fact like these, and only the model's math can supply it.
@@ -24,9 +28,7 @@ From these the engine decides the storage, its layout and precision, the page si
 
 All state is an array. For each request, each label and each layer, an array holds entries at log positions 0 to n − 1, where n is at most `max_len`.
 
-<Frame caption="One request’s array on one label. Each layer has its own strip of entries, and all layers have the same length at the end of every step.">
-  <img src="/images/state-contract/array.svg" alt="Three rows of cells, one per layer, at log positions 0 to n − 1, followed by dashed empty cells up to max_len. One cell is highlighted as one entry: one token's keys and values at one layer." />
-</Frame>
+<ArrayFigure caption="One request’s array on one label. Each step adds one entry to every layer, so all layers have the same length at the end of every step." />
 
 - An **entry** is what one position holds. For attention it is one token’s keys and values, declared as `KVEntry(heads=..., head_dim=...)`.
 - An entry’s **log position** is its index in the order the entries were added. It is not the RoPE position, and it is not where the entry sits in memory.
@@ -47,9 +49,7 @@ With `max_len=None` the log has no bound, and the engine keeps only what the rea
 
 A model never reads an array’s memory directly. It declares reads, and each layer reads through one of them. A read is a view of the entries a row has kept, and it changes nothing. Its mask says which entries a query at log position q can see. Its op is the kernel that runs over them, such as `Attend(q_heads=...)` for attention.
 
-<Frame caption="What a query at log position 6 sees under each mask. Block() reads an array with max_len=0, which holds only this step’s adds.">
-  <img src="/images/state-contract/masks.svg" alt="Eight entries, 0 to 4 kept by earlier steps and 5 to 7 added this step, with the query at 6. Causal sees 0 to 6. Window(3) sees 4 to 6. Bidirectional sees 0 to 7. Block sees 5 to 7 and nothing kept." />
-</Frame>
+<MasksFigure caption="What a query in this step sees under each mask. Block() reads an array with max_len=0, which holds only this step’s adds." />
 
 The mask is where the engine learns what the model never says. Under a `Window`, entries more than `size` behind the query are out of reach, so the engine can free them. `Causal` and `Window` look only backward, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. Each layer reads through one read on each walk, and a layer that two reads claim on the same walk is refused at load.
 
@@ -78,9 +78,7 @@ Add `Rope(...)` when the layers rotate queries and keys, and the layer then call
 
 A model writes the contract in four places. This section follows Orpheus’s LLM through each one. It appends keys and values, applies causal attention and samples the next token, while its SNAC decoder keeps no state.
 
-<Frame caption="The four places you write the contract, in the order they run, and what the engine does with each.">
-  <img src="/images/state-contract/touchpoints.svg" alt="Four columns. Load, once per process: declare_state, after which the engine checks the declarations, builds the resources and binds a handle into each layer. Intake, once per request: state_layout, which the engine turns into pages. Step, once per batch: declare_step, after which the engine admits, plans, runs the forward and commits. Forward, in each layer: add and read, which run the declared kernel on each row's entries." />
-</Frame>
+<TouchpointsFigure caption="The four places you write the contract, in the order they run, and what the engine does with each." />
 
 ### Load: declare_state {#load}
 
