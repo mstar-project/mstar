@@ -68,10 +68,6 @@ ALLOWED = {
     ("mstar.engine.resources.lora.checkpoint", "LoraFile"): "a model's static LoRA merge at load, which holds no state",
     ("mstar.engine.resources.kv.config", "DEFAULT_PAGE_SIZE"):
         "the page size a model's default pool sizes count in, until the pool sizes itself",
-    ("mstar.engine.resources", "SeqShardSpec"): (
-        "MiniMax-H3's video decoder's sequence shard, written by hand: a contract SeqShard brackets a label an array "
-        "opens, and the decoder has no arrays"
-    ),
 } | {
     ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
     "in; it holds no state"
@@ -85,8 +81,6 @@ _LORA = (
 # package and nothing else from it, by any form of import: the rest of the package is the bridge's.
 LORA_PACKAGE = "mstar.model.components.lora"
 OUTSIDE = {("mstar.model.components.lora.modules", name): _LORA for name in ("AdapterRoot", "LoraRoot", "PER_SEGMENT")}
-# Where an allowed import may stand: the one file whose text says why. Any other ported file importing it fails.
-ALLOWED_ONLY_IN = {("mstar.engine.resources", "SeqShardSpec"): "mstar/model/minimax_h3/minimax_h3_model.py"}
 # Exceptions for one file, by file, module and name, which a later port of the same kind mustn't inherit.
 ALLOWED_IN: dict[tuple[str, str, str], str] = {
     ("mstar/model/bagel/bagel_model.py", "mstar.engine.resources", "KVReqConfig"):
@@ -100,14 +94,8 @@ ALLOWED_IN: dict[tuple[str, str, str], str] = {
     )
 }
 # Exceptions each scoped to one function and one attribute, by file, the function's qualified name in that file, and
-# the attribute: a graph break (`disable`), a forbidden read the function may keep, or `def` for a hook it may define.
+# the attribute: a graph break (`disable`) or a forbidden read the function may keep.
 ALLOWED_IN_FUNCTION = {
-    ("mstar/model/minimax_h3/minimax_h3_model.py", "H3Model.get_node_resources", "def"):
-        "the video decoder's hand-written sequence shard, as its SeqShardSpec import says",
-    ("mstar/model/minimax_h3/submodules.py", "H3VideoDecoderSubmodule.declare_step", "sequence_shard"):
-        "the video decoder's hand-written sequence shard, which a contract SeqShard can't declare (no arrays)",
-    ("mstar/model/minimax_h3/submodules.py", "H3VideoDecoderSubmodule.run_batch", "sequence_shard"):
-        "the same hand-written shard",
     ("mstar/model/qwen3_omni/components/code2wav.py", "Qwen3OmniMoeCode2WavTransformerModel.forward", "disable"):
         "the vocoder's transformer, which keeps no state",
     ("mstar/model/qwen3_tts/components/depth_frame/frame.py", "DepthFrame.run", "disable"):
@@ -195,7 +183,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
                 continue
             for alias in node.names:
                 key = (node.module, alias.name)
-                if key in ALLOWED and ALLOWED_ONLY_IN.get(key, path) == path:
+                if key in ALLOWED:
                     used.add(key)
                 elif (path, *key) in ALLOWED_IN:
                     used.add((path, *key))
@@ -214,10 +202,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
         elif isinstance(node, ast.FunctionDef) and node.name in RESOURCE_BINDS:
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
         elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
-            if (path, function, "def") in ALLOWED_IN_FUNCTION:
-                used.add((path, function, "def"))
-            else:
-                found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
+            found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -422,12 +407,6 @@ def test_the_lint_catches_each_way_past_the_contract(source, expected):
     assert len(found) == 1 and expected in found[0], found
 
 
-def test_an_allowed_import_stands_only_in_the_file_that_needs_it():
-    source = "from mstar.engine.resources import SeqShardSpec"
-    assert _violations(source, "mstar/model/minimax_h3/minimax_h3_model.py")[0] == []
-    assert len(_violations(source, "mstar/model/wan22/wan22_model.py")[0]) == 1
-
-
 def test_the_lint_passes_the_contract_itself():
     assert _violations("from mstar.engine.state import Array, sample") == ([], set())
 
@@ -436,18 +415,6 @@ def test_the_lint_lets_a_ported_file_declare_lora_roots():
     source = "from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot"
     modules = "mstar.model.components.lora.modules"
     assert _violations(source) == ([], {(modules, "PER_SEGMENT"), (modules, "LoraRoot")})
-
-
-def test_minimax_h3s_entry_covers_only_its_own_get_node_resources():
-    path = "mstar/model/minimax_h3/minimax_h3_model.py"
-    source = (
-        "class H3Model:\n    def get_node_resources(self): return []\n"
-        "class H3Other:\n    def get_node_resources(self): return []\n"
-    )
-    found, used = _violations(source, path)
-    assert used == {(path, "H3Model.get_node_resources", "def")}
-    expected = ["def get_node_resources at line 4, which writes resource specs by hand"]
-    assert found == expected, "the entry covers another class's get_node_resources"
 
 
 def test_no_model_builds_a_lora_spec_by_hand():
