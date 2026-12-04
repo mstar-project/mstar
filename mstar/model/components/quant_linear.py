@@ -162,8 +162,10 @@ class QuantLinear(nn.Module, LoraCapable):
         self.fmt = fmt
         self.out_features, self.in_features = weight.shape
         fmt.check(self.out_features, self.in_features, weight.dtype)
-        for name, tensor in fmt.quantize_weight(weight.detach(), input_amax).items():
+        tensors = fmt.quantize_weight(weight.detach(), input_amax)
+        for name, tensor in tensors.items():
             self.register_buffer(name, tensor)
+        self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
         self.register_buffer("bias", None if bias is None else bias.detach().clone())
         self._lora_target = lora_target or LoraTarget(
             in_features=self.in_features, out_slices=(self.out_features,), parallel="none",
@@ -186,6 +188,10 @@ class QuantLinear(nn.Module, LoraCapable):
 
     def lora_target(self) -> LoraTarget:
         return self._lora_target
+
+    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
+        """Each of the format's buffers, with the dtype the format made it in."""
+        return self._quantized
 
     def lora_local_shape(self) -> tuple[int, int]:
         # the stored weight is packed; the delta is over the linear's own widths

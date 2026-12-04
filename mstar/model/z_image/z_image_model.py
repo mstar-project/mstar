@@ -34,7 +34,6 @@ from mstar.model.components.diffusion.attention import dit_entry, refuse_attenti
 from mstar.model.components.diffusion.image_io import OUTPUT_FORMAT_KWARGS, encode_image, image_output_format
 from mstar.model.components.diffusion.qwen3.submodule import TEXT_INPUTS
 from mstar.model.components.quant_linear import (
-    BF16,
     check_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
@@ -275,10 +274,6 @@ class ZImageModel(Model):
     # ------------------------------------------------------------- loading
     def get_node_precision(self, node_name: str) -> NodePrecision:
         # bf16 throughout with no autocast: numerics follow the load-time dtypes
-        if node_name == "dit" and self.linear_dtype != BF16:
-            # the transformer is built bf16, and its QuantLinears hold fp32
-            # tensor scales a bf16 cast would break
-            return NodePrecision(None)
         return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
@@ -316,7 +311,6 @@ class ZImageModel(Model):
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.capture_sizes],
             )
         if node_name == "dit":
-            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
             transformer = build_transformer(self.config, self.snapshot, device)
             selection = select_linears(
                 transformer, self.linear_dtype, QUANTIZABLE_LINEARS, self.linear_keep_bf16, "Z-Image transformer",

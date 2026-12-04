@@ -54,7 +54,6 @@ from mstar.model.components.diffusion.qwen3.submodule import (
     Qwen3TextEncoderSubmodule,
 )
 from mstar.model.components.quant_linear import (
-    BF16,
     check_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
@@ -384,10 +383,6 @@ class Flux2KleinModel(Model):
         # bf16 throughout with no autocast: numerics follow the load-time dtypes,
         # which is what the parity tests pin (vae_encoder and vae_decoder share
         # one VAE, so they must agree)
-        if node_name == "dit" and self.linear_dtype != BF16:
-            # the transformer is built bf16, and its QuantLinears hold fp32
-            # tensor scales a bf16 cast would break
-            return NodePrecision(None)
         return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
@@ -443,7 +438,6 @@ class Flux2KleinModel(Model):
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.warmup_sizes()],
             )
         if node_name == "dit":
-            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
             transformer = build_transformer(self.config, self.snapshot, device)
             if self.loras:
                 from mstar.model.flux2_klein.weight_loader import apply_transformer_loras
