@@ -418,6 +418,20 @@ class ModelRecipeTests(unittest.TestCase):
                 ids = re.findall(r'\{#([\w-]+)\}|\bid="([\w-]+)"', path.read_text())
                 self.assertIn(anchor, {heading or html for heading, html in ids}, target)
 
+    def test_model_cards(self):
+        groups = json.loads((SITE / "docs.json").read_text())["navigation"]["groups"]
+        [recipes] = [group for group in groups if group["group"] == "Models"]
+        sections = {page: SECTION.findall((SITE / (page + ".mdx")).read_text()) for page in pages(recipes["pages"])}
+        with_recipes = {page for page, found in sections.items() if any(title.startswith("`") for title, _, _ in found)}
+        cards = re.findall(r'^\s*href: "/([^"]+)",$', (SITE / "snippets/model-cards-data.jsx").read_text(), re.M)
+        self.assertEqual(len(cards), len(set(cards)), "duplicate model card")
+        for target in cards:
+            page, _, anchor = target.partition("#")
+            self.assertIn(page, with_recipes, f"{target}: card must open a recipe page")
+            if anchor:
+                self.assertIn(anchor, {a for _, a, _ in sections[page]}, target)
+        self.assertEqual({target.partition("#")[0] for target in cards}, with_recipes, "every recipe page has a card")
+
 
 if __name__ == "__main__":
     unittest.main()

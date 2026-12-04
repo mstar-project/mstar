@@ -1,30 +1,22 @@
 ---
 title: "Supported models"
-description: "Look up a model by input and output, GPU count, serving config and API support."
+description: "Browse models by output, then look up a key's GPU count, serving config and API support."
 sidebarTitle: "Find a model"
+mode: "wide"
 ---
+
+import { ModelCards } from "/snippets/model-cards.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
 
 <a id="notes"></a>
 
-Each model has a key, such as `bagel` or `kokoro`, and `mstar serve <key>` starts it with its default config. Each row of the matrix links to a recipe with the install command, an example request and the model's limits.
+Each model has a key, such as `bagel` or `kokoro`, and `mstar serve <key>` starts it with its default config. Each card and each row of the matrix links to a recipe with the install command, an example request and the model's limits.
 
-## Find a model by input and output {#by-modality}
+## Browse models {#by-modality}
 
-Starting points by input and output:
+Filter by the output you need.
 
-| Input | Output | Start with |
-| --- | --- | --- |
-| Text | A chat reply | `qwen3_5_9b` on one GPU, or `qwen3_5_27b` on four |
-| An image or a video, and a question | A text answer | `qwen3_5_9b` |
-| Text | An image | `flux2_klein`, `z_image_turbo` or `bagel` |
-| An image and an instruction | An edited image | `flux2_klein` or `bagel` |
-| Text, or text and a first frame | A video | `wan22` for silent video from either, `ltx2_5` for video with sound from text |
-| Text | Speech in a preset voice | `kokoro`, a small 82M model, or `qwen3_tts` |
-| Text and a short clip of a speaker | Speech in that voice | `chatterbox`, `cosyvoice3` or `qwen3_tts_base` |
-| A recording | A transcript | `whisper_large_v3_turbo`, or `parakeet` for European languages |
-| A live audio stream | A live transcript | `qwen3_asr_realtime` |
-| Speech | A spoken reply | `qwen3_omni`, or `nemotron_duplex` to talk and listen at the same time |
-| Camera images and robot state | Robot actions | `pi05` or `cosmos3_droid` |
+<ModelCards models={modelCards} />
 
 ## Model matrix {#matrix}
 
