@@ -6,6 +6,7 @@ description: "Size an eight-GPU deployment and choose standard, long-context or 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/glm" />
 
@@ -16,6 +17,22 @@ GLM-5.2 uses MLA, which caches one compressed KV head per token, with DSA, a spa
 <Warning>
 The default configs hold a request's prompt and output to 2048 tokens together. `glm52_tp8_longctx.yaml` decodes up to 8192 tokens, but its prompt must still fit in 2048. `glm5_next` has no long-context config.
 </Warning>
+
+<ModelGraphFigure
+  caption="GLM-5.2"
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="GLM-5.3-Flash"
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+/>
 
 ## Deploy {#serve}
 

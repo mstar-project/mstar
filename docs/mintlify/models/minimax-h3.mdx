@@ -6,6 +6,7 @@ description: "Generate a video with sound and optional first and last keyframes.
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/minimax-h3" />
 
@@ -14,6 +15,28 @@ MiniMax-H3 generates video with audio from a prompt and optional [first and last
 <Warning>
 The default config and the other sequence-parallel configs need a 141 GB GPU, such as an H200, as GPU 0 (rank 0). It holds the whole denoiser and the Qwen3-VL-32B prompt encoder, about 117 GiB.
 </Warning>
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }, { name: "encode_keyframes" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_keyframes" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "generate_av", loop: "once per step" }, { name: "generate_video", loop: true },
+        { name: "generate_audio", loop: true }, { text: "3 more for keyframes" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "video" }, { name: "generate_video", out: "video" },
+        { text: "2 more for keyframes" }] },
+    { name: "audio_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "audio" }, { name: "generate_audio", out: "audio" },
+        { text: "2 more for keyframes" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "audio_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

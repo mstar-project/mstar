@@ -6,10 +6,41 @@ description: "Generate images with klein or Z-Image, and edit a reference image 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/flux-z-image" />
 
 Use FLUX.2 klein for text-to-image or a reference-image edit. Choose `flux2_klein` (4B) or `flux2_klein_9b`. Z-Image-Turbo serves text-to-image only. [Cosmos3](/models/cosmos3) also generates images.
+
+<ModelGraphFigure
+  caption="FLUX.2 klein"
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_image" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "image_gen", loop: "once per step" }, { name: "image_edit", loop: true }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { name: "image_edit", out: "image" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="Z-Image-Turbo"
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm", walks: [{ name: "image_gen", loop: "once per step" }] },
+    { name: "vae_decoder", role: "dec", walks: [{ name: "image_gen", out: "image" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

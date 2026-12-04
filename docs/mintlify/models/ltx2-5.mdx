@@ -6,10 +6,31 @@ description: "Generate an MP4 with synchronized stereo sound from a text prompt.
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/ltx2-5" />
 
 LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. The default recipe uses eight distilled denoising steps.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "generate_av", loop: "once per step" }, { name: "generate_video", loop: true },
+        { name: "generate_audio", loop: true }, { text: "4 more for the two-stage recipe" }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "video" }, { name: "generate_video", out: "video" },
+        { text: "2 more for the two-stage recipe" }] },
+    { name: "audio_decoder", role: "dec",
+      walks: [{ name: "generate_av", out: "audio" }, { name: "generate_audio", out: "audio" },
+        { text: "2 more for the two-stage recipe" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+    { from: "dit", to: "audio_decoder" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

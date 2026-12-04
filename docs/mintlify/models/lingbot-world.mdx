@@ -6,10 +6,20 @@ description: "Roll out video frames from a scene description, a first image and 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/lingbot-world" />
 
 LingBot-World generates video frames that follow a camera path through a scene. You give it a description, a first image and the camera poses. It uses the native M\* API and has a one-GPU default.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm", keeps: ["rolling KV"],
+      walks: [{ name: "rollout", loop: "once per chunk", out: "video" }] },
+  ]}
+  edges={[{ from: "text_encoder", to: "dit", kind: "signal" }]}
+/>
 
 ## Deploy {#serve}
 
