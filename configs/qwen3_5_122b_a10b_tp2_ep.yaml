@@ -1,0 +1,28 @@
+model: "qwen3_5_122b_a10b"
+max_seq_len: 32768
+# qwen3_5_122b_a10b_tp2.yaml with the routed experts expert-parallel: each rank
+# holds 128 of the 256 experts at full width (attention, the delta net and the
+# shared expert stay TP2).
+knobs:
+  gc_gen0_threshold: 50000
+node_groups:
+  - node_names: [vision_encoder]
+    ranks: [0]
+  - node_names: [LLM]
+    ranks: [0, 1]
+    tp_size: 2
+    ep_config:
+      parallel: ep
+
+resources:
+  gdn_state:
+    # 32 requests in flight: the setting this config's parity and perf ran with
+    # (the TP2 config holds 64)
+    max_slots: 33
+  kv_cache:
+    max_num_pages: 1024
+
+warmup_requests:
+  - text: What is in this image?
+    files: [hf://nvidia/Cosmos3-Edge/assets/example_action_fd_umi_first_frame.png]
+    model_kwargs: {max_output_tokens: 4}

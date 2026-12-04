@@ -134,11 +134,26 @@ QWEN3_5 = {
         linear_num_key_heads=16, linear_num_value_heads=48, linear_key_head_dim=128, linear_value_head_dim=128,
         linear_conv_kernel_dim=4, max_position_embeddings=262144, mamba_ssm_dtype="float32",
     ),
+    # the MoE checkpoints' (Qwen/Qwen3.5-35B-A3B, -122B-A10B): their state is the dense model's
+    "35B-A3B": dict(
+        num_hidden_layers=40, layer_types=([LINEAR_ATTENTION] * 3 + [FULL_ATTENTION]) * 10,
+        num_attention_heads=16, num_key_value_heads=2, head_dim=256,
+        linear_num_key_heads=16, linear_num_value_heads=32, linear_key_head_dim=128, linear_value_head_dim=128,
+        linear_conv_kernel_dim=4, max_position_embeddings=262144, mamba_ssm_dtype="float32",
+    ),
+    "122B-A10B": dict(
+        num_hidden_layers=48, layer_types=([LINEAR_ATTENTION] * 3 + [FULL_ATTENTION]) * 12,
+        num_attention_heads=32, num_key_value_heads=2, head_dim=256,
+        linear_num_key_heads=16, linear_num_value_heads=64, linear_key_head_dim=128, linear_value_head_dim=128,
+        linear_conv_kernel_dim=4, max_position_embeddings=262144, mamba_ssm_dtype="float32",
+    ),
 }
-# 2B has 0.8B's geometry, 4B has 9B's, and Qwen3.8-27B has Qwen3.5-27B's.
+# 2B has 0.8B's geometry, 4B has 9B's, Qwen3.8-27B and Qwen3.6-27B have Qwen3.5-27B's, and
+# Qwen3.6-35B-A3B has Qwen3.5-35B-A3B's.
 _QWEN3_5_GEOMETRY = {
     "qwen3_5_0.8b": "0.8B", "qwen3_5_2b": "0.8B", "qwen3_5_4b": "9B", "qwen3_5_9b": "9B", "qwen3_5_27b": "27B",
-    "qwen3_8_27b": "27B",
+    "qwen3_8_27b": "27B", "qwen3_6_27b": "27B",
+    "qwen3_5_35b_a3b": "35B-A3B", "qwen3_6_35b_a3b": "35B-A3B", "qwen3_5_122b_a10b": "122B-A10B",
 }
 
 
@@ -282,7 +297,9 @@ def _published(model_class: str) -> list[Path]:
 
 
 def test_the_published_configs_are_found():
-    assert _published("Qwen3_5DenseModel") and _published("CommandAPlusModel"), "an empty list would skip their tests"
+    assert _published("Qwen3_5DenseModel") and _published("Qwen3_5MoeModel") and _published("CommandAPlusModel"), (
+        "an empty list would skip their tests"
+    )
 
 
 @pytest.mark.parametrize("size", QWEN3_5)
@@ -306,7 +323,9 @@ def test_qwen3_5_specs_equal_the_hand_written_ones_after_yaml_overrides(size):
     assert state.dtype is torch.bfloat16, "the YAML's state_dtype should still reach the stored block"
 
 
-@pytest.mark.parametrize("path", _published("Qwen3_5DenseModel"), ids=lambda path: path.stem)
+@pytest.mark.parametrize(
+    "path", _published("Qwen3_5DenseModel") + _published("Qwen3_5MoeModel"), ids=lambda path: path.stem,
+)
 def test_qwen3_5_specs_equal_the_hand_written_ones_on_every_published_config(path):
     deployment = yaml.safe_load(path.read_text())
     model = _qwen3_5(**QWEN3_5[_QWEN3_5_GEOMETRY[deployment["model"]]])

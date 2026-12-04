@@ -56,6 +56,7 @@
             "group": "Text and multimodal chat",
             "pages": [
               "models/qwen",
+              "models/qwen3-5-moe",
               "models/glm",
               "models/command-a-plus",
               "models/muse-glimmer",

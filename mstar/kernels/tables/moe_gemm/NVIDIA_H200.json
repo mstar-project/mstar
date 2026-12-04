@@ -54,6 +54,27 @@
         "1536": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "down": {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8}}},
         "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "down": {"BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 32, "GROUP_SIZE_M": 8}}}
       }
+    },
+    {
+      "dtype": "bfloat16",
+      "shape": {"E": 256, "K": 2048, "N": 1024, "top_k": 8},
+      "provenance": {"device": "NVIDIA H200", "arch": "sm_90", "date": "2026-12-01", "harness": "python -m benchmark.kernels.sweep moe_gemm --dtype bfloat16 --shape E=256,N=1024,K=2048,top_k=8 --quick --buckets 8,16,32,64,128,512,2048", "torch": "2.12.1+cu132", "triton": "3.7.1", "mstar": "4bc3da703", "note": "Qwen3.5-35B-A3B / Qwen3.6-35B-A3B LLM experts, TP1. Below 8 tokens the per-pair GEMVs run instead (decode.routed_tuning). The case for it is the per-call times below; served end to end it was within one boot's noise of the built-in tiles (330 vs 328, 1508 vs 1486, 3710 vs 3628 text tok/s at c1, c16, c64, one boot each)"},
+      "rows": {
+        "8": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 64, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128}}},
+        "64": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 1, "num_warps": 4, "num_stages": 5, "down": {"num_stages": 3}}},
+        "128": {"impl": "triton", "config": {"BLOCK_SIZE_M": 16, "BLOCK_SIZE_N": 32, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 5, "down": {"num_stages": 3}}},
+        "512": {"impl": "triton", "config": {"BLOCK_SIZE_M": 32, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 128, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 3, "down": {"BLOCK_SIZE_N": 64, "GROUP_SIZE_M": 1}}},
+        "*": {"impl": "triton", "config": {"BLOCK_SIZE_M": 64, "BLOCK_SIZE_N": 128, "BLOCK_SIZE_K": 64, "GROUP_SIZE_M": 8, "num_warps": 4, "num_stages": 3, "down": {}}}
+      },
+      "measured": {
+        "8": {"us": 92.35, "default_us": 114.67, "triton_us": 92.35},
+        "16": {"us": 154.44, "default_us": 167.98, "triton_us": 154.44},
+        "32": {"us": 244.67, "default_us": 257.12, "triton_us": 244.67},
+        "64": {"us": 326.89, "default_us": 337.81, "triton_us": 326.89},
+        "128": {"us": 370.8, "default_us": 379.45, "triton_us": 370.8},
+        "512": {"us": 399.47, "default_us": 577.2, "triton_us": 399.47},
+        "2048": {"us": 486.93, "default_us": 702.49, "triton_us": 486.93}
+      }
     }
   ]
 }

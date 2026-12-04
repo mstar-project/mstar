@@ -1,0 +1,31 @@
+model: "qwen3_5_122b_a10b"
+max_seq_len: 32768
+# Raise the gen-0 GC threshold: at CPython's 700 a 128-row decode step
+# collects almost every step and runs a full collection every few hundred.
+knobs:
+  gc_gen0_threshold: 50000
+node_groups:
+  - node_names: [vision_encoder]
+    ranks: [0]
+  # ~234 GB of bf16 weights: ~117 GB per rank on two 141 GB H200s. Every rank
+  # holds half of each expert; qwen3_5_122b_a10b_tp2_ep.yaml holds 128 whole
+  # experts per rank instead.
+  - node_names: [LLM]
+    ranks: [0, 1]
+    tp_size: 2
+
+# What's left of each H200 after the weights: 65 DeltaNet slots (64 requests in
+# flight, ~75 MB a slot per rank in fp32) and 1024 KV pages of 128 tokens.
+resources:
+  gdn_state:
+    max_slots: 65
+    # state_dtype: bfloat16  # default: the checkpoint's mamba_ssm_dtype (float32)
+  kv_cache:
+    max_num_pages: 1024
+
+# The vision regions compile at start-up; this image (64 image tokens) warms
+# the captured block loop and the LLM's vision prefill before the server binds.
+warmup_requests:
+  - text: What is in this image?
+    files: [hf://nvidia/Cosmos3-Edge/assets/example_action_fd_umi_first_frame.png]
+    model_kwargs: {max_output_tokens: 4}

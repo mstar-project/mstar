@@ -29,7 +29,9 @@ def _route_align_kernel(
     top_ids = tl.zeros((BLOCK_T, BLOCK_K), dtype=tl.int32)
     for i in tl.static_range(K):
         best = tl.max(logits, axis=1)
-        idx = tl.min(tl.where(logits == best[:, None], experts[None, :], BLOCK_E), axis=1)
+        # A NaN row (a padding row) equals no maximum; keep its id an expert, or the
+        # alignment below would place its slots over a real row's.
+        idx = tl.minimum(tl.min(tl.where(logits == best[:, None], experts[None, :], BLOCK_E), axis=1), E - 1)
         top_vals = tl.where(kk[None, :] == i, best[:, None], top_vals)
         top_ids = tl.where(kk[None, :] == i, idx[:, None], top_ids)
         logits = tl.where(experts[None, :] == idx[:, None], -float("inf"), logits)

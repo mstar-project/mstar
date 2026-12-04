@@ -8,7 +8,8 @@ layout (``experts.gate_up_proj`` and ``experts.down_proj`` packed as
   over a tensor-parallel group by intermediate slice or by whole experts.
 * :class:`ParallelSparseMoeBlock` -- router, experts and the all-reduce,
   plus an optional shared expert with sigmoid gating (the Qwen3-Omni
-  Talker's) and, under expert parallelism, optional expert-load counts.
+  Talker's, Qwen3.5 MoE's) and, under expert parallelism, optional
+  expert-load counts.
 
 When triton is installed and inputs are on CUDA, dispatch goes through
 the Triton fused-MoE kernel in :mod:`mstar.utils.fused_moe`; otherwise it
@@ -456,6 +457,8 @@ class FusedExperts(nn.Module, LoraCapable):
 
     Each parameter is a LoRA target of its own (``lora_targets``), placed per expert by
     the stacked-shard ids its loaders take (``"gate:N"`` / ``"up:N"`` / ``"down:N"``).
+    A checkpoint that stores the experts already stacked in this layout (Qwen3.5 MoE's
+    ``experts.gate_up_proj`` / ``experts.down_proj``) loads each whole, with no shard id.
     """
 
     lora_twin = _LoraExperts
@@ -511,13 +514,26 @@ class FusedExperts(nn.Module, LoraCapable):
         return proj, (local if 0 <= local < self.num_local_experts else None)
 
     @staticmethod
-    def _check_shape(loaded_shard_id: str, loaded_weight: torch.Tensor, expected: tuple[int, int]) -> None:
+    def _check_shape(loaded_shard_id: str, loaded_weight: torch.Tensor, expected: tuple[int, ...]) -> None:
         if tuple(loaded_weight.shape) != expected:
             raise ValueError(f"expert {loaded_shard_id} shape {tuple(loaded_weight.shape)} != {expected}")
 
+    def _local_experts(self, loaded_weight: torch.Tensor, expected: tuple[int, ...]) -> torch.Tensor:
+        """This rank's experts of a whole stacked tensor, ``(num_experts, *expected)``."""
+        self._check_shape("stack", loaded_weight, (self.num_experts, *expected))
+        return loaded_weight[self.expert_start:self.expert_start + self.num_local_experts]
+
     def _load_gate_up(self, param, loaded_weight, loaded_shard_id=None):
         """One expert's ``gate_proj`` or ``up_proj`` (``"gate:N"`` / ``"up:N"``, ``N``
-        the global expert), ``(inter, hidden)``: this rank's rows of it."""
+        the global expert), ``(inter, hidden)``: this rank's rows of it. Without a shard id,
+        every expert's gate rows then up rows, ``(experts, 2 * inter, hidden)``."""
+        if loaded_shard_id is None:
+            full, inter = self.intermediate_size, param.shape[1] // 2
+            stack = self._local_experts(loaded_weight, (2 * full, param.shape[2]))
+            start = self.inter_start
+            param.data[:, :inter] = stack[:, start:start + inter]
+            param.data[:, inter:] = stack[:, full + start:full + start + inter]
+            return
         proj, local = self._parse_shard_id(loaded_shard_id, ("gate", "up"))
         if local is None:
             return
@@ -528,7 +544,11 @@ class FusedExperts(nn.Module, LoraCapable):
 
     def _load_down(self, param, loaded_weight, loaded_shard_id=None):
         """One expert's ``down_proj`` (``"down:N"``), ``(hidden, inter)``: this rank's
-        columns of it."""
+        columns of it. Without a shard id, every expert's, ``(experts, hidden, inter)``."""
+        if loaded_shard_id is None:
+            stack = self._local_experts(loaded_weight, (param.shape[1], self.intermediate_size))
+            param.data.copy_(stack[:, :, self.inter_start:self.inter_start + param.shape[2]])
+            return
         _, local = self._parse_shard_id(loaded_shard_id, ("down",))
         if local is None:
             return
@@ -737,13 +757,16 @@ class ParallelSparseMoeBlock(nn.Module):
     slice of every expert, and :func:`_sync_routing` first makes every rank use rank 0's
     top-k.
 
-    With a ``shared_expert`` (any ``hidden -> hidden`` module, a ``ParallelGatedMLP`` on
-    the same group reducing its own output) the output is::
+    With a ``shared_expert`` (a ``ParallelGatedMLP`` on the TP group, which EP spans too;
+    it reduces its own output unless :meth:`defer_reduction` turns that off) the output is::
 
         out = routed(x) + sigmoid(shared_expert_gate(x)) * shared_expert(x)
 
     ``token_valid`` (``(tokens,)`` bool) marks padding rows False; they skip every
     routed-expert GEMM.
+
+    :meth:`defer_reduction` skips the all-reduce and returns this rank's partial sum, for
+    a caller that reduces it later (fused into the next norm).
 
     ``track_expert_load`` (EP only, off by default, CUDA-graph safe) accumulates
     per-expert slot counts of the valid rows in the ``expert_load`` buffer; read and
@@ -786,12 +809,22 @@ class ParallelSparseMoeBlock(nn.Module):
         self.shared_expert = shared_expert
         if shared_expert is not None:
             self.shared_expert_gate = nn.Linear(hidden_size, 1, bias=False)
+        self.reduce_results = True
         self.track_expert_load = track_expert_load
         if track_expert_load:
             # Routing is replicated, so every rank counts every expert.
             self.register_buffer(
                 "expert_load", torch.zeros(num_experts, dtype=torch.int64), persistent=False,
             )
+
+    def defer_reduction(self) -> None:
+        """Return this rank's partial sum, the shared expert's included, for the caller to
+        reduce (as ``RowParallelLinear.reduce_results = False``). Both halves change
+        together: the shared expert's gate is a per-token scalar of the replicated input,
+        so it scales the partial sums alike."""
+        self.reduce_results = False
+        if self.shared_expert is not None:
+            self.shared_expert.down_proj.reduce_results = False
 
     def _apply(self, fn, recurse=True):
         result = super()._apply(fn, recurse=recurse)
@@ -840,7 +873,7 @@ class ParallelSparseMoeBlock(nn.Module):
                 self.comm_group, routing_weights, selected_experts,
             )
         out = self.experts(flat, routing_weights, selected_experts, token_valid=token_valid, alignment=alignment)
-        if self.comm_group.world_size > 1:
+        if self.reduce_results and self.comm_group.world_size > 1:
             out = self.comm_group.all_reduce(out)
         if shared is not None:
             out = out + torch.sigmoid(self.shared_expert_gate(flat)) * shared

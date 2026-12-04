@@ -5,6 +5,7 @@ import torch
 from jinja2 import TemplateError
 from transformers import AutoTokenizer
 
+from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
@@ -25,6 +26,7 @@ from mstar.engine.state import (
 )
 from mstar.model.base import ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
+from mstar.model.components.moe_parallel import MoeParallelConfig
 from mstar.model.components.mrope import image_position_advance
 from mstar.model.keys import MIXED, PREFILL_TEXT
 from mstar.model.media_limits import read_image
@@ -68,9 +70,12 @@ from mstar.utils.fast_tokenize import encode_ids
 
 logger = logging.getLogger(__name__)
 
-# TODO: implement MoE variants
+
 class Qwen3_5DenseModel(DeclaredDecoderModel):
     NAME = "Qwen3.5"
+    # how the LLM's routed experts split over its ranks, set on a MoE checkpoint's
+    # `get_submodule` (`Qwen3_5MoeModel`); None is TP, and the dense model has none
+    _moe_parallel: MoeParallelConfig | None = None
     METADATA_FILES = (
         "config.json",
         "preprocessor_config.json",
@@ -418,6 +423,14 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             fp32 = ("*.self_attn.A_log", "*.self_attn.dt_bias", "*.self_attn.norm.weight")
         return NodePrecision(torch.bfloat16, fp32_modules=fp32, autocast=False)
 
+    @staticmethod
+    def _build(make, precision: NodePrecision, device: str, at: str) -> torch.nn.Module:
+        """`MultimodalDecoderModel._build`, constructed on ``device`` rather than on the host
+        and copied over. The ``.to`` still runs, for the modules whose ``_apply`` keeps their
+        fp32 parameters fp32."""
+        with torch.device(device):
+            return DeclaredDecoderModel._build(make, precision, device, at)
+
     def _create_submodule(
         self, node_name: str, device: str, precision: NodePrecision, tp_group,
     ) -> NodeSubmodule | None:
@@ -453,8 +466,41 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
 
         from mstar.model.qwen3_5.weight_loader import load_qwen3_5_weights
 
-        model = self._build(lambda: Qwen3_5ForCausalLM(self.config, tp_group), precision, device, "model")
+        model = self._build(
+            lambda: Qwen3_5ForCausalLM(self.config, tp_group, self._moe_parallel), precision, device, "model",
+        )
         load_qwen3_5_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded Qwen3.5 LLM submodule onto %s", device)
         return LLMSubmodule(model, self.config, self.vision_config, self.encoders)
+
+
+class Qwen3_5MoeModel(Qwen3_5DenseModel):
+    """The MoE checkpoints (``qwen3_5_moe``: Qwen3.5 and Qwen3.6 35B-A3B, Qwen3.5
+    122B-A10B). Graph, nodes, state and vision tower are the dense model's; every layer's
+    MLP is routed experts plus a gated shared expert, which split over the LLM's TP ranks
+    by intermediate slice, or by whole experts under the node group's ``ep_config``."""
+
+    NAME = "Qwen3.5-MoE"
+
+    def __init__(self, model_path_hf: str, cache_dir: str | None = None, **kwargs: Any):
+        super().__init__(model_path_hf, cache_dir, **kwargs)
+        if not self.config.is_moe:
+            raise ValueError(f"{self.model_path_hf} is a dense Qwen3.5 checkpoint; serve it as qwen3_5_<size>b")
+
+    def get_default_sharding_config(self) -> ShardingConfig:
+        config = super().get_default_sharding_config()
+        config.ep_enabled_nodes = {"LLM"}
+        return config
+
+    def get_submodule(
+        self, node_name: str, device: str = "cpu", tp_group=None,
+        precision: NodePrecision = NodePrecision(None), moe_parallel: MoeParallelConfig | None = None,
+    ) -> NodeSubmodule | None:
+        if moe_parallel is not None and (moe_parallel.mask_padding or moe_parallel.log_expert_load_every):
+            # neither reaches this stack's layers: the forward has no valid-token count to
+            # mask by, and nothing logs the counts
+            raise ValueError("Qwen3.5 MoE's ep_config takes `parallel` only, not mask_padding or log_expert_load_every")
+        if node_name == "LLM":
+            self._moe_parallel = moe_parallel
+        return super().get_submodule(node_name, device, tp_group, precision)
