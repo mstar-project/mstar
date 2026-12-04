@@ -499,7 +499,8 @@ there is no FA3: under ``mode: auto`` the node runs in synchronous mode on AMD's
 on AMD hardware (see *Speculative decoding (drafting and verifying)* in :doc:`adding_models`). ``fa3-fwd``, which
 ``.[cosmos3]`` and ``.[all]`` install, is built without paged KV, so it can't serve them.
 
-PyTorch's index hosts the official wheel, one per CUDA build (``cu126`` through ``cu132``), built
+PyTorch's index hosts the official wheel, one per CUDA build (``cu126``, ``cu128``, ``cu129``,
+``cu130`` and ``cu132``), built
 against torch's stable ABI. Install the one whose tag is the CUDA of the torch you have,
 ``torch.version.cuda`` without the dot, rather than one read off the driver: on a CUDA 13
 driver ``--torch-backend=auto`` can pick a build newer than the ``cu130`` named above (``+cu132``

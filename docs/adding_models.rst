@@ -2141,13 +2141,20 @@ What the model writes, and nothing more:
   ``VerifyNode``; without one a declared ``Draft`` does nothing. ``Model.declared_verify_nodes``
   builds one per ``Draft``, ``Model.draft_node_fields`` adding the node's ``token_stop`` and
   ``device_loopback``; the default ``verify_nodes`` returns them, none without a draft block,
-  so a model that doesn't draft never reads its declarations for it. The drafter's
-  checkpoint, the directory the model resolved it to (``DrafterDecl.checkpoint``), is part of
-  every prefix-cache root on the node by content, as the target's is (``drafter_identity``),
-  so pages cached under one drafter are never reused under another. Its verify
+  so a model that doesn't draft never reads its declarations for it. Its verify
   steps declare their state as any step does, and the engine runs every attention of a step
   with verify rows on its verify kernel and gives a verify step's sampler one row a request
   (``drafter_step``), which a node on resources declares itself.
+- Every prefix-cache root on the node names the drafter (``drafter_identity``), so pages cached
+  under one drafter are never reused under another: its method, the draft block's ``model``, and
+  what ``checkpoint_identity`` reads of its local checkpoint directory, as of the target's (the
+  safetensors index and ``config.json``, or without an index the shard names and sizes). A model
+  sets that directory, once it has resolved the block's ``model``: on ``DrafterDecl.checkpoint_dir``
+  on the state contract, on ``VerifyNode.checkpoint_dir`` on resources. One that is not a
+  directory is logged and reads as nothing.
+- A drafter has no dtype of its own and no dtype check: it is materialized under its node's
+  precision policy whatever its checkpoint names (a policy wider than the checkpoint is an exact
+  widening).
 - Every row of a verify step runs ``k + 1`` tokens: its last emitted token and ``k`` drafts.
   ``prepare_inputs`` returns ``input_seq_len = k + 1`` on the verify walk, on a row's first verify
   step too, when the token arrives routed rather than on the loop-back slot (later rows get the
@@ -2246,7 +2253,8 @@ is refused when the engine loads. After capture, an asynchronous node also fails
 captured verify bucket was planned on the host (an attention without ``AttentionStep(verify=True)``
 on the verify walk), since that plan could attend over the reserved lengths.
 A context-parallel KV pool, a sequence shard (``SeqShardSpec``, which keeps the base refusal)
-and repeated decode on the verify walk (``Engine.repeat_refusal``) are refused for now.
+and repeated decode on the verify walk (``Engine.repeat_refusal``) are refused for now, and a verify
+walk inside a combined walk is refused (its steps would commit blocks no take-back follows).
 A verifying node never drops a request: ``rebuild_policies_of`` leaves it out of the model's
 rebuild policies, which the engine's checks and the worker's rebuilds both read, so a model needs
 no drafting case in ``rebuild_policies``. With no host pool (``cpu_offload_pages`` 0) every request on the
