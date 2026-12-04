@@ -2138,8 +2138,8 @@ What the model writes, and nothing more:
   adapter passes the declared specs through ``drafter_resources`` and declares the
   ``VerifyNode``; without one a declared ``Draft`` does nothing. ``Model.declared_verify_nodes``
   builds one per ``Draft``, ``Model.draft_node_fields`` adding the node's ``token_stop`` and
-  ``device_loopback``; the model's ``verify_nodes`` returns them when its draft block is
-  given, so a model that doesn't draft never reads its declarations for it. The drafter's
+  ``device_loopback``; the default ``verify_nodes`` returns them, none without a draft block,
+  so a model that doesn't draft never reads its declarations for it. The drafter's
   checkpoint, as the block names it, is part of every prefix-cache root on the node
   (``DraftConfig.drafter_identity``), so pages cached under one drafter are never reused under
   another. Its verify

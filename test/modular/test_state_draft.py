@@ -139,11 +139,22 @@ def test_a_model_declares_its_verify_nodes_by_its_drafts_under_its_draft_block()
 
 
 def test_a_model_that_drafts_nothing_never_reads_its_declarations_for_it():
-    """The default `verify_nodes` is main's: a model that doesn't draft keeps its startup path."""
+    """The default `verify_nodes` is `declared_verify_nodes`, which reads no declaration without a draft block:
+    a model that doesn't draft keeps its startup path."""
     def unread():
         raise AssertionError("verify_nodes read the declarations")
 
-    assert Model.verify_nodes(SimpleNamespace(declare_state=unread)) == []
+    model = SimpleNamespace(declare_state=unread, draft_config=lambda: None)
+    model.declared_verify_nodes = lambda: Model.declared_verify_nodes(model)
+    assert Model.verify_nodes(model) == []
+
+
+def test_the_default_verify_nodes_are_the_declared_ones():
+    """One gate: a model whose draft block gives it drafter specs also declares their VerifyNode."""
+    model = _model([*_arrays(), _draft()])
+    model.declared_verify_nodes = lambda: Model.declared_verify_nodes(model)
+    (node,) = Model.verify_nodes(model)
+    assert node.node == NODE and node.config == _config()
 
 
 def test_a_draft_is_a_value_the_digests_read():

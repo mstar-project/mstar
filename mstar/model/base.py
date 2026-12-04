@@ -1035,11 +1035,11 @@ class Model(ABC):
     def verify_nodes(self) -> "list[VerifyNode]":
         """The nodes that draft and verify tokens (speculative decoding), from
         the deployment's ``model_kwargs.draft`` (`DraftConfig.from_model_kwargs`).
-        Empty, the default, leaves speculative decoding off. Raises
-        ``ValueError`` on a block the model can't serve. A model on the state
-        contract that drafts returns `declared_verify_nodes` when its block is
-        given."""
-        return []
+        Raises ``ValueError`` on a block the model can't serve. The default is
+        `declared_verify_nodes`: none without a draft block (`draft_config`),
+        which a model that doesn't draft never returns, so its declarations are
+        not read for it. A model on resources builds its own."""
+        return self.declared_verify_nodes()
 
     def declared_verify_nodes(self) -> "list[VerifyNode]":
         """One verify node per `Draft` the model declares, under its `draft_config`, its drafter from `drafter`;

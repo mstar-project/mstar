@@ -297,7 +297,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `declare_state() → list[Array | Sampler | SeqShard | Draft]`. Return the model’s declared arrays, recurrent values, samplers, sequence shards and drafts. Each declaration names the nodes that share it.
 
-- `verify_nodes() → list[VerifyNode]`. Return the nodes that draft and verify tokens under the deployment’s draft block. Empty, the default, leaves speculative decoding off. A model on the state contract returns `declared_verify_nodes()`.
+- `verify_nodes() → list[VerifyNode]`. Return the nodes that draft and verify tokens under the deployment’s draft block. The default returns `declared_verify_nodes()`, which is empty without a draft block. A model on resources builds its own.
 
 - `draft_config() → DraftConfig | None`. Return the deployment’s draft block, parsed once in `__init__`. `drafter() → DrafterDecl` builds the drafter it names, and `draft_node_fields(draft) → dict` gives the node’s `token_stop` and `device_loopback`.
 
