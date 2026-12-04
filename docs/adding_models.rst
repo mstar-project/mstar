@@ -778,12 +778,12 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   every entry this step adds for it. ``Bidirectional(kept_window=True)`` sees, of what the row
   kept before the step, the first ``sink`` entries and the last ``window`` that the request's
   layout gives (``kept_windows``), and every entry this step adds, as LingBot-World's chunks
-  read their sink and latest window. It is its array's only read, with no ``walks`` and no
-  ``queries``, it takes packed queries, and a step that reads it is never captured. On an
-  array of one label with no positions it is held in the rolling store (`Rolling (compacted)
-  caches`_), which hands the read each row's sink, window and step as one range, and a step
-  there lists one row and keeps its adds. Otherwise the pool keeps it in pages, and each read
-  gathers it.
+  read their sink and latest window. It is held in the rolling store (`Rolling (compacted)
+  caches`_), which hands the read each row's sink, window and step as one range, so it is
+  its array's only read, on an array of one label with no positions, with no ``walks`` and no
+  ``queries``; loading refuses it anywhere else. It takes packed queries, a step that reads it
+  is never captured, and a step lists one row, adds one iteration of its loop's growth (the
+  step the store holds beside the window) and keeps its adds.
   ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
   ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
   all frame windows is held in a ring of frames per session, which a compiled region adds to
