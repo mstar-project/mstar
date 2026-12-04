@@ -13,8 +13,10 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, require_format_names
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
+from mstar.platforms import current_platform
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
@@ -85,6 +87,9 @@ class AttentionConfig:
                 raise ValueError(f"layers must be distinct layers, at least one; got {self.layers}")
 
 
+# what FlashInfer's paged kernels read on fa2, with an fp8 pool's scales folded into q and the output
+_FA2_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "AttentionSpec.kv_formats")
+
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
 # layers every SP rank stores whole takes wherever its node splits, never a deployment's choice
 SpExchange = Literal["none", "ulysses", "all_gather", "ring", "kv_gather"]
@@ -148,6 +153,26 @@ class AttentionSpec(NodeResourceSpec):
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
+
+    def kv_formats(self, pool: PagedKVConfig) -> frozenset[str]:
+        return super().kv_formats(pool) if self._fp8_blockers(pool) else _FA2_FORMATS
+
+    def kv_format_refusal(self, pool: PagedKVConfig) -> str:
+        return "; ".join(self._fp8_blockers(pool))
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        """The settings and platform that keep this attention from reading ``pool`` in fp8, as a refusal names them.
+        Only the worker resolves auto and dense. The Triton scatter writes e4m3 from SM89, and validation reads the
+        conductor's GPU, which shares a host with every worker."""
+        cfg, capability = self.config, current_platform.cuda_capability()
+        gpu = f"compute capability {capability[0]}.{capability[1]}" if capability else f"a {current_platform.name} host"
+        return [why for why, blocks in (
+            (f"backend: {cfg.backend.value}, needs flashinfer", cfg.backend is not AttnBackend.FLASHINFER),
+            (f"flashinfer_backend: {cfg.flashinfer_backend}, needs fa2", cfg.flashinfer_backend != "fa2"),
+            ("decode_fmha: true, whose trtllm-gen kernel reads bf16 pages only", cfg.decode_fmha),
+            ("context_parallel: true, whose attention doesn't fold the scales", pool.context_parallel),
+            (f"{gpu}, needs an NVIDIA GPU of compute capability 8.9", capability is None or capability < (8, 9)),
+        ) if blocks]
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -361,6 +386,9 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+
+    def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
+        return ["no GPU run has read fp8 pages through block-causal plans"]
 
     @property
     def resource_class(self) -> "type[Resource]":
