@@ -74,10 +74,12 @@ print(reply.choices[0].message.content)
 
 `POST /v1/audio/speech` takes `input`, `voice`, `response_format`, `speed` and `stream`.
 
+<Accordion title="Formats, streaming and long text">
 - `response_format` is `wav` (the default) or `pcm`, and with `mstar-ai[audio]` also `mp3`, `flac` and `opus` (`opus` only at 8, 12, 16, 24 or 48 kHz output). A stream is `wav` or `pcm`.
 - A request streams with `stream: true` or with OpenAI's `stream_format`: `"audio"` sends the bytes as they are made, `"sse"` sends `speech.audio.delta` events and then `speech.audio.done`.
 - Orpheus, Qwen3-TTS, Fish S2 Pro and CosyVoice3 split a long input into sentences, synthesized as ordered requests that run ahead of playback (at most 32 pieces). `sentence_chunking: true` or `false` in `extra_body` turns this on or off for one request.
 - On `qwen3_omni` the route returns the audio of the model's reply to `input`, not a reading of `input`.
+</Accordion>
 
 `GET /v1/audio/voices` returns `{"voices": [{"id", "name"}], "default_voice"}`. `kokoro`, `orpheus` and `cosyvoice3` (when its voices directory exists) publish a list, and other speech models answer 404.
 
@@ -85,9 +87,10 @@ print(reply.choices[0].message.content)
 
 `POST /v1/audio/transcriptions` takes a multipart `file` plus optional fields. Use `language` to specify the language, `temperature` to set the sampling temperature, and `stream` for `transcript.text.delta` events.
 
+<Accordion title="Prompts, formats and long uploads">
 Whisper uses `prompt` as decoder context and Qwen3-ASR uses it as system-turn context. Both receive it as `initial_prompt`. Higgs Audio receives the prompt as its text instruction. The Canary, Canary-Qwen, Parakeet and Nemotron ASR adapters drop the prompt. Omnilingual ASR ignores it.
 
-`response_format` defaults to `json`. Other formats are `text`, `verbose_json`, `srt` and `vtt`. Leave `timestamp_granularities[]` unset by default. On Whisper, a timed format requests segment timestamps and `word` requests word timestamps. Canary, Canary-Qwen, Parakeet and Nemotron ASR reject an explicit granularity with HTTP 400.
+`response_format` defaults to `json`. Other formats are `text`, `verbose_json`, `srt` and `vtt`. `timestamp_granularities[]` is unset by default. On Whisper, a timed format requests segment timestamps and `word` requests word timestamps. Canary, Canary-Qwen, Parakeet and Nemotron ASR reject an explicit granularity with HTTP 400.
 
 An upload longer than the model's clip is cut into windows at quiet points, and the windows run as parallel requests. Upload audio that decodes past 30 minutes is refused.
 
@@ -99,6 +102,7 @@ An upload longer than the model's clip is cut into windows at quiet points, and 
 | `qwen3_asr`, `qwen3_asr_realtime` | 1200 s, cut into 30 s windows by default |
 
 In `extra_body`, `window_seconds` (5 up to the clip) sets the window length for one request, and `long_form: "sequential"` runs the windows in order, passing each one the transcript so far as `initial_prompt` on a model that reads it. Per-model language and timestamp support is in [Speech recognition](/asr).
+</Accordion>
 
 For Whisper, set `task=translate` for English output. For Canary, set `language` to the source language, `target_language` to the translation target and `punctuation` to control punctuation.
 
@@ -110,24 +114,28 @@ For Whisper, set `task=translate` for English output. For Canary, set `language`
 
 With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceChat](/models/nemotron-voicechat)) holds a conversation in OpenAI's GA events.
 
+<Accordion title="Events, audio formats and limits">
 - The call is one engine request, opened by the first append (`input_audio_buffer.append`, or `conversation.item.create` with `input_audio` parts), with the session's `instructions` as its prompt. Instructions, formats and voice are fixed from then on.
 - `audio.input.format` and `audio.output.format` are `{"type": "audio/pcm", "rate": N}` (24 kHz when left out, and also 8, 11.025, 16, 22.05, 32, 44.1 and 48 kHz), `{"type": "audio/pcmu"}` or `{"type": "audio/pcma"}`. One append holds at most 300 s.
-- The model decides when to speak. `turn_detection` `server_vad` and `semantic_vad` are accepted with their knobs unused. Null, or `create_response` or `interrupt_response` false, are refused.
+- The model decides when to speak. `turn_detection` accepts `server_vad` and `semantic_vad` but ignores their settings. A null `turn_detection`, or `create_response` or `interrupt_response` set to false, is refused.
 - When the client's audio falls behind real time (a muted mic), the server appends silence for it, at most 30 s per pause, counted against the call's length.
 - Each reply is one response, `response.created` to `response.done`, with `response.output_audio.delta` and `response.output_audio_transcript.delta` between. One response is in progress at a time.
 - `response.create`, `response.cancel`, `output_audio_buffer.clear` and the item-editing events get an `unsupported` error, and the call goes on. Input transcription and tools are not supported. `voice` is the model's own (`Aria`).
 - When the call ends, the server sends `error`, closes an open reply with `response.done`, and closes the socket.
+</Accordion>
 
 #### Transcription {#realtime-transcription}
 
 `?intent=transcription` streams speech-to-text with partial results on `qwen3_asr` and `qwen3_asr_realtime`, in OpenAI's transcription-session events.
 
-- In: `transcription_session.update`, `input_audio_buffer.append` (base64 audio), `input_audio_buffer.commit` (end of utterance) and `input_audio_buffer.clear`. Out: `conversation.item.input_audio_transcription.delta` (append-only text), `mstar.transcription.partial` (the whole current hypothesis, unstable tail included) and `conversation.item.input_audio_transcription.completed`.
+<Accordion title="Events, audio formats and turn detection">
+- The client sends `transcription_session.update`, `input_audio_buffer.append` (base64 audio), `input_audio_buffer.commit` (end of utterance) and `input_audio_buffer.clear`. The server sends `conversation.item.input_audio_transcription.delta` (append-only text), `mstar.transcription.partial` (the whole current hypothesis, unstable tail included) and `conversation.item.input_audio_transcription.completed`.
 - `input_audio_format` is `"pcm16"` (PCM16 at 16 kHz, the default. OpenAI reads it as 24 kHz, so a 24 kHz client declares `{"type": "audio/pcm", "rate": 24000}`), `"g711_ulaw"`, `"g711_alaw"`, or a GA format object at the rates above.
 - Every `chunk_seconds` (default 2, at least 0.5) of new audio, the session transcribes everything heard so far, continuing from the previous hypothesis minus its last `unfixed_tokens`. Set `chunk_seconds`, `unfixed_chunks` and `unfixed_tokens` under `session.mstar`.
 - An item holds at most 300 s of audio, so commit before then.
 - `turn_detection` null (the default) leaves the commit to the client. `{"type": "server_vad"}` lets the server end turns with Silero VAD (`threshold` 0.5, `prefix_padding_ms` 300, `silence_duration_ms` 500). `{"type": "semantic_vad", "eagerness": "auto"}` asks Pipecat's Smart Turn v3 at each pause (`low`, `medium`, `high` or `auto`). Both send `input_audio_buffer.speech_started`, `speech_stopped` and `committed`.
 - `server_vad` needs `mstar-ai[vad]`, or `onnxruntime` and `MSTAR_SILERO_VAD_PATH` set to a `silero_vad.onnx`. `semantic_vad` needs `mstar-ai[vad]` and weights at `MSTAR_SMART_TURN_PATH` or in the Hugging Face cache (`hf download pipecat-ai/smart-turn-v3 smart-turn-v3.2-cpu.onnx`). Weights are never downloaded. Without them, the update gets an `error` and the session keeps its settings.
+</Accordion>
 
 ### Images {#images}
 
@@ -139,9 +147,11 @@ With no `intent`, a full-duplex model (`nemotron_duplex`, see [Nemotron VoiceCha
 
 `POST /v1/videos/generations` takes JSON: `prompt`, `size` (`WxH`), `seed`, `num_frames`, `fps`, `image` (image-to-video), `video` (video-to-video), `n` (1 only) and `response_format` (`b64_json` only). Model knobs such as `guidance_scale` go in `extra_body`. The reply is `{"created", "data": [{"b64_json"}]}` holding an mp4.
 
+<Accordion title="Options for each video model">
 - `ltx2_5` and `minimax_h3` mux their generated audio into the mp4, and `audio: false` in `extra_body` returns video alone.
 - `wan22` takes `image` but not `video`. `ltx2_5` takes neither. `minimax_h3` takes `image` as the first frame and `last_image` in `extra_body` as the last, at 24 fps only.
 - A Cosmos3 deployment with windowed video (`configs/cosmos3_nano_ar.yaml`, `configs/cosmos3_edge.yaml`) takes `stream_video: true` in `extra_body` and answers NDJSON: one `{"modality", "data", "metadata"}` line per window with a running `metadata.index`, then a `done` line.
+</Accordion>
 
 ### LoRA adapters {#lora-adapters}
 
@@ -175,7 +185,11 @@ A non-streaming response groups outputs by modality, each payload base64-encoded
 }
 ```
 
-A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it. A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
+A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it.
+
+<Accordion title="Binary frames for large video payloads">
+A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
+</Accordion>
 
 Streamed `text` chunks (`/generate` and `/generate/ws`) are the raw UTF-8 bytes of each token, so one character can be split across two chunks. Decode the stream incrementally (`codecs.getincrementaldecoder("utf-8")`, as the Python SDK does) or join the chunks before decoding.
 
