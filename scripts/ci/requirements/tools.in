@@ -1,0 +1,7 @@
+# Installers and build tools. setuptools, setuptools-rust and wheel are mstar's build
+# requirements (pyproject.toml's [build-system]), which the build constraints hold.
+pip
+maturin
+setuptools
+setuptools-rust
+wheel

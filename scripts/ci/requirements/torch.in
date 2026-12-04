@@ -1,0 +1,6 @@
+# The CPU PyTorch stack, for every job that installs torch. CI takes these builds from
+# PyTorch's CPU index (uv: --torch-backend cpu, pip: --extra-index-url) and their
+# dependencies from PyPI.
+torch==2.10.0
+torchvision==0.25.0
+torchaudio==2.10.0
