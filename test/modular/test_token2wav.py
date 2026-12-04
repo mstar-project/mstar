@@ -234,8 +234,7 @@ class _Served:
         for rid, voice in zip(rids, voices or [0] * len(rids), strict=True):
             self.open(rid, voice)
         caches = self.node._cache_steps(
-            list(rids), [num_tokens] * len(rids), [last] * len(rids), keep=not last,
-            voices={rid: self.voice[rid] for rid in rids},
+            list(rids), [num_tokens] * len(rids), [last] * len(rids), voices={rid: self.voice[rid] for rid in rids},
         )
         step = state_steps(SubmoduleStep(
             segments=[Segment(request_id=rid, label="main", span=1) for rid in rids],

@@ -119,18 +119,19 @@ class Token2WavSubmodule(NodeSubmodule):
         )
 
     def _cache_steps(
-        self, request_ids: list[str], num_tokens: list[int], lasts: list[bool], keep: bool = True,
+        self, request_ids: list[str], num_tokens: list[int], lasts: list[bool],
         voices: Mapping[str, int] | None = None,
     ) -> dict[str, ArrayStep]:
-        """Each cache's step: what each row's window adds, and on the node's step each row's voice, whose cache its
-        stream begins with and which a region's step takes from it."""
+        """Each cache's step: what each row's window adds, none for a last window, which attends its own entries and
+        keeps none, and on the node's step each row's voice, whose cache its stream begins with and which a region's
+        step takes from it."""
         return {
             self.keys.kv[name]: ArrayStep(
                 segments=tuple(
                     Segment(request_id=rid, label="main", span=family.span(n, last))
                     for rid, n, last in zip(request_ids, num_tokens, lasts, strict=True)
                 ),
-                keep=keep, starts=voices or {},
+                starts=voices or {},
             )
             for name, family in CACHE_FAMILIES.items()
         }
@@ -268,8 +269,7 @@ class Token2WavSubmodule(NodeSubmodule):
 
         def declare_flow(last: bool):
             def declare_step(request_ids: list[str], seq_lens: list[int]) -> SubmoduleStep:
-                # a last window attends its own entries and keeps none
-                caches = self._cache_steps(request_ids, list(seq_lens), [last] * len(request_ids), keep=not last)
+                caches = self._cache_steps(request_ids, list(seq_lens), [last] * len(request_ids))
                 return SubmoduleStep(
                     segments=[Segment(request_id=rid, label="main", span=1) for rid in request_ids],
                     state={self.keys.state["conv"]: ArrayStep(), **caches},

@@ -1885,11 +1885,12 @@ def test_a_bounded_step_sets_no_advance_or_position_ids():
 
 
 @pytest.mark.parametrize("declared, refusal", [
+    (ArrayStep(keep=False), "no layout yet: keep=False on an unbounded array"),
     (ArrayStep(forks=(Fork(src="main", dst="main", at="start"),)), "no layout yet: a fork of an unbounded array"),
     (ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders or eager_add"),
     (ArrayStep(eager_add=True), "a step sets placeholders or eager_add"),
-], ids=["fork", "placeholders", "eager_add"])
-def test_a_bounded_step_forks_nothing(declared, refusal):
+], ids=["keep=False", "fork", "placeholders", "eager_add"])
+def test_a_bounded_step_keeps_its_adds_and_forks_nothing(declared, refusal):
     h, _ = _bounded()
     _refused(rf"Array 'enc_kv': {refusal}", lambda: _begin(h, enc_kv=declared))
 
@@ -2123,20 +2124,21 @@ def test_a_layout_that_sizes_an_unbounded_kept_window_is_refused():
         kv_layouts([_started()], {"enc_kv": {"main": Layout(kept_windows={"enc": KeptWindow(1, window=2)})}}, {})
 
 
-def test_a_step_that_keeps_nothing_reads_as_a_kept_one_and_stores_none():
-    """A stream's last window attends its own entries and adds none to what the window keeps."""
+def test_a_row_at_span_0_reads_its_adds_and_stores_none():
+    """A stream's last window attends its own entries and adds none to what the window keeps: it lists its row at
+    span 0, whose adds the bounded KV reads whole and stores none of."""
     q, k, v, bias = _frames(t=3)
     reads = []
-    for keep in (True, False):
+    for span in (3, 0):
         h, kv = _bounded()
-        step = _bounded_step(h, kv, spans=(3,), enc_kv=ArrayStep(keep=keep))
-        h.add(3, k=k, v=v)
-        reads.append(h.read(3, q, distance_bias=bias))
-    assert [segment.span for segment in step.steps[h.name].segments] == [0], "the bounded KV would store the adds"
-    assert torch.equal(reads[0], reads[1]), "a step's read sees its adds whether or not the step keeps them"
-    h.check_step(step)
-    kv.commit(step.steps[h.name], step.ctx)
-    assert kv.written(1) == 0 and not kv.layer(0).any(), "a step that keeps nothing would have kept its adds"
+        step = _bounded_step(h, kv, spans=(span,))
+        for layer in sorted(h.array.layers):
+            h.add(layer, k=k, v=v)
+            reads.append(h.read(layer, q, distance_bias=bias))
+        h.check_step(step)
+        kv.commit(step.steps[h.name], step.ctx)
+    assert all(map(torch.equal, reads[:2], reads[2:])), "a row at span 0 would read fewer of its adds"
+    assert kv.written(1) == 0 and not kv.layer(0).any() and not kv.layer(1).any(), "a row at span 0 kept its adds"
 
 
 # A region run eagerly inside the open step: its calls answer for its own step, as a replay's would.
