@@ -4,7 +4,7 @@ description: "Measure a served model's latency, throughput and output quality wi
 sidebarTitle: "Run an evaluation"
 ---
 
-`python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
+`python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [evaluating a full-duplex model](/evaluation/full-duplex).
 
 The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](/installation#install-from-source)). From any other directory, Python can't find `benchmark`. Install its dependencies in the client environment:
 
@@ -77,7 +77,7 @@ The request kinds `compare` needs beyond speech (`--kind`): greedy chat with tex
 
 ### `fdb` {#fdb}
 
-[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is for non-commercial use only. See [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
+[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is for non-commercial use only. See [Evaluate a full-duplex model](/evaluation/full-duplex).
 
 <a id="judges-and-agreement"></a>
 
