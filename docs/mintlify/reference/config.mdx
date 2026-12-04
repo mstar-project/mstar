@@ -3,17 +3,15 @@ title: "Deployment YAML"
 description: "Required keys, placement, admission, scheduling and startup settings for a deployment."
 ---
 
-Copy the model’s [shipped YAML](../models.mdx#matrix) before changing settings. The conductor validates the config and reports problems before starting workers. Names in `node_groups` and `resources` must match the model’s declarations. See [Configure a deployment](../serving.mdx#config-files) for a working example.
+Copy the model’s [shipped YAML](/models#matrix) before changing settings. The conductor validates the config and reports problems before starting workers. Names in `node_groups` and `resources` must match the model’s declarations. See [Configure a deployment](/serving#config-files) for a working example.
 
 ## Required {#required}
 
 | Key | Meaning |
 |---|---|
-| `model` | Registry key of the model ([Supported models](../models.mdx)). |
+| `model` | Registry key of the model ([Supported models](/models)). |
 | `max_seq_len` | Must be present; startup checks only that it is. A KV cache's length limit is that cache's own `max_seq_len` under `resources`. |
-| `node_groups` | List of placements ([node_groups entries](./config.mdx#node-groups)). |
-
-<a name="node-groups"></a>
+| `node_groups` | List of placements ([node_groups entries](/reference/config#node-groups)). |
 
 ## node_groups entries {#node-groups}
 
@@ -23,7 +21,7 @@ Copy the model’s [shipped YAML](../models.mdx#matrix) before changing settings
 | `ranks` | required | Worker ranks that run them. Rank `n` runs on device `n` unless `rank_devices` maps it. |
 | `graph_walks` | every walk | Only these walks of the nodes run on these ranks. |
 | `tp_size` | `1` | Tensor-parallel degree. The model must declare the node TP-enabled. |
-| `sp_size` | `1` | Number of sequence-parallel ranks per instance. The [`SeqShard` exchange setting](../contributing/state-contract.mdx#resource-notes) selects `auto`, `ulysses`, `all_gather`, `ring` or `none`. |
+| `sp_size` | `1` | Number of sequence-parallel ranks per instance. The [`SeqShard` exchange setting](/contributing/state-contract#resource-notes) selects `auto`, `ulysses`, `all_gather`, `ring` or `none`. |
 | `cfg_size` | `1` | Ranks the node's guidance branches are split over. It must divide the branch count. |
 | `ep_config` | experts TP-sharded | How MoE experts split over the group (table below). |
 | `side_stream` | `false` | Run the node's steps on a second CUDA stream beside the worker's main chain, for the walks its submodule declares in `side_stream_walks`. |
@@ -52,11 +50,9 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | Key | Default | Meaning |
 |---|---|---|
 | `model_kwargs` | none | Arguments to the model's constructor, fixed at startup. Each model's page lists the ones it reads. |
-| `autocast_dtype` | the model's | Model-wide dtype that nodes are cast to and run under autocast in, unless a node sets its own: a torch dtype name such as `bfloat16` or `float16`, or `null`. A model that runs without autocast refuses any value but `null`. |
-| `resources` | the model's | Overrides per declared resource, keyed by the model's resource names ([Resource overrides](../serving.mdx#resources)). An unknown resource or key fails at startup. `resources: lora:` holds [LoRA adapters](../models/lora.mdx). |
-| `knobs` | see [knobs](./config.mdx#knobs) | Engine knobs by name. |
-
-<a name="admission"></a>
+| `nodes` | the model's | Per placed node, `precision` with `param_dtype`, `fp32_modules` and `autocast`, which can only tighten the model's precision policy ([Node precision](/serving#node-precision)). An unplaced node or unknown key fails at startup. The former top-level `autocast_dtype` also fails at startup. |
+| `resources` | the model's | Overrides per declared resource, keyed by the model's resource names ([Resource overrides](/serving#resources)). A paged or ring KV cache, attention or `lora` block also takes `dtype` ([Resource dtypes](/contributing/state-contract#resource-dtype)). An unknown resource or key fails at startup. `resources: lora:` holds [LoRA adapters](/models/lora). |
+| `knobs` | see [knobs](/reference/config#knobs) | Engine knobs by name. |
 
 ## Admission and memory {#admission}
 
@@ -65,17 +61,15 @@ A group's `ranks` form lockstep instances of `cfg_size * sp_size * tp_size` rank
 | `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. |
 | `unpausable_outputs` | `[audio]` | Output modalities a pause would break. A request that streams one of them reserves its whole KV footprint and is never preempted once it starts. `[]` gives a faster first chunk under KV pressure, at the cost of a pause when such a request is preempted. |
 | `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker for the prompts that dropped requests are rebuilt from. `0` turns dropping off on that node. |
-| `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](../serving.mdx#data-parallelism)). Each from 0 to 1e6; `load: 0` with `prefix` above 0 is refused. |
+| `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each from 0 to 1e6; `load: 0` with `prefix` above 0 is refused. |
 
-For sizing and preemption behavior, see [KV admission](../serving.mdx#kv-admission).
-
-<a name="scheduling"></a>
+For sizing and preemption behavior, see [KV admission](/serving#kv-admission).
 
 ## Steps and scheduling {#scheduling}
 
 | Key | Default | Meaning |
 |---|---|---|
-| `max_batch_tokens` | the model's | Per node, one token budget for every budgeted walk, or a mapping of walk to budget. `null` turns a walk's chunking off ([Chunked prefill](../serving.mdx#chunked-prefill)). |
+| `max_batch_tokens` | the model's | Per node, one token budget for every budgeted walk, or a mapping of walk to budget. `null` turns a walk's chunking off ([Chunked prefill](/serving#chunked-prefill)). |
 | `min_chunk_tokens` | `128` | Fewest tokens a cut prompt runs in a step, or the whole budget if that is smaller. |
 | `batch_builder` | `fifo` | `fifo` serves prompts in the order they started; `fair_share` splits the budget max-min fair over every waiting prompt. |
 | `can_override_mixed_max_tokens` | none | Per node, `true` lets a walk inside a combined walk take its own budget under the step's. |
@@ -89,8 +83,6 @@ For sizing and preemption behavior, see [KV admission](../serving.mdx#kv-admissi
 |---|---|---|
 | `warmup_requests` | none | Representative requests run before the server binds to exercise selected shapes. Fields: `text`, `files` (paths or `hf://<owner>/<repo>/<path>`), `output_modalities`, `model_kwargs`, `repeat`. A failing warmup is logged and skipped. |
 | `prefill_token_buckets` | the model's | Token counts the packed graph captures are taken at (below). |
-
-<a name="prefill-token-buckets"></a>
 
 ### prefill_token_buckets {#prefill-token-buckets}
 
@@ -113,8 +105,6 @@ prefill_token_buckets:
 | `dist_timeout_s` | PyTorch's default | Timeout in seconds for the NCCL groups during weight load and warmup. Serving then goes back to PyTorch's default. |
 | `sharding_config` | the model's | `shard_dim`: a mapping of an edge or signal name to the dimension it is split along over a TP group, over the model's own. Refused on a group with `sp_size` or `cfg_size` above 1. |
 
-<a name="api-server"></a>
-
 ## API server {#api-server}
 
 | Key | Default | Meaning |
@@ -125,13 +115,11 @@ prefill_token_buckets:
 | `client_streams` | the model's | Per client stream, by edge name such as `audio_in`: `max_items`, to set or lower the limit the model declares. |
 | `ws_max_message_mb` | the HTTP body limit, `MSTAR_MAX_BODY_MB` | Largest WebSocket message read, in MiB. A larger one closes the socket with code `1009`. |
 | `ws_per_message_deflate` | `true` | Offer per-message deflate on WebSocket routes. Applies only under `--python-frontend`; `mstar-server` never offers it. |
-| `openpi` | none | For a robot policy (Pi0.5): serve openpi's policy WebSocket at `/`. Keys: `images`, `state`, `action_dims`, `metadata` ([openpi WebSocket](../clients.mdx#openpi-websocket)). |
-
-<a name="knobs"></a>
+| `openpi` | none | For a robot policy (Pi0.5): serve openpi's policy WebSocket at `/`. Keys: `images`, `state`, `action_dims`, `metadata` ([openpi WebSocket](/clients#openpi-websocket)). |
 
 ## knobs {#knobs}
 
-Set worker behavior under `knobs`, for example `knobs: {gc_gen0_threshold: 50000}`. A nonempty environment override takes precedence. Unknown keys fail validation at startup. The [environment reference](../environment_variables.mdx#worker-scheduling) explains the defaults and runtime effects.
+Set worker behavior under `knobs`, for example `knobs: {gc_gen0_threshold: 50000}`. A nonempty environment override takes precedence. Unknown keys fail validation at startup. The [environment reference](/environment_variables#worker-scheduling) explains the defaults and runtime effects.
 
 | YAML key | Environment override | Values or unit |
 |---|---|---|
@@ -143,7 +131,7 @@ Set worker behavior under `knobs`, for example `knobs: {gc_gen0_threshold: 50000
 | `kv_pinned_indptrs` | `MSTAR_KV_PINNED_INDPTRS` | Boolean |
 | `gc_gen0_threshold` | `MSTAR_GC_GEN0_THRESHOLD` | Generation-0 allocation threshold |
 | `pre_plan` | `MSTAR_PRE_PLAN_SPEC` | Boolean |
-| `compile_deterministic` | `MSTAR_COMPILE_DETERMINISTIC` | Boolean, [Qwen3.5 decode](../environment_variables.mdx#compilation) |
+| `compile_deterministic` | `MSTAR_COMPILE_DETERMINISTIC` | Boolean, [Qwen3.5 decode](/environment_variables#compilation) |
 | `step_threads` | `MSTAR_STEP_THREADS` | `threaded` or `serial` |
 | `step_thread_core` | `MSTAR_STEP_THREAD_CORE` | `auto`, `always`, `siblings`, `off` or a nonnegative CPU number |
 | `idle_hold` | `MSTAR_IDLE_HOLD` | `off` or `qos` |

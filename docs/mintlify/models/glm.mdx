@@ -9,11 +9,9 @@ Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.
 
 The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight 80 GB GPUs and roughly 306 GB of weights. For local weights set `model_kwargs.checkpoint_path`.
 
-<a name="run-glm52"></a>
-
 ### `glm52` {#run-glm52}
 
-Text → text. The default `glm52_tp8.yaml` uses 8 GPUs. The weights use MIT.
+Text → text. The default `glm52_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.2-FP8) use MIT.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[glm]"
@@ -22,11 +20,9 @@ mstar serve glm52
 
 [Send the request](#reply).
 
-<a name="run-glm5-next"></a>
-
 ### `glm5_next` {#run-glm5-next}
 
-Text → text. The default `glm5_next_tp8.yaml` uses 8 GPUs. The weights use MIT.
+Text → text. The default `glm5_next_tp8.yaml` uses 8 GPUs. The [weights](https://huggingface.co/zai-org/GLM-5.3-Flash) use MIT.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[glm]"
@@ -38,8 +34,6 @@ mstar serve glm5_next
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="reply"></a>
 
 ### Generate text {#reply}
 
@@ -83,7 +77,7 @@ print(text.decode())
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

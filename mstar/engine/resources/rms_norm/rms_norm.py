@@ -3,15 +3,17 @@
 The operators keep fused accelerator implementations behind stable
 ``mstar::rms_norm`` and ``mstar::fused_add_rms_norm`` graph boundaries. NVIDIA
 GPUs run FlashInfer, AMD GPUs FlashInfer's ROCm fork, XPU vllm-xpu-kernels, and
-other devices the portable PyTorch implementation. ``mstar::fused_add_rms_norm``
-is the in-place residual add + RMSNorm: the fused kernel in half precision, the
-unfused add and norm elsewhere.
+other devices the portable PyTorch implementation. The fused kernels take fp16
+and bf16 only, so an fp32 input on a GPU runs the portable path too.
+``mstar::fused_add_rms_norm`` is the in-place residual add + RMSNorm: the fused
+kernel in half precision, the unfused add and norm elsewhere.
 """
 
 import torch
 
-from mstar.engine.node_dtype import warn_implicit_downcast
 from mstar.platforms.dispatch import PlatformDispatch
+
+_FUSED_DTYPES = (torch.float16, torch.bfloat16)
 
 
 def _prepare_inputs(
@@ -19,16 +21,16 @@ def _prepare_inputs(
     weight: torch.Tensor,
     norm_dtype: torch.dtype | None,
 ) -> tuple[torch.Tensor, torch.Tensor, torch.dtype]:
-    """Apply the dtype contract shared by every RMSNorm kernel."""
+    """Apply the dtype contract shared by every RMSNorm kernel: ``norm_dtype``
+    if given, else the autocast dtype of a node whose policy runs under autocast,
+    else ``x``'s own. A node with autocast off runs with it disabled, so it never
+    sees an enclosing one."""
     orig_dtype = x.dtype
     device_type = x.device.type
     if norm_dtype is not None:
         x = x.to(norm_dtype)
     elif torch.is_autocast_enabled(device_type):
         x = x.to(torch.get_autocast_dtype(device_type))
-    elif x.dtype == torch.float32 and device_type == "cuda":
-        warn_implicit_downcast("rms_norm", x.dtype, torch.bfloat16)
-        x = x.to(torch.bfloat16)
     if weight.dtype != x.dtype:
         weight = weight.to(x.dtype)
     return x, weight, orig_dtype
@@ -43,9 +45,13 @@ def rms_norm(
 ) -> torch.Tensor:
     """Portable RMSNorm fallback, returned in ``x``'s original dtype."""
     x, weight, orig_dtype = _prepare_inputs(x, weight, norm_dtype)
+    return _rms_norm_portable(x, weight, eps).to(orig_dtype)
+
+
+def _rms_norm_portable(x: torch.Tensor, weight: torch.Tensor, eps: float) -> torch.Tensor:
     variance = x.float().pow(2).mean(dim=-1, keepdim=True)
     output = x * torch.rsqrt(variance + eps).to(x.dtype)
-    return (output * weight).to(orig_dtype)
+    return output * weight
 
 
 def _flashinfer_rmsnorm():
@@ -72,6 +78,8 @@ def _rms_norm_cuda(
     norm_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     x, weight, orig_dtype = _prepare_inputs(x, weight, norm_dtype)
+    if x.dtype not in _FUSED_DTYPES:
+        return _rms_norm_portable(x, weight, eps).to(orig_dtype)
     return _rmsnorm(x, weight, eps=eps).to(orig_dtype)
 
 

@@ -93,7 +93,7 @@ def ring_config() -> RingKVConfig:
 
 def kv_info(kv_config) -> EngineResourceInfo:
     kv_spec = KVSpec(resource_key="kv", nodes={"node"}, config=kv_config)
-    return EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16, dependencies={"kv": kv_spec})
+    return EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16, dependencies={"kv": kv_spec})
 
 
 def attention_spec(**config) -> AttentionSpec:
@@ -217,7 +217,7 @@ def test_cross_attention_rejects_a_backend_it_does_not_implement():
 )
 def test_ragged_attention_builds_flashinfer(spec_class, manager_class, backend):
     spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config(backend=backend))
-    manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+    manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     assert type(manager) is manager_class
 
 
@@ -244,7 +244,7 @@ def test_explicit_ragged_dense_builds_when_the_kernel_is_present(spec_class, man
             resource_key="ragged", nodes={"node"},
             config=ragged_config(backend=RaggedAttnBackend.DENSE),
         )
-        manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+        manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is manager_class
@@ -268,7 +268,7 @@ def test_explicit_ragged_dense_falls_back_when_the_kernel_is_missing(
             config=ragged_config(backend=RaggedAttnBackend.DENSE),
         )
         with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.attn.ragged.dense"):
-            manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+            manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is manager_class
@@ -284,7 +284,7 @@ def test_block_causal_dense_falls_back_even_with_the_kernel_present(monkeypatch,
             config=ragged_config(backend=RaggedAttnBackend.DENSE),
         )
         with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.attn.ragged.dense"):
-            manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+            manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is FlashInferRaggedBlockCausalManager
@@ -520,7 +520,7 @@ def test_aiter_refuses_what_its_kernel_was_not_checked_for(rocm):
     with pytest.raises(ValueError, match="head_dim 512"):
         AttentionManager.build(attention_spec(backend=AttnBackend.AITER), kv_info(big))
     info = EngineResourceInfo(
-        device=CPU, kv_dtype=torch.float32,
+        device=CPU, compute_dtype=torch.float32,
         dependencies={"kv": KVSpec(resource_key="kv", nodes={"node"}, config=paged(128))},
     )
     with pytest.raises(ValueError, match="KV dtype"):
@@ -549,7 +549,7 @@ def test_rocm_ragged_with_neither_is_a_startup_error(rocm):
 def test_rocm_ragged_builds_aiter(rocm, spec_class, manager_class):
     rocm()
     spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config())
-    manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+    manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     assert type(manager) is manager_class
 
 
@@ -580,7 +580,7 @@ def test_rocm_ragged_managers_are_drop_ins_for_flashinfers(rocm, spec_class, man
     def build(backend):
         spec = spec_class(resource_key="ragged", nodes={"node"}, config=ragged_config(backend=backend))
         apply_yaml_overrides([spec], {"resources": {"ragged": {"max_segments_per_request": 3}}})
-        return build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+        return build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
 
     flashinfer, rocm_default = build(RaggedAttnBackend.FLASHINFER), build(RaggedAttnBackend.AUTO)
     assert type(rocm_default) is manager_class
@@ -604,7 +604,7 @@ def shard_info(splits: bool, sp: int = 1, **dependencies) -> EngineResourceInfo:
         tp_group=types.SimpleNamespace(world_size=1), sp_group=types.SimpleNamespace(world_size=sp),
     )
     return EngineResourceInfo(
-        device=CPU, kv_dtype=torch.bfloat16, joint_comm_group=joint, dependencies={"seq": seq, **dependencies},
+        device=CPU, compute_dtype=torch.bfloat16, joint_comm_group=joint, dependencies={"seq": seq, **dependencies},
     )
 
 
@@ -650,7 +650,7 @@ def test_rocm_key_prefix_auto_is_dense(rocm, monkeypatch):
     _clear_fa3_caches()
     try:
         spec = RaggedKeyPrefixAttentionSpec(resource_key="ragged", nodes={"node"}, config=ragged_config())
-        manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+        manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     finally:
         _clear_fa3_caches()
     assert type(manager) is DenseRaggedKeyPrefixManager
@@ -794,7 +794,7 @@ def test_rocm_block_causal_auto_builds_flashinfer(rocm):
     spec = RaggedBlockCausalAttentionSpec(
         resource_key="ragged", nodes={"node"}, config=ragged_config(), block_size=4,
     )
-    manager = build_resource(spec, EngineResourceInfo(device=CPU, kv_dtype=torch.bfloat16))
+    manager = build_resource(spec, EngineResourceInfo(device=CPU, compute_dtype=torch.bfloat16))
     assert type(manager) is FlashInferRaggedBlockCausalManager
 
 

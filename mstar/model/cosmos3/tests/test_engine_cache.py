@@ -373,7 +373,7 @@ def _engine_resources(model, rids, device, dtype, max_num_pages=64, backend=None
                 device=torch.device(device),
                 joint_comm_group=groups,
                 transfer_engine_info=transfer,
-                kv_dtype=dtype,
+                compute_dtype=dtype,
                 # the attention specs name the cache they run over (engine.py
                 # resolves `depends_on` the same way)
                 dependencies={key: specs_by_key[key] for key in spec.depends_on()},
@@ -1099,12 +1099,12 @@ def _run_accelerator_graph_denoise(ctx):
     groups = JointGroups(
         tp_group=CommGroup.trivial(), sp_group=CommGroup.trivial(), instance=CommGroup.trivial(),
     )
-    # The runner's autocast scope is the engine's: none for a node that pins
-    # its own precision (the DiT forwards run native bf16), else the model's.
+    # The runner's autocast scope is the engine's: the node policy's (the DiT
+    # runs native bf16, without autocast).
     cg_runner = AcceleratorGraphRunner(
         submodule_name="dit", submodule=dit, resources=resources,
         step_runner=StepRunner(resources), device=dev,
-        autocast_dtype=None if dit.disable_autocast else model.get_autocast_dtype(),
+        autocast_dtype=model.get_node_precision("dit").autocast_dtype,
         joint_comm_group=groups, num_slots=1, head_shards=groups.world_size,
     )
     cg_runner.warmup_and_capture()

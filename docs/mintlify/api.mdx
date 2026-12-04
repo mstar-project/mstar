@@ -3,7 +3,7 @@ title: "Python SDK reference"
 description: "Look up client methods, stream events and the binary format of returned media."
 ---
 
-`MStarClient` wraps `POST /generate` and ships with `mstar-ai`. Create one client per server address and reuse its session. For a first request, see [Send requests](./clients.mdx#python-sdk).
+`MStarClient` wraps `POST /generate` and ships with `mstar-ai`. Create one client per server address and reuse its session. For a first request, see [Send requests](/clients#python-sdk).
 
 ## Construct a client {#constructor}
 
@@ -36,7 +36,7 @@ client = MStarClient("http://localhost:8000", timeout=600)
 | `voices()` | Preset voice IDs from `/v1/audio/voices`, when available. |
 | `health()` | Returns `True` when `/health` reports `healthy`. Returns `False` on a failed check or connection error. |
 
-Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](./clients.mdx#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
+Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/clients#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
 
 ## Read results {#result-types}
 

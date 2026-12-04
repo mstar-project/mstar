@@ -9,11 +9,9 @@ LTX-2.5 makes a video with synchronized 48 kHz stereo audio from a text prompt. 
 
 Accept the LTX-2.x Community License for the [gated checkpoint](https://huggingface.co/Lightricks/LTX-2.5-Diffusers). Put `ffmpeg` on the server’s path to mux audio and video. The video generation endpoint uses `ffprobe` to check a requested frame rate. The native API returns video and audio separately.
 
-<a name="run-ltx2-5"></a>
-
 ### `ltx2_5` {#run-ltx2-5}
 
-Text → video, audio. The default `ltx2_5.yaml` uses 2 GPUs. Beta. The weights use LTX-2.x Community License.
+Text → video, audio. The default `ltx2_5.yaml` uses 2 GPUs. Beta. The [weights](https://huggingface.co/Lightricks/LTX-2.5-Diffusers) use LTX-2.x Community License.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[all]"
@@ -25,8 +23,6 @@ mstar serve ltx2_5
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="generate-video"></a>
 
 ### Generate a clip {#generate-video}
 
@@ -79,7 +75,7 @@ with open("clip.mp4", "wb") as file:
 | `configs/ltx2_5_tp2.yaml` | 2 | `tp_size: 2` on the DiT | Captures both 544x960 and 1088x1920, so `two_stage` replays graphs in both stages. |
 | `configs/ltx2_5_sp2.yaml` | 2 | `sp_size: 2` on the DiT | Each rank holds the whole DiT and half the video tokens. Captures 544x960 only. |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

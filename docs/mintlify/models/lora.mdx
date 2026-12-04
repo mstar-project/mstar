@@ -18,8 +18,6 @@ Load several PEFT LoRA adapters into one deployment and choose an adapter per re
 
 Phi-4 uses its built-in vision and speech adapters for media requests. Extra slots can serve a user adapter on text-only requests. See [GPU checks by model](https://github.com/mstar-project/mstar/blob/main/benchmark/lora/README.md).
 
-<a name="configure"></a>
-
 ## Name an adapter {#configure}
 
 In a copy of the serving config, add a `lora` entry to `resources`. Replace the sample path with a PEFT directory or safetensors file trained for the chosen checkpoint.
@@ -46,8 +44,6 @@ curl -sS http://localhost:8000/v1/chat/completions -H 'Content-Type: application
 ```
 
 For native `/generate`, pass `"lora_adapter": "sql"` in `model_kwargs`. To use the base weights on this route, omit `lora_adapter`. On an OpenAI route, set `model` to the base model’s name.
-
-<a name="runtime-updates"></a>
 
 ## Load or unload after startup {#runtime-updates}
 

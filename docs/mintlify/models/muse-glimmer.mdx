@@ -9,11 +9,9 @@ Muse-Glimmer-30B accepts text and images. Its reply contains separate channels a
 
 The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Use `muse_glimmer_tp2.yaml` on two 80 GB GPUs.
 
-<a name="run-muse-glimmer"></a>
-
 ### `muse_glimmer` {#run-muse-glimmer}
 
-Text, image → text. The default `muse_glimmer.yaml` uses 1 GPU. Beta. The weights use Apache-2.0.
+Text, image → text. The default `muse_glimmer.yaml` uses 1 GPU. Beta. The [weights](https://huggingface.co/meta-models/Muse-Glimmer-30B) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -25,8 +23,6 @@ mstar serve muse_glimmer
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="describe-image"></a>
 
 ### Ask about an image {#describe-image}
 
@@ -73,7 +69,7 @@ print(text.decode())
 
 Both keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

@@ -5,18 +5,23 @@ description: "Transcribe a recording, request word times or display live caption
 
 Use the file upload endpoint for a complete recording. Use Qwen3-ASR over a WebSocket when an application needs partial transcripts while someone is speaking.
 
+<a id="whisper"></a>
+
 ## Choose a recognizer {#models}
 
 | Need | Choose | What you get |
 | --- | --- | --- |
-| Word or segment times | [Whisper large or large-v3-turbo](./models/whisper-qwen-asr.mdx) | Timestamps with each word or segment. For word times, keep the decoder on one GPU. |
-| Live captions | [Qwen3-ASR 0.6B or 1.7B](./models/whisper-qwen-asr.mdx) | Partial and final transcripts in 30 languages. |
-| Translation to or from English | [Canary](./models/fastconformer-asr.mdx) | Translation between English and the supported European languages. Canary-Qwen is English-only. |
-| European languages or locale prompts | [Parakeet or Nemotron ASR](./models/fastconformer-asr.mdx) | Parakeet detects the language. Nemotron accepts a locale or `auto`. |
-| Broad language coverage | [Omnilingual CTC](./models/omnilingual-asr.mdx) | Transcription across more than 1,600 languages without a language label. |
-| Higgs Audio checkpoint | [Higgs Audio v3 STT](./models/higgs-audio.mdx) | Text transcription in 30-second windows. |
+| Word or segment times | [Whisper large or large-v3-turbo](/models/whisper-qwen-asr) | Timestamps with each word or segment. For word times, keep the decoder on one GPU. |
+| Live captions | [Qwen3-ASR 0.6B or 1.7B](/models/whisper-qwen-asr) | Partial and final transcripts in 30 languages. |
+| Translation to or from English | [Canary](/models/fastconformer-asr) | Translation between English and the supported European languages. Canary-Qwen is English-only. |
+| European languages or locale prompts | [Parakeet or Nemotron ASR](/models/fastconformer-asr) | Parakeet detects the language. Nemotron accepts a locale or `auto`. |
+| Broad language coverage | [Omnilingual CTC](/models/omnilingual-asr) | Transcription across more than 1,600 languages without a language label. |
+| Higgs Audio checkpoint | [Higgs Audio v3 STT](/models/higgs-audio) | Text transcription in 30-second windows. |
 
-<a name="whisper" id="whisper" href="./models/whisper-qwen-asr.mdx#options">Whisper file transcription and settings</a>.
+[Whisper file transcription and settings](/models/whisper-qwen-asr#options).
+
+<a id="serving-notes"></a>
+<a id="qwen3-asr"></a>
 
 ## Transcribe a file with word times {#transcribe-a-file}
 
@@ -35,13 +40,11 @@ curl --fail http://localhost:8000/v1/audio/transcriptions \
 
 Read `text` for the transcript and `words` for start and end times in seconds. Other recognizers can return one segment per audio window in a timed response format. Those segment boundaries describe chunking rather than word alignment.
 
-<a name="serving-notes" id="serving-notes" href="./models/whisper-qwen-asr.mdx#options">Long recordings and window settings</a>.
+[Long recordings and window settings](/models/whisper-qwen-asr#options).
 
 Uploads may be up to 30 minutes and 512 MiB. The endpoint splits long uploads into windows that end at quiet points. The native SDK’s `client.transcribe()` sends a single generation request instead. With Whisper it consumes only the first 30 seconds. Use the upload endpoint when you need the whole recording. Files such as M4A or WebM need TorchCodec and FFmpeg’s shared libraries.
 
-<a name="qwen3-asr" id="qwen3-asr" href="./models/whisper-qwen-asr.mdx#options">Live Qwen3-ASR sessions and settings</a>.
-
-<a name="realtime"></a>
+[Live Qwen3-ASR sessions and settings](/models/whisper-qwen-asr#options).
 
 ## Read a live transcript {#realtime}
 
@@ -54,15 +57,11 @@ Start `mstar serve qwen3_asr_realtime` after stopping your file-transcription se
 
 An utterance can contain up to 300 seconds. With client turn detection, commit or clear before appending more. To let the server detect turns, install the `vad` extra and select `server_vad`. A [runnable client](https://github.com/mstar-project/mstar/blob/main/benchmark/asr_realtime_bench.py) shows concurrent audio upload and event handling.
 
-<a name="tuning"></a>
-
 ## Tune window size and concurrency {#tuning}
 
 The upload route normally windows Qwen3-ASR at 30 seconds. Omnilingual consumes up to 20 seconds whole and splits longer uploads into windows up to 16 seconds. Other adapters use their model clip limit. Set `window_seconds` on an upload to choose a window from 5 seconds up to the model limit. Large windows on Qwen3-ASR increase per-request KV usage.
 
-The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. On one H200 with the host CPU governor set to `schedutil`, serial execution raised Whisper Turbo throughput by 59% at concurrency 4 and 67% at concurrency 16. Qwen3-ASR gained 77% and 63% in the same runs. The client sent 30-second windows without CPU pinning. With the CPU clock held fixed, the three threading modes were within 2% at those concurrencies.
-
-<a name="benchmarks-and-parity"></a>
+The file-serving configs `whisper_large_v3_turbo.yaml` and `qwen3_asr.yaml` set `knobs.step_threads: serial`. On one H200 with the host CPU governor set to `schedutil`, serial execution raised Whisper Turbo throughput by 59% at concurrency 4 and 67% at concurrency 16. Qwen3-ASR gained 77% and 63% in the same runs. The client sent 30-second windows without CPU pinning. With the CPU clock held fixed, the three threading modes were within 2% at those concurrencies. Use the file benchmark below to compare changes on your host.
 
 ## Check accuracy and latency {#benchmarks-and-parity}
 

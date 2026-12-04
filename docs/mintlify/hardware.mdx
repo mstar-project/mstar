@@ -4,16 +4,16 @@ sidebarTitle: "Hardware"
 description: "Match a model and a deployment config to an NVIDIA, AMD, or Intel GPU."
 ---
 
-Linux with NVIDIA GPUs is the supported serving platform. AMD ROCm support is in progress. Start with the model’s [default GPU count and config](./models.mdx#matrix). The count describes placement. Memory use also depends on the weights, input size, KV cache, and capture settings. Check the family guide for the configuration that was exercised.
+Linux with NVIDIA GPUs is the supported serving platform. AMD ROCm support is in progress. Start with the model’s [default GPU count and config](/models#matrix). The count describes placement. Memory use also depends on the weights, input size, KV cache, and capture settings. Check the family guide for the configuration that was exercised.
 
 ## Platform support {#platforms}
 
-| Platform | Evidence and scope | Installation |
+| Platform | Support | Installation |
 | --- | --- | --- |
-| NVIDIA H100/H200 and Blackwell B200/GB200/B300 | The repository includes runs, configs, or tuned kernels for these GPUs. The model guide gives workload-specific evidence. | [Linux wheel](./installation.mdx#install-from-pypi) |
-| NVIDIA Ampere, Ada and RTX Blackwell | Support varies by model and kernel. The project records a Wan2.2 VAE memory check on an RTX 5090. | [CUDA toolkit](./installation.mdx#cuda-toolkit) |
-| AMD Instinct | ROCm support is in progress. End-to-end serving on AMD is unverified here. The AMD FlashInfer fork used by autoregressive models targets `gfx942` and `gfx950`. | [ROCm from source](./installation.mdx#rocm-flashinfer) |
-| Intel XPU | BAGEL has configurations for three and seven Intel GPUs. | [XPU container](./installation.mdx#docker) |
+| NVIDIA H100/H200 and Blackwell B200/GB200/B300 | Supported | [Linux wheel](/installation#install-from-pypi) |
+| NVIDIA Ampere, Ada and RTX Blackwell | Varies by model and kernel | [CUDA toolkit](/installation#cuda-toolkit) |
+| AMD Instinct `gfx942` and `gfx950` | In progress | [ROCm from source](/installation#rocm-flashinfer) |
+| Intel XPU | BAGEL only | [XPU container](/installation#docker) |
 
 CPU-only machines can run the CPU tests. Serving requires an accelerator.
 
@@ -23,17 +23,13 @@ Hopper-specific kernels include the fused Qwen3-TTS depth kernel and the GLM SM9
 
 If a Blackwell `sm_100` or `sm_103` launch logs a warning about Triton’s assembler, point `TRITON_PTXAS_BLACKWELL_PATH` at ptxas 13.1.115 or newer. The runtime first tries the copy bundled with PyTorch. For per-device kernel measurements, see the [kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables).
 
-<a name="amd"></a>
-
 ## AMD Instinct {#amd}
 
-ROCm support is in progress on main. Use a ROCm build of PyTorch and install the AMD attention libraries from the [source installation guide](./installation.mdx#rocm-flashinfer). M\* uses AITER for eligible paged, cross, and ragged attention. Windowed attention and some page sizes require AMD’s FlashInfer fork. Configs that use NVIDIA MPS to share a GPU between workers need a different placement on AMD. These ROCm changes landed on main after the 0.3.0 release.
-
-<a name="intel-xpu"></a>
+ROCm support is in progress on main. Use a ROCm build of PyTorch and install the AMD attention libraries from the [source installation guide](/installation#rocm-flashinfer). M\* uses AITER for eligible paged, cross, and ragged attention. Windowed attention and some page sizes require AMD’s FlashInfer fork. Configs that use NVIDIA MPS to share a GPU between workers need a different placement on AMD. These ROCm changes landed on main after the 0.3.0 release.
 
 ## Intel XPU {#intel-xpu}
 
-The [XPU container](./installation.mdx#docker) includes the `bagel_xpu` dependencies. Use a shipped config that selects `xpu_paged` attention.
+The [XPU container](/installation#docker) includes the `bagel_xpu` dependencies. Use a shipped config that selects `xpu_paged` attention.
 
 | Config | Placement |
 | --- | --- |

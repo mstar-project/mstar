@@ -9,13 +9,9 @@ Use FLUX.2 klein for text-to-image or a reference-image edit. Choose `flux2_klei
 
 Every default fits its stages on one GPU. Access to the 9B weights is gated. Check the [9B checkpoint terms](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) and obtain download access before starting it.
 
-<a name="run-flux2-klein"></a>
-
 ### `flux2_klein` {#run-flux2-klein}
 
-Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The weights use Apache-2.0.
-
-The November 27, 2026 snippet run exercised image generation and editing on one H200.
+Text, image → image. The default `flux2_klein.yaml` uses 1 GPU. The [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-4B) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
@@ -24,11 +20,9 @@ mstar serve flux2_klein
 
 [Send the request](#generate-image).
 
-<a name="run-flux2-klein-9b"></a>
-
 ### `flux2_klein_9b` {#run-flux2-klein-9b}
 
-Text, image → image. The default `flux2_klein_9b.yaml` uses 1 GPU. The weights use FLUX Non-Commercial.
+Text, image → image. The default `flux2_klein_9b.yaml` uses 1 GPU. The [weights](https://huggingface.co/black-forest-labs/FLUX.2-klein-9B) use FLUX Non-Commercial.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
@@ -37,13 +31,9 @@ mstar serve flux2_klein_9b
 
 [Send the request](#generate-image).
 
-<a name="run-z-image-turbo"></a>
-
 ### `z_image_turbo` {#run-z-image-turbo}
 
-Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The weights use Apache-2.0.
-
-A 256 × 256 image was generated on one H200 on November 27, 2026.
+Text → image. The default `z_image_turbo.yaml` uses 1 GPU. The [weights](https://huggingface.co/Tongyi-MAI/Z-Image-Turbo) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[flux2_klein]"
@@ -55,8 +45,6 @@ mstar serve z_image_turbo
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="generate-image"></a>
 
 ### Generate an image {#generate-image}
 
@@ -93,9 +81,7 @@ curl -fsS http://localhost:8000/v1/images/generations \
 
 Each captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
-
-<a name="options"></a>
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -126,4 +112,4 @@ With the earlier compiled VAE, plain compilation with eager rounding gave median
 
 - Z-Image refuses reference images and sides over 8192 px.
 - `/v1/images/edits` takes one image and no mask. Send several reference images through the SDK or `/generate`.
-- klein's `lora` is a merge at load, not a per-request adapter, and a DoRA adapter is refused. Neither model serves [per-request LoRA](./lora.mdx).
+- klein's `lora` is a merge at load, not a per-request adapter, and a DoRA adapter is refused. Neither model serves [per-request LoRA](/models/lora).

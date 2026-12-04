@@ -9,11 +9,9 @@ MiniMax-H3 generates video with audio from a prompt and optional first and last 
 
 The video generation endpoint uses `ffmpeg` to mux the AAC track and `ffprobe` to check a requested frame rate. The model accepts only 24 fps.
 
-<a name="run-minimax-h3"></a>
-
 ### `minimax_h3` {#run-minimax-h3}
 
-Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The weights use the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
+Text, image → video, audio. The default `minimax_h3.yaml` uses 4 GPUs. Beta. The [weights](https://huggingface.co/MiniMaxAI/MiniMax-H3) use the [MiniMax H3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-H3/blob/main/LICENSE).
 
 The SP2 video deployment ran on two H200 GPUs. [PR #1155](https://github.com/mstar-project/mstar/pull/1155).
 
@@ -27,8 +25,6 @@ mstar serve minimax_h3
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="generate-video"></a>
 
 ### Generate a clip {#generate-video}
 
@@ -72,8 +68,6 @@ with open("clip.mp4", "wb") as file:
 '
 ```
 
-<a name="configs"></a>
-
 ## Deployment configs {#configs}
 
 | File | GPUs | Parallelism | When to use |
@@ -87,9 +81,7 @@ In the SP configs the video decoder runs in the DiT's SP group, and each rank de
 
 On the earlier sequence-parallel implementation, a 1344×768 clip took 76.8 s on four H200s and 39.4 s on eight. These are medians of three text-only requests after warmup, one at a time, with 124 frames, 49 DiT forwards and seed 0. The measurements predate moving the DiT and decoder onto the sequence shard. [Benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3/bench_video.py)
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
-
-<a name="options"></a>
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

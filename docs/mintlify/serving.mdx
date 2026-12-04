@@ -3,9 +3,9 @@ title: "Configure a deployment"
 description: "Choose a model configuration, place workers on GPUs, and set limits for concurrent requests."
 ---
 
-Start with a shipped configuration that fits your hardware. Each entry in the [model catalog](./models.mdx#matrix) gives the launch key, default YAML and GPU count. Use a copy of that YAML to change placement or memory limits.
+Start with a shipped configuration that fits your hardware. Each entry in the [model catalog](/models#matrix) gives the launch key, default YAML and GPU count. Use a copy of that YAML to change placement or memory limits.
 
-<a name="mstar-serve"></a>
+<a id="mstar-serve-1"></a>
 
 ## Start a server {#mstar-serve}
 
@@ -15,13 +15,11 @@ For Qwen3-Omni’s default two-GPU configuration, run:
 mstar serve qwen3_omni --gpus 0,1 --host 127.0.0.1
 ```
 
-In another terminal, wait for `curl -fsS http://127.0.0.1:8000/health` to return `{"status":"healthy"}`. The launcher prints its banner before loading weights. See [cold start](./cold-start.mdx) for typical timings and startup errors.
+In another terminal, wait for `curl -fsS http://127.0.0.1:8000/health` to return `{"status":"healthy"}`. The launcher prints its banner before loading weights. See [cold start](/cold-start) for typical timings and startup errors.
 
 To run a second deployment, give it its own GPUs and port. The launcher derives a separate socket directory from the port.
 
-<a name="mstar-serve-1" id="mstar-serve-1" href="./reference/cli.mdx#mstar-serve">Launch from a YAML file with <code>mstar-serve</code></a>.
-
-<a name="custom-configs"></a>
+[Launch from a YAML file with `mstar-serve`](/reference/cli#mstar-serve).
 
 ## Use a custom YAML {#custom-configs}
 
@@ -32,9 +30,7 @@ python -c 'from importlib.resources import files; from pathlib import Path; Path
 mstar serve qwen3_5_9b --config my_qwen.yaml --host 127.0.0.1
 ```
 
-The `model:` field in your YAML selects the model. Keep the positional launch key consistent with it so the startup examples match. To launch a YAML directly on one machine, use `mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM`. This lower-level command defaults to RDMA. [CLI reference](./reference/cli.mdx)
-
-<a name="config-files"></a>
+The `model:` field in your YAML selects the model. Keep the positional launch key consistent with it so the startup examples match. To launch a YAML directly on one machine, use `mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM`. This lower-level command defaults to RDMA. [CLI reference](/reference/cli)
 
 ## Read a deployment config {#config-files}
 
@@ -49,8 +45,6 @@ node_groups:
   - {node_names: [LLM], ranks: [0]}
 ```
 
-<a name="resources"></a>
-
 ### Size a resource {#resources}
 
 Use the resource name the model declares. For example, Qwen3-Omni calls its Thinker cache `thinker_kv`. The following override sets its device and host page pools. An unknown resource name or field fails deployment validation. [Qwen3-Omni config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_2gpu.yaml)
@@ -64,17 +58,28 @@ resources:
 
 A single-rank replica can reuse prefixes cached on that replica. To share prefix decisions across ranks in a TP group, set `prefix_cache_tp: true` and `cpu_offload_pages: 0`. All nodes and walks that use that pool must run in that one group. [Replica routing](#data-parallelism)
 
-Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs`. Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](./contributing/state-contract.mdx)
+Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs`. Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](/contributing/state-contract)
 
-<a name="kv-admission"></a>
+`dtype`, for example `dtype: bfloat16`, sets the dtype a resource stores in, or the dtype an attention plans its kernel in. Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. The value is a torch dtype name such as `bfloat16` or `torch.bfloat16`, and must be a float of 16 bits or more. fp8 and fp4 fail at load, since a quantized cache needs scales rather than a cast. FlashInfer and dense attention take float16 and bfloat16 only, so a float32 paged cache read through them fails at load. Without `dtype`, a resource takes the dtype the model declares for it, then, for an attention, its KV cache’s dtype, then the dtype its nodes compute in. A recurrent pool sets its state’s dtype with `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype)
+
+### Set a node’s precision {#node-precision}
+
+The model gives each node a precision policy: the dtype its parameters are cast to, the modules kept in fp32, and whether its forward runs under autocast. Autocast is off unless the model turns it on. A `nodes:` block tightens the policy for one deployment:
+
+```yaml
+nodes:
+  LLM:
+    precision:
+      param_dtype: float32     # also: fp32_modules: [...], autocast: false
+```
+
+The block can turn autocast off but not on, and add fp32 modules but not remove the model’s. It cannot set `param_dtype` on a node that keeps its build dtypes. Widening a tensor that the model allocates in a narrower dtype fails at load, because its weights would already be rounded. For example, `param_dtype: float32` or an added fp32 module fails on a node whose model builds it in bfloat16 regardless of the policy. An unplaced node or an unknown key also fails at startup. The top-level `autocast_dtype` key is no longer read, and setting it fails at startup. [Node precision](/adding_models#node-precision)
 
 ### Bound concurrency and KV pressure {#kv-admission}
 
-`max_concurrent_requests` limits admitted requests. At capacity, ordinary requests queue and an incoming live-input call receives 503. Set a positive cap appropriate to your prompt and output lengths. Separately, `MSTAR_MAX_CONCURRENT_REQUESTS` limits HTTP requests at the Rust frontend. [Configuration](./reference/config.mdx#admission) · [HTTP limits](./reference/http-api.mdx#routes)
+`max_concurrent_requests` limits admitted requests. At capacity, ordinary requests queue and an incoming live-input call receives 503. Set a positive cap appropriate to your prompt and output lengths. Separately, `MSTAR_MAX_CONCURRENT_REQUESTS` limits HTTP requests at the Rust frontend. [Configuration](/reference/config#admission) · [HTTP limits](/reference/http-api#routes)
 
-While a request is running, its KV pool may need pages that other requests hold. `cpu_offload_pages` gives the pool host space for preempted requests. Rebuildable requests can also release pages and recompute from saved input. Streaming output modalities listed in `unpausable_outputs` (default `[audio]`) reserve their footprint before starting. Watch queue time, page use and preemptions together. [Metrics](./metrics.mdx#engine-workers)
-
-<a name="chunked-prefill"></a>
+While a request is running, its KV pool may need pages that other requests hold. `cpu_offload_pages` gives the pool host space for preempted requests. Rebuildable requests can also release pages and recompute from saved input. Streaming output modalities listed in `unpausable_outputs` (default `[audio]`) reserve their footprint before starting. Watch queue time, page use and preemptions together. [Metrics](/metrics#engine-workers)
 
 ### Set the prefill token budget {#chunked-prefill}
 
@@ -85,7 +90,7 @@ max_batch_tokens:
   LLM: 512
 ```
 
-For a mixed prefill/decode walk, the combined walk’s budget caps the step. For example, Qwen3-Omni accepts `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Sequence-parallel nodes with `sp_size` above one run whole prefills. [Scheduling keys](./reference/config.mdx#scheduling)
+For a mixed prefill/decode walk, the combined walk’s budget caps the step. For example, Qwen3-Omni accepts `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Sequence-parallel nodes with `sp_size` above one run whole prefills. [Scheduling keys](/reference/config#scheduling)
 
 ## Place workers {#placement}
 
@@ -109,8 +114,6 @@ node_groups:
 
 `sp_size` distributes tokens for a compatible node. `cfg_size` distributes classifier-free guidance branches. Each instance needs `cfg_size × sp_size × tp_size` ranks, with adjacent TP ranks. [Wan2.2’s four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) uses two sequence shards per guidance branch.
 
-<a name="data-parallelism"></a>
-
 ### Replicate for concurrent requests {#data-parallelism}
 
 Supply enough ranks for several complete instances. In [Qwen3.5 9B DP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_dp2.yaml), each GPU holds the entire model. The conductor chooses a replica using its current load and expected prefix-cache hit. Set `routing_weights.prefix: 0` to route by load alone.
@@ -123,13 +126,9 @@ On an EP-enabled node, `ep_config: {parallel: ep}` assigns whole experts to TP r
 
 Use `rank_devices` to place separate worker processes on one device. On NVIDIA, `mps: true` lets their kernels overlap and requires `nvidia-cuda-mps-control` on `PATH`. Give each worker a `gpu_memory_fraction` that leaves room for other workers, CUDA contexts and communication buffers. [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml)
 
-<a name="model-kwargs"></a>
-
 ## Set model defaults {#model-kwargs}
 
-The YAML’s `model_kwargs` go to the model constructor. Use them for deployment-wide choices such as a checkpoint or camera count. Sampling options, output length and voice usually belong to the individual request. [Model guides](./models.mdx) · [Generation parameters](./clients.mdx#generation-parameters)
-
-<a name="api-key"></a>
+The YAML’s `model_kwargs` go to the model constructor. Use them for deployment-wide choices such as a checkpoint or camera count. Sampling options, output length and voice usually belong to the individual request. [Model guides](/models) · [Generation parameters](/clients#generation-parameters)
 
 ## Authenticate clients {#api-key}
 
@@ -137,9 +136,7 @@ Both launchers bind `0.0.0.0` by default. For local use, pass `--host 127.0.0.1`
 
 The server warns at startup if authentication is disabled. Passing an empty `--api-key` after shell expansion turns it off even if the environment contains a key. With authentication enabled, protected WebSocket handshakes also require the key.
 
-The health, metrics and openpi health probes are public. The openpi socket also accepts `Authorization: Api-Key <key>`. A Dynamo deployment handles authentication at the Dynamo frontend or its gateway. [HTTP routes](./reference/http-api.mdx#routes)
-
-<a name="tensor-transport"></a>
+The health, metrics and openpi health probes are public. The openpi socket also accepts `Authorization: Api-Key <key>`. A Dynamo deployment handles authentication at the Dynamo frontend or its gateway. [HTTP routes](/reference/http-api#routes)
 
 ## Choose tensor transport {#tensor-transport}
 
@@ -153,21 +150,21 @@ For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`. Mooncake does
 
 Before 0.3.12.post1, a host that could reach the TCP data port could read or write worker memory (CVE-2026-103764). Two denial-of-service issues on the handshake port remain open at the minimum version, 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761).
 
-<a name="frontends"></a>
+<a id="restarts-and-the-compile-cache"></a>
 
 ## Select the HTTP frontend {#frontends}
 
-The launcher normally starts `mstar-server` after worker setup and warmup. If a source checkout reports a missing or stale binary, follow the build command in the error. The Linux wheel installs the binary into the environment’s scripts directory. `--rust-frontend-bin` selects an explicit build. `--python-frontend` selects the deprecated FastAPI frontend. [CLI options](./reference/cli.mdx#serve)
+The launcher normally starts `mstar-server` after worker setup and warmup. If a source checkout reports a missing or stale binary, follow the build command in the error. The Linux wheel installs the binary into the environment’s scripts directory. `--rust-frontend-bin` selects an explicit build. `--python-frontend` selects the deprecated FastAPI frontend. [CLI options](/reference/cli#serve)
 
-<a name="restarts-and-the-compile-cache" id="restarts-and-the-compile-cache" href="./cold-start.mdx#compile-cache">Reuse compiled kernels</a>.
+[Reuse compiled kernels](/cold-start#compile-cache).
 
-<a name="request-profiling"></a>
+<a id="serving-metrics"></a>
 
 ## Profile one request {#request-profiling}
 
-Start with `--log-stats` for a per-request timeline or `--log-stats-file stats.txt` to save it. The timeline measures wall time from input to delivery. Graph timings measure CPU work and launch time. Postprocessing may overlap the next step. For GPU waits and batch-wide costs, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). For continuous monitoring, [enable metrics](./metrics.mdx#enable).
+Start with `--log-stats` for a per-request timeline or `--log-stats-file stats.txt` to save it. The timeline measures wall time from input to delivery. Graph timings measure CPU work and launch time. Postprocessing may overlap the next step. For GPU waits and batch-wide costs, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). For continuous monitoring, [enable metrics](/metrics#enable).
 
-<a name="serving-metrics" id="serving-metrics" href="./metrics.mdx#enable">Scrape serving metrics</a>.
+[Scrape serving metrics](/metrics#enable).
 
 For example, this excerpt from a `--log-stats` timeline shows when the first output arrived and how long streaming continued.
 
@@ -184,8 +181,6 @@ Timeline:
 
 The first chunk arrived 198.6 ms after receipt (62.6 + 2.3 + 133.7). Another 683.3 ms elapsed before the last chunk. The transfer section reports time spent reading or registering tensors on each edge. Those intervals can overlap the graph timings.
 
-<a name="host-idle"></a>
-
 ## Tune CPU wakeup latency {#host-idle}
 
-If a profile shows gaps between short decode steps on an otherwise idle host, measure a representative workload before changing CPU affinity. `step_thread_core` controls thread placement. `idle_hold: qos` asks Linux to limit deep idle states and requires access to `/dev/cpu_dma_latency`. [Engine knobs](./reference/config.mdx#knobs)
+If a profile shows gaps between short decode steps on an otherwise idle host, measure a representative workload before changing CPU affinity. `step_thread_core` controls thread placement. `idle_hold: qos` asks Linux to limit deep idle states and requires access to `/dev/cpu_dma_latency`. [Engine knobs](/reference/config#knobs)

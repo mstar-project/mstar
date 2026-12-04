@@ -9,11 +9,9 @@ Ripple-65B-Preview is a text-only reasoning model. Its BF16 weights occupy about
 
 Use four 80 GB GPUs with the default config, or `ripple_65b_tp2.yaml` on two 141 GB GPUs.
 
-<a name="run-ripple-65b"></a>
-
 ### `ripple_65b` {#run-ripple-65b}
 
-Text → text. The default `ripple_65b_tp4.yaml` uses 4 GPUs. Experimental. The weights use Apache-2.0.
+Text → text. The default `ripple_65b_tp4.yaml` uses 4 GPUs. Experimental. The [weights](https://huggingface.co/ricursiveAI/Ripple-65B-Preview) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[bagel]"
@@ -25,8 +23,6 @@ mstar serve ripple_65b
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="reply"></a>
 
 ### Generate text {#reply}
 
@@ -69,7 +65,7 @@ print(text.decode())
 
 Both serve 131072 tokens a request. TP cannot go past the model's 8 KV heads.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

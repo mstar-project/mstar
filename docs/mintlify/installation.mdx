@@ -4,17 +4,13 @@ sidebarTitle: "Installation"
 description: "Install a release wheel on Linux, build current main from source, or run the CUDA and Intel XPU containers."
 ---
 
-Use the Linux wheel to serve a released model. Build from a checkout for changes on main or work on the engine. AMD ROCm support is in progress and requires a source build. The [quickstart](./quickstart.mdx) takes the wheel path through a first reply.
-
-<a name="requirements"></a>
+Use the Linux wheel to serve a released model. Build from a checkout for changes on main or work on the engine. AMD ROCm support is in progress and requires a source build. The [quickstart](/quickstart) takes the wheel path through a first reply.
 
 ## Before you install {#requirements}
 
 - On Linux x86-64 or aarch64, 0.3.0 ships native wheels for CPython 3.12, 3.13, and 3.14. Python 3.12 has the widest model-extra coverage.
-- Choose a [model](./models.mdx#matrix) and check its GPU count and extra. The examples below use BAGEL on one NVIDIA GPU.
+- Choose a [model](/models#matrix) and check its GPU count and extra. The examples below use BAGEL on one NVIDIA GPU.
 - Install [uv](https://docs.astral.sh/uv/). NVIDIA models build some kernels on first use and need a local CUDA toolkit. A CUDA 13 build of PyTorch needs driver r580 or newer. [Check your toolkit](#cuda-toolkit).
-
-<a name="install-from-pypi"></a>
 
 ## Install the Linux wheel {#install-from-pypi}
 
@@ -25,8 +21,6 @@ uv pip install --torch-backend=auto 'mstar-ai[bagel]'
 ```
 
 The distribution is `mstar-ai`; Python imports it as `mstar`. The native wheel includes the Rust extension, HTTP server, and default deployment configs. A generic Python wheel lacks the two native components required to serve. [Verify your installation](#verify).
-
-<a name="install-from-source"></a>
 
 ## Build current main {#install-from-source}
 
@@ -43,13 +37,15 @@ maturin develop --release -m rust/Cargo.toml
 cargo build --release --manifest-path rust/server/Cargo.toml
 ```
 
-<a name="rust"></a>
+<a id="the-rust-http-frontend"></a>
+<a id="rust-extension"></a>
+<a id="optional-rust-support"></a>
 
 ### Rebuild the Rust components {#rust}
 
-<a name="the-rust-http-frontend"></a><span id="the-rust-http-frontend">Rebuild both components when their sources change.</span> A source-hash mismatch at startup identifies the stale build. If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the binary in its `release` directory. See [server flags](./reference/cli.mdx) for an explicit binary override.
+Rebuild both components when their sources change. A source-hash mismatch at startup identifies the stale build. If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the binary in its `release` directory. See [server flags](/reference/cli) for an explicit binary override.
 
-From the repository root, `rust/server/target/release/mstar-server --source-hash` prints the hash of the built frontend. <a name="rust-extension"></a><span id="rust-extension">A separately installed</span> `mstar-rust` can shadow the wheel’s extension. For a source build, run the Rust tests after building the extension and HTTP server:
+From the repository root, `rust/server/target/release/mstar-server --source-hash` prints the hash of the built frontend. A separately installed `mstar-rust` can shadow the wheel’s extension. For a source build, run the Rust tests after building the extension and HTTP server:
 
 ```bash
 (cd rust && cargo test --release --no-default-features --features python)
@@ -57,13 +53,13 @@ cargo test --release --manifest-path rust/server/Cargo.toml
 python -m pytest test/rust
 ```
 
-<span id="optional-rust-support">Without the extension</span> the Python Rust integration tests skip.
+Without the extension the Python Rust integration tests skip.
 
-<a name="rocm-flashinfer"></a>
+<a id="attention-on-amd-gpus-rocm"></a>
 
 ## Install on AMD ROCm {#rocm-flashinfer}
 
-Use current main and a working ROCm PyTorch environment for the in-progress [AMD backend](./hardware.mdx#amd). Install the AITER distribution for your ROCm environment (`amd-aiter`). Autoregressive models also use AMD’s FlashInfer fork for RMSNorm, RoPE, and sampling. Both NVIDIA’s distribution and the AMD fork provide the Python name `flashinfer`. When installing a model extra, exclude NVIDIA’s package from the resolution.
+Use current main and a working ROCm PyTorch environment for the in-progress [AMD backend](/hardware#amd). Install the AITER distribution for your ROCm environment (`amd-aiter`). Autoregressive models also use AMD’s FlashInfer fork for RMSNorm, RoPE, and sampling. Both NVIDIA’s distribution and the AMD fork provide the Python name `flashinfer`. When installing a model extra, exclude NVIDIA’s package from the resolution.
 
 ```bash
 # From the M* source checkout, in the ROCm environment
@@ -76,51 +72,40 @@ python -c 'import aiter; import flashinfer.rocm'
 
 Build the two [Rust components](#install-from-source) in the same environment. The AMD fork builds its HIP kernels with `hipcc` on first use. Its cache defaults to `~/.cache/flashinfer`. Keep using the override when changing extras.
 
-<a name="attention-on-amd-gpus-rocm"></a><span id="attention-on-amd-gpus-rocm">AITER serves eligible paged, cross, and ragged attention.</span> AMD FlashInfer is required for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism, or sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention can first require it during warmup or the first such request.
+AITER serves eligible paged, cross, and ragged attention. AMD FlashInfer is required for power-of-two page sizes up to 64, windowed or scaled paged attention, context parallelism, or sequence-parallel split steps. Non-causal multi-query paged steps and block-causal ragged attention can first require it during warmup or the first such request.
 
-### Rebuild AITER’s fused all-reduce {#rocm-aiter-allreduce}
-
-AMD ROCm support is in progress. This rebuild applies to the [fused all-reduce development branch](https://github.com/mstar-project/mstar/pull/684). The AITER 0.1.25 wheel for gfx942 rounds the residual toward zero. That branch checks the fused result at startup and falls back to RCCL plus a separate norm if the check fails. For a writable AITER 0.1.25 environment on gfx942, put hipcc and the environment’s ninja on PATH, then run:
-
-```bash
-GPU_ARCHS=gfx942 python - <<'EOF'
-from aiter.jit import core
-md = "module_custom_all_reduce"
-a = core.get_args_of_build(md)
-core.build_module(md, a["srcs"], a["flags_extra_cc"],
-                  a["flags_extra_hip"] + ["-DOPUS_FP32_to_BF16_DEFAULT=0"],
-                  a["blob_gen_cmd"], a["extra_include"], a["extra_ldflags"], a["verbose"],
-                  a["is_python_module"], a["is_standalone"], a["torch_exclude"], a["third_party"])
-EOF
-```
-
-AITER installs the module in its package’s `aiter/jit/`. For a read-only package, copy its JIT shared libraries into a writable directory and set `AITER_JIT_DIR` to that directory for both build and runtime. On eight MI325X GPUs the rebuilt kernel passed the branch’s checks at TP2, TP4 and TP8 except TP2 with hidden size 8192.
+<a id="optional-dependencies"></a>
+<a id="gpu-libraries"></a>
 
 ## Model dependencies {#extras}
 
-Use the **Extra** column in the [model catalog](./models.mdx#matrix). <a name="optional-dependencies"></a><span id="optional-dependencies">Add extras together</span>, for example `'mstar-ai[qwen3_omni,audio]'`. Install `metrics` for Prometheus, `vad` for server-side turn detection, and `audio` for compressed audio formats. The `all` extra omits some model-specific dependencies. <a name="gpu-libraries"></a><span id="gpu-libraries">Install the extra for the family you serve.</span>
+Use the **Extra** column in the [model catalog](/models#matrix). Add extras together, for example `'mstar-ai[qwen3_omni,audio]'`. Install `metrics` for Prometheus, `vad` for server-side turn detection, and `audio` for compressed audio formats. The `all` extra omits some model-specific dependencies. Install the extra for the family you serve.
 
 On Python 3.13 and later, Kokoro accepts phonemes supplied by the caller but lacks the text-to-phoneme package used for plain text. Use Python 3.12 for text input. Waypoint’s serving path works on Python 3.14, where its parity-test dependency `tensordict` is excluded. The `all` extra includes AudioSeal. M\* requires `torch>=2.10,<2.13`. The ASR extra pins its PyTorch stack to 2.10.
 
-<a name="manual-installs"></a>
+<a id="omnivoice-omnivoice"></a>
+<a id="qwen-tts-qwen3-tts"></a>
+<a id="flash-attn-lingbot-world"></a>
+<a id="flash-attn-4-waypoint-fa3-sm90-kernel"></a>
+<a id="no-matching-wheel-build-from-source"></a>
 
 ### Additional packages {#manual-installs}
 
-- <a name="omnivoice-omnivoice" id="omnivoice-omnivoice" href="./models/omnivoice.mdx#serve">OmniVoice</a> requires `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`.
-- <a name="qwen-tts-qwen3-tts" id="qwen-tts-qwen3-tts" href="./models/qwen3-tts.mdx#serve">Qwen3-TTS</a> requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
-- <a name="flash-attn-lingbot-world" id="flash-attn-lingbot-world" href="./models/world-models.mdx#serve">LingBot-World</a> requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
-- <a name="flash-attn-4-waypoint-fa3-sm90-kernel" id="flash-attn-4-waypoint-fa3-sm90-kernel" href="./models/world-models.mdx#waypoint-install">Waypoint</a> requires a pinned TAEHV decoder and can use FlashAttention-4.
+- [OmniVoice](/models/omnivoice#serve) requires `uv pip install "git+https://github.com/k2-fsa/OmniVoice.git"`.
+- [Qwen3-TTS](/models/qwen3-tts#serve) requires `uv pip install --no-deps "qwen-tts==0.1.1"`.
+- [LingBot-World](/models/world-models#serve) requires FlashAttention for `reference_numerics: true`. BAGEL’s vision encoder can use PyTorch SDPA when FlashAttention is absent.
+- [Waypoint](/models/world-models#waypoint-install) requires a pinned TAEHV decoder and can use FlashAttention-4.
 
-On torch 2.10/CUDA 13, install the matching [FlashAttention wheel by direct URL](./models/world-models.mdx#lingbot-install). With `--find-links`, the resolver can prefer a CUDA 13 build on CUDA 12. An undefined-symbol import failure usually indicates a PyTorch or CUDA ABI mismatch. The 2.8.3 kernels for Blackwell do not build with nvcc 13. When compiling for Hopper, exclude those targets.
+On torch 2.10/CUDA 13, install the matching [FlashAttention wheel by direct URL](/models/world-models#lingbot-install). With `--find-links`, the resolver can prefer a CUDA 13 build on CUDA 12. An undefined-symbol import failure usually indicates a PyTorch or CUDA ABI mismatch. The 2.8.3 kernels for Blackwell do not build with nvcc 13. When compiling for Hopper, exclude those targets.
 
-<a name="no-matching-wheel-build-from-source"></a><span id="no-matching-wheel-build-from-source">A FlashAttention wheel must match Python, PyTorch, CUDA, and the platform.</span> For a source build on Hopper, use the local PyTorch environment and target Hopper explicitly.
+A FlashAttention wheel must match Python, PyTorch, CUDA, and the platform. For a source build on Hopper, use the local PyTorch environment and target Hopper explicitly.
 
 ```bash
 uv pip install psutil
 FLASH_ATTN_CUDA_ARCHS=90 uv pip install flash-attn==2.8.3.post1 --no-build-isolation
 ```
 
-<a name="cuda-toolkit"></a>
+<a id="matching-your-cuda-toolkit"></a>
 
 ## Match the CUDA toolkit {#cuda-toolkit}
 
@@ -129,9 +114,7 @@ python -c 'import torch; print(torch.__version__, torch.version.cuda)'
 nvcc --version
 ```
 
-`--torch-backend=auto` selects PyTorch using the driver. <a name="matching-your-cuda-toolkit"></a><span id="matching-your-cuda-toolkit">Source builds such as the MoE align kernel also check the major version of the installed toolkit.</span> If the driver supports CUDA 13 but `nvcc` reports CUDA 12.9, install into a fresh environment with an explicit backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. Set `CUDA_HOME` if you have multiple toolkits. PyPI’s torch 2.12 wheel uses CUDA 13.0. With torch 2.10, install a matching torchvision and torchaudio from the same PyTorch wheel index, then `uv pip install "torchcodec==0.10.*"` for media decoding.
-
-<a name="docker"></a>
+`--torch-backend=auto` selects PyTorch using the driver. Source builds such as the MoE align kernel also check the major version of the installed toolkit. If the driver supports CUDA 13 but `nvcc` reports CUDA 12.9, install into a fresh environment with an explicit backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. Set `CUDA_HOME` if you have multiple toolkits. PyPI’s torch 2.12 wheel uses CUDA 13.0. With torch 2.10, install a matching torchvision and torchaudio from the same PyTorch wheel index, then `uv pip install "torchcodec==0.10.*"` for media decoding.
 
 ## Containers {#docker}
 
@@ -143,8 +126,6 @@ docker run --rm -it --gpus all --ipc=host -p 127.0.0.1:8000:8000 \
   -v mstar-weights:/root/.cache/huggingface -v mstar-cache:/root/.cache/mstar \
   mstar-serve mstar serve bagel
 ```
-
-<a name="using-docker-image-on-intel-gpu"></a>
 
 ### Intel XPU {#using-docker-image-on-intel-gpu}
 
@@ -164,7 +145,7 @@ cd /mstar-workspace/mstar
 mstar serve bagel --config configs/bagel_xpu_tp2.yaml
 ```
 
-<a name="verify"></a>
+<a id="verify-the-install"></a>
 
 ## Verify the install {#verify}
 
@@ -173,19 +154,13 @@ python -c 'import mstar_rust; print(mstar_rust.__version__)'
 python -c 'from mstar.api_server.rust_frontend import find_server_binary; print(find_server_binary())'
 ```
 
-<a name="verify-the-install"></a><span id="verify-the-install">The first command prints the extension version.</span> The second prints the binary that M\* will launch. A wheel install should resolve it inside the active environment. Then [start the server and send a request](./quickstart.mdx).
-
-<a name="troubleshooting"></a>
+The first command prints the extension version. The second prints the binary that M\* will launch. A wheel install should resolve it inside the active environment. Then [start the server and send a request](/quickstart).
 
 ## Troubleshooting {#troubleshooting}
-
-<a name="cudnn-status-sublibrary-version-mismatch"></a>
 
 ### Missing cuDNN sublibrary {#cudnn-status-sublibrary-version-mismatch}
 
 If a CUDA 12 environment with cuDNN 9.20.0.48 reports `CUDNN_STATUS_SUBLIBRARY_VERSION_MISMATCH` and loads a newer system copy, install a complete cuDNN 9 build in that environment with `uv pip install --no-deps -U "nvidia-cudnn-cu12>=9.21,<10"`.
-
-<a name="mooncake-cuda13"></a>
 
 ### Mooncake cannot load libcudart.so.12 {#mooncake-cuda13}
 

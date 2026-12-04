@@ -5,19 +5,15 @@ description: "Choose a checkpoint for images, video, visual chat or DROID policy
 
 Pick the checkpoint for the output you need. Nano and Edge have one-GPU defaults. Super and its two distilled checkpoints default to two GPUs. The DROID policies predict robot actions from observations.
 
-<a name="serve"></a>
-
 ## Install and start {#serve}
 
 Video uploads require TorchCodec. Sound output also needs a checkpoint with a sound tokenizer and the `ffmpeg` and `ffprobe` binaries.
 
 For dense attention, match the `fa3-fwd` wheel to PyTorch’s CUDA major version. Use `fa3-fwd==0.0.2` with CUDA 12 and `fa3-fwd==0.0.3` with CUDA 13. Check the ABI with `python -c "import fa3_fwd_interface"`. If the import fails, the server warns and uses FlashInfer ragged prefill for dense attention. On CUDA, bf16 VAE decode requires cuDNN 9.16 or newer. Earlier versions use fp32.
 
-<a name="run-cosmos3"></a>
-
 ### `cosmos3` {#run-cosmos3}
 
-Text, image, video → image, video, audio, action. The default `cosmos3_nano.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
+Text, image, video → image, video, audio, action. The default `cosmos3_nano.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Nano) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -26,11 +22,9 @@ mstar serve cosmos3
 
 [Send the request](#generate-video).
 
-<a name="run-cosmos3-droid"></a>
-
 ### `cosmos3_droid` {#run-cosmos3-droid}
 
-Text, image → action, video. The default `cosmos3_droid.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
+Text, image → action, video. The default `cosmos3_droid.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Nano-Policy-DROID) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -39,13 +33,9 @@ mstar serve cosmos3_droid
 
 [Prepare the plain caption and send the Nano policy request](#droid-action).
 
-<a name="run-cosmos3-edge"></a>
-
 ### `cosmos3_edge` {#run-cosmos3-edge}
 
-Text, image, video → text, image, video, action. The default `cosmos3_edge.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
-
-A nine-frame clip at 192 × 320 ran on one H200 on November 27, 2026.
+Text, image, video → text, image, video, action. The default `cosmos3_edge.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Edge) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -54,11 +44,9 @@ mstar serve cosmos3_edge
 
 [Send the request](#generate-video).
 
-<a name="run-cosmos3-edge-droid"></a>
-
 ### `cosmos3_edge_droid` {#run-cosmos3-edge-droid}
 
-Text, image → action, video. The default `cosmos3_edge_droid.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
+Text, image → action, video. The default `cosmos3_edge_droid.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/Cosmos3-Edge-Policy-DROID) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -67,11 +55,9 @@ mstar serve cosmos3_edge_droid
 
 [Prepare the JSON caption and send the Edge policy request](#droid-action).
 
-<a name="run-cosmos3-super"></a>
-
 ### `cosmos3_super` {#run-cosmos3-super}
 
-Text, image, video → image, video, audio. The default `cosmos3_super_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
+Text, image, video → image, video, audio. The default `cosmos3_super_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -80,11 +66,9 @@ mstar serve cosmos3_super
 
 [Send the request](#generate-video).
 
-<a name="run-cosmos3-super-i2v-4step"></a>
-
 ### `cosmos3_super_i2v_4step` {#run-cosmos3-super-i2v-4step}
 
-Text, image → video. The default `cosmos3_super_i2v_4step_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
+Text, image → video. The default `cosmos3_super_i2v_4step_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super-Image2Video-4Step) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -93,11 +77,9 @@ mstar serve cosmos3_super_i2v_4step
 
 [Send the request](#animate-image).
 
-<a name="run-cosmos3-super-t2i-4step"></a>
-
 ### `cosmos3_super_t2i_4step` {#run-cosmos3-super-t2i-4step}
 
-Text → image. The default `cosmos3_super_t2i_4step_tp2.yaml` uses 2 GPUs. The weights use OpenMDW-1.1.
+Text → image. The default `cosmos3_super_t2i_4step_tp2.yaml` uses 2 GPUs. The [weights](https://huggingface.co/nvidia/Cosmos3-Super-Text2Image-4Step) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosmos3]"
@@ -109,8 +91,6 @@ mstar serve cosmos3_super_t2i_4step
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="generate-video"></a>
 
 ### Generate a clip {#generate-video}
 
@@ -149,8 +129,6 @@ with open("clip.mp4", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-<a name="droid-action"></a>
 
 ### Predict a DROID action chunk {#droid-action}
 
@@ -214,8 +192,6 @@ with open("actions.f32", "wb") as file:
 '
 ```
 
-<a name="animate-image"></a>
-
 ### Animate a first frame {#animate-image}
 
 Supply a first frame as `scene.png`. Write the returned MP4 to disk.
@@ -257,8 +233,6 @@ with open("clip.mp4", "wb") as file:
 '
 ```
 
-<a name="distilled-image"></a>
-
 ### Generate an image {#distilled-image}
 
 Save the returned PNG.
@@ -284,13 +258,9 @@ curl -fsS http://localhost:8000/v1/images/generations \
   | base64 --decode > image.png
 ```
 
-<a name="chat"></a>
-
 ### Image and video chat {#chat}
 
 `cosmos3_edge` serves `POST /v1/chat/completions` with image and video content parts, streamed. The Edge DROID checkpoint has no reasoner. `extra_body` takes `enable_thinking` (a `<think>` block opens by default), `top_k`, `repetition_penalty`, `penalize_prompt`, `video_fps` and `video_num_frames`. `max_tokens` defaults to 2048, and `min_p` is refused unless the checkpoint's `generation_config.json` sets one.
-
-<a name="windowed-video"></a>
 
 ### Streaming rollout {#windowed-video}
 
@@ -354,7 +324,7 @@ The code fixes no DROID action width. `raw_action_dim` sets it, from 1 to the ch
 | `cosmos3_super_tp2_sp2.yaml` | 4 | `tp_size: 2`, `sp_size: 2` | Super on four GPUs. |
 | `cosmos3_super_t2i_4step_tp2.yaml`, `cosmos3_super_i2v_4step_tp2.yaml` | 2 | `tp_size: 2` | The distilled Super checkpoints. |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

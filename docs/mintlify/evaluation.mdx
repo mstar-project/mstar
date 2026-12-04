@@ -3,19 +3,17 @@ title: "Evaluation and benchmarks"
 description: "Measure a served model's latency, throughput and output quality with repeatable runs and reports."
 ---
 
-`python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](./evaluation/compare.mdx) and [Full-Duplex-Bench v1.5](./evaluation/full-duplex.mdx).
+`python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
 
-The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](./installation.mdx#install-from-source)); from any other directory Python cannot find `benchmark`. Install its dependencies in the client environment:
+The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](/installation#install-from-source)); from any other directory Python cannot find `benchmark`. Install its dependencies in the client environment:
 
 ```bash
 uv pip install --torch-backend=auto -e ".[eval]"
 ```
 
-<a name="quick-start"></a>
-
 ## Measure a Kokoro deployment {#quick-start}
 
-This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](./models/kokoro.mdx#serve)); the `eval` extra does not include them. The default round-trip WER judge loads `openai/whisper-large-v3` and runs after the timed requests.
+This example uses the bundled `benchmark/assets/t2s.txt` sentences, so it needs no dataset download. Install Kokoro's dependencies first ([Kokoro](/models/kokoro#serve)); the `eval` extra does not include them. The default round-trip WER judge loads `openai/whisper-large-v3` and runs after the timed requests.
 
 From the repository root:
 
@@ -31,8 +29,6 @@ Each load point writes a results JSON file under `results/kokoro`, and the repor
 
 `--serve MODEL` runs `mstar serve MODEL` with its own port, socket prefix and upload directory, waits for `GET /health`, logs to `<out>/server-<label>.log` and stops the whole process group afterwards. `--serve-python` names the serving environment's Python when the client runs in another one. `--url` measures a server that is already running, and `--serve-cmd "<command with {port}>"` launches anything else, for example another engine for a side-by-side run. `--asr-judge none` skips the WER judge; that run makes no quality claim.
 
-<a name="how-a-run-is-measured"></a>
-
 ## How a run is measured {#how-a-run-is-measured}
 
 A run is one suite at one or more load points. For each point the runner sends `--warmup` untimed requests at the measured concurrency, then `--repeats` passes over the items, scoring each pass on its own. A results file holds one point.
@@ -40,8 +36,6 @@ A run is one suite at one or more load points. For each point the runner sends `
 - **Closed loop** (`--mode closed`, default): `--concurrency` requests in flight at all times. `--concurrency 1,4,16` sweeps; each level writes its own file.
 - **Open loop** (`--mode open --rate 1,2,4`): Poisson arrivals at each rate, seeded (`--arrival-seed`) so every system sees the same schedule. `--concurrency N` caps in-flight requests. Latency is measured from the scheduled arrival, so time spent waiting for a slot counts (`slot_wait_s`). Each request also records how late the client was against the schedule (`arrival_lateness_s`); a large `arrival_lateness_s_p99` means the client, not the server, set the pace, and the point should not be used.
 - **Repeats**: every metric is one number per repeat (a p50 over that repeat's requests, a corpus WER); the summary is the mean and sample standard deviation over repeats. Three repeats is the default.
-
-<a name="results-and-reports"></a>
 
 ## Results and reports {#results-and-reports}
 
@@ -59,8 +53,6 @@ A failed request keeps only an error category (`HTTP 503` or an exception type).
 python -m benchmark.eval rescore results/tts --data eval-data/fleurs_en/manifest.jsonl \
     --normalizer seedtts --out results/tts_seedtts
 ```
-
-<a name="suites"></a>
 
 ## Suites {#suites}
 
@@ -84,9 +76,9 @@ The request kinds `compare` needs beyond speech (`--kind`): greedy chat with tex
 
 ### `fdb` {#fdb}
 
-[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is non-commercial only; see [Full-Duplex-Bench v1.5](./evaluation/full-duplex.mdx).
+[Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is non-commercial only; see [Full-Duplex-Bench v1.5](/evaluation/full-duplex).
 
-<a name="datasets"></a>
+<a id="judges-and-agreement"></a>
 
 ## Datasets {#datasets}
 
@@ -96,7 +88,7 @@ A dataset is a JSONL manifest, one item per line, with paths relative to the man
 {"id": "1089-134686-0000", "text": "...", "audio_path": "audio/1089-134686-0000.wav", "lang": "en"}
 ```
 
-`ref_audio` and `ref_text` add a voice-clone prompt, and `extra` carries suite fields (duplex `category`, `speech_end_s`, `interrupt_s`). An `id` names the item's saved audio, so it must be a plain name (letters, digits, `.`, `_`, `-`). To evaluate ASR, build LibriSpeech and point the `asr` suite at a running ASR server ([Speech recognition](./asr.mdx)):
+`ref_audio` and `ref_text` add a voice-clone prompt, and `extra` carries suite fields (duplex `category`, `speech_end_s`, `interrupt_s`). An `id` names the item's saved audio, so it must be a plain name (letters, digits, `.`, `_`, `-`). To evaluate ASR, build LibriSpeech and point the `asr` suite at a running ASR server ([Speech recognition](/asr)):
 
 ```bash
 python -m benchmark.eval data librispeech --out ~/eval-data/ls_clean --n 200
@@ -118,9 +110,7 @@ python -m benchmark.eval run asr --url http://127.0.0.1:8000 \
 
 Downloads go to the Hugging Face cache, so set `HF_HOME` to a large disk on GPU hosts and reuse it across runs.
 
-<a name="judges-and-agreement" id="judges-and-agreement" href="#quality-judges">Judge inputs and agreement metrics</a>.
-
-<a name="quality-judges"></a>
+[Judge inputs and agreement metrics](#quality-judges).
 
 ## Quality judges {#quality-judges}
 
@@ -145,20 +135,14 @@ The checkout also has single-purpose clients. Like `benchmark.eval`, they are no
 
 Each prints its flags with `--help`.
 
-<a name="adding-a-suite"></a>
-
 ## Adding a suite {#adding-a-suite}
 
 Subclass `benchmark.eval.suites.base.Suite`: declare its CLI flags in `add_args`, send one request in `request` (return a row dict; keys starting with `_` stay in memory, for example decoded audio for scoring), compute one number per metric in `score`, list it in `benchmark/eval/suites/__init__.py`, and add its default table columns to `benchmark/eval/report.py`. `test/modular/test_eval_framework.py` runs every suite against a stdlib fake server on CPU; add a case there.
 
-<a name="base-vs-head-compare"></a>
-
 ### Compare a change {#base-vs-head-compare}
 
-Use the [base versus head comparison](./evaluation/compare.mdx) to run the same suite against two revisions.
-
-<a name="full-duplex-bench"></a>
+Use the [base versus head comparison](/evaluation/compare) to run the same suite against two revisions.
 
 ### Evaluate a conversation {#full-duplex-bench}
 
-Use [Full-Duplex-Bench](./evaluation/full-duplex.mdx) to score interruptions, backchannels and turn-taking.
+Use [Full-Duplex-Bench](/evaluation/full-duplex) to score interruptions, backchannels and turn-taking.

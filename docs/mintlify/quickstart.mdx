@@ -4,9 +4,13 @@ sidebarTitle: "Quickstart"
 description: "Start BAGEL on one NVIDIA GPU and read a reply over HTTP."
 ---
 
-Use a Linux machine with one NVIDIA GPU, Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with PyTorch](./installation.mdx#cuda-toolkit). Allow about 30 GB for the [BAGEL weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) plus space for dependencies and compiled kernels. The project has run this model on an H200. AMD ROCm support is in progress. See [hardware support](./hardware.mdx) for AMD and Intel setups.
+You need:
 
-<a name="start-a-server"></a>
+- Linux and one NVIDIA GPU with more than 30 GB of memory. The [BAGEL weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) alone take about 30 GB.
+- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with PyTorch](/installation#cuda-toolkit).
+- About 30 GB of disk for the weights, plus space for dependencies and compiled kernels.
+
+For AMD and Intel GPUs, see [hardware support](/hardware).
 
 ## Start the server {#start-a-server}
 
@@ -21,17 +25,13 @@ mstar serve bagel --host 127.0.0.1 --gpus 0
 
 Leave this terminal open. The first launch downloads weights and compiles kernels. Use a second terminal for the remaining commands.
 
-<a name="check-health"></a>
-
 ## Check readiness {#check-health}
 
 ```bash
 curl -fsS http://127.0.0.1:8000/health
 ```
 
-Wait until you see `{"status":"healthy"}`. If the connection is refused, check the first terminal for progress or an error. On a fresh machine startup can take several minutes. [Diagnose startup](./cold-start.mdx).
-
-<a name="send-a-request"></a>
+Wait until you see `{"status":"healthy"}`. If the connection is refused, check the first terminal for progress or an error. On a fresh machine startup can take several minutes. [Diagnose startup](/cold-start).
 
 ## Send a request {#send-a-request}
 
@@ -42,12 +42,13 @@ curl -fsS http://127.0.0.1:8000/v1/chat/completions \
   | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
 ```
 
-The command prints the model’s answer. To try the other half of BAGEL, [generate an image](./models/bagel.mdx). Stop the server with Ctrl+C in the first terminal.
+The command prints the model’s answer. To try the other half of BAGEL, [generate an image](/models/bagel). Stop the server with Ctrl+C in the first terminal.
+
+<a id="options"></a>
+<a id="startup-time"></a>
 
 ## What next? {#another-model}
 
-- For speech, video, or actions, [choose a model and its default GPU count](./models.mdx#matrix).
-- To change ports, devices, or authentication, use the <a id="options" href="./reference/cli.mdx">CLI reference</a>.
-- To reuse compiled kernels and compare first launch with restart, see <a id="startup-time" href="./cold-start.mdx">cold start</a>.
-
-To download gated weights, authenticate with Hugging Face and accept the checkpoint’s license. pi0.5 first looks for a tokenizer in the policy checkpoint. If it needs to download the gated PaliGemma fallback, accept its license and authenticate with Hugging Face. A cached tokenizer works offline. [pi0.5 setup](./models/world-models.mdx#run-pi05).
+- For speech, video, or actions, [choose a model and its default GPU count](/models#matrix).
+- To change ports, devices, or authentication, use the [CLI reference](/reference/cli).
+- To reuse compiled kernels and compare first launch with restart, see [cold start](/cold-start).

@@ -9,11 +9,9 @@ Command A+ serves the Cohere BF16 mixture-of-experts checkpoint over the native 
 
 Point `CUDA_HOME` at a toolkit matching PyTorch. Download the checkpoint before starting workers. The launcher fetches the tokenizer, config and shard index. The workers also need about 437 GB of BF16 weight shards on local disk.
 
-<a name="run-command-a-plus"></a>
-
 ### `command_a_plus` {#run-command-a-plus}
 
-Text, image → text. The default `command_a_plus_tp4.yaml` uses 4 GPUs. Experimental. The weights use Apache-2.0.
+Text, image → text. The default `command_a_plus_tp4.yaml` uses 4 GPUs. Experimental. The [weights](https://huggingface.co/CohereLabs/command-a-plus-05-2026-bf16) use Apache-2.0.
 
 Greedy decode ran on four GB200 GPUs at TP4. [PR #379](https://github.com/mstar-project/mstar/pull/379).
 
@@ -48,8 +46,6 @@ mstar serve command_a_plus --config command-a-plus.yaml
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="describe-image"></a>
 
 ### Ask about an image {#describe-image}
 
@@ -96,7 +92,7 @@ print(text.decode())
 
 The image encoder runs once per image prompt beside the first LLM rank.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 
@@ -112,6 +108,6 @@ Images are tiled as transformers' `Cohere2VisionProcessor` tiles them: up to 12 
 
 ## Limits {#limits}
 
-- No OpenAI routes; see [No OpenAI adapter](../models.mdx#no-openai-adapter).
+- No OpenAI routes; see [No OpenAI adapter](/models#no-openai-adapter).
 - A prompt plus `max_output_tokens` longer than `max_seq_len` is refused.
 - No FP8 weights, no prefill graph capture and no prefix cache.

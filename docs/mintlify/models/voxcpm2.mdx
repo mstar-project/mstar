@@ -9,11 +9,9 @@ VoxCPM2 generates 48 kHz speech from text. Supply a voice description for voice 
 
 A partial Hugging Face cache can contain the model weights but omit `audiovae.pth`. Download the full checkpoint before launching the server.
 
-<a name="run-voxcpm2"></a>
-
 ### `voxcpm2` {#run-voxcpm2}
 
-Text, audio → audio. The default `voxcpm2.yaml` uses 1 GPU. The weights use Apache-2.0.
+Text, audio → audio. The default `voxcpm2.yaml` uses 1 GPU. The [weights](https://huggingface.co/openbmb/VoxCPM2) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[voxcpm2]"
@@ -25,8 +23,6 @@ mstar serve voxcpm2
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 

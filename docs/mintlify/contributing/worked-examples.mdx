@@ -5,15 +5,11 @@ description: "Find a port with the same execution pattern and see which choices 
 
 Choose the example by what must cross a node boundary or survive a step. Each links to its implementation and a test that exercises the distinction.
 
-<a name="worked-example-orpheus"></a>
-
 ## Orpheus streams audio during decode {#worked-example-orpheus}
 
 Orpheus turns `{voice}: {text}` into 24 kHz speech. Its [model](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py) declares a paged KV cache and sampler for the LLM. The LLM prefills, then runs a decode loop that sends audio tokens across a streaming edge to a second partition. That partition decodes a sliding window of tokens while the LLM generates the next ones.
 
-The [SNAC decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/submodules.py) needs no declared state. It runs in fp32 with compilation and autocast disabled, and emits int16 PCM. The [streaming tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) exercise chunk boundaries and the final flush.
-
-<a name="worked-example-bagel"></a>
+The [SNAC decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/submodules.py) needs no declared state. The model’s `get_node_precision` keeps it in fp32 without autocast, the submodule sets `disable_torch_compile`, and it emits int16 PCM. The [streaming tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_orpheus_snac_stream.py) exercise chunk boundaries and the final flush.
 
 ## BAGEL switches between text and image generation {#worked-example-bagel}
 
@@ -27,8 +23,6 @@ Three choices in the [LLM submodule](https://github.com/mstar-project/mstar/blob
 
 The [guidance tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_bagel_cfg_prune.py) exercise walk selection. Read the planner and `declare_step` together when changing a guidance branch so the selected walks, cache labels, and capture keys agree.
 
-<a name="worked-example-whisper"></a>
-
 ## Whisper reads a fixed encoder context {#worked-example-whisper}
 
 Whisper’s [audio encoder and decoder](https://github.com/mstar-project/mstar/blob/main/mstar/model/whisper/whisper_model.py) have different lifetimes. The encoder needs no persistent state. During prefill the decoder writes the fixed encoder context to `cross_kv_cache` using `ArrayStep(eager_add=True)`. Later steps declare zero additional context and read the resident pages. Decoder self-attention appends to `kv_cache` on each token. Its positions index learned embeddings. A separate `decoder_state` holds timestamp rules and the transcript used by alignment.
@@ -36,8 +30,6 @@ Whisper’s [audio encoder and decoder](https://github.com/mstar-project/mstar/b
 Size each pool for what one request can retain. At 128 tokens per page, a 448-token decoder needs four pages per request and a 1,500-token encoder context needs twelve. For 64 requests plus one sink page, that gives 257 self-attention pages and 769 cross-attention pages. The [deployment](https://github.com/mstar-project/mstar/blob/main/configs/whisper_large.yaml) caps concurrency at 64. `validate_config_yaml` checks that both pools still fit after resource overrides. The [cache sizing tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_whisper_kv_sizing.py) cover this contract and the [decoder tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_whisper_decoder_node.py) exercise the step declarations.
 
 For a new encoder-decoder model with an ordinary sampling decoder, start with [EncoderDecoderNode](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/encoder_decoder.py), which already handles the fixed-context write and reads.
-
-<a name="worked-example-an-image-dit-on-the-diffusion-scaffold"></a>
 
 ## FLUX.2 denoises an image {#worked-example-an-image-dit-on-the-diffusion-scaffold}
 
@@ -52,8 +44,6 @@ Implement the model-specific hooks in [DenoiseLoopSubmodule](https://github.com/
 - **Declare attention.** Describe each layer’s attended spans in `attention_segments` and declare arrays with `max_len=0` for temporary tokens. The shared [attention implementation](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/diffusion/attention.py) uses a bound engine handle or falls back to SDPA.
 
 For model components, start with the [FLUX.2 submodules](https://github.com/mstar-project/mstar/blob/main/mstar/model/flux2_klein/submodules.py). For tuned normalization and RoPE kernels, use the [eager equivalence tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_diffusion_dit_kernels.py) to check rounding. For OpenAI image generation and editing, register `DiffusionImageAdapter` and its Rust counterpart. The SDK calls are `generate_image` and `edit_image`.
-
-<a name="worked-example-a-vision-language-model-on-the-vlm-scaffold"></a>
 
 ## Qwen3.5 interleaves images and text {#worked-example-a-vision-language-model-on-the-vlm-scaffold}
 

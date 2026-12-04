@@ -9,11 +9,9 @@ CosyVoice3 needs either a reference clip or a voice preset supplied by the deplo
 
 The default runs the language model, flow model and vocoder on one GPU. The optional `cosyvoice3_split.yaml` layout runs the flow model and vocoder on a second worker on the same GPU under NVIDIA MPS and needs about 67 GB.
 
-<a name="run-cosyvoice3"></a>
-
 ### `cosyvoice3` {#run-cosyvoice3}
 
-Text, audio → audio. The default `cosyvoice3.yaml` uses 1 GPU. The weights use Apache-2.0.
+Text, audio → audio. The default `cosyvoice3.yaml` uses 1 GPU. The [weights](https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512) use Apache-2.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[cosyvoice3]"
@@ -25,8 +23,6 @@ mstar serve cosyvoice3
 ## Send a request {#request}
 
 Run either client example in a second terminal after `/health` returns 200.
-
-<a name="synthesize"></a>
 
 ### Synthesize a sentence {#synthesize}
 
@@ -73,7 +69,7 @@ with open("reply.pcm", "wb") as file:
 | `cosyvoice3.yaml` | 1 | LM, flow and vocoder on one worker, cap 32 | Default |
 | `cosyvoice3_split.yaml` | 1 | Flow and vocoder on a second worker on the same GPU, batches of 16, `mps: true` | Throughput; about 67 GB of GPU memory |
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](../serving.mdx#custom-configs) and pass its local path.
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
 ## Settings and defaults {#options}
 

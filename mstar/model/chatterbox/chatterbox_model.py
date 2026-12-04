@@ -40,6 +40,7 @@ import torch
 from mstar.api_server.media_io import check_resample_rate
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
     Attend,
@@ -753,8 +754,18 @@ class ChatterboxModel(Model):
     # Output
     # -----------------------------------------------------------------------
 
-    def get_autocast_dtype(self):
-        return self._t3_dtype
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        if node_name == T3_NODE:
+            # the KV cache and the paged attention inherit this dtype
+            return NodePrecision(self._t3_dtype, autocast=False)
+        if node_name == VOICE_ENCODER_NODE:
+            return NodePrecision(torch.float32, autocast=False)
+        if node_name == S3GEN_NODE:
+            # fp32 as built, but the CFM estimator runs in s3gen_estimator_dtype
+            # (set_estimator_dtype at load), so no blanket dtype; its S3
+            # tokenizer is shared with the voice encoder and stays fp32
+            return NodePrecision(None, autocast=False)
+        raise ValueError(f"Unknown Chatterbox node {node_name!r}")
 
     def get_output_sample_rate(self, modality: str = "audio") -> int:
         return self.config.sample_rate
@@ -773,14 +784,14 @@ class ChatterboxModel(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         if node_name == VOICE_ENCODER_NODE:
             submodule = self._create_voice_encoder_submodule(device)
         elif node_name == T3_NODE:
-            submodule = self._create_t3_submodule(device, tp_group, autocast_dtype)
+            submodule = self._create_t3_submodule(device, tp_group, precision)
         elif node_name == S3GEN_NODE:
             submodule = self._create_s3gen_submodule(device)
         else:
@@ -836,15 +847,15 @@ class ChatterboxModel(Model):
         )
 
     def _create_t3_submodule(
-        self, device: str, tp_group=None, autocast_dtype: torch.dtype | None = None,
+        self, device: str, tp_group=None, precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule:
         from mstar.model.chatterbox.components.t3 import T3Model
-        from mstar.model.chatterbox.loader import iter_weights, materialize
+        from mstar.model.chatterbox.loader import iter_weights, materialize_checkpointed
         from mstar.model.chatterbox.submodules import BuiltinT3Voice, T3Submodule
 
         with torch.device("meta"):
             model = T3Model(self.config.t3, comm_group=tp_group)
-        materialize(model, device, autocast_dtype)
+        materialize_checkpointed(model, precision, device, at="model")
         model.load_weights(iter_weights(self._weights_path(self.config.t3_weights), device=device))
         voice = self._builtin_voice()["t3"]
         builtin = BuiltinT3Voice(

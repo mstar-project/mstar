@@ -9,13 +9,9 @@ Choose `parakeet` for automatic transcription in 25 European languages, `canary`
 
 Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B` tokenizer. Make it available before an offline launch.
 
-<a name="run-canary"></a>
-
 ### `canary` {#run-canary}
 
-Audio → text. The default `canary.yaml` uses 1 GPU. The weights use CC-BY-4.0.
-
-The November 27, 2026 snippet run exercised transcription on one H200.
+Audio → text. The default `canary.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-1b-v2) use CC-BY-4.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
@@ -24,11 +20,9 @@ mstar serve canary
 
 [Send the request](#transcribe).
 
-<a name="run-canary-qwen"></a>
-
 ### `canary_qwen` {#run-canary-qwen}
 
-Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The weights use CC-BY-4.0.
+Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-qwen-2.5b) use CC-BY-4.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
@@ -37,13 +31,9 @@ mstar serve canary_qwen
 
 [Send the request](#transcribe).
 
-<a name="run-parakeet"></a>
-
 ### `parakeet` {#run-parakeet}
 
-Audio → text. The default `parakeet.yaml` uses 1 GPU. The weights use CC-BY-4.0.
-
-The November 27, 2026 snippet run exercised transcription on one H200.
+Audio → text. The default `parakeet.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) use CC-BY-4.0.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
@@ -52,13 +42,9 @@ mstar serve parakeet
 
 [Send the request](#transcribe).
 
-<a name="run-nemotron-asr"></a>
-
 ### `nemotron_asr` {#run-nemotron-asr}
 
-Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The weights use OpenMDW-1.1.
-
-File transcription ran on one H200 on November 27, 2026.
+Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) use OpenMDW-1.1.
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[asr]"
@@ -71,11 +57,9 @@ mstar serve nemotron_asr
 
 Run either client example in a second terminal after `/health` returns 200.
 
-<a name="transcribe"></a>
-
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](../clients.mdx#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
 
 **Python SDK**
 
