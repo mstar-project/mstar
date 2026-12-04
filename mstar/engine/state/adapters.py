@@ -1695,9 +1695,9 @@ class KDA(LinearAttnBinding):
         if dtype is not torch.float32:
             raise _no_layout(array, f"state of dtype {dtype}, and the KDA kernels keep the recurrence in float32")
         unsplit = sorted(field for field in op.writes if array.entry.tensors[field].shard != 0)
-        if unsplit:
-            raise _no_layout(array, f"{unsplit} not sharded on axis 0, and the KDA kernels and their verify blocks "
-                                    "split the heads across TP ranks")
+        if array.verify_span > 1 and unsplit:
+            raise _no_layout(array, f"verify_span {array.verify_span} beside {unsplit} not sharded on axis 0, and the "
+                                    "verify blocks split the heads across TP ranks")
 
     def specs(self, array: Array, key: str, op: KimiDelta) -> list[NodeResourceSpec]:
         return [LinearAttnSpec(

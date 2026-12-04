@@ -117,12 +117,19 @@ def test_kimi_delta_refuses_its_own_bad_fields(op, entry, refusal):
     (_entry(extra=TensorType((4,), dtype=torch.float32)), "entry must be exactly conv and state"),
     (_entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.bfloat16, shard=0)),
      "state of dtype torch.bfloat16, and the KDA kernels keep the recurrence in float32"),
-    (_entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.float32)),
-     "['state'] not sharded on axis 0, and the KDA kernels and their verify blocks split the heads"),
-], ids=["extra-field", "bf16-state", "replicated-state"])
+], ids=["extra-field", "bf16-state"])
 def test_a_kda_value_holds_exactly_its_window_and_state(entry, refusal):
     with pytest.raises(ValueError, match=re.escape(f"Array 'kda_state': no layout yet: {refusal}")):
         build_specs([_kv(), _kda_value(entry=entry)])
+
+
+def test_a_kda_value_that_verifies_shards_its_heads():
+    """Its verify blocks split the heads across TP ranks, so a replicated conv or state would sit beside them sized
+    for every head. One that doesn't verify may declare them replicated, as the single-GPU kernel tests do."""
+    entry = _entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.float32))
+    build_specs([_kv(), _kda_value(entry=entry)])
+    with pytest.raises(ValueError, match=re.escape("verify_span 4 beside ['state'] not sharded on axis 0")):
+        build_specs([_kv(), _kda_value(entry=entry, span=4)])
 
 
 def test_one_update_call_records_both_fields():
