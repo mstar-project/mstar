@@ -131,6 +131,8 @@ return ProcessPromptOutput(
 )
 ```
 
+Name each label of a paged array in `kv_labels()` too, with the walk and loop that grow it after the prompt. Orpheus gives `main` the growth `("decode", "decode_loop")` and `PrefixKeys` over `text_inputs`, which opts it into prefix reuse. A paged array with no labels in `kv_labels()` fails at load.
+
 The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it. [Whisper's worked example](/contributing/worked-examples#worked-example-whisper) sizes its two pools this way.
 
 ### On each step: `declare_step` {#step}
@@ -268,7 +270,7 @@ Declare which weights can take an adapter in `lora_roots()`. The deployment choo
 
 <a id="prefix-cache"></a>
 <Accordion title="Reuse a prefix">
-A model opts in by giving each request stable prefix keys and an identity for its checkpoint. Include everything that changes the cached state, such as image content, the adapter and a position-scaling variant. Reuse only up to a point that every resource involved can restore. For a prefix cache across several ranks, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
+A model opts in by giving a label `PrefixKeys` in `kv_labels()`, which keys each request's prompt, and by returning its checkpoint's path from `checkpoint_path()`. Include everything that changes the cached state, such as image content, the adapter and a position-scaling variant. Reuse only up to a point that every resource involved can restore. For a prefix cache across several ranks, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
 </Accordion>
 </AccordionGroup>
 
