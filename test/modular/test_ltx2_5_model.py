@@ -15,6 +15,7 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 
+from mstar.engine.precision import apply_loaded_precision, apply_yaml_precision
 from mstar.engine.resources import RaggedCrossAttentionSpec, SeqShardSpec
 from mstar.engine.resources.sequence_shard import sequence_parallel_refusals
 from mstar.engine.resources.spec import resolve_spec_dependencies
@@ -38,6 +39,7 @@ from mstar.model.ltx2_5.config import (
     SNAPSHOT_PATTERNS,
     TEXT_FOR_AUDIO,
     TEXT_FOR_VIDEO,
+    VAE_DECODER_NODE,
     VIDEO,
     VIDEO_FOR_AUDIO,
     VIDEO_SELF,
@@ -476,3 +478,27 @@ def test_warmed_vae_decoder_compiles_only_warmed_shapes():
     # the compiled path's copy holds the same weights, in channels_last_3d
     assert gate.channels_last.conv.weight.is_contiguous(memory_format=torch.channels_last_3d)
     torch.testing.assert_close(out, gate.eager.conv(warm))
+
+
+def test_a_pinned_vae_module_stays_fp32_and_the_rest_loads_bf16(monkeypatch, tmp_path):
+    """The VAE loads fp32 and is then cast to the policy, so the module a deployment pins stays fp32
+    and the rest is bf16."""
+    diffusers = pytest.importorskip("diffusers")
+
+    class Checkpoint(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.decoder = torch.nn.Sequential(torch.nn.Linear(2, 2), torch.nn.LayerNorm(2))
+
+    monkeypatch.setattr(
+        diffusers.AutoencoderKLLTX2Video, "from_pretrained", lambda path, torch_dtype: Checkpoint().to(torch_dtype),
+    )
+    model = LTX25Model(model_path_hf="x", accelerator_graph=False)
+    model._snapshot = tmp_path
+    model.set_config(LTX25Config())
+    policy = apply_yaml_precision(
+        model.get_node_precision(VAE_DECODER_NODE), VAE_DECODER_NODE, {"fp32_modules": ["vae.decoder.1"]},
+    )
+    vae = apply_loaded_precision(model.get_submodule(VAE_DECODER_NODE, precision=policy), policy).vae
+    assert vae.decoder[1].weight.dtype == torch.float32, "the module the deployment pinned didn't stay fp32"
+    assert vae.decoder[0].weight.dtype == torch.bfloat16, "an unpinned module went fp32 with it"

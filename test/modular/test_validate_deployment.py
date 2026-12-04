@@ -12,6 +12,7 @@ import re
 from dataclasses import dataclass, field
 
 import pytest
+import torch
 import yaml
 from test_graph_runtime import _sharding_config
 from test_startup_graph_validation import (
@@ -28,6 +29,7 @@ from test_startup_graph_validation import (
 
 from mstar.conductor.conductor import Conductor
 from mstar.distributed.base import ShardingConfig, ShardingGroup
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttnBackend
 from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionConfig,
@@ -1077,3 +1079,31 @@ def test_an_sdpa_read_over_a_split_label_is_reported_only_where_the_node_splits(
     # the YAML's exchange turns the split off, so SDPA reads the label whole; the node's other problem remains
     copied = _problems(model, _cfg(tmp_path, groups, resources={**sdpa, "shard": {"exchange": "none"}}))
     assert copied and not any("backend sdpa over labels" in problem for problem in copied), copied
+
+
+@dataclass
+class _Typed(_Spec):
+    """A resource that stores in its nodes' dtype unless it declares one."""
+    dtype: torch.dtype | None = None
+
+    def declared_dtypes(self, dependencies):
+        return (self.dtype,)
+
+
+class _KeepsBuildDtypes(_Model):
+    """A model whose nodes all keep their build dtypes."""
+
+    def get_node_precision(self, node_name):
+        return NodePrecision(None)
+
+
+def test_a_resource_with_no_dtype_on_nodes_that_keep_their_build_dtypes_is_refused(tmp_path):
+    """The engine refuses it once the weights have loaded. The conductor refuses it first, by the same rule."""
+    _refused(
+        _KeepsBuildDtypes(specs=[_Typed(resource_key="cache", nodes={"llm"})]), _cfg(tmp_path),
+        r"resource 'cache' declares no dtype and its nodes \{'llm': 'None'\} keep their build dtypes",
+    )
+    # a declared dtype, or a node dtype to take, passes (_validate raises DeploymentError otherwise)
+    _validate(_KeepsBuildDtypes(specs=[_Typed(resource_key="cache", nodes={"llm"}, dtype=torch.bfloat16)]),
+              _cfg(tmp_path))
+    _validate(_Model(specs=[_Typed(resource_key="cache", nodes={"llm"})]), _cfg(tmp_path))

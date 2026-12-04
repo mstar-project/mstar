@@ -11,7 +11,7 @@ import torch
 sys.path.insert(0, ".")
 
 from mstar.conductor.conductor import Conductor  # noqa: E402
-from mstar.engine.precision import NodePrecision  # noqa: E402
+from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_yaml_precision  # noqa: E402
 from mstar.engine.state.adapters import node_resources, state_setup  # noqa: E402
 from mstar.graph.base import GraphNode, Loop, Sequential, TensorPointerInfo  # noqa: E402
 from mstar.graph.special_destinations import EMIT_TO_CLIENT  # noqa: E402
@@ -275,3 +275,38 @@ def test_fused_qk_norm_rope_matches_the_eager_modules():
             diff = (apply_rotary_complex(norm(x), freqs).float() - out.float()).abs()
             assert out.is_contiguous() and (diff > 0).float().mean() < 1e-4
             assert diff.max() <= 2 ** -6 * apply_rotary_complex(norm(x), freqs).float().abs().max()
+
+
+def test_a_precision_block_that_widens_the_text_encoder_loads_it_unrounded(tmp_path):
+    """``nodes.text_encoder.precision: {param_dtype: float32}`` builds the encoder fp32, so the fp32
+    checkpoint loads into it unrounded."""
+    import dataclasses
+
+    from safetensors.torch import save_file
+
+    from mstar.model.components.diffusion.qwen3.encoder import Qwen3EncoderConfig
+
+    transformers = pytest.importorskip("transformers")
+    hf = transformers.Qwen3Config(
+        vocab_size=64, hidden_size=16, intermediate_size=32, num_hidden_layers=3, num_attention_heads=2,
+        num_key_value_heads=1, head_dim=8, tie_word_embeddings=False,
+    )
+    reference = transformers.Qwen3ForCausalLM(hf)
+    (tmp_path / "text_encoder").mkdir()
+    save_file(
+        {name: t.contiguous() for name, t in reference.state_dict().items()},
+        str(tmp_path / "text_encoder" / "model.safetensors"),
+    )
+    text = Qwen3EncoderConfig.from_dict(
+        {**hf.to_dict(), "model_type": "qwen3"}, hidden_state_layers=(hf.num_hidden_layers - 1,),
+        max_sequence_length=8,
+    )
+    model = ZImageModel(model_path_hf="x", accelerator_graph=False)
+    model._snapshot = tmp_path
+    model.set_config(dataclasses.replace(ZImageConfig(), text_encoder=text))
+    policy = apply_yaml_precision(model.get_node_precision("text_encoder"), "text_encoder", {"param_dtype": "float32"})
+    node = apply_loaded_precision(model.get_submodule("text_encoder", precision=policy), policy)
+    weight = node.encoder.embed_tokens.weight
+    assert weight.dtype == torch.float32 and torch.equal(weight, reference.model.embed_tokens.weight), (
+        "the widened encoder loaded its fp32 checkpoint rounded"
+    )

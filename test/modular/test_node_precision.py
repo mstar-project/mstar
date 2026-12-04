@@ -12,7 +12,9 @@ from mstar.engine.precision import (
     NodePrecision,
     apply_loaded_precision,
     apply_precision,
+    load_dtype,
     materialize,
+    with_build_dtype,
 )
 from mstar.engine.resources import KVSpec
 from mstar.engine.resources.kv.config import PagedKVConfig
@@ -271,3 +273,29 @@ def test_quantized_tensors_survive_the_cast():
     apply_precision(node, NodePrecision(torch.bfloat16))
     assert node.blocks[0].proj.weight.dtype is torch.float8_e4m3fn
     assert node.blocks[1].proj.weight.dtype is torch.bfloat16
+
+
+def test_a_builder_that_picks_its_own_dtype_keeps_the_policys_fp32_modules():
+    """A node that keeps its build dtypes gets the builder's dtype with its fp32 modules. A node with a
+    param dtype keeps it, so the builder's bf16 never narrows a deployment's float32."""
+    kept = NodePrecision(None, fp32_modules=("norm",))
+    assert with_build_dtype(kept, torch.bfloat16) == NodePrecision(torch.bfloat16, fp32_modules=("norm",)), (
+        "a node that keeps its build dtypes lost its fp32 modules or the builder's dtype"
+    )
+    assert with_build_dtype(NodePrecision(torch.float32), torch.bfloat16) == NodePrecision(torch.float32), (
+        "the builder's dtype overrode a param dtype the policy names"
+    )
+
+
+def test_from_pretrained_loads_in_the_policys_widest_dtype():
+    """``from_pretrained`` gives every tensor one dtype. That dtype is fp32 when a module stays fp32 and
+    the rest is narrower, so the cast after the load only narrows. A node that keeps its build dtypes
+    gets None."""
+    assert load_dtype(NodePrecision(torch.bfloat16)) == torch.bfloat16, "a plain bf16 node didn't load bf16"
+    assert load_dtype(NodePrecision(torch.bfloat16, fp32_modules=("norm",))) == torch.float32, (
+        "a bf16 node with fp32 modules loaded them rounded"
+    )
+    assert load_dtype(NodePrecision(torch.float64, fp32_modules=("norm",))) == torch.float64, (
+        "an fp64 node with fp32 modules loaded its fp64 tensors rounded"
+    )
+    assert load_dtype(NodePrecision(None)) is None, "a node that keeps its build dtypes got a load dtype"

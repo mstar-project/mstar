@@ -294,6 +294,23 @@ def test_without_an_override_the_cap_is_checked_against_the_default_pool(tmp_pat
 
 # -- the region against the real resources ------------------------------------------------
 
+@pytest.mark.parametrize("estimator", ["bfloat16", "float32"])
+def test_the_flow_cache_takes_the_estimators_dtype_on_a_node_that_keeps_its_build_dtypes(estimator):
+    """The flow node gives its resources no dtype, so the cache and its conv tails take the estimator's dtype."""
+    model = SimpleNamespace(config=_config(flow_estimator_dtype=estimator), _lm_dtype=torch.bfloat16)
+    model._flow_kv_pages = lambda requests: CosyVoice3Model._flow_kv_pages(model, requests)
+    specs = CosyVoice3Model._flow_resources(model)
+    by_key = resolve_spec_dependencies(specs)
+    resolved = set()
+    for spec in specs:
+        info = EngineResourceInfo(
+            device=torch.device("cpu"), node_dtypes={"flow": None},
+            dependencies={key: by_key[key] for key in spec.depends_on()},
+        )
+        resolved.update(spec.resolved_dtypes(info))
+    assert resolved == {getattr(torch, estimator)}, f"the flow cache resolved to {resolved}, not the estimator's dtype"
+
+
 cuda = pytest.mark.skipif(not torch.cuda.is_available(), reason="FlashInfer's kernels and capture need a GPU")
 
 
@@ -327,9 +344,9 @@ class _Rig:
         for spec in specs:
             if spec.resource_key == FLOW_KV:
                 spec.config.max_num_pages = 512
+            # the flow node keeps its build dtypes, so its resources get no compute dtype
             info = EngineResourceInfo(
-                device=self.device, compute_dtype=torch.bfloat16,
-                dependencies={key: by_key[key] for key in spec.depends_on()},
+                device=self.device, dependencies={key: by_key[key] for key in spec.depends_on()},
             )
             self.resources[spec.resource_key] = build_resource(spec, info)
         self.steps = StepRunner(self.resources, node_resources={"flow": list(self.resources)})
