@@ -9,7 +9,7 @@ Most people install the release wheel from PyPI. Build from source if you want c
 ## Before you install {#requirements}
 
 - **Linux** on x86-64 or aarch64, with Python 3.12, 3.13 or 3.14. Use 3.12 if you can, since it works with the most model extras.
-- **A model.** Look it up in the [model matrix](/models#matrix), which gives the GPUs it needs and the extra to install. The examples on this page use BAGEL on one NVIDIA GPU.
+- **A model.** Look it up in the [model matrix](/models#matrix), which gives the GPU count of its default config and the extra to install. The examples on this page use BAGEL on one NVIDIA GPU.
 - **[uv](https://docs.astral.sh/uv/)**, for the virtual environment and the install.
 - **A CUDA toolkit** on NVIDIA GPUs. Some models compile kernels the first time they run, and the toolkit's major CUDA version has to match PyTorch's. A CUDA 13 build of PyTorch also needs NVIDIA driver r580 or newer. If a kernel fails to build, see [Troubleshooting](#cuda-toolkit).
 
@@ -43,7 +43,7 @@ The first command prints the version of the Rust extension. The second prints th
 
 ## Model dependencies {#extras}
 
-Each model has an extra that installs what it needs. You'll find it in the **Extra** column of the [model matrix](/models#matrix), and you can combine several in one install, such as `'mstar-ai[qwen3_omni,audio]'`. Three extras add features rather than models:
+Each model has an extra that installs what it needs. You'll find it in the **Extra** column of the [model matrix](/models#matrix), and you can combine several in one install, such as `'mstar-ai[qwen3_omni,audio]'`. Some extras add features rather than models, such as:
 
 - `metrics`: Prometheus metrics
 - `vad`: server-side turn detection for live audio
@@ -102,7 +102,7 @@ This installs M\* in editable mode and builds its two Rust components: the Pytho
 Rebuild both Rust components whenever their sources change, such as after you pull main. Otherwise the server stops at startup with a source-hash mismatch that names the stale component.
 
 <Accordion title="Custom build directories, a second mstar-rust, and the Rust tests">
-If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the server binary in its `release` directory. [Server flags](/reference/cli) has an explicit override too. To see the hash of the server you built, run `rust/server/target/release/mstar-server --source-hash` from the repository root.
+If you set `CARGO_TARGET_DIR`, set `MSTAR_SERVER_BIN` to the server binary in its `release` directory. You can also pass the path with `--rust-frontend-bin` on the [launcher CLI](/reference/cli). To see the hash of the server you built, run `rust/server/target/release/mstar-server --source-hash` from the repository root.
 
 A separately installed `mstar-rust` package can shadow the wheel's extension.
 
@@ -171,8 +171,7 @@ mstar serve bagel --config configs/bagel_xpu_tp2.yaml
 
 <AccordionGroup>
 <a id="matching-your-cuda-toolkit"></a>
-<a id="cuda-toolkit"></a>
-<Accordion title="A kernel fails to build on first use">
+<Accordion title="A kernel fails to build on first use" id="cuda-toolkit">
 Some NVIDIA kernels, such as the MoE align kernel, compile the first time a model runs, using your local CUDA toolkit. The build stops if the toolkit's major CUDA version differs from PyTorch's. Compare the two:
 
 ```bash
@@ -183,8 +182,7 @@ nvcc --version
 The usual cause is `--torch-backend=auto`, which picks PyTorch by driver. A driver that supports CUDA 13 gets a CUDA 13 PyTorch, even when `nvcc` reports 12.9. PyPI's PyTorch 2.12 wheel is a CUDA 13 build too. Reinstall into a fresh environment and name the backend, for example `uv pip install --torch-backend=cu129 'mstar-ai[bagel]'`. If you have more than one toolkit, set `CUDA_HOME` to the one that matches.
 </Accordion>
 
-<a id="flash-attention"></a>
-<Accordion title="FlashAttention won't install or import">
+<Accordion title="FlashAttention won't install or import" id="flash-attention">
 A FlashAttention wheel has to match your Python, PyTorch, CUDA version and platform. An undefined-symbol error at import usually means the wheel was built for another PyTorch or CUDA. On PyTorch 2.10 with CUDA 13, install the matching wheel [by its direct URL](/models/lingbot-world#lingbot-install), because `--find-links` can pick a CUDA 13 build on a CUDA 12 system.
 
 To build it from source on Hopper, build against your local PyTorch and for Hopper only, since the Blackwell kernels in 2.8.3 don't build with nvcc 13:

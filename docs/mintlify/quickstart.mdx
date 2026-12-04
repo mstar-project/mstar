@@ -4,7 +4,7 @@ sidebarTitle: "Quickstart"
 description: "Start BAGEL on one NVIDIA GPU and read a reply over HTTP."
 ---
 
-This page starts BAGEL, a unified multimodal model (UMM) that answers questions about images and generates them, on one GPU, and sends it a chat request. We test on H100 and H200.
+This page starts BAGEL, a unified multimodal model (UMM) that answers questions about images and generates them, on one GPU, and sends it a chat request. We test on H100, H200, B200, GB200 and B300.
 
 You need:
 
@@ -25,7 +25,11 @@ uv pip install --torch-backend=auto 'mstar-ai[bagel]'
 mstar serve bagel --host 127.0.0.1 --gpus 0
 ```
 
-`--host 127.0.0.1` makes the server reachable only from this machine. The first launch downloads the weights and compiles kernels. Compiling alone took about nine minutes on an H200 in our runs. Leave this terminal running.
+`--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
+
+<Note>
+The first launch downloads the weights and compiles kernels before the server answers. Compiling alone took about nine minutes on an H200 in our runs.
+</Note>
 
 ## Check that it's ready {#check-health}
 
@@ -54,5 +58,5 @@ The command prints the model's answer. The [BAGEL recipe](/models/bagel) shows i
 ## What next? {#another-model}
 
 - [Choose another model](/models#matrix) for speech, video or robot actions.
-- Change the port or GPUs, or require an API key, with the [CLI options](/reference/cli).
+- Change the port or GPUs, or require an API key, with the [launcher CLI](/reference/cli).
 - Restarts are faster with a warm compile cache. [Server startup](/cold-start) shows how to keep it between runs.

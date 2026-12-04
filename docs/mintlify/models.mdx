@@ -20,7 +20,7 @@ Filter by the output you need.
 
 ## Model matrix {#matrix}
 
-The GPU count is how many GPUs the default config uses, which is where it puts the model, not a tested minimum. To place a model differently or change its memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra from the Extra column, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. Qwen3-TTS, OmniVoice and Waypoint need a [manual install](/installation#manual-installs) on top.
+The GPU count is how many GPUs the default config uses, which is where it puts the model, not a tested minimum. To place a model differently or change its memory limits, start from a [copy of that config](/serving#custom-configs). Install the extra from the Extra column, for example `uv pip install --torch-backend=auto "mstar-ai[bagel]"`. Qwen3-TTS, OmniVoice and Waypoint need a [manual install](/installation#manual-installs) on top, and LingBot-World needs FlashAttention for its reference numerics.
 
 Status gives the model's maturity label, Beta or Experimental, and the GPU and month of the last run of its recipe. A blank cell means neither is recorded.
 

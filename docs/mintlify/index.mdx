@@ -6,6 +6,8 @@ sidebarTitle: "Overview"
 
 M\* is a serving system for multimodal models: speech, image and video generation, world models and robot policies. You start a server with a model and a GPU layout, and send it requests over an OpenAI-compatible API, the native `/generate` routes or the Python SDK.
 
+See the [supported models](/models) and their recipes, which show how to start each one and send it a request.
+
 <CardGroup cols={2}>
   <Card title="Run your first model" icon="terminal" href="/quickstart">Start BAGEL on one NVIDIA GPU and send it a request.</Card>
   <Card title="Find a model" icon="table" href="/models">What each model takes in and returns, and how many GPUs its default config uses.</Card>
@@ -15,7 +17,7 @@ M\* is a serving system for multimodal models: speech, image and video generatio
 
 ## Send a request {#use-a-running-server}
 
-With BAGEL, a unified multimodal model (UMM), running on port 8000:
+This needs the BAGEL server from the [quickstart](/quickstart), running on port 8000:
 
 ```python
 from mstar import MStarClient
@@ -24,7 +26,7 @@ client = MStarClient("http://127.0.0.1:8000")
 print(client.chat("Name one planet.").text)
 ```
 
-The same server also [generates images](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py). The [quickstart](/quickstart) starts it.
+The same server also [generates images](https://github.com/mstar-project/mstar/blob/main/examples/sdk_image.py).
 
 ## When to use M\* {#from-request-to-result}
 
