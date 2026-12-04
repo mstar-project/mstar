@@ -6,12 +6,23 @@ description: "Choose a preset speaker and size the one- or two-GPU deployment."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/orpheus" />
 
 Choose Orpheus for English speech in one of eight preset voices. The service streams audio as the language model produces codec tokens.
 
 Orpheus is a Llama 3.2 3B LLM that writes audio tokens, seven per audio frame, and a SNAC codec decoder that turns them into 24 kHz audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token" }] },
+    { name: "snac_decoder", role: "dec",
+      walks: [{ name: "snac_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[{ from: "LLM", to: "snac_decoder", kind: "stream" }]}
+/>
 
 ## Deploy {#serve}
 

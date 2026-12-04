@@ -6,12 +6,27 @@ description: "Install the separate runtime and generate multilingual speech with
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/omnivoice" />
 
 OmniVoice supports speech synthesis in more than 600 languages. It can build a voice from a description or clone a speaker. Given neither, the model picks a voice itself. Its output is 24 kHz.
 
 OmniVoice fills a grid of codec tokens, called the canvas, by masked diffusion. Each unmasking step, the backbone reveals the cells it is most confident about. The codec then decodes the tokens to audio, and the reference encoder encodes a clip to clone.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "ref_encoder", role: "enc", walks: [{ name: "encode_reference" }] },
+    { name: "backbone", role: "llm",
+      walks: [{ name: "speech_gen", loop: "once per step" }, { name: "speech_gen_clone", loop: true }] },
+    { name: "code2wav", role: "dec",
+      walks: [{ name: "speech_gen", out: "audio" }, { name: "speech_gen_clone", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "ref_encoder", to: "backbone", kind: "signal" },
+    { from: "backbone", to: "code2wav" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

@@ -6,12 +6,27 @@ description: "Design a voice, clone a speaker or continue a recording at 48 kHz.
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/voxcpm2" />
 
 VoxCPM2 generates 48 kHz speech from text. Supply a voice description for voice design, a clip to clone the speaker, or a clip and transcript to continue the recording.
 
 The Talker runs two language models, a base LM and a residual LM, that drive a small diffusion model over audio latents, 160 ms at a time. The VAE decoder turns the latents into audio, and the RefEncoder encodes a reference clip.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "RefEncoder", role: "enc", walks: [{ name: "talker_prefill_clone" }] },
+    { name: "Talker", role: "llm", keeps: ["KV pages for both LMs", "patch count"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_prefill_clone" }, { name: "talker_decode", loop: "once per patch" }] },
+    { name: "VAEDecoder", role: "dec",
+      walks: [{ name: "vae_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "RefEncoder", to: "Talker" },
+    { from: "Talker", to: "VAEDecoder", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 

@@ -6,12 +6,33 @@ description: "Get a text answer and a spoken answer from the same chat turn."
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { DeployCommand } from "/snippets/deploy-command.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 <RecipeSummary models={modelCards} page="/models/qwen3-omni" />
 
 Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](/models#speech-generation-and-conversation).
 
 The model runs in stages. The audio and vision encoders feed the Thinker, an LLM that writes the text reply. The Talker, a smaller LLM, turns the Thinker's output into codec tokens, and its code predictor fills in each frame's other codebooks. Code2Wav decodes the tokens to audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }] },
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "Thinker", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_audio" }, { name: "prefill_vision" },
+        { name: "thinker_decode", loop: "once per token", out: "text" }, { text: "1 more for text-only replies" }] },
+    { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_last_prefill" }, { name: "talker_decode", loop: "once per frame" }] },
+    { name: "Code2Wav", role: "dec",
+      walks: [{ name: "code2wav_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "audio_encoder", to: "Thinker" },
+    { from: "vision_encoder", to: "Thinker" },
+    { from: "Thinker", to: "Talker", kind: "stream" },
+    { from: "Talker", to: "Code2Wav", kind: "stream" },
+  ]}
+/>
 
 ## Deploy {#serve}
 
