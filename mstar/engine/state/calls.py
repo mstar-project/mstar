@@ -533,8 +533,10 @@ def kimi_delta(
 ) -> torch.Tensor:
     """The declared `KimiDelta`, which reads and writes ``layer``'s ``conv`` and ``state`` in place. ``qkv`` is (tokens,
     3 * heads * head_dim) before the conv, ``g`` (tokens, head_dim) the forget gate's low-rank factor, ``beta`` (tokens,
-    heads) before its sigmoid, and ``gate`` (tokens, head_dim) the output gate's low-rank factor. Returns (tokens,
-    heads * head_dim) gated and normed, or (tokens, heads, head_dim) under ``full_rank_gate``."""
+    heads) before its sigmoid, and ``gate`` (tokens, head_dim) the output gate's low-rank factor. The fused Triton
+    kernels read ``beta``, ``g`` and ``gate`` from the columns after ``qkv`` in one projection row, q | k | v | beta |
+    f_a | g_a, and refuse them as separate tensors. Returns (tokens, heads * head_dim) gated and normed, or (tokens,
+    heads, head_dim) under ``full_rank_gate``."""
     layer = h._layer_id(layer)
     run, (conv, state) = h._update(KimiDelta, layer)
     return run.run(h._pool_layer[layer], qkv, g, beta, conv, state, weights, gate=gate, label=h.label)
