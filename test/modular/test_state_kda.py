@@ -103,12 +103,11 @@ def _open(h, segments, ctx=None, verify=False) -> SubmoduleStep:
 @pytest.mark.parametrize("op, entry, refusal", [
     (KimiDelta(lower_bound=-5), _entry(), "lower_bound must be a negative float, got -5"),
     (KimiDelta(lower_bound=0.0), _entry(), "lower_bound must be a negative float, got 0.0"),
-    (KimiDelta(lower_bound=-5.0, scale=0.0), _entry(), "scale must be None or a positive float, got 0.0"),
     (KimiDelta(lower_bound=-5.0), _entry(state=TensorType((HEADS, DIM, DIM + 1), dtype=torch.float32)),
      "KimiDelta needs entry fields conv (channels, kernel - 1) and state (h, d, d)"),
     (KimiDelta(lower_bound=-5.0), _entry(conv=TensorType((2 * P, KERNEL - 1), dtype=torch.float32)),
      "its channels must be 3 * 2 * 8, and they are 32"),
-], ids=["int-bound", "zero-bound", "zero-scale", "state", "channels"])
+], ids=["int-bound", "zero-bound", "state", "channels"])
 def test_kimi_delta_refuses_its_own_bad_fields(op, entry, refusal):
     with pytest.raises(ValueError, match=re.escape(refusal)):
         _kda_value(op, entry)

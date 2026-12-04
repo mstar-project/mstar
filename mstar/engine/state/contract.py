@@ -326,14 +326,11 @@ class KimiDelta(Op):
     reads = ("conv", "state")
     writes = ("conv", "state")
     lower_bound: float
-    scale: float | None = None      # None: head_dim ** -0.5
     full_rank_gate: bool = False    # the output gate is one full-rank projection, which the caller applies
 
     def check(self, where: str, entry: Entry) -> None:
         if not (type(self.lower_bound) is float and self.lower_bound < 0):
             raise ValueError(f"{where}.lower_bound must be a negative float, got {self.lower_bound!r}")
-        if not (self.scale is None or (type(self.scale) is float and self.scale > 0)):
-            raise ValueError(f"{where}.scale must be None or a positive float, got {self.scale!r}")
         conv, state = entry.tensors["conv"].shape, entry.tensors["state"].shape
         if len(conv) != 2 or len(state) != 3 or state[1] != state[2]:
             raise ValueError(f"{where}: KimiDelta needs entry fields conv (channels, kernel - 1) and state (h, d, d)")

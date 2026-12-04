@@ -1806,7 +1806,8 @@ class _KimiDeltaRun:
         heads, head_dim = state.shape[1], state.shape[-1]
         return KDAParams(
             conv_weight=weights.conv, A_log=weights.a_log, dt_bias=weights.dt_bias, lower_bound=self._op.lower_bound,
-            num_heads=heads, head_dim=head_dim, scale=head_dim ** -0.5 if self._op.scale is None else self._op.scale,
+            # the torch kernels scale by this too, from the query's width
+            num_heads=heads, head_dim=head_dim, scale=head_dim ** -0.5,
             f_b=weights.f_b, g_b=weights.g_b, norm_weight=weights.norm_weight, norm_eps=weights.norm_eps,
         )
 
