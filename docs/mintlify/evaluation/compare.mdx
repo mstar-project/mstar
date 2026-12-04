@@ -24,13 +24,17 @@ python -m benchmark.eval compare --base main --head HEAD --models tag:tts,qwen3_
 
 `--head` and `--base` take a branch (fetched fresh from the remote that points at `mstar-project/mstar`, or `--remote`, then from `origin`), a pull request number (`548` or `#548`), a commit, or a local ref such as `HEAD` or a tag.
 
-Both trees are exported from the checkout running `compare`. Each arm imports its own tree and builds its own `rust/` extension and `mstar-server`, in one Python environment. The client, the checks and the report always come from this checkout, so `main` can be measured before it had this framework. Each model uses the GPU slots its `cases.yaml` entry declares (one by default). Base and head run back to back, arm order alternating from model to model, every case at each concurrency in its `conc` with `repeats` passes after warmup waves.
+Both trees are exported from the checkout running `compare`, and the client, the checks and the report always come from that checkout, so `main` can be measured from before it had this framework.
+
+<Accordion title="How each arm is built and run">
+Each arm imports its own tree and builds its own `rust/` extension and `mstar-server`, in one Python environment. Each model uses the GPU slots its `cases.yaml` entry declares (one by default). Base and head run back to back, arm order alternating from model to model, every case at each concurrency in its `conc` with `repeats` passes after warmup waves.
 
 `--sessions 2` runs two server sessions per arm (ABBA). Each arm's first server start gets twice the model's `startup_timeout_s`, since it may compile from cold caches. Later starts get it once.
 
 The `rust/` extension is built with the environment's `pip`, or `uv pip` when it has none. If a tree both arms share cannot be built, both run the environment's `mstar_rust` and the report says so.
 
 Exported trees, `rust/` builds, local jobs' outputs and the inputs live in `--work-dir` (default `$XDG_CACHE_HOME/mstar-eval`, else `~/.cache/mstar-eval`). `--data-dir` moves the inputs alone.
+</Accordion>
 
 ## Select models and cases {#models-and-cases}
 
@@ -41,25 +45,6 @@ The models and cases are in `benchmark/eval/e2e/cases.yaml`: TTS, voice clone, A
 ```bash
 python -m benchmark.eval compare --base main --head HEAD --models tag:new-model
 ```
-
-## Run on remote hosts {#remote-hosts}
-
-With `--hosts`, idle hosts take whatever models are still queued. A host that stops answering is dropped and its model requeued. Hosts need key-based `ssh`, `rsync` at both ends, an M\* environment (`--host-python`) and the Hugging Face Hub (with a login for gated repos such as Orpheus) or a warm cache. Their work directory is `--host-dir`. For machines that must be started first, `--host-provider module:factory` supplies the hosts and is told when the run ends (`benchmark/eval/e2e/hosts.py`). Replace these hostnames and GPU slots with your own:
-
-```bash
-python -m benchmark.eval compare --base main --head HEAD --models kokoro \
-    --hosts bench@gpu1,bench@gpu2:1
-```
-
-## Multi-GPU configs {#multi-gpu}
-
-Tensor parallel, sequence parallel and disaggregated deployments (`whisper_large_tp2`, `qwen3omni_thinker_tp2`, `cosmos3_nano_sp2`, `orpheus_pd_disaggregated`, `qwen3omni_pd_disaggregated`) are optional entries with `gpus: N`: select them with `--models tag:multi-gpu`. Such a model runs on N GPU slots of one host at once (`--hosts user@gpu8:0-7`), and a host with fewer slots never takes it. The same tag selects `qwen3tts_1p7b_split`, a split config whose two ranks share GPU 0, so it needs one GPU.
-
-Each case has a wall cap, `case_timeout_s`: 3600 s by default and 900 s on these entries. Keep it well above the slowest normal case on the host. A case still running at the cap has hung. Its server's Python stacks are saved to `stacks.txt` (`py-spy dump` when installed), a hung head fails the row and a hung base reports it broken. py-spy shows threads, not coroutines, so a hang at an `await` in the API server shows an idle event loop. Where ptrace is restricted, `--stacks-sudo` retries the dump with `sudo -n`. It is off by default because a refused `sudo` is logged, and often mailed, on shared clusters.
-
-## Worker-to-worker transport {#transport}
-
-The split and disaggregated configs also run over shared memory (`_shm`), Mooncake TCP (`_tcp`) and Mooncake RDMA (`_rdma`, skipped on a host without an RDMA device): select the first two with `--models tag:w2w` and RDMA with `tag:rdma`. Besides the multi-GPU cases, `cancel` drops a stream mid-transfer and `timeout` runs on a second server whose `--timeout` is shorter than one of its requests. After every case the server is checked: its processes still alive, no M\* `/dev/shm` entry left behind, no crash or transfer-failure line in its log. A problem found on head and not on base fails the row. A crash on base reports base broken.
 
 ## Read the verdict {#verdict}
 
@@ -80,12 +65,38 @@ The run directory holds every results file and `report/report.md` (a table for a
 
 A perf row flagged with one session per arm is rerun with two (ABBA) before it is reported, since a server process can settle at one of two speeds. `--no-rerun` turns that off.
 
-## Calibrate with identical-code runs {#calibrate}
+## More kinds of runs {#more-runs}
 
+<AccordionGroup>
+<a id="remote-hosts"></a>
+<Accordion title="Run on remote hosts">
+With `--hosts`, idle hosts take whatever models are still queued. A host that stops answering is dropped and its model requeued. Hosts need key-based `ssh`, `rsync` at both ends, an M\* environment (`--host-python`) and the Hugging Face Hub (with a login for gated repos such as Orpheus) or a warm cache. Their work directory is `--host-dir`. For machines that must be started first, `--host-provider module:factory` supplies the hosts and is told when the run ends (`benchmark/eval/e2e/hosts.py`). Replace these hostnames and GPU slots with your own:
+
+```bash
+python -m benchmark.eval compare --base main --head HEAD --models kokoro \
+    --hosts bench@gpu1,bench@gpu2:1
+```
+</Accordion>
+
+<a id="multi-gpu"></a>
+<Accordion title="Multi-GPU configs">
+Tensor parallel, sequence parallel and disaggregated deployments (`whisper_large_tp2`, `qwen3omni_thinker_tp2`, `cosmos3_nano_sp2`, `orpheus_pd_disaggregated`, `qwen3omni_pd_disaggregated`) are optional entries with `gpus: N`: select them with `--models tag:multi-gpu`. Such a model runs on N GPU slots of one host at once (`--hosts user@gpu8:0-7`), and a host with fewer slots never takes it. The same tag selects `qwen3tts_1p7b_split`, a split config whose two ranks share GPU 0, so it needs one GPU.
+
+Each case has a wall cap, `case_timeout_s`: 3600 s by default and 900 s on these entries. Keep it well above the slowest normal case on the host. A case still running at the cap has hung. Its server's Python stacks are saved to `stacks.txt` (`py-spy dump` when installed), a hung head fails the row and a hung base reports it broken. py-spy shows threads, not coroutines, so a hang at an `await` in the API server shows an idle event loop. Where ptrace is restricted, `--stacks-sudo` retries the dump with `sudo -n`. It is off by default because a refused `sudo` is logged, and often mailed, on shared clusters.
+</Accordion>
+
+<a id="transport"></a>
+<Accordion title="Worker-to-worker transport">
+The split and disaggregated configs also run over shared memory (`_shm`), Mooncake TCP (`_tcp`) and Mooncake RDMA (`_rdma`, skipped on a host without an RDMA device): select the first two with `--models tag:w2w` and RDMA with `tag:rdma`. Besides the multi-GPU cases, `cancel` drops a stream mid-transfer and `timeout` runs on a second server whose `--timeout` is shorter than one of its requests. After every case the server is checked: its processes still alive, no M\* `/dev/shm` entry left behind, no crash or transfer-failure line in its log. A problem found on head and not on base fails the row. A crash on base reports base broken.
+</Accordion>
+
+<a id="calibrate"></a>
+<Accordion title="Calibrate with identical-code runs">
 Noise floors, correctness swings and quality-score swings come from A/A runs (base and head the same commit), per GPU type, in `benchmark/eval/e2e/calibration.yaml`. After a large change on `main`, a new model, or on a new GPU type, run `compare --base main --head main` for the models concerned, then `python -m benchmark.eval calibrate <run dir>`. Rows without a floor on the run's GPU are named in the report and judged on the passes' spread alone. A calibrated swing only widens a `cases.yaml` limit, never tightens it. Rows of the A/A run that failed or had request errors stay out of the floors, and `calibrate` prints how many per model.
+</Accordion>
 
-## Run request-lifecycle stress workloads {#stress}
-
+<a id="stress"></a>
+<Accordion title="Run request-lifecycle stress workloads">
 `--stress` replaces the cases with a workload for load-dependent races, on the models whose `cases.yaml` entry has a `stress:` block (`qwen3_5_2b`):
 
 ```bash
@@ -96,3 +107,5 @@ python -m benchmark.eval compare --base main --head HEAD --stress --stress-runs 
 Each run has `--stress-clients` clients (32), each holding one pinned `request_id` on streamed `/generate` and mixing five patterns: close at a random chunk, close before reading, close then retry at once under the same id, reuse after a full read, and a second request while the first streams (one of the pair should get a 409). A run fails on a hang (no progress for `--stress-hang-s`, 30 s), a 5xx, unexpected 4xx, empty reply or in-band error, cross-talk (a reply holding another prompt's answer), the server's own M\* tensor files left in `/dev/shm` 30 s after the run, or a server process that exits.
 
 Every 5 runs get a fresh server, arms alternated. Head is flagged when it crashes or shows cross-talk and base never does, or when its failed-run count beats base's at one-sided Fisher exact p \< 0.05. The report states N and the smallest gap N can detect. When base fails every run, no head count can beat it, so read the per-pattern request outcomes in the report's toggle instead. `--stress-patterns` picks a subset (`barge_in,drop,retry,reuse,overlap`). The code is `benchmark/eval/e2e/stress.py`.
+</Accordion>
+</AccordionGroup>
