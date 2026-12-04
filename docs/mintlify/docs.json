@@ -4,10 +4,11 @@
   "name": "M*",
   "description": "Serve a multimodal model, connect a client, and build a deployment.",
   "colors": {
-    "primary": "#7B61FF",
-    "light": "#A78BFA",
-    "dark": "#7B61FF"
+    "primary": "#304F7B",
+    "light": "#AFC9EF",
+    "dark": "#304F7B"
   },
+  "fonts": { "family": "Inter" },
   "logo": {
     "light": "/images/mstar-logo.svg",
     "dark": "/images/mstar-logo.svg"

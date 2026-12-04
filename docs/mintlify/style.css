@@ -1,0 +1,51 @@
+#page-title {
+  letter-spacing: -0.035em;
+  line-height: 1.12;
+  text-wrap: balance;
+}
+
+.mdx-content h2 {
+  letter-spacing: -0.025em;
+  text-wrap: balance;
+}
+
+.mdx-content td {
+  vertical-align: top;
+}
+
+.mstar-overview {
+  display: grid;
+  grid-template-columns: minmax(0, 1.6fr) minmax(0, 1fr);
+  align-items: center;
+  gap: 1.5rem;
+  margin-block: 1.5rem;
+  padding: clamp(1.25rem, 3vw, 2rem);
+  border: 1px solid #29405f;
+  border-radius: 0.875rem;
+  background: #122641;
+  color: #e0e9f5;
+}
+
+.mstar-overview p {
+  margin: 0;
+  color: inherit;
+  line-height: 1.6;
+}
+
+.mstar-overview img {
+  display: block;
+  width: 100%;
+  max-width: 18rem;
+  height: auto;
+  margin: 0 auto;
+}
+
+@media (max-width: 640px) {
+  .mstar-overview {
+    display: block;
+  }
+
+  .mstar-overview img {
+    display: none;
+  }
+}

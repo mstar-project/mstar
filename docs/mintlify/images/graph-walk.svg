@@ -1,0 +1,32 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 320 224" fill="none">
+  <title>A walk through a model graph</title>
+  <defs>
+    <pattern id="dots" width="14" height="14" patternUnits="userSpaceOnUse">
+      <circle cx="7" cy="7" r="0.85" fill="#8299b8" opacity=".35"/>
+    </pattern>
+    <g id="plane">
+      <path d="m34 76 128-60 128 60-128 60Z" fill="#162e4c" stroke="#537392"/>
+      <path d="m66 61 128 60m-96-75 128 60m-96-75 128 60M66 91l128-60M98 106l128-60m-96 75 128-60" stroke="#385570" stroke-width=".8"/>
+    </g>
+    <g id="node">
+      <circle r="6.5" fill="#192e47" stroke="#f5c887" stroke-width="2"/>
+      <circle r="2" fill="#ffe4b7"/>
+    </g>
+  </defs>
+  <path fill="url(#dots)" d="M0 0h320v224H0z"/>
+  <use href="#plane" transform="translate(0 68)"/>
+  <use href="#plane" transform="translate(0 34)"/>
+  <use href="#plane"/>
+  <g stroke="#b0c1d3" stroke-dasharray="2 5" opacity=".68">
+    <path d="M34 76v68m256-68v68m-128-8v68"/>
+  </g>
+  <path d="m66 91 64-30 64 30v34l32-15v34l32-15" stroke="#101f32" stroke-width="7" stroke-linecap="round" stroke-linejoin="round"/>
+  <path d="m66 91 64-30 64 30v34l32-15v34l32-15" stroke="#efbd77" stroke-width="2.8" stroke-linecap="round" stroke-linejoin="round"/>
+  <use href="#node" x="66" y="91"/>
+  <use href="#node" x="130" y="61"/>
+  <use href="#node" x="194" y="91"/>
+  <use href="#node" x="194" y="125"/>
+  <use href="#node" x="226" y="110"/>
+  <use href="#node" x="226" y="144"/>
+  <use href="#node" x="258" y="129"/>
+</svg>
