@@ -3,6 +3,11 @@ title: "Command A+"
 description: "Prepare local BF16 weights and send an image question to a four- or eight-GPU deployment."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/command-a-plus" />
+
 Command A+ serves the Cohere BF16 mixture-of-experts checkpoint over the native API. Text and still images can share a request.
 
 ## Install and start {#serve}
