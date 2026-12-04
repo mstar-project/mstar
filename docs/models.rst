@@ -2530,7 +2530,7 @@ rounded to 32, and resized back with LANCZOS; 1024 generates at the asked size),
 and the OpenAI image output knobs. With images (``POST /generate`` with up to 16 images, or
 ``/v1/images/edits`` with one), each reference keeps its own size: resized for the VAE to a
 short edge in [1024, 2048] and for the text encoder to 1024, as the reference does, and the
-prompt refers to them as ``<Picture 1>``, ``<Picture 2>``, ... The prompt is cut to 4096 tokens,
+prompt refers to them as ``Picture 1``, ``Picture 2``, ... The prompt is cut to 4096 tokens,
 as the reference cuts it. A packed sequence over ``max_packed_rows`` (default 131072, the reference's largest request: 16 MP with 16 references) is a 400.
 One request runs per denoise step.
 
