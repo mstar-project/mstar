@@ -4,6 +4,7 @@ numerics (``block_scaled``), whose ops run their reference on CPU tensors. ``tes
 holds the kernels to these."""
 from __future__ import annotations
 
+import copy
 import logging
 import math
 from pathlib import Path
@@ -14,6 +15,7 @@ import torch
 from torch import nn
 
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.precision import NodePrecision, apply_loaded_precision
 from mstar.model.components import quant_linear
 from mstar.model.components.block_scaled import MXFP8, NVFP4, Mxfp8Format, Nvfp4Format
 from mstar.model.components.diffusion.denoise_loop import DenoiseLoopSubmodule, StepBucket
@@ -30,6 +32,7 @@ from mstar.model.components.quant_linear import (
     check_linear_kwargs,
     quant_capability,
     quantize_at_load,
+    quantize_linears,
     select_linears,
 )
 from mstar.model.flux2_klein.components.transformer import QUANTIZABLE_LINEARS, Flux2DiT
@@ -38,7 +41,7 @@ from mstar.model.flux2_klein.flux2_klein_model import Flux2KleinModel
 from mstar.model.submodule_base import ModelInputsFromEngine
 from mstar.model.z_image.components.transformer import QUANTIZABLE_LINEARS as Z_QUANTIZABLE_LINEARS
 from mstar.model.z_image.components.transformer import ZImageDiT
-from mstar.model.z_image.config import ZImageTransformerConfig
+from mstar.model.z_image.config import ZImageConfig, ZImageTransformerConfig
 from mstar.model.z_image.z_image_model import ZImageModel
 from mstar.platforms.interface import CudaPlatform, Platform, RocmPlatform
 from mstar.utils import quant_fp8
@@ -373,6 +376,16 @@ def test_keep_patterns_win_for_one_deployment(caplog):
     assert "'plain' keeps 1 linears bf16: plain" in caplog.text
 
 
+@pytest.mark.usefixtures("block_gemm_gpu")
+def test_quantize_at_load_prepares_the_device_once_where_the_weights_are(monkeypatch):
+    devices = []
+    monkeypatch.setattr(Mxfp8Format, "prepare_device", lambda self, device: devices.append(device))
+    _apply(_Block(), "bf16")
+    assert devices == [], "nothing quantized, nothing to prepare"
+    _apply(_Block(), "mxfp8")
+    assert devices == [torch.device("cpu")], "a format's kernels would run without the setup prepare_device does"
+
+
 def test_keep_list_validation():
     with pytest.raises(ValueError, match="is a list of module-name patterns"):
         check_linear_keep("single_blocks.*")
@@ -450,6 +463,12 @@ def test_z_image_declaration_classifies_every_linear_and_its_widths_pass_the_gua
         for fmt in (MXFP8, NVFP4):
             fmt.check(*linears[name].weight.shape, torch.bfloat16)
     assert set(Z_QUANTIZABLE_LINEARS.input_amax) <= set(selected), "every amax entry names a candidate"
+
+
+@pytest.mark.parametrize("model", [Flux2KleinModel, ZImageModel])
+def test_klein_and_z_image_refuse_a_format_they_were_never_measured_in(model):
+    with pytest.raises(ValueError, match=r"fp8_block is not among the formats it was measured in \(mxfp8, nvfp4\)"):
+        model(skip_weight_loading=True, linear_dtype="fp8_block")
 
 
 def test_knobs_default_to_bf16_and_refuse_a_typo():
@@ -565,24 +584,48 @@ def test_a_schedule_captures_each_bucket_per_dtype_and_denoise_sees_the_plain_ke
     assert not loop.can_batch(None, [inputs[0], later])
 
 
-def _tiny_klein(monkeypatch, available: bool, **kwargs):
-    """Flux2KleinModel's real dit build on a two-block transformer with random bf16 weights."""
-    tiny = Flux2TransformerConfig(
-        num_layers=1, num_single_layers=1, num_attention_heads=1, attention_head_dim=128, joint_attention_dim=128,
-        timestep_guidance_channels=128, axes_dims_rope=(32, 32, 32, 32),
-    )
-    from mstar.model.flux2_klein import weight_loader
+_TINY_KLEIN = Flux2TransformerConfig(
+    num_layers=1, num_single_layers=1, num_attention_heads=1, attention_head_dim=128, joint_attention_dim=128,
+    timestep_guidance_channels=128, axes_dims_rope=(32, 32, 32, 32),
+)
+_TINY_Z_IMAGE = ZImageTransformerConfig(
+    dim=384, n_layers=1, n_refiner_layers=1, n_heads=3, cap_feat_dim=128, t_mid_size=128,
+)
+
+
+def _tiny_dit(model_class, **kwargs):
+    """A model set up to build a small dit, the build function (seeded random bf16 weights), and the weight_loader
+    module it patches into."""
+    if model_class is Flux2KleinModel:
+        from mstar.model.flux2_klein import weight_loader
+
+        config, dit = Flux2KleinConfig(transformer=_TINY_KLEIN), Flux2DiT
+    else:
+        from mstar.model.z_image import weight_loader
+
+        config, dit = ZImageConfig(transformer=_TINY_Z_IMAGE), ZImageDiT
 
     def build(config, snapshot, device):
         torch.manual_seed(0)
-        return Flux2DiT(config.transformer).to(torch.bfloat16)
+        transformer = dit(config.transformer)
+        # every param, since FusedColumnLinear allocates its weight with torch.empty and leaves it to the checkpoint
+        with torch.no_grad():
+            for param in transformer.parameters():
+                param.normal_(0, 0.05)
+        return transformer.to(torch.bfloat16)
 
+    model = model_class(compile=False, accelerator_graph=False, **kwargs)
+    model.set_config(config)
+    model._snapshot = Path("/nonexistent")
+    return model, build, weight_loader
+
+
+def _tiny_klein(monkeypatch, available: bool, **kwargs):
+    """Flux2KleinModel's real dit build on a two-block transformer with random bf16 weights."""
+    model, build, weight_loader = _tiny_dit(Flux2KleinModel, **kwargs)
     monkeypatch.setattr(weight_loader, "build_transformer", build)
     reason = None if available else "no block-scaled GEMM here"
     monkeypatch.setattr(Mxfp8Format, "unavailable_reason", lambda self, device: reason)
-    model = Flux2KleinModel(compile=False, accelerator_graph=False, **kwargs)
-    model.set_config(Flux2KleinConfig(transformer=tiny))
-    model._snapshot = Path("/nonexistent")
     copies = []
     real_deepcopy = __import__("copy").deepcopy
 
@@ -616,3 +659,38 @@ def test_the_twin_is_a_copy_taken_before_quantizing_and_only_when_something_was(
     sub, copies = _tiny_klein(monkeypatch, available=True, linear_dtype="mxfp8", linear_dtype_steps=1,
                               linear_keep_bf16=keep)
     assert not copies and sub.bf16_transformer is None
+
+
+def _tensors(module):
+    return dict((*module.named_parameters(), *module.named_buffers()))
+
+
+@pytest.mark.usefixtures("block_gemm_gpu")
+@pytest.mark.parametrize("model_class", [Flux2KleinModel, ZImageModel])
+@pytest.mark.parametrize("dtype", ["bf16", "mxfp8", "nvfp4"])
+def test_klein_and_z_image_serve_mains_dit_through_quantize_at_load(monkeypatch, model_class, dtype):
+    """The oracle is main's inline select, copy and quantize lines under main's policy for the dit, which kept a
+    quantized one's build dtypes (``NodePrecision(None)``)."""
+    model, build, weight_loader = _tiny_dit(model_class, linear_dtype=dtype, linear_dtype_steps=1)
+    monkeypatch.setattr(weight_loader, "build_transformer", build)
+    sub = model._create_submodule("dit", torch.device("cpu"))
+    apply_loaded_precision(sub, model.get_node_precision("dit"))
+
+    settings = model.linear_settings
+    transformer = build(model.config, None, "cpu")
+    selection = select_linears(transformer, settings)
+    step_dtypes = settings.steps if selection.names else None
+    twin = copy.deepcopy(transformer) if step_dtypes is not None else None
+    quantize_linears(transformer, selection)
+    main_policy = NodePrecision(torch.bfloat16, autocast=False) if dtype == "bf16" else NodePrecision(None)
+    for main, branch in ((transformer, sub.transformer), (twin, sub.bf16_transformer)):
+        assert (main is None) == (branch is None)
+        if main is None:
+            continue
+        apply_loaded_precision(main, main_policy)
+        assert {n: type(m) for n, m in main.named_modules()} == {n: type(m) for n, m in branch.named_modules()}
+        ours, mains = _tensors(branch), _tensors(main)
+        assert ours.keys() == mains.keys()
+        for name, tensor in mains.items():
+            assert ours[name].dtype == tensor.dtype, f"{name} is {ours[name].dtype}, main's is {tensor.dtype}"
+            assert torch.equal(ours[name].view(torch.uint8), tensor.view(torch.uint8)), f"{name} moved off main's bytes"
