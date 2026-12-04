@@ -370,18 +370,28 @@
 
 /* Mintlify gives every table cell a 150 px minimum, so a one-digit GPUs column takes
    as much room as a description and four-column tables overflow the page. Let the
-   columns size to their content, keep the names in the first column on one line, and
-   give the last column, usually the description, room to read. */
+   columns size to their content, keep code in a cell on one line so an identifier
+   never breaks mid-word, and give the last column, usually the description, room to
+   read. The Deploy box and the figures hold no tables, so these rules miss them. */
 table td {
   min-width: 0 !important;
 }
 
-table td:first-child code {
+table td code {
   white-space: nowrap;
 }
 
 table td:last-child {
   min-width: 11rem !important;
+}
+
+/* A table wider than the page scrolls sideways, and Mintlify shows its scrollbar only
+   on hover. Fade the side that has more columns past it, so the cut reads as more to
+   scroll. The overflow variables come from Mintlify's scroll area. */
+[data-component-part="scroll-area-viewport"]:has(table) {
+  mask-image: linear-gradient(to right, transparent,
+    #000 min(32px, var(--scroll-area-overflow-x-start, 0px)),
+    #000 calc(100% - min(32px, var(--scroll-area-overflow-x-end, 0px))), transparent);
 }
 
 /* The line under a recipe's title (snippets/recipe-summary.jsx). */
