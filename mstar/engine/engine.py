@@ -120,6 +120,7 @@ from mstar.utils.profiler import (
 
 if TYPE_CHECKING:
     from mstar.engine.resources.admission import Refusal
+    from mstar.engine.resources.draft.drafter import VerifyNode
     from mstar.engine.resources.draft.node import NodeDraft
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.model.base import Model
@@ -211,6 +212,14 @@ def checkpoint_identity(path: str | Path) -> bytes:
     if config.is_file():
         parts.append(config.read_bytes())
     return fingerprint(*parts)
+
+
+def drafter_identity(decl: "VerifyNode") -> bytes:
+    """A verifying node's drafter as a prefix-cache root names it: its method, and its checkpoint by content, as
+    `checkpoint_identity` names the target's. A prompt page holds the drafter's KV layers beside the target's,
+    so a page cached under one drafter must not be reused under another."""
+    weights = checkpoint_identity(decl.checkpoint) if decl.checkpoint is not None else b""
+    return fingerprint(decl.config.method, weights)
 
 
 class PagedKVCache(NamedTuple):
@@ -1513,7 +1522,7 @@ class Engine:
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
             model.preprocess_fingerprint() if model is not None else "",
             # a drafter whose KV layers share the target's pages: it names them too
-            *(decl.config.drafter_identity() for decl in _verify_nodes(model)),
+            *(drafter_identity(decl) for decl in _verify_nodes(model)),
         ]
         declared = keyed_labels(model) if model is not None else {}
         # A verify step commits its whole block before its result is known, so a page it

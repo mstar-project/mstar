@@ -209,15 +209,20 @@ class ToyModel:
 
     def __init__(
         self, k: int, mode: str = "synchronous", stop=None, needs: DrafterNeeds | None = None, drafter: str = "toy",
+        checkpoint: str | None = None,
     ):
         self.k = k
         self.needs = needs or DrafterNeeds(chunk_boundary=ChunkBoundary.NONE)
         self.config = DraftConfig.parse({"method": "dspark", "model": drafter, "num_draft_tokens": k, "mode": mode})
         self._stop = stop
+        self._checkpoint = checkpoint
 
     def verify_nodes(self):
         loopback = DeviceLoopback(walk="decode", signal="ids", sampler="sampler", buffer="new_token")
-        return [VerifyNode(NODE, "decode", self.config, self.needs, token_stop=self._stop, device_loopback=loopback)]
+        return [VerifyNode(
+            NODE, "decode", self.config, self.needs, token_stop=self._stop, device_loopback=loopback,
+            checkpoint=self._checkpoint,
+        )]
 
     def checkpoint_path(self):
         return None
@@ -261,7 +266,7 @@ class _ToyDecl(DrafterDecl):
         return []
 
 
-def specs(k: int, max_num_pages: int = 256, greedy_capture: bool | None = None):
+def specs(k: int, max_num_pages: int = 256, greedy_capture: bool | None = None, drafter: str = "toy"):
     """The node's specs as a model declares them, then through `drafter_resources`, which
     holds the KV slack past the 256-token limit and makes the sampler a verifying one."""
     declared = [
@@ -272,22 +277,23 @@ def specs(k: int, max_num_pages: int = 256, greedy_capture: bool | None = None):
         PositionSpec("rope", {NODE}, PositionConfig(kv_cache="kv")),
         SamplerSpec("sampler", {NODE}, vocab_size=VOCAB, greedy_capture=greedy_capture),
     ]
-    config = DraftConfig.parse({"method": "dspark", "model": "toy", "num_draft_tokens": k})
+    config = DraftConfig.parse({"method": "dspark", "model": drafter, "num_draft_tokens": k})
     return drafter_resources(declared, _ToyDecl(), {NODE}, config)
 
 
 def engine(
     k: int, drafter_factory=oracle, mode: str = "synchronous", greedy_capture: bool | None = None,
-    max_num_pages: int = 256, drafter: str = "toy",
+    max_num_pages: int = 256, drafter: str = "toy", checkpoint: str | None = None,
 ) -> Engine:
     """``greedy_capture``: the sampler's lean switch, which its narrow vocabulary leaves off. ``drafter``: the
-    drafter's checkpoint as the draft block names it."""
+    drafter's checkpoint as the draft block names it, and ``checkpoint`` the directory it resolves to."""
     sub = ToyLM(k, drafter_factory)
     eng = Engine(graph_runtime=None)
     eng.load_model(
-        {NODE: sub}, specs(k, max_num_pages, greedy_capture), WorkerParallelGroups(num_workers=1, global_rank=0),
+        {NODE: sub}, specs(k, max_num_pages, greedy_capture, drafter),
+        WorkerParallelGroups(num_workers=1, global_rank=0),
         torch.device("cpu"), transfer_engine_info=None, node_precisions={NODE: NodePrecision(torch.float32)},
-        model=ToyModel(k, mode, sub.token_stop, sub.drafter.needs, drafter),
+        model=ToyModel(k, mode, sub.token_stop, sub.drafter.needs, drafter, checkpoint),
     )
     # what a capture's buffers would build: the sampler's slot masters, the loop-back slots
     eng._resources["sampler"].build_accelerator_graph_buffers([], 8, 256)

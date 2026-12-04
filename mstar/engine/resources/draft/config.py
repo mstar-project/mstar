@@ -58,13 +58,6 @@ class DraftConfig:
         """Tokens a verify step runs a request: the last emitted token and the drafts."""
         return self.num_draft_tokens + 1
 
-    def drafter_identity(self) -> str:
-        """The drafter as a prefix-cache root names it: its method and its checkpoint as the draft block names
-        it. A prompt page holds the drafter's KV layers beside the target's, so one cached under another drafter
-        must not be reused. By name, not by path: every process of a deployment reads the same block, and
-        resolves the same name to the same weights for the life of the server."""
-        return f"{self.method}:{self.model or ''}"
-
     @property
     def kv_slack(self) -> int:
         """How far a request's reserved KV length runs past its verified one at

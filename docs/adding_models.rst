@@ -2140,9 +2140,9 @@ What the model writes, and nothing more:
   builds one per ``Draft``, ``Model.draft_node_fields`` adding the node's ``token_stop`` and
   ``device_loopback``; the default ``verify_nodes`` returns them, none without a draft block,
   so a model that doesn't draft never reads its declarations for it. The drafter's
-  checkpoint, as the block names it, is part of every prefix-cache root on the node
-  (``DraftConfig.drafter_identity``), so pages cached under one drafter are never reused under
-  another. Its verify
+  checkpoint, the directory the model resolved it to (``DrafterDecl.checkpoint``), is part of
+  every prefix-cache root on the node by content, as the target's is (``drafter_identity``),
+  so pages cached under one drafter are never reused under another. Its verify
   steps declare their state as any step does, and the engine runs every attention of a step
   with verify rows on its verify kernel and gives a verify step's sampler one row a request
   (``drafter_step``), which a node on resources declares itself.

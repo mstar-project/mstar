@@ -130,6 +130,14 @@ def test_the_verify_node_reads_the_targets_geometry_off_the_declarations():
     )
 
 
+def test_the_drafters_checkpoint_reaches_the_verify_node():
+    """The prefix-cache root names the drafter by the directory the model resolved its checkpoint to."""
+    decl = _Decl()
+    decl.checkpoint = "/drafter"
+    declarations = [*_arrays(), _draft()]
+    assert verify_node(declarations[-1], declarations, decl, _config(), token_stop="stop").checkpoint == "/drafter"
+
+
 def test_a_model_declares_its_verify_nodes_by_its_drafts_under_its_draft_block():
     config = _config(k=5)
     model = _model([*_arrays(), _draft()], config)

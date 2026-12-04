@@ -192,7 +192,8 @@ def verify_node(
     )
     return VerifyNode(
         next(iter(draft.nodes)), draft.walk, config, decl.needs, input_kinds=draft.input_kinds, target=target,
-        prefill_steps=decl.prefill_steps(), verify_steps=decl.verify_steps(), **node_fields,
+        checkpoint=getattr(decl, "checkpoint", None), prefill_steps=decl.prefill_steps(),
+        verify_steps=decl.verify_steps(), **node_fields,
     )
 
 

@@ -561,12 +561,26 @@ def test_teardown_purges_the_ledger_before_the_streams():
     assert order.index("ledger") < order.index("kv")
 
 
-def test_another_drafter_checkpoint_roots_the_prefix_cache_elsewhere():
+def test_another_drafter_checkpoint_roots_the_prefix_cache_elsewhere(tmp_path):
     """A prompt page holds the drafter's KV layers beside the target's, so pages cached under one drafter must not
-    be reused under another: the drafter's checkpoint, as the draft block names it, is in the cache's root. The
-    same block gives the same root."""
-    roots = [engine(3, oracle, drafter=name)._resources["kv"]._prefix_root for name in ("a", "a", "b")]
-    assert roots[0] is not None and roots[0] == roots[1] and roots[0] != roots[2]
+    be reused under another: the drafter's checkpoint is in the cache's root, by content as the target's is. The
+    same files give the same root; another drafter's, or a shard rewritten in place, another."""
+    def write(name, shard):
+        path = tmp_path / name
+        path.mkdir(exist_ok=True)
+        (path / "config.json").write_text('{"model_type": "toy"}')
+        (path / "model.safetensors").write_bytes(shard)
+        return str(path)
+
+    def root(path):
+        return engine(3, oracle, checkpoint=path)._resources["kv"]._prefix_root
+
+    a, b = write("a", b"x" * 8), write("b", b"y" * 16)
+    first = root(a)
+    assert first is not None and root(a) == first, "the same drafter files gave another root"
+    assert root(b) != first, "another drafter's pages would be reused"
+    write("a", b"x" * 9)  # same path, other weights
+    assert root(a) != first, "a rewritten shard kept its root"
 
 
 def test_a_request_decodes_to_exactly_the_client_limit():

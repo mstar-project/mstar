@@ -109,6 +109,9 @@ class DrafterDecl(Protocol):
     resources it adds to the node's (`drafter_resources`), and those resources'
     steps on the node's prompt and verify steps (`VerifyNode`). Subclass it."""
     needs: DrafterNeeds
+    # the directory its weights load from, which the model resolved from the draft block's ``model``; None for
+    # a drafter with no checkpoint of its own
+    checkpoint: str | None = None
 
     @abstractmethod
     def node_resources(self, nodes: set[str]) -> list[NodeResourceSpec]:
@@ -226,6 +229,9 @@ class VerifyNode(NamedTuple):
     input_kinds: frozenset[str] = frozenset({"text"})
     # the target's shapes, for a drafter that declares its own (`DrafterNeeds.geometry`)
     target: ModelGeometry | None = None
+    # the drafter's own checkpoint directory, when it has one: prompt pages hold its KV layers too, so the
+    # prefix cache is rooted in its weights as well as the target's (`drafter_identity`)
+    checkpoint: str | None = None
     # the steps of the drafter's own resources on the node's prompt and verify steps, which the engine adds
     # to the model's (`drafter_step`)
     prefill_steps: Mapping[str, ResourceStep] = MappingProxyType({})
