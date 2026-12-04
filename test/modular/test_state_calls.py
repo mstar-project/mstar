@@ -2267,13 +2267,13 @@ def test_a_region_one_handle_refuses_hands_every_handle_the_open_step_back():
 
 def test_a_region_run_eagerly_leaves_the_open_step_s_calls_as_they_were():
     """Every field the open step's calls set is back after a region that made calls of its own, so a field `begin_step`
-    sets that the handle doesn't set aside would show here. Only the rows the region gave entries are new."""
+    sets that the handle doesn't set aside would show here. The open step reads and the region only writes, so each
+    call set differs between them. Only the rows the region gave entries are new."""
     h, pool = _plain_value()
     _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
     h.read(0)
     before = {name: value.copy() if isinstance(value, set | dict) else value for name, value in vars(h).items()}
     region = _eager_value_region(h, pool, [2])
-    h.read(0)
     h.write(0, x=torch.full((1, 2, 3), 2.0), n=torch.tensor([2]))
     h.end_region(region, ran=True)
     after = vars(h)
