@@ -499,12 +499,16 @@ there is no FA3: under ``mode: auto`` the node runs in synchronous mode on AMD's
 on AMD hardware (see *Speculative decoding (drafting and verifying)* in :doc:`adding_models`). ``fa3-fwd``, which
 ``.[cosmos3]`` and ``.[all]`` install, is built without paged KV, so it can't serve them.
 
-PyTorch's index hosts the official wheel, one per CUDA build, built against torch's stable
-ABI. Install the one matching your torch's CUDA (the command below is ``cu129``'s):
+PyTorch's index hosts the official wheel, one per CUDA build (``cu129``, ``cu130`` and
+``cu132``), built against torch's stable ABI. Install the one whose tag is your torch's CUDA,
+``torch.version.cuda`` without the dot: ``--torch-backend=auto`` on a CUDA 13.2 driver installs
+torch ``+cu132``, and the ``cu129`` wheel next to it fails to import with
+``libcudart.so.12: cannot open shared object file``.
 
 .. code-block:: bash
 
-   uv pip install --no-deps flash_attn_3==3.0.1 --index-url https://download.pytorch.org/whl/cu129
+   CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu132
+   uv pip install --no-deps flash_attn_3==3.0.1 --index-url https://download.pytorch.org/whl/$CU
    python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
 
 It is a wheel of prebuilt kernels (about 400 MB); nothing compiles. The attention resource's
