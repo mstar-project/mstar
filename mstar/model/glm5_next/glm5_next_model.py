@@ -256,6 +256,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 config=RaggedAttentionConfig(
                     num_qo_heads=v.num_heads, num_kv_heads=v.num_heads, head_dim=v.head_dim,
                     max_segments_per_step=Glm5NextVisionEncoderSubmodule.max_segments(v),
+                    # the tower is built bf16 (`_create_vision_submodule`) and runs outside autocast
+                    dtype=torch.bfloat16,
                 ),
             ))
         return specs
@@ -789,7 +791,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             return None
 
         if node_name == VISION.node:
-            return self._create_vision_submodule(source, device, autocast_dtype)
+            return self._create_vision_submodule(source, device, dtype)
 
         self._maybe_apply_checkpoint_quant_config(source)
 
@@ -815,7 +817,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             media=VISION if self.vision_config is not None else None)
 
     def _create_vision_submodule(
-        self, source: str, device: str, autocast_dtype: torch.dtype | None,
+        self, source: str, device: str, dtype: torch.dtype | None,
     ) -> NodeSubmodule:
         """The ViT and projector, bf16 in the checkpoint (never fp8), on this node's one GPU."""
         from mstar.model.glm5_next.components.vision import Glm5NextVisionModel
@@ -833,7 +835,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             on_disk = Glm5NextVisionConfig.from_hf_config(json.loads(config_file.read_text()))
             if on_disk != self.vision_config:
                 raise ValueError(f"{config_file} does not hold GLM-5.3-Flash's vision tower: {on_disk}")
-        dtype = autocast_dtype or torch.bfloat16
+        dtype = dtype or torch.bfloat16
         with torch.device("meta"):
             tower = Glm5NextVisionModel(self.vision_config)
         # the rope's frequencies are recomputed in fp32 on the device (`VisionRotaryEmbedding(keep_fp32=True)`)
