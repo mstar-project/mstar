@@ -2263,3 +2263,23 @@ def test_a_region_one_handle_refuses_hands_every_handle_the_open_step_back():
     assert all(h._step is step and h._open and h._outer is None for h in (value, bounded)), (
         "a handle after the refusing one would still answer for the region's step"
     )
+
+
+def test_a_region_run_eagerly_leaves_the_open_step_s_calls_as_they_were():
+    """Every field the open step's calls set is back after a region that made calls of its own, so a field `begin_step`
+    sets that the handle doesn't set aside would show here. Only the rows the region gave entries are new."""
+    h, pool = _plain_value()
+    _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
+    h.read(0)
+    before = {name: value.copy() if isinstance(value, set | dict) else value for name, value in vars(h).items()}
+    region = _eager_value_region(h, pool, [2])
+    h.read(0)
+    h.write(0, x=torch.full((1, 2, 3), 2.0), n=torch.tensor([2]))
+    h.end_region(region, ran=True)
+    after = vars(h)
+    moved = sorted(
+        name for name, value in before.items() if name != "_region_rows"
+        and not (after[name] is value or not isinstance(value, torch.Tensor) and after[name] == value)
+    )
+    assert moved == [], f"the open step's {moved} would carry the region's calls"
+    assert h._region_rows == {(2, "main")}, "the region's row would not count as given its entries"

@@ -41,10 +41,10 @@ def pool_layers(array: Array) -> dict[int, int]:
     return {layer: i for i, layer in enumerate(sorted(array.layers))}
 
 
-# what an array handle holds of the open step's calls
+# what an array handle holds of the open step's calls: every field `begin_step` sets or clears
 STEP_CALLS = (
     "_step", "_region_rows", "_segments", "label", "_keep", "_capturing", "_held", "_held_layer", "_kept", "_scratch",
-    "_read", "_updated",
+    "_read", "_read_unwritten", "_updated",
 )
 
 
