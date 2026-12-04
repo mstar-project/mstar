@@ -364,7 +364,7 @@ def test_a_refused_verify_step_finds_every_result_recorded_before_preemption(mon
     check = worker.pipeline._refuse_unrecorded_victims
 
     def spy():
-        seen.append({rid: eng.verify_unrecorded(NODE, rid) for rid in (1, 2, 3)})
+        seen.append({rid: eng.node_draft(NODE).unrecorded(rid) for rid in (1, 2, 3)})
         return check()
 
     worker.pipeline._refuse_unrecorded_victims = spy
@@ -402,9 +402,9 @@ def test_the_debug_victim_check_passes_a_returning_row_asked_again(monkeypatch):
     driver.step([1, 2])
     driver.step([1])
     assert eng.offload_request(NODE, 2) > 0
-    assert eng.verify_pending(NODE, 2) and eng.verify_returning(NODE, 2)
+    assert eng.node_draft(NODE).pending(2) and eng.node_draft(NODE).returning(2)
     _debug_move(monkeypatch, eng, _victims("to_ask", 2))
-    assert eng.verify_pending(NODE, 2) and eng.verify_returning(NODE, 2)
+    assert eng.node_draft(NODE).pending(2) and eng.node_draft(NODE).returning(2)
 
 
 @pytest.mark.parametrize("move", ["to_host", "to_drop", "to_ask"])
@@ -412,7 +412,7 @@ def test_the_debug_victim_check_refuses_a_resident_row_with_an_unrecorded_step(m
     stub_offload(monkeypatch)
     eng, driver = _setup()
     batch, _, _ = _verify_step(eng, driver, [2])
-    assert not _recorded(eng, batch.verify_seq) and not eng.verify_returning(NODE, 2)
+    assert not _recorded(eng, batch.verify_seq) and not eng.node_draft(NODE).returning(2)
     with pytest.raises(RuntimeError, match=r"preemption on LLM: .*\[2\]"):
         _debug_move(monkeypatch, eng, _victims(move, 2))
 
@@ -426,7 +426,7 @@ def test_the_debug_victim_check_passes_resident_victims_with_nothing_unrecorded(
     driver.step([1, 2])
     driver.add(3, [4, 4], 30)
     rid = 3 if move == "to_ask" else 2
-    assert not eng.verify_unrecorded(NODE, rid) and eng.verify_pending(NODE, rid) is (rid == 2)
+    assert not eng.node_draft(NODE).unrecorded(rid) and eng.node_draft(NODE).pending(rid) is (rid == 2)
     _debug_move(monkeypatch, eng, _victims(move, rid))
 
 
@@ -482,7 +482,7 @@ def _decode_back(worker, eng, driver, rid: int, max_tokens: int) -> None:
     held = set(ledger._steps_of.get(rid, ()))
     _back(eng, rid)
     _chain_step(worker, eng, driver, [rid])
-    assert not eng.verify_returning(NODE, rid) and held.isdisjoint(ledger._steps_of.get(rid, ()))
+    assert not eng.node_draft(NODE).returning(rid) and held.isdisjoint(ledger._steps_of.get(rid, ()))
     for _ in range(max_tokens):
         if len(driver.out[rid]) >= max_tokens or driver.out[rid][-1] == STOP:
             return
@@ -499,7 +499,7 @@ def test_a_row_that_runs_short_moves_a_newer_verifying_row_to_the_host():
     _chain_step(worker, eng, driver, [1, 2])
     _run_short(worker, eng, driver, [1])
     assert eng.residency(NODE, 2) is Residency.ON_HOST
-    assert eng.verify_returning(NODE, 2) and eng.verify_pending(NODE, 2)
+    assert eng.node_draft(NODE).returning(2) and eng.node_draft(NODE).pending(2)
     # the victim came from the pool, not from the fallback eviction
     assert worker.preemption.counts[NODE].victims == 1 and not worker.admission.held_until
     # the row that ran short runs on in the room the move freed
@@ -520,7 +520,7 @@ def test_a_row_that_runs_short_with_nothing_newer_to_move_moves_itself_to_the_ho
     _chain_step(worker, eng, driver, [1, 2])
     _run_short(worker, eng, driver, [2])
     assert eng.residency(NODE, 2) is Residency.ON_HOST and eng.residency(NODE, 1) is Residency.RESIDENT
-    assert eng.verify_returning(NODE, 2)
+    assert eng.node_draft(NODE).returning(2)
     assert worker.preemption.counts[NODE].victims == 1 and not worker.admission.held_until
     eng.remove_request(1)
     _decode_back(worker, eng, driver, 2, 20)
@@ -543,14 +543,14 @@ def test_a_returning_row_the_pool_asks_again_passes_the_debug_victim_check(monke
         driver.add(rid, prompt, 20 if rid == 3 else 200, arrival=arrival)
     _chain_step(worker, eng, driver, [1, 2, 3])
     _run_short(worker, eng, driver, [1, 2])
-    assert chosen == [Victims([3], [], [])] and eng.verify_returning(NODE, 3)
+    assert chosen == [Victims([3], [], [])] and eng.node_draft(NODE).returning(3)
     eng.remove_request(1)
     eng.admit_waiting(lambda other, node: None)
-    assert eng.residency(NODE, 3) is Residency.ON_HOST and eng.verify_pending(NODE, 3)
+    assert eng.residency(NODE, 3) is Residency.ON_HOST and eng.node_draft(NODE).pending(3)
     monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
     _run_short(worker, eng, driver, [2])
     assert chosen[1:] == [Victims([], [], [3])]
-    assert eng.verify_returning(NODE, 3) and eng.verify_pending(NODE, 3)
+    assert eng.node_draft(NODE).returning(3) and eng.node_draft(NODE).pending(3)
     eng.remove_request(2)
     _decode_back(worker, eng, driver, 3, 20)
     assert driver.out[3] == reference(_PROMPTS[2], 20)

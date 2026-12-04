@@ -751,7 +751,8 @@ class StepExecutor:
         """A verify step that leaves postprocess early still hands its result
         to the take-back."""
         if self._verifying_nodes and batch_N.node_name in self._verifying_nodes:
-            self.engine_manager.get_engine(batch_N.node_name).record_verify(batch_N.node_batch, outputs)
+            name = batch_N.node_name
+            self.engine_manager.get_engine(name).node_draft(name).record_step(batch_N.node_batch, outputs)
 
     def postprocess(
         self, batch_N: PendingBatch,
@@ -898,7 +899,7 @@ class StepExecutor:
         if self._verifying_nodes and batch_N.node_name in self._verifying_nodes:
             # a verify step's runs, cut at stops and the budget before the
             # prefix chains, the stop check or the store read them
-            engine.cut_verify_step(batch_N.node_batch, outputs, host_rows)
+            engine.node_draft(batch_N.node_name).cut_step(batch_N.node_batch, outputs, host_rows)
         # Until its last chunk a row's sampled token is not a real sample, so it
         # keys no prefix and decides no stop (`_check_stops`).
         engine.step_finished(

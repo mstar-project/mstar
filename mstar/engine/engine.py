@@ -1,6 +1,5 @@
 
 
-import dataclasses
 import functools
 import logging
 import math
@@ -60,6 +59,7 @@ from mstar.engine.resources.base import (
     head_shards,
 )
 from mstar.engine.resources.context_parallel import position_pools
+from mstar.engine.resources.draft.setup import set_up_draft
 from mstar.engine.resources.draft.startup import model_combined_walks, node_chunks_prompts
 from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
@@ -120,8 +120,6 @@ from mstar.utils.profiler import (
 
 if TYPE_CHECKING:
     from mstar.engine.resources.admission import Refusal
-    from mstar.engine.resources.draft.config import DraftMode
-    from mstar.engine.resources.draft.drafter import VerifyNode
     from mstar.engine.resources.draft.node import NodeDraft
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.model.base import Model
@@ -244,47 +242,6 @@ class SlotRotation:
             slot = self.next_slot
             self.next_slot = (self.next_slot + 1) % self.num_slots
             return slot
-
-
-def _layer_set_problem(submodule, resources: Mapping[str, Resource], joined) -> str | None:
-    """Why the drafter's KV layer set (``joined``, a `KVLayerSet`) is not bound
-    by exactly its layers once `bind_node_resources` has run: as many attention
-    layers declaring the set (``kv_layer_set``) as it holds. A stack that forgot
-    it would write the target's first layers instead of its own. Layers are counted
-    by their `AttentionCallable`, so a layer-set stack gives each layer its own
-    ``attend``. Which index each layer sets is not checked."""
-    if joined is None:
-        return None
-    from mstar.engine.resources.convenience import AttentionCallable
-
-    pool = resources.get(joined.kv_cache)
-    slot = pool.layer_set(joined.name)
-    callables = {
-        id(attend): attend for module in submodule.modules()
-        if isinstance(attend := getattr(module, "attend", None), AttentionCallable)
-    }
-    bound = sum(1 for attend in callables.values() if attend.kv is pool and attend.layer_set == joined.name)
-    if bound != slot.num_layers:
-        return (
-            f"layer set {joined.name!r} of KV {joined.kv_cache!r} holds {slot.num_layers} layers, and {bound} "
-            "attention layers declare it (kv_layer_set; each layer of the set needs its own attend)"
-        )
-    return None
-
-
-def _warn_hostless(node: str, resources: Mapping[str, Resource]) -> None:
-    """A verifying node never drops a request, so on a KV pool with no host pool every request it serves is
-    guaranteed: it reserves its whole footprint at admission, and one with no max_tokens is fitted to nearly the
-    whole pool, so such requests run about one at a time."""
-    for key, resource in resources.items():
-        if isinstance(resource, kv_manager.KVManager) and not resource.config.cpu_offload_pages:
-            logger.warning(
-                "speculative decoding on %s: KV %r has no host pool (cpu_offload_pages 0), and a verifying node "
-                "never drops a request, so every request is guaranteed: it reserves its whole footprint at "
-                "admission, and requests without max_tokens run about one at a time. Set "
-                "resources.%s.cpu_offload_pages to let it preempt by moving requests to the host",
-                node, key, key,
-            )
 
 
 def _verify_nodes(model) -> list:
@@ -1028,9 +985,10 @@ class Engine:
                 resources[loopback.sampler].enable_device_loopback_reader()
         share_slot_rotations(self._submodules.values())
         self._drafts = {
-            decl.node: self._set_up_draft(
-                decl, specs_by_key, (async_scheduling or {}).get(decl.node, (True, "")),
-                chunks=node_chunks_prompts(model, decl.node),
+            decl.node: set_up_draft(
+                decl, self._submodules[decl.node], specs_by_key, (async_scheduling or {}).get(decl.node, (True, "")),
+                take_back_keys=self._runner.take_back_keys(self._submodules[decl.node].resources),
+                resource_nodes=self._resource_nodes, chunks=node_chunks_prompts(model, decl.node),
                 combined=model_combined_walks(model) if model is not None else {},
             )
             for decl in _verify_nodes(model) if decl.node in self._submodules
@@ -1104,163 +1062,11 @@ class Engine:
         """The dtype ``node_name`` computes in (``NodePrecision.compute_dtype``), or None."""
         return self._submodules[node_name].precision.compute_dtype
 
-    def _set_up_draft(
-        self, decl: "VerifyNode", specs_by_key: Mapping[str, NodeResourceSpec], async_scheduling: tuple[bool, str],
-        chunks: bool = False, combined: Mapping[tuple[str, str], str] | None = None,
-    ) -> "NodeDraft":
-        """Check a verifying node again against what was built, pick its mode,
-        and bind what its verify steps read: the sampler's ``k``, the ledger, and
-        the node's share (`NodeSubmodule.bind_draft`). Every rank of an instance
-        picks the same."""
-        from mstar.engine.resources.draft.node import DrafterShare, NodeDraft
-        from mstar.engine.resources.draft.startup import log_mode, node_problems, submodule_problems
-
-        mgmt = self._submodules[decl.node]
-        submodule = mgmt.submodule
-        problems = submodule_problems(decl, submodule)
-        if problems:
-            raise RuntimeError("speculative decoding: " + "; ".join(problems))
-        layer_set_problem = _layer_set_problem(submodule, mgmt.resources, decl.needs.kv)
-        if layer_set_problem is not None:
-            raise RuntimeError(f"speculative decoding on {decl.node}: {layer_set_problem}")
-        stop = getattr(submodule, "token_stop", None)
-        # the submodule's own, which is what runs
-        decl = decl._replace(device_loopback=getattr(submodule, "device_loopback", None))
-        # from config and the built submodule: the same on every rank, so a raise here is every rank's
-        problems = node_problems(decl, stop, specs_by_key, chunks, combined)
-        if problems:
-            raise RuntimeError("speculative decoding: " + "; ".join(problems))
-        mode, reason = self._agreed_mode(decl, mgmt, specs_by_key, async_scheduling)
-        if stop.runtime_check:
-            logger.info("speculative decoding on %s: the runtime stop check is off for walk %s", decl.node, decl.walk)
-        sampler = mgmt.resources[stop.sampler]
-        sampler.bind_verify(decl.config.num_draft_tokens)
-        for resource in mgmt.resources.values():
-            # never refuses: what a resource can't do, its capabilities said before the agreement
-            resource.bind_verify_walk(decl.walk, decl.config.block, decl.config.kv_slack)
-        draft = NodeDraft(decl, mode, reason, stop.sampler, stop, self._runner.take_back_keys(mgmt.resources))
-        if mgmt.joint_comm_group is None or mgmt.joint_comm_group.rank == 0:
-            # the instance's leader logs the agreed mode once
-            log_mode(decl, mode, reason)
-            _warn_hostless(decl.node, mgmt.resources)
-        # every check above derives from config and built shapes, so a raise was every rank's; from here
-        # every step the engine declares for the node, capture's and each replay's, carries its drafter's share
-        submodule.bind_draft(DrafterShare(
-            decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
-            decl.prefill_steps, decl.verify_steps,
-        ))
-        return draft
-
     def _refuse_uncaptured_verify(self, ag_runners: Mapping[str, AcceleratorGraphRunner]) -> None:
-        """An asynchronous verify node whose verify walk capture left no bucket
-        would get a batch cap of 0 and hang every request, and one whose capture
-        planned a verify bucket on the host would attend over the reserved
-        lengths: fail startup. Each input is agreed across ranks, so every rank
-        refuses alike: the declarations, the agreed mode, the captured buckets,
-        and the planner's ``host_planned_by``, which each rank fills from its own
-        gathers but which follows from the declarations and ``_verify_fa3`` under
-        the agreed mode (so a ``resident_gather`` must not branch on per-rank state).
-        A verifying node that captures nothing still needs the sampler's slot
-        masters, the loop-back slots its verify writes each row's token to:
-        built here, as a capture would have."""
+        """Each verifying node's checks on what capture left (`NodeDraft.check_captures`)."""
         for node_name, draft in self._drafts.items():
-            sampler = self._submodules[node_name].resources[draft.sampler_key]
-            if not sampler.has_slot_masters:
-                # eager verify steps read the masters by slot; no captured rows to size
-                sampler.build_accelerator_graph_buffers([], 1, 0)
-                if not sampler.has_slot_masters:
-                    raise RuntimeError(
-                        f"speculative decoding on {node_name}: its sampler keeps no loop-back slots, which a "
-                        "verify walk reads its tokens from (MSTAR_DEVICE_LOOPBACK, or no DeviceLoopback)"
-                    )
-            runner = ag_runners.get(node_name)
-            if draft.asynchronous and (runner is None or runner.max_captured_bs(draft.walk) == 0):
-                dropped = [] if runner is None else [str(key) for key in runner.dropped_buckets]
-                raise RuntimeError(
-                    f"speculative decoding on {node_name}: asynchronous mode runs every verify step on a "
-                    f"resident capture of walk {draft.walk!r}, and capture left none (dropped: {dropped}); "
-                    "set model_kwargs.draft.mode: synchronous, or free memory for the verify buckets"
-                )
-            if not draft.asynchronous:
-                continue
-            planner = self._submodules[node_name].resident
-            if planner is None:
-                raise RuntimeError(f"speculative decoding on {node_name}: asynchronous verify with no resident planner")
-            planned = {
-                str(bucket): sorted(planner.host_planned_by[bucket])
-                for bucket in runner.captured_buckets(draft.walk) if bucket in planner.host_planned_by
-            }
-            if planned:
-                raise RuntimeError(
-                    f"speculative decoding on {node_name}: capture planned {planned} on the host, which an "
-                    "asynchronous verify step can't prove exact. Declare the walk's attention with "
-                    "AttentionStep(verify=True), or set model_kwargs.draft.mode: synchronous"
-                )
-
-    def _agreed_mode(
-        self, decl: "VerifyNode", mgmt: SubmoduleManagement, specs_by_key: Mapping[str, NodeResourceSpec],
-        async_scheduling: tuple[bool, str],
-    ) -> tuple["DraftMode", str]:
-        """The node's mode, fixed here and never changed at warmup: asynchronous
-        only when everything this worker can know before capture allows it, and
-        every rank of the lockstep instance agrees (one MIN reduction). Under
-        ``auto`` any rank that can't makes every rank synchronous; an explicit
-        ``asynchronous`` then refuses on every rank."""
-        from mstar.engine.resources.draft.config import DraftMode
-        from mstar.engine.resources.draft.startup import node_capabilities, resolve_mode
-
-        blockers = []
-        # this rank's environment or hardware, which the others may not share: agreed before raising
-        fatal = []
-        if not knobs.device_loopback_enabled():
-            fatal.append(
-                "a verify walk reads its tokens off the loop-back slots, which MSTAR_DEVICE_LOOPBACK turns off"
-            )
-        resident = knobs.resident_planning() != "off"
-        if resident and decl.walk not in mgmt.submodule.resident_walks():
-            # an asynchronous verify step replays a resident capture, which this walk never has
-            blockers.append(f"walk {decl.walk!r} is not one of the submodule's resident_walks")
-        declared = node_capabilities(decl, specs_by_key)
-        if declared.keys() != mgmt.resources.keys():
-            raise RuntimeError(
-                f"speculative decoding on {decl.node}: specs {sorted(declared)} and resources "
-                f"{sorted(mgmt.resources)} differ"
-            )
-        for key, resource in mgmt.resources.items():
-            refusal = resource.resident_refusal()
-            if refusal is not None:
-                blockers.append(f"resource {key!r} keeps the node off resident planning ({refusal})")
-            if len(self._resource_nodes.get(key, ())) > 1:
-                blockers.append(f"resource {key!r} is shared by nodes {sorted(self._resource_nodes[key])}")
-            # what this worker refuses beyond config, which startup and resolve_mode already read:
-            # a verify refusal (`verify_backend: fa3` off Hopper) is fatal, an asynchronous one a blocker
-            local = declared[key].narrowed(resource.verify_capabilities())
-            if local.verify_refusal is not None and declared[key].verify_refusal is None:
-                fatal.append(f"resource {key!r}: {local.verify_refusal}")
-            if local.async_verify_refusal is not None and declared[key].async_verify_refusal is None:
-                blockers.append(f"resource {key!r}: {local.async_verify_refusal}")
-        wanted = decl.config.mode
-        local = decl._replace(config=dataclasses.replace(decl.config, mode=DraftMode.AUTO))
-        mode, reason = resolve_mode(
-            local, specs_by_key, *async_scheduling, resident_planning=resident, blockers=blockers,
-        )
-        if wanted == DraftMode.SYNCHRONOUS:
-            mode, reason = DraftMode.SYNCHRONOUS, "configured"
-        joint = mgmt.joint_comm_group
-        can_run = not fatal
-        if joint is not None and joint.world_size > 1:
-            # every rank's due rule must be the same, or their lengths part; and a rank that can't
-            # verify at all fails every rank's startup, not just its own while the others wait
-            agreed, can_run = joint.agree([int(mode == DraftMode.ASYNCHRONOUS), int(not fatal)])
-            if mode == DraftMode.ASYNCHRONOUS and not agreed:
-                mode = DraftMode.SYNCHRONOUS
-                reason = "another rank of the lockstep instance can't run asynchronous mode"
-        if not can_run:
-            why = "; ".join(fatal) or "another rank of the lockstep instance can't verify drafts (see its log)"
-            raise RuntimeError(f"speculative decoding on {decl.node}: {why}")
-        if wanted == DraftMode.ASYNCHRONOUS and mode != DraftMode.ASYNCHRONOUS:
-            raise RuntimeError(f"node {decl.node!r}: asynchronous verify mode was asked for, but {reason}")
-        return mode, reason
+            mgmt = self._submodules[node_name]
+            draft.check_captures(mgmt.resources[draft.sampler_key], ag_runners.get(node_name), mgmt.resident)
 
     def _build_resident_planner(self, node_name: str, runner: AcceleratorGraphRunner) -> None:
         """Put ``node_name`` on resident tables if it can and the deployment
@@ -2297,8 +2103,10 @@ class Engine:
             if batch.admit_error is None:
                 self._record_loopback(batch)
                 batch.outputs.loopback_rids = batch.loopback_rids
-                if self._drafts and self._verify_step(batch) is not None:
-                    batch.outputs.verify_step = True
+                if self._drafts and batch.verify_seq is not None:
+                    draft = self._drafts.get(batch.node_name)
+                    if draft is not None and batch.step_context.graph_walk == draft.walk:
+                        batch.outputs.verify_step = True
             batch.outputs_ready.set()
             laps.lap("record_loopback")
             return batch.outputs
@@ -4078,23 +3886,12 @@ class Engine:
         moved = freed > 0 or self.residency(node_name, request_id) is Residency.ON_HOST
         if moved:
             self._release_resident_slot(node_name, request_id)
-            self._mark_offloaded(node_name, request_id)
+            if (draft := self._drafts.get(node_name)) is not None:
+                draft.mark_offloaded(request_id)
             if node_name in self._tp_leader_nodes:
                 self._journal(MoveKind.OFFLOAD, request_id, node=node_name, at=at)
         self._runner.readmit(request_id, node_name)
         return freed
-
-    def _mark_offloaded(self, node_name: str, request_id: int) -> None:
-        """A verifying node's row gave up its slot to an offload: what it holds is due
-        at its first admit back (`VerifyLedger.mark_offloaded`). Every rank marks it
-        from the same journaled OFFLOAD, so they apply its results at the same step.
-        Only this node's ledger: `_release_resident_slot` can also release a slot on
-        another node's planner that shares a resource, but a verifying node that shares
-        one never runs asynchronous (`_agreed_mode`), and the synchronous rule makes all
-        its held results due anyway."""
-        draft = self._drafts.get(node_name)
-        if draft is not None:
-            draft.ledger.mark_offloaded(request_id)
 
     def _rid_name(self, request_id: int) -> str:
         """The request's id string for a log line; the handle on an engine with no
@@ -4295,7 +4092,8 @@ class Engine:
                     )
                 # in every branch: rank 0 marked it, and its results must be due at the
                 # same admit here, whichever state this rank's copy was in
-                self._mark_offloaded(node_name, rid)
+                if (draft := self._drafts.get(node_name)) is not None:
+                    draft.mark_offloaded(rid)
             elif self.residency(node_name, rid) is not Residency.ON_HOST:
                 logger.debug(
                     "Replay: %s already resident on %s", wire_rid, node_name,
@@ -4405,95 +4203,9 @@ class Engine:
         """Each verifying node's speculative decoding state (its counters, for the worker's metrics)."""
         return MappingProxyType(self._drafts)
 
-    def verify_unrecorded(self, node_name: str, rid: int) -> bool:
-        """``rid`` has a committed verify step on ``node_name`` whose result is
-        not recorded yet, so nothing on the host knows its length. A diagnostic
-        for preemption's checks (`Preemption._move`); what fails closed is
-        `VerifyLedger.take_due`, which raises on such a result at the row's first
-        admit back, on every rank."""
-        draft = self._drafts.get(node_name)
-        return draft is not None and draft.ledger.unrecorded(rid)
-
-    def verify_pending(self, node_name: str, rid: int) -> bool:
-        """``rid`` holds a verify result on ``node_name`` not yet applied (`VerifyLedger.pending`)."""
-        draft = self._drafts.get(node_name)
-        return draft is not None and draft.ledger.pending(rid)
-
-    def verify_returning(self, node_name: str, rid: int) -> bool:
-        """``rid`` moved to the host on ``node_name`` since its last admit, and holds
-        its verify results until the next (`VerifyLedger.returning`)."""
-        draft = self._drafts.get(node_name)
-        return draft is not None and draft.ledger.returning(rid)
-
-    def unrecorded_verify_rows(self, node_name: str) -> list[int]:
-        """The rows of ``node_name`` with a committed verify step not recorded yet; none off a verifying node."""
-        draft = self._drafts.get(node_name)
-        return [] if draft is None else draft.ledger.unrecorded_rows()
-
-    def void_verify(self, batch: ExecutingBatch) -> None:
-        """A step that committed and failed before its postprocess recorded it:
-        its rows are failed and torn down, so nothing will take it back, and no
-        later admit may wait on its result."""
-        draft = self._drafts.get(batch.node_name)
-        if draft is not None and batch.verify_seq is not None:
-            draft.ledger.void(batch.verify_seq)
-
-    def _verify_step(self, batch: ExecutingBatch) -> "NodeDraft | None":
-        draft = self._drafts.get(batch.node_name)
-        if draft is None or batch.verify_seq is None or batch.step_context.graph_walk != draft.walk:
-            return None
-        return draft
-
-    def record_verify(self, batch: ExecutingBatch, outputs: BatchedModelOutput) -> None:
-        """A verify step's result, for a postprocess that leaves before its
-        token cut (every row stopped or failed): the take-back still needs it.
-        After the step's completion event."""
-        from mstar.engine.resources.draft.drafter import VERIFY_ACCEPTED
-
-        draft = self._verify_step(batch)
-        if draft is None:
-            return
-        host = outputs.host_rows
-        if host is None and outputs.check_stop_buffers is None:
-            # it raised after its commit (`StepPipeline._step_result`): no result, and its rows are torn down
-            draft.ledger.void(batch.verify_seq)
-            return
-        if host is not None and VERIFY_ACCEPTED in host.buffers:
-            rids, accepted = host.request_ids, host.buffers[VERIFY_ACCEPTED]
-        else:
-            rids, accepted = outputs.row_request_ids, outputs.check_stop_buffers[VERIFY_ACCEPTED].cpu()
-        draft.ledger.record(batch.verify_seq, rids, accepted.reshape(-1).numpy())
-
-    def cut_verify_step(self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows) -> None:
-        """The token cut of a verify step, in postprocess right after the stop
-        check's host copy and before anything reads the outputs: each row's
-        emitted output (the stop's buffer) is cut to its run, and the stop
-        check reads the cut's stopped column. Records the step's result."""
-        from mstar.engine.resources.draft.drafter import VERIFY_TOKENS
-
-        draft = self._verify_step(batch)
-        if draft is None:
-            return
-        if host_rows is None or VERIFY_TOKENS not in host_rows.buffers:
-            raise RuntimeError(f"{batch.node_name}: a verify step's tokens never reached the host")
-        if draft.token_stop.buffer in host_rows.buffers:
-            # its host copy would carry every block's k + 1 tokens, past stops and the budget
-            raise RuntimeError(
-                f"{batch.node_name}: a verify step stages {draft.token_stop.buffer!r} for the stop check; "
-                "stage VERIFY_TOKENS and VERIFY_ACCEPTED only"
-            )
-        # nested in the worker's prematerialize stage, whose stopwatch it doesn't move
-        t0 = phase_start()
-        cut = draft.cut(batch.verify_seq, host_rows, batch.per_request_info)
-        name = draft.token_stop.buffer
-        per_rid = outputs.per_rid_outputs
-        for rid, count in zip(cut.request_ids, cut.counts.tolist(), strict=True):
-            tensors = per_rid.get(rid, {}).get(name)
-            for i, tensor in enumerate(tensors or ()):
-                tensors[i] = tensor[..., :count]
-        # the views no longer describe the stored rows
-        outputs.row_views = None
-        phase_end("engine.verify.cut", t0)
+    def node_draft(self, node_name: str) -> "NodeDraft | None":
+        """``node_name``'s speculative decoding state, or None off a verifying node."""
+        return self._drafts.get(node_name)
 
     def remove_request(self, request_id: str) -> set[str]:
         """Tear the request down on every resource. Returns the resources it

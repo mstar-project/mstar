@@ -411,7 +411,7 @@ class _ToyTextModel(_Model):
 def _verified_chunks(prompts: dict[int, list[int]], caps: dict[int, int]) -> dict[int, list[torch.Tensor]]:
     """Each request's text tensors as a verifying node emits them on the real
     engine: the prompt step's token, then one run a verify step, of up to
-    k + 1 tokens cut at its stop id and its budget (``Engine.cut_verify_step``)."""
+    k + 1 tokens cut at its stop id and its budget (``NodeDraft.cut_step``)."""
     driver = spec_toy.Driver(spec_toy.engine(3, spec_toy.oracle))
     chunks = {rid: [torch.tensor([driver.add(rid, prompt, caps[rid])])] for rid, prompt in prompts.items()}
     live = list(prompts)

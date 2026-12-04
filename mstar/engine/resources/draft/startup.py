@@ -199,7 +199,7 @@ def resolve_mode(
     ``mode: auto`` falls back to synchronous, and an explicit ``asynchronous``
     that can't be met raises ``ValueError``. Deterministic over its arguments:
     config alone in `validate_deployment`, and in the engine one rank's view,
-    which `Engine._agreed_mode` agrees across the lockstep instance."""
+    which `agreed_mode` agrees across the lockstep instance."""
     wanted = decl.config.mode
     if wanted == DraftMode.SYNCHRONOUS:
         return DraftMode.SYNCHRONOUS, "configured"

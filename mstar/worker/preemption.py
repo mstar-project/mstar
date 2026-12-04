@@ -187,12 +187,11 @@ class Preemption:
         holds no verify result unless it is back from the host: it holds no page, so a resident row has written
         none, while a returning row keeps its results until its first admit back (`VerifyLedger.take_due`)."""
         for node_name in kv.nodes:
-            engine = self._engine_manager.get_engine(node_name)
-            moved = [rid for rid in (*victims.to_host, *victims.to_drop) if engine.verify_unrecorded(node_name, rid)]
-            asked = [
-                rid for rid in victims.to_ask
-                if engine.verify_pending(node_name, rid) and not engine.verify_returning(node_name, rid)
-            ]
+            draft = self._engine_manager.get_engine(node_name).node_draft(node_name)
+            if draft is None:
+                continue
+            moved = [rid for rid in (*victims.to_host, *victims.to_drop) if draft.unrecorded(rid)]
+            asked = [rid for rid in victims.to_ask if draft.pending(rid) and not draft.returning(rid)]
             if moved or asked:
                 raise RuntimeError(
                     f"preemption on {node_name}: victims with unrecorded verify results {moved}, "

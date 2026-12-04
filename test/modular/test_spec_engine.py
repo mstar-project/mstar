@@ -13,6 +13,7 @@ import pytest
 import torch
 from spec_toy import NODE, STOP, Driver, always_wrong, engine, every, oracle, reference, stub_offload
 
+from mstar.engine.resources.draft.setup import agreed_mode
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.position.manager import RopeManager
@@ -301,7 +302,7 @@ def test_an_offload_marks_its_victim_and_its_results_come_due_at_its_first_admit
     driver.step([1])
     ledger = eng._drafts[NODE].ledger
     # row 2's result is recorded but not applied: a victim
-    assert ledger.pending(2) and not eng.verify_unrecorded(NODE, 2)
+    assert ledger.pending(2) and not eng.node_draft(NODE).unrecorded(2)
     assert eng.offload_request(NODE, 2) > 0
     # nothing is applied at the offload: the host copy holds the reserved length, and the
     # results stay until the row's first admit back, which has them all due
@@ -336,7 +337,7 @@ def test_a_returning_row_with_an_unrecorded_result_trips_its_first_admit():
     driver.add(1, PROMPTS[1], 30)
     ledger = eng._drafts[NODE].ledger
     ledger.committed([1], {"kv": "main", "rope": "main"}, [4])
-    assert eng.verify_unrecorded(NODE, 1)
+    assert eng.node_draft(NODE).unrecorded(1)
     ledger.mark_offloaded(1)
     with pytest.raises(RuntimeError, match="never recorded"):
         ledger.take_due(ledger.next_step, {1})
@@ -536,7 +537,7 @@ def test_a_step_that_fails_before_its_record_is_voided_and_blocks_nothing():
     eng.prepare_inputs(batch)
     eng.exec_and_postprocess(batch)  # committed, never cut or recorded
     assert eng._drafts[NODE].ledger.unrecorded(1)
-    eng.void_verify(batch)
+    eng.node_draft(NODE).void_step(batch)
     eng.remove_request(1)
     driver.step([2])
     driver.add(3, PROMPTS[3], 30)
@@ -569,7 +570,7 @@ def test_a_request_decodes_to_exactly_the_client_limit():
 
 
 def _toy_specs():
-    """The toy node's specs by key, as `Engine.load_model` hands them to `_agreed_mode`."""
+    """The toy node's specs by key, as `Engine.load_model` hands them to `agreed_mode`."""
     from spec_toy import specs
 
     return {spec.resource_key: spec for spec in specs(3)}
@@ -602,7 +603,7 @@ def test_the_mode_is_agreed_across_the_lockstep_instance(monkeypatch, other, mod
     joint = mgmt.joint_comm_group = _Joint(other)
     decl = ToyModel(3, mode).verify_nodes()[0]
     assert isinstance(decl.config, DraftConfig)
-    got, reason = eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+    got, reason = agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
     assert got.value == expect and joint.asked == [[int(mode == "auto"), 1]]
 
 
@@ -612,8 +613,9 @@ def test_explicit_async_refuses_on_every_rank_when_one_cant():
     eng = engine(3, oracle, mode="asynchronous")
     mgmt = eng._submodules[NODE]
     mgmt.joint_comm_group = _Joint(0)
+    decl = ToyModel(3, "asynchronous").verify_nodes()[0]
     with pytest.raises(RuntimeError, match="another rank"):
-        eng._agreed_mode(ToyModel(3, "asynchronous").verify_nodes()[0], mgmt, _toy_specs(), (True, ""))
+        agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
 
 
 def test_a_rank_that_cant_verify_joins_the_agreement_before_it_raises(monkeypatch):
@@ -629,7 +631,7 @@ def test_a_rank_that_cant_verify_joins_the_agreement_before_it_raises(monkeypatc
     joint = mgmt.joint_comm_group = _Joint(1)
     monkeypatch.setattr(knobs, "device_loopback_enabled", lambda: False)
     with pytest.raises(RuntimeError, match="MSTAR_DEVICE_LOOPBACK"):
-        eng._agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, _toy_specs(), (True, ""))
+        agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
     assert joint.asked == [[0, 0]]
 
 
@@ -640,7 +642,7 @@ def test_every_rank_raises_when_another_cant_verify():
     mgmt = eng._submodules[NODE]
     mgmt.joint_comm_group = _Joint(1, verifies=0)
     with pytest.raises(RuntimeError, match="another rank of the lockstep instance can't verify"):
-        eng._agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, _toy_specs(), (True, ""))
+        agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
 
 
 def _captured(*buckets):
@@ -768,8 +770,8 @@ def test_a_drafters_layer_set_bound_by_other_than_its_layers_is_refused():
 
     from torch import nn
 
-    from mstar.engine.engine import _layer_set_problem
     from mstar.engine.resources.convenience import AttentionCallable
+    from mstar.engine.resources.draft.setup import layer_set_problem
     from mstar.engine.resources.kv.config import KVLayerSet
 
     joined = KVLayerSet("kv", "draft", 2, 1, 8)
@@ -783,7 +785,7 @@ def test_a_drafters_layer_set_bound_by_other_than_its_layers_is_refused():
             layers.append(layer)
         return layers
 
-    assert _layer_set_problem(stack("draft", "draft"), {"kv": pool}, joined) is None
+    assert layer_set_problem(stack("draft", "draft"), {"kv": pool}, joined) is None
     # what a set's layer writes and attends: its own index from where the pool placed the set
     seen = []
 
@@ -799,8 +801,8 @@ def test_a_drafters_layer_set_bound_by_other_than_its_layers_is_refused():
     AttentionCallable(kv=kv, attn=attn).set_layer_idx(1)
     assert seen == [1, 1]
     for wrong in (stack("draft"), stack(None, None), stack("draft", "draft", "draft")):
-        assert "attention layers declare it" in _layer_set_problem(wrong, {"kv": pool}, joined)
-    assert _layer_set_problem(stack(None), {"kv": pool}, None) is None
+        assert "attention layers declare it" in layer_set_problem(wrong, {"kv": pool}, joined)
+    assert layer_set_problem(stack(None), {"kv": pool}, None) is None
 
 
 def test_a_verifying_node_that_sets_no_drafter_is_refused(monkeypatch):
@@ -954,11 +956,11 @@ def test_a_workers_own_capability_refusal_enters_the_one_agreement(monkeypatch, 
     decl = ToyModel(3, "auto").verify_nodes()[0]
     if refusal == "verify":
         with pytest.raises(RuntimeError, match="resource 'kv': cannot here"):
-            eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+            agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
         # asked, can't verify: every rank raises after the one reduction
         assert joint.asked == [[1, 0]]
         return
-    got, reason = eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+    got, reason = agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
     assert got.value == "synchronous"
     if refusal == "async":
         assert joint.asked == [[0, 1]] and "resource 'kv': cannot here" in reason
@@ -978,9 +980,9 @@ def test_a_verifying_node_that_shares_a_resource_never_runs_asynchronous(mode):
     decl = ToyModel(3, mode).verify_nodes()[0]
     if mode == "asynchronous":
         with pytest.raises(RuntimeError, match="resource 'rope' is shared by nodes"):
-            eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+            agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
         return
-    got, reason = eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+    got, reason = agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
     assert got.value == "synchronous" and "resource 'rope' is shared by nodes ['LLM', 'other']" in reason
 
 
@@ -992,7 +994,7 @@ def test_the_built_resources_must_be_the_declared_ones():
     specs = dict(_toy_specs())
     specs.pop(next(iter(specs)))
     with pytest.raises(RuntimeError, match="specs .* and resources .* differ"):
-        eng._agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, specs, (True, ""))
+        agreed_mode(ToyModel(3).verify_nodes()[0], mgmt, specs, (True, ""), eng._resource_nodes)
 
 
 @pytest.mark.parametrize("refusal,mode,raises", [
@@ -1015,9 +1017,9 @@ def test_a_workers_own_refusal_is_fatal_or_drops_the_node_to_synchronous(monkeyp
     decl = ToyModel(3, mode).verify_nodes()[0]
     if raises is not None:
         with pytest.raises(RuntimeError, match=re.escape(raises)):
-            eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+            agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
         return
-    got, reason = eng._agreed_mode(decl, mgmt, _toy_specs(), (True, ""))
+    got, reason = agreed_mode(decl, mgmt, _toy_specs(), (True, ""), eng._resource_nodes)
     assert got.value == "synchronous" and "resource 'kv': cannot here" in reason
 
 
@@ -1026,16 +1028,16 @@ def test_a_verifying_node_on_a_pool_with_no_host_pool_is_warned_about(caplog):
     Negative control: a pool with host pages gets no warning."""
     import logging
 
-    from mstar.engine import engine as engine_mod
+    from mstar.engine.resources.draft.setup import warn_hostless
     from mstar.engine.resources.kv.manager import KVManager
 
-    with caplog.at_level(logging.WARNING, logger="mstar.engine.engine"):
+    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.setup"):
         engine(3, oracle)
     warned = [r.getMessage() for r in caplog.records if "no host pool" in r.getMessage()]
     assert len(warned) == 1 and "KV 'kv'" in warned[0], warned
     caplog.clear()
     hosted = KVManager.__new__(KVManager)
     hosted.config = SimpleNamespace(cpu_offload_pages=4)
-    with caplog.at_level(logging.WARNING, logger="mstar.engine.engine"):
-        engine_mod._warn_hostless(NODE, {"kv": hosted})
+    with caplog.at_level(logging.WARNING, logger="mstar.engine.resources.draft.setup"):
+        warn_hostless(NODE, {"kv": hosted})
     assert not any("no host pool" in r.getMessage() for r in caplog.records)

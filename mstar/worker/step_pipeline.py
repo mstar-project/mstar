@@ -738,7 +738,7 @@ class StepPipeline:
         nothing on the host that knows its length, so this is checked once here, ahead of every choice the pools
         and the fallback eviction make."""
         for node in self._verifying_nodes:
-            rows = self.engine_manager.get_engine(node).unrecorded_verify_rows(node)
+            rows = self.engine_manager.get_engine(node).node_draft(node).unrecorded_rows()
             if rows:
                 raise RuntimeError(f"preemption on {node} with unrecorded verify results: {rows}")
 
@@ -875,7 +875,9 @@ class StepPipeline:
                 if stale is not None and stale.node_name in self._verifying_nodes:
                     # drained above: a verify step it committed and never recorded is
                     # voided, so no later admit waits on its result
-                    self.engine_manager.get_engine(stale.node_name).void_verify(stale.node_batch)
+                    self.engine_manager.get_engine(stale.node_name).node_draft(stale.node_name).void_step(
+                        stale.node_batch,
+                    )
         if batch is not None:
             failed_rids.update(batch.request_to_worker_graph)
             self.executor.clear_in_flight(batch)

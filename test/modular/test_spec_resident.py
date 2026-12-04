@@ -289,15 +289,15 @@ def _offload(node: _Node, rid: int, marked: bool) -> None:
     """What rank 0's `Engine.offload_request` does to a verifying row once the offload
     frees pages, through the engine's own calls: the row gives up its slot
     (`Engine._release_resident_slot`), and (``marked``) its results come due at its first
-    admit back (`Engine._mark_offloaded`). Nothing is applied at the offload."""
+    admit back (`NodeDraft.mark_offloaded`). Nothing is applied at the offload."""
     from mstar.engine.engine import Engine
 
     eng = Engine.__new__(Engine)
     eng._submodules = {"n": SimpleNamespace(resident=node.planner, resources={})}
     eng._resource_planners = {}
-    eng._drafts = {"n": SimpleNamespace(ledger=node.ledger)} if marked else {}
     eng._release_resident_slot("n", rid)
-    eng._mark_offloaded("n", rid)
+    if marked:
+        node.ledger.mark_offloaded(rid)
 
 
 @pytest.mark.parametrize("between", [False, True], ids=["next_commit", "after_another"])

@@ -355,7 +355,7 @@ class Driver:
         host = HostRows(tuple(outputs.row_request_ids or rids), {
             name: t.cpu() for name, t in (outputs.check_stop_buffers or {}).items()
         })
-        self.eng.cut_verify_step(batch, outputs, host)
+        self.eng.node_draft(batch.node_name).cut_step(batch, outputs, host)
         stopped = {}
         stop_col = host.buffers["verify_stopped"].tolist()
         for i, rid in enumerate(host.request_ids):
