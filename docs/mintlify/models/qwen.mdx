@@ -1,90 +1,47 @@
 ---
-title: "Qwen3, Qwen3.5 and Qwen3.8"
-description: "Choose a dense Qwen3, Qwen3.5 or Qwen3.8 checkpoint and send a request."
+title: "Qwen3.5 and Qwen3.8"
+description: "Serve a dense Qwen3.5 or Qwen3.8 checkpoint and ask it about an image."
 ---
 
-The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video, and Qwen3-8B returns text from text. For a first chat request on one GPU, use `qwen3_5_0.8b`. For a larger model, the 27B defaults shard over four GPUs.
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
 
-## Install and start {#serve}
+<RecipeSummary models={modelCards} page="/models/qwen" />
 
-The default configs warm the vision path before accepting requests. If you send video, install FFmpeg’s shared libraries so TorchCodec can decode it.
+The dense Qwen3.5 and Qwen3.8 checkpoints answer in text from text, images or video. A vision encoder turns images and video frames into tokens for the language model. The language model mixes DeltaNet layers, which keep a fixed-size state per request (`gdn_state`), with full-attention layers, which keep KV pages (`kv_cache`).
 
-### `qwen3_8b` {#run-qwen3-8b}
+For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints shard over four GPUs.
 
-Text → text. The default `qwen3_8b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-8B) use Apache-2.0.
+## Deploy {#serve}
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3]"
-mstar serve qwen3_8b
-```
+<a id="run-qwen3-5-0-8b"></a>
+<a id="run-qwen3-5-2b"></a>
+<a id="run-qwen3-5-4b"></a>
+<a id="run-qwen3-5-9b"></a>
+<a id="run-qwen3-5-27b"></a>
+<a id="run-qwen3-8-27b"></a>
+<a id="configs"></a>
 
-[Send the request](#reply).
+<DeployCommand extra="bagel" request="describe-image" checkpoints={[
+  {"key": "qwen3_5_0.8b", "label": "Qwen3.5-0.8B", "anchor": "run-qwen3-5-0-8b", "weights": "https://huggingface.co/Qwen/Qwen3.5-0.8B", "license": "Apache-2.0",
+   "configs": [{"file": "qwen3_5_0.8b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+  {"key": "qwen3_5_2b", "label": "Qwen3.5-2B", "anchor": "run-qwen3-5-2b", "weights": "https://huggingface.co/Qwen/Qwen3.5-2B", "license": "Apache-2.0",
+   "configs": [{"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU."}]},
+  {"key": "qwen3_5_4b", "label": "Qwen3.5-4B", "anchor": "run-qwen3-5-4b", "weights": "https://huggingface.co/Qwen/Qwen3.5-4B", "license": "Apache-2.0",
+   "configs": [{"file": "qwen3_5_4b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
+  {"key": "qwen3_5_9b", "label": "Qwen3.5-9B", "anchor": "run-qwen3-5-9b", "weights": "https://huggingface.co/Qwen/Qwen3.5-9B", "license": "Apache-2.0",
+   "configs": [
+     {"file": "qwen3_5_9b.yaml", "gpus": 1, "name": "One GPU", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_5_9b_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Video traffic on two GPUs. Each replica runs its own vision encoder, and M* sends each request to the replica with less load or a cached prefix."},
+     {"file": "qwen3_5_9b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it."}]},
+  {"key": "qwen3_5_27b", "label": "Qwen3.5-27B", "anchor": "run-qwen3-5-27b", "weights": "https://huggingface.co/Qwen/Qwen3.5-27B", "license": "Apache-2.0",
+   "configs": [{"file": "qwen3_5_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs. There is no one-GPU config."}]},
+  {"key": "qwen3_8_27b", "label": "Qwen3.8-27B", "anchor": "run-qwen3-8-27b", "weights": "https://huggingface.co/Qwen/Qwen3.8-27B", "license": "Apache-2.0",
+   "configs": [{"file": "qwen3_8_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs."}]}
+]} />
 
-### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
-
-**Text, image, video → text** · one GPU with the default `qwen3_5_0.8b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-0.8B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_5_0.8b
-```
-
-Then [send a request](#describe-image).
-
-### `qwen3_5_2b` {#run-qwen3-5-2b}
-
-**Text, image, video → text** · one GPU with the default `qwen3_5_2b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-2B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_5_2b
-```
-
-Then [send a request](#describe-image).
-
-### `qwen3_5_4b` {#run-qwen3-5-4b}
-
-**Text, image, video → text** · one GPU with the default `qwen3_5_4b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-4B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_5_4b
-```
-
-Then [send a request](#describe-image).
-
-### `qwen3_5_9b` {#run-qwen3-5-9b}
-
-**Text, image, video → text** · one GPU with the default `qwen3_5_9b.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-9B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_5_9b
-```
-
-Then [send a request](#describe-image).
-
-### `qwen3_5_27b` {#run-qwen3-5-27b}
-
-**Text, image, video → text** · four GPUs with the default `qwen3_5_27b_tp4.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.5-27B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_5_27b
-```
-
-Then [send a request](#describe-image).
-
-### `qwen3_8_27b` {#run-qwen3-8-27b}
-
-**Text, image, video → text** · four GPUs with the default `qwen3_8_27b_tp4.yaml` · [weights](https://huggingface.co/Qwen/Qwen3.8-27B) under Apache-2.0
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[bagel]"
-mstar serve qwen3_8_27b
-```
-
-Then [send a request](#describe-image).
+Every config sets `max_seq_len: 32768` and warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -129,52 +86,6 @@ print(text.decode())
 '
 ```
 
-### Generate text {#reply}
-
-Qwen3-8B takes text only. Read the text answer from the response.
-
-**Python SDK**
-
-```python
-from mstar import MStarClient
-
-client = MStarClient("http://localhost:8000")
-print(client.generate(
-    text='Write a short explanation of a solar eclipse.',
-    output_modalities=('text',),
-).text)
-```
-
-**curl**
-
-```bash
-curl -fsS http://localhost:8000/generate \
-  --form-string 'text=Write a short explanation of a solar eclipse.' \
-  --form-string output_modalities=text \
-  --form-string streaming=false \
-  | python3 -c '
-import base64, json, sys
-
-outputs = json.load(sys.stdin)["outputs"]
-text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
-print(text.decode())
-'
-```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `qwen3_5_0.8b.yaml`, `_2b`, `_4b`, `_9b` | 1 | all on one GPU | The default for each size. |
-| `qwen3_5_9b_dp2.yaml` | 2 | a replica per GPU | Video traffic on two GPUs. Each replica runs its own vision encoder. |
-| `qwen3_5_9b_tp2.yaml` | 2 | TP2 | One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it. |
-| `qwen3_5_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_5_27b`, which has no one-GPU config. |
-| `qwen3_8_27b_tp4.yaml` | 4 | TP4 | The default for `qwen3_8_27b`. |
-
-All of them set `max_seq_len: 32768`. Under DP2 the [conductor](/architecture), which schedules requests, sends each request to the cheaper replica, judged by live requests and the prompt's predicted prefix hit.
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
-
 ## Settings and defaults {#options}
 
 Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI route. `temperature`, `top_p`, `max_tokens` and `seed` are the standard OpenAI fields.
@@ -190,8 +101,6 @@ Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the Ope
 | `logprobs_mode` | `raw` | `processed` scores the token under the distribution it was drawn from. Needs `enable_processed_logprobs: true` as well. |
 
 Sampling defaults come from the checkpoint's `generation_config.json`. A value the request sets overrides them.
-
-Qwen3.5 mixes two kinds of layers. DeltaNet layers keep a fixed-size state per request (`gdn_state`), and full-attention layers keep KV pages (`kv_cache`).
 
 Deployment knobs in the YAML:
 

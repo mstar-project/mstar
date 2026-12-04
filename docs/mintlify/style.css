@@ -383,3 +383,117 @@ table td:first-child code {
 table td:last-child {
   min-width: 11rem !important;
 }
+
+/* The line under a recipe's title (snippets/recipe-summary.jsx). */
+.mstar-recipe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: -4px 0 20px;
+}
+
+.mstar-recipe-summary .mstar-card-vendor {
+  margin: 0;
+}
+
+/* The checkpoint and config picker on a recipe page (snippets/deploy-command.jsx). */
+.mstar-deploy {
+  margin: 12px 0 24px;
+  padding: 16px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 12px;
+}
+
+.dark .mstar-deploy {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.mstar-deploy-row {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.mstar-deploy-label {
+  padding-top: 5px;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.mstar-deploy-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mstar-deploy-use {
+  margin: 4px 0 12px;
+  font-size: 0.875rem;
+}
+
+.mstar-deploy-use p {
+  margin: 0;
+}
+
+.mstar-deploy-layout {
+  color: rgb(100, 116, 139);
+}
+
+.mstar-deploy-code {
+  border-radius: 10px;
+  background: rgb(15, 23, 42);
+}
+
+.mstar-deploy-code pre {
+  margin: 0;
+  padding: 2px 16px 14px;
+  overflow-x: auto;
+  color: rgb(226, 232, 240);
+  font-size: 0.82rem;
+  line-height: 1.7;
+}
+
+.mstar-deploy-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 4px 16px;
+  color: rgb(148, 163, 184);
+  font-size: 0.72rem;
+}
+
+.mstar-deploy-copy {
+  padding: 2px 9px;
+  border: 1px solid rgba(255, 255, 255, 0.2);
+  border-radius: 6px;
+  background: transparent;
+  color: rgb(203, 213, 225);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.mstar-deploy-copy:hover {
+  border-color: rgba(255, 255, 255, 0.5);
+}
+
+.mstar-deploy-meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 16px;
+  margin: 10px 0 0;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+}
+
+.mstar-deploy-meta a {
+  color: #2f5597;
+  font-weight: 600;
+}
+
+.dark .mstar-deploy-meta a {
+  color: #a9bce0;
+}

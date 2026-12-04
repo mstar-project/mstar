@@ -3,24 +3,40 @@ title: "Qwen3-Omni"
 description: "Get a text answer and a spoken answer from the same chat turn."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+
+<RecipeSummary models={modelCards} page="/models/qwen3-omni" />
+
 Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](/models#speech-generation-and-conversation).
 
 The model runs in stages. The audio and vision encoders feed the Thinker, an LLM that writes the text reply. The Talker, a smaller LLM, turns the Thinker's output into codec tokens, and its code predictor fills in each frame's other codebooks. Code2Wav decodes the tokens to audio.
 
-## Install and start {#serve}
+## Deploy {#serve}
 
-The default uses two GPUs. For two 80 GB GPUs choose `qwen3omni_2gpu_h100.yaml`, which moves both encoders off the Thinker’s GPU. On one 80 GB device use `qwen3omni_colocated.yaml` and budget for its smaller shared context pool.
+The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config, and one 80 GB GPU holds every stage with a smaller shared context pool.
 
-### `qwen3_omni` {#run-qwen3-omni}
+<a id="run-qwen3-omni"></a>
+<a id="configs"></a>
 
-**Text, image, audio, video → text, audio** · two GPUs with the default `qwen3omni_2gpu.yaml` · [weights](https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct) under Apache-2.0
+<DeployCommand extra="qwen3_omni" request="spoken-reply" checkpoints={[
+  {"key": "qwen3_omni", "label": "Qwen3-Omni-30B-A3B-Instruct", "anchor": "run-qwen3-omni", "weights": "https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct", "license": "Apache-2.0",
+   "configs": [
+     {"file": "qwen3omni_2gpu.yaml", "gpus": 2, "name": "Default", "layout": "Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0", "use": "1,024 Thinker KV pages (128k tokens) plus 1,024 host pages.", "tested": "2× H200, Nov 2026"},
+     {"file": "qwen3omni_colocated.yaml", "gpus": 1, "name": "One GPU", "layout": "Every stage on one GPU", "use": "One 80 GB GPU. Its 176-page Thinker pool holds about 22k tokens of prompt and output, shared by all requests."},
+     {"file": "qwen3omni_2gpu_h100.yaml", "gpus": 2, "name": "80 GB GPUs", "layout": "As the default, with the encoders on the Talker's GPU", "use": "Two 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages."},
+     {"file": "qwen3omni_2gpu_large_kv.yaml", "gpus": 2, "name": "Large KV pool", "layout": "As the default", "use": "H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), with no host pages and no request cap. Set max_concurrent_requests, 8 at the full 32k context, or requests wait until they time out once the pool is full."},
+     {"file": "qwen3omni_pd_2gpu.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Thinker prefill on GPU 0 with the other stages, Thinker decode on GPU 1"},
+     {"file": "qwen3omni.yaml", "gpus": 3, "name": "One stage per GPU", "layout": "Encoders and Code2Wav on one GPU, the Thinker and the Talker on one each"},
+     {"file": "qwen3omni_pd_disaggregated.yaml", "gpus": 3, "name": "Prefill, decode and Talker apart", "layout": "Thinker prefill on GPU 0, Thinker decode on GPU 1, Talker on GPU 2"},
+     {"file": "qwen3omni_thinker_tp2.yaml", "gpus": 3, "name": "Thinker TP2", "layout": "The Thinker split over two GPUs"},
+     {"file": "qwen3omni_thinker_ep2.yaml", "gpus": 3, "name": "Thinker EP2", "layout": "The Thinker at TP2 with expert-parallel MoE", "use": "Each Thinker GPU holds 64 of the 128 experts at full width, and attention stays TP."},
+     {"file": "qwen3omni_full_tp2.yaml", "gpus": 4, "name": "Thinker and Talker TP2", "layout": "Both LLMs split over two GPUs each"},
+     {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "Prompts up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair."}]}
+]} />
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[qwen3_omni]"
-mstar serve qwen3_omni
-```
-
-Then [send a request](#spoken-reply).
+Every config except the long-prompt one serves 32768 tokens a request. A `--config` path points into a checkout of the repo. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Send a request {#request}
 
@@ -64,30 +80,6 @@ with open("reply.pcm", "wb") as file:
         file.write(base64.b64decode(chunk["data"]))
 '
 ```
-
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | When to use |
-|---|---|---|---|
-| `qwen3omni_colocated.yaml` | 1 | every stage on one GPU | One 80 GB GPU. Its 176-page Thinker pool holds about 22K tokens of prompt and output, shared by all requests. |
-| `qwen3omni_2gpu.yaml` | 2 | Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0 | The default. 1,024 Thinker KV pages (128k tokens) plus 1,024 host pages. |
-| `qwen3omni_2gpu_h100.yaml` | 2 | the encoders move to the Talker's GPU | 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages. |
-| `qwen3omni_2gpu_large_kv.yaml` | 2 | as the default | H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), no host pages. |
-| `qwen3omni_pd_2gpu.yaml` | 2 | Thinker prefill on GPU 0 with the other stages, decode on GPU 1 | Prefill and decode apart, on two GPUs. |
-| `qwen3omni.yaml` | 3 | encoders and Code2Wav, Thinker and Talker each on a GPU | One stage per GPU. |
-| `qwen3omni_pd_disaggregated.yaml` | 3 | Thinker prefill on GPU 0, decode on GPU 1, Talker on GPU 2 | Prefill and decode apart, with the Talker alone. |
-| `qwen3omni_thinker_tp2.yaml` | 3 | Thinker at TP2 | The Thinker over two GPUs. |
-| `qwen3omni_thinker_ep2.yaml` | 3 | Thinker at TP2 with expert-parallel MoE | Each Thinker GPU holds 64 of the 128 experts at full width, and attention stays TP. |
-| `qwen3omni_full_tp2.yaml` | 4 | Thinker at TP2, Talker at TP2 | Both LLMs over two GPUs each. |
-| `qwen3omni_thinker_tp4_sp2.yaml` | 8 | Thinker at TP4 x SP2 | Long prompts, up to the model's 65536 positions. A prefill of at least 16384 tokens splits over each SP pair. |
-
-Every config except `qwen3omni_thinker_tp4_sp2.yaml` serves 32768 tokens a request.
-
-<Note>
-`qwen3omni_2gpu_large_kv.yaml` has no host pages and sets no `max_concurrent_requests`. Set the cap, 8 at the full 32k context, or requests wait until they time out once its pool is full.
-</Note>
-
-To use one of these, pass `--config configs/<file>` after the model key. If you installed the wheel, [copy the YAML out](/serving#custom-configs) first and pass its path.
 
 ## Settings and defaults {#options}
 
