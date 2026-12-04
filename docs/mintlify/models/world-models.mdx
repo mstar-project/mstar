@@ -44,7 +44,7 @@ Then [send a request](#lingbot-frames).
 
 ### `pi05` {#run-pi05}
 
-**Text, image, robot state → action** · one GPU with the default `pi05.yaml` · license of [`lerobot/pi05_base`](https://huggingface.co/lerobot/pi05_base) not yet checked
+**Text, image, robot state → action** · one GPU with the default `pi05.yaml` · [weights](https://huggingface.co/lerobot/pi05_base) under the Gemma license
 
 The loader first tries the tokenizer at the configured policy checkpoint, then falls back to `google/paligemma-3b-pt-224`. To download the gated fallback, accept its license and authenticate with the Hub. Cached tokenizer files work offline. For the DROID fine-tune, choose `pi05_droid.yaml`, which also serves the [openpi policy protocol](/reference/websocket#openpi-websocket).
 
@@ -68,7 +68,7 @@ Then [send a request](#video-embeddings).
 
 ### `vjepa2_ac` {#run-vjepa2-ac}
 
-**Video, actions → embeddings** · one GPU with the default `vjepa2_ac.yaml` · license of the separately hosted AC weights not yet checked
+**Video, actions → embeddings** · one GPU with the default `vjepa2_ac.yaml` · [weights](https://github.com/facebookresearch/vjepa2) with no license stated for the AC checkpoint (the repository's code is MIT)
 
 ```bash
 uv pip install --torch-backend=auto "mstar-ai[vjepa2_ac]"
