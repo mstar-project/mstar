@@ -150,6 +150,8 @@ A resource can declare a lean capture that omits its kernels when every row allo
 
 A `SeqShard` names the computations and walks that can split a step over sequence ranks. Pass its handle to the free functions `scatter`, `gather` and `split_range`. Specify the global token dimension before dividing work. Every rank in the instance must use the same group, shapes, and collective order. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
 
+`independent=True` declares that no op on the shard's nodes mixes the label's units, so no array there opens the label. MiniMax-H3's video decoder declares its clips this way. The shard splits the segments the node's steps declare, each request's units as one row, and exchanges none of them, so a rank may get none. Its `exchange` is `auto` or `none`.
+
 <a id="ring"></a>
 
 ### Choose the exchange {#choosing-the-exchange}
