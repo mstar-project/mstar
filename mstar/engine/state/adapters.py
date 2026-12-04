@@ -1098,7 +1098,8 @@ class SelectedLatentAttend(PagedLatentAttend):
     ``of`` names, and FlashInfer's MLA plan for a step whose rows reach no more than they pick."""
 
     def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> "_SelectedRead":
-        read = next(read for read in array.reads.values() if isinstance(read.mask, Selected))
+        # ``key`` is the first read on this resource, and the reads sharing it share its mask and scale
+        read = array.reads[key]
         return _SelectedRead(array, resources[key], resources[read.mask.of], read.op.scale)
 
 

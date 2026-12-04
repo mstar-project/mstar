@@ -205,5 +205,25 @@ def test_a_selected_read_masks_a_pick_past_its_row():
     assert torch.equal(past, reached), "the row at position 5 would attend position 7, which it hasn't reached"
 
 
+def test_each_selected_read_attends_at_its_own_scale():
+    torch.manual_seed(2)
+    reads = {f"attn{layer}": Read(mask=Selected("keys"), op=LatentAttend(HEADS, scale=scale), layers=frozenset({layer}))
+             for layer, scale in ((0, 0.125), (1, 0.5))}
+    arrays = [_latent(reads=reads), _keys()]
+    dsa = _dsa()
+    resources = {"kv": _StubPages(), "attn0": _StubMLA(), "attn1": _StubMLA(), "keys": dsa}
+    latent = build_handle(arrays[0], resources, _resolve(arrays, StateSetup()))
+    step = SubmoduleStep(segments=[Segment(1, "main", 1)], state={"kv": ArrayStep()})
+    step.set_ctx(StepContext(request_ids=(1,), graph_walk="decode", slot=0, capture=False))
+    latent.begin_step(step)
+    q, q_pe = torch.randn(1, HEADS, RANK), torch.randn(1, HEADS, ROPE)
+    picks = torch.tensor([[0, 3, 5, -1]], dtype=torch.int32)
+    pages = resources["kv"]
+    for layer, scale in ((0, 0.125), (1, 0.5)):
+        expected = dsa.attend(picks, q, q_pe, pages.layer_view(layer), scale)
+        assert torch.equal(latent.read(layer, q, q_pe=q_pe, selected=picks), expected), (
+            f"layer {layer}'s read would attend at another read's scale")
+
+
 def test_the_dsa_resource_refuses_capture():
     assert not _dsa().can_capture(), "a capture would record one step's host loop over its requests"
