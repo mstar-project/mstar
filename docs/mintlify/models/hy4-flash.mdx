@@ -28,29 +28,37 @@ Run either client example in a second terminal after `/health` returns 200.
 
 Read the text answer from the response. `reasoning_effort: "no_think"` answers directly; the template's default, `high`, thinks first.
 
-**Python (OpenAI client)**
+**Python SDK**
 
 ```python
-from openai import OpenAI
+from mstar import MStarClient
 
-client = OpenAI(base_url="http://localhost:8000/v1", api_key="EMPTY")
-reply = client.chat.completions.create(
-    model="hy4_flash",
-    messages=[{"role": "user", "content": "Write a short explanation of a solar eclipse."}],
-    extra_body={"reasoning_effort": "no_think"},
-)
-print(reply.choices[0].message.content)
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+    reasoning_effort='no_think',
+).text)
 ```
 
 **curl**
 
 ```bash
-curl -fsS http://localhost:8000/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model": "hy4_flash", "reasoning_effort": "no_think",
-       "messages": [{"role": "user", "content": "Write a short explanation of a solar eclipse."}]}' \
-  | python3 -c 'import json, sys; print(json.load(sys.stdin)["choices"][0]["message"]["content"])'
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"reasoning_effort": "no_think"}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
 ```
+
+On `/v1/chat/completions`, send `reasoning_effort` in the request body, or in `extra_body` from the OpenAI client ([OpenAI-compatible API](/clients#openai-compatible-api)).
 
 ## Deployment configs {#configs}
 

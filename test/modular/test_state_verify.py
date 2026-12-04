@@ -12,6 +12,7 @@ from __future__ import annotations
 import gc
 import re
 import sys
+import weakref
 from dataclasses import dataclass
 from typing import Any, NamedTuple
 
@@ -29,6 +30,7 @@ from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
 from mstar.engine.resources import Residency, Segment, StepContext
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
@@ -236,6 +238,11 @@ def test_a_rewound_pool_with_kv_groups_has_no_verify_layout():
              lambda: build_specs([_array(reads=reads)]))
 
 
+def test_a_verify_span_on_an_array_two_nodes_share_has_no_layout():
+    _refused("verify_span 4 on nodes \\['LLM', 'draft'\\]: a step publishes its lengths",
+             lambda: build_specs([_array(nodes={"LLM", "draft"})]))
+
+
 class _Unbound(Op):
     reads = ("k",)
 
@@ -263,6 +270,8 @@ def test_a_verify_step_fits_its_array_s_span():
         ({"keep": False}, "keep=False, forks or placeholders"),
         ({"forks": (Fork(src="main", dst="main", at="end"),)}, "keep=False, forks or placeholders"),
         ({"placeholders": frozenset({(1, "main")})}, "keep=False, forks or placeholders"),
+        ({"advance": (0, 0)}, "a verify step with advance or position_ids"),
+        ({"position_ids": torch.arange(2 * SPAN)}, "a verify step with advance or position_ids"),
     ):
         h = _handle()
         _refused(cause, lambda h=h, declared=declared: h.begin_step(_step(h, **declared)))
@@ -775,7 +784,9 @@ def _value_handle(span=2):
     arrays = [_array(span=1), _value({"a": _Recurrence()}, span)]
     (config,) = (spec.config for spec in build_specs(arrays) if spec.resource_key == "v")
     run = object()
-    resources = {"v": RecurrentStatePool(torch.device("cpu"), config, kv_dtype=torch.float32), "a": run}
+    resources = {"v": RecurrentStatePool(
+        torch.device("cpu"), config, info=EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32),
+    ), "a": run}
     return build_handle(arrays[1], resources, _resolve(arrays, StateSetup())), run
 
 
@@ -1010,6 +1021,23 @@ def test_an_eager_step_past_every_bucket_leaves_the_captured_buffers():
     h.read(0, torch.randn(8, HEADS, RANK))
     h.end_step(step)
     assert h._staging[True] is captured[0] and h._ones[True] is captured[1], "an eager step moves no captured buffer"
+
+
+def test_a_captured_buffer_a_later_warm_up_outgrows_stays_alive():
+    """An unsized capture warms each bucket just before recording it, so a larger bucket's warm-up can come after a
+    smaller bucket's recording, whose graph still writes the old buffers."""
+    h = _holed_handle()
+    step = _capture_step(h, 2, capture=True)
+    _add_all(h, 2)
+    h.read(0, torch.randn(2, HEADS, RANK))
+    h.end_step(step)
+    recorded = [weakref.ref(h._staging[True]), weakref.ref(h._ones[True])]
+    step = _capture_step(h, 6, capture=True)
+    _add_all(h, 6)
+    h.read(0, torch.randn(6, HEADS, RANK))
+    h.end_step(step)
+    gc.collect()
+    assert all(ref() is not None for ref in recorded), "a graph recorded before the warm-up would write freed memory"
 
 
 def test_the_captured_holed_buffers_never_grow_in_a_recording(monkeypatch):

@@ -35,6 +35,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Block, Read, SeqShard
 from mstar.graph.base import (
     GraphEdge,
@@ -49,6 +50,7 @@ from mstar.model.base import Model, WalkStep
 from mstar.model.components.diffusion.attention import dit_entry, refuse_attention_backend_kwarg
 from mstar.model.components.video_encode import encode_mp4
 from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.wan22.components.dit import FP32_ISLANDS
 from mstar.model.wan22.config import DIT_SHARD, DIT_TOKENS, SELF_ATTN, WAN22_VARIANT_TI2V_5B, Wan22Config
 from mstar.model.wan22.submodules import (
     DENOISE_LOOP_NAME,
@@ -73,6 +75,18 @@ REQUEST_KWARGS = frozenset({
 
 def _is_number(value) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+_NODE_PRECISION = {
+    # UMT5 and the encode VAE load bf16 throughout (transformers keeps UMT5's
+    # ``wo`` in fp32 only for an fp16 load)
+    "text_encoder": NodePrecision(torch.bfloat16, autocast=False),
+    "vae_encoder": NodePrecision(torch.bfloat16, autocast=False),
+    "dit": NodePrecision(
+        torch.bfloat16, fp32_modules=tuple(f"transformer.{g}" for g in FP32_ISLANDS), autocast=False,
+    ),
+    "vae_decoder": NodePrecision(None, autocast=False),
+}
 
 
 class Wan22Model(Model):
@@ -611,18 +625,18 @@ class Wan22Model(Model):
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
 
-    # None disables both autocast and the engine's blanket cast, so numerics are
-    # governed by the load-time dtypes (bf16 with fp32 islands) rather than by the
-    # engine — which is what keeps them equal to the reference pipeline.
-    def get_autocast_dtype(self):
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """No node runs under autocast: numerics are governed by the load-time
+        dtypes, which is what keeps them equal to the reference pipeline. The
+        VAE decoder keeps the dtype it picks from the cuDNN version."""
+        return _NODE_PRECISION[node_name]
 
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None, cfg_group=None,
+        precision: NodePrecision = NodePrecision(None), cfg_group=None,
     ) -> torch.nn.Module | None:
-        # ``autocast_dtype`` exists for interface parity only: weights load in the
-        # checkpoint's own dtypes. ``cfg_group`` reaches the dit only.
+        # ``precision`` exists for interface parity only: each builder allocates in the
+        # dtypes ``_NODE_PRECISION`` gives its node. ``cfg_group`` reaches the dit only.
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device, cfg_group=cfg_group)
@@ -669,6 +683,7 @@ class Wan22Model(Model):
             self._refresh_checkpoint_defaults()
             transformer = build_wan22_dit(
                 self.config, self.model_path_hf, device=device, cache_dir=self.cache_dir,
+                dtype=_NODE_PRECISION["dit"].param_dtype,
             )
             return Wan22DitSubmodule(transformer, self.config, cfg_group=cfg_group)
         logger.warning("Wan2.2 has no submodule for node %r; running it dummy.", node_name)

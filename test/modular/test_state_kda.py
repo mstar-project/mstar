@@ -12,6 +12,7 @@ from dataclasses import replace
 import pytest
 import torch
 
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep, LinearAttnVariant
 from mstar.engine.resources.linear_attn.kda import KDAManager, KDAParams
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStep
@@ -76,7 +77,7 @@ def _kda_value(op: KimiDelta | None = None, entry: Entry | None = None, span: in
 def _handle(array: Array, kda) -> tuple:
     specs = build_specs([_kv(), array], kernel_settings={"kda_state": {"max_slots": 4}})
     (config,) = (spec.config for spec in specs if spec.resource_key == "kda_state")
-    pool = RecurrentStatePool(CPU, config, kv_dtype=torch.float32)
+    pool = RecurrentStatePool(CPU, config, info=EngineResourceInfo(device=CPU, compute_dtype=torch.float32))
     return build_handle(array, {"kda_state": pool, "kda": kda}, _resolve([_kv(), array], StateSetup())), pool
 
 
@@ -102,12 +103,11 @@ def _open(h, segments, ctx=None, verify=False) -> SubmoduleStep:
 @pytest.mark.parametrize("op, entry, refusal", [
     (KimiDelta(lower_bound=-5), _entry(), "lower_bound must be a negative float, got -5"),
     (KimiDelta(lower_bound=0.0), _entry(), "lower_bound must be a negative float, got 0.0"),
-    (KimiDelta(lower_bound=-5.0, scale=0.0), _entry(), "scale must be None or a positive float, got 0.0"),
     (KimiDelta(lower_bound=-5.0), _entry(state=TensorType((HEADS, DIM, DIM + 1), dtype=torch.float32)),
      "KimiDelta needs entry fields conv (channels, kernel - 1) and state (h, d, d)"),
     (KimiDelta(lower_bound=-5.0), _entry(conv=TensorType((2 * P, KERNEL - 1), dtype=torch.float32)),
      "its channels must be 3 * 2 * 8, and they are 32"),
-], ids=["int-bound", "zero-bound", "zero-scale", "state", "channels"])
+], ids=["int-bound", "zero-bound", "state", "channels"])
 def test_kimi_delta_refuses_its_own_bad_fields(op, entry, refusal):
     with pytest.raises(ValueError, match=re.escape(refusal)):
         _kda_value(op, entry)
@@ -121,6 +121,15 @@ def test_kimi_delta_refuses_its_own_bad_fields(op, entry, refusal):
 def test_a_kda_value_holds_exactly_its_window_and_state(entry, refusal):
     with pytest.raises(ValueError, match=re.escape(f"Array 'kda_state': no layout yet: {refusal}")):
         build_specs([_kv(), _kda_value(entry=entry)])
+
+
+def test_a_kda_value_that_verifies_shards_its_heads():
+    """Its verify blocks split the heads across TP ranks, so a replicated conv or state would sit beside them sized
+    for every head. One that doesn't verify may declare them replicated, as the single-GPU kernel tests do."""
+    entry = _entry(state=TensorType((HEADS, DIM, DIM), dtype=torch.float32))
+    build_specs([_kv(), _kda_value(entry=entry)])
+    with pytest.raises(ValueError, match=re.escape("verify_span 4 beside ['state'] not sharded on axis 0")):
+        build_specs([_kv(), _kda_value(entry=entry, span=4)])
 
 
 def test_one_update_call_records_both_fields():

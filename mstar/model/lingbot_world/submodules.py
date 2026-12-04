@@ -24,10 +24,9 @@ encoder's and decoder's causal-conv caches are ``VAE_CACHES``, a sized Value:
 the engine admits a rollout by their bytes at its latent size and holds them
 from one chunk to the next.
 
-Numerics are the model's, not the engine's: ``LingBotWorldModel.get_autocast_dtype``
-is bf16, which sizes the K/V pool and the attention kernels, and no node runs
-under autocast. The DiT enters the reference's bf16 autocast itself, and the VAE
-encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
+Numerics are the model's, not the engine's: ``LingBotWorldModel.get_node_precision``
+runs no node under autocast, the DiT enters the reference's bf16 autocast itself,
+and the VAE encode runs fp32 as the reference does; the decode runs bf16 (cuDNN >= 9.16)
 unless ``reference_numerics``.
 """
 
@@ -73,7 +72,8 @@ def vae_cache_entry(config: LingBotWorldConfig) -> Entry:
             f"LingBotWorldConfig.chunk_size is {config.chunk_size}, and a chunk of one latent ends with diffusers' "
             f"'Rep' marker in the decoder's temporal upsamples, which {VAE_CACHES!r} has no field for; make it at "
             "least 2")
-    decode = torch.float32 if config.reference_numerics else torch.bfloat16
+    # as LingBotDitSubmodule picks its decode's dtype
+    decode = torch.float32 if config.reference_numerics else wan_vae_decode_dtype()
     return Entry({
         **wan_vae.stream_cache_fields("encoder", torch.float32, ENCODER),
         STEADY: TensorType(
@@ -208,8 +208,6 @@ class LingBotDitSubmodule(NodeSubmodule):
     """
 
     disable_torch_compile = True
-    # the DiT enters the reference's autocast contexts itself, and the VAE runs in the dtype it was cast to
-    disable_autocast = True
 
     def __init__(self, dit: LingBotCausalDiT, vae: nn.Module, config: LingBotWorldConfig,
                  encoder_vae: nn.Module | None = None, warmup_latent_sizes: list[tuple[int, int]] = ()):
@@ -224,13 +222,14 @@ class LingBotDitSubmodule(NodeSubmodule):
         if encoder_vae is not None and fast:
             wan_vae.encoder_to_channels_last(encoder_vae)
         if vae is not None and fast:
+            # as LingBotWorldModel.vae_decode_dtype, whose fp32_modules keep the choice, and `vae_cache_entry`, which
+            # declares the decoder's cache in it
             self._decode_dtype = wan_vae_decode_dtype()
-            if self._decode_dtype != torch.bfloat16:
-                raise RuntimeError(
-                    f"LingBot-World decodes in bf16, the dtype {VAE_CACHES!r} declares its decoder cache in, and "
-                    f"cuDNN {torch.backends.cudnn.version()} has no fast bf16 conv3d; serve it with cuDNN 9.16 or "
-                    "later, or with `reference_numerics`, which decodes in fp32")
-            vae.to(torch.bfloat16)
+            if self._decode_dtype == torch.bfloat16:
+                vae.to(torch.bfloat16)
+            else:
+                logger.info("LingBot-World: decoding fp32, cuDNN %s has no fast bf16 conv3d (9.16 does)",
+                            torch.backends.cudnn.version())
         self._decoder = wan_vae.FastDecoder(vae, channels_last=fast, compile=fast) if vae is not None else None
         if vae is not None:
             # the de-normalize's constants, fp32 on the decoder's device

@@ -66,6 +66,9 @@ class RollingKVReqConfig(ResourceReqConfig):
     tokens: int
     # the leading tokens of ``tokens`` never evicted
     sink: int = 0
+    # the tokens each step writes, one step of which ``tokens`` holds past the sink and the window; None where a step
+    # may write any span the window holds
+    step: int | None = None
 
     def validate(self, spec: "NodeResourceSpec | None" = None) -> None:
         if self.tokens < 1:
@@ -107,9 +110,9 @@ class RollingKVSpec(NodeResourceSpec):
         rows = ((model_kwargs or {}).get("kv_layout") or {}).get(self.resource_key)
         if not rows:
             return None
-        ((_, growth, _, (window, sink, _), *_),) = rows.values()
+        ((_, growth, _, (window, sink), *_),) = rows.values()
         ((_, per_iteration),) = growth
-        return RollingKVReqConfig(tokens=sink + window + per_iteration, sink=sink)
+        return RollingKVReqConfig(tokens=sink + window + per_iteration, sink=sink, step=per_iteration)
 
     def apply_yaml_overrides(self, pool_tokens: int | None = None):
         """The pool's size is the deployment's memory trade: what it reserves at

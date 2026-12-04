@@ -61,6 +61,12 @@ MAIN_ATTN = RaggedAttentionConfig(num_qo_heads=12, num_kv_heads=12, head_dim=128
 MAIN_CHUNK, MAIN_WINDOW, MAIN_TEXT = "chunk", "window", "text"
 
 
+@pytest.fixture(autouse=True)
+def _decode_in_bf16(monkeypatch):
+    """The caches as a cuDNN with fast bf16 conv3d (9.16 on) declares them, whatever cuDNN this process links."""
+    monkeypatch.setattr(submodules, "wan_vae_decode_dtype", lambda: torch.bfloat16)
+
+
 def _model(**kwargs) -> LingBotWorldModel:
     return LingBotWorldModel(skip_weight_loading=True, **kwargs)
 
@@ -199,7 +205,7 @@ def test_the_specs_are_main_s_resources_but_three():
     """`main` built a rolling store and one ragged resource for both pairs. The declaration builds the same store under
     the same key, of the same size, a ragged resource for the chunk's pair over it, and a second for the text pair, each
     with `main`'s attention geometry. `main` set each spec's dtype to bf16. Here the specs leave it unset, and the build
-    takes the model's, which is bf16. The fourth is the store of the VAE caches, which `main` kept in the request's
+    takes the dit node's, which is bf16. The fourth is the store of the VAE caches, which `main` kept in the request's
     state, outside any resource."""
     model = _model()
     kv, window, caches, text = serving_resources(model, {"resources": {}})
@@ -213,30 +219,7 @@ def test_the_specs_are_main_s_resources_but_three():
         assert spec.nodes == {"dit"}
         assert spec.config.dtype is None
         assert replace(spec.config, dtype=MAIN_ATTN.dtype) == MAIN_ATTN, f"{spec.resource_key}: main's geometry"
-    assert model.get_autocast_dtype() is torch.bfloat16
-
-
-def test_neither_node_runs_under_the_model_s_bf16(monkeypatch):
-    """The model's dtype sizes the pool and the kernels. The DiT enters the reference's autocast contexts itself and
-    the text encoder runs as it loads, so each node opts out and keeps `main`'s numerics."""
-    import transformers
-
-    from mstar.engine.node_dtype import resolve_node_dtype
-
-    monkeypatch.setattr(transformers.UMT5EncoderModel, "from_pretrained", lambda *args, **kwargs: torch.nn.Module())
-    model = LingBotWorldModel()
-    text_encoder = model.get_submodule("text_encoder")
-    for node in (text_encoder, LingBotDitSubmodule(None, None, model.config)):
-        assert resolve_node_dtype(node, model.get_autocast_dtype()) is None, type(node).__name__
-
-
-@pytest.mark.parametrize("dtype", ["float16", "float32", None])
-def test_a_config_can_t_change_the_pool_s_dtype(dtype):
-    """A YAML ``autocast_dtype`` sets the pool's dtype, and the DiT writes bf16 K/V into it."""
-    config = {"max_concurrent_requests": 1, "autocast_dtype": "bfloat16"}
-    _model().validate_config_yaml(config, "lingbot.yaml")
-    with pytest.raises(ValueError, match="takes no `autocast_dtype` but bfloat16"):
-        _model().validate_config_yaml({**config, "autocast_dtype": dtype}, "lingbot.yaml")
+    assert model.get_node_precision("dit").compute_dtype is torch.bfloat16
 
 
 def test_the_reference_numerics_read_with_no_op_and_declare_no_text():
@@ -259,7 +242,7 @@ def test_the_layout_keeps_the_sink_and_the_window(image_hw, frame):
     assert model.config.frame_tokens(lat_h, lat_w) == frame
     (layout,) = kv_layouts(model.declare_state(), model.state_layout(lat_h, lat_w), {})[DIT_KV].values()
     assert layout.growth == ((ROLLOUT_LOOP_NAME, 4 * frame),)
-    assert layout.retention == RetentionPolicy(context_budget=8 * frame, protected_prefix=6 * frame, exact=True)
+    assert layout.retention == RetentionPolicy(context_budget=8 * frame, protected_prefix=6 * frame)
 
 
 def test_a_window_with_no_frame_is_refused_when_the_model_sizes_its_pool():
@@ -284,7 +267,7 @@ def test_a_rollout_keeps_main_s_rolling_extent(image_hw, tokens):
     (kv, *_) = serving_resources(model, {"resources": {}})
     frame = cfg.frame_tokens(lat_h, lat_w)
     request = kv.request_config({"kv_layout": {DIT_KV: {"main": layout.row()}}})
-    assert request == RollingKVReqConfig(tokens=tokens, sink=6 * frame)
+    assert request == RollingKVReqConfig(tokens=tokens, sink=6 * frame, step=4 * frame)
     assert cfg.window_tokens(frame) == tokens
     if image_hw == (720, 1280):
         assert model.kernel_settings() == {DIT_KV: {"pool_tokens": tokens}}
@@ -304,7 +287,9 @@ def test_a_request_s_configs_pass_the_conductor_s_label_check():
     )
     configs = Conductor._get_resource_configs(conductor, ["image", "text"], ["video"], {"kv_layout": layout})
     refuse_undeclared_labels("LingBotWorldModel", conductor._kv_labels, layout, configs)
-    assert configs[DIT_KV] == RollingKVReqConfig(tokens=27144, sink=9048), "a 464x832 rollout's sink, window and chunk"
+    assert configs[DIT_KV] == RollingKVReqConfig(tokens=27144, sink=9048, step=6032), (
+        "a 464x832 rollout's sink, window and chunk"
+    )
 
 
 def test_the_largest_area_bounds_a_frame_at_any_aspect():
@@ -626,6 +611,16 @@ def test_a_rollout_reserves_662208_bytes_a_latent_pixel():
     (caches,) = (spec for spec in serving_resources(_model(), {"resources": {}}) if spec.resource_key == VAE_CACHES)
     assert caches.config.bytes_at({"lat_h": 58, "lat_w": 104}) == 662208 * 58 * 104
     assert caches.config.budget == 662208 * 90 * 160, "the default budget should hold one rollout at 720x1280"
+
+
+def test_a_decode_in_fp32_declares_and_budgets_the_decoder_s_cache_in_fp32(monkeypatch):
+    """Before cuDNN 9.16 the decode runs fp32, as on `main`, and the decoder's cache it writes is declared and
+    budgeted in fp32: 302,656 more bytes a latent pixel."""
+    monkeypatch.setattr(submodules, "wan_vae_decode_dtype", lambda: torch.float32)
+    fields = vae_cache_entry(_tiny()).tensors
+    assert {field.dtype for name, field in fields.items() if name.startswith(f"{DECODER}_")} == {torch.float32}
+    (caches,) = (spec for spec in serving_resources(_model(), {"resources": {}}) if spec.resource_key == VAE_CACHES)
+    assert caches.config.bytes_at({"lat_h": 58, "lat_w": 104}) == (662208 + 302656) * 58 * 104
 
 
 def test_a_chunk_of_one_latent_is_refused_at_declaration():

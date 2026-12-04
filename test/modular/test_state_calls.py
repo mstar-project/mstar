@@ -23,6 +23,7 @@ from torch._dynamo.utils import counters
 
 from mstar.engine import state
 from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
@@ -649,6 +650,20 @@ def test_the_kept_add_still_ends_a_layer():
     h.add(0, k=k, v=v)
     h.read(0, q)
     _refused(r"Array 'kv': an add on layer 0 after its kept add", lambda: h.add(0, keep=False, k=k, v=v))
+
+
+def test_a_kept_add_after_a_read_with_no_add_before_it_raises():
+    """A read before any add of its layer attends the step's slots before anything wrote them, which no later add
+    can repair; only a read that a scratch add came before may precede the kept add."""
+    h = _kv_handle()
+    _begin(h)
+    q, k, v = _tensors()
+    h.read(0, q)
+    _refused(r"Array 'kv': a kept add on layer 0 after a read that no add of the layer came before",
+             lambda: h.add(0, k=k, v=v))
+    h.add(1, keep=False, k=k, v=v)
+    h.read(1, q)
+    h.add(1, k=k, v=v)
 
 
 def test_a_kept_add_after_a_read_leaves_its_own_entries_on_the_pages():
@@ -1387,7 +1402,8 @@ def test_a_write_is_visible_to_the_next_steps_read():
 
 def _gdn_over_a_pool(array: Array) -> tuple[RecurrentStatePool, ArrayHandle]:
     specs = {spec.resource_key: spec for spec in build_specs([_array(), array])}
-    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, kv_dtype=torch.float32)
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32)
+    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, info=info)
     pool.ingest_request(1)
     return pool, build_handle(array, {"gdn": pool, "d": _StubLinear()}, _resolve([_array(), array], StateSetup()))
 

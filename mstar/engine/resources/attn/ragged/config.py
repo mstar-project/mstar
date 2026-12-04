@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec
+from mstar.engine.resources.spec import NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -29,6 +29,8 @@ class RaggedAttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
     FLASHINFER = "flashinfer"
+    # ROCm: AITER's varlen flash attention
+    AITER = "aiter"
     # FA3 (AITER on ROCm) varlen; YAML name matches AttnBackend.DENSE
     DENSE = "dense"
     # torch's cuDNN SDPA over equal-length segments, FlashInfer for any other
@@ -107,9 +109,8 @@ class RaggedAttentionConfig:
     compile_op: bool = False
 
     # Activation dtype of the q / k / v the node hands the kernel (and of its
-    # output). A cacheless attention doesn't need to adhere to the dtype of its
-    # KV cache, so it is free to declare a separate dtype here; when None, the
-    # engine's KV dtype (which is actually a misnamed autocast dtype) is used.
+    # output). There is no KV cache to inherit one from; when None, the nodes'
+    # resolved dtype is used.
     dtype: torch.dtype | None = None
 
     # Where each label's FlashInfer workspace starts, per slot; None takes
@@ -171,6 +172,7 @@ class _RaggedSpecBase(NodeResourceSpec):
         max_segments_per_request: int | None = None,
         max_segments_per_step: int | None = None,
         max_tokens_per_request: int | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the model's —
         an image that cannot build FA3 pins FA2 here.
@@ -196,6 +198,8 @@ class _RaggedSpecBase(NodeResourceSpec):
             self.config.max_segments_per_step = max_segments_per_step
         if max_tokens_per_request is not None:
             self.config.max_tokens_per_request = max_tokens_per_request
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 @dataclass
@@ -302,23 +306,6 @@ class RaggedCrossAttentionSpec(_RaggedSpecBase):
         from mstar.engine.resources.attn.ragged.base import RaggedCrossAttnManager
 
         return RaggedCrossAttnManager
-
-
-@dataclass
-class KeptWindowAttentionSpec(_RaggedSpecBase):
-    """Attention over the kept window of each row of the paged array ``kv_cache``: the entries its view reaches
-    (`kv.plan.kept_reach`), gathered from the pages and attended through a ragged cross plan of the step's queries."""
-
-    kv_cache: str
-
-    def depends_on(self) -> set[str]:
-        return {self.kv_cache}
-
-    @property
-    def resource_class(self) -> "type[Resource]":
-        from mstar.engine.resources.attn.kept_window import KeptWindowAttention
-
-        return KeptWindowAttention
 
 
 @dataclass

@@ -37,15 +37,14 @@ PORTED = (
     "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
     "mstar/model/components/fastconformer_stream.py", "mstar/model/hy4_flash",
-    "mstar/model/waypoint", "mstar/model/lingbot_world",
+    "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/ripple", "mstar/model/muse",
     "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
-    "mstar/model/cosmos3", "mstar/model/cosyvoice3", "mstar/model/minicpm_o", "mstar/model/muse",
-    "mstar/model/ripple",
+    "mstar/model/cosmos3", "mstar/model/cosyvoice3", "mstar/model/minicpm_o",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -77,6 +76,10 @@ ALLOWED = {
         "MiniMax-H3's video decoder's sequence shard, written by hand: a contract SeqShard brackets a label an array "
         "opens, and the decoder has no arrays"
     ),
+} | {
+    ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
+    "in; it holds no state"
+    for name in ("NodePrecision", "apply_precision", "materialize")
 }
 _LORA = (
     "per-request LoRA, outside the contract for good: adapters are weights the bridge builds from `lora_roots` and "

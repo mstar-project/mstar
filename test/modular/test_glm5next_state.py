@@ -18,9 +18,8 @@ import pytest
 import torch
 import yaml
 from request_walks import walk_runtime
-from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _published, _StubResource
+from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published, _StubResource
 
-from mstar.engine.node_dtype import resolve_model_dtype
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
@@ -43,7 +42,7 @@ from mstar.engine.resources.step import Segment, SubmoduleStep
 from mstar.engine.state import Span
 from mstar.engine.state.adapters import StateSetup, kv_layouts, node_handles, node_resources
 from mstar.engine.state.analysis import state_declaration_problems
-from mstar.model.base import LabelLayout, enabled_resources, parse_autocast_dtype, serving_resources
+from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
 from mstar.model.glm5_next.config import ATTN, COUNT, KDA, KDA_STATE, KV_CACHE, MTP_SEED, PROMPT_LEN, SAMPLER
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
@@ -75,7 +74,7 @@ def _hand_written(model: Glm5NextModel) -> list:
             num_layers=len(cfg.full_attn_layer_indices) + (1 if k else 0), num_kv_heads=1,
             head_dim=cfg.kv_lora_rank + kpe, max_seq_len=cfg.max_seq_len * (k + 1),
             num_qo_heads=cfg.num_attention_heads, layout=KVLayout.MLA, kv_lora_rank=cfg.kv_lora_rank,
-            qk_rope_head_dim=kpe,
+            qk_rope_head_dim=kpe, dtype=model.kda_conv_dtype,
         )),
         AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
             kv_cache=KV_CACHE, backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.qk_head_dim ** -0.5,
@@ -130,7 +129,7 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path):
     model = Glm5NextModel("x", **deployment["model_kwargs"])
     expected = _reference(model)
     apply_yaml_overrides(expected, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, expected)
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 

@@ -170,6 +170,13 @@ def test_a_latent_array_builds_the_mla_pool_and_attention_glm_writes():
     )), "the read should run FlashInfer's MLA attention at the declared scale"
 
 
+def test_a_latent_s_dtype_is_its_pool_s():
+    """A node that keeps its build dtypes gives the pool none, so the latent names it, as GLM-5.3's does."""
+    entry = LatentEntry(rank=RANK, rope_dim=ROPE, dtype=torch.bfloat16)
+    (kv,) = [spec for spec in build_specs([_latent(entry=entry)]) if spec.resource_key == "kv"]
+    assert kv.config.dtype is torch.bfloat16, "the pool should hold the latent in its declared dtype"
+
+
 def test_a_latent_add_writes_one_row_per_token():
     kv = _StubLatentKV()
     h = _handle(kv=kv)

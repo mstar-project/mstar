@@ -31,6 +31,7 @@ from typing import Any
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Attend, Block, Entry, Read, TensorType
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
@@ -152,8 +153,12 @@ class OmnilingualASRModel(Model):
             ),
         }
 
-    def get_autocast_dtype(self) -> torch.dtype:
-        return self.dtype
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        # the model runs in its own dtype end to end, as the reference does
+        # (only the conv stack's LayerNorms upcast to fp32), not under autocast
+        if node_name != ENCODER_NODE:
+            raise ValueError(f"Unknown Omnilingual ASR node: {node_name!r}")
+        return NodePrecision(self.dtype, autocast=False)
 
     # -- request preprocessing (API data worker) -----------------------------
 
@@ -218,9 +223,9 @@ class OmnilingualASRModel(Model):
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule:
-        del tp_group, autocast_dtype
+        del tp_group, precision
         if node_name != ENCODER_NODE:
             raise ValueError(f"Unknown Omnilingual ASR node: {node_name!r}")
         if node_name not in self._submodule_cache:
