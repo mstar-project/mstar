@@ -110,11 +110,13 @@ def aiter_paged_refusal(spec: AttentionSpec, kv_config: KVConfig, info: EngineRe
     """What of this attention AITER's paged manager can't serve and FlashInfer's can, or None: a
     sliding window (declared, or kept by the pool; AITER reads no windowed pool), a pool placed
     over ranks (``supports_context_parallel``), a node whose steps split over its SP ranks
-    (``supports_split_steps``, ``sp_split_ranks``), or an ``sm_scale``. ``AUTO`` on ROCm is
-    FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
+    (``supports_split_steps``, ``sp_split_ranks``), an ``sm_scale`` or attention sinks. ``AUTO`` on
+    ROCm is FlashInfer for these, so only a config naming ``aiter`` meets the engine's refusal."""
     paged = isinstance(kv_config, PagedKVConfig)
     if spec.config.sliding_window is not None or (paged and len(kv_config.groups) > 1):
         return "a sliding window"
+    if spec.config.sinks:
+        return "attention sinks"
     if paged and kv_config.context_parallel:
         return "a context-parallel pool"
     ranks = sp_split_ranks(spec, info)
@@ -320,12 +322,13 @@ class AttentionManager(AttentionResource):
 
     @staticmethod
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
-        """A backend that ignores ``sliding_window`` or ``sm_scale`` would attend
-        with the wrong mask or scale; refuse the spec instead."""
+        """A backend that ignores ``sliding_window``, ``sm_scale`` or ``sinks`` would attend
+        with the wrong mask, scale or softmax; refuse the spec instead."""
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA)
         for name, set_, readers in (
             ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER,)),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
+            ("sinks", spec.config.sinks, (AttnBackend.FLASHINFER,)),
         ):
             if set_ and backend not in readers:
                 raise ValueError(
@@ -426,6 +429,8 @@ class AttentionManager(AttentionResource):
                 # before it degrades to FlashInfer on some hosts, so a config loads on none
                 (f"backend {backend.value!r}", backend == AttnBackend.DENSE),
                 (f"flashinfer_backend {flashinfer_backend!r}", flashinfer_backend not in lse_known),
+                # the partials merge on their lse, which the sinks' scale would have to join
+                ("sinks", spec.config.sinks),
             ) if refused]
             if unsupported:
                 raise ValueError(
@@ -484,6 +489,12 @@ class AttentionManager(AttentionResource):
         if backend == AttnBackend.FLASHINFER:
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
+            if spec.config.sinks and sp_split_ranks(spec, info) > 1:
+                # an exchange slices or trades heads, which the sinks would have to follow
+                raise ValueError(
+                    f"attention {spec.resource_key!r} declares sinks, and its node's steps split over "
+                    f"{sp_split_ranks(spec, info)} SP ranks, which don't carry them yet"
+                )
             return FlashInferManager(
                 kv_cache=spec.config.kv_cache,
                 device=info.device,
@@ -495,6 +506,7 @@ class AttentionManager(AttentionResource):
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                sinks=spec.config.sinks,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),

@@ -69,6 +69,9 @@ class AttentionConfig:
     # The KV layers a ``sliding_window`` attention runs, which a window shorter than the pool's
     # ``max_seq_len`` needs; the pool's other layers keep every token.
     layers: tuple[int, ...] | None = None
+    # Each layer passes ``run(sinks=)``, one logit per query head that joins every query's softmax
+    # denominator as a key with no value (gpt-oss). FlashInfer only, off the fmha decode kernel.
+    sinks: bool = False
     # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
     dtype: torch.dtype | None = None
 

@@ -161,6 +161,8 @@ class RopeManager(PositionManager):
         self._max_seq_len = max_seq_len
         self._rope_cache_key: tuple | None = None
         self._rope_cache: torch.Tensor | None = None
+        if config.yarn is not None and device.type == "xpu":
+            raise NotImplementedError("YaRN RoPE is not implemented for XPU")
         if device.type == "xpu":
             if config.llama31_params:
                 raise NotImplementedError(
@@ -195,7 +197,7 @@ class RopeManager(PositionManager):
                 cache_dtype,
             )
         elif (device.type == "cuda" and current_platform.is_rocm() and config.rotates
-              and config.rope_table_dtype is None and config.longrope is None):
+              and config.rope_table_dtype is None and config.longrope is None and config.yarn is None):
             # The ROCm kernel reads cos/sin from an fp32 cache with every
             # frequency rule (scale, Llama 3.1) already applied; see
             # `position/rope.py`'s `_rocm_rope`. A rope_table_dtype table (below) or
@@ -224,21 +226,26 @@ class RopeManager(PositionManager):
                     compute_dtype=torch.float64,
                 )
         # CUDA and ROCm rotate from this table when set, instead of in-kernel
-        # angles or the fp32 cache.
+        # angles or the fp32 cache. YaRN always rotates from one.
         self._rope_table: torch.Tensor | None = None
-        if config.rope_table_dtype is not None and device.type != "xpu":
+        if (config.rope_table_dtype is not None or config.yarn is not None) and device.type != "xpu":
             if config.llama31_params:
                 raise NotImplementedError("rope_table_dtype does not support Llama 3.1 RoPE scaling")
             rotary_dim = config.rotary_dim or head_dim
             if rotary_dim is None:
                 raise ValueError("rope_table_dtype needs PositionConfig.rotary_dim or the KV cache's head_dim")
             check_table_rotary_dim(device, rotary_dim, config.interleave, "rope_table_dtype")
-            self._rope_table = self._build_rope_cache(
-                rotary_dim,
-                config.rope_scale,
-                config.rope_theta,
-                config.rope_table_dtype,
-            ).float()
+            if config.yarn is not None:
+                self._rope_table = self._build_yarn_cache(
+                    rotary_dim, config.rope_table_dtype or torch.float32,
+                ).float()
+            else:
+                self._rope_table = self._build_rope_cache(
+                    rotary_dim,
+                    config.rope_scale,
+                    config.rope_theta,
+                    config.rope_table_dtype,
+                ).float()
             self._rope_table_key = (rotary_dim, config.rope_scale, config.rope_theta)
 
         # rid -> label -> next pos of stream
@@ -267,7 +274,7 @@ class RopeManager(PositionManager):
         cfg = self._config
         plain = (
             cfg.rope_scale == 1.0 and not cfg.interleave and cfg.rope_dtype is None
-            and not cfg.llama31_params and cfg.rotary_dim in (None, head_dim)
+            and not cfg.llama31_params and cfg.yarn is None and cfg.rotary_dim in (None, head_dim)
         )
         return float(cfg.rope_theta) if plain else None
 
@@ -789,6 +796,36 @@ class RopeManager(PositionManager):
             inv_freq = (1 - smooth) * inv_freq / rope_scale + smooth * inv_freq
         freqs = torch.outer(positions, inv_freq)
         return torch.cat((freqs.cos(), freqs.sin()), dim=-1).to(dtype)
+
+    def _build_yarn_cache(self, rotary_dim: int, dtype: torch.dtype) -> torch.Tensor:
+        """``[max_seq_len, rotary_dim]`` for `YaRNConfig`, in float32 as transformers computes it, cast only after the
+        sinusoid and its amplitude. The ramp between the interpolated and the original frequencies is placed by the
+        checkpoint's training length, never the deployment's ``max_seq_len``."""
+        config = self._config.yarn
+        assert config is not None
+        theta = self._config.rope_theta
+        device = self._device
+        if rotary_dim <= 0 or rotary_dim % 2:
+            raise ValueError("YaRN rotary_dim must be positive and even")
+
+        def correction(rotations: float) -> float:
+            return rotary_dim * math.log(
+                config.original_max_position_embeddings / (rotations * 2 * math.pi)
+            ) / (2 * math.log(theta))
+
+        low, high = correction(config.beta_fast), correction(config.beta_slow)
+        if config.truncate:
+            low, high = math.floor(low), math.ceil(high)
+        low, high = max(low, 0), min(high, rotary_dim - 1)
+        if low == high:
+            high += 0.001
+        dims = torch.arange(rotary_dim // 2, dtype=torch.float32, device=device)
+        ramp = ((dims - low) / (high - low)).clamp(0, 1)
+        wavelengths = theta ** (torch.arange(0, rotary_dim, 2, dtype=torch.float32, device=device) / rotary_dim)
+        extrapolation = 1 - ramp
+        inv_freq = (1 / (config.factor * wavelengths)) * (1 - extrapolation) + (1 / wavelengths) * extrapolation
+        angles = torch.outer(torch.arange(self._max_seq_len, device=device, dtype=torch.float32), inv_freq)
+        return (torch.cat((angles.cos(), angles.sin()), dim=-1) * config.amplitude).to(dtype)
 
     def apply_qk(
         self,

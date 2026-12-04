@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 import random
+import time
 from types import SimpleNamespace
 
 import pytest
@@ -107,6 +108,28 @@ def test_an_audio_chunk_with_completion_tokens_zero_keeps_the_text_count():
     req = RequestInput(req_type=RequestType.T2T, prompt="hi")
     m = asyncio.run(SGLangOmni().send_request(_Session(lines + [b"data: [DONE]"]), req, "http://x", 0, _TextModel()))
     assert m.output_text_tokens == 7
+
+
+def test_a_reasoning_models_thinking_is_output():
+    """vLLM streams a reasoning model's thinking (gpt-oss's analysis channel) in ``reasoning``, apart from the
+    answer's ``content``: the first token is the thinking's first, and every chunk counts."""
+    m = RequestMetrics(request_id=0, type=RequestType.T2T)
+    m.start_time = time.monotonic()
+    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": "The"}}]}, m)
+    assert "text" in m.ttft
+    # both names with the same text count once; the chunk that hands over to the answer keeps both parts
+    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": " user", "reasoning_content": " user"}}]}, m)
+    _record_vllm_omni_chunk({"choices": [{"delta": {"reasoning": ".", "content": "Par"}}]}, m)
+    _record_vllm_omni_chunk({"choices": [{"delta": {"content": "is"}}]}, m)
+    assert m.response_chunks["text"] == 4
+    assert b"".join(m._text_chunks) == b"The user.Paris"
+
+    # SGLang streams it as reasoning_content
+    lines = [b"data: " + json.dumps({"choices": [{"delta": d}]}).encode()
+             for d in ({"reasoning_content": "Hmm"}, {"content": "Paris"})]
+    req = RequestInput(req_type=RequestType.T2T, prompt="hi")
+    m = asyncio.run(SGLangOmni().send_request(_Session(lines + [b"data: [DONE]"]), req, "http://x", 0, _TextModel()))
+    assert m.response_chunks["text"] == 2
 
 
 @pytest.mark.parametrize(

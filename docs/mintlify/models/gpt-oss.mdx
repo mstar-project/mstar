@@ -1,0 +1,104 @@
+---
+title: "gpt-oss"
+description: "Serve gpt-oss-20b or gpt-oss-120b on one GPU and read its harmony reply."
+---
+
+gpt-oss-20b and gpt-oss-120b are OpenAI's open-weight MoE text models. Their experts ship in MXFP4, so the 20b checkpoint is about 13 GB and the 120b about 61 GB. The chat uses OpenAI's harmony format: a reply carries the model's reasoning on the `analysis` channel, then its answer on the `final` channel.
+
+## Install and start {#serve}
+
+Each size runs on one GPU. On Hopper the experts stay MXFP4 under FlashInfer's MoE kernel. Install its prebuilt module, or the first start compiles it (most of an hour on 16 cores; set `MAX_JOBS` to the cores you can spare, since otherwise ninja runs as many compiles as the machine has cores plus two):
+
+```bash
+uv pip install "flashinfer-jit-cache==0.7.2" --index-url https://flashinfer.ai/whl/cu129
+```
+
+### `gpt_oss_20b` {#run-gpt-oss-20b}
+
+Text → text. The default `gpt_oss_20b.yaml` uses 1 GPU. Experimental. The [weights](https://huggingface.co/openai/gpt-oss-20b) use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve gpt_oss_20b
+```
+
+[Send the request](#reply).
+
+### `gpt_oss_120b` {#run-gpt-oss-120b}
+
+Text → text. The default `gpt_oss_120b.yaml` uses 1 GPU (a 141 GB Hopper). Experimental. The [weights](https://huggingface.co/openai/gpt-oss-120b) use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[bagel]"
+mstar serve gpt_oss_120b
+```
+
+[Send the request](#reply).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate text {#reply}
+
+Read the harmony text: the reasoning, then the answer after `<|channel|>final<|message|>`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+    reasoning_effort='low',
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string 'model_kwargs={"reasoning_effort": "low"}' \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/gpt_oss_20b.yaml` | 1 | none | The 20b on one Hopper GPU; elsewhere its experts are dequantized to bf16 (about 41 GB). |
+| `configs/gpt_oss_120b.yaml` | 1 | none | The 120b on one 141 GB Hopper GPU (H200). It doesn't fit an 80 GB H100 yet, even with a smaller KV pool. |
+
+Both serve 131072 tokens a request and keep 4096 KV pages. Tensor and expert parallelism of the MXFP4 experts aren't implemented, so neither size splits over GPUs yet.
+
+On FlashInfer's kernel the load times its MoE tactics at FlashInfer's token buckets up to the node's 2048-token step budget, about 1 minute of the 20b's start and 3 of the 120b's. A deployment that raises `max_batch_tokens` or turns chunking off runs its larger steps on the 2048-token tactic.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+| Knob | Default | Effect |
+|---|---|---|
+| `reasoning_effort` | `medium` (the template's) | `low`, `medium` or `high`: how long the model reasons before it answers. |
+| `temperature`, `top_p` | 1.0 and 1.0 | OpenAI's recommendation; the checkpoint's `generation_config.json` sets neither. |
+| `max_tokens` (OpenAI), `max_output_tokens` (`/generate`) | 2048 | The reasoning counts toward it. |
+| `model_kwargs.experts_backend` (serving config) | unset | `flashinfer_sm90` (Hopper) or `bf16`; unset picks FlashInfer's kernel on Hopper and bf16 elsewhere. |
+| `resources.kv_cache.max_seq_len`, `resources.kv_cache.max_num_pages` | 131072 and 4096 in the shipped configs | Deployment keys. Raise them together to serve longer requests. |
+
+## Limits {#limits}
+
+- The reply is harmony text. Nothing parses it into `reasoning_content` or `tool_calls` yet, so a chat that asks for tools is refused, and so is a sent-back turn that makes a tool call (`<|call|>`).
+- `enable_thinking` is ignored: the harmony template always reasons, at the requested effort.
+- Not supported: tensor or expert parallelism, prefix caching (a pool that keeps a sliding window does not prefix cache), and DP replicas.
+- Not yet run on AMD GPUs, or on any GPU but an H200. Off Hopper the experts are dequantized to bf16: about 41 GB of weights for the 20b and about 234 GB for the 120b, before the KV pool.

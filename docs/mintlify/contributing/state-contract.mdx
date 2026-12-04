@@ -76,7 +76,7 @@ For Whisper’s 128-token pages, a 448-token decoder needs four pages per reques
 
 ### Pick an attention read {#attention}
 
-Use `Read(mask=Causal(), op=Attend(...))` for ordinary self-attention. `Attend` takes the query head count, a multiple of the entry’s heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context. Whisper adds that context once with `eager_add=True` and reuses the resident pages on later steps. A finite paged array with a `Window(N)` read retains the recent window for those layers. The engine can pick different implementations for the same read on different accelerators.
+Use `Read(mask=Causal(), op=Attend(...))` for ordinary self-attention. `Attend` takes the query head count, a multiple of the entry’s heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. `Attend(sinks=True)` adds gpt-oss’s learned sinks: each read passes one logit per query head on this rank, which joins each query’s softmax denominator as a key with no value. Only a paged self-attention read on FlashInfer takes sinks. The fmha decode kernel stays off for them, and a context-parallel pool or an SP-split step refuses them. A read with `queries=` attends to a separate context. Whisper adds that context once with `eager_add=True` and reuses the resident pages on later steps. A finite paged array with a `Window(N)` read retains the recent window for those layers. The engine can pick different implementations for the same read on different accelerators.
 
 AMD ROCm support is in progress. The AMD rows describe backend selection on that development path.
 
@@ -102,7 +102,7 @@ An unbounded stream with one `Window(size)` read and `max_len=None` can keep its
 
 ### Positions {#positions}
 
-`Positions()` supplies a counter for learned embeddings. Add `Rope(...)` only when the resource rotates the layer’s queries and keys. On AMD this avoids building tables for a node that never uses them. Set partial rotary dimensions, interleaving, and scaling to match the checkpoint. With `LongRoPE`, choose the short or long table using the length its reference implementation uses. That choice must also be reflected in the prefix identity.
+`Positions()` supplies a counter for learned embeddings. Add `Rope(...)` only when the resource rotates the layer’s queries and keys. On AMD this avoids building tables for a node that never uses them. Set partial rotary dimensions, interleaving, and scaling to match the checkpoint. With `LongRoPE`, choose the short or long table using the length its reference implementation uses. That choice must also be reflected in the prefix identity. `Rope(yarn=YaRN(...))` blends the frequencies by YaRN’s ramp and scales cos and sin by its `attention_factor`, from a table built once in float32 as transformers builds it, as gpt-oss needs.
 
 ### Samplers {#sampler}
 

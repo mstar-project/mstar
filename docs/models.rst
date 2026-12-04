@@ -79,6 +79,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``ricursiveAI/Ripple-65B-Preview``
      - Ricursive's 65B dense text LLM: sliding-window and NoPE global attention layers
        4:1, with a value residual from the token embeddings. BF16, TP2 or TP4.
+   * - ``gpt_oss_20b`` / ``gpt_oss_120b`` *(Experimental)*
+     - ``openai/gpt-oss-20b``, ``openai/gpt-oss-120b``
+     - OpenAI's MoE text LLMs (21B / 3.6B active, 117B / 5.1B): 32 or 128 MXFP4 experts
+       top-4, alternating sliding-window (128) and full attention with learned sinks, YaRN,
+       harmony chat. One GPU each.
    * - ``nemotron_duplex`` *(Beta)*
      - ``nvidia/NVIDIA-NemotronLabs-VoiceChat-11B``
      - Full-duplex speech-to-speech (NemotronLabs VoiceChat-11B): Fast-Conformer
@@ -600,6 +605,52 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
   so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
   ``max_tokens`` past the room the prompt leaves is refused too.
+
+gpt-oss (``gpt_oss_20b``, ``gpt_oss_120b``)
+-------------------------------------------
+
+.. code-block:: bash
+
+    mstar serve gpt_oss_20b --gpus 0
+    mstar serve gpt_oss_120b --gpus 0
+
+- Each size runs on one GPU from its MXFP4 checkpoint (13 GB and 61 GB). On Hopper the experts
+  stay MXFP4 under FlashInfer's CUTLASS MoE (MXFP4 weights, bf16 activations). FlashInfer ships
+  that module prebuilt in ``flashinfer-jit-cache`` (for FlashInfer 0.7.2 a CUDA 12.9 build,
+  which served with a CUDA 12.8 torch: ``pip install flashinfer-jit-cache==0.7.2 --index-url
+  https://flashinfer.ai/whl/cu129``). Without it the module is compiled on a node's first start,
+  about 250 CUDA units that take most of an hour on 16 cores, then cached under
+  ``~/.cache/flashinfer``. Set ``MAX_JOBS`` to the cores the server may use: without it
+  FlashInfer's build runs ninja at the machine's core count plus two, all at once on a large
+  shared host. Elsewhere they are dequantized to bf16 at load and run on the Triton
+  fused MoE: about 41 GB of weights for the 20b and about 234 GB for the 120b, before the KV
+  pool. Neither has been run that way on a GPU other than an H200, and tensor and expert
+  parallelism of the MXFP4 experts aren't implemented. The serving config's
+  ``model_kwargs.experts_backend`` (``flashinfer_sm90`` or ``bf16``) overrides the choice.
+  On FlashInfer's, the load times its MoE tactics for the experts' shape at FlashInfer's token
+  buckets up to the node's 2048-token step budget: about 1 minute of the 20b's start and 3 of
+  the 120b's. A deployment that raises ``max_batch_tokens`` or turns chunking off runs its
+  larger steps on the 2048 tactic.
+  ``configs/gpt_oss_120b.yaml`` needs a 141 GB GPU (H200). With the shipped config on an
+  emulated 80 GB GPU it ran out of memory sizing its graph captures, at 1024 and at 512 KV
+  pages alike, so the 120b doesn't serve on 80 GB GPUs yet.
+- The chat is OpenAI's harmony format, rendered by the checkpoint's template.
+  ``reasoning_effort`` (``low``, ``medium``, ``high``; the template's default is ``medium``)
+  is a request field on ``/generate`` and the chat route. The reply is the harmony text as the
+  model writes it: the ``analysis`` channel's reasoning, then the ``final`` channel's answer,
+  with their markers. It ends at ``<|return|>`` or ``<|call|>``. A client may send that text back
+  as an assistant turn: the prompt keeps its final message, as the template renders a past turn.
+  Nothing parses it into ``reasoning_content`` or ``tool_calls`` yet, so a chat that asks for
+  tools is refused, and so is a sent-back turn that makes a tool call (``<|call|>``), with a 400.
+- Sampling defaults are 1.0 for ``temperature`` and ``top_p``, OpenAI's recommendation; the
+  checkpoint's ``generation_config.json`` sets neither.
+- The shipped configs serve 131072 tokens a request and keep 4096 KV pages. The sliding layers
+  keep about the last 128 tokens of each request, so the pool doesn't prefix cache yet.
+- Attention sinks run on FlashInfer: the paged kernel returns its log-sum-exp and one kernel
+  scales each head's output by the sink. AITER, the dense backends, context-parallel pools and
+  SP-split steps refuse them.
+- The GPU parity harness is ``benchmark/gpt_oss/parity.py`` (transformers with the experts
+  dequantized to bf16, eager attention, greedy).
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------

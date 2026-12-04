@@ -95,6 +95,9 @@ def fused_experts(
     skip_invalid: bool = False,
     alignment: MoeAlignment | None = None,
     lora: "ExpertsLora | None" = None,
+    swiglu_limit: float | None = None,
+    w1_bias: torch.Tensor | None = None,
+    w2_bias: torch.Tensor | None = None,
 ) -> torch.Tensor:
     """Grouped-GEMM Triton MoE dispatch.
 
@@ -117,7 +120,8 @@ def fused_experts(
     topk_ids : torch.Tensor
         ``(tokens, top_k)`` int32 or int64, read as they are; any other integer type is cast to int32.
     activation : str
-        ``"silu"`` (default) or ``"gelu"``.  Qwen3-Omni always uses silu.
+        ``"silu"`` (default), ``"gelu"``, or ``"swigluoai"`` (gpt-oss:
+        ``(up + 1) * gate * sigmoid(1.702 * gate)``).  Qwen3-Omni always uses silu.
     reduce_results : bool
         If True (default), sum-reduce over the top-k dimension and return
         ``(tokens, hidden)``. If False, skip the sum-reduce and return
@@ -134,6 +138,11 @@ def fused_experts(
         Per-request LoRA deltas on the experts, added to the gate+up GEMM's
         output before the activation and to the down GEMM's (weighted)
         output before the top-k sum. None when the layer has none bound.
+    swiglu_limit : float, optional
+        Clamp gate from above and up to ``+-limit`` before the activation.
+    w1_bias, w2_bias : torch.Tensor, optional
+        Per-expert biases ``(E, 2 * inter)`` and ``(E, hidden)``, added to
+        each GEMM's output (the down one's before its routing weight).
 
     Returns
     -------
@@ -158,7 +167,9 @@ def fused_experts(
     top_k = topk_ids.shape[1]
     topk_ids = _align_ids(topk_ids)
     topk_weights = topk_weights.contiguous()
-    if alignment is None and lora is None and runs_per_pair(hidden_states, w1, top_k, activation, skip_invalid):
+    plain = swiglu_limit is None and w1_bias is None and w2_bias is None
+    if (alignment is None and lora is None and plain
+            and runs_per_pair(hidden_states, w1, top_k, activation, skip_invalid)):
         from mstar.utils.fused_moe import decode
 
         # At a few tokens each expert's GEMM tile is mostly padding rows: per-pair GEMVs
@@ -215,12 +226,13 @@ def fused_experts(
         top_k=top_k,
         config=config,
         compute_type=compute_type,
+        bias=w1_bias,
     )
     if lora is not None:
         lora.gate_up_(hidden_states, cache1)
 
     # 4. SwiGLU: cache2[slot] = silu(gate) * up
-    act_and_mul_triton(cache1, cache2, activation=activation)
+    act_and_mul_triton(cache1, cache2, activation=activation, swiglu_limit=swiglu_limit)
 
     # 5. Down GEMM (weighted): cache3[slot] = topk_weight[slot] * (cache2[slot] @ w2[expert].T)
     # top_k=1 for this GEMM so the kernel's offs_token // top_k is identity
@@ -238,6 +250,7 @@ def fused_experts(
         top_k=1,
         config=down_config,
         compute_type=compute_type,
+        bias=w2_bias,
     )
     if lora is not None:
         lora.down_(cache2, cache3.view(m_topk, hidden), topk_weights)

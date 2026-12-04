@@ -57,6 +57,7 @@
             "pages": [
               "models/qwen",
               "models/glm",
+              "models/gpt-oss",
               "models/command-a-plus",
               "models/muse-glimmer",
               "models/ripple",

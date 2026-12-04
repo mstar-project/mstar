@@ -84,6 +84,9 @@ DEFAULT_CONFIGS: dict[str, str] = {
     "z_image_turbo": "z_image_turbo.yaml",
     "glm52": "glm52_tp8.yaml",
     "glm5_next": "glm5_next_tp8.yaml",
+    # MXFP4 experts: each fits one GPU (13 GB and 61 GB of weights)
+    "gpt_oss_20b": "gpt_oss_20b.yaml",
+    "gpt_oss_120b": "gpt_oss_120b.yaml",
 }
 
 # qwen 3.5 series (dense)

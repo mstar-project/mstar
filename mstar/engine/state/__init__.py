@@ -57,6 +57,7 @@ from mstar.engine.state.contract import (
     TensorType,
     Value,
     Window,
+    YaRN,
 )
 from mstar.engine.state.state_op import state_op
 
@@ -97,6 +98,7 @@ __all__ = [
     "TensorType",
     "Value",
     "Window",
+    "YaRN",
     "add_read",
     "at_last_token",
     "causal_conv",

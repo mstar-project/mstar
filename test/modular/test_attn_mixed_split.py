@@ -123,6 +123,69 @@ def test_mixed_split_attends_as_the_packed_prefill_does(window_left, layout, ten
     assert torch.equal(mixed.run(q, cache)[:real], out[:real])
 
 
+def _attend_with_sinks(q, cache, plan, rows, window_left, sinks):
+    """Each real token's softmax over the keys it sees plus a sink column per head, in fp32 (gpt-oss's)."""
+    outs, qo = [], plan["qo_indptr"].tolist()
+    kvp, idx = plan["paged_kv_indptr"].tolist(), plan["paged_kv_indices"].tolist()
+    group = QO_HEADS // KV_HEADS
+    for b, (new, cached) in enumerate(rows):
+        n = new + cached
+        k, v = (cache[idx[kvp[b]:kvp[b + 1]], i].flatten(0, 1)[:n].float().repeat_interleave(group, 1)
+                for i in (0, 1))
+        scores = torch.einsum("thd,lhd->htl", q[qo[b]:qo[b + 1]].float(), k) * DIM ** -0.5
+        pos, keys = torch.arange(cached, n, device=q.device)[:, None], torch.arange(n, device=q.device)[None]
+        seen = (keys <= pos) & ((keys >= pos - window_left) if window_left >= 0 else True)
+        scores = scores.masked_fill(~seen, -torch.inf)
+        sink = sinks.view(QO_HEADS, 1, 1).expand(QO_HEADS, new, 1)
+        probs = torch.softmax(torch.cat((scores, sink), -1), -1)[..., :-1]
+        outs.append(torch.einsum("htl,lhd->thd", probs, v))
+    return torch.cat(outs)
+
+
+@requires_gpu
+@pytest.mark.parametrize("layout", list(LAYOUTS))
+@pytest.mark.parametrize("window_left", [-1, 7])
+def test_mixed_split_lse_scales_learned_sinks(window_left, layout):
+    """The mixed wrapper's natural-log lse, decode rows' and prompt rows' alike, scales its output to the softmax
+    with a sink column (`apply_sinks_`), and equals the packed prefill wrapper's at every real token."""
+    from mstar.engine.resources.attn.sinks import apply_sinks_
+
+    device = torch.device("cuda")
+    rows = LAYOUTS[layout]
+    plan, num_pages = _layout(rows)
+    torch.manual_seed(0)
+    cache = torch.randn(num_pages, 2, PAGE, KV_HEADS, DIM, device=device, dtype=torch.bfloat16)
+    q = torch.randn(BUCKET_TOKENS, QO_HEADS, DIM, device=device, dtype=torch.bfloat16)
+    sinks = torch.randn(QO_HEADS, device=device) * 2
+    real = int(plan["qo_indptr"][len(rows)])
+
+    n, kvp = len(rows), plan["paged_kv_indptr"]
+    ref = FlashInferPrefillWrapper(
+        workspace_buffer=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"), **_kw(device),
+    )
+    ref.plan(
+        causal=True, dtype=torch.bfloat16, window_left=window_left,
+        qo_indptr=plan["qo_indptr"][: n + 1].clone(), paged_kv_indptr=kvp[: n + 1].clone(),
+        paged_kv_indices=plan["paged_kv_indices"][: int(kvp[n])].clone(),
+        paged_kv_last_page_len=plan["paged_kv_last_page_len"][:n].clone(),
+    )
+    _, ref_lse = ref.run(q[:real], cache, return_lse=True)
+    mixed = FlashInferMixedWrapper(
+        decode_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
+        prefill_workspace=Workspace(torch.empty(WS, dtype=torch.uint8, device=device), "test"),
+        batch_size=BUCKET_BS, max_total_tokens=BUCKET_TOKENS, max_prefill_rows=MAX_PROMPTS, **_kw(device),
+    )
+    mixed.plan(causal=True, dtype=torch.bfloat16, window_left=window_left, **plan)
+    out, lse = mixed.run(q, cache, return_lse=True)
+    assert lse.dtype == torch.float32
+    torch.testing.assert_close(lse[:real], ref_lse[:real], rtol=0, atol=1e-2)
+
+    want = _attend_with_sinks(q, cache, plan, rows, window_left, sinks)
+    got = apply_sinks_(out[:real].clone(), lse[:real], sinks).float()
+    err = (got - want).abs().max().item()
+    assert err <= 2e-2, f"max err {err}"
+
+
 @pytest.mark.skipif(
     not torch.cuda.is_available(), reason="plan() records a CUDA event before the row check",
 )

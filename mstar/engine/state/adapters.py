@@ -44,7 +44,7 @@ from mstar.engine.resources.linear_attn.config import (
     LinearAttnVariant,
     bf16_gdn_state_fits,
 )
-from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
+from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep, YaRNConfig
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
     Mamba2Geometry,
@@ -271,6 +271,7 @@ def _position_spec(array: Array) -> PositionSpec:
             rope_theta=rope.theta, rope_dtype=rope.dtype, rope_table_dtype=rope.table_dtype,
             low_freq_factor=rope.low_freq_factor, high_freq_factor=rope.high_freq_factor,
             old_context_len=rope.old_context_len, longrope=rope.longrope,
+            yarn=None if rope.yarn is None else YaRNConfig(**asdict(rope.yarn)),
         )
     return PositionSpec(resource_key=position_key(array), nodes=array.nodes, config=config)
 
@@ -663,6 +664,13 @@ class OpBinding:
         raise _no_layout(handle.array, f"{key!r} binds through {type(self).__name__}, which no paged array holds")
 
 
+def _refuse_sinks(array: Array, key: str, read: Read, kernel: str) -> None:
+    """Raise if ``read``'s `Attend` declares sinks, which only the paged self-attention runs."""
+    if getattr(read.op, "sinks", False):
+        raise _no_layout(array, f"reads[{key!r}].op declares sinks, which {kernel} doesn't run; only a paged "
+                                "self-attention read does")
+
+
 class PagedAttend(OpBinding):
     """`Attend` on a paged array: an `AttentionSpec` over the array's pool."""
 
@@ -686,6 +694,7 @@ class PagedAttend(OpBinding):
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
                 sm_scale=read.op.scale,
+                sinks=read.op.sinks,
             ),
         )]
 
@@ -712,6 +721,7 @@ class PagedCrossAttend(PagedAttend):
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Bidirectional):
             raise _no_layout(array, f"reads[{key!r}].mask must be Bidirectional, the mask CrossAttentionConfig has")
+        _refuse_sinks(array, key, read, "cross-attention")
         if read.op.scale is not None:
             raise _no_layout(array, f"reads[{key!r}].op.scale must be None, since CrossAttentionConfig has no scale")
         super().check(array, key, read)
@@ -790,6 +800,7 @@ class BoundedAttend(OpBinding):
 
     def check(self, array: Array, key: str, read: Read) -> None:
         heads, head_dim, _ = _kv_entry(array, "BoundedKVConfig")
+        _refuse_sinks(array, key, read, "the bounded KV's attention")
         if read.packed:
             raise _no_layout(array, f"reads[{key!r}] takes packed queries, and the bounded kernels take rows padded to "
                                     "the step's longest span; declare packed=False")
@@ -842,6 +853,7 @@ class WithinStepAttend(OpBinding, ABC):
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Block):
             raise _no_layout(array, f"reads[{key!r}].mask must be Block, the only mask a read within a step takes")
+        _refuse_sinks(array, key, read, "attention within a step")
         if read.walks is not None:
             raise _no_layout(array, f"reads[{key!r}].walks must be None, since a read within a step has no walk")
 
@@ -1131,24 +1143,33 @@ class PagedArrayHandle(ArrayHandle):
             raise self._no_layout("a read with no op")
         if "distance_bias" in mask_args:
             raise self._no_layout("distance_bias on a paged read")
+        # `Attend(sinks=True)`'s argument; the attention refuses it where its op declares none, and its absence
+        # where it does
+        sinks = mask_args.pop("sinks", None)
         if mask_args:
             raise self._no_layout(f"mask arguments {sorted(mask_args)}, which no mask defines")
         layer = self._layer_id(layer)
         self._record_read(layer)
-        return self._run(layer, q)
+        return self._run(layer, q, sinks)
 
     def _check_add_read(self, call: str) -> None:
         """Nothing: a paged add and read run outside the graph already."""
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, sinks: torch.Tensor | None = None) -> torch.Tensor:
         attn = self._attn[layer]
         if _exchanges(attn, self.label):
-            # the add's write and the attention as one call, on the tokens and heads this rank stores
+            # the add's write and the attention as one call, on the tokens and heads this rank stores; no sinks,
+            # which the attention's build refuses where it would exchange
             return attn.exchange(partial(self._attend, layer), q, *self._take_hold(layer), label=self.label)
         # a read with no add before it attends the pages alone, which a kernel that takes no writes can't
         k, v = self._take_hold(layer) if self._held is not None or not attn.requires_kv_write else (None, None)
+        if sinks is None:
+            return attn.run(
+                q, label=self.label, kv_cache_layer=self._views[layer], k=k, v=v, layer_idx=self._pool_layer[layer],
+            )
         return attn.run(
             q, label=self.label, kv_cache_layer=self._views[layer], k=k, v=v, layer_idx=self._pool_layer[layer],
+            sinks=sinks,
         )
 
     def _attend(
@@ -1248,10 +1269,10 @@ class PagedByWalkHandle(PagedArrayHandle):
             self._walk = step.ctx.graph_walk
             self._covered = self.walk_reads.covers[self.walk_reads.key(self._walk)]
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, sinks: torch.Tensor | None = None) -> torch.Tensor:
         if layer not in self._covered:
             raise self._refusal(f"a read on layer {layer}, which no read covers on walk {self._walk!r}")
-        return super()._run(layer, q)
+        return super()._run(layer, q, sinks)
 
     def _last_token_read(self) -> Any:
         # a walk plans only the resources of its own reads
@@ -1307,7 +1328,10 @@ class PagedCrossHandle(PagedArrayHandle):
         """Never: a cross read attends the pages alone, and its resource has no ``reads_step_kv``."""
         return False
 
-    def _run(self, layer: int, q: torch.Tensor) -> torch.Tensor:
+    def _run(self, layer: int, q: torch.Tensor, sinks: torch.Tensor | None = None) -> torch.Tensor:
+        if sinks is not None:
+            # a cross read's `Attend` declares no sinks (`PagedCrossAttend.check`)
+            raise self._no_layout("sinks on a cross-attention read")
         return self._cross[layer].run(q, label=self._query_label, kv_cache_layer=self._views[layer])
 
     def at_last_token(self, x: torch.Tensor, *, label: str | None = None) -> torch.Tensor:

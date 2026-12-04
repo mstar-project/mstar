@@ -36,7 +36,7 @@ PORTED = (
     "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
     "mstar/model/components/fastconformer_stream.py",
-    "mstar/model/ripple", "mstar/model/muse",
+    "mstar/model/ripple", "mstar/model/muse", "mstar/model/gpt_oss",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
