@@ -261,7 +261,7 @@ def test_a_rollout_keeps_main_s_rolling_extent(image_hw, tokens):
     (kv, *_) = serving_resources(model, {"resources": {}})
     frame = cfg.frame_tokens(lat_h, lat_w)
     request = kv.request_config({"kv_layout": {DIT_KV: {"main": layout.row()}}})
-    assert request == RollingKVReqConfig(tokens=tokens, sink=6 * frame)
+    assert request == RollingKVReqConfig(tokens=tokens, sink=6 * frame, step=4 * frame)
     assert cfg.window_tokens(frame) == tokens
     if image_hw == (720, 1280):
         assert model.kernel_settings() == {DIT_KV: {"pool_tokens": tokens}}
@@ -281,7 +281,9 @@ def test_a_request_s_configs_pass_the_conductor_s_label_check():
     )
     configs = Conductor._get_resource_configs(conductor, ["image", "text"], ["video"], {"kv_layout": layout})
     refuse_undeclared_labels("LingBotWorldModel", conductor._kv_labels, layout, configs)
-    assert configs[DIT_KV] == RollingKVReqConfig(tokens=27144, sink=9048), "a 464x832 rollout's sink, window and chunk"
+    assert configs[DIT_KV] == RollingKVReqConfig(tokens=27144, sink=9048, step=6032), (
+        "a 464x832 rollout's sink, window and chunk"
+    )
 
 
 def test_the_largest_area_bounds_a_frame_at_any_aspect():

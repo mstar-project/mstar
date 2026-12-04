@@ -1659,6 +1659,13 @@ class RollingHandle(ArrayHandle):
         if len(segments) > 1:
             raise self._no_layout(f"a step of {len(segments)} rows, and the read's kernel takes one range of the "
                                   "store, which holds each row's apart")
+        for segment in segments:
+            # the store keeps the window beside one step of the layout's growth, so a step of another size would read
+            # more or fewer entries than the window
+            wants = self._kv.declared(segment.request_id)
+            if wants is not None and wants.step is not None and segment.span != wants.step:
+                raise self._refusal(f"row {segment.request_id} adds {segment.span} entries, and its layout grows "
+                                    f"{wants.step} a step, the one step the store holds beside the window")
         super()._check_storage(declared, segments, ctx)
 
     @torch.compiler.disable

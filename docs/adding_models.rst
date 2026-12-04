@@ -782,7 +782,8 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   caches`_), which hands the read each row's sink, window and step as one range, so it is
   its array's only read, on an array of one label with no positions, with no ``walks`` and no
   ``queries``; loading refuses it anywhere else. It takes packed queries, a step that reads it
-  is never captured, and a step lists one row and keeps its adds.
+  is never captured, and a step lists one row, adds one iteration of its loop's growth (the
+  step the store holds beside the window) and keeps its adds.
   ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
   ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
   all frame windows is held in a ring of frames per session, which a compiled region adds to

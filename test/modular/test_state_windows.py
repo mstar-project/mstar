@@ -33,7 +33,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.ring import RingKVManager
 from mstar.engine.resources.kv.rolling import RollingKVReqConfig, RollingKVStep, RollingPosition
-from mstar.engine.resources.kv.rolling.manager import RollingKVManager
+from mstar.engine.resources.kv.rolling.manager import RollingKVManager, row_layout
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
@@ -558,8 +558,8 @@ def _rolling(op=Attend(q_heads=HEADS), rids=("a",)):
     return handle, store, kernel
 
 
-def _rolling_step(handle, rids=("a",), **declared) -> SubmoduleStep:
-    step = state_steps(SubmoduleStep(segments=[Segment(rid, "main", CHUNK) for rid in rids],
+def _rolling_step(handle, rids=("a",), span=CHUNK, **declared) -> SubmoduleStep:
+    step = state_steps(SubmoduleStep(segments=[Segment(rid, "main", span) for rid in rids],
                                      state={"dit_kv": ArrayStep(**declared)}), {"dit_kv": handle}, graph_walk="rollout")
     step.set_ctx(StepContext(request_ids=list(rids), graph_walk="rollout", slot=0, capture=False))
     return step
@@ -732,6 +732,19 @@ def test_a_rolling_step_keeps_one_row_s_adds(declared, rids, message):
     handle, _, _ = _rolling(rids=rids)
     with pytest.raises(ValueError, match=f"Array 'dit_kv': no layout yet: {message}"):
         _rolling_step(handle, rids, **declared).begin_calls()
+
+
+@pytest.mark.parametrize("span", [CHUNK // 2, CHUNK + 6])
+def test_a_rolling_step_adds_one_step_of_its_layout_s_growth(span):
+    """The region holds the sink, the window and one step of the growth, and the read reaches all of it past the
+    step's own. A 6-entry step once the window is full would reach 30 entries behind the sink, where the window is
+    24, and an 18-entry one 18."""
+    reach = row_layout(RollingPosition(SINK + WINDOW + CHUNK, SINK, WINDOW + CHUNK), CHUNK // 2)[0].kept
+    assert reach - SINK - CHUNK // 2 == WINDOW + CHUNK // 2, "the store's own reach, which the refusal guards"
+    handle, _, _ = _rolling()
+    with pytest.raises(ValueError, match=f"Array 'dit_kv': row a adds {span} entries, and its layout grows {CHUNK} a "
+                                         "step, the one step the store holds beside the window"):
+        _rolling_step(handle, span=span).begin_calls()
 
 
 def test_a_rolling_step_that_adds_nothing_is_refused():
