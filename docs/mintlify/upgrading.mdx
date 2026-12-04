@@ -54,7 +54,7 @@ If you installed the alias package `mstar-serve` or `mstar-project` from PyPI, u
 | `COSMOS3_VAE_DECODE_FP32`, `WAN22_VAE_DECODE_FP32` | Remove them. The VAE selects its decoding dtype. |
 | INFO-level per-request logs | Enable `MSTAR_LOG_REQUESTS=1` or DEBUG for `mstar.requests` if a dashboard consumes these lines. |
 
-List the ranks of each lockstep group in ascending order. Drop a non-null `autocast_dtype` for models that run without autocast.
+List the ranks of each lockstep group in ascending order. 0.3.0 refuses a non-null top-level `autocast_dtype` for a model that runs without autocast. On main the key fails at startup whatever its value, and a node’s dtype goes under `nodes.<name>.precision` instead ([Set a node’s precision](/serving#node-precision)).
 
 ## Check clients {#requests-and-responses}
 
