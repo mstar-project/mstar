@@ -109,7 +109,7 @@ AMD ROCm support is in progress. The AMD rows describe backend selection on that
 | Paged attention workload | Default implementation |
 | --- | --- |
 | NVIDIA | FlashInfer. A deployment can select a supported kernel variant or explicitly choose another supported backend. |
-| AMD, ordinary paged causal attention | AITER’s unified attention when available, otherwise AMD FlashInfer. A non-causal step with one query per row can run there too. |
+| AMD, ordinary paged causal attention | AITER’s unified attention when available, otherwise AMD FlashInfer. A non-causal step with one query per row can run there too. Over a pool a node verifies drafts on, AMD FlashInfer at any page size: AITER has no verify kernel. |
 | AMD, power-of-two page size of 64 or less | AMD FlashInfer. The AITER kernel can read an unmasked page tail at these sizes. Install AMD FlashInfer or choose a supported layout such as 128-token pages. |
 | AMD, sliding windows, windowed pools, an explicit attention scale, context-parallel KV, or SP-split steps | AMD FlashInfer FA2. The AITER manager cannot handle these configurations. |
 | AMD, non-causal step with several queries per row | AMD FlashInfer FA2. This need is checked when the first such step is planned. |
@@ -169,7 +169,7 @@ When the conductor chooses among data-parallel replicas, a resource’s `routing
 
 ### Captures that omit unused operations {#lean-captures}
 
-A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
+A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. On a node that verifies drafts, an all-greedy verify step verifies by the target's argmax alone (`greedy_verify`): the same tokens and acceptance as the full verify, without its vocabulary-wide probabilities, in a twin of each verify bucket. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
 
 <a id="sequence-shard"></a>
 
