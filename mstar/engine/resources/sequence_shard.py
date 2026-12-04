@@ -94,6 +94,7 @@ class SeqShardSpec(NodeResourceSpec):
     ``exchanges=False`` (an independent `SeqShard`) declares that no op on the node mixes a listed
     label's units (a video decoder's clips): nothing exchanges them, so the node needs no attention,
     and a rank may get an empty range (fewer units than ranks still splits; ``gather`` takes it).
+    Its ``exchange``, the model's or a deployment's, is ``auto`` or ``none``.
 
     The attention and position resources on the node take this as a dependency in their own
     ``derive``. A model declares no step for it: its step is the node's segments and
@@ -178,6 +179,10 @@ class SeqShardSpec(NodeResourceSpec):
         self.stripe_pool = pools[0] if len(pools) == 1 else None
         self.eager = any(spec.splits_eagerly(specs) for spec in ours)
         nodes = sorted(self.nodes)
+        # as `SeqShard` refuses for the model's default, so for a deployment's override
+        if not self.exchanges and self.exchange not in ("auto", "none"):
+            return [f"an independent shard (exchanges=False) exchanges nothing, so its exchange is auto or none, not "
+                    f"{self.exchange!r}"]
         if self.exchange in ("all_gather", "ring") and not by_position:
             return [
                 f"exchange {self.exchange!r} attends split steps over KV stored by position, and no KV pool on "
