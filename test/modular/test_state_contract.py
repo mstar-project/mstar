@@ -307,7 +307,7 @@ def test_an_entry_may_hold_only_host_fields():
 
 def test_a_paged_format_is_a_value_whatever_set_it_is_given():
     assert PagedNHD(devices=["cuda"]) == PagedNHD(devices={"cuda"})
-    assert hash(PagedNHD(dtypes={torch.bfloat16})) == hash(PagedNHD(dtypes=[torch.bfloat16]))
+    assert hash(PagedNHD(formats={"bfloat16"})) == hash(PagedNHD(formats=["bfloat16"]))
 
 
 def test_a_fork_refuses_a_time_it_doesnt_have():

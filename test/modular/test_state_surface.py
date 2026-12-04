@@ -97,7 +97,7 @@ SNAPSHOT = {
         ["max_position_embeddings", "POSITIONAL_OR_KEYWORD", None],
     ],
     "PagedNHD": [
-        ["dtypes", "KEYWORD_ONLY", 'None'],
+        ["formats", "KEYWORD_ONLY", "frozenset({'bfloat16', 'float16', 'float32', 'float64'})"],
         ["devices", "KEYWORD_ONLY", 'None'],
     ],
     "PagedNHDTarget": [
@@ -322,6 +322,9 @@ HANDLE_SNAPSHOT = {
 def _default(parameter: inspect.Parameter) -> str | None:
     if parameter.default is inspect.Parameter.empty:
         return None
+    if isinstance(parameter.default, frozenset) and parameter.default:
+        # sorted, since a set of strings iterates in an order that changes with each process's hash seed
+        return "frozenset({" + ", ".join(map(repr, sorted(parameter.default))) + "})"
     # the type of a mapping is engine-private, so renaming it isn't a change to the surface
     return repr(dict(parameter.default) if isinstance(parameter.default, Mapping) else parameter.default)
 

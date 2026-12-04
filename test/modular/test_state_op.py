@@ -18,6 +18,7 @@ import torch
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine import engine as engine_module
 from mstar.engine.resources.kv.config import KVLayout
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -72,7 +73,7 @@ class _StubKV:
 
     def __init__(self, layout=KVLayout.NHD, device="cpu", dtype=torch.bfloat16, tokens=3):
         pages = torch.zeros(2, PAGES, 2, PAGE, HEADS, DIM, dtype=dtype)
-        self.kv_cache = SimpleNamespace(layout=layout, dtype=dtype, device=torch.device(device), tensor=pages)
+        self.kv_cache = SimpleNamespace(layout=layout, format=PlainKV(dtype), device=torch.device(device), tensor=pages)
         self.tokens = tokens
         self.writes = []
 
@@ -182,13 +183,13 @@ def test_the_decorator_records_each_op_so_a_conformance_test_can_find_it():
     ((PagedNHD(),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cpu"}),), _StubKV(), _StubAttn(), True),
     ((PagedNHD(devices={"cuda"}),), _StubKV(), _StubAttn(), False),
-    ((PagedNHD(dtypes={torch.bfloat16}),), _StubKV(), _StubAttn(), True),
-    ((PagedNHD(dtypes={torch.float32}),), _StubKV(), _StubAttn(), False),
+    ((PagedNHD(formats={"bfloat16"}),), _StubKV(), _StubAttn(), True),
+    ((PagedNHD(formats={"float32"}),), _StubKV(), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(layout=KVLayout.MLA), _StubAttn(), False),
     ((PagedNHD(),), _StubKV(), _StubAttn(requires_kv_write=False), False),
     ((), _StubKV(), _StubAttn(), False),
 ])
-def test_the_match_reads_layout_dtype_device_and_where_the_read_takes_its_keys(formats, kv, attn, fused):
+def test_the_match_reads_layout_format_device_and_where_the_read_takes_its_keys(formats, kv, attn, fused):
     _fused_op(formats=formats)
     handle = _handle(kv=kv, attn=attn)
     state_op_module.bind_state_ops({"kv": handle})

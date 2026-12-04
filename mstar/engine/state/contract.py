@@ -11,6 +11,7 @@ import torch
 
 from mstar.engine.resources.attn.config import SP_EXCHANGES
 from mstar.engine.resources.kv.config import Span
+from mstar.engine.resources.kv.format import PLAIN_FORMATS, require_format_names
 from mstar.engine.resources.position.config import LongRoPE
 from mstar.engine.resources.step import Segment
 
@@ -534,13 +535,13 @@ class Layout:
 class PagedNHD:
     """A storage format a state op can address: pages of (tokens, heads, head_dim)."""
 
-    dtypes: frozenset[torch.dtype] | None = None    # None: any
-    devices: frozenset[str] | None = None           # None: any
+    formats: frozenset[str] = frozenset(PLAIN_FORMATS)
+    devices: frozenset[str] | None = None    # None: any
 
     def __post_init__(self):
-        for name in ("dtypes", "devices"):
-            if getattr(self, name) is not None:
-                object.__setattr__(self, name, frozenset(getattr(self, name)))
+        object.__setattr__(self, "formats", require_format_names(self.formats, "PagedNHD.formats"))
+        if self.devices is not None:
+            object.__setattr__(self, "devices", frozenset(self.devices))
 
 
 class PagedNHDTarget(NamedTuple):

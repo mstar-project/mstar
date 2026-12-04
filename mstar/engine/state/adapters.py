@@ -1196,10 +1196,10 @@ class PagedArrayHandle(ArrayHandle):
         kernel, which would never see the pages the op writes. A step whose reads attend its own k and v also runs
         the reference (``fused_ops``)."""
         cache = self._kv.kv_cache
-        dtype, device = cache.dtype, cache.device.type
+        device = cache.device.type
         dense = any(not attn.requires_kv_write for attn in self._attn.values())
         return bool(op.adds) and cache.layout is KVLayout.NHD and not dense and any(
-            (fmt.dtypes is None or dtype in fmt.dtypes) and (fmt.devices is None or device in fmt.devices)
+            cache.format.name in fmt.formats and (fmt.devices is None or device in fmt.devices)
             for fmt in op.formats
         )
 

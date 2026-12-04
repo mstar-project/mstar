@@ -28,6 +28,7 @@ from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, Rag
 from mstar.engine.resources.attn.ragged.wrappers import PrefixedPrefillWrapper
 from mstar.engine.resources.kv import manager as kv_manager_module
 from mstar.engine.resources.kv.config import KVLayout, KVReqConfig, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.format import PlainKV
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
@@ -70,7 +71,9 @@ class _StubKV:
 
     def __init__(self, device="cpu"):
         self.writes = []
-        self.kv_cache = SimpleNamespace(layout=KVLayout.NHD, dtype=torch.bfloat16, device=torch.device(device))
+        self.kv_cache = SimpleNamespace(
+            layout=KVLayout.NHD, format=PlainKV(torch.bfloat16), device=torch.device(device),
+        )
 
     def layer_view(self, i):
         return f"view{i}"
