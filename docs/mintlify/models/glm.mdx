@@ -74,9 +74,11 @@ print(text.decode())
 | `configs/glm52_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens, captured decode. |
 | `configs/glm52_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
 | `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Contexts to 256k tokens through the paged DSA, with at most 64 concurrent requests. Decode and a prompt's first chunk to 4096 tokens are captured. |
+| `configs/glm52_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm52_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. Decode and a prompt in one chunk are captured. |
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
 | `configs/glm5_next_tp8_longctx.yaml` | 8 | TP8 | Contexts to 1M tokens through the k-pool DSA, with at most 64 concurrent requests. |
+| `configs/glm5_next_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm5_next_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. |
 
 To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
@@ -109,7 +111,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 ## Limits {#limits}
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window is a 400, and under MTP so is one past the room the prompt leaves.
-- With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens in `glm52_tp8_longctx.yaml`, 1M in `glm5_next_tp8_longctx.yaml`. Neither model combines it with MTP yet. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running; the rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+- With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens in `glm52_tp8_longctx.yaml`, 1M in `glm5_next_tp8_longctx.yaml`. The `longctx_mtp` configs keep MTP on there: a verify step's rejected rows, latents and index keys alike, are taken back before the next step plans, so each verify step waits on the host for its count, as GLM-5.2's MTP does at short context; GLM-5.3's short-context MTP keeps rejected rows as holes and doesn't wait. The draft passes attend densely, the MTP layer's seed pass selects. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running; the rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.

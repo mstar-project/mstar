@@ -310,10 +310,8 @@ class Glm5NextModelConfig:
         """Refuse a dsa_long_context setup the model cannot serve."""
         if not self.dsa_long_context:
             return
-        if self.mtp_num_draft_tokens > 0:
-            raise ValueError(
-                "dsa_long_context with MTP is not supported: a verify step leaves rejected "
-                "drafts in the cache as holes, which the k-pool indexer would pool as tokens")
+        # with MTP, the latents a DSA read picks through are rewound, not held with holes the k-pool indexer would
+        # pool as tokens (`storage_of`)
         if self.max_seq_len <= self.index_topk:
             # dense MLA already serves index_topk: the window is model_kwargs.max_seq_len
             raise ValueError(

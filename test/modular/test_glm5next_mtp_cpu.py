@@ -4,6 +4,7 @@ right, one that is right for a prefix), and every verify step keeps its whole bl
 KV cache (rejected rows as holes)."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
 import threading
@@ -16,6 +17,7 @@ from request_walks import run_walks
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.communication import WorkerParallelGroups
+from mstar.engine.chunking import ChunkRange
 from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.kv import manager as kv_mod
@@ -23,7 +25,17 @@ from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.step import StepContext
 from mstar.model.base import serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
-from mstar.model.glm5_next.config import COUNT, KDA_STATE, KV_CACHE, LABEL, MTP_SEED, PROMPT_LEN, SAMPLER
+from mstar.model.glm5_next.config import (
+    COUNT,
+    INDEX_KEYS,
+    KDA_STATE,
+    KV_CACHE,
+    LABEL,
+    MTP_SEED,
+    PROMPT_LEN,
+    SAMPLER,
+    Glm5NextModelConfig,
+)
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights_after_loading
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, InputMetadata
@@ -85,10 +97,15 @@ def _stubs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
 
-def _build_engine(k: int, seed: int = 0):
+def _build_engine(k: int, seed: int = 0, long_context: bool = False):
+    """``long_context``: past index_topk (64) every MLA layer, the MTP layer's too, attends the pools its indexer
+    picks, and a long prompt prefills in chunks."""
     torch.manual_seed(seed)
     model = Glm5NextModel("x", config_variant="reduced", kda_conv_dtype=torch.float32,
                           kda_max_requests=4, mtp_num_draft_tokens=k)
+    if long_context:
+        model.config = dataclasses.replace(
+            Glm5NextModelConfig.reduced_long_context(max_seq_len=512), mtp_num_draft_tokens=k)
     cfg = model.config
     lm = Glm5NextForCausalLM(cfg)
     # the trunk's parameters come first, so both engines draw the same trunk (building
@@ -111,6 +128,8 @@ def _build_engine(k: int, seed: int = 0):
         ),
         model=model,
     )
+    if long_context:
+        engine.set_chunking_policies(model.chunking_policy_of())
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
@@ -139,9 +158,12 @@ def _stored(engine, rid: str) -> int:
     return engine._resources[KV_CACHE]._streams[rid][LABEL].stored_len
 
 
-def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_eos=False, prompt_lens=None):
-    """One step of ``walk``; ``inputs`` holds each request's input tensors by name."""
+def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_eos=False, prompt_lens=None,
+          chunks=None):
+    """One step of ``walk``; ``inputs`` holds each request's input tensors by name, and ``chunks`` maps a prefill row
+    to the ``(start, end)`` of its prompt the step runs."""
     rids = list(inputs)
+    chunks = chunks or {}
     batch = _batch(
         node_name="LLM",
         per_request_info={rid: _info(rid, walk, max_tokens, decode_iter, ignore_eos, (prompt_lens or {}).get(rid, 0))
@@ -149,6 +171,9 @@ def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_e
         per_request_input_tensors=inputs,
         step_context=StepContext(request_ids=tuple(rids), graph_walk=walk, slot=0,
                                  capture=False),
+        chunk_ranges={
+            rid: ChunkRange(start, end, inputs[rid]["text_inputs"][0].shape[0], end if start == 0 else end - start)
+            for rid, (start, end) in chunks.items()},
     )
     engine.prepare_inputs(batch)
     assert not batch.failed_requests, batch.failed_requests
@@ -159,6 +184,9 @@ def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_e
     outputs = engine.exec_and_postprocess(batch)
     assert batch.admit_error is None, batch.admit_error
     engine.finalize_batch(batch)
+    for rid, (_, end) in chunks.items():
+        if end == inputs[rid]["text_inputs"][0].shape[0]:
+            engine.release_chunk_inputs(rid, "LLM")
     # as the worker hands the stop check a step's outputs: its stop buffers where the forward set them
     cpu = torch.device("cpu")
     copies = HostCopies(device=cpu, device_capability=DeviceCapability.of(cpu))
@@ -168,21 +196,40 @@ def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_e
     return outputs.per_rid_outputs, stops
 
 
-def _generate(engine, prompts: dict[str, torch.Tensor], max_tokens: int) -> dict[str, list]:
+def _generate(engine, prompts: dict[str, torch.Tensor], max_tokens: int, chunk: int | None = None,
+              on_decode=None) -> dict[str, list]:
+    """``chunk``: prefill the prompts in chunks of that many tokens (long context). ``on_decode``: called with each
+    decode step's outputs."""
     for rid in prompts:
         engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0)})
     lens = {rid: len(prompt) for rid, prompt in prompts.items()}
-    out, stops = _step(engine, "prefill", {rid: {"text_inputs": [p]} for rid, p in prompts.items()}, max_tokens)
+    whole = {rid: {"text_inputs": [p]} for rid, p in prompts.items()}
+    if chunk is None:
+        out, stops = _step(engine, "prefill", whole, max_tokens)
+    else:
+        done, out, stops = dict.fromkeys(prompts, 0), {}, {}
+        while any(done[rid] < lens[rid] for rid in prompts):
+            live = [rid for rid in prompts if done[rid] < lens[rid]]
+            spans = {rid: (done[rid], min(done[rid] + chunk, lens[rid])) for rid in live}
+            got, stopped = _step(engine, "prefill", {rid: whole[rid] for rid in live}, max_tokens, chunks=spans)
+            for rid, (_, end) in spans.items():
+                done[rid] = end
+                if end == lens[rid]:  # a chunk short of its prompt's end emits nothing the request keeps
+                    out[rid], stops[rid] = got[rid], stopped.get(rid)
     seqs = {rid: out[rid]["new_token"][0].tolist() for rid in prompts}
     nxt = {rid: _carry(out[rid]) for rid in prompts}
     live = [rid for rid in prompts if not stops.get(rid)]
-    block = engine._submodules["LLM"].submodule.mtp_block
+    sub = engine._submodules["LLM"].submodule
+    block = sub.mtp_block
     step = 0
     while live:
-        cached = {rid: lens[rid] + block * step for rid in live}
+        # holed latents keep every step's whole block; under long context the next admit takes the rejected rows back
+        cached = None if sub.config.dsa_long_context else {rid: lens[rid] + block * step for rid in live}
         out, stops = _step(engine, "decode", {rid: nxt[rid] for rid in live}, max_tokens,
                            step, cached, prompt_lens=lens)
         step += 1
+        if on_decode is not None:
+            on_decode(out)
         for rid in live:
             seqs[rid] += out[rid]["new_token"][0].tolist()
             nxt[rid] = _carry(out[rid])
@@ -574,3 +621,125 @@ def test_a_verify_step_s_stop_check_reads_one_output(monkeypatch):
     row = _Reads(out["r0"])
     assert sub.check_stop("r0", types.SimpleNamespace(), row) == set()
     assert row.read == [COUNT], "the stop check reads a second output, or the request's info, for every row"
+
+
+# MTP past index_topk, on the k-pool DSA
+
+# past index_topk (64), so the prefill and every verify row pick pools
+LONG_PROMPTS = {"a": torch.arange(90) % 200 + 3, "b": (torch.arange(75) * 7) % 211 + 5}
+
+
+@pytest.fixture
+def long_reference():
+    engine, _, _ = _build_engine(0, long_context=True)
+    return _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS)
+
+
+@pytest.mark.parametrize("k, drafts", [(1, "mtp"), (3, "mtp"), (3, "oracle"), (3, "oracle_partial")])
+def test_mtp_past_index_topk_equals_greedy_without_mtp(long_reference, k, drafts):
+    """Each verify row, and the MTP layer's seed pass, picks pools over the keys up to its own position, which the
+    rewind left as greedy decoding's: the output is greedy's, drafts rejected, all accepted or some."""
+    engine, sub, _ = _build_engine(k, long_context=True)
+    if drafts != "mtp":
+        _oracle(sub, long_reference, wrong_every=3 if drafts == "oracle_partial" else None)
+    assert _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS) == long_reference
+
+
+def test_a_chunked_mtp_prefill_seeds_as_a_whole_one(long_reference):
+    """A chunk short of its prompt's end pairs its last MTP row with the next chunk's first token, which its split
+    carries, and keeps position 0's zeroed embedding to the prompt's first chunk: chunked, both prompts seed and emit
+    as prefilled whole."""
+    engine, _, _ = _build_engine(3, long_context=True)
+    assert _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS, chunk=32) == long_reference
+
+
+def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
+    """Such a chunk's split carries the next chunk's first token, an input no prefill capture holds, so its step takes
+    a key no capture has; a prompt in one chunk keeps every capture's."""
+    from mstar.model.glm5_next.submodules import EAGER_PREFILL_KEY, MTP_NEXT
+
+    _, sub, _ = _build_engine(3, long_context=True)
+    whole = ARNodeInputs(input_ids=torch.arange(20), input_seq_len=20)
+    info = types.SimpleNamespace(rid_handle=7)
+    assert torch.equal(sub.split_inputs("prefill", info, whole, 0, 8).kwargs[MTP_NEXT], torch.tensor([8]))
+    assert sub.cg_key_info("prefill", {7: None}) == EAGER_PREFILL_KEY
+    sub.cleanup_request(7)
+    assert sub.split_inputs("prefill", info, whole, 0, 20).kwargs == {}
+    assert sub.cg_key_info("prefill", {7: None}) is None
+
+
+def test_mtp_keeps_its_holes_unless_long_context_picks_through_its_latents():
+    """The shipped MTP config holds its latents with holes, whose settle marks rejected rows on the device, so a verify
+    step waits on the host for nothing. Under dsa_long_context the latents are rewound, the index keys verify with them,
+    the MTP layer included, and each verify step waits on the host for its count."""
+    from pathlib import Path
+
+    import yaml
+
+    from mstar.engine.state.adapters import HOLED, LATENT, PAGED_KEYS, Holes, Rewind, RideRewind, Verify, storage_of
+    from mstar.engine.state.adapters import _bindings as bindings
+
+    def verify_binding(array):
+        (bound,) = [each.binding for each in bindings(storage_of(array), array) if isinstance(each.declared, Verify)]
+        return type(bound)
+
+    shipped = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / "glm5_next_tp8_mtp.yaml").read_text())
+    k = shipped["model_kwargs"]["mtp_num_draft_tokens"]
+    assert k and not shipped["model_kwargs"].get("dsa_long_context")
+    dense = {each.name: each for each in Glm5NextModel("x", config_variant="reduced", mtp_num_draft_tokens=k)
+             .declare_state()}
+    assert storage_of(dense[KV_CACHE]) is HOLED and verify_binding(dense[KV_CACHE]) is Holes
+    long = Glm5NextModel("x", config_variant="reduced", mtp_num_draft_tokens=k)
+    long.config = dataclasses.replace(Glm5NextModelConfig.reduced_long_context(), mtp_num_draft_tokens=k)
+    declared = {each.name: each for each in long.declare_state()}
+    assert storage_of(declared[KV_CACHE]) is LATENT and verify_binding(declared[KV_CACHE]) is Rewind
+    keys = declared[INDEX_KEYS]
+    assert storage_of(keys) is PAGED_KEYS and verify_binding(keys) is RideRewind
+    assert keys.verify_span == k + 1 and keys.layers == declared[KV_CACHE].layers, "the MTP layer's plane too"
+
+
+def test_a_rejected_block_s_index_keys_are_never_in_reach(monkeypatch):
+    """A verify step writes its block's keys, then keeps a prefix: the next admit takes the rest back, and the next
+    step writes its own keys over them before its first pick. Every select sees each rejected row's slot either
+    written again this step or past every row's position, so no pick can name a rejected key or a pool it ends."""
+    from mstar.engine.resources.dsa.manager import DSAManager
+
+    engine, _, _ = _build_engine(3, long_context=True)
+    dsa = engine._resources[INDEX_KEYS]
+    page = dsa._need_kv().config.tokens_per_page
+    state = {"stale": set(), "written": set(), "block": None, "checked": 0, "rejected": 0}
+    plan, write_index, select = DSAManager.plan, DSAManager.write_index, DSAManager.select
+
+    def planned(self, step, ctx):
+        state["written"], state["block"] = set(), None
+        return plan(self, step, ctx)
+
+    def wrote(self, plane, k_rows, gate=None, ape=None, label=None):
+        pages, offsets = self._need_kv().write_slots(label)
+        written = (pages.long() * page + offsets.long()).tolist()
+        state["written"].update(written)
+        if state["block"] is None:
+            state["block"] = written
+        return write_index(self, plane, k_rows, gate, ape, label)
+
+    def picked(self, plane, q, w, label=None):
+        ctx = self.current(label)
+        table = ctx.pages.tolist()
+        reach = max(ctx.host_pos)
+        for slot in state["stale"] - state["written"]:
+            position = table.index(slot // page) * page + slot % page
+            assert position > reach, f"rejected row at {position} within reach of a row at {reach}"
+        state["checked"] += 1
+        return select(self, plane, q, w, label)
+
+    def decoded(out):
+        kept = out["a"]["new_token"][0].numel()
+        state["stale"] = (state["stale"] - state["written"]) | set(state["block"][kept:])
+        state["rejected"] += len(state["block"]) - kept
+
+    monkeypatch.setattr(DSAManager, "plan", planned)
+    monkeypatch.setattr(DSAManager, "write_index", wrote)
+    monkeypatch.setattr(DSAManager, "select", picked)
+    _generate(engine, {"a": LONG_PROMPTS["a"]}, MAX_TOKENS, on_decode=decoded)
+    assert state["rejected"], "the MTP layer's random drafts are rejected; with none the test would show nothing"
+    assert state["checked"], "no step selected"
