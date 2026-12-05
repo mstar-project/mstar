@@ -163,7 +163,7 @@ These values describe one launch. The launcher supplies them to its child proces
 
 | Variable | Default | Meaning |
 |----|----|----|
-| `MSTAR_KV_DEBUG_ASSERTS` | `0` | Check KV page ownership, reservations and commits on lifecycle changes, read rewritten resident rows back after each flush, check each verify step's settled counts against its blocks and across the TP ranks, and that a selected read picks no entry twice. Use this in a diagnostic run. |
+| `MSTAR_KV_DEBUG_ASSERTS` | `0` | Check KV page ownership, reservations and commits on lifecycle changes, each verify step's settled counts against its blocks and across the TP ranks, and that a selected read picks no entry twice. On a node that verifies drafts, check that each row's position minus its KV length stays fixed and that preemption moves no row with an unrecorded verify result. Use this in a diagnostic run. |
 | `MSTAR_ASR_DATA` | `data/asr` | `test/asr` GPU parity tests: the set `benchmark.asr_data` built. |
 | `MSTAR_WHISPER_REPO` | `openai/whisper-large-v3-turbo` | `test/asr/test_whisper_parity.py`: the Whisper checkpoint to compare. |
 | `MSTAR_QWEN_ASR_REPO` | `Qwen/Qwen3-ASR-1.7B` | `test/asr/test_qwen3_asr_parity.py`: the Qwen3-ASR checkpoint to compare. |

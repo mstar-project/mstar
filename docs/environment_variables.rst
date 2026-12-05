@@ -833,12 +833,16 @@ Worker scheduling
        pages, and each commit against its request's layout. A recurrent snapshot's key is
        checked against the KV chain's key at its boundary. Logs a label left under its
        footprint at removal. Above one rank, each follower stops if the reservations it
-       admits a step from differ from rank 0's. ``ResidentPlanner.flush`` reads each
-       rewritten resident row back against the host's values. Around each state op that
-       runs its fused kernel in an eager step, checks that the array changed only at the
-       step's slots, through a host copy of the array. Checks each verify step's settled
-       counts against its blocks, waiting for an eager step to finish, and across the TP
-       ranks, and that a selected read picks no entry twice. Tests and debugging only.
+       admits a step from differ from rank 0's. Around each state op that runs its fused
+       kernel in an eager step, checks that the array changed only at the step's slots,
+       through a host copy of the array. Checks each verify step's settled counts against
+       its blocks, waiting for an eager step to finish, and across the TP ranks, and that a
+       selected read picks no entry twice. On a node that verifies drafts (speculative
+       decoding), checks that each row's position minus its KV length stays fixed across its
+       verify steps (``NodeDraft.check_offsets``), and that preemption neither moves a row
+       whose verify result postprocess has not recorded nor asks again one holding a result
+       not yet applied (``Preemption._check_verify_victims``).
+       Tests and debugging only.
 
 Compilation
 -----------

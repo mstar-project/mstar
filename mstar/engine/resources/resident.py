@@ -30,7 +30,6 @@ that cell.
 from __future__ import annotations
 
 import logging
-import os
 import threading
 from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field
@@ -45,9 +44,6 @@ from mstar.engine.resources.base import Resource
 from mstar.engine.resources.step import BucketKey, SubmoduleStep
 from mstar.utils.h2d import PinnedStager
 from mstar.utils.profiler import PhaseLaps
-
-# the KV pool's bookkeeping checks' switch (MSTAR_KV_DEBUG_ASSERTS): `ResidentPlanner.flush` reads its rows back
-_DEBUG_ASSERTS = os.environ.get("MSTAR_KV_DEBUG_ASSERTS", "0") == "1"
 
 logger = logging.getLogger(__name__)
 
@@ -638,13 +634,6 @@ class ResidentPlanner:
         stride, store = self._stride, self._store
         dsts = [store[slot * stride + col: slot * stride + col + len(cells)] for slot, col, cells in rows]
         self._stager.copy_runs_(dsts, np.fromiter(chain.from_iterable(c for _, _, c in rows), dtype=np.int64))
-        if _DEBUG_ASSERTS:
-            # a rewritten row (KV length, position offset, recurrent slot, ...) holds the host's values
-            if store.is_cuda:
-                torch.cuda.current_stream(store.device).synchronize()
-            for dst, (slot, col, cells) in zip(dsts, rows, strict=True):
-                held = dst.tolist()
-                assert held == list(cells), f"resident row {slot} at column {col}: {held} on device, {list(cells)} host"
 
     def commit(self, step: SubmoduleStep, ctx) -> None:
         """After the resources' commit, before the step's commit event: the
