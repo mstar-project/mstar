@@ -2200,9 +2200,9 @@ What the model writes, and nothing more:
 only for a node given a drafter, so a model without a draft block runs as before.
 Qwen3 (``mstar/model/qwen3``), on the state contract, is the example. The model:
 
-- parses the block once in its ``__init__`` (``self.parse_draft(block)``: ``DraftConfig.parse``,
-  or None without a block) into ``draft``, and builds ``drafter_decl`` from it, with the
-  drafter's local checkpoint directory as ``checkpoint_dir``; the base returns them from
+- passes the block to the scaffold's ``__init__``, which parses it once into ``draft``
+  (``DraftConfig.parse``; None without a block), then builds ``drafter_decl`` from it, with
+  the drafter's local checkpoint directory as ``checkpoint_dir``; the base returns them from
   ``draft_config()`` and ``drafter()``;
 - declares its KV array and sampler as for a plain deployment, the attention's splits
   ``self.mixed_splits()`` as a kernel setting, and a ``Draft`` (see above) with its decode walk

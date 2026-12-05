@@ -46,12 +46,11 @@ class Qwen3Model(DeclaredDecoderModel):
         """``draft``: the speculative-decoding block (``method: dspark``).
         ``accelerator_graph: false`` runs the LLM node uncaptured (no resident
         planning, so a draft block verifies synchronously)."""
-        super().__init__(model_path_hf, cache_dir)
+        super().__init__(model_path_hf, cache_dir, draft)
         self.accelerator_graph = bool(accelerator_graph)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
-        self.draft = self.parse_draft(draft)
         self.drafter_decl = None if self.draft is None else self._drafter(self.draft)
 
     def _drafter(self, draft):

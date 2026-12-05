@@ -14,10 +14,10 @@ resources (the LLM's sampler from `_sampler_spec`), ``_prompt_ids`` (render
 and tokenize) and ``_create_submodule``. A model on the state contract
 subclasses `DeclaredDecoderModel` instead.
 
-A subclass on the state contract that drafts (speculative decoding) parses
-its ``draft`` block in ``__init__`` (`parse_draft`), builds ``drafter_decl``
-and declares a `Draft`; the base hands both over (`draft_config`,
-`drafter`) and turns off what a verifying node doesn't run (combined walks
+A subclass on the state contract that drafts (speculative decoding) passes
+its ``draft`` block to this ``__init__``, which parses it once
+(`DraftConfig.parse`), then builds ``drafter_decl`` and declares a `Draft`;
+the base hands both over (`draft_config`, `drafter`) and turns off what a verifying node doesn't run (combined walks
 and the mixed split: a verify walk in a combined walk would commit blocks no
 take-back follows). Without a draft block none of it applies.
 
@@ -169,9 +169,11 @@ class MultimodalDecoderModel(Model):
     draft: DraftConfig | None = None
     drafter_decl: object | None = None
 
-    def __init__(self, model_path_hf: str, cache_dir: str | None = None):
+    def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
+        """``draft``: the deployment's ``model_kwargs.draft`` block, parsed here once; None leaves drafting off."""
         self.model_path_hf = model_path_hf
         self.cache_dir = cache_dir
+        self.draft = None if draft is None else DraftConfig.parse(draft)
         self.local_dir = self._resolve_model_metadata()
         # so weights are materialized at most once per node
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
@@ -466,11 +468,6 @@ class MultimodalDecoderModel(Model):
         """Whether a drafting node's prompts may prefill in chunks: its drafter declares how its state at a
         chunk's last row is built (`DrafterNeeds.chunk_boundary`)."""
         return self.drafter_decl is not None and self.drafter_decl.needs.chunk_boundary != ChunkBoundary.UNDECLARED
-
-    @staticmethod
-    def parse_draft(block: Mapping[str, Any] | None) -> DraftConfig | None:
-        """The ``model_kwargs.draft`` block a model's ``__init__`` takes, parsed once; None without one."""
-        return None if block is None else DraftConfig.parse(block)
 
     def draft_config(self) -> DraftConfig | None:
         """The draft block ``__init__`` parsed (`Model.draft_config`)."""
