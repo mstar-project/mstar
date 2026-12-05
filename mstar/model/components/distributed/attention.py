@@ -190,11 +190,12 @@ class ParallelAttention(nn.Module):
         attending: context a stack writes but doesn't run (DSpark's). Projected, normed
         and rotated by the unfused ops; the query half is computed and dropped, since q
         and k share the fused projection and the norm. Written as the attention writes
-        them (`AttentionCallable.write`): through the exchange on a split step."""
+        them, through its exchange where one runs (`AttentionCallable.write_alone`, which
+        refuses a backend that writes K/V only inside its own run)."""
         q, k, v = self._project_qkv(hidden_states)
         q, k = self._apply_qk_norm(q, k)
         _, k = self._apply_rope(q, k, self.attend.label)
-        self.attend.write(k, v)
+        self.attend.write_alone(k, v)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """Label and layer index come off the resources' cursors; see

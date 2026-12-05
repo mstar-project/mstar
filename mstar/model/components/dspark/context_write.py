@@ -2,7 +2,7 @@
 
 Where a layer's forward fuses (CUDA, planned positions, plain RoPE, the plain fused projection), only the
 projection's K/V rows run, and k's norm, RoPE and the write are one launch of the forward's kernel
-(`draft.context_write.norm_rope_write`). Elsewhere each layer takes the unfused path, as
+(`AttentionCallable.norm_rope_write`). Elsewhere each layer takes the unfused path, as
 `Qwen3DenseLM.write_kv` does."""
 from __future__ import annotations
 
@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 import torch
 import torch.nn.functional as F
 
-from mstar.engine.resources.draft.context_write import norm_rope_write
 from mstar.model.components.distributed import QKVParallelLinear
 
 if TYPE_CHECKING:
@@ -34,7 +33,7 @@ def write_layer_kv(attn: Qwen3Attention, hidden_states: torch.Tensor) -> None:
         attn.write_kv(hidden_states)
         return
     k, v = project_kv(attn, hidden_states)
-    norm_rope_write(attn.attend, k, v, attn.k_norm, pos_ids, attn._rope_theta)
+    attn.attend.norm_rope_write(k, v, attn.k_norm, pos_ids, attn._rope_theta)
 
 
 def project_kv(attn: Qwen3Attention, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

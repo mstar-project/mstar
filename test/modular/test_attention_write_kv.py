@@ -75,9 +75,10 @@ def test_write_kv_writes_what_forward_writes(cls):
 
 @pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
 def test_write_kv_goes_through_the_exchange_on_a_split_step(cls, monkeypatch):
-    """On a step split over SP ranks, the attention's exchange hands the write the tokens and heads this rank
-    stores. `write_kv` writes through it (`AttentionCallable.write`), as `forward` does: writing to the pool
-    directly would store this rank's own split. The stand-in exchange marks what it hands the write."""
+    """Where the attention's exchange runs, `write_kv` writes through it (`AttentionCallable.write_alone`), as
+    `forward` does. Shown with a stand-in exchange that marks what it hands the write: a real `KVManager` refuses
+    a direct write outside an exchange on such a step (`check_bypass`). Qwen3 declares no sequence shard, so
+    DSpark never takes this path today."""
     from mstar.engine.resources.convenience import AttentionCallable
 
     calls = []
@@ -101,6 +102,45 @@ def test_write_kv_goes_through_the_exchange_on_a_split_step(cls, monkeypatch):
     assert calls == [True], "the write didn't go through the exchange"
     ((k, v),) = kv.written
     assert (k > 500).all() and (v > 500).all(), "the pool got the K/V the exchange didn't hand over"
+
+
+def _layer(cls):
+    kwargs = dict(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8, qk_norm=True,
+                  attn_key="attn", kv_key="kv", pos_key="rope")
+    layer = cls(**kwargs) if cls is Attention else cls(comm_group=None, **kwargs)
+    with torch.no_grad():
+        for p in layer.parameters():
+            torch.nn.init.normal_(p, std=0.02)
+    return layer
+
+
+@pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
+def test_write_kv_refuses_a_backend_that_writes_kv_only_inside_its_run(cls):
+    """Nothing runs after a write-alone, so a backend whose run writes the K/V (``requires_kv_write`` False) would
+    never write them: refused, not skipped. The fused context write refuses it too (`norm_rope_write`)."""
+    layer = _layer(cls)
+    attn = _Attn()
+    attn.requires_kv_write = False
+    kv = _KV()
+    layer.bind_resources({"attn": attn, "kv": kv, "rope": _Pos()})
+    with pytest.raises(ValueError, match="only inside its own attention run"), torch.no_grad():
+        layer.write_kv(torch.randn(5, 32))
+    k = torch.zeros(5, 2, 8)
+    with pytest.raises(ValueError, match="only inside its own attention run"):
+        layer.attend.norm_rope_write(k, k, layer.k_norm, torch.arange(5), 1e6)
+    assert kv.written == []
+
+
+def test_with_no_attention_bound_a_write_alone_goes_to_the_pool():
+    """No attention resource means no exchange to go through and none to skip the write."""
+    from mstar.engine.resources.convenience import AttentionCallable
+
+    kv = _KV()
+    attend = AttentionCallable(kv)
+    k, v = torch.randn(3, 2, 8), torch.randn(3, 2, 8)
+    attend.write_alone(k, v)
+    ((got_k, got_v),) = kv.written
+    assert torch.equal(got_k, k) and torch.equal(got_v, v)
 
 
 @pytest.mark.parametrize("write", ["stack", "dspark"])

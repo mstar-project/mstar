@@ -69,6 +69,36 @@ class AttentionCallable:
         attention writes K/V inside its own run (``requires_kv_write`` False)."""
         self._exchanged(None, k, v)
 
+    @torch.compiler.disable
+    def write_alone(self, k: torch.Tensor, v: torch.Tensor) -> None:
+        """Write K/V that no attention run follows (a drafter's context, `norm_rope_write`): `write`, except
+        that a backend that writes K/V only inside its own run is refused, since nothing would write them, and
+        with no attention resource bound they go straight to the pool, as there is no exchange to go through."""
+        self._refuse_unwritten()
+        if self.attn is None:
+            self.kv.write_kv(k, v)
+            return
+        self._exchanged(None, k, v)
+
+    @torch.compiler.disable
+    def norm_rope_write(
+        self, k: torch.Tensor, v: torch.Tensor, k_norm: torch.nn.Module, pos_ids: torch.Tensor, rope_theta: float,
+    ) -> None:
+        """`norm_rope_attend`'s write without the attention, for K/V no run follows: k's per-head RMSNorm and
+        plain RoPE and the KV write in one launch, or, through the attention's exchange, k normed and rotated in
+        place and written by `write_alone`. Both paths refuse what `write_alone` refuses."""
+        self._refuse_unwritten()
+        no_q = k.new_empty(k.shape[0], 0, k.shape[2])
+        if not self._norm_rope_kv(no_q, k, v, k_norm, k_norm, pos_ids, rope_theta):
+            self.write_alone(k, v)
+
+    def _refuse_unwritten(self) -> None:
+        if self.attn is not None and not self.attn.requires_kv_write:
+            raise ValueError(
+                f"{type(self.attn).__name__} writes K/V only inside its own attention run, so K/V written without "
+                "attending (a drafter's context) would never reach the pool; run the layer on a paged backend"
+            )
+
     def _exchanges(self) -> bool:
         # a stand-in attention (Cosmos3's warmup's, the tests' fakes) is no AttentionManager; a node
         # that never splits keeps the direct call
@@ -108,24 +138,25 @@ class AttentionCallable:
         step, or a node that splits over KV stored by head), so do the write and the attention (the
         unfused branch); a copied decode step over KV stored by position keeps the fused write."""
         # the fused kernel leaves k as it was, so a step that attends its k and v needs them normed and rotated
-        if not self.norm_rope_kv(q, k, v, q_norm, k_norm, pos_ids, rope_theta, keep_kv=self.attn.reads_step_kv()):
+        rotated = self.attn.reads_step_kv()
+        if not self._norm_rope_kv(q, k, v, q_norm, k_norm, pos_ids, rope_theta, needs_rotated_kv=rotated):
             return self(q, k, v)
         return self.attn.run(q, kv_cache_layer=self.kv.layer_view())
 
-    def norm_rope_kv(
+    @torch.compiler.disable
+    def _norm_rope_kv(
         self, q: torch.Tensor, k: torch.Tensor, v: torch.Tensor, q_norm: torch.nn.Module, k_norm: torch.nn.Module,
-        pos_ids: torch.Tensor, rope_theta: float, *, keep_kv: bool = False,
+        pos_ids: torch.Tensor, rope_theta: float, *, needs_rotated_kv: bool = False,
     ) -> bool:
-        """The norm and RoPE `norm_rope_attend` and a drafter's context write (`norm_rope_write`) share: True when
-        the step's K/V were written into the pool in the same launch (``qk_norm_rope_kv_write``), False when q
-        and k were normed and rotated in place instead, for the caller to write (and attend) through ``__call__``
-        or `write`. In place where the attention's exchange runs, which writes the tokens and heads this rank
-        stores, or where the caller needs the normed K/V (``keep_kv``). A ``q`` of no heads norms and rotates k
-        alone."""
+        """The norm and RoPE `norm_rope_attend` and `norm_rope_write` share: True when the step's K/V were written
+        into the pool in the same launch (``qk_norm_rope_kv_write``), False when q and k were normed and rotated
+        in place instead, for the caller to write (and attend). In place where the attention's exchange runs,
+        which writes the tokens and heads this rank stores, or where the caller reads the normed and rotated K/V
+        (``needs_rotated_kv``). A ``q`` of no heads norms and rotates k alone."""
         from mstar.utils.attention import qk_norm_rope_inplace, qk_norm_rope_kv_write
 
         eps = _norm_eps(q_norm, k_norm)
-        if keep_kv or self._exchanges():
+        if needs_rotated_kv or self._exchanges():
             qk_norm_rope_inplace(q, k, q_norm.weight, k_norm.weight, pos_ids, *eps, rope_theta)
             return False
         layer, page_idx, slot_idx, n = self.kv.write_target()
