@@ -89,6 +89,7 @@ class RedirectTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
         cls.paths = (DOCS / "old_site_paths.txt").read_text().splitlines()
+        cls.added = (DOCS / "old_site_paths_added.txt").read_text().splitlines()
         cls.sections = tomllib.loads((DOCS / "redirect_fragments.toml").read_text())
         tmp = Path(cls.enterClassContext(tempfile.TemporaryDirectory()))
         cls.sites = {}
@@ -108,10 +109,14 @@ class RedirectTests(unittest.TestCase):
         self.assertEqual(hashlib.sha256(snapshot.encode()).hexdigest(),
                          "ac17e7d70f0e700cada91d2b65b3479d159216240972375b9a81a820865b07ce",
                          "published paths changed (see docs/mintlify/CONTRIBUTING.md)")
+        # The pages later publishes (through f3b0a5efb1) added to that snapshot, all API reference and module source.
+        self.assertEqual(len(self.added), 10)
+        self.assertFalse(set(self.added) & set(self.paths))
+        self.assertTrue(all(path.startswith(("_autosummary/", "_modules/")) for path in self.added))
 
     def test_old_section_inventory(self):
         # Digest of the 262 fragment IDs the old guides and design notes had in the gh-pages
-        # publishes 04f999e26b1b through d6d74813b6, so a dropped entry fails.
+        # publishes 04f999e26b1b through f3b0a5efb1, so a dropped entry fails.
         keys = "\n".join(sorted(f"{page}#{old}" for page, ids in self.sections.items() for old in ids)) + "\n"
         self.assertEqual(hashlib.sha256(keys.encode()).hexdigest(),
                          "0923703f8c853cf94b626944f14f9f666389a7fcd6f4736d2804d0e3351ab9b5",
@@ -119,10 +124,9 @@ class RedirectTests(unittest.TestCase):
 
     def test_redirect_site(self):
         repo = "https://github.com/mstar-project/mstar"
-        revision = "a3cf9cf4048500ea85dcf6a731ec411d85089ebf"
         for base, out in self.sites.items():
             files = {p.relative_to(out).as_posix() for p in out.rglob("*") if p.is_file()}
-            self.assertSetEqual(files, {*self.paths, "404.html", ".nojekyll"})
+            self.assertSetEqual(files, {*self.paths, *self.added, "404.html", ".nojekyll"})
             self.assertEqual((out / ".nojekyll").read_bytes(), b"")
             home = base
             sdk = f"{base}api"
@@ -130,6 +134,9 @@ class RedirectTests(unittest.TestCase):
                 with self.subTest(path=path, base=base):
                     page = RedirectPage(out / path)
                     stem = path.removesuffix(".html")
+                    # Module pages open the source revision their gh-pages snapshot rendered.
+                    revision = ("8d1b0ad7b16d31116418ea0ca1186fa7100b5fa7" if path in self.added
+                                else "a3cf9cf4048500ea85dcf6a731ec411d85089ebf")
                     if stem in {"index", "404", "search"}:
                         target = home
                     elif stem in {"api", "genindex", "py-modindex"} or stem.startswith("_autosummary/"):

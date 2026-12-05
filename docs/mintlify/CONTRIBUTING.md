@@ -154,7 +154,8 @@ their pages here, and old API pages open the SDK reference. Design notes and mod
 source views open their files on GitHub. Unlisted URLs reach the home page through the
 Pages 404.
 
-`docs/old_site_paths.txt` lists the pages from `gh-pages` commit `04f999e26b1b`.
+`docs/old_site_paths.txt` lists the pages from `gh-pages` commit `04f999e26b1b`, and
+`docs/old_site_paths_added.txt` the pages later publishes added, up to `f3b0a5efb1`.
 `docs/redirect_fragments.toml` sends every section link of the old guides to a heading
 ID here, on the same page or on the page its content moved to. When you remove or
 rename an ID it names, update its entry. `test/ci/test_docs_redirects.py` fails if a
@@ -163,5 +164,6 @@ from the repository root:
 
 ```bash
 git ls-tree -r --name-only 04f999e26b1b | grep '\.html$' | grep -v '^_static/' | diff - docs/old_site_paths.txt
+git ls-tree -r --name-only f3b0a5efb1 | grep '\.html$' | grep -v '^_static/' | sort | comm -23 - <(sort docs/old_site_paths.txt) | diff - <(sort docs/old_site_paths_added.txt)
 python3 scripts/docs/redirect_site.py /tmp/redirect-site
 ```

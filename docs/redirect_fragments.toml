@@ -1,5 +1,5 @@
 # Where each section link of the old Sphinx site opens. Keys are every fragment ID its guides
-# and design notes had in the gh-pages publishes 04f999e26b1b through d6d74813b6. A value is an
+# and design notes had in the gh-pages publishes 04f999e26b1b through f3b0a5efb1. A value is an
 # ID on the same page, empty for the top of the page, or a site path on another page, such as
 # /reference/metrics#conductor. Design notes open on GitHub, so their values are GitHub's heading
 # anchors. A fragment not listed here stays as it is.

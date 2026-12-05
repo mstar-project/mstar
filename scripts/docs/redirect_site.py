@@ -14,6 +14,8 @@ REPO = "https://github.com/mstar-project/mstar"
 SITE = "https://docs.m-star.org"
 # Source revision rendered by the gh-pages snapshot in old_site_paths.txt.
 SOURCE_REV = "a3cf9cf4048500ea85dcf6a731ec411d85089ebf"
+# Source revision rendered by gh-pages d6d74813b6, the first to serve the pages in old_site_paths_added.txt.
+ADDED_SOURCE_REV = "8d1b0ad7b16d31116418ea0ca1186fa7100b5fa7"
 
 
 def redirect_html(url, sections=None):
@@ -51,14 +53,14 @@ def section_urls(url, base, destinations):
             for old, new in destinations.items()}
 
 
-def redirect_page(page, base, destinations):
+def redirect_page(page, base, destinations, source_rev=SOURCE_REV):
     if page == "_modules/index":
-        return redirect_html(f"{REPO}/tree/{SOURCE_REV}/mstar")
+        return redirect_html(f"{REPO}/tree/{source_rev}/mstar")
     if page.startswith("_modules/"):
         module = page.removeprefix("_modules/")
         if module == "mstar/engine":  # The published module was a package.
             module += "/__init__"
-        return redirect_html(f"{REPO}/blob/{SOURCE_REV}/{module}.py")
+        return redirect_html(f"{REPO}/blob/{source_rev}/{module}.py")
     if page in {"404", "search"}:
         return redirect_html(f"{base}/")
     if page in {"api", "genindex", "py-modindex"} or page.startswith("_autosummary/"):
@@ -76,12 +78,13 @@ def build(output, base):
     if url.scheme not in {"http", "https"} or not url.netloc or url.query or url.fragment:
         raise ValueError("MINTLIFY_URL must be an absolute HTTP(S) site URL")
     sections = tomllib.loads((DOCS / "redirect_fragments.toml").read_text())
-    paths = (DOCS / "old_site_paths.txt").read_text().splitlines()
-    for path in [*paths, "404.html"]:
+    paths = {path: SOURCE_REV for path in [*(DOCS / "old_site_paths.txt").read_text().splitlines(), "404.html"]}
+    paths.update((path, ADDED_SOURCE_REV) for path in (DOCS / "old_site_paths_added.txt").read_text().splitlines())
+    for path, source_rev in paths.items():
         page = path.removesuffix(".html")
         out = output / path
         out.parent.mkdir(parents=True, exist_ok=True)
-        out.write_text(redirect_page(page, base, sections.get(page, {})), encoding="utf-8")
+        out.write_text(redirect_page(page, base, sections.get(page, {}), source_rev), encoding="utf-8")
     (output / ".nojekyll").write_bytes(b"")
 
 
