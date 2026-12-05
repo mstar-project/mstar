@@ -2191,7 +2191,8 @@ What the model writes, and nothing more:
 - A drafter that reads the target declares its shapes in ``DrafterNeeds.geometry`` and the
   model the target's in ``VerifyNode.target`` (both ``ModelGeometry``); startup refuses a
   drafter whose taps, layer set, residual width or vocabulary don't fit, whose attention has
-  other query heads than the pool's attention plans (``num_qo_heads``), or whose
+  other query heads than its attention plans (its binding's ``num_qo_heads``, else the
+  pool's), or whose
   RoPE base isn't the node's positions' (``rope_theta``).
 
 - A drafter whose state crosses steps declares ``DrafterNeeds.carry`` (``CarrySpec(width,
@@ -2213,7 +2214,9 @@ What the model writes, and nothing more:
   its hidden states set only then.
 - A node that prefills prompts in chunks needs a drafter that declares its rule at a chunk
   boundary (``DrafterNeeds.chunk_boundary``): ``NONE`` when its state at a row depends on that
-  row alone (DSpark).
+  row and the rows before it alone (DSpark, a draft model); ``FOLLOWING`` when it also reads the
+  next prompt token (EAGLE-3), which its prompt step then needs as an input of its own (a hosted
+  drafter's ``prompt_inputs``, below), so a chunk's last row reads the next chunk's first.
 
 **On the decoder scaffold.** A ``MultimodalDecoderModel`` whose LLM node is a
 ``SampledTokenDecoder`` writes less: the verify path is the scaffold's, and switches on
@@ -2251,8 +2254,18 @@ the sampler's verify as the step's draw. The scaffold hands a drafter that reads
 
 **Drafter resources.** A drafter is declared from config alone (``DrafterDecl``): its
 ``needs`` and ``node_resources(nodes)``, the resources it adds to the node (DSpark's attention
-with the block's mask and its ``TapSpec``). A drafter whose layers write the
-target's KV declares them as a ``KVLayerSet(kv_cache, name, num_layers, num_kv_heads,
+with the block's mask and its ``TapSpec``). A target that builds and runs a
+drafter module (Qwen3) types it as ``HostedDrafterDecl`` (``mstar/model/components/hosted_drafter.py``):
+``num_draft_tokens``, ``prefill_steps()``, ``verify_steps()``, ``build(...)``, and the module's
+``prefill``, which returns each prompt's first carry for a drafter that declares one (the
+node stores it with ``store_draft_carry``), None otherwise. ``prompt_inputs()`` names the
+per-token inputs its prompt step reads beside the ids (none by default), each a
+``PromptInput(build)`` that maps a whole prompt's ids to its ``[tokens]`` values: the scaffold builds
+them before the prompt is cut, cuts them with the ids at a chunk and at a cached prefix, packs and
+captures them by name, and the drafter reads them in ``PrefillInputs.tensors`` (EAGLE-3's
+following tokens, -1 at a prompt's last row, where it reads the sampled token). ``build`` allocates the module in the
+hosting node's ``NodePrecision`` (``materialize`` at ``drafter``, its path in the node). A drafter
+whose layers write the target's KV declares them as a ``KVLayerSet(kv_cache, name, num_layers, num_kv_heads,
 head_dim)`` in ``DrafterNeeds.kv``, the checkpoint's unsharded counts, derived from its
 ``ModelGeometry`` (``geometry.layer_set(kv_cache, name)``) rather than repeated.
 ``drafter_resources`` joins it to the pool (``PagedKVConfig.join``): the layers are appended
@@ -2260,7 +2273,11 @@ after the pool's, so they share its pages, lengths, reservations, verify take-ba
 and prefix pages, and the pool records each set's slot (``layer_sets``; the declaring stack's
 is ``"target"``). Only a set of the pool's storage geometry (KV heads and head size) joins; a
 set with its own storage geometry is not supported yet and is refused, as is a name joined twice. Query heads are
-not storage: they belong to the attention over the pool, and startup compares them. Layer
+not storage: they belong to the attention over the pool, and startup compares them. A drafter
+with query heads of its own (a draft model) attends through a binding over its set,
+``AttentionConfig(kv_cache=..., layer_set=name, num_qo_heads=...)`` (FlashInfer only), which
+plans with a view of the set (``PagedKVConfig.geometry_of``): its layers, the pool's KV heads and
+head size, and its own query heads. Layer
 indices are global across a pool's sets, but a stack never sees that: each of its attention
 layers names the set (``Attention(kv_layer_set=name)``, likewise ``ParallelAttention``), and
 addresses its own layers ``0..n-1``. ``bind_resources`` resolves where the set sits
@@ -2269,11 +2286,6 @@ engine refuses, at load, a verifying node whose drafter's layer set is not bound
 layers, one attention layer each: a stack that forgot ``kv_layer_set`` would write the target's.
 Declare the pool's tunables (``page_size``, ``max_num_pages``) as for any pool: ``max_num_pages``
 counts pages of every layer, the drafter's included, as it always did.
-
-A target that builds and runs a drafter module (Qwen3) types it as ``HostedDrafterDecl``
-(``mstar/model/components/hosted_drafter.py``): ``num_draft_tokens``, ``prefill_steps()``,
-``verify_steps()``, ``build(...)``, and the module's ``prefill``. ``build`` allocates the module in
-the hosting node's ``NodePrecision`` (``materialize`` at ``drafter``, its path in the node).
 
 ``mstar/model/qwen3`` is the worked example: a plain Qwen3 node that, under a draft block,
 adds a DSpark drafter (``mstar/model/components/dspark``) whose layers join the target's KV
@@ -2312,6 +2324,9 @@ page in the graph unless it is set. FA3 plans every pass's extent on the device;
 the host, so a lagged drafter on FlashInfer runs synchronously. A lagged drafter
 can't rotate through LongRoPE positions, whose table ids keep no lagged copy;
 startup refuses it.
+``mstar/model/components/draft_model.py`` (Qwen3-0.6B for Qwen3-8B) is the example, and
+``mstar/model/components/eagle3.py`` is a carrying drafter with no lag that drafts over a reduced
+vocabulary through a ``TokenMap`` (``mstar.engine.resources.draft.token_map``).
 
 **Recurrent state (GDN).** A verify step runs a row's ``k + 1`` tokens through FlashInfer's
 recurrent multi-token kernel (``gated_delta_rule_mtp``) for their outputs, and through the

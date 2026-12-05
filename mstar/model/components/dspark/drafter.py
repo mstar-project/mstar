@@ -43,7 +43,7 @@ from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 from mstar.engine.resources.taps.config import TapSpec, TapStep
 from mstar.model.components.dspark.config import DSparkConfig
-from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl
+from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl, checkpoint_weights_dir
 from mstar.model.components.norm import RMSNorm
 
 # the KV label the drafter's layers write and attend under: the target's
@@ -143,18 +143,8 @@ class DSpark(HostedDrafterDecl):
 
 
     def _weights_dir(self) -> Path:
-        """``checkpoint_dir`` with its weights in it. A hub id's are fetched at the commit its config was read
-        at (the snapshot directory's name), so the weights and the prefix-cache root read one snapshot even if
-        the hub's branch moved since."""
-        from mstar.utils.hf_snapshot import resolve_snapshot_dir
-
-        directory = Path(self.checkpoint_dir or self.checkpoint)
-        if Path(self.checkpoint).is_dir():
-            return directory
-        return resolve_snapshot_dir(
-            self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
-            revision=directory.name if self.checkpoint_dir else None,
-        )
+        """``checkpoint_dir`` with its weights in it (`checkpoint_weights_dir`)."""
+        return checkpoint_weights_dir(self.checkpoint, self.checkpoint_dir, self.cache_dir)
 
 
 class DSparkDrafter(nn.Module, HostedDrafter):

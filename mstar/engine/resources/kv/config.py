@@ -199,6 +199,10 @@ class PagedKVConfig(KVConfig):
     # Derived, never declared: each layer set's slot among the layers, the declaring stack's
     # as TARGET_LAYER_SET, then each stack that joined (`join`)
     layer_sets: dict[str, LayerSetSlot] = field(default_factory=dict, init=False, repr=False, compare=False)
+    # Derived, never declared: the prefix index names page ``i`` by the chain key of page ``i + names_ahead``.
+    # 1 on a pool a drafter joins whose K/V at a page's last slot reads the next page's first token
+    # (`ChunkBoundary.FOLLOWING`, set by `drafter_resources`), so the name covers that token; 0 elsewhere.
+    names_ahead: int = field(default=0, init=False, repr=False, compare=False)
 
     def __post_init__(self):
         self._check_sizes()
@@ -239,6 +243,22 @@ class PagedKVConfig(KVConfig):
         # every token of every layer until the specs derive the window again
         self.keep_window(None, ())
         return slot
+
+    def geometry_of(self, name: str, num_qo_heads: int | None = None) -> "PagedKVConfig":
+        """A config of layer set ``name`` over this pool's pages, for an attention binding that plans with it:
+        the set's layers, the pool's KV heads and head size (the checkpoint's, which every set shares, `join`),
+        ``num_qo_heads`` query heads (the pool's when None), and the pool's pages and page size. A view for
+        planning, not a pool: it has no layer sets of its own and keeps no prefix cache."""
+        if name not in self.layer_sets:
+            raise ValueError(f"no layer set {name!r} in this pool; it has {sorted(self.layer_sets)}")
+        if len(self.groups) > 1:
+            raise ValueError(f"layer set {name!r}: a pool that keeps a sliding window has no view of one layer set")
+        return PagedKVConfig(
+            num_layers=self.layer_sets[name].num_layers, num_kv_heads=self.total_kv_heads, head_dim=self.head_dim,
+            num_qo_heads=self.total_qo_heads if num_qo_heads is None else num_qo_heads,
+            max_seq_len=self.max_seq_len, max_num_pages=self.max_num_pages, page_size=self.tokens_per_page,
+            layout=self.layout, prefix_cache=False,
+        )
 
     def keep_window(self, window: int | None, layers: tuple[int, ...]) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
@@ -1106,7 +1126,10 @@ class KVSpec(NodeResourceSpec):
             return None
         from mstar.engine.resources.kv.routing import KVRoutingMirror
 
-        return KVRoutingMirror(ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels)
+        return KVRoutingMirror(
+            ctx.num_replicas, self.config.num_units, self.config.tokens_per_page, labels,
+            names_ahead=getattr(self.config, "names_ahead", 0),
+        )
 
     def verify_capabilities(self, ctx) -> VerifyCapabilities:
         verify = None

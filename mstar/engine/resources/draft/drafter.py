@@ -46,8 +46,12 @@ class ChunkBoundary(Enum):
     """How a drafter's state at a prompt chunk's last row is built."""
     # not said: a chunked prompt is refused on the node
     UNDECLARED = "undeclared"
-    # its state at row ``p`` depends only on the target at ``p`` (DSpark)
+    # its state at row ``p`` depends only on rows up to ``p`` (DSpark: the target's at ``p``; a draft model)
     NONE = "none"
+    # its state at row ``p`` reads the prompt's token at ``p + 1`` (EAGLE-3): its prompt step brings each
+    # row's following token, built from the whole prompt before the cut, so a chunk's last row reads the next
+    # chunk's first (a hosted drafter declares it, `HostedDrafterDecl.prompt_inputs`)
+    FOLLOWING = "following"
 
 
 class CarrySpec(NamedTuple):
@@ -174,6 +178,7 @@ def drafter_resources(
     node's sampler as loop-back state `DRAFT_CARRY`. Anything a deployment
     chose is left for startup to refuse."""
     from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+    from mstar.engine.resources.recurrent.config import RecurrentStateSpec
     from mstar.engine.resources.sampler.config import LoopbackState, SamplerSpec
 
     needs = decl.needs
@@ -185,6 +190,15 @@ def drafter_resources(
         if not isinstance(pools[0].config, PagedKVConfig):
             raise ValueError(f"the drafter joins KV {needs.kv.kv_cache!r}, which is not a paged pool")
         pools[0].config.join(needs.kv)
+        if needs.chunk_boundary is ChunkBoundary.FOLLOWING:
+            # the drafter's K/V at a page's last slot reads the next page's first token, so the prefix index
+            # names each page by the next page's key, which covers that token
+            if any(isinstance(spec, RecurrentStateSpec) and spec.nodes & nodes for spec in out):
+                raise ValueError(
+                    "a drafter that reads each row's following token names the KV pool's pages a page ahead, "
+                    "which a recurrent pool's prefix snapshots, keyed by page, don't follow"
+                )
+            pools[0].config.names_ahead = 1
     kept = {}
     if needs.carry is not None:
         width, dtype = needs.carry

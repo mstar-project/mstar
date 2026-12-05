@@ -450,13 +450,17 @@ class AttentionManager(AttentionResource):
                     f"attention {spec.resource_key!r}: {', '.join(unsupported)} is unsupported over KV pool "
                     f"{spec.config.kv_cache!r}, which sets context_parallel"
                 )
-        if spec.config.layer_set is not None and backend != AttnBackend.FLASHINFER:
-            # a lagged drafter's binding plans each pass of its verify steps (`AttentionStep.lag`), which
-            # only FlashInfer's manager does
-            raise ValueError(
-                f"attention {spec.resource_key!r} attends over layer set {spec.config.layer_set!r} alone, which "
-                f"the {backend.value} backend doesn't support yet; use the flashinfer backend"
-            )
+        if spec.config.layer_set is not None:
+            if backend != AttnBackend.FLASHINFER:
+                # a lagged drafter's binding plans each pass of its verify steps (`AttentionStep.lag`), and
+                # plans with the set's query heads, which only FlashInfer's manager does
+                raise ValueError(
+                    f"attention {spec.resource_key!r} attends over layer set {spec.config.layer_set!r} alone, which "
+                    f"the {backend.value} backend doesn't support yet; use the flashinfer backend"
+                )
+            # its own view, sharded by its own query heads
+            kv_config = kv_config.geometry_of(spec.config.layer_set, spec.config.num_qo_heads)
+            kv_config.shard(info.head_shards)
         if backend == AttnBackend.DENSE:
             # A dense backend runs on FlashAttention-3 (AITER on ROCm). Where
             # that has no kernel for the GPU or does not import, the same pass

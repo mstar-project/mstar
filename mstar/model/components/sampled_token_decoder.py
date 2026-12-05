@@ -60,6 +60,7 @@ import os
 from collections.abc import Collection, Mapping, Sequence
 from dataclasses import replace
 from time import perf_counter
+from types import MappingProxyType
 from typing import Any
 
 import torch
@@ -72,12 +73,13 @@ from mstar.engine.accelerator_graph_config import (
     PackedAcceleratorGraphConfig,
     decode_rows_then_prompt,
 )
-from mstar.engine.resources.draft.drafter import Drafter, PrefillInputs, TargetOutput
+from mstar.engine.resources.draft.drafter import PrefillInputs, TargetOutput
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.sampler.config import SamplerStep
 from mstar.engine.resources.step import ResourceStep, Segment, SubmoduleStep
 from mstar.engine.resources.taps.resource import step_taps
 from mstar.engine.state import ArrayStep, SampleStep, at_last_token, last_sampled, position, sample
+from mstar.model.components.hosted_drafter import HostedDrafter
 from mstar.model.components.token_step import TokenStepNode
 from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, ROPE, SAMPLER
 from mstar.model.multimodal import MEDIA_LAYOUT, MediaEncoder, media_rows, media_walk_names, splice_media
@@ -157,6 +159,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     # at load (`NodeSubmodule.bind_draft`; `_block`). The gates read `_drafting`, not
     # `drafter`: an nn.Module drafter lives in `_modules`, which a class default would shadow.
     _drafting = False
+    # a hosted drafter's per-token prompt inputs (`HostedDrafterDecl.prompt_inputs`), by name
+    _prompt_inputs: Mapping[str, Any] = MappingProxyType({})
     # False captures nothing (`get_accelerator_graph_configs`)
     accelerator_graph = True
     _media_walks: frozenset[str] = frozenset()
@@ -168,7 +172,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         config: Any,
         encoders: Sequence[MediaEncoder] = (),
         text_prompts: bool = True,
-        drafter: Drafter | None = None,
+        drafter: HostedDrafter | None = None,
         accelerator_graph: bool = True,
     ):
         """``encoders`` are the model's media encoders, as its walks declare
@@ -188,7 +192,14 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         if drafter is not None:
             self.drafter = drafter
             self._drafting = True
+            self._prompt_inputs = dict(drafter.decl.prompt_inputs())
         self.token_stop = self.node_token_stop(config.stop_token_ids, self._encoders, text_prompts)
+
+    @property
+    def cuts_tensor_inputs(self) -> bool:
+        # a text prompt's only tensor inputs are its drafter's prompt inputs, which are cut with its ids
+        # (`split_inputs`), so the engine still probes the prefix cache for the prompt
+        return bool(self._prompt_inputs)
 
     @property
     def _block(self) -> int:
@@ -361,13 +372,21 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 compile_mode=self.capture_compile_mode(self.DECODE_WALK),
             ),
         ]
+        def prompt(n: int) -> ARNodeInputs:
+            row = ids(n)
+            row.tensor_inputs = {
+                name: torch.zeros(n, dtype=spec.dtype, device=device) for name, spec in self._prompt_inputs.items()
+            }
+            return row
+
         if self._text_prompts and self.CAPTURE_PREFILL:
             configs += [PackedAcceleratorGraphConfig(
                 capture_graph_walk=self.PREFILL_WALK,
                 capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
-                make_node_input=ids,
+                make_node_input=prompt,
                 capture_batch_sizes=self.PREFILL_CAPTURE_BATCH_SIZES,
                 compile_mode=self.capture_compile_mode(self.PREFILL_WALK),
+                input_seq_dims={name: 0 for name in self._prompt_inputs} or None,
             )]
         if self._text_prompts and self.CAPTURE_PREFILL and not self._drafting:
             # not supported on a verifying node: a verify walk in a combined walk would commit blocks no
@@ -499,6 +518,12 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         if self._drafting and graph_walk == self.DECODE_WALK:
             # a row's first verify step brings its prompt's token routed
             return ARNodeInputs(input_seq_len=self._block, input_ids=input_ids.reshape(-1)[-1:])
+        if self._prompt_inputs and graph_walk == self.PREFILL_WALK:
+            # built from the whole prompt and cut with the ids (`split_inputs`)
+            return ARNodeInputs(
+                input_seq_len=input_ids.shape[0], input_ids=input_ids,
+                tensor_inputs={name: spec.build(input_ids) for name, spec in self._prompt_inputs.items()},
+            )
         return ARNodeInputs(input_seq_len=input_ids.shape[0], input_ids=input_ids)
 
     def get_input_sequence_len(
@@ -524,7 +549,12 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         advance its tokens place: the advance through ``end`` less that
         through ``start``, so a row's chunks advance by the whole row's."""
         if graph_walk not in self._media_walks:
-            return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+            prompt = {name: inputs.tensor_inputs[name] for name in self._prompt_inputs if name in inputs.tensor_inputs}
+            if not prompt:
+                return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+            cut = super().split_inputs(graph_walk, fwd_info, replace(inputs, tensor_inputs={}), start, end)
+            cut.tensor_inputs = {name: values[start:end] for name, values in prompt.items()}
+            return cut
         cut = super().split_inputs(
             graph_walk, fwd_info, replace(inputs, tensor_inputs={}, resource_step_info=None), start, end,
         )
@@ -592,7 +622,16 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             return out
         out = {"input_ids": torch.cat([inp.input_ids for inp in inputs], dim=0)}
         self._pack_media(out, graph_walk, inputs)
+        self._pack_prompt_inputs(out, graph_walk, inputs)
         return out
+
+    def _pack_prompt_inputs(self, out: dict, graph_walk: str, inputs: list[ARNodeInputs]) -> None:
+        """A prompt step's drafter prompt inputs, each its rows' in row order."""
+        if graph_walk != self.PREFILL_WALK:
+            return
+        for name in self._prompt_inputs:
+            rows = [inp.tensor_inputs[name] for inp in inputs]
+            out[name] = to_device_nonblocking(rows[0] if len(rows) == 1 else torch.cat(rows), out["input_ids"].device)
 
     def _pack_media(self, out: dict, graph_walk: str, inputs: list[ARNodeInputs]) -> None:
         """A media step's ``MEDIA_EMBEDS``, its rows' in row order as the

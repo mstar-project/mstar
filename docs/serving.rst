@@ -1022,15 +1022,29 @@ one target pass) turns it on with a ``draft`` block; without one it decodes as u
 
    model_kwargs:
      draft:
-       method: dspark                              # the drafter
+       method: dspark                              # dspark | eagle3 | draft_model
        model: deepseek-ai/dspark_qwen3_8b_block7   # its checkpoint
-       num_draft_tokens: 7
+       num_draft_tokens: 7                         # k, which every method's block sets
        mode: auto                                  # auto | synchronous | asynchronous
 
 ``mode: auto`` runs asynchronously (the next step planned while one runs) where every rank
 can, which needs FlashAttention-3 on Hopper (see :doc:`installation`) and, until FA3's
 paged verify kernel is tested at wider spans, ``num_draft_tokens`` of at most 7, and
 synchronously otherwise, logging why; ``asynchronous`` refuses to start where it can't run.
+
+``method: eagle3`` (Qwen3; e.g. ``RedHatAI/Qwen3-8B-speculator.eagle3``) reads the
+``speculators`` library's checkpoints, and startup warns when ``k`` passes the depth the
+checkpoint names (its ``speculators_config``), where acceptance falls. Variants no supported
+checkpoint uses are refused at startup: more than one decoder layer, ``norm_before_fc``,
+``fc_norm``, ``norm_output``, parallel drafting, biases. ``method: draft_model`` (Qwen3; e.g.
+``Qwen/Qwen3-0.6B`` for Qwen3-8B) drafts with a smaller model of the target's family; startup warns
+past ``k = 4``, the largest ``k`` whose passes were measured to cost less than the target's verify
+step (``k = 3`` ran fastest; see :doc:`models`). Startup refuses a draft
+model outside the Qwen3 dense family, a mixture-of-experts or sliding-window one, and one with
+another vocabulary or tokenizer. Its
+attention's ``verify_backend`` defaults to ``auto``, which takes FA3 where it runs (Hopper), so
+asynchronous mode needs nothing set there; an explicit ``verify_backend: flashinfer`` plans on the
+host and keeps the node synchronous (``asynchronous`` refuses it).
 Unknown keys, and a block on a model that serves none, are refused before any worker
 starts. Requests on such a
 deployment can't ask for ``repetition_penalty`` other than 1, ``repetition_window``,

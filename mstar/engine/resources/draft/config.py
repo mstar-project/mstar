@@ -36,8 +36,12 @@ class DraftMethod:
 
 # The drafters the engine knows. A model may serve others (a test's scripted
 # drafter, say) by passing its own table to `DraftConfig.parse`.
+# Every method's config sets num_draft_tokens: what suits a drafter is its checkpoint's (EAGLE-3's trained depth)
+# or a measurement's (a draft model's cost), which the model warns past when it reads them.
 DSPARK = DraftMethod("dspark", needs_model=True)
-DRAFT_METHODS: Mapping[str, DraftMethod] = {m.name: m for m in (DSPARK,)}
+EAGLE3 = DraftMethod("eagle3", needs_model=True)
+DRAFT_MODEL = DraftMethod("draft_model", needs_model=True)
+DRAFT_METHODS: Mapping[str, DraftMethod] = {m.name: m for m in (DSPARK, EAGLE3, DRAFT_MODEL)}
 
 _KEYS = ("method", "model", "num_draft_tokens", "mode")
 
