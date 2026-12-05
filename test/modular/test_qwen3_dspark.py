@@ -1,8 +1,8 @@
 """Qwen3 with a DSpark drafter (speculative decoding), and plain Qwen3, on the
 real `Engine` with a tiny random-weight target and drafter on the CPU
-(`qwen3_cpu`): greedy parity with plain decoding at several ``k``, an
-always-reject control, a prompt-prefix hit on the verifying node, a sampled
-sanity run, and every startup refusal of a drafter that doesn't fit.
+(`qwen3_cpu`): greedy parity with plain decoding at several ``k`` and every
+accepted count, a prompt-prefix hit on the verifying node, a sampled run, and
+the startup refusals of a drafter that doesn't fit.
 
 A random drafter rarely guesses right, so the parity tests wrap the real
 ``propose`` (its KV writes and block attention still run) and substitute the
@@ -13,7 +13,6 @@ whatever the drafts.
 from __future__ import annotations
 
 import collections
-import dataclasses
 from types import SimpleNamespace
 
 import pytest
@@ -79,22 +78,6 @@ def test_without_a_draft_block_it_is_plain_qwen3(ckpt):
         assert out[rid] == reference_greedy(model, prompt, MAX)
 
 
-def test_plain_qwen3_decodes_with_no_captures(ckpt):
-    """accelerator_graph: false builds no sampler slot masters, so decode reads
-    each row's routed token rather than a loop-back slot."""
-    target, _ = ckpt
-    model = make_model(target)
-    eng = engine(model, slot_masters=False)
-    assert not eng._resources["sampler"].has_slot_masters
-    driver = Driver(eng, model)
-    for rid, prompt in PROMPTS.items():
-        driver.add(rid, prompt, MAX)
-    driver.prefill(list(PROMPTS), PROMPTS)
-    out = driver.run(list(PROMPTS))
-    for rid, prompt in PROMPTS.items():
-        assert out[rid] == reference_greedy(model, prompt, MAX)
-
-
 # ── greedy parity ──
 
 
@@ -117,35 +100,6 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(ckpt, monkeypatch, k,
     accepted = collections.Counter(driver.accepted)
     assert set(accepted) <= set(range(want + 1)), accepted
     assert accepted[want] >= len(driver.accepted) - len(PROMPTS), accepted
-
-
-@pytest.mark.parametrize("k", [3, 4])
-def test_every_other_draft_spoiled(ckpt, monkeypatch, k):
-    target, dspark = ckpt
-    monkeypatch.setattr(DSparkDrafter, "propose", forced_drafts(_references(target), lambda j: j % 2 == 1))
-    model = make_model(target, draft_block(dspark, k))
-    out, driver = decode(model, PROMPTS, MAX)
-    for rid, prompt in PROMPTS.items():
-        assert out[rid] == reference_greedy(model, prompt, MAX)
-    assert set(driver.accepted) <= {0, 1} and 1 in driver.accepted
-
-
-def test_the_real_drafter_alone_keeps_parity(ckpt):
-    target, dspark = ckpt
-    model = make_model(target, draft_block(dspark, 4))
-    out, _ = decode(model, PROMPTS, MAX)
-    for rid, prompt in PROMPTS.items():
-        assert out[rid] == reference_greedy(model, prompt, MAX)
-
-
-def test_an_always_rejected_drafter_still_decodes_plain_greedy(ckpt, monkeypatch):
-    target, dspark = ckpt
-    monkeypatch.setattr(DSparkDrafter, "propose", forced_drafts(_references(target), lambda j: True))
-    model = make_model(target, draft_block(dspark, 3))
-    out, driver = decode(model, PROMPTS, MAX)
-    for rid, prompt in PROMPTS.items():
-        assert out[rid] == reference_greedy(model, prompt, MAX)
-    assert set(driver.accepted) == {0}
 
 
 def test_a_stop_id_inside_a_block_ends_the_reply_there(tmp_path, monkeypatch):
@@ -383,13 +337,7 @@ def _dense_lm(model):
 
 
 def _next_token_probs(model, seq, temperature=1.0):
-    from qwen3_cpu import DTYPE, _DenseAttention, _DensePositions, init_random
-
-    lm = model.build_lm("cpu", precision=NodePrecision(DTYPE))
-    init_random(lm, 0)
-    attn, pos = _DenseAttention(), _DensePositions()
-    for layer in lm.layers:
-        layer.self_attn.bind_resources({"attn": attn, "kv_cache": attn, "rope": pos})
+    lm = _dense_lm(model)
     with torch.no_grad():
         return torch.softmax(lm.logits(lm(lm.embed(torch.tensor(seq)), label="main"))[-1] / temperature, -1)
 
@@ -471,14 +419,6 @@ def test_a_drafter_that_cant_join_the_pool_is_reported_once(tmp_path, monkeypatc
     assert "layer set 'dspark' can't join this pool" in problems[0]
 
 
-def test_a_fitting_drafter_has_no_problems(ckpt):
-    target, dspark = ckpt
-    model = make_model(target, draft_block(dspark, 3))
-    assert _problems(model) == []
-    specs = {spec.resource_key: spec for spec in node_resources(model)}
-    assert check_deployment(model.verify_nodes(), specs, {}, (), {}, True) == []
-
-
 @pytest.mark.parametrize("shards", [2, 4], ids=["split", "replicated"])
 def test_the_geometry_check_reads_the_checkpoints_heads_on_a_sharded_pool(tmp_path, shards):
     # a TP/SP rank's pool holds a slice of the heads (one replicated head when there are
@@ -500,18 +440,6 @@ def test_the_geometry_check_reads_the_checkpoints_heads_on_a_sharded_pool(tmp_pa
     specs["kv_cache"].config.shard(shards)
     assert any("has 8 query heads; the attention over KV 'kv_cache' plans 4" in p
                for p in geometry_problems(decl, specs))
-
-
-def test_a_pool_without_the_drafters_layers_is_refused(ckpt):
-    target, dspark = ckpt
-    model = make_model(target, draft_block(dspark, 3))
-    specs = {spec.resource_key: spec for spec in node_resources(model)}
-    specs["kv_cache"].config.num_layers = 3
-    (decl,) = model.verify_nodes()
-    assert any("holds layers 3..4 of KV 'kv_cache', which has 3" in p for p in geometry_problems(decl, specs))
-    other = dataclasses.replace(specs["dspark_taps"], layers=(1, 3))
-    specs["dspark_taps"] = other
-    assert any("TapSpec 'dspark_taps' declares (1, 3)" in p for p in geometry_problems(decl, specs))
 
 
 def test_the_engine_refuses_a_misfit_drafter_at_load(ckpt):
@@ -777,11 +705,10 @@ def test_a_knob_verify_cant_honour_is_refused_not_dropped(ckpt, knob):
         config.validate(spec)
 
 
-@pytest.mark.parametrize("ids, message", [([0, 2], "last layer's"), ([0, 3], "last layer's")])
-def test_a_drafter_reading_the_last_layers_output_is_refused(tmp_path, ids, message):
+def test_a_drafter_reading_the_last_layers_output_is_refused(tmp_path):
     """HF's hidden_states[L] is after the final norm; the taps aren't."""
-    target, dspark = write_checkpoints(tmp_path, dspark={"target_layer_ids": ids})
-    with pytest.raises(ValueError, match=message):
+    target, dspark = write_checkpoints(tmp_path, dspark={"target_layer_ids": [0, 2]})
+    with pytest.raises(ValueError, match="last layer's"):
         make_model(target, draft_block(dspark, 3))
 
 

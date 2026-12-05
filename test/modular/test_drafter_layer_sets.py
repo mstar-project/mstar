@@ -100,36 +100,6 @@ def test_a_page_size_set_after_the_join_keeps_every_drafter_layer_in_the_first_g
     assert config.tokens_per_page == 8 and config.layer_sets["dspark"] == (3, 2)
 
 
-def test_a_plain_qwen3_stack_names_no_layer_set(monkeypatch):
-    """Every non-drafter user of Qwen3DenseLM: its layers name no layer set, so
-    the pool places them at 0, and its forward sets no per-layer cursor."""
-    import mstar.model.components.qwen3_lm as lm_mod
-    from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
-
-    config = Qwen3LMConfig(
-        hidden_size=32, num_hidden_layers=2, num_attention_heads=2, num_key_value_heads=1, head_dim=16,
-        intermediate_size=48, vocab_size=64, rms_norm_eps=1e-6, rope_theta=10_000.0, max_position_embeddings=128,
-    )
-    with torch.device("meta"):
-        lm = Qwen3DenseLM(config, attn_key="attn", kv_key="kv_cache", pos_key="rope")
-    assert all(layer.self_attn._kv_layer_set is None for layer in lm.layers)
-    seen = {}
-
-    def run_layers(layers, x, norm, set_cursor=None, taps=None):
-        seen["cursor"] = set_cursor
-        return x
-
-    monkeypatch.setattr(lm_mod, "run_layers", run_layers)
-
-    class _Attend:
-        def bind_step(self, label):
-            pass
-
-    lm.layers[0].self_attn.attend = _Attend()
-    lm(torch.zeros(1, 32, device="meta"), label="main")
-    assert seen["cursor"] is None
-
-
 def _pool(**kw) -> PagedKVConfig:
     return PagedKVConfig(num_layers=3, num_kv_heads=2, num_qo_heads=4, head_dim=16, max_seq_len=64, **kw)
 

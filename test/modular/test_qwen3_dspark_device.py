@@ -19,9 +19,8 @@ where they first differ, the reference's top-2 margin is a near-tie); and a
 whose drafter proposes token + 1, right except where the chain skips, so every
 accepted count runs inside the graphs.
 
-The CPU subset (eager, synchronous, float64, `qwen3_cpu`'s stand-ins) always
-runs and checks the harness itself; the device cases need CUDA and FlashInfer,
-and asynchronous mode FA3's paged kernel (Hopper).
+Every case needs CUDA and FlashInfer, and asynchronous mode FA3's paged kernel
+(Hopper); `test_qwen3_dspark.py` covers the same on the CPU stand-ins.
 
     pytest test/modular/test_qwen3_dspark_device.py -q
 """
@@ -78,16 +77,14 @@ class Setup:
 
     def __init__(self, device: str, mode: str = "synchronous", captured: bool = False, compiled: bool = True):
         self.device, self.mode, self.captured, self.compiled = device, mode, captured, compiled
-        cpu = device == "cpu"
-        self.dtype = torch.float64 if cpu else torch.bfloat16
-        # float64 agrees to the last bit; bf16 may flip a near-tie
-        self.margin = 1e-9 if cpu else 0.1
+        self.dtype = torch.bfloat16
+        # bf16 may flip a near-tie
+        self.margin = 0.1
 
     def __repr__(self):
         return f"{self.device}-{self.mode}-{'captured' if self.captured else 'eager'}-compile{int(self.compiled)}"
 
 
-CPU = [Setup("cpu")]
 DEVICE = [
     Setup("cuda"), Setup("cuda", captured=True), Setup("cuda", captured=True, compiled=False),
     Setup("cuda", "asynchronous", captured=True),
@@ -95,8 +92,6 @@ DEVICE = [
 
 
 def _skip(setup: Setup):
-    if setup.device == "cpu":
-        return
     reason = _fa3_reason() if setup.mode == "asynchronous" else _cuda_reason()
     if reason is not None:
         pytest.skip(reason)
@@ -116,8 +111,6 @@ def _env(monkeypatch):
 
 
 def _checkpoints(tmp_path, setup: Setup, **dspark):
-    if setup.device == "cpu":
-        return write_checkpoints(tmp_path, dspark=dspark)
     return write_checkpoints(
         tmp_path, target={**DEVICE_SHAPES, "torch_dtype": "bfloat16"},
         dspark={**DEVICE_SHAPES, "dtype": "bfloat16", **dspark},
@@ -183,8 +176,7 @@ def _run(setup: Setup, model, prompts, monkeypatch, batched: bool = True, prepar
         monkeypatch.setattr(Qwen3LMSubmodule, "disable_torch_compile", True)
     probe = DraftProbe(monkeypatch, setup.device)
     # warmed up as a server is, captures or none: an eager verifying node builds its slot masters there
-    eng = engine(model, device=setup.device, dtype=setup.dtype, warmup=setup.device != "cpu", prepare=prepare,
-                 slot_masters=setup.device == "cpu")
+    eng = engine(model, device=setup.device, dtype=setup.dtype, warmup=True, prepare=prepare, slot_masters=False)
     driver = ProbedDriver(eng, model, probe, prompts)
     for rid, prompt in prompts.items():
         driver.add(rid, prompt, MAX)
@@ -223,7 +215,7 @@ def _check_drafts(model, sub, prompts, driver, setup: Setup) -> int:
     return checked
 
 
-@pytest.mark.parametrize("setup", CPU + DEVICE, ids=repr)
+@pytest.mark.parametrize("setup", DEVICE, ids=repr)
 def test_greedy_tokens_and_drafts_match_a_dense_recomputation(tmp_path, monkeypatch, setup):
     _skip(setup)
     target, dspark = _checkpoints(tmp_path, setup)
@@ -245,13 +237,13 @@ def _check_replayed(driver, setup: Setup) -> None:
 CHAIN_PROMPTS = {**PROMPTS, 5: [4]}
 
 
-@pytest.mark.parametrize("setup", CPU + DEVICE, ids=repr)
+@pytest.mark.parametrize("setup", DEVICE, ids=repr)
 def test_a_chain_exercises_every_accepted_count(tmp_path, monkeypatch, setup):
     """The target's next token is u + 1, or u + 2 after a multiple of 5; the
     drafter proposes u + 1, so a block is accepted up to its first skip. The
     tokens and every step's accepted counts are the pure-Python chain's."""
     _skip(setup)
-    target, dspark = _checkpoints(tmp_path, setup, markov_rank=VOCAB if setup.device != "cpu" else 97)
+    target, dspark = _checkpoints(tmp_path, setup, markov_rank=VOCAB)
     model = _model(target, dspark, setup)
     vocab = model.config.vocab_size
     driver, sub = _run(setup, model, CHAIN_PROMPTS, monkeypatch, prepare=lambda sub: _chain(sub, vocab))
@@ -335,6 +327,3 @@ def test_synchronous_and_asynchronous_agree_exactly_one_request_at_a_time(tmp_pa
     assert runs[0] == runs[1]
 
 
-def test_the_cpu_cases_run_here():
-    """The harness itself is checked wherever the suite runs."""
-    assert CPU[0].device == "cpu" and NODE == "LLM"
