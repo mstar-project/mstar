@@ -416,6 +416,15 @@ def test_marking_rows_of_caches_refuses_a_partial_frame():
         wmk.mark_pcm16([torch.zeros(wmk.hop + 1, dtype=torch.int16)], wmk.fresh_caches[None], [False])
 
 
+def test_a_batch_of_mismatched_lengths_marks_no_stream():
+    wmk = _watermarker()
+    streams = [WatermarkStream(), WatermarkStream()]
+    chunks = [torch.zeros(wmk.hop, dtype=torch.int16), torch.zeros(1, dtype=torch.int16)]
+    with pytest.raises(ValueError, match="zip"):
+        wmk.apply_pcm16(chunks, streams, [True])
+    assert not streams[0].finished and streams[0].caches is None, "a retry would find the first stream finished"
+
+
 def test_the_geometry_is_read_off_the_card_without_its_weights():
     """Every process that declares the watermark's state sizes it from the card, the generator built on ``meta``, and
     reads the frame it checks a codec against there too."""
