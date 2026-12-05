@@ -150,11 +150,6 @@ def test_specs_equal_the_hand_written_ones_under_a_resources_block(variant):
     _assert_equal_per_key(serving_resources(model, deployment), expected)
 
 
-@pytest.mark.parametrize("variant", VARIANTS)
-def test_the_port_writes_no_spec_by_hand(variant):
-    assert _make_model(variant).get_node_resources() == []
-
-
 def test_every_published_config_is_covered():
     stems = {path.stem for path in _published("ChatterboxModel")}
     assert stems == {

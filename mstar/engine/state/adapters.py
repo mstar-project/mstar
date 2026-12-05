@@ -153,14 +153,13 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand."""
+    """The specs ``model`` declares through `declare_state`."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
-    specs = build_specs(
+    return build_specs(
         declarations, kernel_settings=model.kernel_settings(), setup=setup,
         combined_walks=model.get_combined_graph_walks(),
     )
-    return specs + list(model.get_node_resources() or [])
 
 
 def _with_walks(model: "Model", declarations: Sequence[Array | Sampler], setup: "StateSetup") -> "StateSetup":

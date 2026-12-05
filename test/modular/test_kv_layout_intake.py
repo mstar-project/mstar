@@ -71,7 +71,7 @@ class _Model(StubModel):
     def checkpoint_path(self):
         return "/a/checkpoint"
 
-    def get_node_resources(self):
+    def node_specs(self):
         return [KVSpec(resource_key="kv", nodes={"llm"}, config=PagedKVConfig(
             num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=self._max_seq_len, max_num_pages=64, page_size=PS,
         ))]
@@ -251,9 +251,9 @@ def test_a_span_counts_its_advance_not_its_slots_against_the_context():
         loop_caps={"decode_loop": 50},
     )
 
-    cfg.validate(_Model(max_seq_len=90).get_node_resources()[0])
+    cfg.validate(_Model(max_seq_len=90).node_specs()[0])
     with pytest.raises(ValueError, match="past the model's context"):
-        cfg.validate(_Model(max_seq_len=89).get_node_resources()[0])
+        cfg.validate(_Model(max_seq_len=89).node_specs()[0])
 
 
 def test_a_request_that_asks_no_length_decodes_to_the_context(tmp_path, monkeypatch):

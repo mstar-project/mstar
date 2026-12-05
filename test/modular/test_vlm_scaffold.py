@@ -281,7 +281,7 @@ def test_two_intakes_may_share_a_placeholder():
         def _prompt_ids(self, parts, raw, **kwargs):
             return torch.tensor([1, unk, 2, unk, 3])
 
-        def get_node_resources(self):
+        def node_specs(self):
             return []
 
     model = object.__new__(Model)

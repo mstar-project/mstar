@@ -630,7 +630,7 @@ class _Declaring(_ToyModel):
     def kernel_settings(self):
         return self.settings
 
-    def get_node_resources(self):
+    def node_specs(self):
         return list(self.specs)
 
 
@@ -716,7 +716,7 @@ def test_validate_deployment_refuses_log_probs_on_several_draws(tmp_path):
 
 def test_validate_deployment_skips_building_specs_after_a_declaration_problem(tmp_path):
     class _NoSpecs(_Declaring):
-        def get_node_resources(self):
+        def node_specs(self):
             raise AssertionError("specs were built from a declaration with a problem")
 
     problems = _validation_problems(_NoSpecs(_kv(nodes={"dit"})), tmp_path)

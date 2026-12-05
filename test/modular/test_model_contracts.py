@@ -550,8 +550,8 @@ def test_qwen3_omni_checkpoint_min_p_turns_the_capability_on(tmp_path):
         audio_encoder=SimpleNamespace(encoder_layers=1, encoder_attention_heads=1, head_dim=8),
         vision=SimpleNamespace(depth=1, num_heads=1, head_dim=8),
     )
-    # the encoders' settings and the Thinker's LoRA spec need configs this one lacks
-    model.kernel_settings, model.get_node_resources = dict, list
+    # the encoders' settings need configs this one lacks
+    model.kernel_settings = dict
     specs = {s.resource_key: s for s in node_resources(model) if isinstance(s, SamplerSpec)}
     assert specs[THINKER_SAMPLER].enable_min_p and specs[TALKER_SAMPLER].enable_min_p
     assert not specs[CODE_PRED_SAMPLER].enable_min_p
