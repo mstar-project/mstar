@@ -435,13 +435,14 @@ QWEN3_5_9B_GDN = dict(num_k_heads=16, num_v_heads=32, head_k_dim=128, head_v_dim
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("rows", [16, 32, 64])
 def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows):
-    """The rerun at 16 rows and more, where the multi-token kernel runs its
-    wider-batch path, each row accepting a different count: every row's state
-    is finite and that of its prompt and kept tokens, to `STATE_REL`. On CUDA it
-    runs at Qwen3.5-9B's geometry: `CLOSED_GATE = -inf` gave NaN there once rows
-    times value heads pass 128, and passed at two value heads (why is a
-    hypothesis). The CPU case runs `gdn_cpu`'s stand-ins at the small geometry,
-    which checks the test itself."""
+    """The rerun at 16, 32 and 64 rows, each row accepting a different count:
+    every row's state is finite and that of its prompt and kept tokens, to
+    `STATE_REL`. On CUDA it runs at Qwen3.5-9B's geometry, 32 value heads, so
+    rows x value heads pass 128 and the multi-token kernel takes its
+    warp-specialized path (see `CLOSED_GATE`): in the review's runs this case
+    passed with `CLOSED_GATE = -inf` at two value heads and failed at 32. The
+    CPU case runs `gdn_cpu`'s stand-ins at the small geometry, which checks the
+    test itself."""
     from mstar.engine.resources.recurrent.config import DeltaNetGeometry
 
     if device == "cpu":
@@ -479,6 +480,37 @@ def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows
         assert torch.isfinite(vpool.block("state", 0)[slot]).all(), row
         assert _rel(vpool.block("state", 0)[slot], state) <= STATE_REL, row
         assert _rel(vpool.block("conv", 0)[slot], window) <= STATE_REL, row
+
+
+@pytest.mark.parametrize("rows", [4, 8, 64])
+def test_all_closed_gates_leave_the_state_bit_identical(rows):
+    """Every token's gates at `CLOSED_GATE`, at Qwen3.5-9B's 32 value heads: the rerun kernel passes each row's
+    state through bit for bit. 4 rows stay on FlashInfer's inline kernel (rows x value heads 128); 8 and 64 take
+    the warp-specialized one, where `-inf` gives NaN (see `CLOSED_GATE`). The slot past the rows is untouched."""
+    if (reason := _cuda_reason()) is not None:
+        pytest.skip(reason)
+    from flashinfer.gdn_decode import gated_delta_rule_mtp
+
+    from mstar.engine.resources.linear_attn.wrappers import CLOSED_GATE
+
+    g = QWEN3_5_9B_GDN
+    hk, hv, dk, dv, block = g["num_k_heads"], g["num_v_heads"], g["head_k_dim"], g["head_v_dim"], K + 1
+    gen = torch.Generator(device="cuda").manual_seed(rows)
+
+    def draw(*shape, dtype=torch.bfloat16):
+        return torch.randn(*shape, generator=gen, device="cuda").to(dtype)
+
+    state = draw(rows + 1, hv, dv, dk, dtype=torch.float32)
+    before = state.clone()
+    k, v = draw(rows, block, hk, dk), draw(rows, block, hv, dv)
+    closed = torch.full((rows, block, hv), CLOSED_GATE, dtype=torch.bfloat16, device="cuda")
+    out = torch.empty_like(v)
+    gated_delta_rule_mtp(
+        q=k, k=k, v=v, initial_state=state, initial_state_indices=torch.arange(rows, dtype=torch.int32, device="cuda"),
+        A_log=draw(hv, dtype=torch.float32), a=closed, dt_bias=draw(hv, dtype=torch.float32), b=closed,
+        scale=dk ** -0.5, output=out, disable_state_update=False, use_qk_l2norm=True,
+    )
+    assert torch.equal(state, before)
 
 
 @pytest.mark.parametrize("first_wrong", [None, 0, 1, 2])
