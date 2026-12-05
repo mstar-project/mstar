@@ -68,16 +68,14 @@ class _SyncHostPool(cpu_page_pool.CPUPagePool):
             super().__init__(config, kv_cache, arena)
 
     def copy_out(self, gpu_kv_cache, copies):
-        for host, device in self._paired(gpu_kv_cache):
-            for dst, src in zip(copies.cpu, copies.gpu, strict=True):
-                host[:, dst].copy_(device[:, src])
+        for dst, src in zip(copies.cpu, copies.gpu, strict=True):
+            self.cpu_kv_cache[:, dst].copy_(gpu_kv_cache[:, src])
 
     write = copy_out
 
     def copy_in(self, gpu_kv_cache, copies):
-        for host, device in self._paired(gpu_kv_cache):
-            for dst, src in zip(copies.gpu, copies.cpu, strict=True):
-                device[:, dst].copy_(host[:, src])
+        for dst, src in zip(copies.gpu, copies.cpu, strict=True):
+            gpu_kv_cache[:, dst].copy_(self.cpu_kv_cache[:, src])
 
     def record(self):
         return _Landed()
