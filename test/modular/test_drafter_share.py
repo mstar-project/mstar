@@ -22,11 +22,13 @@ DRAFT_MODEL = dict(architectures=["Qwen3ForCausalLM"], model_type="qwen3", hidde
                    num_attention_heads=4, num_key_value_heads=2, head_dim=16, intermediate_size=48, vocab_size=97,
                    rms_norm_eps=1e-6, rope_theta=10_000.0, max_position_embeddings=512, tie_word_embeddings=True,
                    torch_dtype="float32", use_sliding_window=False)
-# the EAGLE authors' Llama-style format, at the CPU target's sizes
-EAGLE3 = {"architectures": ["LlamaForCausalLMEagle3"], "draft_vocab_size": 97, "hidden_size": 32,
-          "intermediate_size": 48, "num_attention_heads": 4, "num_key_value_heads": 2, "num_hidden_layers": 1,
-          "head_dim": 16, "rms_norm_eps": 1e-6, "rope_theta": 10_000.0, "vocab_size": 97, "torch_dtype": "float32",
-          "eagle_config": {"eagle_aux_hidden_state_layer_ids": [0, 1, 2]}}
+# the speculators format, at the CPU target's sizes
+EAGLE3 = {"architectures": ["Eagle3Speculator"], "speculators_model_type": "eagle3", "draft_vocab_size": 97,
+          "eagle_aux_hidden_state_layer_ids": [0, 1, 2], "norm_before_residual": False, "torch_dtype": "float32",
+          "transformer_layer_config": {
+              "hidden_size": 32, "intermediate_size": 48, "num_attention_heads": 4, "num_key_value_heads": 2,
+              "num_hidden_layers": 1, "head_dim": 16, "rms_norm_eps": 1e-6, "rope_theta": 10_000.0, "vocab_size": 97,
+          }}
 
 
 def _qwen3_engine(tmp_path, monkeypatch, method: str):

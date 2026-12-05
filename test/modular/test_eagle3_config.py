@@ -1,5 +1,5 @@
-"""EAGLE-3's checkpoint configs (both formats), its refusals, its ``k`` and its declaration. The drafter's forward
-is checked end to end on the GPU, against RedHatAI/Qwen3-8B-speculator.eagle3."""
+"""EAGLE-3's checkpoint config (the speculators format), its refusals, its ``k`` and its declaration. The drafter's
+forward is checked end to end on the GPU, against RedHatAI/Qwen3-8B-speculator.eagle3."""
 from __future__ import annotations
 
 import json
@@ -24,24 +24,13 @@ SPECULATORS = {
         "num_key_value_heads": 8, "rms_norm_eps": 1e-6, "rope_theta": 1000000, "vocab_size": 151936,
     },
 }
-# the EAGLE authors' Llama-style format
-LLAMA = {
-    "architectures": ["LlamaForCausalLMEagle3"], "draft_vocab_size": 32000, "hidden_size": 4096,
-    "intermediate_size": 12288, "num_attention_heads": 32, "num_key_value_heads": 8, "num_hidden_layers": 1,
-    "rms_norm_eps": 1e-6, "rope_theta": 1000000, "vocab_size": 151936,
-    "eagle_config": {"eagle_aux_hidden_state_layer_ids": [1, 17, 32]},
-}
 
 
-def test_the_speculators_and_llama_formats_parse_to_one_config():
+def test_the_speculators_format_parses():
     spec = Eagle3Config.from_hf(SPECULATORS)
     assert (spec.hidden_size, spec.num_attention_heads, spec.num_key_value_heads, spec.head_dim) == (4096, 32, 8, 128)
     assert (spec.vocab_size, spec.draft_vocab_size, spec.target_hidden_size) == (151936, 32000, 4096)
-    assert spec.norm_before_residual and spec.trained_depth == 3 and spec.taps is None
-    assert spec.layer_prefix == "layers.0." and spec.rope_theta == 1e6
-    llama = Eagle3Config.from_hf(LLAMA)
-    assert llama.layer_prefix == "midlayer." and llama.taps == (1, 17, 32) and llama.trained_depth is None
-    assert not llama.norm_before_residual and llama.head_dim == 128
+    assert spec.norm_before_residual and spec.trained_depth == 3 and spec.taps is None and spec.rope_theta == 1e6
     # Qwen3-8B's 36 layers: the inputs of 2, 18 and 33
     assert default_taps(36) == (2, 18, 33)
 
@@ -62,10 +51,8 @@ def test_the_variants_no_reference_pair_uses_are_refused(change, why):
     hf = {**SPECULATORS, "transformer_layer_config": {**SPECULATORS["transformer_layer_config"], **change}}
     with pytest.raises(ValueError, match=why):
         Eagle3Config.from_hf(hf)
-    with pytest.raises(ValueError, match=why):
-        Eagle3Config.from_hf({**LLAMA, **change})
-    with pytest.raises(ValueError, match="not an EAGLE-3 checkpoint"):
-        Eagle3Config.from_hf({"model_type": "llama"})
+    with pytest.raises(ValueError, match="not a speculators EAGLE-3 checkpoint"):
+        Eagle3Config.from_hf({"model_type": "llama", "draft_vocab_size": 32000})
 
 
 def test_k_defaults_to_three_runs_to_seven_and_warns_past_the_trained_depth(caplog):
@@ -153,12 +140,10 @@ def test_every_drafter_parameter_has_the_checkpoints_shape():
         + list(stacked))
 
 
-def test_norm_before_residual_defaults_to_each_formats_reference():
-    """Absent from the config: the speculators library's default (True), the EAGLE authors' (False)."""
+def test_norm_before_residual_defaults_to_the_speculators_reference():
+    """Absent from the config: the speculators library's default (True)."""
     spec = {k: v for k, v in SPECULATORS.items() if k != "norm_before_residual"}
-    llama = {k: v for k, v in LLAMA.items() if k != "norm_before_residual"}
     assert Eagle3Config.from_hf(spec).norm_before_residual is True
-    assert Eagle3Config.from_hf(llama).norm_before_residual is False
     assert Eagle3Config.from_hf({**spec, "norm_before_residual": False}).norm_before_residual is False
 
 

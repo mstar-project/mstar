@@ -8,9 +8,8 @@ pass. Its output, before the final norm, is the carry across steps. Its K/V is o
 and it attends through the target's attention, so it needs no lag. The layer's attention input is the token's
 embedding and the hidden vector side by side (``2 * hidden`` wide), each RMS-normed first.
 
-Two checkpoint formats are read: the ``speculators`` library's (``speculators_model_type: eagle3``, the layer in
-``transformer_layer_config``) and the Llama-style one of the EAGLE authors (``draft_vocab_size`` beside a Llama config,
-weights under ``midlayer.``). Variants that no reference pair uses are refused: more than one layer,
+The ``speculators`` library's checkpoint format is read (``speculators_model_type: eagle3``, the layer in
+``transformer_layer_config``). Variants that no reference pair uses are refused: more than one layer,
 ``norm_before_fc``, ``fc_norm``, ``norm_output`` and parallel drafting.
 """
 from __future__ import annotations
@@ -67,29 +66,19 @@ class Eagle3Config:
     taps: tuple[int, ...] | None
     # the k it was trained to chain, when the checkpoint says
     trained_depth: int | None
-    # the Llama-style format names the layer's weights `midlayer.`
-    layer_prefix: str = "layers.0."
 
     @classmethod
     def from_hf(cls, hf: dict) -> Eagle3Config:
-        """The config of either format; ``ValueError`` names every refused variant."""
-        if hf.get("speculators_model_type") == "eagle3":
-            layer = dict(hf["transformer_layer_config"])
-            methods = (hf.get("speculators_config") or {}).get("proposal_methods") or []
-            depths = [m["speculative_tokens"] for m in methods if "speculative_tokens" in m]
-            depth = max(depths) if depths else None
-            taps = hf.get("eagle_aux_hidden_state_layer_ids")
-            prefix, flags = "layers.0.", {**layer, **hf}
-            # the speculators library's reference default
-            residual_normed = hf.get("norm_before_residual", True)
-        elif "draft_vocab_size" in hf:
-            layer = dict(hf)
-            depth = None
-            taps = (hf.get("eagle_config") or {}).get("eagle_aux_hidden_state_layer_ids")
-            prefix, flags = "midlayer.", hf
-            residual_normed = hf.get("norm_before_residual", False)
-        else:
-            raise ValueError("not an EAGLE-3 checkpoint: no speculators_model_type eagle3 and no draft_vocab_size")
+        """The config of a ``speculators`` checkpoint; ``ValueError`` names every refused variant."""
+        if hf.get("speculators_model_type") != "eagle3":
+            raise ValueError("not a speculators EAGLE-3 checkpoint (speculators_model_type eagle3); other EAGLE-3 "
+                             "checkpoint formats are not supported")
+        layer = dict(hf["transformer_layer_config"])
+        methods = (hf.get("speculators_config") or {}).get("proposal_methods") or []
+        depths = [m["speculative_tokens"] for m in methods if "speculative_tokens" in m]
+        depth = max(depths) if depths else None
+        taps = hf.get("eagle_aux_hidden_state_layer_ids")
+        flags = {**layer, **hf}
         problems = []
         if layer.get("num_hidden_layers", 1) != 1:
             problems.append(f"{layer['num_hidden_layers']} decoder layers (one is supported)")
@@ -112,8 +101,9 @@ class Eagle3Config:
             rope_theta=float(layer.get("rope_theta", 10_000.0)), vocab_size=layer["vocab_size"],
             draft_vocab_size=hf.get("draft_vocab_size") or layer["vocab_size"],
             target_hidden_size=hf.get("target_hidden_size") or hidden,
-            norm_before_residual=bool(residual_normed),
-            taps=None if taps is None else tuple(int(t) for t in taps), trained_depth=depth, layer_prefix=prefix,
+            # the speculators library's reference default
+            norm_before_residual=bool(hf.get("norm_before_residual", True)),
+            taps=None if taps is None else tuple(int(t) for t in taps), trained_depth=depth,
         )
 
 
@@ -244,10 +234,10 @@ class Eagle3Drafter(nn.Module, HostedDrafter):
         self.taps = None
 
     def load_weights(self, weights, target: nn.Module | None = None) -> None:
-        """The checkpoint's tensors (either format); ``t2d`` is derived, an embedding left out is the target's."""
+        """The checkpoint's tensors; ``t2d`` is derived, an embedding left out is the target's."""
         from mstar.model.loader import LLAMA_STACKED_PARAMS, load_hf_weights
 
-        prefix = self.decl.config.layer_prefix
+        prefix = "layers.0."
         renamed = []
         for name, tensor in weights:
             if name == "d2t":
