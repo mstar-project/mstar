@@ -51,6 +51,8 @@ _MAIN = "main"
 _VERDICT_DEADLINE_S = 300.0
 # the MTP seed's one layer
 _SEED = 0
+# a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
+MTP_NEXT = "mtp_next"
 
 
 class _Count(NamedTuple):
@@ -140,7 +142,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         verify = self.mtp_k > 0 and graph_walk == "decode"
         state = {KV: ArrayStep(verify=verify)}
         if self.config.dsa_long_context:
-            state[INDEX_KEYS] = ArrayStep()
+            # the keys sit on the latents' rows, whose settle takes a verify block's rejected ones back
+            state[INDEX_KEYS] = ArrayStep(verify=verify)
         if self.mtp_k > 0:
             state[MTP_SEED] = ArrayStep()
         if not verify:
@@ -160,7 +163,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             ],
             state=state,
             cg_key_info=(
-                prefill_capture_key(inp.chunk_start for inp in inputs)
+                prefill_capture_key(inputs, mid_prompt_eager=self.mtp_k > 0)
                 if self.config.dsa_long_context and graph_walk == "prefill" else None
             ),
         )
@@ -173,6 +176,13 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             return None
         return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
 
+    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        cut = super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        if self.mtp_k > 0 and graph_walk == "prefill" and end < inputs.input_seq_len:
+            # the MTP pass pairs a chunk's last row with the next chunk's first token, not the token it samples
+            cut.kwargs = {MTP_NEXT: inputs.input_ids[end:end + 1]}
+        return cut
+
     def cg_key_info(
         self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
         per_request_input_metadata: Mapping[int, InputMetadata] | None = None, **kwargs,
@@ -180,8 +190,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        return prefill_capture_key(meta.chunk_start for meta in (per_request_input_metadata or {}).values())
-
+        return prefill_capture_key((per_request_input_metadata or {}).values(), mid_prompt_eager=self.mtp_k > 0)
     def step_is_input_free(self, graph_walk: str) -> bool:
         # every decode row spans one block, as the capture's template row does, and declares nothing else
         return graph_walk == "decode"
@@ -379,9 +388,17 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         if self.mtp_k > 0 and graph_walk == "decode":
             self._open_mailbox(engine_inputs)
             return {}
-        return {
+        packed = {
             "input_ids": inputs[0].input_ids if len(inputs) == 1 else torch.cat([inp.input_ids for inp in inputs]),
         }
+        if any(MTP_NEXT in inp.kwargs for inp in inputs):
+            # each request's next chunk's first token, -1 where the chunk ends its prompt and pairs its sampled token
+            device = packed["input_ids"].device
+            packed[MTP_NEXT] = torch.cat([
+                inp.kwargs[MTP_NEXT].to(device) if MTP_NEXT in inp.kwargs else torch.full((1,), -1, device=device)
+                for inp in inputs
+            ]).long()
+        return packed
 
     def _hidden(
         self,
@@ -413,6 +430,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
         input_ids: torch.Tensor | None = None,
+        mtp_next: torch.Tensor | None = None,
         **kwargs,
     ) -> dict[str, NameToTensorList]:
         if self.mtp_k > 0 and graph_walk == "decode":
@@ -420,7 +438,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # captured, a slice of the slot's buffer
         position_ids = positions(self.kv)[: input_ids.shape[0]]
         if self.mtp_k > 0 and graph_walk == "prefill":
-            return self._mtp_prefill(engine_inputs, input_ids, position_ids)
+            return self._mtp_prefill(engine_inputs, input_ids, position_ids, mtp_next)
         if graph_walk not in ("prefill", "decode"):
             raise ValueError(f"Batched forward not supported for graph walk: {graph_walk!r}")
         rows = None
@@ -447,10 +465,13 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     def _mtp_prefill(
         self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, position_ids: torch.Tensor,
+        mtp_next: torch.Tensor | None = None,
     ) -> dict[str, NameToTensorList]:
         """The trunk over the prompt and its sampled token, then the MTP pass over every prompt
         row (each request's last row pairs with its sampled token): it fills the MTP plane and
-        seeds the first decode step."""
+        seeds the first decode step. ``mtp_next`` (`MTP_NEXT`): per request, the next chunk's first
+        token where its chunk doesn't end the prompt (-1 where it does), which that last row pairs
+        with; such a chunk's seed is written again by the chunk that ends the prompt."""
         lm = self.language_model
         hidden = self._hidden(input_ids, position_ids)
         last = self._last_row_index(input_ids.shape[0], input_ids.device)
@@ -458,7 +479,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # roll, not a shifted copy into empty memory: a captured bucket's tail is padding,
         # and every row must hold a valid id for the embedding
         nxt = torch.roll(input_ids, -1)
-        nxt.index_copy_(0, last, new_tokens.to(nxt.dtype))
+        paired = new_tokens.to(nxt.dtype)
+        if mtp_next is not None:
+            paired = torch.where(mtp_next >= 0, mtp_next.to(nxt.dtype), paired)
+        nxt.index_copy_(0, last, paired)
         # the MTP plane pairs the trunk's post-final-norm state, as the reference does
         h_head, _ = lm.mtp(lm.model.embed_tokens(nxt), hidden, position_ids + 1)
         self._write_seed(h_head.index_select(0, last), new_tokens.long())

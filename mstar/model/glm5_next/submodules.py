@@ -340,7 +340,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        return prefill_capture_key(meta.chunk_start for meta in (per_request_input_metadata or {}).values())
+        return prefill_capture_key((per_request_input_metadata or {}).values())
 
     def _check_mtp_sampling(self, fwd_info: CurrentForwardPassInfo) -> None:
         """MTP verifies by argmax: refuse what it would silently ignore."""
@@ -393,7 +393,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             state[MTP_SEED] = ArrayStep()
         key = None
         if self.config.dsa_long_context and graph_walk == "prefill":
-            key = prefill_capture_key(inp.chunk_start for inp in inputs)
+            key = prefill_capture_key(inputs)
         return SubmoduleStep(segments=segments, state=state, cg_key_info=key)
 
     def step_is_input_free(self, graph_walk: str) -> bool:
