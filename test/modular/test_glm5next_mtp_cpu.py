@@ -648,9 +648,25 @@ def test_mtp_past_index_topk_equals_greedy_without_mtp(long_reference, k, drafts
 def test_a_chunked_mtp_prefill_seeds_as_a_whole_one(long_reference):
     """A chunk short of its prompt's end pairs its last MTP row with the next chunk's first token, which its split
     carries, and keeps position 0's zeroed embedding to the prompt's first chunk: chunked, both prompts seed and emit
-    as prefilled whole."""
-    engine, _, _ = _build_engine(3, long_context=True)
-    assert _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS, chunk=32) == long_reference
+    as prefilled whole. The seed is compared too: verify emits greedy's tokens whatever the drafts, so a mispaired row
+    shows only there."""
+
+    def run(chunk):
+        engine, sub, _ = _build_engine(3, long_context=True)
+        seeds, write_seed = [], sub._mtp_seed
+
+        def record(hidden, token):
+            seeds.append(hidden.clone())
+            write_seed(hidden, token)
+
+        sub._mtp_seed = record
+        return _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS, chunk=chunk), seeds
+
+    whole, whole_seeds = run(None)
+    chunked, chunked_seeds = run(32)
+    assert whole == chunked == long_reference
+    # both prompts end on the third 32-token step, which seeds them as the one whole prefill does
+    torch.testing.assert_close(chunked_seeds[2], whole_seeds[0], atol=1e-5, rtol=0)
 
 
 def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
