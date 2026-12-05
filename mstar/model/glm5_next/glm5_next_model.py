@@ -242,7 +242,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         # The prompt's ids key its pages for prefix reuse, the DSA index keys on them and the KDA state's snapshots
         # beside them, and so do the reply's: the stop check's rows carry its ids. Not under MTP, until a rerun of
         # #406's six 482k-token multikey cases with the cache on and off: with both on, one was answered wrong
-        # every run there, for a cause not yet found.
+        # every run there, for a cause not yet found. Nor until a hit leases one page fewer under MTP: the MTP layer's
+        # row for a cached page's last token paired the token after the page as the request that filled it had it.
         if self.config.mtp_num_draft_tokens:
             return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
         return {KV_CACHE: {"main": KVLabel(

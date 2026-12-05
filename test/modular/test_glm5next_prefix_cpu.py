@@ -28,7 +28,7 @@ from mstar.engine.resources.kv.config import KVReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state.adapters import kv_layouts
-from mstar.model.base import KVLabel, PrefixKeys, keyed_labels, serving_resources
+from mstar.model.base import PrefixKeys, keyed_labels, serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
 from mstar.model.glm5_next.config import KDA_STATE, KV_CACHE, PROMPT_LEN, SAMPLER, Glm5NextModelConfig
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights_after_loading
@@ -41,18 +41,9 @@ MAX_TOKENS = 64
 _PATHS = pytest.mark.parametrize("long_context", [False, True], ids=["dense", "dsa"])
 
 
-class _KeyedUnderMtp(Glm5NextModel):
-    """Keys the prompt under MTP too, as the shipped model will once #406's 482k-token case is rerun."""
-
-    def kv_labels(self):
-        return {KV_CACHE: {"main": KVLabel(
-            growth=(("decode", "decode_loop"),), keys=PrefixKeys("text_inputs", ("prefill",)),
-        )}}
-
-
 def _model(long_context: bool, k: int = 0) -> Glm5NextModel:
     """``long_context``: past index_topk (64) on the DSA path; else dense MLA, its index_topk raised to the window."""
-    model = (_KeyedUnderMtp if k else Glm5NextModel)(
+    model = Glm5NextModel(
         "x", config_variant="reduced", tokenizer_mode="byte", kda_conv_dtype=torch.float32, kda_max_requests=4,
         mtp_num_draft_tokens=k,
     )
@@ -206,19 +197,11 @@ def test_a_prompt_past_a_cached_prefix_decodes_as_a_cold_run(long_context):
     assert got.tokens == ref.tokens, "a prefix hit changed the greedy output"
 
 
-@_PATHS
-def test_under_mtp_a_keyed_prompt_past_a_cached_prefix_decodes_as_a_cold_run(long_context):
-    """The draft seed is its own Value, which the prefill rewrites: it keeps no cache shut, so a model that keys its
-    prompts under MTP serves the hit, and the verify steps after it emit what a cold engine's do."""
-    got, ref, page = _past_a_cached_prefix(long_context, k=3)
-    b_len = len(SHARED + " but the second one asks something else.")
-    assert got.prefilled == {"b": b_len - len(SHARED) // page * page, "c": len(OTHER)}
-    assert got.tokens == ref.tokens, "a prefix hit under MTP changed the greedy output"
-
-
 def test_mtp_keys_no_prompt_until_the_long_case_is_rerun():
     """With the prefix cache and MTP both on, #406 answered one of six 482k-token multikey cases wrong every run, for a
-    cause not yet found: until an 8-GPU rerun, MTP keys nothing, and the prompt alone is keyed without it."""
+    cause not yet found. A hit would also reuse the MTP layer's row for a cached page's last token, which paired the
+    token after the page as the request that filled it had it. Until an 8-GPU rerun and a hit that leases one page
+    fewer under MTP, MTP keys nothing, and the prompt alone is keyed without it."""
     assert keyed_labels(Glm5NextModel("x", tokenizer_mode="byte", mtp_num_draft_tokens=3)) == {}
     (label,) = keyed_labels(Glm5NextModel("x", tokenizer_mode="byte"))[KV_CACHE].values()
     assert label.keys == PrefixKeys("text_inputs", ("prefill",), growth=True)

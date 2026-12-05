@@ -749,7 +749,9 @@ pools from free memory yet):
 snapshots at page boundaries, and its replies too at one rank (the stop check's rows carry their
 ids). With MTP on it keys nothing, until #406's six 482k-token multikey cases, one of which was
 answered wrong every run with the prefix cache and MTP both on, are rerun on 8 GPUs with the
-cache on and off. With ``dsa_long_context`` a prefill past a cached prefix runs eager, since DSA
+cache on and off, and until a hit leases one page fewer under MTP: the MTP layer's row for a
+cached page's last token holds the token after the page as the first request had it. With
+``dsa_long_context`` a prefill past a cached prefix runs eager, since DSA
 scores a captured prefill's rows within its bucket; a dense one stays on its captures.
 
 **Prefill graphs.** A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch),
