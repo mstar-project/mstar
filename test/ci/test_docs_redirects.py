@@ -170,6 +170,29 @@ class RedirectTests(unittest.TestCase):
                     if anchor:
                         self.assertIn(anchor, mdx_anchors(target), f"no ID {anchor} on {target.relative_to(SITE)}")
 
+    def test_mintlify_ids_from_before_the_rewrite_resolve(self):
+        # The 577 heading and element IDs the Mintlify pages had at 8d1b0ad7b1, before the docs rewrite (#1629)
+        # moved sections between pages. Each still opens on its page, where a moved section leaves an
+        # <a id> beside the link to its new page, or through a page redirect in docs.json.
+        listing = (DOCS / "old_mintlify_ids.txt").read_text()
+        self.assertEqual(hashlib.sha256(listing.encode()).hexdigest(),
+                         "f1d5394afcf7d21dff93ddc80f36fba988aeb02ca78131a90a316dc3f36b14d3",
+                         "an ID was dropped from docs/old_mintlify_ids.txt")
+        redirects = {r["source"]: r["destination"]
+                     for r in json.loads((SITE / "docs.json").read_text()).get("redirects", [])}
+        pages = main_pages()
+        for old in [*listing.splitlines(), *(source.lstrip("/") for source in redirects)]:
+            page, _, anchor = old.partition("#")
+            with self.subTest(old=old):
+                target = guide_file(page).resolve()
+                if target not in pages:
+                    self.assertIn(f"/{page}", redirects, "the page is gone and docs.json does not redirect it")
+                    link = urlsplit(redirects[f"/{page}"])
+                    target, anchor = guide_file(link.path).resolve(), link.fragment
+                    self.assertIn(target, pages, "the redirect's destination page does not exist")
+                if anchor:
+                    self.assertIn(anchor, mdx_anchors(target), f"no ID {anchor} on {target.relative_to(SITE)}")
+
     def test_old_sections_in_a_browser(self):
         # Run each generated script with the same URL API as a browser.
         cases = []

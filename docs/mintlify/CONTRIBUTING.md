@@ -175,3 +175,8 @@ git ls-tree -r --name-only 04f999e26b1b | grep '\.html$' | grep -v '^_static/' |
 git ls-tree -r --name-only f3b0a5efb1 | grep '\.html$' | grep -v '^_static/' | sort | comm -23 - <(sort docs/old_site_paths.txt) | diff - <(sort docs/old_site_paths_added.txt)
 python3 scripts/docs/redirect_site.py /tmp/redirect-site
 ```
+
+Links to these pages from before the rewrite keep working too. `docs/old_mintlify_ids.txt`
+lists every heading and element ID the pages had at `8d1b0ad7b1`, and the same test fails
+unless each still opens. When a section moves to another page, leave an `<a id>` with its
+old ID next to the link to its new home. When a page goes, add a redirect to `docs.json`.
