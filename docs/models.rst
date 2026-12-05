@@ -608,7 +608,10 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   the tools out of the prompt, or ``required`` or a named function, which the prompt forces
   by opening the call, so that reply does not reason; ``parallel_tool_calls: false`` ends the
   reply at its first call. A call to a function the request did not offer stays text, and
-  the deprecated ``functions`` and ``function_call`` are a 400. ``stop`` takes up to 4
+  the deprecated ``functions`` and ``function_call`` are a 400 unless they are off
+  (``functions: []``, ``function_call: "auto"`` or ``"none"``). A chat lists at most
+  10,000 messages, 1,000 tools, and 100,000 content parts and past calls in all, and a
+  checkpoint whose tokenizer has no chat template refuses one. ``stop`` takes up to 4
   strings of up to 256 characters, matched on the answer. ``enable_thinking``,
   ``reasoning_effort`` and ``clear_thinking`` reach the template, flat in the body or under
   ``chat_template_kwargs``, which drops any other key. GLM-5.3-Flash always reasons, so

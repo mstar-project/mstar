@@ -208,7 +208,7 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 
-  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`. The chat APIs report a reply that used its whole budget without sampling a stop ID as cut (`finish_reason: "length"`), so a model that declares no stop IDs is `length` whenever it fills its budget.
+  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`. The chat APIs report a reply that used its whole budget without sampling a stop ID as cut (`finish_reason: "length"`), so a model that declares no stop IDs is `length` whenever it fills its budget. A reply whose tool calls all closed is still `tool_calls`.
 
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 
