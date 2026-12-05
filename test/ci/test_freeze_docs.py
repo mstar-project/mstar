@@ -62,6 +62,17 @@ class FreezeDocsTests(unittest.TestCase):
                 unfrozen += [m for m in re.findall(r'(?:\]\(|")/([^)"\s#]*)', text) if m.rstrip("/") in pages]
         self.assertEqual(unfrozen, [], "a frozen page would follow main through these")
 
+    def test_frozen_pages_clone_and_link_the_release_tag(self):
+        main_refs = []
+        for path in self.frozen.rglob("*"):
+            if path.is_file():
+                text = path.read_text()
+                main_refs += freeze_docs.MAIN_REF.findall(text)
+                if f"git clone {freeze_docs.REPO_URL}" in text:
+                    main_refs.append(path.name)
+        self.assertEqual(main_refs, [], "a frozen page would install or link main instead of its release")
+        self.assertIn("git clone --branch v9.9.9 ", (self.frozen / "quickstart.mdx").read_text())
+
     def test_a_frozen_version_is_never_rewritten(self):
         with self.assertRaises(AssertionError):
             freeze_docs.freeze(self.docs, "9.9.9")

@@ -19,6 +19,8 @@ Write for someone who knows Python and GPUs and has never used M*.
   or selling words such as "simply", "seamless" or "powerful".
 - Use "we" only for where the project stands, as in "we test on H100 and H200".
 - Describe `main` as it is. "New", "now supports" and "recently" go stale.
+- Install from a source checkout, as in `uv pip install --torch-backend=auto -e '.[bagel]'`.
+  The wheel on PyPI is the last release, which can lack what a page describes.
 
 ### What stays out
 
@@ -136,8 +138,8 @@ python scripts/freeze_docs.py <version>
 ```
 
 `<version>` is the version in `pyproject.toml`, without the v. The script copies every page and
-snippet under `v/<version>/`, adds the version to the version menu in `docs.json`, and links it
-from the banner. A frozen copy is not edited afterwards, except to fix an error in it.
+snippet under `v/<version>/`, points their clone commands and GitHub links at the tag
+`v<version>`, adds the version to the version menu in `docs.json`, and links it from the banner. A frozen copy is not edited afterwards, except to fix an error in it.
 
 ## Migration status
 

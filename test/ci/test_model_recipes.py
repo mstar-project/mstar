@@ -359,10 +359,11 @@ class ModelRecipeTests(unittest.TestCase):
         for cmd in args:
             if cmd[:2] == ["pip", "install"] or cmd[:3] == ["uv", "pip", "install"]:
                 for arg in cmd:
-                    if arg.startswith("mstar-ai["):
+                    if arg.startswith(".["):
                         self.assertEqual(cmd[:3], ["uv", "pip", "install"], f"{name}: CUDA-aware install")
                         self.assertIn("--torch-backend=auto", cmd, f"{name}: CUDA-aware install")
-                        installs.append(Requirement(arg).extras)
+                        self.assertIn("-e", cmd, f"{name}: the docs describe main, so recipes install the checkout")
+                        installs.append(Requirement("mstar-ai" + arg[1:]).extras)
         self.assertEqual(installs, [expected], f"{name}: install extras")
         launches = [self.cli.parse_args(cmd[1:]) for cmd in args if cmd[:2] == ["mstar", "serve"]]
         self.assertEqual([launch.model for launch in launches], [name], f"{name}: launch command")

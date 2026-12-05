@@ -19,10 +19,10 @@ Enable metrics to see whether a slowdown begins before admission, inside the wor
 
 ## Enable metrics {#enable}
 
-Install the `metrics` extra alongside the model’s dependencies and pass `--enable-metrics`. For a [Kokoro](/models/kokoro#serve) deployment:
+Install the `metrics` extra alongside the model’s dependencies, in your [source checkout](/installation#install-from-source), and pass `--enable-metrics`. For a [Kokoro](/models/kokoro#serve) deployment:
 
 ```bash
-uv pip install --torch-backend=auto 'mstar-ai[kokoro,metrics]'
+uv pip install --torch-backend=auto -e '.[kokoro,metrics]'
 mstar serve kokoro --enable-metrics
 ```
 

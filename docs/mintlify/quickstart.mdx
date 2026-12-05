@@ -9,21 +9,28 @@ This page starts BAGEL, a unified multimodal model (UMM) that answers questions 
 You need:
 
 - A Linux machine with one NVIDIA GPU that has more than 30 GB of memory. BAGEL's [weights](https://huggingface.co/ByteDance-Seed/BAGEL-7B-MoT) are about 30 GB, so a 24 GB GPU is too small.
-- Python 3.12, [uv](https://docs.astral.sh/uv/), and a [CUDA toolkit compatible with your PyTorch](/installation#cuda-toolkit).
+- Python 3.12, [uv](https://docs.astral.sh/uv/), [rustup](https://rustup.rs/), a C/C++ compiler, and a [CUDA toolkit compatible with your PyTorch](/installation#cuda-toolkit).
 - About 30 GB of disk for the weights, plus space for dependencies and compiled kernels.
 
 For AMD and Intel GPUs, see [hardware support](/hardware).
 
 ## Start the server {#start-a-server}
 
-In one terminal, create a virtual environment, install M\*, and start the server. The `bagel` extra adds the libraries BAGEL needs, such as `transformers`, which the base package leaves out.
+These docs describe the `main` branch, so this page builds M\* from a clone of it. In one terminal, clone the repository, create a virtual environment, install M\* with the `bagel` extra, build its two Rust components, and start the server. The `bagel` extra adds the libraries BAGEL needs, such as `transformers`, which the base package leaves out.
 
 ```bash
+git clone https://github.com/mstar-project/mstar.git
+cd mstar
 uv venv --python 3.12 --seed
 source .venv/bin/activate
-uv pip install --torch-backend=auto 'mstar-ai[bagel]'
+uv pip install --torch-backend=auto -e '.[bagel]'
+uv pip install maturin
+maturin develop --release -m rust/Cargo.toml
+cargo build --release --manifest-path rust/server/Cargo.toml
 mstar serve bagel --host 127.0.0.1 --gpus 0
 ```
+
+[Build from source](/installation#install-from-source) explains the two Rust builds. To install the latest release from PyPI instead, see [Install the Linux wheel](/installation#install-from-pypi). The release can be behind these pages.
 
 `--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
 

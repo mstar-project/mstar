@@ -27,7 +27,7 @@ The [Whisper recipe](/models/whisper-qwen-asr#options) lists the settings for fi
 ## Transcribe a file with word times {#transcribe-a-file}
 
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
+uv pip install --torch-backend=auto -e '.[asr]'
 mstar serve whisper_large_v3_turbo
 ```
 

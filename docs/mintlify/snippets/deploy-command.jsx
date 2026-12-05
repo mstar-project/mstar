@@ -42,7 +42,7 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
   const gpus = (n) => (n === 1 ? "1 GPU" : n + " GPUs");
   const counts = [...new Set(checkpoint.configs.map((c) => c.gpus))].sort((a, b) => a - b);
   const lines = [
-    `uv pip install --torch-backend=auto "mstar-ai[${(checkpoint.extras || [extra]).join(",")}]"`,
+    `uv pip install --torch-backend=auto -e '.[${(checkpoint.extras || [extra]).join(",")}]'`,
     ...(checkpoint.setup || []),
     isDefault ? `mstar serve ${checkpoint.key}` : `mstar serve ${checkpoint.key} \\\n  --config configs/${config.file}`,
   ];
@@ -126,8 +126,9 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
         <a href={"#" + (checkpoint.request || request)}>Send a request</a>
       </p>
       <p className="mstar-deploy-own">
-        These configs are in the repo's configs folder. To start from one with the wheel installed, or to
-        write your own, see <a href="/serving#custom-configs">Use your own config</a>.
+        Run these in your M* checkout, set up as in <a href="/installation#install-from-source">Build from
+        source</a>. The configs are in its configs folder, and <a href="/serving#custom-configs">Use your own
+        config</a> shows how to write one.
       </p>
     </div>
   );

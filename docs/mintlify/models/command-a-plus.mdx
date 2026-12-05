@@ -29,15 +29,15 @@ Point `CUDA_HOME` at a toolkit matching PyTorch. Download the checkpoint before 
 The default `command_a_plus_tp4.yaml` splits the model over four GPUs. Support is experimental: greedy decoding has been run on four GB200s at TP4 ([#379](https://github.com/mstar-project/mstar/pull/379)).
 
 ```bash
-uv pip install --torch-backend=auto "mstar-ai[command_a_plus]"
+uv pip install --torch-backend=auto -e '.[command_a_plus]'
 hf download CohereLabs/command-a-plus-05-2026-bf16 \
   --revision 5fb6fde5fd12ff89356aae552e11883bc49f069b --local-dir ./command-a-plus-bf16
 ```
 
-Copy the four-GPU config from the installed wheel. For a source checkout, use `cp configs/command_a_plus_tp4.yaml command-a-plus.yaml`.
+Copy the four-GPU config:
 
 ```bash
-cp "$(python -c 'from importlib.resources import files; print(files("mstar.default_configs") / "command_a_plus_tp4.yaml")')" command-a-plus.yaml
+cp configs/command_a_plus_tp4.yaml command-a-plus.yaml
 ```
 
 In the copy, add `checkpoint_dir` to the existing `model_kwargs` block. On four 141 GB GPUs, also set `resources.kv_cache.max_num_pages` to 2048.
