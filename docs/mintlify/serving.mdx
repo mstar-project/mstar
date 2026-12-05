@@ -58,7 +58,7 @@ resources:
 
 A single-rank replica can reuse prefixes cached on that replica. To share prefix decisions across ranks in a TP group, set `prefix_cache_tp: true` and `cpu_offload_pages: 0`. All nodes and walks that use that pool must run in that one group. [Replica routing](#data-parallelism)
 
-Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs`. Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](/contributing/state-contract)
+Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs` (a top-level field on `/v1/chat/completions`, `/v1/messages` and `/v1/responses`). Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](/contributing/state-contract)
 
 `dtype`, for example `dtype: bfloat16`, sets the dtype a resource stores in, or the dtype an attention plans its kernel in. Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. The value is a torch dtype name such as `bfloat16` or `torch.bfloat16`, and must be a float of 16 bits or more. fp8 and fp4 fail at load, since a quantized cache needs scales rather than a cast. FlashInfer and dense attention take float16 and bfloat16 only, so a float32 paged cache read through them fails at load. Without `dtype`, a resource takes the dtype the model declares for it, then, for an attention, its KV cache’s dtype, then the dtype its nodes compute in. A recurrent pool sets its state’s dtype with `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype)
 
@@ -136,7 +136,7 @@ Both launchers bind `0.0.0.0` by default. For local use, pass `--host 127.0.0.1`
 
 The server warns at startup if authentication is disabled. Passing an empty `--api-key` after shell expansion turns it off even if the environment contains a key. With authentication enabled, protected WebSocket handshakes also require the key.
 
-The health, metrics and openpi health probes are public. The openpi socket also accepts `Authorization: Api-Key <key>`. A Dynamo deployment handles authentication at the Dynamo frontend or its gateway. [HTTP routes](/reference/http-api#routes)
+The health, metrics and openpi health probes are public. The openpi socket also accepts `Authorization: Api-Key <key>`. Anthropic's routes (`/v1/messages`, `/v1/messages/count_tokens`) also take the key as `x-api-key: <key>`, which the Anthropic SDKs and Claude Code send for an API key (`ANTHROPIC_API_KEY`; an auth token, `ANTHROPIC_AUTH_TOKEN`, goes as the bearer), and refuse in Anthropic's error shape (`authentication_error`). A Dynamo deployment handles authentication at the Dynamo frontend or its gateway. [HTTP routes](/reference/http-api#routes)
 
 ## Choose tensor transport {#tensor-transport}
 
