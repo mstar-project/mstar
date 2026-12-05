@@ -40,7 +40,7 @@ PORTED = (
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
     "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
-    "mstar/model/components/mla.py",
+    "mstar/model/components/mla.py", "mstar/model/qwen3",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
