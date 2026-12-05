@@ -182,8 +182,10 @@ async def _stream_events(batches, model_name, request_id, include_usage=False):
                 # Streaming audio deltas are base64 16-bit PCM at the model rate.
                 audio = {"id": rid("audio"), "data": base64.b64encode(e.data).decode("ascii")}
                 out.append(chunk({**role, "audio": audio}))
-            else:
+            elif e.modality == "image":
                 out.append(chunk({**role, "content": media_io.png_to_data_url(e.data)}))
+            else:
+                continue  # a chat streams no other modality, as on main
             role = {}
         yield "".join(out)
     if include_usage and usage is not None:
