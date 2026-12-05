@@ -139,6 +139,17 @@ def test_a_stacks_write_kv_moves_each_layers_cursor_to_its_own_index_under_its_l
     assert seen == ["other", 0, 1, 2] and len(kv.written) == 3
 
 
+def test_a_stack_on_the_state_contract_refuses_write_kv():
+    """The context write runs on resources only; on an array it would write through cursors nothing binds."""
+    from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
+
+    config = Qwen3LMConfig(vocab_size=16, hidden_size=32, intermediate_size=48, num_hidden_layers=1,
+                           num_attention_heads=4, num_key_value_heads=2, head_dim=8, rms_norm_eps=1e-6,
+                           rope_theta=1e4, max_position_embeddings=64)
+    with pytest.raises(NotImplementedError, match="state contract"):
+        Qwen3DenseLM(config, array="kv").write_kv(torch.randn(4, 32), label="main")
+
+
 # ── Qwen3's fused write (DSpark's context) ──
 
 

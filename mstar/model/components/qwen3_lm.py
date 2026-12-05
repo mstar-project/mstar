@@ -191,6 +191,7 @@ class Qwen3DenseLM(nn.Module):
         comm_group = comm_group or CommGroup.trivial()
         if array is not None and kv_layer_set is not None:
             raise ValueError("kv_layer_set names a layer set of a KV resource; a stack on the state contract has none")
+        self._array = array
         keys = (
             {"attn_key": attn_key, "kv_key": kv_key, "pos_key": pos_key, "kv_layer_set": kv_layer_set}
             if array is None else {"kv_key": array}
@@ -282,7 +283,12 @@ class Qwen3DenseLM(nn.Module):
     def write_kv(self, hidden_states: torch.Tensor, *, label: str) -> None:
         """Every layer's K/V of the same ``hidden_states``, under ``label``, without
         running the stack (`Qwen3Attention.write_kv`): context a stack writes but
-        doesn't run (DSpark's)."""
+        doesn't run (DSpark's). On resources only: a stack on the state contract writes K/V through its array
+        inside ``forward``, and has no attention cursors to write through here."""
+        if self._array is not None:
+            raise NotImplementedError(
+                f"write_kv needs a KV resource; this stack is on the state contract (array {self._array!r})"
+            )
         self.layers[0].self_attn.attend.bind_step(label)
         for i, layer in enumerate(self.layers):
             layer.self_attn.attend.set_layer_idx(i)
