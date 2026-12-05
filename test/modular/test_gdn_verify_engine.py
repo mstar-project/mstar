@@ -188,3 +188,23 @@ def test_a_prompt_prefix_hit_restores_the_recurrent_snapshot_and_greedy_parity_h
     driver.run([2])
     want = toy.reference_greedy(prompt, MAX)
     assert driver.out[1] == want and driver.out[2] == want
+
+
+def test_the_toys_gdn_params_stay_fp32_in_a_bf16_build_as_its_node_policy_says():
+    """FlashInfer's GDN kernels take A_log, dt_bias and the gated norm's weight in fp32, and main's
+    `GatedDeltaNet` no longer upcasts them itself (#1241). The device toy builds bf16, so they come from the policy's
+    fp32 islands, which its build and the engine's node precision share."""
+    import dataclasses
+
+    import hybrid_toy as toy
+    import torch
+
+    from mstar.engine.precision import fp32_names
+
+    net = toy.TinyHybrid(0, dataclasses.replace(toy.CPU_SHAPES, dtype=torch.bfloat16))
+    params = dict(net.named_parameters())
+    kept = {name for name in params if name.endswith(("mixer.A_log", "mixer.dt_bias", "mixer.norm.weight"))}
+    assert len(kept) == 3 * toy.LAYERS.count("gdn")
+    assert {params[name].dtype for name in kept} == {torch.float32}
+    assert {params[name].dtype for name in params.keys() - kept} == {torch.bfloat16}
+    assert fp32_names(net, toy.FP32_MODULES) >= kept
