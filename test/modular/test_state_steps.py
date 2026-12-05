@@ -342,7 +342,7 @@ def _driven_step(handle, ctx=None) -> SubmoduleStep:
     return step
 
 
-def _drive(step, forward, committed: list) -> None:
+def _drive(step, forward, committed: list, after_forward=None, inputs=(), req_info=None) -> None:
     """The engine's real `_drive_step`, with the resources and the forward cut down to what a test counts."""
     engine = object.__new__(Engine)
     engine._enable_nvtx = engine._enable_profile = False
@@ -352,12 +352,15 @@ def _drive(step, forward, committed: list) -> None:
     engine._foreign_planners = {}
     mgmt = SimpleNamespace(
         accelerator_graph_runner=None, resident=None, resources={}, piecewise_runners={}, fp32_precision=None,
+        after_forward=after_forward,
         submodule=SimpleNamespace(preprocess=lambda *args, **kwargs: {}),
     )
     batch = SimpleNamespace(
         node_name="LLM", preplan_event=None, per_request_input_metadata=None, launch_started_event=None, committed=None,
     )
-    engine._drive_step(batch, mgmt, [1], [], {}, step.ctx, step.ctx.slot_lease, False, step, False)
+    engine._drive_step(
+        batch, mgmt, [1], list(inputs), req_info or {}, step.ctx, step.ctx.slot_lease, False, step, False,
+    )
 
 
 def _sampler() -> SamplerHandle:
@@ -405,6 +408,55 @@ def test_a_replay_commits_with_no_draws_run_in_python():
     ))
     _drive(step, dict, committed)
     assert not handle._open and committed == [step]
+
+
+def test_after_forward_runs_inside_the_step_before_its_checks_and_commit():
+    """Its state calls count in the step's checks and commit with it: a sampler step that draws only there passes."""
+    handle, committed, seen = _sampler(), [], []
+    step = _driven_step(handle, _eager_ctx())
+
+    def after_forward(outputs, request_infos, inputs, piecewise_runners=None):
+        assert handle._open and committed == [], "after the forward, with the step's handles open and nothing committed"
+        seen.append((outputs, request_infos, inputs, piecewise_runners))
+        sample(handle, torch.eye(1, 8))
+
+    raw, info = {}, object()
+    real, padding = SimpleNamespace(input_seq_len=1, row="real"), SimpleNamespace(input_seq_len=1, row="padding")
+    _drive(step, lambda: raw, committed, after_forward=after_forward, inputs=[real, padding], req_info={1: info})
+    assert seen == [(raw, {1: info}, [real], {})], "the forward's own output, and the real rows' infos and inputs"
+    assert committed == [step] and not handle._open
+
+
+def test_a_raise_in_after_forward_fails_the_step_and_commits_nothing():
+    handle, committed = _sampler(), []
+    step = _driven_step(handle, _eager_ctx())
+
+    def forward():
+        sample(handle, torch.eye(1, 8))
+
+    def after_forward(*args, **kwargs):
+        raise RuntimeError("the tail failed")
+
+    with pytest.raises(RuntimeError, match="the tail failed"):
+        _drive(step, forward, committed, after_forward=after_forward, req_info={1: None})
+    assert not handle._open and committed == [], "a raise there fails the step as a raise in the forward does"
+
+
+def test_a_node_that_keeps_the_base_after_forward_has_none_to_call():
+    class Plain(NodeSubmodule):
+        def prepare_inputs(self, *args, **kwargs):
+            return None
+
+        def forward(self, *args, **kwargs):
+            return None
+
+    class Tail(Plain):
+        def after_forward(self, outputs, request_infos, inputs, piecewise_runners=None):
+            return None
+
+    tail = Tail.__new__(Tail)
+    assert engine_module.after_forward_of(Plain.__new__(Plain)) is None, "the base's does nothing, so no call"
+    assert engine_module.after_forward_of(tail) == tail.after_forward
 
 
 def _captured_forward(handle, draws: int):
@@ -600,7 +652,9 @@ def test_a_value_links_to_the_array_that_keeps_entries_not_a_within_step_one():
 
 
 @pytest.mark.parametrize("array, cause", [
-    (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0), "needs one read"),
+    (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
+           reads={"r": Read(mask=Block(), op=Attend(q_heads=4)), "s": Read(mask=Block(), op=Attend(q_heads=4))}),
+     "needs one read"),
     (Array("v", nodes={"a"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
            reads={"r": Read(mask=Block())}), r"reads\['r'\].op must be Attend"),
     (Array("v", nodes={"a"}, layers={0}, entry=Entry({"x": TensorType((1,), dtype=None)}), max_len=0,
@@ -954,7 +1008,7 @@ def test_a_position_call_on_an_array_that_declares_no_positions_is_refused_by_na
 
 
 def test_positions_on_an_array_with_no_pool_are_refused_by_name():
-    with pytest.raises(ValueError, match="Array 'vision': no layout yet: positions, which only an append-only array "
-                                         "that keeps entries holds"):
+    with pytest.raises(ValueError, match="Array 'vision': no layout yet: positions, which today's resources don't keep "
+                                         "on WithinStepStorage"):
         build_specs([replace(_within(), positions=Positions())])
 

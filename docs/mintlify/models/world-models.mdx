@@ -40,6 +40,8 @@ uv pip install --torch-backend=auto "mstar-ai[lingbot_world]"
 mstar serve lingbot_world_1_3b
 ```
 
+Before the server binds, both shipped configs run a two-chunk warm-up rollout at 464×832 on the model repo's teaser image, so the first client doesn't pay the DiT's compiles at that size. The GPU holds one rollout at the largest size, 720×1280: an 11.9 GB K/V pool reserved at startup, and 9.5 GB the engine keeps free for the rollout's VAE caches. A deployment that serves only 464×832 can shrink both ([settings](#options)). The VAE decode runs in bf16 on cuDNN 9.16 or later, and in fp32 before it.
+
 [Send the request](#lingbot-frames).
 
 ### `pi05` {#run-pi05}
@@ -326,7 +328,7 @@ with open("features.f32", "wb") as file:
 |---|---|---|
 | `waypoint.yaml` | 1 | 720p, 2 worlds at once. |
 | `waypoint_360p.yaml` | 1 | 360p checkpoint, 8 worlds at once. |
-| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile. |
+| `lingbot_world_1_3b.yaml` | 1 | Default: deterministic compile, and a warm-up rollout at 464×832. |
 | `lingbot_world_1_3b_fast.yaml` | 1 | Autotuned DiT kernels; a seed's rollout differs between server processes. |
 | `pi05.yaml` | 1 | `lerobot/pi05_base`. |
 | `pi05_droid.yaml` | 1 | `lerobot/pi05_droid`, two cameras, openpi's DROID normalization and socket. |
@@ -338,9 +340,11 @@ To use an alternative, pass `--config configs/<file>` after the launcher name. F
 
 | Key | Knob | Effect |
 |---|---|---|
-| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Worlds resident at once; raise both together. |
-| `waypoint` | `step_batch_size` | Rows per rollout step, at most `num_sessions`. |
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` and `resources: decoder: max_slots` | Worlds resident at once. Raise all three together; the decoder's `max_slots` is one more, for the pool's sink slot. |
+| `waypoint` | `step_batch_size` | Rows per rollout step, at most `max_concurrent_requests`. |
 | `lingbot_world_1_3b` | `reference_numerics` | `true` runs the reference's numerics (needs flash-attn). |
+| `lingbot_world_1_3b` | `resources: dit_kv: pool_tokens` | The DiT's K/V pool, reserved at startup. The default, 64,800 tokens a layer (11.9 GB), holds one rollout at 720×1280; 27144 (5.0 GB) holds one at 464×832. |
+| `lingbot_world_1_3b` | `resources: vae_caches: max_bytes` | Memory the engine keeps free for the rollout's VAE caches between chunks: 9.5 GB by default, enough for 720×1280; 3994438656 (4.0 GB) at 464×832. |
 | `pi05` | `num_cameras` | Images per request. The class default is 3; `pi05.yaml` leaves it, `pi05_droid.yaml` sets 2. |
 | `pi05` | `norm_stats` | Normalize the raw `robot_state` as openpi does. |
 

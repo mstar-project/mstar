@@ -272,6 +272,7 @@ def _serve_until_shutdown(args) -> None:
     from mstar.api_server.entrypoint import (
         DeadConductorError,
         _data_parallel_replicas,
+        _node_replicas,
         _run_warmup_requests,
         _shutdown_conductor_process,
     )
@@ -282,6 +283,8 @@ def _serve_until_shutdown(args) -> None:
         # Same gate the native server binds behind: every worker has loaded
         # weights, warmed up, and captured CUDA graphs.
         server.finalize_setup()
+        # as the native server counts them, so a session on a replicated node is refused here too
+        server.node_replicas = _node_replicas(server.model, args.config)
         # before Dynamo can route here, as the native server runs them before it binds
         warmups = (server.model_config or {}).get("warmup_requests") or []
         if warmups:

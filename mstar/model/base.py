@@ -633,7 +633,7 @@ def deployment_setup(model: "Model", model_config: dict) -> "StateSetup":
     ``validate_deployment``, which reports them all."""
     from mstar.engine.state.adapters import state_setup
 
-    setup, problems = state_setup(model_config, model.declare_state())
+    setup, problems = state_setup(model_config, model.declare_state(), model.kernel_settings())
     if problems:
         raise ValueError(problems[0])
     return setup
@@ -844,7 +844,8 @@ class Model(ABC):
         """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
         ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
         sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
-        and ``max_slots`` on a Value with tensor fields. A deployment's ``resources:`` block overrides each pool size.
+        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
+        A deployment's ``resources:`` block overrides each pool size.
 
         A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
         calls it.
@@ -1332,6 +1333,10 @@ class Model(ABC):
         the key logged as ignored. None (the default) declares nothing, so
         nothing is logged.
         """
+        return None
+
+    def session_node(self, model_kwargs: Mapping[str, Any]) -> str | None:
+        """The node whose session store this request reads or writes, or None when it names no session."""
         return None
 
     def get_node_precision(self, node_name: str) -> NodePrecision:

@@ -31,11 +31,21 @@ from mstar.engine.resources import SamplingReqConfig  # noqa: E402
 from mstar.engine.resources.kv import manager as kv_mod  # noqa: E402
 from mstar.engine.resources.kv.transfer import TransferEngineInfo  # noqa: E402
 from mstar.engine.resources.step import StepContext  # noqa: E402
+from mstar.model.base import serving_resources  # noqa: E402
 from mstar.model.components.diffusion.attention import FrameSDPA  # noqa: E402
 from mstar.model.components.qwen3_vit import vision_position_ids, vision_seq_lengths  # noqa: E402
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM  # noqa: E402
 from mstar.model.glm5_next.components.vision import Glm5NextVisionModel  # noqa: E402
-from mstar.model.glm5_next.config import SAMPLER, Glm5NextModelConfig, Glm5NextVisionConfig  # noqa: E402
+from mstar.model.glm5_next.config import (  # noqa: E402
+    COUNT,
+    KDA_STATE,
+    KV_CACHE,
+    LABEL,
+    PROMPT_LEN,
+    SAMPLER,
+    VISION_TOKENS,
+    Glm5NextVisionConfig,
+)
 from mstar.model.glm5_next.glm5_next_model import (  # noqa: E402
     VISION_WALK,
     Glm5NextModel,
@@ -60,6 +70,8 @@ from mstar.model.multimodal import (  # noqa: E402
 from mstar.model.multimodal_decoder import PreparedMedia  # noqa: E402
 from mstar.model.submodule_base import InputMetadata  # noqa: E402
 from mstar.testing_utils.resource import StubResource  # noqa: E402
+from mstar.utils.device import DeviceCapability  # noqa: E402
+from mstar.worker.host_copies import HostCopies  # noqa: E402
 
 # two images, and a video's two frame groups, each its own attention segment
 GRID = [(1, 4, 6), (1, 2, 4), (1, 4, 4), (1, 4, 4)]
@@ -281,11 +293,14 @@ def test_an_image_prompt_expands_each_placeholder_to_its_tokens():
     assert [p.shape for p in pixels] == [(120, 1176), (64, 1176)] and pixels[0].dtype == torch.uint8
     assert out.new_input_tensors["image_inputs"] == []
     # one vision step writes the whole prompt: text and pad runs alternate, none opening a step of its own
-    (spans,) = out.metadata["kv_layout"].values()
-    spans = spans["main"].spans
+    assert "kv_layout" not in out.metadata, "a ported model returns its layout under state_layout"
+    layouts = out.metadata["state_layout"]
+    spans = layouts[KV_CACHE]["main"].spans
     assert [s.kind for s in spans] == ["ids", "rows", "ids", "rows", "ids"]
     assert [s.opens_step for s in spans] == [True, False, False, False, False]
     assert {s.walk for s in spans} == {VISION_WALK} and sum(s.length for s in spans) == ids.numel()
+    # a slot of the KDA state as a text prompt takes, and the prompt's length for the decode steps' checks
+    assert set(layouts) == {KV_CACHE, KDA_STATE} and out.metadata[PROMPT_LEN] == ids.numel()
 
 
 def test_byte_patches_normalize_to_the_processors_pixels():
@@ -475,29 +490,37 @@ def test_a_request_with_nothing_to_prefill_is_refused():
 
 def test_walk_plan_takes_the_media_walk_by_the_layout():
     model = _model()
-    plan = model.walk_plan("default", [TEXT], ["text"], {"text_inputs": [object()]}, {})
+    plan = model.walk_plan("default", [TEXT], ["text"], {"text_inputs": [object()]}, {PROMPT_LEN: 9})
     assert plan[0].walk == "prefill"
     vision = model.walk_plan(
         "default", ["image"], ["text"], {"text_inputs": [object()], "pixel_values": [object()]},
-        {MEDIA_LAYOUT: {"offset": [3], "tokens": [6], "output": ["vision_embeds"], "grid": [[1, 4, 6]]}},
+        {MEDIA_LAYOUT: {"offset": [3], "tokens": [6], "output": ["vision_embeds"], "grid": [[1, 4, 6]]}, PROMPT_LEN: 9},
     )
     assert vision[0].walk == VISION_WALK and vision[0].step_metadata[MEDIA_LAYOUT]["tokens"] == [6]
+    # the decode steps after a media prefill read the prompt's length as a text prompt's do
+    assert vision[1].walk == "decode" and vision[1].step_metadata[PROMPT_LEN] == 9
     with pytest.raises(RuntimeError, match="no media layout"):
-        model.walk_plan("default", ["image"], ["text"], {"text_inputs": [object()], "pixel_values": [object()]}, {})
+        model.walk_plan(
+            "default", ["image"], ["text"], {"text_inputs": [object()], "pixel_values": [object()]}, {PROMPT_LEN: 9},
+        )
+    assert MEDIA_LAYOUT in model.INTERNAL_KWARGS and PROMPT_LEN in model.INTERNAL_KWARGS, (
+        "a client could set the layout the walk plan places its rows by"
+    )
 
 
 def test_vision_is_opt_in():
-    """Off by default, so a deployment written for the text model keeps its walks and node placement."""
+    """Off by default, so a deployment written for the text model keeps its walks, node placement and state."""
     for variant in ("full", "reduced"):
         model = Glm5NextModel("x", config_variant=variant, kda_conv_dtype=torch.float32)
         assert model.vision_config is None and set(model.get_graph_walk_graphs()) == {"prefill", "decode"}
         assert model.max_input_files() == {"image": 0, "audio": 0, "video": 0}
+        assert all(array.nodes == {"LLM"} for array in model.declare_state())
     with pytest.raises(ValueError, match="vision must be true or false"):
         Glm5NextModel("x", config_variant="reduced", vision="yes")
     on = _model()
     assert set(on.get_graph_walk_graphs()) == {"prefill", VISION_WALK, "decode"}
     assert on.max_input_files() == {"audio": 0}
-    assert any(spec.nodes == {"vision_encoder"} for spec in on.get_node_resources())
+    assert [array.name for array in on.declare_state() if array.nodes == {"vision_encoder"}] == [VISION_TOKENS]
 
 
 # --- the LLM's media prefill through the engine -------------------------------
@@ -548,12 +571,13 @@ def _engine(_stubs):
 
 
 def _build_engine(k: int = 0, std: float = 0.02):
-    """The reduced LLM with vision on, through the real Engine on CPU; ``k`` MTP drafts a step."""
+    """The reduced LLM with vision on, through the real Engine on CPU, its state bound from the model's
+    declarations (the vision node's array is the tower's, which this engine doesn't place); ``k`` MTP drafts a
+    step."""
     torch.manual_seed(0)
-    cfg = Glm5NextModelConfig.reduced()
-    cfg.mtp_num_draft_tokens = k
     model = Glm5NextModel("x", config_variant="reduced", vision=True, kda_conv_dtype=torch.float32,
                           kda_max_requests=4, mtp_num_draft_tokens=k)
+    cfg = model.config
     lm = Glm5NextForCausalLM(cfg)
     # the trunk's parameters come first, so engines with and without MTP draw the same trunk
     torch.manual_seed(0)
@@ -565,17 +589,19 @@ def _build_engine(k: int = 0, std: float = 0.02):
     sub = Glm5NextLLMSubmodule(lm, cfg, media=vision_encoder())
     engine = Engine(None)
     engine.load_model(
-        {"LLM": sub}, [s for s in model.get_node_resources() if s.nodes == {"LLM"}],
+        {"LLM": sub}, serving_resources(model, {}),
         parallel_groups=WorkerParallelGroups(num_workers=1, global_rank=0),
         device=torch.device("cpu"),
         transfer_engine_info=TransferEngineInfo(
             my_entity_id="e", my_session_id="s", transfer_engine=LocalTransferEngine("localhost"),
         ),
+        model=model,
     )
     greedy = _GreedySampler()
     engine._resources[SAMPLER] = greedy
     engine._submodules["LLM"].resources[SAMPLER] = greedy
     sub.node_resources[SAMPLER] = greedy
+    sub.sampler.resource = greedy
     engine.warmup()
     return engine, sub, lm
 
@@ -686,23 +712,26 @@ def test_media_prefill_refuses_rows_that_miss_the_pads(_engine):
     )
     engine.prepare_inputs(batch)
     assert set(batch.failed_requests) == {"r"}
-    # refused before the request's state took the prompt
-    assert sub.request_states["r"].get("prompt_len") is None
+    # refused before the step was declared, so the cache took none of the prompt
+    assert engine._resources[KV_CACHE]._streams["r"][LABEL].stored_len == 0
     engine.remove_request("r")
 
 
 def _generate(engine: Engine, rid: str, ids: torch.Tensor, rows: torch.Tensor | None, layout: dict,
               max_tokens: int) -> list[list[int]]:
     """A request's tokens, as each step emits them: the prefill's (on the vision walk when it brings rows), then
-    decode or MTP verify steps until max_tokens."""
+    decode or MTP verify steps until max_tokens, each stop checked off the host copies the worker hands it."""
     engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0, ignore_eos=True)})
 
     def step(walk, tensors, decode_iter):
+        metadata = {MEDIA_LAYOUT: layout} if walk == VISION_WALK else {}
+        if walk == "decode":
+            # the walk plan puts the prompt's length in the decode steps' metadata alone
+            metadata = {PROMPT_LEN: len(ids)}
         info = CurrentForwardPassInfo(
             request_id=f"wire-{rid}", rid_handle=rid, graph_walk=walk, fwd_index=0, random_seed=0,
             max_tokens=max_tokens, resource_configs={SAMPLER: SamplingReqConfig(temperature=0.0, ignore_eos=True)},
-            step_metadata={MEDIA_LAYOUT: layout} if walk == VISION_WALK else {},
-            dynamic_loop_iter_counts={"decode_loop": decode_iter},
+            step_metadata=metadata, dynamic_loop_iter_counts={"decode_loop": decode_iter},
         )
         batch = ExecutingBatch(
             node_name="LLM", per_request_info={rid: info}, per_request_input_tensors={rid: tensors},
@@ -713,7 +742,12 @@ def _generate(engine: Engine, rid: str, ids: torch.Tensor, rows: torch.Tensor | 
         assert not batch.failed_requests, batch.failed_requests
         outputs = engine.exec_and_postprocess(batch)
         engine.finalize_batch(batch)
-        return outputs.per_rid_outputs[rid], engine.check_stop_for_batch(batch, outputs).get(rid)
+        cpu = torch.device("cpu")
+        copies = HostCopies(device=cpu, device_capability=DeviceCapability.of(cpu))
+        host, host_rows = copies.prematerialize_for_check_stop(outputs, None, request_ids=batch.request_ids)
+        stops = engine.check_stop_for_batch(batch, host, host_rows=host_rows)
+        assert not batch.failed_requests, batch.failed_requests
+        return outputs.per_rid_outputs[rid], stops.get(rid)
 
     if rows is None:
         out, stop = step("prefill", {"text_inputs": [ids]}, 0)
@@ -721,8 +755,8 @@ def _generate(engine: Engine, rid: str, ids: torch.Tensor, rows: torch.Tensor | 
         out, stop = step(VISION_WALK, {"text_inputs": [ids], "vision_embeds": [rows]}, 0)
     steps, n = [out["new_token"][0].tolist()], 0
     while not stop:
-        nxt = out.get("text_inputs", out["new_token"])[0].reshape(-1)[-1:]
-        out, stop = step("decode", {"text_inputs": [nxt]}, n)
+        # the decode loop's inputs: the next token, and under MTP the count alone (the token stays in the seed)
+        out, stop = step("decode", {name: out[name] for name in ("text_inputs", COUNT) if name in out}, n)
         steps.append(out["new_token"][0].reshape(-1).tolist())
         n += 1
     engine.remove_request(rid)

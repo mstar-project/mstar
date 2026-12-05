@@ -1255,8 +1255,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         The cut is a view, and a row whose span covers its whole output is left
         as it is.
 
-        The engine-side ``postprocess`` and ``batch_postprocess`` see the
-        uncut output. A spanned output must not feed a node this worker
+        ``after_forward`` and the engine-side ``postprocess`` see the uncut
+        output. A spanned output must not feed a node this worker
         speculates into, which would read it before the cut; startup refuses
         that unless one of the two nodes sets ``enable_async_scheduling=False``.
         Not for a signal kept on the device or sent inline, which have no
@@ -1465,24 +1465,35 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         return
 
-    def batch_postprocess(
+    def after_forward(
         self, outputs: BatchedModelOutput,
         request_infos: dict[int, CurrentForwardPassInfo],
         inputs: list[NodeInputs],
         piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None = None,
     ) -> None:
         """Once per step, for work that batches across the step's requests
-        (e.g. watermarking the audio chunks ``postprocess`` trimmed). Works on
-        ``outputs`` in place: its rows on a rows-only step, which has no
-        per-request outputs, and otherwise the per-request outputs after
-        every request's ``postprocess``, for the requests whose
-        ``postprocess`` succeeded (``request_infos``' keys, in the order of
-        ``inputs``); a raise then fails every one of them. Optional; only
-        called when overridden.
+        (e.g. watermarking each row's audio). It runs inside the step, after
+        the forward and before the step's state is checked and committed, and
+        before any request's ``postprocess``. Optional; only called when
+        overridden.
+
+        ``outputs`` is the forward's own output, padding rows included. Under a
+        replay it is the captured graph's static output, so change its tensors
+        in place and never rebind or drop an entry. Its per-request entries are
+        keyed by the step's ids, which under a replay are the capture's.
+        ``request_infos`` and ``inputs`` are the real rows, in step order.
+
+        The step's state handles are open, and a Value written here is declared
+        ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.
+        Its reads and writes cover the padded rows. A raise fails the step as a
+        raise in the forward does, so under TP every rank raises alike. It runs
+        under the node's autocast scope, and once per request on the
+        per-request path.
 
         ``piecewise_runners`` are this node's captured regions
         (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands
-        them to the forward, so this work can replay a capture too."""
+        them to the forward, so this work can replay a capture too. A region
+        replayed here declares no step."""
 
     def check_stop(
         self, request_id: str,
@@ -1593,7 +1604,10 @@ def engine_step(submodule, *args, **kwargs) -> SubmoduleStep | None:
     # Imported here because the adapters load the resources' Triton kernels, which importing mstar.model must not need.
     from mstar.engine.state.adapters import state_steps
 
-    return state_steps(step, getattr(submodule, "state_handles", {}), graph_walk=kwargs.get("graph_walk"))
+    return state_steps(
+        step, getattr(submodule, "state_handles", {}), graph_walk=kwargs.get("graph_walk"),
+        leased=kwargs.get("slot_lease") is not None,
+    )
 
 
 def splice_loopback_ids(ids: torch.Tensor, inputs: list[ARNodeInputs], decode: bool) -> torch.Tensor:

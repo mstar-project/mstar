@@ -6,15 +6,18 @@ prompt order. Each image, and each two-frame group of a video, is its own attent
 """
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
 from typing import Any
 
 import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.state import ArrayStep, SubmoduleStep, kernel_setting
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.components.qwen3_vit import vision_position_ids, vision_seq_lengths
-from mstar.model.glm5_next.config import Glm5NextVisionConfig
+from mstar.model.glm5_next.config import VISION_TOKENS, Glm5NextVisionConfig
+from mstar.model.keys import VISION_ATTN
 from mstar.model.multimodal import BytePatchNormalizer, normalize_byte_patches
 from mstar.model.submodule_base import ModelInputsFromEngine, NodeInputs
 
@@ -51,6 +54,21 @@ class Glm5NextVisionEncoderSubmodule(PackedBlockLoopEncoder):
         video's frame groups may be smaller; a step with more segments runs the block loop eagerly
         (`PackedBlockLoopEncoder._fits_capture`)."""
         return cls.BLOCK_LOOP_PATCH_BUCKETS[-1] // (cls.MIN_RUN_TOKENS * config.spatial_merge_size ** 2)
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        self.vision = handles[VISION_TOKENS]
+
+    def _declare(
+        self, rows: Sequence[tuple[Any, Mapping[str, Sequence[int]]]], attention: bool = True,
+    ) -> SubmoduleStep:
+        """Each row's segments, and the tower's attention as a step of ``VISION_TOKENS`` (none when the replayed
+        block loop's region declares it)."""
+        state = {VISION_TOKENS: ArrayStep()} if attention else {}
+        return SubmoduleStep(segments=super()._declare(rows).segments, state=state)
+
+    def max_segments_per_step(self) -> int:
+        """The ceiling in effect, a YAML override of ``max_segments`` included."""
+        return kernel_setting(self.vision, VISION_ATTN, "max_segments_per_step")
 
     def prepare_inputs(
         self,

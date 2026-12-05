@@ -1,5 +1,5 @@
-"""A rows-only step runs only a submodule's batch tail, and only when it has
-one; a step on the unbatched forward (per request or a single row) is not
+"""A rows-only step has no per-request outputs, so no request's ``postprocess``
+runs; a step on the unbatched forward (per request or a single row) is not
 rows-only."""
 import threading
 from types import SimpleNamespace
@@ -20,16 +20,8 @@ class _Plain(NodeSubmodule):
         return None
 
 
-class _WithTail(_Plain):
-    def batch_postprocess(self, outputs, request_infos, inputs, piecewise_runners=None):
-        self.seen = (outputs, request_infos, inputs, piecewise_runners)
-
-
-RUNNERS = {"region": object()}
-
-
 def _engine(sub):
-    eng = make_engine(_submodules={"llm": make_mgmt(submodule=sub, piecewise_runners=RUNNERS)})
+    eng = make_engine(_submodules={"llm": make_mgmt(submodule=sub)})
     eng.per_request_tails = []
     eng.postprocess_batch = lambda batch, outputs: eng.per_request_tails.append(batch)
     return eng
@@ -42,18 +34,12 @@ def _batch(rows_only):
     )
 
 
-@pytest.mark.parametrize("sub_cls", [_Plain, _WithTail])
-def test_rows_only_runs_the_batch_tail_only_when_overridden(sub_cls):
-    sub = sub_cls.__new__(sub_cls)
-    eng = _engine(sub)
+def test_a_rows_only_step_runs_no_per_request_postprocess():
+    eng = _engine(_Plain.__new__(_Plain))
     out = BatchedModelOutput()
     eng.exec = lambda batch: out
-    batch = _batch(rows_only=True)
-    assert eng.exec_and_postprocess(batch) is out
-    assert eng.per_request_tails == []
-    if sub_cls is _WithTail:
-        # the node's captured regions come along, as the forward gets them
-        assert sub.seen == (out, batch.per_request_info_wrapped, batch.inputs, RUNNERS)
+    assert eng.exec_and_postprocess(_batch(rows_only=True)) is out
+    assert eng.per_request_tails == [], "a rows-only step has no per-request outputs to finish"
     eng.exec_and_postprocess(_batch(rows_only=False))
     assert len(eng.per_request_tails) == 1
 

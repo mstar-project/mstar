@@ -16,7 +16,7 @@ from torch import nn
 
 from mstar.model.components.norm import RMSNorm
 from mstar.model.components.qwen3_vit import VisionAttention, VisionPatchEmbed, VisionRotaryEmbedding
-from mstar.model.glm5_next.config import Glm5NextVisionConfig
+from mstar.model.glm5_next.config import VISION_TOKENS, Glm5NextVisionConfig
 from mstar.model.keys import VISION_ATTN
 
 
@@ -38,10 +38,11 @@ class Glm5NextVisionMLP(nn.Module):
 
 
 class Glm5NextVisionAttention(VisionAttention):
-    """The shared ragged attention with an RMSNorm over each head of q and k."""
+    """The shared ragged attention with an RMSNorm over each head of q and k, through ``VISION_TOKENS`` at
+    ``layer``."""
 
-    def __init__(self, config: Glm5NextVisionConfig, attn_key: str):
-        super().__init__(config, attn_key)
+    def __init__(self, config: Glm5NextVisionConfig, attn_key: str, layer: int):
+        super().__init__(config, attn_key, array=VISION_TOKENS, layer=layer)
         self.q_norm = RMSNorm(config.head_dim, eps=config.rms_norm_eps)
         self.k_norm = RMSNorm(config.head_dim, eps=config.rms_norm_eps)
 
@@ -50,11 +51,11 @@ class Glm5NextVisionAttention(VisionAttention):
 
 
 class Glm5NextVisionBlock(nn.Module):
-    def __init__(self, config: Glm5NextVisionConfig, attn_key: str):
+    def __init__(self, config: Glm5NextVisionConfig, attn_key: str, layer: int):
         super().__init__()
         self.norm1 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         self.norm2 = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
-        self.attn = Glm5NextVisionAttention(config, attn_key)
+        self.attn = Glm5NextVisionAttention(config, attn_key, layer)
         self.mlp = Glm5NextVisionMLP(config)
 
     def forward(self, hidden_states: torch.Tensor, cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
@@ -102,7 +103,7 @@ class Glm5NextVisionModel(nn.Module):
         self.patch_embed = VisionPatchEmbed(config)
         # its frequencies stay fp32 through the engine's cast of the module
         self.rotary_pos_emb = VisionRotaryEmbedding(config, keep_fp32=True)
-        self.blocks = nn.ModuleList(Glm5NextVisionBlock(config, VISION_ATTN) for _ in range(config.depth))
+        self.blocks = nn.ModuleList(Glm5NextVisionBlock(config, VISION_ATTN, layer) for layer in range(config.depth))
         self.post_layernorm = RMSNorm(config.hidden_size, eps=config.rms_norm_eps)
         m = config.spatial_merge_size
         self.downsample = Glm5NextPatchMerge(config.hidden_size, config.out_hidden_size, kernel_size=m, stride=m)
