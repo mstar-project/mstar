@@ -230,11 +230,11 @@ class BlockCausal(Mask):
 
 @dataclass(frozen=True)
 class Selected(Mask):
-    """Sees the positions ``selected`` names for q's row that are at most q. ``selected`` is (tokens, n) int32, -1 where
-    a row names fewer than n, and no position twice in a row. With ``selected`` None it sees what `Causal` sees. ``of``
-    names the array whose `TopK` or `KPoolTopK` read picks the positions, which holds an entry at each of this array's
-    positions. Where that array's entries sit on this array's pages, as a `KPoolTopK` array's always do, the picks name
-    the positions by their slots in those pages instead."""
+    """Sees the positions ``selected`` picks for q's row that are at most q. ``selected`` is what the `TopK` or
+    `KPoolTopK` read of the array ``of`` names returned, (tokens, n) int32, -1 where a row picks fewer than n, and no
+    position twice in a row; with ``selected`` None it sees what `Causal` sees. The picks are opaque: only this read
+    interprets them, so the model passes them through unchanged. The array ``of`` names holds an entry at each of this
+    array's positions."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -339,10 +339,9 @@ class LatentAttend(Op):
 @dataclass(frozen=True)
 class TopK(Op):
     """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
-    k)``, in fp32, and returns the positions of its ``count`` best, (tokens, count) int32, best first, ties to the
-    earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
-    Where the entries sit on the pages of the latent array whose `Selected` read takes the picks, they name the
-    positions by their slots in those pages. Another score is another op."""
+    k)``, in fp32, and picks its ``count`` best, (tokens, count) int32, ties to the earlier position, -1 past the
+    entries it reaches. The picks are opaque, the input of the `Selected` read that names this array. ``q`` is (tokens,
+    heads, head_dim), ``weights`` (tokens, heads). Another score is another op."""
 
     reads = ("k",)
     count: int
@@ -369,9 +368,8 @@ class KPoolTopK(Op):
     entries of the incomplete pool it ends in, which it always picks. A row that reaches no more than ``count // pool``
     complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
 
-    The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, and they name the entries by their
-    slots in the pages of the latent array whose `Selected` read takes them, which hold this array's entries too, not
-    by position: a pick is for that read alone."""
+    The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, opaque like `TopK`'s: the input of the
+    `Selected` read that names this array."""
 
     reads = ("k", "gate")
     count: int

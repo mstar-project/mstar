@@ -827,20 +827,21 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
   value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
   which the absorbed width doesn't give. ``TopK(count=, heads=)`` is DSA's indexer over an
-  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
-  each query's ``count`` best positions. ``Selected(of=)`` sees only the positions passed as
-  ``selected``, which the ``TopK`` read of array ``of`` picked, and with ``selected=None`` what
-  ``Causal()`` sees. The two arrays hold an entry at the same positions, so analysis refuses
+  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and picks
+  each query's ``count`` best entries. ``Selected(of=)`` sees only the positions passed as
+  ``selected``, which the read of array ``of`` picked, and with ``selected=None`` what
+  ``Causal()`` sees. The picks are opaque: the model passes them to the latent read unchanged,
+  and only that read interprets them. The two arrays hold an entry at the same positions, so analysis refuses
   them with different ``verify_span``. ``KPoolTopK(count=, heads=, pool=)`` is a k-pool
   indexer (GLM-5.3's) over an entry of an unsharded ``k`` and a ``gate`` of its shape: entries
   pool ``pool`` at a time from position 0, a complete pool's key is its members' ``k`` weighted
   per channel by the softmax over the members of ``gate`` plus the layer's learned prior, and a
   row picks its ``count // pool`` best complete pools and the incomplete pool it ends in. A
   layer hands its handle that ``(pool, head_dim)`` prior once as it binds,
-  ``pool_prior(handle, layer, prior)``, so ``add`` takes the entry's fields alone. The picks
-  name entries by their slots in the latent array's pages, for its ``Selected`` read alone,
-  and every step picks, so ``selects`` is refused. The keys sit on the latent array's pages
-  (``PagedKVConfig.aux_planes``), so they admit, page and free with the latents.
+  ``pool_prior(handle, layer, prior)``, so ``add`` takes the entry's fields alone. Every step
+  picks, so ``selects`` is refused. The keys sit on the latent array's pages
+  (``PagedKVConfig.aux_planes``), so they admit, page and free with the latents; those pages
+  hold one key array, laid out over the latents' rows.
 - ``Value(name, nodes=, layers=, entry=, updates=, verify_span=1)``: a rewritable array of one
   entry, such as a recurrent state. ``updates`` names the kernels that read and write one of its
   fields in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,

@@ -3778,6 +3778,10 @@ def _paged_keys(latent: Array, declared: Sequence[Array]) -> Array | None:
     storage is `PagedKeyStorage`."""
     names = {read.mask.of for read in latent.reads.values() if isinstance(read.mask, Selected)}
     keys = [array for array in declared if array.name in names and storage_of(array) is PAGED_KEYS]
+    if len(keys) > 1:
+        # each would take the pool's one INDEX_PLANES, plane 0 up, so their planes would alias
+        raise _no_layout(latent, f"its reads pick through key arrays {sorted(array.name for array in keys)}, and its "
+                                 "pages hold one key array's entries")
     return keys[0] if keys else None
 
 
@@ -3850,6 +3854,18 @@ class PagedKeyStorage(DsaKeyStorage):
         there)."""
         return 3 * array.entry.tensors["k"].shape[0]
 
+    def steps(
+        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
+    ) -> None:
+        # the resource plans the keys' rows from the latent pool's plan, so the keys address the latents' rows
+        latent = handle._dsa.config.kv_cache
+        paired = step.state.get(latent)
+        if not isinstance(paired, ArrayStep):
+            raise handle._refusal(f"a step lists it without {latent!r}, whose pages and plan its entries take")
+        if list(segments) != list(segments_of(paired, step)):
+            raise handle._refusal(f"a step lays it out over other rows than {latent!r}, whose slots its entries take")
+        super().steps(handle, declared, step, segments, steps)
+
     def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
         resolved = Resolved({}, {}, {}, {})
         for array in arrays:
@@ -3884,10 +3900,11 @@ class PagedKeyStorage(DsaKeyStorage):
             if not array.layers <= latent.layers:
                 raise _no_layout(array, f"layers {sorted(array.layers - latent.layers)}, which {latent.name!r} doesn't "
                                         "hold, and its entries sit beside that array's")
-            dtype = array.entry.tensors["k"].dtype
-            if dtype is not None and dtype != latent.entry.tensors["ckv"].dtype:
+            dtype, latent_dtype = array.entry.tensors["k"].dtype, latent.entry.tensors["ckv"].dtype
+            # an unset dtype is the node's, which both resolve to alike
+            if dtype is not None and latent_dtype is not None and dtype != latent_dtype:
                 raise _no_layout(array, f"dtype {dtype}, and its entries sit in the pages of {latent.name!r}, whose "
-                                        f"dtype is {latent.entry.tensors['ckv'].dtype}")
+                                        f"dtype is {latent_dtype}")
             resolved.specs[array.name] = [DSASpec(
                 resource_key=array.name, nodes=array.nodes, config=DSAConfig(
                     kv_cache=latent.name, topk=read.op.count, kpool=read.op.pool, sm_scale=picked.op.scale,

@@ -15,6 +15,7 @@ import torch
 from mstar.engine.resources.dsa import paged as dsa
 from mstar.engine.resources.dsa import sparse_mla
 from mstar.engine.resources.dsa.manager import KPoolDSA
+from mstar.engine.resources.kv.config import AuxPlanes
 from mstar.engine.resources.step import StepContext
 
 # -- the reference indexer (transformers modeling_glm5_next.Glm5NextTextIndexer), unpadded ----
@@ -293,10 +294,34 @@ def test_shard_prefill_splits_the_selection_over_the_node_s_tp_group():
     """The model's switch sets the resource's group, which a prefill's selection all-gathers over; off, or with no
     group, every rank selects every row."""
     tp = types.SimpleNamespace(world_size=1, rank=0)
-    groups = types.SimpleNamespace(tp_group=tp, world_size=1)
+    groups = types.SimpleNamespace(tp_group=tp, sp_group=types.SimpleNamespace(world_size=1), world_size=1)
     assert _resource(shard_prefill=True, groups=groups)._shard_group is tp
     assert _resource(groups=groups)._shard_group is None
     assert _resource(shard_prefill=True)._shard_group is None
+
+
+def test_the_resource_shards_the_pool_s_heads_as_the_kv_resource_does():
+    """Under CFG parallel a node's instance holds more ranks than split its heads: TP 2 x CFG 2 shards them two ways,
+    as the KV resource has already sharded the pool's config, and a four-way shard would refuse the pool."""
+    groups = types.SimpleNamespace(tp_group=types.SimpleNamespace(world_size=2, rank=0),
+                                   sp_group=types.SimpleNamespace(world_size=1), world_size=4)
+    from mstar.engine.resources.base import EngineResourceInfo, build_resource
+    from mstar.engine.resources.dsa.config import DSAConfig, DSASpec
+
+    kv = _kv_spec()
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16, joint_comm_group=groups,
+                              dependencies={_KV: kv})
+    kv.config.shard(info.head_shards)  # the KV resource's build, first
+    dsa = build_resource(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
+        kv_cache=_KV, topk=8, kpool=4, sm_scale=0.1, index_head_dim=_D)), info)
+    assert dsa.num_heads == 16 // 2
+
+
+def test_a_key_width_the_kernels_cannot_lay_out_is_refused_at_build_on_cuda():
+    """The kernels lay a key out with tl.arange, which takes a power of two; the CPU's torch paths take any width."""
+    with pytest.raises(ValueError, match="power of two, not 24"):
+        _resource(planes={dsa.INDEX_PLANES: AuxPlanes(num_layers=2, width=3 * 24)}, index_head_dim=24, device="cuda")
+    _resource(planes={dsa.INDEX_PLANES: AuxPlanes(num_layers=2, width=3 * 24)}, index_head_dim=24)
 
 
 def test_a_declared_step_plans_its_rows_from_the_kv_plan():
