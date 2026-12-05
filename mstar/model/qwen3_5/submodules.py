@@ -10,6 +10,7 @@ counter here; the 3D ids are built in this module and passed in as cos/sin.
 import logging
 import os
 from collections.abc import Mapping, Sequence
+from dataclasses import replace
 from typing import Any
 
 import torch
@@ -22,8 +23,12 @@ from mstar.engine.state import (
     SampleStep,
     Segment,
     SubmoduleStep,
+    at_last_token,
     kernel_setting,
     positions,
+    sample,
+    settle,
+    verify,
 )
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.components.mrope import layout_position_ids, mrope_position_ids
@@ -41,6 +46,7 @@ from mstar.model.multimodal import MediaEncoder
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
+    MTP_SEED,
     VISION_ATTN,
     VISION_TOKENS,
     Qwen3_5Config,
@@ -53,6 +59,9 @@ from mstar.utils.knobs import compile_deterministic, ingraph_decode_rope
 from mstar.utils.profiler import PhaseLaps
 
 logger = logging.getLogger(__name__)
+
+# Under MTP: a prompt chunk's next token, which its last row's MTP pass reads
+MTP_NEXT = "mtp_next"
 
 
 def _mixed_token_buckets(prefill_buckets, slack: int) -> list[int]:
@@ -121,6 +130,7 @@ class LLMSubmodule(DeclaredTokenDecoder):
         config: Qwen3_5Config,
         vision_config: Qwen3_5VisionConfig | None = None,
         encoders: tuple[MediaEncoder, ...] = (),
+        mtp_k: int = 0,
     ):
         super().__init__(model, config, encoders)
         warn_retired_ladder_env(
@@ -128,6 +138,20 @@ class LLMSubmodule(DeclaredTokenDecoder):
         )
         # patches per merged token along each axis, for the MRoPE grids
         self._merge_size = vision_config.spatial_merge_size if vision_config is not None else None
+        if mtp_k:
+            # Each decode step verifies mtp_k drafts of the checkpoint's MTP layer (`_verify`) and emits a run, which
+            # the engine's token cut ends (`DeclaredTokenDecoder`, whose drafter this node's own layer stands in for).
+            # A prompt step runs eagerly: its MTP pass reads each chunk's next token from the host, which no prefill
+            # capture stages.
+            self._drafts = mtp_k
+            self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
+            self.CAPTURE_PREFILL = False
+
+    def bind_state(self, handles: Mapping[str, Any]) -> None:
+        super().bind_state(handles)
+        if self._drafts:
+            # a verify step settles the GDN state itself, and reads and writes the seed
+            self.gdn, self.seed = handles[GDN_STATE], handles[MTP_SEED]
 
     def capture_compile_mode(self, graph_walk: str) -> str | None:
         # Prefill loses nothing to deterministic mode and compiles faster.
@@ -141,14 +165,17 @@ class LLMSubmodule(DeclaredTokenDecoder):
     def node_step(
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
-        return SubmoduleStep(
-            segments=segments,
-            state={
-                self.KV_CACHE: ArrayStep(advance=advance),
-                GDN_STATE: ArrayStep(),
-                self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
-            },
-        )
+        state = {
+            self.KV_CACHE: ArrayStep(advance=advance),
+            GDN_STATE: ArrayStep(),
+            self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+        }
+        if self._drafts:
+            # a prompt step seeds the first verify step; the sampler of a node that verifies counts no prompt, as it
+            # takes no repetition penalty
+            state[MTP_SEED] = ArrayStep()
+            state[self.SAMPLER] = SampleStep(apply_penalty=False)
+        return SubmoduleStep(segments=segments, state=state)
 
     # ------------------------------------------------------------------
     # MRoPE
@@ -170,8 +197,9 @@ class LLMSubmodule(DeclaredTokenDecoder):
 
     def resident_walks(self) -> frozenset[str]:
         # a captured decode step builds its rope inside the graph on every config
-        # (`_rope_in_graph`), so its `preprocess` reads nothing the tables fill
-        return frozenset({self.DECODE_WALK})
+        # (`_rope_in_graph`), so its `preprocess` reads nothing the tables fill;
+        # a verify step's token comes back through the host, cut, every step
+        return frozenset() if self._drafts else frozenset({self.DECODE_WALK})
 
     @staticmethod
     def _rope_in_graph(engine_inputs: ModelInputsFromEngine, graph_walk: str) -> bool:
@@ -208,6 +236,17 @@ class LLMSubmodule(DeclaredTokenDecoder):
         inputs: list[ARNodeInputs],
     ) -> dict[str, torch.Tensor | Any]:
         out = super().preprocess(graph_walk, engine_inputs, inputs)
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            # a verify step's anchors; its rotary tables come from the planned positions (`decoder_kwargs`)
+            return out
+        if self._drafts:
+            # each prompt row's next token after its chunk, -1 where the step samples it
+            device = out["input_ids"].device
+            out[MTP_NEXT] = torch.cat([
+                torch.full((1,), -1, dtype=torch.long, device=device) if inp.kwargs.get(MTP_NEXT) is None
+                else inp.kwargs[MTP_NEXT].to(device=device, dtype=torch.long)
+                for inp in inputs
+            ])
         if self._rope_in_graph(engine_inputs, graph_walk):
             assert self._has_loopback_rows(inputs) or all(inp.custom_pos_ids is None for inp in inputs), (
                 "a text walk's rows take the planned 1D positions"
@@ -240,6 +279,111 @@ class LLMSubmodule(DeclaredTokenDecoder):
             # cos/sin stay unread
             cos_3d, sin_3d = self._decode_cos_sin(engine_inputs, num_tokens)
         return {"cos_sin": (cos_3d, sin_3d)}
+
+    # ------------------------------------------------------------------
+    # Speculative decoding with the MTP layer
+    # ------------------------------------------------------------------
+    # A prompt step runs the MTP layer over every prompt row (row p reads the
+    # stack's output at p and the token at p + 1: the prompt's, the next
+    # chunk's first at a chunk's last row, the sampled token at the prompt's
+    # last), keeps its K/V, and seeds the first verify step from its output at
+    # the last row. A decode step is a verify step over a block of k + 1 rows
+    # a request, from its anchor, the last token it emitted: k - 1 draft passes
+    # of the MTP layer, a row each (`Qwen3_5MTP.forward_block_row`); the stack
+    # over the anchor and the k drafts; the sampler's verdict; then the MTP
+    # layer over the block with the verdict's tokens, whose output at the last
+    # kept row seeds the next step. Both arrays settle by the kept count. The
+    # rest of a verify step's plumbing (its anchor, its capture row, the run
+    # handed to the token cut) is `DeclaredTokenDecoder`'s.
+
+    def split_inputs(
+        self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: ARNodeInputs, start: int, end: int,
+    ) -> ARNodeInputs:
+        cut = super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        if self._drafts and end < inputs.input_seq_len:
+            # a chunk's last row reads the next chunk's first token; the prompt's last reads the token the step
+            # samples, as an uncut prompt's does
+            cut.kwargs = {MTP_NEXT: inputs.input_ids[end:end + 1]}
+        return cut
+
+    def declare_step(
+        self,
+        graph_walk: str,
+        request_ids: list[str],
+        inputs: list[ARNodeInputs],
+        per_request_info: Mapping[int, CurrentForwardPassInfo] | None = None,
+        **kwargs,
+    ) -> SubmoduleStep:
+        if not (self._drafts and graph_walk == self.DECODE_WALK):
+            return super().declare_step(graph_walk, request_ids, inputs, per_request_info, **kwargs)
+        return SubmoduleStep(
+            segments=[Segment(request_id=rid, label="main", span=self._drafts + 1) for rid in request_ids],
+            state={
+                self.KV_CACHE: ArrayStep(verify=True),
+                GDN_STATE: ArrayStep(verify=True),
+                MTP_SEED: ArrayStep(),
+                self.SAMPLER: SampleStep(apply_penalty=False),
+            },
+        )
+
+    def _forward(
+        self, graph_walk: str, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor | None = None,
+        **tensors: torch.Tensor,
+    ) -> torch.Tensor:
+        if not self._drafts:
+            return super()._forward(graph_walk, engine_inputs, input_ids, **tensors)
+        if graph_walk == self.DECODE_WALK:
+            raise RuntimeError(f"{type(self).__name__}: a verify step runs batched (`forward_batched`)")
+        # a prompt: the stack, the reply's first token, and the MTP layer over the prompt's rows
+        lm = self.model
+        next_ids = tensors.pop(MTP_NEXT)
+        num_tokens = input_ids.shape[0]
+        cos_sin = self.decoder_kwargs(graph_walk, engine_inputs, num_tokens, **tensors)["cos_sin"]
+        hidden = lm(lm.embed(input_ids), label="main", cos_sin=cos_sin)
+        last = at_last_token(self.kv, torch.arange(num_tokens, device=input_ids.device))
+        new_tokens = sample(self.sampler, lm.logits(hidden.index_select(0, last)))
+        # each row's next token: the prompt's, and at each row's last the next chunk's or the sampled one
+        following = torch.roll(input_ids, -1).index_copy(
+            0, last, torch.where(next_ids >= 0, next_ids, new_tokens.to(next_ids.dtype)).to(input_ids.dtype),
+        )
+        self._seed(lm.mtp(hidden, lm.embed(following), cos_sin, keep=last))
+        return new_tokens
+
+    def _verify(
+        self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, **tensors: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """A verify step from each row's anchor, ``input_ids``. Returns the tokens ``[n, k + 1]`` and the drafts
+        accepted ``[n]``."""
+        lm, mtp, block = self.model, self.model.mtp, self._drafts + 1
+        anchor = input_ids.reshape(-1)
+        n = anchor.shape[0]
+        cos, sin = self.decoder_kwargs(self.DECODE_WALK, engine_inputs, n * block, **tensors)["cos_sin"]
+        drafts = self._propose(self.seed.read(0).fields, cos.view(n, block, -1), sin.view(n, block, -1))
+        hidden = lm(lm.embed(torch.cat([anchor[:, None], drafts], 1).view(-1)), label="main", cos_sin=(cos, sin))
+        tokens, accepted = verify(self.sampler, lm.logits(hidden), drafts)
+        kept = accepted + 1
+        settle(self.gdn, kept)
+        # the MTP layer's K/V over the block as a prompt would write it, and the next seed from its last kept row
+        at = torch.arange(n, device=accepted.device) * block + accepted
+        self._seed(mtp(hidden, lm.embed(tokens.reshape(-1)), (cos, sin), keep=at))
+        settle(self.kv, kept)
+        return tokens, accepted
+
+    def _propose(self, seed: Mapping[str, torch.Tensor], cos: torch.Tensor, sin: torch.Tensor) -> torch.Tensor:
+        """The step's drafts, ``[rows, k]``: the seed's, then one a pass of the MTP layer at its own row of the block
+        (``cos`` and ``sin`` are the block's tables by row), on the last pass's output and the draft it made."""
+        lm, block = self.model, self._drafts + 1
+        h, drafts = seed["hidden"], [seed["draft"]]
+        rows: dict[str, torch.Tensor] = {}
+        for row in range(self._drafts - 1):
+            h = lm.mtp.forward_block_row(h, lm.embed(drafts[-1]), (cos[:, row], sin[:, row]), row, block, rows)
+            drafts.append(lm.logits(h).argmax(-1))
+        return torch.stack(drafts, 1)
+
+    def _seed(self, hidden: torch.Tensor) -> None:
+        """The next verify step's seed: the MTP layer's output ``hidden`` at the anchor and the first draft, the LM
+        head's argmax over it."""
+        self.seed.write(0, hidden=hidden, draft=self.model.logits(hidden).argmax(-1))
 
 
 class VisionEncoderSubmodule(PackedBlockLoopEncoder):

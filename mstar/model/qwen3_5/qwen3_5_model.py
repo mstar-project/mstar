@@ -23,7 +23,8 @@ from mstar.engine.state import (
     TensorType,
     Value,
 )
-from mstar.model.base import ProcessPromptOutput, TensorAndMetadata
+from mstar.graph.base import GraphSection
+from mstar.model.base import KVLabel, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
 from mstar.model.components.mrope import image_position_advance
 from mstar.model.keys import MIXED, PREFILL_TEXT
@@ -33,6 +34,7 @@ from mstar.model.multimodal import (
     PromptPart,
     as_uint8_chw,
     media_walk_names,
+    media_walks,
     messages_from_parts,
     vision_encoder,
 )
@@ -43,6 +45,7 @@ from mstar.model.multimodal_decoder import (
     PreparedMedia,
 )
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
+from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
 from mstar.model.qwen3_5.config import (
     ATTN,
     CONV,
@@ -51,6 +54,7 @@ from mstar.model.qwen3_5.config import (
     LINEAR_ATTENTION,
     LINEAR_ATTN,
     LLM_SHARD,
+    MTP_SEED,
     SAMPLER,
     VISION_ATTN,
     VISION_TOKENS,
@@ -63,6 +67,7 @@ from mstar.model.qwen3_5.video import (
     group_timestamps,
     sample_video,
 )
+from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
@@ -83,6 +88,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         # some fine-tunes (LightOnOCR-3, Surya) keep their template nowhere else
         "chat_template.jinja",
     )
+    # the drafts each decode step verifies with the MTP layer (`mtp_num_draft_tokens`), 0 without; set by `__init__`
+    mtp_k: int = 0
 
     def __init__(
         self,
@@ -92,9 +99,17 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     ):
         super().__init__(model_path_hf, cache_dir)
         self.config = Qwen3_5Config.from_hf(self.local_dir)
+        self.mtp_k = self.config.mtp_num_draft_tokens = mtp_draft_tokens(
+            self.config, kwargs.get("mtp_num_draft_tokens", 0),
+        )
         # None on a text-only checkpoint (`_create_submodule` then refuses a
-        # vision_encoder node)
-        self.vision_config = Qwen3_5VisionConfig.from_hf_or_none(self.local_dir)
+        # vision_encoder node), and on a node that drafts with the MTP layer,
+        # which takes text alone for now: a media row's MTP input is the next
+        # row's embedding, which this build doesn't wire. Without a tower the
+        # model has no vision node, pads, vision KV or tower LoRA root.
+        self.vision_config = (
+            None if self.mtp_k else Qwen3_5VisionConfig.from_hf_or_none(self.local_dir)
+        )
 
         self.tokenizer = AutoTokenizer.from_pretrained(
             self.local_dir,
@@ -123,7 +138,7 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # -----------------------------------------------------------------------
 
     def declare_state(self) -> list[Array | Sampler | SeqShard]:
-        c, v = self.config, self.vision_config
+        c, v, k = self.config, self.vision_config, self.mtp_k
         conv_dim = (
             2 * c.linear_num_key_heads * c.linear_key_head_dim
             + c.linear_num_value_heads * c.linear_value_head_dim
@@ -135,21 +150,24 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             ),
             "conv": TensorType((conv_dim, c.linear_conv_kernel_dim - 1), dtype=None, shard=0),
         })
+        # With MTP each decode step verifies k drafts: the MTP layer is one more layer of the KV array, both arrays
+        # take verify steps of k + 1 entries a row and settle by the count the sampler's verify keeps, which takes no
+        # repetition penalty.
         state = [
             Array(
-                KV_CACHE, nodes={"LLM"}, layers=c.full_layer_indices,
+                KV_CACHE, nodes={"LLM"}, layers={*c.full_layer_indices, *([c.mtp_layer] if k else [])},
                 entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
-                max_len=c.max_position_embeddings,
+                max_len=c.max_position_embeddings, verify_span=k + 1,
                 positions=Positions(),
                 reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=c.num_attention_heads))},
             ),
             # written out because Qwen3.5 diverges silently without qk_l2norm
             Value(
-                GDN_STATE, nodes={"LLM"}, layers=c.linear_layer_indices, entry=gdn,
+                GDN_STATE, nodes={"LLM"}, layers=c.linear_layer_indices, entry=gdn, verify_span=k + 1,
                 updates={CONV: CausalConv(), LINEAR_ATTN: GatedDeltaNet(qk_l2norm=True)},
             ),
             Sampler(
-                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=True,
+                SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=not k, verify=k,
                 min_p=self._sampler_spec(c.vocab_size).enable_min_p,
             ),
             # Prefill steps may split over the LLM's SP ranks, and decode never does, so decode's compiled frame
@@ -160,6 +178,15 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                 LLM_SHARD, nodes={"LLM"}, walks={PREFILL_TEXT, *media_walk_names(self.encoders)}, exchange="none",
             ),
         ]
+        if k:
+            # the MTP layer's output at the next verify step's anchor, which it drafts from, and its first draft
+            state.append(Value(
+                MTP_SEED, nodes={"LLM"}, layers={0},
+                entry=Entry({
+                    "hidden": TensorType((c.hidden_size,), dtype=None),
+                    "draft": TensorType((), dtype=torch.long),
+                }),
+            ))
         if v is not None:
             state.append(Array(
                 VISION_TOKENS, nodes={"vision_encoder"}, layers=frozenset(range(v.depth)),
@@ -169,6 +196,10 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        if self.mtp_k:
+            # A verifying node runs no mixed step, whose prompt rows a verify step's one block a row can't hold. Each
+            # request's draft seed sits beside its GDN state, so a YAML that sizes the GDN pool sizes both.
+            return {ATTN: {"decode_fmha": True}, MTP_SEED: {"max_slots_of": GDN_STATE}}
         settings = {
             ATTN: {"splits": (MIXED_SPLIT,), "decode_fmha": True},
             LINEAR_ATTN: {"splits": (MIXED_SPLIT,)},
@@ -180,6 +211,10 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     def lora_roots(self) -> tuple[LoraRoot, ...]:
         from mstar.model.qwen3_5.lora import qwen3_5_lora_roots
 
+        if self.mtp_k:
+            # None, so a deployment's `resources: lora:` is refused: an adapter reads one row a token and one head
+            # row a request, and a verify step runs the embedding and the head on draft rows and k + 1 rows a request
+            return ()
         return qwen3_5_lora_roots(self.config, self.vision_config)
 
     def _vision_segment_ceiling(self) -> int:
@@ -200,11 +235,11 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         from mstar.model.qwen3_5.submodules import LLMSubmodule
 
         budget = LLMSubmodule.MAX_BATCH_TOKENS
-        return {"LLM": (
-            ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget),
-            # carries the budget for the steps that mix a chunk with decode rows
-            ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget),
-        )}
+        prompts = ChunkingPolicy(walks=(LLMSubmodule.PREFILL_WALK,), chunkable=True, max_batch_tokens=budget)
+        if self.mtp_k:
+            return {"LLM": (prompts,)}
+        # the mixed policy carries the budget for the steps that mix a chunk with decode rows
+        return {"LLM": (prompts, ChunkingPolicy(walks=(MIXED,), max_batch_tokens=budget))}
 
     # ------------------------------------------------------------------
     # Model ABC: I/O
@@ -403,7 +438,47 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
         out = super().process_prompt(*args, **kwargs)
         out.metadata["state_layout"][GDN_STATE] = {"main": Layout()}
+        if self.mtp_k:
+            out.metadata["state_layout"][MTP_SEED] = {"main": Layout()}
         return out
+
+    # ------------------------------------------------------------------
+    # Speculative decoding (`mtp_k`)
+    # ------------------------------------------------------------------
+    # A decode step verifies k drafts and emits a run of 1 to k + 1 tokens,
+    # which the engine's token cut ends at a stop id and the budget
+    # (`TokenStop.verify_walk`); the next step's anchor is the run's last
+    # token, routed. No mixed step, no prefix keys and no rebuild: a verify step
+    # runs one block on every row, and a cached page's last MTP row was written
+    # with the token after the page, which a hit's prompt may not share.
+
+    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
+        return {} if self.mtp_k else super().get_combined_graph_walks()
+
+    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
+        if not self.mtp_k:
+            return super().get_graph_walk_graphs()
+        # verifying synchronously: each step is planned once the last one's runs are cut and routed
+        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
+                           async_scheduling=False)
+
+    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run
+        return {} if self.mtp_k else super().rebuild_policies()
+
+    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
+        """A verify step adds ``k + 1`` entries from its anchor, the reply's last token, and the step that spends the
+        budget may keep them all, so the loop's room leaves ``k`` past the budget: a request near the context gets
+        ``k`` fewer tokens, and no step reaches past it. A one-token reply ends at its prompt step."""
+        caps = super().get_loop_caps(**model_kwargs)
+        if not self.mtp_k or self.get_max_output_tokens(**model_kwargs) <= 1:
+            return caps
+        return {loop: cap + self.mtp_k for loop, cap in caps.items()}
+
+    def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
+        if self.mtp_k:
+            return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        return super().kv_labels()
 
     # ------------------------------------------------------------------
     # Model ABC: submodule loading
@@ -437,6 +512,10 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
                 load_qwen3_5_vision_weights,
             )
 
+            if self.mtp_k:
+                raise ValueError("a node that drafts with the MTP layer (mtp_num_draft_tokens) takes text prompts "
+                                 "alone, and the deployment asked for a vision_encoder node; drop it from "
+                                 "`node_groups`")
             if self.vision_config is None:
                 raise ValueError(
                     f"{self.model_path_hf} is a text-only checkpoint, but the "
@@ -457,4 +536,4 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         load_qwen3_5_weights(model, weights_dir, device=device)
         model.requires_grad_(False).eval()
         logger.info("Loaded Qwen3.5 LLM submodule onto %s", device)
-        return LLMSubmodule(model, self.config, self.vision_config, self.encoders)
+        return LLMSubmodule(model, self.config, self.vision_config, self.encoders, mtp_k=self.mtp_k)
