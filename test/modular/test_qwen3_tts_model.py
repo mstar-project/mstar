@@ -2034,7 +2034,7 @@ def test_qwen3_tts_watermark_runs_inside_the_codec_step():
         WATERMARK_STATE, nodes={"Codec"}, layers={0},
         entry=Entry({"caches": TensorType((model.watermark_geometry.cache_size,), dtype=torch.float32)}),
     )
-    assert model.kernel_settings()[WATERMARK_STATE] == model.kernel_settings()[CODEC_STATE]
+    assert model.kernel_settings()[WATERMARK_STATE] == {"max_slots_of": CODEC_STATE}
     config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
     validate_deployment(model, config, str(CONFIG_PATH))
 
@@ -2046,15 +2046,14 @@ def test_qwen3_tts_watermark_runs_inside_the_codec_step():
         assert state.get(WATERMARK_STATE) == (ArrayStep(eager_add=True) if watermark else None)
 
 
-def test_qwen3_tts_watermark_pool_sized_apart_from_the_codecs_is_refused():
-    """Every codec step reads and writes both pools for each row, so a config that sizes one sizes the other."""
-    model = _watermarked_model()
-    config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
-    model.validate_config_yaml(
-        {**config, "resources": {CODEC_STATE: {"max_slots": 65}, WATERMARK_STATE: {"max_slots": 65}}}, "c.yaml",
-    )
-    with pytest.raises(ValueError, match=r"resources.codec_state holds 65 slots and resources.watermark_state 257"):
-        model.validate_config_yaml({**config, "resources": {CODEC_STATE: {"max_slots": 65}}}, "c.yaml")
+@pytest.mark.parametrize("resources, slots", [
+    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1), ({CODEC_STATE: {"max_slots": 65}}, 65),
+])
+def test_qwen3_tts_watermark_pool_takes_the_codec_pools_size(resources, slots):
+    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both."""
+    specs = {spec.resource_key: spec for spec in node_resources(_watermarked_model())}
+    apply_yaml_overrides(list(specs.values()), {"resources": resources})
+    assert specs[WATERMARK_STATE].config.max_slots == specs[CODEC_STATE].config.max_slots == slots
 
 
 def test_qwen3_tts_watermark_refuses_a_codec_frame_it_would_split(monkeypatch):
