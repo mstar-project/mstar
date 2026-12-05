@@ -132,10 +132,12 @@ def _hash32(x: torch.Tensor) -> torch.Tensor:
 
 def _uniforms(seed: torch.Tensor, offset: torch.Tensor, width: int, dtype) -> torch.Tensor:
     """``[n, width]`` numbers in [0, 1): row ``r``'s are the ``offset[r]``-th onward of a stream keyed by ``seed[r]``
-    alone, in device ops."""
+    alone, in device ops. Both halves of the 64-bit seed enter the chain on their own, so two seeds never share a
+    stream: folded into one 32-bit key first, any 2^32 seeds would hold a pair that does."""
     seed, offset = seed.long(), offset.long()
-    key = _hash32((seed & _M32) ^ _hash32(((seed >> 32) & _M32) ^ _VERIFY_SALT))
+    lo = _hash32((seed & _M32) ^ _VERIFY_SALT)[:, None]
+    hi = _hash32(((seed >> 32) & _M32) ^ _VERIFY_SALT)[:, None]
     counter = offset[:, None] + torch.arange(width, device=offset.device)
-    bits = _hash32(_hash32(key[:, None] ^ (counter & _M32)) ^ ((counter >> 32) & _M32) ^ 0x85EBCA6B)
+    bits = _hash32(_hash32(_hash32(lo ^ (counter & _M32)) ^ hi) ^ ((counter >> 32) & _M32) ^ 0x85EBCA6B)
     # 24 bits: exact in float32, and below 1
     return ((bits >> 8).to(torch.float64) * 2.0 ** -24).to(dtype)

@@ -114,6 +114,18 @@ def test_draws_depend_on_seed_and_offset_alone():
     assert ((a >= 0) & (a < 1)).all()
 
 
+def test_seeds_one_32_bit_key_would_merge_draw_apart():
+    """Two seeds a 32-bit key folds together, low ^ hash(high ^ salt) equal: the full seed keys the stream."""
+    from mstar.engine.resources.sampler.verify import _VERIFY_SALT, _hash32
+
+    hi = torch.tensor([1, 2])
+    low = torch.tensor([7, 7]) ^ _hash32(hi ^ _VERIFY_SALT)
+    seed = (hi << 32) | low
+    assert _hash32(low[0:1] ^ _hash32(hi[0:1] ^ _VERIFY_SALT)) == _hash32(low[1:] ^ _hash32(hi[1:] ^ _VERIFY_SALT))
+    a = _uniforms(seed, torch.zeros(2, dtype=torch.long), 8, torch.float64)
+    assert not torch.equal(a[0], a[1])
+
+
 def test_consecutive_steps_never_share_a_number():
     k, seed = 3, torch.tensor([11])
     values = torch.cat([_uniforms(seed, torch.tensor([s * (k + 1)]), k + 1, torch.float64)[0] for s in range(50)])
