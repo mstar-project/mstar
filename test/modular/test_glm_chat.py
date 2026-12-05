@@ -356,6 +356,8 @@ def test_glm53_always_reasons(tmp_path):
     adapter = adapters.get_adapter("glm5_next")
     assert _message(adapter.make_output_parser(_chat()), "hmm</think>Hi")["reasoning_content"] == "hmm"
     adapter.chat_to_request(_chat(enable_thinking=True), tmp_path)
+    # a null switch is unset, as mstar-server reads it too
+    adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": None}), tmp_path)
     for value in (False, 0, ""):
         with pytest.raises(ValueError, match="enable_thinking"):
             adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": value}), tmp_path)
@@ -411,6 +413,10 @@ def test_stop_strings_are_capped(tmp_path):
         adapter.chat_to_request(_chat(stop="é" * 257), tmp_path)
     with pytest.raises(ValueError, match="stop takes at most 4 strings, got 5"):
         adapter.chat_to_request(_chat(stop=list("abcde")), tmp_path)
+    # the adapter's words, as mstar-server's, not the request model's validation list
+    for stop in (5, False, ["END", 1], {"s": "END"}):
+        with pytest.raises(ValueError, match="^stop must be a string or a list of strings$"):
+            adapter.chat_to_request(_chat(stop=stop), tmp_path)
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])

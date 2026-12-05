@@ -1734,9 +1734,14 @@ class TextChatAdapter(OpenAIAdapter):
         """``stop``, as OpenAI takes it: a string or up to 4. The serving layer
         matches them on the decoded answer and ends the request at the first;
         their length is capped, as every token is matched against each."""
-        if not self.serves_stop_strings:
+        if not self.serves_stop_strings or req.stop is None:
             return []
-        stops = [req.stop] if isinstance(req.stop, str) else list(req.stop or [])
+        if isinstance(req.stop, str):
+            stops = [req.stop]
+        elif isinstance(req.stop, list) and all(isinstance(s, str) for s in req.stop):
+            stops = req.stop
+        else:
+            raise ValueError("stop must be a string or a list of strings")
         if len(stops) > 4:
             raise ValueError(f"stop takes at most 4 strings, got {len(stops)}")
         if "" in stops:

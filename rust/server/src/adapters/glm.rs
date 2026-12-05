@@ -95,7 +95,8 @@ impl OpenAIAdapter for GlmChat {
             forced,
         } = options(&mut mk)?;
         let facts = template_facts();
-        let thinking = template_kwargs.get("enable_thinking");
+        // a null switch is unset, as the Python adapter reads it
+        let thinking = template_kwargs.get("enable_thinking").filter(|t| !t.is_null());
         if facts.always_thinks && thinking.is_some_and(|t| !truthy(t)) {
             // the template has no switch, so off would still reason
             return Err(
