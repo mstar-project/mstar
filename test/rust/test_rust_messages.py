@@ -312,6 +312,10 @@ REQUEST_CASES = {
     "tool-reference-no-name": (_body(messages=[{"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference"}]}]}]),
         "a tool_reference block needs its tool_name; got {'type': 'tool_reference'}"),
+    "temperature-bool": (_body(temperature=True),
+        "temperature must be a number, not a boolean; got True"),
+    "top-k-bool": (_body(top_k=False),
+        "top_k must be a number, not a boolean; got False"),
     "tool-strict": (_body(tools=[{**TOOL, "strict": True}]),
         "tool 'get_weather': strict schemas need constrained decoding; send strict: false"),
     "tool-strict-false": (_body(tools=[{**TOOL, "strict": False}]),

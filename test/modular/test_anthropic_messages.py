@@ -290,6 +290,8 @@ def test_tool_choice_maps_onto_chat(choice, want):
     (_body(output_config={"effort": "extreme"}), "output_config.effort"),
     (_body(prefix_cache="no"), "prefix_cache"),
     (_body(tools=[{**WEATHER, "strict": True}]), "strict schemas need constrained decoding"),
+    (_body(temperature=True), "temperature must be a number, not a boolean; got True"),
+    (_body(top_k=False), "top_k must be a number, not a boolean; got False"),
     (_body(thinking={"type": "adaptive", "display": "full"}), "thinking.display"),
     (_body(messages=[{"role": "user", "content": "hi"}] * 10_001), "at most 10000 messages"),
     (_body(tools=[WEATHER] * 1_001), "at most 1000 tools"),
@@ -332,7 +334,7 @@ def test_the_model_field_picks_a_lora_adapter_as_on_chat(client_and_stub, stream
     assert r.status_code == 400 and "unknown LoRA adapter" in r.json()["error"]["message"]
 
 
-@pytest.mark.parametrize("number", ["NaN", "Infinity", "1e400"])
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "1e400", "18446744073709551617"])
 def test_a_number_json_does_not_have_is_an_anthropic_400(client_and_stub, number):
     client, stub = client_and_stub
     body = json.dumps(_body(tools=[WEATHER])).replace('"type": "integer"', f'"type": "integer", "maximum": {number}')

@@ -181,6 +181,14 @@ def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> str |
 MAX_ITEMS, MAX_BLOCKS, MAX_TOOLS = 10_000, 100_000, 1_000
 
 
+def refuse_bool_numbers(body: dict, keys) -> None:
+    """A boolean is no number in these fields of an agent route's body, as
+    mstar-server reads them, where the chat request model would take True as 1."""
+    for key in keys:
+        if isinstance(body.get(key), bool):
+            raise ValueError(f"{key} must be a number, not a boolean; got {body[key]!r}")
+
+
 def template_level(rank: int, efforts: tuple[str, ...], asked: str) -> str:
     """The template's reasoning level for an effort of ``rank`` (0 low, 1 medium,
     2 high, 3 the client's top), by GLM's level names; a template without that one

@@ -88,6 +88,7 @@ def to_chat_request(body, *, counting: bool = False,
         if not isinstance(max_tokens, int) or isinstance(max_tokens, bool) or max_tokens < 1:
             raise ValueError(f"max_tokens is required, a positive integer; got {max_tokens!r}")
         chat["max_tokens"] = max_tokens
+        reply.refuse_bool_numbers(body, ("temperature", "top_p", "top_k"))
         for key in ("temperature", "top_p", "top_k"):
             if body.get(key) is not None:
                 chat[key] = body[key]

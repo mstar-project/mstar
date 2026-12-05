@@ -132,6 +132,11 @@ def test_effort_none_turns_thinking_off_where_the_model_can(client_and_stub):
     ({"seed": 3}, "seed"),
     ({"tool_choice": {"type": "file_search"}}, "tool_choice"),
     ({"input": [{"role": "user", "content": "hi"}] * 10_001}, "at most 10000 items"),
+    ({"max_output_tokens": True}, "max_output_tokens must be a number, not a boolean; got True"),
+    ({"input": [{"type": "reasoning", "content": 5}, {"role": "user", "content": "go"}]},
+     "a reasoning item's content and summary are text parts"),
+    ({"input": [{"type": "reasoning", "summary": "plan"}, {"role": "user", "content": "go"}]},
+     "a reasoning item's content and summary are text parts"),
     ({"tools": [SHELL] * 1_001}, "at most 1000 tools"),
     ({"input": [{"role": "user", "content": [{"type": "input_text", "text": "x"}] * 100_001}]},
      "at most 100000 content parts"),
@@ -264,16 +269,23 @@ def test_the_model_field_picks_a_lora_adapter_as_on_chat(client_and_stub, stream
 
 
 @pytest.mark.parametrize("stream", [False, True])
-def test_a_request_with_integers_past_64_bits_comes_back_whole(client_and_stub, stream):
-    """JSON integers have no limit, and a tool schema may name uint64's maximum: the
-    response object echoes its request's tools and metadata."""
+def test_a_request_keeps_integers_within_64_bits_whole_and_refuses_larger(client_and_stub, stream):
+    """mstar-server reads JSON integers into 64 bits, so both frontends echo those
+    whole (a tool schema may name a large bound) and refuse larger ones, in the
+    same words (test_rust_responses.py)."""
     client, stub = client_and_stub
     stub.next_chunks = _usage_chunks((b"Hm.</think>Hi.", 3))
-    tool = {**SHELL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": 2**64 - 1}}}}
-    r = client.post("/v1/responses", json=_codex(tools=[tool], metadata={"n": 2**70}, stream=stream))
+    big, small = 12345678901234567891, -9223372036854775807  # past 2**63 and float's 53 bits, no powers of two
+    tool = {**SHELL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}}}
+    r = client.post("/v1/responses", json=_codex(tools=[tool], metadata={"n": small}, stream=stream))
     response = _events(r.text)[-1]["response"] if stream else r.json()
-    assert response["status"] == "completed" and response["metadata"] == {"n": 2**70}
-    assert response["tools"][0]["parameters"]["properties"]["n"]["maximum"] == 2**64 - 1
+    assert response["status"] == "completed" and response["metadata"] == {"n": small}
+    assert response["tools"][0]["parameters"]["properties"]["n"]["maximum"] == big
+    for past in ("18446744073709551617", "-9223372036854775809"):
+        r = client.post("/v1/responses", content=f'{{"model": "m", "input": "hi", "metadata": {{"n": {past}}}}}',
+                        headers={"content-type": "application/json"})
+        assert (r.status_code, r.json()["error"]["message"]) == (
+            400, f"the request body is not JSON: {past} is out of range")
 
 
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])

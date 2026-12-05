@@ -93,6 +93,7 @@ pub fn to_chat_request(
             ));
         }
         chat.insert("max_tokens".into(), max_tokens.clone());
+        translate::refuse_bool_numbers(body, &["temperature", "top_p", "top_k"])?;
         for key in ["temperature", "top_p", "top_k"] {
             if let Some(v) = get(key) {
                 chat.insert(key.into(), v.clone());

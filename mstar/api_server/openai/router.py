@@ -185,7 +185,8 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
 def _json_body(raw: bytes):
     """The body as JSON proper: Python's json also reads NaN, Infinity and 1e400
     (as inf), which no JSON encoder writes back, and a response object echoes
-    its request."""
+    its request. An integer past 64 bits is refused too: mstar-server would read
+    it as a float (translate::read refuses it there in the same words)."""
 
     def finite(text: str) -> float:
         value = float(text)
@@ -193,11 +194,17 @@ def _json_body(raw: bytes):
             raise ValueError(f"{text} is out of range")
         return value
 
+    def integer(text: str) -> int:
+        value = int(text)
+        if not -2**63 <= value < 2**64:
+            raise ValueError(f"{text} is out of range")
+        return value
+
     def constant(name: str):
         raise ValueError(f"{name} is not JSON")
 
     try:
-        return json.loads(raw, parse_float=finite, parse_constant=constant)
+        return json.loads(raw, parse_float=finite, parse_int=integer, parse_constant=constant)
     except RecursionError:
         # the decoder recurses once per nesting level
         raise ValueError("it nests too deeply") from None
