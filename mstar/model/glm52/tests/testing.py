@@ -317,8 +317,8 @@ def build_cpu_resources(
         if config.mla_absorb:
             aux = {}
             if config.dsa_long_context:
-                # the key array's planes on the latents' pages, one per FULL indexer layer
-                full = [i for i in range(config.num_hidden_layers) if is_full_indexer_layer(config, i)]
+                # the key array's planes on the latents' pages, one per FULL indexer layer, the MTP layer's too
+                full = [i for i in range(num_layers) if is_full_indexer_layer(config, i)]
                 aux[INDEX_PLANES] = AuxPlanes(num_layers=len(full), width=config.index_head_dim)
             kv_cfg = PagedKVConfig(
                 num_layers=num_layers, num_kv_heads=1, head_dim=config.cache_latent_dim,

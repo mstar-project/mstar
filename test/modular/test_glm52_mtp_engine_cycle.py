@@ -98,9 +98,11 @@ class _Driver:
         self.resources, self.runner = build_cpu_resources(cfg, rids, **pool)
         bind_cpu_state(sub, cfg, self.resources)
 
-    def step(self, walk: str, batch: dict[str, tuple[SimpleNamespace, dict]], refusable: bool = False):
+    def step(self, walk: str, batch: dict[str, tuple[SimpleNamespace, dict]], refusable: bool = False,
+             postprocess: bool = True):
         """``batch``: each request's info and signals. ``refusable``: a refused admit comes back as its
-        outcome, as the engine hands it to the worker, and the forward never runs."""
+        outcome, as the engine hands it to the worker, and the forward never runs. ``postprocess``
+        False: the engine drops the step's tokens, as a prefill chunk short of its prompt's end's."""
         rids = list(batch)
         for info, _ in batch.values():
             info.graph_walk = walk
@@ -127,7 +129,8 @@ class _Driver:
         for rid, rid_out in unpacked.items():
             outs[rid].update(rid_out)
         for rid, (info, _) in batch.items():
-            self.sub.postprocess(rid, info, outs[rid])
+            if postprocess:
+                self.sub.postprocess(rid, info, outs[rid])
         return outs
 
 
@@ -643,3 +646,141 @@ def test_a_verdict_that_never_lands_exits_the_process(monkeypatch):
     sub = _verdict_reader(monkeypatch)
     exc = _raised(lambda: sub._read_verdicts(["a"]))
     assert isinstance(exc, SystemExit) and "never staged" in str(exc)
+
+
+# ── MTP past index_topk, on the paged DSA ────────────────────────────────
+
+_DSA_PROMPT = torch.tensor([5, 9, 2, 7, 1, 8, 3])  # 7 > index_topk: the prefill selects too
+
+
+def _dsa_cfg(k: int) -> Glm52ModelConfig:
+    cfg = _cfg(k, mla_absorb=True)
+    cfg.dsa_long_context, cfg.index_topk, cfg.max_seq_len = True, 4, 64
+    return cfg
+
+
+def _dsa_pair(k: int, wrong_every=None, seed: int = 0):
+    """Plain decode, then MTP, on one model past index_topk: the two streams."""
+    cfg = _dsa_cfg(k)
+    model = _model(cfg, seed)
+    streams = []
+    for mode_k in (0, k):
+        cfg.mtp_num_draft_tokens = mode_k
+        sub = Glm52LLMSubmodule(model, cfg)
+        if mode_k and wrong_every is not None:
+            _oracle(sub, {"r0": streams[0].tolist()}, wrong_every)
+        driver = _Driver(sub, cfg, ["r0"])
+        streams.append(_drive(driver, _DSA_PROMPT, _fwd_info("r0", 20, True, prompt_len=_DSA_PROMPT.numel())))
+    cfg.mtp_num_draft_tokens = k
+    return streams
+
+
+@pytest.mark.parametrize("k, wrong_every", [(2, None), (2, 3), (3, 0)], ids=["mtp", "oracle_partial", "oracle"])
+def test_mtp_past_index_topk_emits_plain_decode_s_stream(k, wrong_every):
+    """Each verify row selects over the keys up to its own position, which the rewind left as plain decode's: the
+    stream is plain decode's, drafts rejected (random weights), some accepted or all accepted (the oracle)."""
+    base, spec = _dsa_pair(k, wrong_every)
+    assert base.numel() == 20 and len(set(base.tolist())) > 3
+    assert torch.equal(base, spec), f"{base.tolist()} vs {spec.tolist()}"
+
+
+def test_a_rejected_block_s_index_keys_are_never_in_reach(monkeypatch):
+    """A verify step writes its block's keys, then keeps a prefix: the next admit takes the rest back, and the next
+    step writes its own keys over them before its first pick. Every select sees each rejected row's slot either
+    written again this step or past every row's position, so no pick can name a rejected key."""
+    from mstar.engine.resources.dsa.manager import DSAManager
+
+    k = 2
+    cfg = _dsa_cfg(k)
+    sub = Glm52LLMSubmodule(_model(cfg), cfg)
+    driver = _Driver(sub, cfg, ["r0"])
+    dsa = driver.resources["index_keys"]
+    page = dsa._need_kv().config.tokens_per_page
+    state = {"stale": set(), "written": set(), "block": None, "checked": 0}
+    plan, write_index, select = DSAManager.plan, DSAManager.write_index, DSAManager.select
+
+    def slots(resource, label):
+        pages, offsets = resource._need_kv().write_slots(label)
+        return (pages.long() * page + offsets.long()).tolist()
+
+    def planned(self, step, ctx):
+        state["written"], state["block"] = set(), None
+        return plan(self, step, ctx)
+
+    def wrote(self, plane, k_rows, gate=None, ape=None, label=None):
+        written = slots(self, label)
+        state["written"].update(written)
+        if state["block"] is None:
+            state["block"] = written  # the step's rows in order, the same slots on every plane
+        return write_index(self, plane, k_rows, gate, ape, label)
+
+    def picked(self, plane, q, w, label=None):
+        ctx = self.current(label)
+        table = ctx.pages.tolist()
+        reach = max(ctx.host_pos)
+        for slot in state["stale"] - state["written"]:
+            position = table.index(slot // page) * page + slot % page
+            assert position > reach, f"rejected row at {position} within reach of a row at {reach}"
+        state["checked"] += 1
+        return select(self, plane, q, w, label)
+
+    monkeypatch.setattr(DSAManager, "plan", planned)
+    monkeypatch.setattr(DSAManager, "write_index", wrote)
+    monkeypatch.setattr(DSAManager, "select", picked)
+    info = _fwd_info("r0", 20, True, prompt_len=_DSA_PROMPT.numel())
+    out = driver.step("prefill", {"r0": (info, {"text_inputs": [_DSA_PROMPT]})})["r0"]
+    rejected = 0
+    for _ in range(6):
+        out = driver.step("decode", {"r0": (info, _next(out))})["r0"]
+        kept = out["new_token"][0].numel()
+        state["stale"] = (state["stale"] - state["written"]) | set(state["block"][kept:])
+        rejected += k + 1 - kept
+    assert rejected, "random weights reject drafts; with none rejected the test would show nothing"
+    assert state["checked"], "no step selected"
+
+
+def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
+    """Such a chunk's split carries the next chunk's first token, an input no prefill capture holds, so its step takes
+    a key no capture has; a prompt in one chunk keeps every capture's."""
+    from mstar.model.glm52.submodules import EAGER_PREFILL_KEY, MTP_NEXT
+    from mstar.model.submodule_base import ARNodeInputs
+
+    cfg = _dsa_cfg(2)
+    sub = Glm52LLMSubmodule(_model(cfg), cfg)
+    whole = ARNodeInputs(input_ids=torch.arange(20), input_seq_len=20)
+    info = SimpleNamespace(rid_handle=7)
+    assert torch.equal(sub.split_inputs("prefill", info, whole, 0, 8).kwargs[MTP_NEXT], torch.tensor([8]))
+    assert sub.cg_key_info("prefill", {7: None}) == EAGER_PREFILL_KEY
+    sub.cleanup_request(7)
+    assert sub.split_inputs("prefill", info, whole, 0, 20).kwargs == {}
+    assert sub.cg_key_info("prefill", {7: None}) is None
+
+
+def test_a_chunked_mtp_prefill_seeds_as_a_whole_one():
+    """A chunk short of its prompt's end pairs its last MTP row with the next chunk's first token, which its split
+    carries: prefilled in chunks, the prompt seeds the first verify step as prefilled whole, so both emit one stream."""
+    k = 2
+    cfg = _dsa_cfg(k)
+    model = _model(cfg, seed=3)
+
+    def stream(chunks):
+        sub = Glm52LLMSubmodule(model, cfg)
+        driver = _Driver(sub, cfg, ["r0"])
+        info = _fwd_info("r0", 20, True, prompt_len=_DSA_PROMPT.numel())
+        whole = sub.prepare_inputs("prefill", info, {"text_inputs": [_DSA_PROMPT]})
+        prepare = sub.prepare_inputs
+        for start, end in chunks:
+            cut = sub.split_inputs("prefill", info, whole, start, end)
+            cut.chunk_start, cut.chunk_total = start, _DSA_PROMPT.numel()
+            assert ("mtp_next" in cut.kwargs) == (end < _DSA_PROMPT.numel())
+            sub.prepare_inputs = lambda walk, fwd, signals, cut=cut, **kwargs: cut
+            out = driver.step("prefill", {"r0": (info, {})}, postprocess=end == _DSA_PROMPT.numel())["r0"]
+        sub.prepare_inputs = prepare
+        got = out["new_token"][0].tolist()
+        for _ in range(4):
+            out = driver.step("decode", {"r0": (info, _next(out))})["r0"]
+            got += out["new_token"][0].tolist()
+        return got
+
+    whole = stream([(0, _DSA_PROMPT.numel())])
+    assert stream([(0, 3), (3, 5), (5, _DSA_PROMPT.numel())]) == whole
