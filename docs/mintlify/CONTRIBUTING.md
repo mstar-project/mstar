@@ -1,7 +1,7 @@
 # Mintlify documentation
 
-This directory contains the M* Mintlify site. The existing
-Sphinx source and publishing workflow remain active during migration.
+The MDX pages in this directory are the M* documentation, the SDK reference included.
+There is no other copy to keep in step.
 
 ## Writing
 
@@ -38,7 +38,7 @@ Write for someone who knows Python and GPUs and has never used M*.
 ### Facts
 
 Check every fact against the code at your commit. Compare CLI flags and defaults with
-the parsers in `mstar/cli/main.py` and `mstar/api_server/entrypoint.py`. Check
+the parsers in `mstar/cli/main.py` and `mstar/cli/serve_args.py`. Check
 environment variables at their read sites and HTTP routes in `rust/server/src/main.rs`.
 For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement against the
 shipped YAML and extras against `pyproject.toml`. A fact you can't find in the code
@@ -115,20 +115,22 @@ The preview opens at `http://localhost:3000`. Before submitting changes, run:
 
 ```bash
 npx --yes mint@4.2.1184 validate
-npx --yes mint@4.2.1184 broken-links
+npx --yes mint@4.2.1184 broken-links --check-anchors
 ```
 
-After changing a recipe, a model card or `models.mdx`, also run
-`python -m unittest test.ci.test_model_recipes` from the repository root. Read each page
-you changed in the preview, with its accordions open, and check any figure you changed in
-light and dark mode.
+From the repository root, also run `python -m pip install -r scripts/ci/lint-requirements.txt`
+once, then `python -m unittest discover -s test/ci`. It checks the CLI, environment variable,
+HTTP and SDK reference pages and the model recipes against the code. It also checks the
+links into the site, from its pages, the code and the old site's redirects. The redirect
+tests need Node.js. The CPU Core test `test/modular/test_http_route_docs.py` checks the HTTP
+reference against the Python frontend's routes. Read each page you changed in the preview,
+with its accordions open, and check any figure you changed in light and dark mode.
 
 The pinned CLI is a documentation tool only; it is not a Python runtime dependency.
 
 ## Publishing
 
-Mintlify's GitHub App publishes this directory to https://docs.m-star.org from the
-configured branch. The Sphinx workflow publishes the existing site independently.
+Mintlify's GitHub App publishes this directory to https://docs.m-star.org from `main`.
 
 ## Versions
 
@@ -142,20 +144,24 @@ python scripts/freeze_docs.py <version>
 snippet under `v/<version>/`, sets `release` in the copied install snippets so they install the
 wheel, points clone commands and GitHub links at the tag `v<version>`, adds the version to the version menu in `docs.json`, and links it from the banner. A frozen copy is not edited afterwards, except to fix an error in it.
 
-## Migration status
+## Redirects for old URLs
 
-- Installation, quickstart, architecture, serving, clients, models, speech
-  recognition, metrics, environment variables, evaluation, and model authoring
-  are converted from the corresponding `.rst` guides. The introduction and
-  `reference.mdx` provide the landing page and guide navigation.
-- The generated Python API reference continues to use Sphinx. Migrating narrative
-  pages does not replace the docstring generation pipeline. `api.mdx` links to
-  that reference; Python symbol links in the guides open their source on GitHub.
-- Both copies are maintained manually during migration. There is no automatic
-  RST-to-MDX synchronization.
+The previous documentation site was built with Sphinx. On each push to `main`, the Docs
+workflow replaces it on `gh-pages` with redirect pages, so its links open their pages on
+https://docs.m-star.org. If the docs move, set the Actions repository variable
+`MINTLIFY_URL` to the new site and rerun the workflow on `main`. Old guide pages open
+their pages here, and old API pages open the SDK reference. Design notes and module
+source views open their files on GitHub. Unlisted URLs reach the home page through the
+Pages 404.
 
-The `.rst` files remain the canonical sources during this transition. Update a
-guide's `.rst` and `.mdx` files in the same PR when changing overlapping content;
-this rule also appears in the [root contributor guide](../../CONTRIBUTING.md#documentation)
-and [AGENTS.md invariant 9](../../AGENTS.md#9-update-the-documentation). Check code blocks,
-tables, callouts, internal links, and section anchors in the local preview.
+`docs/old_site_paths.txt` lists the pages from `gh-pages` commit `04f999e26b1b`.
+`docs/redirect_fragments.toml` sends every section link of the old guides to a heading
+ID here, on the same page or on the page its content moved to. When you remove or
+rename an ID it names, update its entry. `test/ci/test_docs_redirects.py` fails if a
+redirect's page or ID is missing. To check the page list and build a local copy, run
+from the repository root:
+
+```bash
+git ls-tree -r --name-only 04f999e26b1b | grep '\.html$' | grep -v '^_static/' | diff - docs/old_site_paths.txt
+python3 scripts/docs/redirect_site.py /tmp/redirect-site
+```

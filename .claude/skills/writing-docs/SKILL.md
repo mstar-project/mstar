@@ -23,6 +23,6 @@ The rules are in the Writing section of [docs/mintlify/CONTRIBUTING.md](../../..
 ## Before you finish
 
 1. Read every sentence you added against the Voice rules. The usual misses are a semicolon or em dash, a term the page hasn't explained, a sentence that only announces the next one, and a selling word.
-2. From the repository root, run `python -m unittest test.ci.test_model_recipes` if you touched a recipe, a card or `models.mdx`, and `python -m unittest test.ci.test_freeze_docs` if you touched `scripts/freeze_docs.py`.
-3. From `docs/mintlify`, run `npx --yes mint@4.2.1184 validate` and `npx --yes mint@4.2.1184 broken-links`.
+2. From the repository root, run `python -m unittest discover -s test/ci`. It checks the reference pages and recipes against the code, and that every link into the site, from a page, the code or an old-site redirect, lands on a page and heading ID that exist. When it reports an ID you removed or renamed, keep the ID or leave an `<a id>`, or update the entry in `docs/redirect_fragments.toml`.
+3. From `docs/mintlify`, run `npx --yes mint@4.2.1184 validate` and `npx --yes mint@4.2.1184 broken-links --check-anchors`.
 4. Run `npx --yes mint@4.2.1184 dev` and read each page you changed as rendered, at a 1280 px window, with the accordions you changed open. Check a changed figure in light and dark mode.
