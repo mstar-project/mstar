@@ -112,8 +112,8 @@ def submodule_problems(decl: VerifyNode, submodule) -> list[str]:
 def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Whether the drafter fits its target: the taps it reads are the node's
     `TapSpec` and inside the target's layers, the layer set it joins the
-    target's KV pool with is there (`drafter_resources`; a set of another
-    geometry has an attention binding that plans with it), its attention's query heads are the
+    target's KV pool with is there (`drafter_resources`; the join itself
+    refuses another storage geometry), its attention's query heads are the
     ones the pool's attention plans, its RoPE base is the node's positions',
     and the width it reads and its vocabulary are the target's. A mismatched
     drafter would load and draft garbage: correct output, no speedup. Its
@@ -162,37 +162,21 @@ def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
             problems.append(f"{where}: the drafter's layers join KV {kv.kv_cache!r}, which is not a paged pool "
                             "of the node")
         else:
-            from mstar.engine.resources.attn.config import AttentionSpec
-
-            # the attention over the pool that plans with the drafter's set, if one does
-            binding = next((spec for spec in on_node if isinstance(spec, AttentionSpec)
-                            and spec.config.kv_cache == kv.kv_cache and spec.config.layer_set == kv.name), None)
             slot = pool.config.layer_sets.get(kv.name)
-            if slot is not None and slot.first + slot.num_layers > pool.config.total_layers:
+            if slot is not None and slot.first + slot.num_layers > pool.config.num_layers:
                 problems.append(f"{where}: layer set {kv.name!r} holds layers {slot.first}.."
                                 f"{slot.first + slot.num_layers - 1} of KV {kv.kv_cache!r}, which has "
-                                f"{pool.config.total_layers}")
-            elif slot is not None and pool.config.layer_set_storage(kv.name) and binding is None:
-                # an attention over the pool's own geometry would read its storage as the pool's
-                problems.append(
-                    f"{where}: the drafter's layer set {kv.name!r} has a KV geometry of its own "
-                    f"({kv.num_kv_heads} KV heads of {kv.head_dim}; the pool's are {pool.config.total_kv_heads} of "
-                    f"{pool.config.head_dim}), and no attention over KV {kv.kv_cache!r} plans with it: declare "
-                    f"one with AttentionConfig(layer_set={kv.name!r})"
-                )
+                                f"{pool.config.num_layers}")
             elif slot is None or slot.num_layers != kv.num_layers:
                 have = {name: held.num_layers for name, held in pool.config.layer_sets.items()}
                 problems.append(f"{where}: the drafter joins {kv.num_layers} layers to KV {kv.kv_cache!r} as layer "
                                 f"set {kv.name!r}; the pool's layer sets hold {have}")
             # the checkpoint's counts on both sides: a built pool holds one rank's slice of its heads
-            planned = pool.config.total_qo_heads
-            if binding is not None and binding.config.num_qo_heads is not None:
-                planned = binding.config.num_qo_heads
-            if drafter is not None and drafter.num_qo_heads not in (None, planned):
+            if drafter is not None and drafter.num_qo_heads not in (None, pool.config.total_qo_heads):
                 problems.append(
                     f"{where}: the drafter's attention has {drafter.num_qo_heads} query heads; the attention over "
-                    f"KV {kv.kv_cache!r} plans {planned}. A drafter with query heads of its own attends through "
-                    f"a binding that declares them: AttentionConfig(layer_set={kv.name!r}, num_qo_heads=...)"
+                    f"KV {kv.kv_cache!r} plans {pool.config.total_qo_heads}. A drafter must attend with the pool's "
+                    "query heads; a drafter with query heads of its own is not supported yet"
                 )
     if drafter is not None:
         if drafter.rope_theta is not None:
@@ -208,12 +192,7 @@ def geometry_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
                         or spec.config.longrope is not None):
                     problems.append(f"{where}: the drafter rotates with plain RoPE; positions "
                                     f"{spec.resource_key!r} scale theirs")
-        # the residual width matters to a drafter that reads the target's (taps, its last hidden state);
-        # a separate draft model reads only tokens
-        reads_width = bool(needs.taps) or needs.target_hidden
         for field, what in (("hidden_size", "residual width"), ("vocab_size", "vocabulary")):
-            if field == "hidden_size" and not reads_width:
-                continue
             mine, theirs = getattr(drafter, field), getattr(target, field)
             if mine != theirs:
                 problems.append(f"{where}: the drafter's {what} is {mine}; the target's is {theirs}")

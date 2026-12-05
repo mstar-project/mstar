@@ -63,11 +63,10 @@ class ModelGeometry(NamedTuple):
     layers, and the residual width and vocabulary against the drafter's
     (`geometry_problems`). A drafter's: its own layers, KV heads and head size,
     which make the layer set it joins the target's KV pool with (`layer_set`;
-    one of another KV geometry gets a storage of its own over the same pages,
-    `PagedKVConfig.join`), the residual width it reads, the vocabulary it
-    drafts in, and the query heads and RoPE base of its attention, checked
-    against the pool's attention and the node's positions. No dtype: a drafter
-    is built in its node's `NodePrecision`."""
+    the join refuses another KV storage geometry), the residual width it reads,
+    the vocabulary it drafts in, and the query heads and RoPE base of its
+    attention, checked against the pool's attention and the node's positions.
+    No dtype: a drafter is built in its node's `NodePrecision`."""
     num_layers: int
     num_kv_heads: int
     head_dim: int

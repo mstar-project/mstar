@@ -100,16 +100,13 @@ class AttentionConfig:
     # (Hopper only), or FlashInfer's, planned on the host (synchronous mode). "auto" takes
     # FA3 where it runs.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
-    # Plan with layer set ``layer_set``'s KV geometry (`PagedKVConfig.geometry_of`) and
-    # ``num_qo_heads`` query heads (the pool's when None): a draft model's attention over its
-    # own layers of the target's pool. None plans with the pool's own geometry.
+    # An attention over layer set ``layer_set`` of the pool alone: a lagged drafter's (a draft model's
+    # over its own layers of the target's pool), whose verify steps plan each pass's extent
+    # (`AttentionStep.lag`). None attends over the pool as its layers write it.
     layer_set: str | None = None
-    num_qo_heads: int | None = None
 
     def __post_init__(self) -> None:
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
-        if self.num_qo_heads is not None and self.layer_set is None:
-            raise ValueError("num_qo_heads names a layer set's query heads, and needs layer_set")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):

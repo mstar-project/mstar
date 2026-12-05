@@ -644,22 +644,7 @@ class KVManager(AttentionResource):
                     "and a read from another group would take pages outside rank 0's order. Serve "
                     "the nodes from one group or set prefix_cache_tp to false."
                 )
-        if cfg.extra_storages and needs_remote_transfer:
-            raise ValueError(
-                f"KV {name}: a pool holding a layer set of its own KV geometry can't be read by another instance "
-                "(KV publication or transfer)"
-            )
-        if cfg.extra_storages and placement is not None:
-            raise ValueError(f"KV {name}: a context-parallel pool can't hold a layer set of its own KV geometry")
         self.kv_cache = KVCache(cfg, device, dtype, placement)
-        if len(cfg.joined) > 1:
-            logger.info(
-                "KV %s: %s", name, "; ".join(
-                    f"layer set {set_name!r} {per} bytes a token"
-                    + (" (a storage of its own)" if cfg.layer_set_storage(set_name) else "")
-                    for set_name, per in self.kv_cache.layer_set_bytes_per_token().items()
-                ),
-            )
         self.name = name
         cp = placement
         logger.info(
@@ -712,15 +697,13 @@ class KVManager(AttentionResource):
         # (index, group) of each group past the first, each a window applied at commit
         self._windows = tuple((g, group) for g, group in enumerate(self._groups) if g)
         # layer -> the index of its group
-        # every layer of every storage: an extra storage's layers are in the one group (a pool with a
-        # window holds no extra storage)
-        self._layer_group = [0] * cfg.total_layers
+        self._layer_group = [0] * cfg.num_layers
         for g, group in enumerate(self._groups):
             for layer in group.layers:
                 self._layer_group[layer] = g
         # layer -> its layer set, which a step can lag (`KVStep.lag`): its writes then take the
         # addressing kept at (label, ("lag", set)) rather than (label, group)
-        self._layer_set_of: list[str | None] = [None] * cfg.total_layers
+        self._layer_set_of: list[str | None] = [None] * cfg.num_layers
         for set_name, slot in cfg.layer_sets.items():
             for layer in range(slot.first, slot.first + slot.num_layers):
                 self._layer_set_of[layer] = set_name
@@ -1006,8 +989,9 @@ class KVManager(AttentionResource):
 
     def _open_host_writes(self) -> None:
         assert self._host_allowance is not None, f"KV {self.name}: copies to the host spend the engine's StepAllowance"
-        # a page's bytes over every storage, a drafter's of its own geometry included
-        self._host_writes = HostWrites(self._cpu_pool, self._index, self.kv_cache.page_bytes, self._host_allowance)
+        self._host_writes = HostWrites(
+            self._cpu_pool, self._index, self.kv_cache.tensor[:, 0].nbytes, self._host_allowance,
+        )
         self._arena.writes = self._host_writes
 
     def close_prefix_cache(self) -> None:
@@ -1441,7 +1425,7 @@ class KVManager(AttentionResource):
         with self._lock:
             write = writes.take(step.commits)
         if write is not None:
-            writes.launch(write, self.kv_cache, self._lock)
+            writes.launch(write, self.kv_cache.tensor, self._lock)
 
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
@@ -1906,17 +1890,12 @@ class KVManager(AttentionResource):
 
     def fingerprint(self) -> bytes:
         cp = self.placement
-        fields = [
+        return fingerprint(
             self.config.layout.value, self.config.tokens_per_page,
             self.kv_cache.tensor.dtype, self._world_size,
             self.config.prefix_cache_salt,
             *(() if cp is None else ("context_parallel", cp.size, type(cp).__name__)),
-        ]
-        if self.config.extra_storages:
-            # a page holds every storage: pools of other drafter geometries must not share pages.
-            # Only then, so every other pool keeps its root.
-            fields += [(s.num_layers, s.num_kv_heads, s.head_dim) for s in self.config.extra_storages]
-        return fingerprint(*fields)
+        )
 
     def ingest_request(self, rid, overrides: KVReqConfig | None=None):
         self._touch_plan_cache(rid)
@@ -2184,7 +2163,7 @@ class KVManager(AttentionResource):
             self._add_host_copy(copy)
             stream.host_copy = copy
             self._recount(rid)
-        self._cpu_pool.copy_in(self.kv_cache, PageCopies(gpu=fresh, cpu=host))
+        self._cpu_pool.copy_in(self.kv_cache.tensor, PageCopies(gpu=fresh, cpu=host))
         copy.event = self._cpu_pool.record()
         return label
 
@@ -3902,7 +3881,7 @@ class KVManager(AttentionResource):
             )
         if copies is None:
             return False
-        self._cpu_pool.copy_out(self.kv_cache, copies)
+        self._cpu_pool.copy_out(self.kv_cache.tensor, copies)
         return True
 
     def _filed(self, rooted: list[bytes], pages: list[int]) -> int:
@@ -4136,7 +4115,7 @@ class KVManager(AttentionResource):
                 self._recount(rid)
         # The streams stay marked offloaded while the copies are queued outside
         # the lock, so nothing extends or claims their pages.
-        self._cpu_pool.copy_in(self.kv_cache, copies)
+        self._cpu_pool.copy_in(self.kv_cache.tensor, copies)
         # sync outside the lock: orders the reload H2D copies before attention
         # reads them, but the pages are already assigned so it touches no
         # shared state
