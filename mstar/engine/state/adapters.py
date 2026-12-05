@@ -1580,6 +1580,35 @@ class HolesRun(VerifyRun):
             raise self.handle._refusal("a verify step ends with no settle, and its rejected entries stay unmarked")
 
 
+class RideRewind(OpBinding):
+    """Verify steps on a key array, whose entries sit on its latent array's rows: the latent's settle takes a block's
+    rejected rows back, and the next step writes its keys over them with its latents, so the keys settle with it."""
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        handle.verify = RideRewindRun(handle)
+
+
+class RideRewindRun(VerifyRun):
+    """The verify steps of a key array on a rewound latent array. It takes a verify step of 1 to ``verify_span`` entries
+    a row and no settle of its own."""
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        if not declared.verify or ctx.replays:
+            return
+        span = self.handle.array.verify_span
+        for segment in segments:
+            if not 1 <= segment.span <= span:
+                raise self.handle._refusal(f"a verify step adds {segment.span} entries for row "
+                                           f"{segment.request_id}, and a verify block holds 1 to verify_span {span}")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        raise self.handle._refusal("settle, and its entries sit on its latent array's rows, which that array's settle "
+                                   "takes back")
+
+
 class UpdateSettle(OpBinding):
     """Verify steps on a Value, which the update that keeps verify blocks settles in the graph."""
 
@@ -2502,7 +2531,10 @@ class PagedKeyHandle(ArrayHandle):
     ):
         super().__init__(array, resources)
         self._bindings = bindings
-        (bound,) = bindings
+        # its pick read; under a verifying latent its verify steps too (`RideRewind`)
+        (bound,) = [each for each in bindings if isinstance(each.declared, Read)]
+        for verify in (each for each in bindings if isinstance(each.declared, Verify)):
+            verify.binding.attach(self, verify.key, None)
         self._dsa = bound.binding.bind(array, resolved.resource_of[bound.key], resources)
         self._op = bound.declared.op
         # layer -> the (pool, head_dim) prior its adds pool with, held as given, so a later load into it is the one read
@@ -3856,7 +3888,10 @@ class PagedKeyStorage(Storage):
                 # a holed array's rejected entries sit among its kept ones, which the pools would take as tokens
                 raise _no_layout(array, f"its latent array {latent.name!r} is held as "
                                         f"{type(storage_of(latent)).__name__}, and its entries sit on the pages of a "
-                                        "latent array that keeps one entry a position (no verify_span)")
+                                        "latent array that keeps one entry a position")
+            if array.verify_span != latent.verify_span:
+                raise _no_layout(array, f"verify_span {array.verify_span}, and its entries sit on {latent.name!r}'s "
+                                        f"rows, whose settle takes a block of {latent.verify_span} back")
             if not array.layers <= latent.layers:
                 raise _no_layout(array, f"layers {sorted(array.layers - latent.layers)}, which {latent.name!r} doesn't "
                                         "hold, and its entries sit beside that array's")
@@ -4247,7 +4282,12 @@ def storage_of(array: Array) -> Storage:
     if array.reads and all(isinstance(read.op, TopK | KPoolTopK) for read in array.reads.values()):
         return PAGED_KEYS
     if array.reads and all(isinstance(read.op, LatentAttend) for read in array.reads.values()):
-        return HOLED if array.verify_span > 1 and "kpe" not in array.entry.tensors else LATENT
+        # A latent that verifies with no kpe keeps each verify block whole, its rejected entries marked as holes, and
+        # no count reaches the host. One a read picks through `Selected` is rewound instead: DSA plans each row by its
+        # position on the host, and the keys pool and pick positions, so the rejected entries go back before the next
+        # step plans, at one host wait for the count each verify step.
+        picked = any(isinstance(read.mask, Selected) for read in array.reads.values())
+        return HOLED if array.verify_span > 1 and "kpe" not in array.entry.tensors and not picked else LATENT
     if keeps_one_window(array):
         return ROLLING
     if any(read.queries is not None for read in array.reads.values()):
@@ -4280,6 +4320,7 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (HOLED, Verify): Holes(),
     (PAGED_KEYS, TopK): DsaTopK(),
     (PAGED_KEYS, KPoolTopK): DsaTopK(),
+    (PAGED_KEYS, Verify): RideRewind(),
     (RING, Attend): FlexAttend(),
     (RING, Positions): CounterPositions(),
     (ROLLING, Attend): RollingAttend(),
