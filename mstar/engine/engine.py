@@ -1441,8 +1441,15 @@ class Engine:
         instance of each node here, for ``model``'s ``checkpoint``. Each cache is
         rooted in the weights, the preprocessing, and the config of every
         resource its pages were planned against."""
+        extra = model.extra_checkpoints() if model is not None else ()
+        missing = [path for path in extra if not Path(path).is_dir()]
+        if missing:
+            # an identity of nothing would root every such deployment alike
+            raise ValueError(f"{type(model).__name__}.extra_checkpoints() names {missing}, which are no directories")
         shared = [
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
+            # only where there are any, so a model with none keeps the root it had
+            *(checkpoint_identity(path) for path in extra),
             model.preprocess_fingerprint() if model is not None else "",
         ]
         declared = keyed_labels(model) if model is not None else {}

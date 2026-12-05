@@ -617,6 +617,12 @@ overrides** in :doc:`serving`.
    checkpoint therefore needs ``prefix_cache_salt`` set to use the cache at all. Without
    one, the engine keeps the cache shut and logs why.
 
+``extra_checkpoints(self) -> tuple[str, ...]``
+   The directories of other weights the cached pages depend on, such as a drafter whose
+   layers are layers of the target's array. The cache hashes each beside the checkpoint,
+   so pages one drafter wrote don't match a deployment of another. The default returns
+   none, which keeps the root as it was; a path that isn't a directory fails at load.
+
 A recurrent layer can't skip tokens: its state after a token is all it keeps of the tokens
 before it. On a node with a recurrent state pool, a hit is cut to the longest snapshot of
 that state the pool holds under it. Name the KV cache in the pool's config

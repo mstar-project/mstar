@@ -862,6 +862,13 @@ class Model(ABC):
         """
         return None
 
+    def extra_checkpoints(self) -> tuple[str, ...]:
+        """Where the other weights the cached pages depend on sit on disk, such as a drafter's whose layers are
+        layers of the target's array. The prefix cache hashes each beside ``checkpoint_path``'s, so pages one
+        drafter wrote don't match a deployment of another. Called where ``checkpoint_path`` is, in the engine.
+        """
+        return ()
+
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.
 
