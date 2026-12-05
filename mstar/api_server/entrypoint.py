@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Protocol
 
 import msgpack
@@ -569,6 +570,9 @@ class APIServer:
     # set in __init__; None until then, which a server built without it (a test's) keeps
     lora_admin: LoraAdmin | None = None
     generation_admin: GenerationAdmin | None = None
+    # each node's data-parallel replicas, which the native and Dynamo serve paths count at start; a server without them
+    # refuses no session (`Model.session_node`)
+    node_replicas: Mapping[str, int] = MappingProxyType({})
 
     def __init__(
         self,
@@ -943,6 +947,13 @@ class APIServer:
         model_kwargs = normalize_generation_kwargs(model_kwargs)
         model_kwargs, prefix_root = self.lora_kwargs(model, model_kwargs)
         self._report_ignored_params(model_kwargs)
+        session = self.model.session_node(model_kwargs) if self.node_replicas else None
+        if session is not None and self.node_replicas.get(session, 1) > 1:
+            raise HTTPException(status_code=400, detail=(
+                f"this request names a session, and node {session!r}, which keeps sessions in its own process, runs on "
+                f"{self.node_replicas[session]} replicas here; no request is routed to a replica by its session, so "
+                "serve that node on one replica"
+            ))
 
         if file_streams:
             try:
@@ -2155,7 +2166,8 @@ class WarmupRequest:
             output_modalities=self.output_modalities,
             model_kwargs=self.model_kwargs,
             prompt_parts=parts or None,
-            streaming=False,
+            # collect_results waits for the end either way
+            streaming=bool(STREAMING_ONLY_MODALITIES.intersection(self.output_modalities)),
             request_id=request_id,
         )
 
@@ -2178,6 +2190,16 @@ def _data_parallel_replicas(model, config_path: str) -> DataParallelReplicas:
     except Exception as exc:  # noqa: BLE001
         logger.warning("warmup: could not count data-parallel replicas (%s); sending one copy", exc)
         return DataParallelReplicas(1, 1)
+
+
+def _node_replicas(model, config_path: str) -> dict[str, int]:
+    """Each node's data-parallel replicas, the most any worker graph that runs it has. A deployment it can't count
+    fails here, unlike `_data_parallel_replicas`, since a count of one would turn the session refusal off."""
+    replicas: dict[str, int] = {}
+    for wg in model.get_worker_graphs(config_path):
+        for node in wg.section.get_nodes():
+            replicas[node] = max(replicas.get(node, 1), len(wg.replica_ranks))
+    return replicas
 
 
 def _run_warmup_requests(
@@ -3365,7 +3387,7 @@ def main(argv: list[str] | None = None):
         ready = api_server.finalize_setup()
         # A declaration may follow the placement, which only get_worker_graphs reads. The data worker declares at its
         # first prompt, after this.
-        model.get_worker_graphs(args.config)
+        api_server.node_replicas = _node_replicas(model, args.config)
         mismatch = digest_mismatch(
             declaration_digests(model.declare_state(), model.kernel_settings()), ready.declaration_digests,
             here="API server", there="conductor",

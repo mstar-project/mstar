@@ -1,10 +1,10 @@
-"""The Waypoint-1.5 DiT: 24 blocks, the 4+1 pass driver, and the world clock.
+"""The Waypoint-1.5 DiT: 24 blocks, and the 4+1 pass driver.
 
 Five forwards per generated frame: four frozen Euler denoise passes over
 ``config.scheduler_sigmas``, then one committing pass at sigma=0 that writes
-the ring. Two clocks are threaded separately: ``f_pos`` (buckets, slots,
-visibility) and ``t_pos = f_pos * config.ts_mult`` (RoPE time); conflating
-them is silent drift at any fps where ``ts_mult != 1``.
+the ring. The frame's index ``f_pos`` and its RoPE time
+``t_pos = f_pos * config.ts_mult`` are two clocks; conflating them is silent
+drift at any fps where ``ts_mult != 1``.
 """
 
 from typing import NamedTuple
@@ -13,6 +13,7 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.model.waypoint.components.attention import WaypointAttention
 from mstar.model.waypoint.components.layers import (
     FP32_MODULE_PATHS,
@@ -30,14 +31,17 @@ from mstar.model.waypoint.components.layers import (
 from mstar.model.waypoint.components.rope import OrthoRoPEAngles
 from mstar.model.waypoint.config import WaypointConfig
 
+# The DiT's serving dtypes, relative to its own root. The dit node's policy is
+# this with the paths under the node's ``dit`` attribute.
+DIT_PRECISION = NodePrecision(torch.bfloat16, fp32_modules=FP32_MODULE_PATHS, autocast=False)
+
 __all__ = ["WaypointDiT", "WaypointDiTBlock", "WaypointPosIds"]
 
 
 class WaypointPosIds(NamedTuple):
     """The four position streams for one frame, per row of the step batch.
 
-    ``f_pos`` is the ``[B]`` int64 ring clock (the KV resource's ``upsert``
-    takes it); ``t_pos`` is the ``[B, T]`` RoPE time coordinate
+    ``f_pos`` is each row's ``[B]`` int64 frame index; ``t_pos`` is the ``[B, T]`` RoPE time coordinate
     ``f_pos * ts_mult``; ``y_pos``/``x_pos`` are ``[B, T]`` token-grid
     coordinates, ``row = i // width`` and ``col = i % width``.
     """
@@ -72,7 +76,6 @@ class WaypointDiTBlock(nn.Module):
     def forward(
         self,
         x: Tensor,
-        frame_pos: Tensor,
         rope_angles: tuple[Tensor, Tensor],
         cond: Tensor,
         ctrl_emb: Tensor,
@@ -84,13 +87,13 @@ class WaypointDiTBlock(nn.Module):
         """``x`` ``[B, N*T, D]``, ``cond``/``ctrl_emb`` ``[B, N, D]`` (per frame) ->
         ``(x, v1)``. ``v1`` is layer 0's pre-lerp V, threaded down the stack;
         ``cond_idx`` is the ``scheduler_sigmas`` slot for the cond_head cache.
-        Only ``f_pos`` reaches this far -- RoPE angles are built once at the root.
+        RoPE angles are built once at the root.
         """
         s0, b0, g0, s1, b1, g1 = self.cond_head(cond, cond_idx)
 
         residual = x
         x = ada_rmsnorm(x, s0, b0)
-        x, v1 = self.attn(x, frame_pos, rope_angles, v1, commit=commit)
+        x, v1 = self.attn(x, rope_angles, v1, commit=commit)
         x = ada_gate(x, g0) + residual
 
         # Both operands are bare-RMS-normed (no adaLN scale here) and the fusion
@@ -163,8 +166,8 @@ class WaypointDiT(nn.Module):
         # to_empty for the meta build path.
         self.retie_cond_proj()
 
-    # No `bind_resources` here: the driver holds no resource handle, it passes
-    # `commit` down to the layers, which own the only calls into the ring.
+    # No `bind_state` here: the driver holds no handle, it passes `commit`
+    # down to the layers, which own the only calls into the ring.
 
     # Build-time surface
 
@@ -175,17 +178,14 @@ class WaypointDiT(nn.Module):
         return self.patchify.weight.dtype
 
     def cast_serving_dtypes(self) -> "WaypointDiT":
-        """bf16 everywhere, then the fp32 islands back to fp32.
+        """Apply ``DIT_PRECISION``: bf16 everywhere but the fp32 islands.
 
         Called on the **meta** module before ``to_empty(device)`` so storage is
-        allocated directly in the serving dtype. ``.to(dtype)`` on meta
-        preserves the ``cond_proj`` aliasing (``to_empty`` does not), so no
-        retie is needed here.
+        allocated directly in the serving dtype. The cast keeps each param's
+        identity, so the ``cond_proj`` aliasing survives it (``to_empty`` does
+        not), and no retie is needed here.
         """
-        self.to(torch.bfloat16)
-        for path in FP32_MODULE_PATHS:
-            self.get_submodule(path).to(torch.float32)
-        return self
+        return apply_precision(self, DIT_PRECISION)
 
     def retie_cond_proj(self) -> "WaypointDiT":
         """Alias blocks 1..23's six ``cond_proj`` matrices onto block 0's.
@@ -247,7 +247,7 @@ class WaypointDiT(nn.Module):
     # Positions
 
     def _pos_ids(self, frame_pos: Tensor) -> WaypointPosIds:
-        """Build one frame's position streams from the ring clock."""
+        """Build one frame's position streams from its index."""
         if not torch.compiler.is_compiling():
             torch._check(
                 frame_pos.ndim == 1 and frame_pos.dtype == torch.int64,
@@ -280,7 +280,7 @@ class WaypointDiT(nn.Module):
         """One pass over one latent frame; returns the rectified-flow velocity.
 
         ``x`` ``[B, N, C, H, W]`` (N == 1), ``sigma`` ``[B, N]``, ``frame_pos``
-        ``[B]`` int64 ring clock. Returns ``[B, N, C, H, W]``. ``commit`` says
+        ``[B]`` int64 frame index. Returns ``[B, N, C, H, W]``. ``commit`` says
         whether this pass keeps its K/V (False for the four denoise passes,
         True for the fifth); ``cond_idx`` selects the cached modulation row
         and must match ``sigma``.
@@ -294,8 +294,8 @@ class WaypointDiT(nn.Module):
             Hp * Wp == self.config.tokens_per_frame,
             f"{Hp} * {Wp} != {self.config.tokens_per_frame}",
         )
-        # One frame per call per row: the ring cache indexes a single frame per
-        # upsert and the whole driver is built on that.
+        # One frame per call per row: the ring takes a single frame per row and
+        # step, and the whole driver is built on that.
         torch._assert(N == 1, "WaypointDiT.forward supports N == 1")
 
         pos_ids = self._pos_ids(frame_pos)
@@ -318,10 +318,7 @@ class WaypointDiT(nn.Module):
 
         v1 = None  # layer 0's pre-lerp V, threaded through all 24 blocks
         for block in self.blocks:
-            h, v1 = block(
-                h, pos_ids.f_pos, rope_angles, cond, ctrl_emb, v1,
-                commit=commit, cond_idx=cond_idx,
-            )
+            h, v1 = block(h, rope_angles, cond, ctrl_emb, v1, commit=commit, cond_idx=cond_idx)
 
         # silu sits BETWEEN the adaLN norm and the unpatchify projection,
         # not after it (matches the reference).
@@ -425,7 +422,7 @@ class WaypointDiT(nn.Module):
         """Denoise one frame from ``noise`` ``[B, N, C, H, W]`` and commit it.
 
         Five forwards: 4 frozen + 1 committing, all sharing one ``frame_pos``.
-        The caller owns the ring clock and advances it once per committed frame.
+        The ring counts the committed frame.
         """
         # The .clone() is load-bearing and must stay OUTSIDE the compiled
         # region: both passes share one CUDA-graph capture, so without it the
