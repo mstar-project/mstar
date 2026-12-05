@@ -2046,14 +2046,25 @@ def test_qwen3_tts_watermark_runs_inside_the_codec_step():
         assert state.get(WATERMARK_STATE) == (ArrayStep(eager_add=True) if watermark else None)
 
 
+_FROM_PAGES = {"max_slots_of": "talker_kv"}
+
+
 @pytest.mark.parametrize("resources, slots", [
-    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1), ({CODEC_STATE: {"max_slots": 65}}, 65),
-])
+    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1),
+    ({CODEC_STATE: {"max_slots": 65}}, 65),
+    ({"talker_kv": {"max_num_pages": 64}, CODEC_STATE: _FROM_PAGES, WATERMARK_STATE: _FROM_PAGES}, 65),
+], ids=["default", "the_codec_s", "another_pool_s"])
 def test_qwen3_tts_watermark_pool_takes_the_codec_pools_size(resources, slots):
-    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both."""
+    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both. One
+    that sizes the codec's from another pool names that pool for both, since a size comes from a pool sized on its
+    own."""
     specs = {spec.resource_key: spec for spec in node_resources(_watermarked_model())}
     apply_yaml_overrides(list(specs.values()), {"resources": resources})
     assert specs[WATERMARK_STATE].config.max_slots == specs[CODEC_STATE].config.max_slots == slots
+    if CODEC_STATE in resources and WATERMARK_STATE in resources:
+        specs = {spec.resource_key: spec for spec in node_resources(_watermarked_model())}
+        with pytest.raises(ValueError, match="max_slots_of names 'codec_state', which takes its own size from"):
+            apply_yaml_overrides(list(specs.values()), {"resources": {CODEC_STATE: resources[CODEC_STATE]}})
 
 
 def test_qwen3_tts_watermark_refuses_a_codec_frame_it_would_split(monkeypatch):
