@@ -1721,10 +1721,17 @@ class ARNodeSubmodule(NodeSubmodule):
         share = self.drafter_share
         if share is None:
             raise RuntimeError(f"{type(self).__name__}: a verify step on a node the engine never bound a drafter to")
-        return draft_verify_step(
+        result = draft_verify_step(
             engine_inputs.resources[share.sampler_key], engine_inputs.request_ids, input_ids, target,
             self.drafter, engine_inputs.resources, engine_inputs.resident,
         )
+        # on a node on the state contract, the verify is the step's draw on its sampler's handle
+        handle = getattr(self, "state_handles", {}).get(share.sampler_key)
+        if handle is not None:
+            from mstar.engine.state.calls import verified
+
+            verified(handle)
+        return result
 
     def verify_output(self, result: "VerifyResult", **row_outputs: torch.Tensor) -> "BatchedModelOutput":
         """What a verify step's forward returns: each row's block under the

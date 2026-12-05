@@ -132,15 +132,15 @@ The YAML’s `model_kwargs` go to the model constructor. Use them for deployment
 
 ### Turn on speculative decoding {#speculative-decoding}
 
-A model that supports speculative decoding (drafting several tokens and verifying them in one target pass) turns it on with a `draft` block. Without one it decodes as usual. No shipped model declares a drafter yet.
+A model that supports speculative decoding (drafting several tokens and verifying them in one target pass) turns it on with a `draft` block. Without one it decodes as usual. [Qwen3-8B with DSpark](/models/qwen#qwen3-8b-dspark) ships one:
 
 ```yaml
 model_kwargs:
   draft:
-    method: <method>              # the drafter
-    model: <checkpoint>           # its checkpoint, for a method that loads one
+    method: dspark                              # the drafter
+    model: deepseek-ai/dspark_qwen3_8b_block7   # its checkpoint
     num_draft_tokens: 7
-    mode: auto                    # auto | synchronous | asynchronous
+    mode: auto                                  # auto | synchronous | asynchronous
 ```
 
 `mode: auto` runs asynchronously (the next step planned while one runs) where every rank can, which needs [FlashAttention-3 on Hopper](/installation#flash-attn-3-speculative-decoding-sm90) and, until FA3's paged verify kernel is tested at wider spans, `num_draft_tokens` of at most 7, and synchronously otherwise, logging why. `asynchronous` refuses to start where it can't run. Unknown keys, and a block on a model that serves none, are refused before any worker starts. Requests on such a deployment can't ask for `repetition_penalty` other than 1, `repetition_window`, `min_tokens`, `return_logprobs` or `penalize_prompt: false` ([Using a server](/clients)).

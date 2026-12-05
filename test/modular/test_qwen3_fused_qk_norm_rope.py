@@ -239,7 +239,7 @@ def test_fused_norm_helpers_refuse_a_gemma_norm():
     from mstar.engine.resources.convenience import AttentionCallable
     from mstar.model.components.norm import RMSNorm
 
-    attend = AttentionCallable(SimpleNamespace(), SimpleNamespace(requires_kv_write=False))
+    attend = AttentionCallable(SimpleNamespace(), SimpleNamespace(requires_kv_write=False, reads_step_kv=lambda: False))
     q, k, v = torch.zeros(1, HQ, D), torch.zeros(1, HKV, D), torch.zeros(1, HKV, D)
     norm = RMSNorm(D, gemma_mode=True)
     with pytest.raises(ValueError, match="gemma_mode"):
