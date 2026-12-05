@@ -65,6 +65,7 @@ print(reply.choices[0].message.content)
 - `stream_options: {"include_usage": true}` ends a stream with one chunk whose `choices` is empty and which carries `usage`.
 - On the Qwen3.5-family adapters (`qwen3_5_*`, `qwen3_8_27b`, `muse_glimmer`, `phi4mm`) and on `cosmos3_edge` and `cosmos3_edge_droid`, each `chat_template_kwargs` key is read as a flat `model_kwargs` key, and a flat key sent beside it wins. `extra_body={"chat_template_kwargs": {"enable_thinking": False}}` turns off Qwen's `<think>` block.
 - `qwen3_omni` also speaks when `modalities` includes `"audio"`. `audio.format` is `wav` (the default) or `pcm16`, or `mp3`, `flac` and `opus` with `mstar-ai[audio]` installed; a stream sends `pcm16`.
+- `glm52` and `glm5_next` also serve Anthropic's `POST /v1/messages` and OpenAI's `POST /v1/responses` on the same chat path, for Claude Code and Codex: [Coding agents](/models/glm#coding-agents).
 
 ### Speech {#speech}
 
