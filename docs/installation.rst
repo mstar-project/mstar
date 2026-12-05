@@ -289,6 +289,9 @@ The GPU model families depend on:
   to a CUDA 12 torch install ``fa3-fwd==0.0.2``. A mismatched wheel fails to import, and every
   ``dense`` attention then runs on FlashInfer with a warning at startup; check with
   ``python -c "import fa3_fwd_interface"``.
+- **flash_attn_3** — FlashAttention-3's paged kernel, which verify steps (speculative decoding)
+  run on where it can (Hopper only). **Not installed by any extra**; install it separately (see
+  `flash_attn_3 (verify steps, sm90)`_).
 - **mooncake-transfer-engine** (0.3.13.post1 or newer) — RDMA tensor transport for
   multi-GPU, disaggregated deployments. Single-node deployments can use shared-memory
   (``SHM``) or ``TCP`` transport instead (see :doc:`serving`, which also covers the network
@@ -296,7 +299,7 @@ The GPU model families depend on:
   (``+cu130``) swap in its CUDA 13 build, as the Docker images do (see
   :ref:`mooncake-cuda13`).
 
-Apart from ``flash-attn`` and ``flash-attn-4``, these are installed by the extras above. Your
+Apart from ``flash-attn``, ``flash-attn-4`` and ``flash_attn_3``, these are installed by the extras above. Your
 installed ``torch`` must match your system CUDA toolkit — ``--torch-backend=auto`` handles
 that for you (next section).
 
@@ -482,6 +485,41 @@ logs a warning and falls back to the previous Triton flex kernel. It is correct
 but slower — about 1.8x per attention call at 720p. Set
 ``MSTAR_FLEX_BACKEND=TRITON`` to choose it explicitly, or
 ``MSTAR_FLEX_BACKEND=FLASH`` to fail at startup instead of falling back.
+
+.. _flash-attn-3:
+
+flash_attn_3 (verify steps, sm90)
+---------------------------------
+
+A causal verify step (an array's ``ArrayStep(verify=True)``, which checks drafted tokens) over a
+FlashInfer attention runs on FlashAttention-3's paged kernel wherever it can, since on an H200 it
+measured 1.1 to 9 times as fast per layer as FlashInfer's default prefill kernel at verify spans 2
+to 8. That needs an NVIDIA SM90 GPU and this wheel; a verify span of at most 8 (7 draft tokens);
+a verify span times GQA group (query heads per KV head on a rank) of at most 128; and no
+``sm_scale`` or context-parallel pool. Elsewhere verify steps run on FlashInfer, with a line at
+startup saying why (a warning on Hopper). The attention resource's ``verify_backend`` picks the kernel
+instead: ``flashinfer`` always FlashInfer, and ``fa3`` FA3, refused at startup where it can't run.
+``fa3-fwd``, which ``.[cosmos3]`` and ``.[all]`` install, is built without paged KV, so it can't
+serve them.
+
+PyTorch's index hosts the official wheel, one per CUDA build (3.0.1 for ``cu126``, ``cu128``,
+``cu129``, ``cu130``, ``cu132`` and ``cu134``), built against torch's stable ABI; PyPI has only an
+empty placeholder. Install the one whose tag is the CUDA of the torch you have,
+``torch.version.cuda`` without the dot, rather than one read off the driver: on a CUDA 13 driver
+``--torch-backend=auto`` can pick a build newer than ``cu130`` (``+cu132`` on a 13.2 driver), and a
+wheel for another CUDA fails to import (a ``cu129`` one next to a CUDA 13 torch with
+``libcudart.so.12: cannot open shared object file``). ``--reinstall-package`` replaces one already
+installed for another CUDA, which a plain install of the same version keeps. The startup refusal
+names the command for your torch.
+
+.. code-block:: bash
+
+   CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu129
+   uv pip install --no-deps --reinstall-package flash-attn-3 flash_attn_3==3.0.1 \
+     --index-url https://download.pytorch.org/whl/$CU
+   python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
+
+It is a wheel of prebuilt kernels (about 440 MB); nothing compiles.
 
 Matching your CUDA toolkit
 --------------------------

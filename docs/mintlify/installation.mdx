@@ -76,6 +76,23 @@ Four models need a package that their extra can't pull in. Install it after the 
 
 BAGEL's vision encoder uses FlashAttention when it's installed and PyTorch's SDPA when it isn't. If FlashAttention won't install or import, see [FlashAttention](#flash-attention) below.
 
+### FlashAttention-3 for verify steps {#flash-attn-3-verify-steps-sm90}
+
+A verify step checks drafted tokens in speculative decoding ([verify steps](/contributing/state-contract#verify-steps)). On an NVIDIA SM90 GPU, a causal verify step runs on FlashAttention-3's paged kernel when the `flash_attn_3` wheel is installed, and on FlashInfer when it isn't. No extra installs the wheel. `fa3-fwd`, which `.[cosmos3]` and `.[all]` install, is built without paged KV, so it can't run verify steps.
+
+PyTorch's package index hosts the wheel, one build per CUDA version. Install the build for the CUDA version of your PyTorch (`torch.version.cuda`), not your driver's, because a build for another CUDA version fails to import. `--reinstall-package` replaces a build for another CUDA version that is already installed.
+
+```bash
+CU=cu$(python -c "import torch; print(torch.version.cuda.replace('.', ''))")   # e.g. cu129
+uv pip install --no-deps --reinstall-package flash-attn-3 flash_attn_3==3.0.1 \
+  --index-url https://download.pytorch.org/whl/$CU
+python -c "from flash_attn_3.flash_attn_interface import flash_attn_with_kvcache"
+```
+
+<Accordion title="When verify steps run on FlashInfer instead">
+FlashAttention-3 runs a pool's verify steps only when the verify span is at most 8 (7 draft tokens), the verify span times the GQA group (query heads per KV head on a rank) is at most 128, and the pool has no `sm_scale` and isn't context-parallel. Otherwise verify steps run on FlashInfer, and startup logs why, as a warning on Hopper. The attention resource's `verify_backend` key picks the kernel: `auto`, the default, as above, `flashinfer` always, or `fa3`, which fails at startup where it can't run.
+</Accordion>
+
 ## Build from source {#install-from-source}
 
 Start in a fresh environment, on the machine that will serve the model. You need [rustup](https://rustup.rs/) and a C/C++ compiler. The checkout pins the Rust version, and rustup installs it for you.

@@ -15,7 +15,13 @@ from mstar.engine.resources.attn.base import (
     one_token_rows,
     own_queries,
 )
-from mstar.engine.resources.attn.config import AttentionStep, refuse_context_only
+from mstar.engine.resources.attn.config import (
+    FA3_VERIFY_MAX_ROWS,
+    FA3_VERIFY_MAX_SPAN,
+    AttentionStep,
+    VerifyBackend,
+    refuse_context_only,
+)
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -40,6 +46,7 @@ from mstar.utils.profiler import PhaseLaps
 logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
     from mstar.engine.resources.context_parallel import ShareCapture
     from mstar.engine.resources.resident import CapturedResidentStep
 
@@ -63,6 +70,8 @@ class FlashInferManager(PlacedAttention):
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
         hide_last: int = 0,
+        verify_span: int = 1,
+        verify_backend: VerifyBackend = VerifyBackend.AUTO,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
         # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan
@@ -115,6 +124,52 @@ class FlashInferManager(PlacedAttention):
         self._step_qo: dict[str, torch.Tensor] = {}
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
+
+        # whether causal verify steps run on FA3's paged kernel, its rows' most queries, and its eager wrappers by
+        # (label, slot)
+        self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
+        self._verify_span = verify_span
+        self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
+
+    def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
+        """Whether causal verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
+        this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it can't."""
+        if backend is VerifyBackend.FLASHINFER:
+            return False
+        reason = self._fa3_verify_refusal(span, sliding_window)
+        if reason is None:
+            return True
+        if backend is VerifyBackend.FA3:
+            raise ValueError(
+                f"attention over KV {self._kv_cache_name!r}: verify_backend fa3, but {reason}: name auto or flashinfer"
+            )
+        # on Hopper, where FA3 measured faster than FlashInfer's default kernel, the reason is worth acting on
+        log = logger.warning if current_platform.cuda_capability(self._device) == (9, 0) else logger.info
+        log("attention over KV %r: verify steps run on FlashInfer, since FA3's paged kernel can't: %s",
+            self._kv_cache_name, reason)
+        return False
+
+    def _fa3_verify_refusal(self, span: int, sliding_window: int | None) -> str | None:
+        """Why FA3's paged kernel can't run this pool's verify steps of up to ``span`` queries, or None."""
+        from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
+
+        cfg = self._kv_config
+        group = cfg.num_qo_heads // cfg.num_kv_heads
+        reason = fa3_paged_unavailable_reason(self._device, cfg.head_dim, self._dtype)
+        if reason is not None:
+            return reason
+        if self._sm_scale is not None:
+            return f"the wrapper runs the kernel's default scale, not sm_scale {self._sm_scale}"
+        if sliding_window is not None:
+            return "the wrapper plans no sliding window"
+        if cfg.context_parallel:
+            return "the pool is placed over ranks (context_parallel)"
+        if span > FA3_VERIFY_MAX_SPAN:
+            return f"verify span {span} is past the widest it is checked at, {FA3_VERIFY_MAX_SPAN}"
+        if span * group > FA3_VERIFY_MAX_ROWS:
+            return (f"over 128-token pages its causal kernel reads past a row's length once span x GQA group "
+                    f"passes {FA3_VERIFY_MAX_ROWS}, and verify span {span} x group {group} is {span * group}")
+        return None
 
     def bind_dependencies(self, resources) -> None:
         # the pool, built, has paged its groups for its placement (`PagedKVConfig.placed_groups`)
@@ -231,6 +286,34 @@ class FlashInferManager(PlacedAttention):
         # the window, scale and hidden keys shape every later layer's K/V; hiding none keeps the fingerprint it had
         hidden = (self._hide_last,) if self._hide_last else ()
         return fingerprint(type(self).__name__, self._window_left, self._sm_scale, *hidden)
+
+    def _verify_wrapper(self, label: str, num_rows: int, lease: SlotLease | None, slot: int) -> "FA3PagedWrapper":
+        """FA3's paged wrapper for a causal verify step, of rows of up to the pool's verify span: per (bucket,
+        slot, label) among the captured wrappers under a lease, and per (label, slot) eager."""
+        # imported here, so a node that never verifies on FA3 never loads flash_attn_3
+        from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+        captured = lease is not None
+        key = CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label) if captured else (label, slot)
+        wrapper = (self._cg_plan_states if captured else self._verify_wrappers).get(key)
+        if wrapper is None:
+            page_size = self._group.page_size
+            wrapper = FA3PagedWrapper(
+                page_size=page_size, table_width=self._kv_config.block_table_width(page_size), device=self._device,
+                span=self._verify_span, batch_size=num_rows, accelerator_graph=captured, dtype=self._dtype,
+            )
+            (self._cg_plan_states if captured else self._verify_wrappers)[key] = wrapper
+        if not isinstance(wrapper, FA3PagedWrapper):
+            raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {lease.bucket} plans a "
+                             f"verify step at {label!r}, and its graph holds another kind's kernel")
+        return wrapper
+
+    def _captured_on_fa3(self, lease: SlotLease, label: str) -> bool:
+        """Whether a bucket's graph at ``label`` holds FA3's verify kernel, which no other step may replay."""
+        from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+        captured = self._cg_plan_states.get(CGSlotKey(bucket=lease.bucket, slot=lease.slot, label=label))
+        return isinstance(captured, FA3PagedWrapper)
 
     def _cg_wrapper(
         self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool,
@@ -466,6 +549,17 @@ class FlashInferManager(PlacedAttention):
                 wrapper.plan(kv_out, r.counts, causal=step.causal)
                 plan_states[label] = wrapper
                 continue
+            if self._verify_fa3 and step.verify and step.causal:
+                fa3 = self._verify_wrapper(label, indptrs.qo_indptr.shape[0] - 1, lease, ctx.slot)
+                # A resident step's FA3 took its tables and lengths in the graph (`resident_gather`), and where
+                # another attention reads the pool lengths-only the plan has no pages to stage
+                if ctx.resident is None or (lease.bucket, self._kv_cache_name) not in ctx.resident.lengths_only:
+                    fa3.plan(dtype=self._dtype, **indptrs.to_kwargs_dict())
+                plan_states[label] = fa3
+                continue
+            if self._verify_fa3 and lease is not None and self._captured_on_fa3(lease, label):
+                raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {lease.bucket} "
+                                 f"verified on FA3 at {label!r}, and now plans a step that isn't a causal verify")
             if lease is not None:
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)

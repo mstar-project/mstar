@@ -1147,7 +1147,15 @@ The spec types are:
        captured one-token decode rows on FlashInfer's trtllm-gen fmha kernel on Blackwell,
        with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
        the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
-       kernels. Qwen3.5 declares ``True``. ``sm_scale`` (default
+       kernels. Qwen3.5 declares ``True``. ``verify_backend`` (FlashInfer only) picks
+       the kernel of the causal verify steps over a pool whose array declares a
+       ``verify_span`` above 1: ``fa3`` runs them on FlashAttention-3's paged kernel
+       (``FA3PagedWrapper``), which reads each row's KV length on the device, and is
+       refused at startup where it can't run (see :ref:`flash-attn-3`); ``flashinfer``
+       plans them on FlashInfer as any other step; ``auto`` (default) takes FA3 where it
+       runs and FlashInfer elsewhere, logging why. A captured bucket replays only the
+       kind of step it captured.
+       ``sm_scale`` (default
        ``1/sqrt(head_dim)``) sets the softmax scale; FlashInfer and ``FLASHINFER_MLA``
        read it, and the other backends refuse it. ``FLASHINFER_MLA`` is
        Multi-head Latent Attention over a ``KVLayout.MLA`` cache. It needs ``sm_scale``,
@@ -3408,7 +3416,8 @@ that a misspelled setting is never silently ignored:
    * - ``AttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``flex`` /
        ``xpu_paged``), ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``),
-       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``
+       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``,
+       ``verify_backend`` (``auto`` / ``flashinfer`` / ``fa3``)
    * - ``CrossAttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``), ``flashinfer_backend``
        (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``),

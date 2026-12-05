@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, NamedTuple
 import numpy as np
 import torch
 
-from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange
+from mstar.engine.resources.attn.config import AttentionSpec, AttnBackend, SpExchange, VerifyBackend
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -323,12 +323,14 @@ class AttentionManager(AttentionResource):
     @staticmethod
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
         """A backend that ignores ``sliding_window``, ``sm_scale`` or ``hide_last`` would
-        attend with the wrong mask or scale; refuse the spec instead."""
+        attend with the wrong mask or scale, and one that ignores ``verify_backend`` would
+        run a kernel the deployment didn't name; refuse the spec instead."""
         reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA)
         for name, set_, readers in (
             ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER,)),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
             ("hide_last", bool(spec.config.hide_last), (AttnBackend.FLASHINFER,)),
+            ("verify_backend", spec.config.verify_backend is not VerifyBackend.AUTO, (AttnBackend.FLASHINFER,)),
         ):
             if set_ and backend not in readers:
                 raise ValueError(
@@ -501,6 +503,8 @@ class AttentionManager(AttentionResource):
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
                 hide_last=spec.config.hide_last,
+                verify_span=spec.config.verify_span,
+                verify_backend=spec.config.verify_backend,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),

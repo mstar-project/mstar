@@ -894,11 +894,12 @@ class PagedAttend(OpBinding):
                 sm_scale=read.op.scale,
                 # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
                 hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
+                verify_span=array.verify_span,
             ),
         )]
 
     def steps(self, array: Array, key: str, read: Read, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position)
+        steps[key] = AttentionStep(segments=segments, causal=read.mask.uses_query_position, verify=declared.verify)
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """The decode keys go through the spec's own YAML path and its checks, as they do under `resources:`."""

@@ -23,6 +23,32 @@ if TYPE_CHECKING:
 logger = logging.getLogger(__name__)
 
 
+class VerifyBackend(Enum):
+    """The kernel a causal verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
+    # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
+    AUTO = "auto"
+    # FlashAttention-3's paged kernel (`FA3PagedWrapper`): Hopper and the ``flash_attn_3`` wheel, refused at load
+    # where it can't run
+    FA3 = "fa3"
+    # FlashInfer's prefill wrapper, as any other step of more than one query a row
+    FLASHINFER = "flashinfer"
+
+    @classmethod
+    def parse(cls, value: "str | VerifyBackend") -> "VerifyBackend":
+        try:
+            return cls(value)
+        except ValueError:
+            raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
+
+
+# The widest verify span (k + 1) FA3's paged kernel runs, and the most query rows a span packs per KV
+# head (span x GQA group) it runs: over 128-token pages its causal kernel reads past a row's length
+# beyond that. `test_fa3_paged_spans.py` checks every span and group they allow, on Hopper.
+FA3_VERIFY_MAX_SPAN = 8
+FA3_VERIFY_MAX_ROWS = 128
+
+
 class AttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
@@ -75,6 +101,11 @@ class AttentionConfig:
     # state contract's `DraftBlock`). FlashInfer cuts them off its host plan; the other backends
     # refuse it at build.
     hide_last: int = 0
+    # The most queries a row of a verify step holds: its pool's `Array.verify_span`, which the
+    # state contract's binding copies here. 1: the attention runs no verify step.
+    verify_span: int = 1
+    # FlashInfer only: the kernel its verify steps (``AttentionStep.verify``) run on.
+    verify_backend: VerifyBackend = VerifyBackend.AUTO
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
@@ -91,6 +122,18 @@ class AttentionConfig:
                 raise ValueError("layers names the layers a sliding_window keeps; it needs one")
             if not self.layers or len(set(self.layers)) != len(self.layers):
                 raise ValueError(f"layers must be distinct layers, at least one; got {self.layers}")
+        if type(self.verify_span) is not int or self.verify_span < 1:
+            raise ValueError(f"verify_span must be a positive int, got {self.verify_span!r}")
+        self.verify_backend = VerifyBackend.parse(self.verify_backend)
+        self.check_verify_backend()
+
+    def check_verify_backend(self) -> None:
+        """FA3 named for verify spans past the widest it is checked at is refused before anything builds."""
+        if self.verify_backend is VerifyBackend.FA3 and self.verify_span > FA3_VERIFY_MAX_SPAN:
+            raise ValueError(
+                f"verify_backend fa3 runs verify spans up to {FA3_VERIFY_MAX_SPAN}, and KV {self.kv_cache!r} "
+                f"verifies spans of {self.verify_span}: name auto or flashinfer"
+            )
 
 
 # how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
@@ -176,6 +219,7 @@ class AttentionSpec(NodeResourceSpec):
         decode_tensor_cores: bool | None = None,
         decode_fmha: bool | None = None,
         dtype: str | torch.dtype | None = None,
+        verify_backend: str | VerifyBackend | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -193,6 +237,9 @@ class AttentionSpec(NodeResourceSpec):
             self.config.decode_fmha = _yaml_bool("decode_fmha", decode_fmha)
         if dtype is not None:
             self.config.dtype = parse_yaml_dtype(dtype)
+        if verify_backend is not None:
+            self.config.verify_backend = VerifyBackend.parse(verify_backend)
+            self.config.check_verify_backend()
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
@@ -349,6 +396,10 @@ class AttentionStep(ResourceStep):
     # ragged resource capture a kernel that bakes the layout into the graph; the
     # other attention resources ignore it.
     fixed_layout: bool = False
+    # A verify step (`ArrayStep.verify`): each row's block of at most the config's ``verify_span``
+    # queries. Its mask is ``causal``'s; FlashInfer runs it on its ``verify_backend``, and the
+    # others run it as any other step.
+    verify: bool = False
 
 
 def refuse_context_only(step: AttentionStep, manager: str) -> None:

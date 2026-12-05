@@ -31,6 +31,7 @@ from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
 from mstar.engine.resources import Residency, Segment, StepContext
+from mstar.engine.resources.attn.config import AttentionConfig
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
@@ -368,8 +369,17 @@ class _Unbound(Op):
     reads = ("k",)
 
 
+def _without_verify_span(specs):
+    for spec in specs:
+        if isinstance(getattr(spec, "config", None), AttentionConfig):
+            spec.config.verify_span = 1
+    return specs
+
+
 def test_a_verify_entry_builds_no_spec_or_step_and_lists_no_op():
-    assert build_specs([_array(span=SPAN)]) == build_specs([_array(span=1)]), "a verify span builds no resource"
+    assert _without_verify_span(build_specs([_array(span=SPAN)])) == build_specs([_array(span=1)]), (
+        "a verify span builds no resource, and changes only the span its attention reads"
+    )
     steps = []
     for span in (SPAN, 1):
         h = _handle(_array(span=span))
@@ -379,6 +389,17 @@ def test_a_verify_entry_builds_no_spec_or_step_and_lists_no_op():
     with pytest.raises(ValueError, match="must be Attend, the reads") as refused:
         build_specs([_array(reads={"x": Read(mask=Causal(), op=_Unbound())})])
     assert "Verify" not in str(refused.value), "the verify entry is no op a read may name"
+
+
+def test_the_attention_reads_the_verify_span_and_marks_each_verify_step():
+    """The attention picks a kernel for verify steps (`AttentionConfig.verify_backend`): it reads the most queries a
+    row holds from its config and which steps verify from its step, both from the array's declaration."""
+    (attention,) = [spec for spec in build_specs([_array(span=SPAN)]) if spec.resource_key == "attn"]
+    assert attention.config.verify_span == SPAN
+    h = _handle()
+    for verify in (True, False):
+        step = SubmoduleStep(segments=[Segment(1, "main", SPAN)], state={"kv": ArrayStep(verify=verify)})
+        assert state_steps(step, {"kv": h}).steps["attn"].verify is verify
 
 
 # Step refusals
