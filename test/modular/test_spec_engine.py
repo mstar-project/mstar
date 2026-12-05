@@ -428,7 +428,7 @@ def test_the_offset_check_reads_the_rows_position_label():
     kv, rope = KVManager.__new__(KVManager), RopeManager.__new__(RopeManager)
     stream = SimpleNamespace(offloaded=False, page_indices=[0], stored_len=10)
     kv._streams = {1: {"main": stream}}
-    rope._counters = {1: {"text": 13}}
+    rope._counters, rope._deferred = {1: {"text": 13}}, {}
     step = SubmoduleStep(steps={}, segments=None)
     step.steps["kv"] = SimpleNamespace(segments=[Segment(1, "main", 4)])
     step.steps["rope"] = SimpleNamespace(segments=[Segment(1, "text", 4)])

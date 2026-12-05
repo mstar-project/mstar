@@ -186,6 +186,16 @@ def test_a_context_parallel_pool_is_refused():
     assert resource_problems(_decl(), _specs()) == []
 
 
+def test_a_pool_read_through_a_kept_window_is_refused():
+    """Its retention releases the entries a window passed, which a take-back would need."""
+    import dataclasses
+
+    specs = _specs()
+    specs["kv_cache"] = dataclasses.replace(specs["kv_cache"], kept_window=True)
+    problems = resource_problems(_decl(), specs)
+    assert any("'kv_cache'" in p and "kept window" in p for p in problems), problems
+
+
 def test_a_node_that_shards_its_sequence_is_refused():
     """`SeqShardSpec` keeps the base's refusal: a verify step of k + 1 rows a request would split
     over the node's SP ranks, which nothing on the verify path takes."""

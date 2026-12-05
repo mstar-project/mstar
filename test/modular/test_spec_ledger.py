@@ -215,12 +215,12 @@ def test_a_node_with_no_take_back_resource_cuts_its_verify_steps_and_records_no_
     node.ledger.remove_request(1)
 
 
-@pytest.mark.parametrize("field", ["post_forks", "retention", "sink"])
-def test_a_verify_step_that_forks_retains_or_sinks_is_refused(field):
+@pytest.mark.parametrize("field", ["post_forks", "sink"])
+def test_a_verify_step_that_forks_or_sinks_is_refused(field):
     from mstar.engine.resources.kv.config import KVStep
     from mstar.engine.resources.step import Segment, SubmoduleStep
 
-    value = {"post_forks": (("main", "copy"),), "retention": {(1, "main"): object()}, "sink": frozenset({(1, "main")})}
+    value = {"post_forks": (("main", "copy"),), "sink": frozenset({(1, "main")})}
     rows = [Segment(1, "main", K + 1)]
     step = SubmoduleStep(steps={"kv": KVStep(**{field: value[field]})}, segments=rows)
     node = _node()

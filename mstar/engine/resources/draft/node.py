@@ -228,14 +228,15 @@ class NodeDraft:
         return self.ledger.committed(rids, labels, counted)
 
     def refuse_step(self, step) -> None:
-        """A verify step's resources take back a length: a fork, a retention
-        policy or a sink would copy or move the reserved one. Forks are declared
+        """A verify step's resources take back a length: a fork or a sink
+        would copy or move the reserved one (a pool that keeps a window refuses
+        verifying at startup, `KVSpec.verify_capabilities`). Forks are declared
         per step, so this is checked per step, not only at startup. And every
         row of a stream that takes back counts the block, ``k + 1``: whatever
         path prepared the rows (a model's own, the engine's uniform rows, a
         pre-plan's template), a shorter span would reserve too few slots."""
         for key, resource_step in step.steps.items():
-            for name in ("pre_forks", "post_forks", "retention", "sink", "advance"):
+            for name in ("pre_forks", "post_forks", "sink", "advance"):
                 if getattr(resource_step, name, None):
                     raise RuntimeError(f"a verify step's {key!r} declares {name}, which a take-back can't follow")
         block, seen = self.decl.config.block, []
