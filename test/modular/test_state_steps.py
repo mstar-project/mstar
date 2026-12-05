@@ -76,6 +76,7 @@ from mstar.engine.state.analysis import deployment_problems
 from mstar.engine.state.calls import SamplerHandle
 from mstar.model.base import LabelLayout, Model
 from mstar.model.submodule_base import ARNodeSubmodule, DeviceLoopback, NodeInputs, NodeSubmodule, engine_step
+from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
 
 SEGMENTS = [Segment(1, "main", 4), Segment(2, "main", 1)]
@@ -457,6 +458,18 @@ def test_a_node_that_keeps_the_base_after_forward_has_none_to_call():
     tail = Tail.__new__(Tail)
     assert engine_module.after_forward_of(Plain.__new__(Plain)) is None, "the base's does nothing, so no call"
     assert engine_module.after_forward_of(tail) == tail.after_forward
+
+
+def test_a_node_with_an_after_forward_repeats_no_walk():
+    """A repeat feeds each replay the last one's output with no host work between, before the hook has changed it."""
+    class Tail(NodeSubmodule):
+        prepare_inputs = forward = None
+
+        def after_forward(self, outputs, request_infos, inputs, piecewise_runners=None):
+            return None
+
+    engine = make_engine(_submodules={"tail": make_mgmt(submodule=Tail.__new__(Tail))})
+    assert engine.repeat_refusal("tail", "decode", ()) == "node: its after_forward runs on the host after every forward"
 
 
 def _captured_forward(handle, draws: int):
