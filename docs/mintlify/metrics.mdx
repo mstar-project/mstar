@@ -104,7 +104,7 @@ Request histograms, step counters and transfers begin after warmup. Gauges can r
 ## Requests {#requests}
 
 `mstar_requests_total{model_name, output_modalities, outcome}` <br />
-Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort.
+Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. A chat reply the API server ends itself (at a stop string, or at the one tool call `parallel_tool_calls: false` allows) is a `success`.
 
 `mstar_requests_in_flight{model_name}` <br />
 Gauge. Requests submitted and still held by the API server at scrape time.
@@ -117,7 +117,7 @@ Histogram. Successful requests, from submission to the first result chunk of any
 
 ## Request stages {#request-stages}
 
-These successful-request stages use clocks on the same host.
+These successful-request stages use clocks on the same host. A reply the API server ended itself before the engine finished it has none of the conductor's timestamps, so only its preprocess stage is observed.
 
 `mstar_request_preprocess_seconds{model_name, output_modalities}` <br />
 Histogram. Successful requests, from submission to handoff to the conductor. Includes time queued at the data worker.
