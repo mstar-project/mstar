@@ -50,7 +50,6 @@ from mstar.model.submodule_base import (
     InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
-    chunk_loop_name,
 )
 from mstar.utils.h2d import PinnedStager
 
@@ -150,6 +149,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         self._staged: _Mailbox | None = None
         # requests the KDA Value holds at once, read at bind, before any request holds a slot
         self._kda_slots: int | None = None
+        # dsa_long_context: requests whose prefill has run a chunk past its first, and those between their chunks
+        self._past_first_chunk: set[int] = set()
+        self._mid_prefill: set[int] = set()
 
     @property
     def mtp_block(self) -> int:
@@ -193,7 +195,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         # graph's rows: past them, the eager last layer would compile the MoE decode
         # kernels for its row count mid-serve.
         if graph_walk == "prefill":
-            return min(openable(self.kda), openable(self.seed)) if self.seed is not None else openable(self.kda)
+            free = min(openable(self.kda), openable(self.seed)) if self.seed is not None else openable(self.kda)
+            # a request between its prompt's chunks already holds its slot, so its next chunk takes none
+            return free + len(self._mid_prefill)
         return self._kda_slots
 
     def batch_cap_varies(self, graph_walk: str) -> bool:
@@ -320,6 +324,25 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             return None
         return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
 
+    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        if self.config.dsa_long_context and graph_walk == "prefill":
+            # where the chunk starts, which the step's capture key reads (`_cg_key`): the engine cuts a chunk before it
+            # leases the step's slot, and a speculated chunk's loop counter lags its start
+            rid = fwd_info.rid_handle
+            if start > 0:
+                self._past_first_chunk.add(rid)
+            # a request holding its KDA slot between its chunks, which the prefill cap counts (`max_batch_size`)
+            if end < inputs.input_seq_len:
+                self._mid_prefill.add(rid)
+            else:
+                self._mid_prefill.discard(rid)
+        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+
+    def cleanup_request(self, request_id) -> None:
+        super().cleanup_request(request_id)
+        self._past_first_chunk.discard(request_id)
+        self._mid_prefill.discard(request_id)
+
     def cg_key_info(
         self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
         per_request_input_metadata=None, **kwargs,
@@ -329,11 +352,11 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
     def _cg_key(self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo] | None) -> str | None:
         """The step's capture key, which ``declare_step`` stamps too: every capture's (None), or, for a prefill step
         with a row past its prompt's first chunk, one no capture has. DSA scores a captured prefill's rows within its
-        bucket, and a later chunk's rows reach the chunks before it."""
+        bucket, and a later chunk's rows reach the chunks before it. Read from where each row's chunk starts, not from
+        its chunk loop's counter, which a speculated chunk's step leaves behind."""
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        loop = chunk_loop_name("LLM", graph_walk)
-        if any(info.dynamic_loop_iter_counts.get(loop, 0) > 0 for info in (per_request_info or {}).values()):
+        if not self._past_first_chunk.isdisjoint(per_request_info or {}):
             return EAGER_PREFILL_KEY
         return None
 
