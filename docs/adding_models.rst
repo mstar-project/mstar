@@ -799,6 +799,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   entry the row still holds, so it runs on the paged kernel, and on a captured step, beside
   reads on other walks, as Cosmos3's generation steps read their windowed context beside its
   prefill read.
+  ``DraftBlock(hide_last=)`` is a block drafter's mask: it sees what ``Bidirectional()`` sees
+  but the last ``hide_last`` entries the step adds, which only pad the block to the step's span.
+  Each row adds at least ``hide_last`` entries and sees at least one. It runs on FlashInfer's
+  paged kernel, which cuts the hidden keys off its host plan, so every other backend, a resident
+  step, a split step and a context-parallel pool refuse it at startup.
   ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
   ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
   all frame windows is held in a ring of frames per session, which a compiled region adds to

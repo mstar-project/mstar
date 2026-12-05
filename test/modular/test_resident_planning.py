@@ -2139,7 +2139,7 @@ def test_flashinfer_refuses_a_sliding_window():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left = 5
+    manager._window_left, manager._hide_last = 5, 0
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None

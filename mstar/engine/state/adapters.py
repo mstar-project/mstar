@@ -106,6 +106,7 @@ from mstar.engine.state.contract import (
     BlockCausal,
     Causal,
     CausalConv,
+    DraftBlock,
     Entry,
     FrameWindow,
     GatedDeltaNet,
@@ -862,9 +863,9 @@ class PagedAttend(OpBinding):
     kernel_settings = frozenset({"splits", "decode_fmha", "decode_tensor_cores"})
 
     def check(self, array: Array, key: str, read: Read) -> None:
-        if not isinstance(read.mask, Causal | Window | Bidirectional):
-            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window or Bidirectional, the masks "
-                                    "AttentionConfig has")
+        if not isinstance(read.mask, Causal | Window | Bidirectional | DraftBlock):
+            raise _no_layout(array, f"reads[{key!r}].mask must be Causal, Window, Bidirectional or DraftBlock, the "
+                                    "masks AttentionConfig has")
         if not read.packed:
             raise _no_layout(array, f"reads[{key!r}].packed is False, and the paged kernels take packed queries")
 
@@ -890,6 +891,8 @@ class PagedAttend(OpBinding):
                 sliding_window=read.mask.size if windowed else None,
                 layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
                 sm_scale=read.op.scale,
+                # a spec field, so a backend that can't hide keys refuses it at startup (`_refuse_unread`)
+                hide_last=read.mask.hide_last if isinstance(read.mask, DraftBlock) else 0,
             ),
         )]
 

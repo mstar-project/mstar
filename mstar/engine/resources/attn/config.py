@@ -71,12 +71,20 @@ class AttentionConfig:
     layers: tuple[int, ...] | None = None
     # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
     dtype: torch.dtype | None = None
+    # A non-causal step's queries don't see the last ``hide_last`` keys each row appends (the
+    # state contract's `DraftBlock`). FlashInfer cuts them off its host plan; the other backends
+    # refuse it at build.
+    hide_last: int = 0
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
             raise ValueError("sliding_window must be a positive integer or None")
+        if type(self.hide_last) is not int or self.hide_last < 0:
+            raise ValueError(f"hide_last must be an int >= 0, got {self.hide_last!r}")
+        if self.hide_last and self.sliding_window is not None:
+            raise ValueError("hide_last cuts a non-causal step's keys, and a sliding_window attends causally")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -135,6 +143,12 @@ class AttentionSpec(NodeResourceSpec):
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
     ) -> list[str]:
+        if self.config.hide_last:
+            # FlashInferManager sets no supports_split_steps for it, which the engine refuses at build
+            return [
+                f"attention {self.resource_key!r} hides each row's last {self.config.hide_last} keys on its host "
+                f"plan, which a split step's per-rank plans don't follow, so node {node!r} can't split its steps"
+            ]
         # kv_gather plans each rank's contiguous pieces of a row (`SeqRange.row_pieces`), which a
         # ring's striped step doesn't give it; an axis-1 split the pool stored by position refuses
         if shard.stripe_pool is None or self.resolve_exchange(specs) != "kv_gather":
@@ -367,6 +381,8 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+        if self.config.hide_last:
+            raise ValueError("block-causal attention plans its blocks whole, so it takes no hide_last")
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],

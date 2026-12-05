@@ -62,8 +62,14 @@ class FlashInferManager(PlacedAttention):
         decode_fmha: bool = False,
         layers: tuple[int, ...] | None = None,
         sm_scale: float | None = None,
+        hide_last: int = 0,
     ):
         super().__init__(kv_cache, device, dtype, kv_config)
+        # the keys each row appends that its queries don't see (`AttentionConfig.hide_last`), cut off the host plan
+        self._hide_last = hide_last
+        if hide_last:
+            # a split step plans each rank's share of a row, which the cut doesn't follow
+            self.supports_split_steps = False
         self._splits = {split.combined_walk: split for split in splits}
         self._max_rows_in_combined = max_rows_in_combined or {}
         # False where decode without tensor cores is faster (FlashInfer on
@@ -184,6 +190,8 @@ class FlashInferManager(PlacedAttention):
     def resident_refusal(self) -> str | None:
         if self._window_left >= 0:
             return "a sliding window reads pages a resident row no longer holds"
+        if self._hide_last:
+            return "hide_last cuts each row's keys on the host plan, which a resident step's graph builds itself"
         return None
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
@@ -218,10 +226,11 @@ class FlashInferManager(PlacedAttention):
         self._default_layer_idx = layer_idx
 
     def fingerprint(self) -> bytes:
-        if self._window_left == -1 and self._sm_scale is None:
+        if self._window_left == -1 and self._sm_scale is None and not self._hide_last:
             return super().fingerprint()
-        # the window and scale shape every later layer's K/V
-        return fingerprint(type(self).__name__, self._window_left, self._sm_scale)
+        # the window, scale and hidden keys shape every later layer's K/V; hiding none keeps the fingerprint it had
+        hidden = (self._hide_last,) if self._hide_last else ()
+        return fingerprint(type(self).__name__, self._window_left, self._sm_scale, *hidden)
 
     def _cg_wrapper(
         self, lease: SlotLease, label: str, num_rows: int, force_prefill: bool,
@@ -397,6 +406,8 @@ class FlashInferManager(PlacedAttention):
         refuse_context_only(step, type(self).__name__)
         if self._window_left >= 0 and not step.causal:
             raise ValueError("sliding_window requires causal attention")
+        if self._hide_last and step.causal:
+            raise ValueError("hide_last hides keys of a non-causal step, and this step is causal")
         self.reset_default_cursors()
         lease = ctx.slot_lease
         assert not ctx.is_preplan or lease is not None, (
@@ -433,6 +444,10 @@ class FlashInferManager(PlacedAttention):
         laps = PhaseLaps(f"{ctx.plan_phase}.attn.")
         for label, kv_out in plan_outputs.items():
             indptrs = kv_out.cpu_indptrs
+            if self._hide_last:
+                # no split step, placed pool or resident step reaches here (`supports_split_steps`,
+                # `_build_backend`, `resident_refusal`), whose plans don't go through these indptrs
+                indptrs = indptrs.hide_last(self._group.page_size, self._hide_last)
             r = None if shard_plan is None else shard_plan.ranges.get(label)
             if r is not None and self._split_exchange == "kv_gather":
                 # this rank's own queries over the whole step's keys, every rank storing the
