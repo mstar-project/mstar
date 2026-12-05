@@ -199,13 +199,15 @@ class NodeDraft:
         outputs.row_views = None
         phase_end("engine.verify.cut", t0)
 
-    def committed(self, graph_walk: str, rids: Sequence[int], step, resources: Mapping) -> int:
-        """Right after the runner's commit of any step of the node, on the GPU
-        thread: number it, and for a verify step what each corrected resource
-        counted."""
-        if graph_walk != self.walk or not rids or not self.take_back_keys:
-            # a node no resource of which takes back records no rows: the step only counts
-            return self.ledger.count_commit()
+    def records(self, graph_walk: str, rids: Sequence[int]) -> bool:
+        """Whether a step of ``graph_walk`` over ``rids`` leaves rows for a take-back
+        (`committed`): a verify step with rows, on a node some resource of which
+        takes back. Any other step of the node is only numbered (`VerifyLedger.count_commit`)."""
+        return graph_walk == self.walk and bool(rids) and bool(self.take_back_keys)
+
+    def committed(self, rids: Sequence[int], step, resources: Mapping) -> int:
+        """Right after the runner's commit of a verify step that `records`, on the
+        GPU thread: number it, with what each corrected resource counted."""
         labels: dict[str, str] = {}
         counted: list[int] | None = None
         for key in self.take_back_keys:

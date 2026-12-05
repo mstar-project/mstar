@@ -2698,9 +2698,10 @@ class Engine:
                         raise RuntimeError(f"{batch.node_name}: a verify step runs batched, not row by row")
                     # numbered before the commit event the next pre-plan waits on; nested in engine.commit
                     t1 = phase_start()
-                    batch.verify_seq = draft.committed(
-                        ctx.graph_walk, request_ids, step, submodule_mgmt.resources,
-                    )
+                    if draft.records(ctx.graph_walk, request_ids):
+                        batch.verify_seq = draft.committed(request_ids, step, submodule_mgmt.resources)
+                    else:
+                        batch.verify_seq = draft.ledger.count_commit()
                     phase_end("engine.verify.commit", t1)
                     if kv_manager._DEBUG_ASSERTS and ctx.graph_walk == draft.walk:
                         draft.check_offsets(submodule_mgmt.resources, request_ids, step)

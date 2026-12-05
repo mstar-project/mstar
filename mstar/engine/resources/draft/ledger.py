@@ -132,7 +132,7 @@ class VerifyLedger:
     def count_commit(self) -> int:
         """A step of the node committed that records no rows: a step of another
         walk, or a verify step on a node none of whose resources takes back
-        (`NodeDraft.committed`). Returns its number."""
+        (`NodeDraft.records`). Returns its number."""
         with self._lock:
             self._commits += 1
             return self._commits

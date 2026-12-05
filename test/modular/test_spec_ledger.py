@@ -181,7 +181,7 @@ _KV = {"kv": SimpleNamespace(committed_spans=lambda step, rids, label, span: [sp
 
 def test_the_cut_keeps_accepted_plus_one_up_to_a_stop_id():
     node = _node()
-    seq = node.committed("decode", [1, 2, 3], _STEP, _KV)
+    seq = node.committed([1, 2, 3], _STEP, _KV)
     rows = _rows([1, 2, 3], [[4, 5, STOP, 6], [4, 5, 6, 7], [STOP, 1, 2, 3]], [3, 1, 0])
     cut = node.cut(seq, rows, {1: _info(100), 2: _info(100), 3: _info(100)})
     assert cut.counts.tolist() == [3, 2, 1]
@@ -192,14 +192,14 @@ def test_the_cut_keeps_accepted_plus_one_up_to_a_stop_id():
 def test_the_budget_cuts_inside_a_block_and_ignore_eos_runs_past_a_stop():
     node = _node()
     step, kv = _STEP, _KV
-    seq = node.committed("decode", [1, 2], step, kv)
+    seq = node.committed([1, 2], step, kv)
     # 3 tokens of budget (one went to the prefill), 3 accepted: 3 emitted, stopped
     rows = _rows([1, 2], [[4, 5, 6, 7], [STOP, 5, 6, 7]], [3, 3])
     cut = node.cut(seq, rows, {1: _info(4), 2: _info(100, ignore_eos=True)})
     assert cut.counts.tolist() == [3, 4]
     assert cut.stopped.tolist() == [True, False]
     # the next step: request 2 keeps counting from what it emitted
-    seq = node.committed("decode", [2], step, kv)
+    seq = node.committed([2], step, kv)
     cut = node.cut(seq, _rows([2], [[1, 2, 3, 4]], [K]), {2: _info(6, ignore_eos=True)})
     assert cut.counts.tolist() == [1] and cut.stopped.tolist() == [True]
     # the take-back still reads accepted: every slot was kept on the device
@@ -208,7 +208,8 @@ def test_the_budget_cuts_inside_a_block_and_ignore_eos_runs_past_a_stop():
 
 def test_a_node_with_no_take_back_resource_cuts_its_verify_steps_and_records_no_rows():
     node = _node(take_back_keys=())
-    seq = node.committed("decode", [1, 2], _STEP, {})
+    assert not node.records("decode", [1, 2])
+    seq = node.ledger.count_commit()
     cut = node.cut(seq, _rows([1, 2], [[4, 5, 6, 7], [4, 5, 6, 7]], [1, 3]), {1: _info(100), 2: _info(100)})
     assert cut.counts.tolist() == [2, 4]
     assert node.ledger.take_due(node.ledger.next_step + 1, frozenset({1, 2})) == {}
@@ -238,7 +239,7 @@ def test_a_span_kv_dropped_is_taken_back_by_no_resource():
         "kv": SimpleNamespace(committed_spans=lambda step, rids, label, span: [0 if r == 2 else span for r in rids]),
         "rope": SimpleNamespace(committed_spans=lambda step, rids, label, span: [span] * len(rids)),
     }
-    seq = node.committed("decode", [1, 2], _STEP, resources)
+    seq = node.committed([1, 2], _STEP, resources)
     node.cut(seq, _rows([1, 2], [[1, 2, 3, 4], [1, 2, 3, 4]], [0, 0]), {1: _info(100), 2: _info(100)})
     takes = node.ledger.take_due(node.ledger.next_step + 1, frozenset({1, 2}))
     assert {key: dict(zip(t.rids, t.counts, strict=True)) for key, t in takes.items()} == {
@@ -256,7 +257,7 @@ def test_resources_counting_different_spans_for_a_row_are_refused():
         "rope": SimpleNamespace(committed_spans=lambda step, rids, label, span: [span - 1] * len(rids)),
     }
     with pytest.raises(RuntimeError, match="another resource"):
-        node.committed("decode", [1], _STEP, resources)
+        node.committed([1], _STEP, resources)
 
 
 def test_acceptance_reaches_the_worker_metric_families():
@@ -274,9 +275,9 @@ def test_acceptance_reaches_the_worker_metric_families():
         send=lambda status: None,
         enable_transfers=lambda: EdgeTransfers("SHM"), preemptions={},
     )
-    node.cut(node.committed("decode", [1], _STEP, _KV), _rows([1], [[1, 2, 3, 4]], [3]), {1: _info(100)})
+    node.cut(node.committed([1], _STEP, _KV), _rows([1], [[1, 2, 3, 4]], [3]), {1: _info(100)})
     metrics.start_counting()  # what ran before the counting starts is left out
-    seq = node.committed("decode", [1, 2], _STEP, _KV)
+    seq = node.committed([1, 2], _STEP, _KV)
     node.cut(seq, _rows([1, 2], [[1, 2, 3, 4], [5, 6, 7, 8]], [3, 1]), {1: _info(100), 2: _info(100)})
     snaps = {s.name: s for s in metrics.snapshot()}
     assert [s.name for s in metrics.snapshot()] == list(catalog.WORKER_FAMILIES)
