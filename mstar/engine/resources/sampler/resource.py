@@ -700,17 +700,12 @@ class SamplerResource(Resource):
             self._step_slot = (cg_slot, padded_bs)
 
     def _compare_carry_with_rank_0(self, step: SamplerStep, ctx: StepContext) -> None:
-        """Debug only (``MSTAR_KV_DEBUG_ASSERTS``), above one rank: digests of this
-        step's drafter carry against rank 0's, on the device. Two of them, in one
-        broadcast: the carry the step stored (its forward's new rows), and, on a
-        step that staged its carry (a captured verify step), the rows the forward
-        read. A stored carry built only from agreed values (the draft model's
-        token, EAGLE-3's from the taps and the agreed tokens) can't differ across
-        ranks, so the read digest is the one that covers the staged read. A
-        different carry changes that rank's next drafts, and only rank 0's reach
-        the output (`agree`), so it is counted and logged, not raised. Every rank
-        broadcasts for the same steps; nothing is read on the host until a tally
-        has landed, or until the sampler holds no request (`_flush_carry_tally`)."""
+        """Debug only (``MSTAR_KV_DEBUG_ASSERTS``), above one rank: digests of the
+        carry this step stored and, where it staged one (a captured verify step),
+        of the rows its forward read, against rank 0's, in one broadcast. Only
+        rank 0's drafts reach the output (`agree`), so a difference is counted and
+        logged, not raised; the host reads a tally only once it has landed
+        (`_flush_carry_tally`)."""
         from mstar.engine.resources.draft.drafter import DRAFT_CARRY
 
         bufs = self._cg_buffers
