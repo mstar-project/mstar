@@ -235,9 +235,11 @@ class _Driver:
         self.resources, self.runner = build_cpu_resources(cfg, [rid], page_size=page_size)
         bind_cpu_state(sub, cfg, self.resources)
 
-    def step(self, walk: str, ids: torch.Tensor) -> torch.Tensor:
-        ar = ARNodeInputs(input_ids=ids, input_seq_len=ids.shape[0])
-        step = engine_step(self.sub, graph_walk=walk, request_ids=[self.rid], inputs=[ar])
+    def step(self, walk: str, ids: torch.Tensor, chunk_start: int = 0, chunk_total: int | None = None) -> torch.Tensor:
+        """One step of ``ids``; ``chunk_start`` and ``chunk_total`` make it a chunk of a longer prompt, as the engine's
+        split marks one. The declared step is ``last_step``."""
+        ar = ARNodeInputs(input_ids=ids, input_seq_len=ids.shape[0], chunk_start=chunk_start, chunk_total=chunk_total)
+        step = self.last_step = engine_step(self.sub, graph_walk=walk, request_ids=[self.rid], inputs=[ar])
         ctx = StepContext(request_ids=(self.rid,), graph_walk=walk, slot=0, capture=False)
         assert open_step(self.runner, step, ctx).ok
         engine_inputs = ModelInputsFromEngine(
@@ -468,8 +470,13 @@ def test_a_prefill_past_topk_equals_its_chunks_and_a_decode_of_its_tail():
 
     def last_logits(prefills, decodes):
         driver = _Driver(sub, cfg, page_size=4)
+        start, total = 0, sum(ids.numel() for ids in prefills)
         for ids in prefills:
-            logits = driver.step("prefill", ids)
+            logits = driver.step("prefill", ids, start, total if len(prefills) > 1 else None)
+            start += ids.numel()
+            # a chunk short of the prompt's end samples a token nothing takes, which must leave the sampler as it was
+            kept = driver.last_step.steps[SAMPLER].kept_rids
+            assert kept == (None if start == total else frozenset()), (start, kept)
         for token in decodes:
             logits = driver.step("decode", token.view(1))
         driver.runner.remove_request("r0")
