@@ -2689,8 +2689,14 @@ calls, which any other format runs:
    out = attend(self.kv, self.layer, q, k, v)  # the layer's add, then its read, behind one break
 
 ``reads`` may name only the array in ``adds``, and the call refuses an array with ``max_len=0``,
-as ``add_read`` does. The engine picks the kernel or the reference at bind, and a step whose reads
-attend its own ``k`` and ``v`` (a context-parallel pool's multi-token step) runs the reference.
+as ``add_read`` does. An op that adds takes ``keep`` as ``add`` does, and its reference takes a
+keyword-only ``keep=None`` that it passes to its ``add``: ``attend(self.kv, self.layer, q, k, v,
+keep=False)`` is a scratch add, as a drafter's block makes in a verify step. Qwen3's
+``qk_norm_rope_add`` (``mstar/model/components/qwen3_lm.py``) runs ``qk_norm_rope_attend``'s
+kernel over no query heads: an add with no read, for K/V a layer writes and doesn't attend in that
+step, such as a drafter's context, and the pages it writes are bit for bit what the attending op
+writes. The engine picks the kernel or the reference at bind, and a step whose reads attend its own
+``k`` and ``v`` (a context-parallel pool's multi-token step) runs the reference.
 ``target`` says where this step's entries go on the layer. A conformance test holds each kernel to
 its reference on each listed format, what it returns included, and ``MSTAR_KV_DEBUG_ASSERTS=1``
 checks that an eager call writes nothing outside the step's slots.

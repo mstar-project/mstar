@@ -435,8 +435,9 @@ class ArrayHandle(StepHandle):
         """Whether ``op``'s fused kernel writes this array itself, in place of its reference running the calls."""
         return False
 
-    def fused_target(self, layer: int) -> Any:
-        """Record ``layer``'s add, which a fused op makes, and give where its kernel writes the step's entries."""
+    def fused_target(self, layer: int, keep: bool | None) -> Any:
+        """Record ``layer``'s add, which a fused op makes with ``keep`` as `add` takes it, and give where its kernel
+        writes the step's entries."""
         raise self._unsupported("fused_target")
 
     def _pages(self) -> torch.Tensor:

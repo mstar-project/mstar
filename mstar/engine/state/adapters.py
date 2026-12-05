@@ -2274,9 +2274,11 @@ class PagedArrayHandle(ArrayHandle):
     def fused_ops(self, ops: frozenset[str]) -> None:
         self._fused_ops = ops
 
-    def fused_target(self, layer: int) -> PagedNHDTarget:
-        """Record ``layer``'s add, which a fused op makes, and give where it writes the step's entries."""
-        self._record_add(layer, None)
+    def fused_target(self, layer: int, keep: bool | None) -> PagedNHDTarget:
+        """Record ``layer``'s add, which a fused op makes, and give where it writes the step's entries, a scratch add's
+        as a kept one's: `takes_fused` leaves out every read that takes k and v at its kernel, so `add` writes a
+        scratch add to these pages too."""
+        self._record_add(layer, keep)
         return PagedNHDTarget(*self._kv.write_target(layer_idx=self._pool_layer[layer], label=self.label))
 
     def _pages(self) -> torch.Tensor:
@@ -2410,8 +2412,8 @@ class LatentHandle(PagedArrayHandle):
             positions is not None and positions.cos_sin_table is not None and positions.interleave
         )
 
-    def fused_target(self, layer: int) -> PagedLatentTarget:
-        self._record_add(layer, None)
+    def fused_target(self, layer: int, keep: bool | None) -> PagedLatentTarget:
+        self._record_add(layer, keep)
         pages, slots = self._kv.write_slots(label=self.label)
         table = None if self.positions is None else self.positions.cos_sin_table
         return PagedLatentTarget(self._views[layer], pages, slots, pages.shape[0], table)
