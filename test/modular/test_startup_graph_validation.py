@@ -772,9 +772,11 @@ def _phi4mm(name, model_kwargs, tmp_path, monkeypatch):
 
 def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
     """Small text-only shapes: the resource rules read the layer and head
-    counts, not their sizes."""
+    counts, not their sizes. A config that drafts with the MTP layer gets a
+    text-only model, as `__init__` builds one."""
     from mstar.model.multimodal import vision_encoder
     from mstar.model.multimodal_decoder import MediaIntake
+    from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
     from mstar.model.qwen3_5.config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5Config
     from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
     config = Qwen3_5Config(
@@ -783,11 +785,12 @@ def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
         num_attention_heads=8, num_key_value_heads=2, head_dim=128,
         linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=128,
         linear_value_head_dim=128, linear_conv_kernel_dim=4,
-        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144,
+        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144, mtp_num_hidden_layers=1,
     )
+    k = config.mtp_num_draft_tokens = mtp_draft_tokens(config, model_kwargs.get("mtp_num_draft_tokens", 0))
     return _bare(
-        Qwen3_5DenseModel, config=config, vision_config=None,
-        media=(MediaIntake("image", vision_encoder(), 0, None),),
+        Qwen3_5DenseModel, config=config, vision_config=None, mtp_k=k,
+        media=() if k else (MediaIntake("image", vision_encoder(), 0, None),),
     )
 
 

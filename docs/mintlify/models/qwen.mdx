@@ -38,14 +38,17 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
   {"key": "qwen3_5_0.8b", "label": "Qwen3.5-0.8B", "anchor": "run-qwen3-5-0-8b", "weights": "https://huggingface.co/Qwen/Qwen3.5-0.8B",
    "configs": [{"file": "qwen3_5_0.8b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
   {"key": "qwen3_5_2b", "label": "Qwen3.5-2B", "anchor": "run-qwen3-5-2b", "weights": "https://huggingface.co/Qwen/Qwen3.5-2B",
-   "configs": [{"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."}]},
+   "configs": [
+     {"file": "qwen3_5_2b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU."},
+     {"file": "qwen3_5_2b_mtp.yaml", "gpus": 1, "name": "MTP drafting", "use": "Text prompts only. The checkpoint's MTP layer drafts 3 tokens per decode step, and the model verifies them in the same step."}]},
   {"key": "qwen3_5_4b", "label": "Qwen3.5-4B", "anchor": "run-qwen3-5-4b", "weights": "https://huggingface.co/Qwen/Qwen3.5-4B",
    "configs": [{"file": "qwen3_5_4b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"}]},
   {"key": "qwen3_5_9b", "label": "Qwen3.5-9B", "anchor": "run-qwen3-5-9b", "weights": "https://huggingface.co/Qwen/Qwen3.5-9B",
    "configs": [
      {"file": "qwen3_5_9b.yaml", "gpus": 1, "name": "Default", "use": "Everything on one GPU.", "tested": "H200, Nov 2026"},
      {"file": "qwen3_5_9b_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Video traffic on two GPUs. Each replica runs its own vision encoder, and M* sends each request to the replica with less load or a cached prefix."},
-     {"file": "qwen3_5_9b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it."}]},
+     {"file": "qwen3_5_9b_tp2.yaml", "gpus": 2, "name": "TP2", "use": "One replica across two GPUs. The vision encoder runs on one GPU while the other waits for it."},
+     {"file": "qwen3_5_9b_mtp.yaml", "gpus": 1, "name": "MTP drafting", "use": "Text prompts only. The checkpoint's MTP layer drafts 3 tokens per decode step, and the model verifies them in the same step."}]},
   {"key": "qwen3_5_27b", "label": "Qwen3.5-27B", "anchor": "run-qwen3-5-27b", "weights": "https://huggingface.co/Qwen/Qwen3.5-27B",
    "configs": [{"file": "qwen3_5_27b_tp4.yaml", "gpus": 4, "name": "TP4", "use": "The model split over four GPUs. There is no one-GPU config."}]},
   {"key": "qwen3_8_27b", "label": "Qwen3.8-27B", "anchor": "run-qwen3-8-27b", "weights": "https://huggingface.co/Qwen/Qwen3.8-27B",
@@ -57,7 +60,7 @@ For a first request on one GPU, start with Qwen3.5-0.8B. The 27B checkpoints sha
      {"file": "qwen3_8b_dspark_tp2.yaml", "gpus": 2, "name": "DSpark drafting, TP2", "use": "The DSpark config split over two GPUs."}]}
 ]} />
 
-A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
+A request's prompt and output together can use up to the `max_position_embeddings` in the checkpoint's `config.json`: 262144 on the Qwen3.5 and Qwen3.8 checkpoints, and 40960 on Qwen3-8B. Every Qwen3.5 and Qwen3.8 config except the MTP ones warms the vision path before it accepts requests. To send video, install FFmpeg's shared libraries so TorchCodec can decode it.
 
 ## Send a request {#request}
 
@@ -159,6 +162,7 @@ Deployment knobs in the YAML:
 | `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
 | `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
 | `model_kwargs.draft` | none | Qwen3-8B only. `{method: dspark, model: <drafter checkpoint>, num_draft_tokens: k}` adds a DSpark drafter. Each decode step drafts `k` tokens and verifies them in the same step. A greedy reply is the plain model's, except where two tokens nearly tie. A sampled reply has the plain model's distribution. The drafter's 5 layers live in the target's KV pool, so `resources.kv_cache.max_num_pages` sizes both, and a cached prompt keeps the drafter's context too. The `qwen3_8b_dspark` configs set DeepSeek's `deepseek-ai/dspark_qwen3_8b_block7` with `k` = 7. |
+| `model_kwargs.mtp_num_draft_tokens` | 0 | Qwen3.5 only. Each decode step drafts `k` tokens with the checkpoint's MTP layer and verifies them in the same step, with the same greedy and sampled replies as a DSpark drafter. The MTP layer keeps its KV pages in `kv_cache` as one more full-attention layer. `resources.gdn_state.state_dtype` must stay `float32`. The `_mtp` configs set `k` = 3. |
 
 `MSTAR_MAX_VIDEO_PIXELS` caps the pixels a request's videos decode to. Decoding runs in the API server before the request is queued, and a video over the cap gets a 400.
 
@@ -167,7 +171,7 @@ Deployment knobs in the YAML:
 - Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
 - Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
 - A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
-- The MTP head is not loaded.
+- With `mtp_num_draft_tokens`, Qwen3.5 serves text prompts on one GPU, without LoRA adapters or a prefix cache. A request gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 gets a 400. The node runs no step that mixes prefill and decode.
 - With a DSpark drafter, a request gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 gets a 400. The node runs no step that mixes prefill and decode, and it moves a request to host memory instead of dropping it.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.

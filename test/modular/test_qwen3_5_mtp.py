@@ -1,0 +1,301 @@
+"""Qwen3.5 speculative decoding with the checkpoint's MTP layer, on CPU: what a drafting model declares (the MTP layer
+as one more KV layer, verify steps on both arrays, the sampler's verify, the seed), what it refuses (prompt keys,
+mixed steps, media, LoRA, a checkpoint it can't draft with), and how its verify steps reach the engine's token cut (the
+anchor, the run handed over, the stop, the loop's room)."""
+from __future__ import annotations
+
+import json
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from mstar.engine.engine import Engine
+from mstar.engine.state import ArrayStep, SampleStep
+from mstar.engine.state.analysis import state_declaration_problems
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
+from mstar.graph.base import GraphNode, Loop
+from mstar.model.keys import MIXED, PREFILL_TEXT
+from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
+from mstar.model.qwen3_5.config import (
+    GDN_STATE,
+    KV_CACHE,
+    LINEAR_ATTN,
+    MTP_SEED,
+    SAMPLER,
+    Qwen3_5Config,
+)
+from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
+from mstar.model.qwen3_5.submodules import MTP_NEXT, LLMSubmodule
+from mstar.model.qwen3_5.weight_loader import qwen3_5_mtp_name_remapper, qwen3_5_name_remapper
+from mstar.model.submodule_base import ARNodeInputs, HostRows
+
+K = 3
+EOS = 7
+
+
+def _config(**overrides) -> Qwen3_5Config:
+    fields = dict(
+        num_hidden_layers=4, hidden_size=64, intermediate_size=128,
+        layer_types=["linear_attention"] * 3 + ["full_attention"],
+        num_attention_heads=2, num_key_value_heads=1, head_dim=32,
+        linear_num_key_heads=1, linear_num_value_heads=2, linear_key_head_dim=32, linear_value_head_dim=32,
+        linear_conv_kernel_dim=4, vocab_size=128, rms_norm_eps=1e-6, max_position_embeddings=64,
+        mtp_num_hidden_layers=1,
+    )
+    return Qwen3_5Config(**{**fields, **overrides})
+
+
+def _model(k: int) -> Qwen3_5DenseModel:
+    model = object.__new__(Qwen3_5DenseModel)
+    model.config = _config(mtp_num_draft_tokens=k)
+    model.vision_config = None
+    model.media = ()
+    model.mtp_k = k
+    model.sampling_defaults = {}
+    return model
+
+
+def _sub(k: int = K) -> LLMSubmodule:
+    return LLMSubmodule(None, SimpleNamespace(stop_token_ids=frozenset({EOS})), mtp_k=k)
+
+
+# ── what a drafting model declares ──
+
+
+@pytest.mark.parametrize("value", [True, -1, 1.5, "3"])
+def test_draft_tokens_must_be_a_count(value):
+    with pytest.raises(ValueError, match="mtp_num_draft_tokens must be an integer"):
+        mtp_draft_tokens(_config(), value)
+
+
+@pytest.mark.parametrize("overrides,match", [
+    ({"mtp_num_hidden_layers": 0}, "one MTP layer, and the checkpoint has 0"),
+    ({"mtp_num_hidden_layers": 2}, "one MTP layer, and the checkpoint has 2"),
+    ({"mtp_use_dedicated_embeddings": True}, "its own embedding table"),
+])
+def test_a_checkpoint_without_one_shared_embedding_mtp_layer_is_refused(overrides, match):
+    with pytest.raises(ValueError, match=match):
+        mtp_draft_tokens(_config(**overrides), K)
+    # off, the checkpoint's MTP layer doesn't matter
+    assert mtp_draft_tokens(_config(**overrides), 0) == 0
+
+
+def test_a_drafting_model_verifies_on_both_arrays_through_the_sampler():
+    model = _model(K)
+    state = {each.name: each for each in model.declare_state()}
+
+    kv, gdn, sampler, seed = state[KV_CACHE], state[GDN_STATE], state[SAMPLER], state[MTP_SEED]
+    assert set(kv.layers) == {3, 4}, "the MTP layer is one more layer of the KV array, one past the stack's"
+    assert kv.verify_span == gdn.verify_span == K + 1
+    assert sampler.verify == K and not sampler.penalty
+    assert seed.rewritable and seed.max_len == 1 and set(seed.entry.tensors) == {"hidden", "draft"}
+    assert state_declaration_problems(model) == []
+
+
+def test_a_model_that_doesnt_draft_declares_as_before():
+    state = {each.name: each for each in _model(0).declare_state()}
+
+    assert set(state[KV_CACHE].layers) == {3} and state[KV_CACHE].verify_span == state[GDN_STATE].verify_span == 1
+    assert state[SAMPLER].verify == 0 and state[SAMPLER].penalty
+    assert MTP_SEED not in state
+    assert _model(0).get_combined_graph_walks() == {"LLM": {MIXED: {PREFILL_TEXT, "decode"}}}
+    assert state_declaration_problems(_model(0)) == []
+
+
+def test_a_drafting_model_keys_no_prompt_mixes_no_step_and_plans_each_step_after_the_last():
+    model = _model(K)
+
+    assert model.kv_labels()[KV_CACHE]["main"].keys is None, "a cached page's last MTP row read the token after it"
+    assert model.get_combined_graph_walks() == {}
+    assert model.rebuild_policies() == {}
+    assert [policy.walks for policy in model.get_chunking_policies()["LLM"]] == [(PREFILL_TEXT,)]
+    settings = model.kernel_settings()
+    assert "splits" not in settings.get("attn", {}) and LINEAR_ATTN not in settings
+    assert settings[MTP_SEED] == {"max_slots_of": GDN_STATE}
+    # a verify step's anchor is the last run's last token, which the token cut routes once the step has landed
+    for drafting, walks in ((True, model.get_graph_walk_graphs()), (False, _model(0).get_graph_walk_graphs())):
+        nodes = [walk.section if isinstance(walk, Loop) else walk for walk in walks.values()]
+        assert all(isinstance(node, GraphNode) and node.enable_async_scheduling != drafting for node in nodes)
+
+
+def test_a_verify_step_leaves_k_positions_of_room_under_the_context():
+    """The step that spends a reply's budget keeps up to a block from its anchor, k past the budget: the loop's cap
+    reserves them, so the conductor fits a request near the context to k fewer tokens."""
+    drafting, plain = _model(K), _model(0)
+
+    assert drafting.get_loop_caps(max_output_tokens=20) == {"decode_loop": 19 + K}
+    assert plain.get_loop_caps(max_output_tokens=20) == {"decode_loop": 19}
+    # a one-token reply ends at its prompt step
+    assert drafting.get_loop_caps(max_output_tokens=1) == plain.get_loop_caps(max_output_tokens=1)
+
+
+@pytest.mark.parametrize("k", [0, K])
+def test_a_drafting_model_serves_no_lora(k):
+    """An adapter reads one row a token and one head row a request, and a verify step runs the embedding and the head
+    on draft rows and k + 1 rows a request: a drafting model declares no LoRA root, so the deployment's resource
+    check refuses its `resources: lora:`."""
+    from mstar.engine.state.adapters import StateSetup
+    from mstar.model.base import enabled_resources
+    from mstar.validation.resources import check_resources
+
+    lora = {"resources": {"lora": {}}}
+    model = _model(k)
+
+    problems = check_resources(model, enabled_resources(model, lora, StateSetup()), lora)
+
+    assert bool(model.lora_roots()) != bool(k)
+    assert any("unknown resource(s) ['lora']" in problem for problem in problems) == bool(k), problems
+
+
+class _PadsTokenizer:
+    """A released checkpoint's tokenizer, as `__init__` reads it: a turn's end and the media pads."""
+    eos_token_id = EOS
+    unk_token_id = None
+
+    @classmethod
+    def from_pretrained(cls, *args, **kwargs):
+        return cls()
+
+    def convert_tokens_to_ids(self, token: str) -> int | None:
+        return {"<|image_pad|>": 120, "<|video_pad|>": 121}.get(token)
+
+
+@pytest.mark.parametrize("k", [0, K])
+def test_a_drafting_node_of_a_checkpoint_with_a_tower_has_none(tmp_path, monkeypatch, k):
+    """The released checkpoints have a vision tower. A node drafting with the MTP layer takes text alone, so it has no
+    vision node, media or vision KV, and no LoRA root on a node it lacks, which the deployment's checks refuse."""
+    from dataclasses import asdict
+
+    from mstar.model.qwen3_5 import qwen3_5_model
+    from mstar.model.qwen3_5.config import VISION_TOKENS
+    from mstar.validation import _lora_root_problems
+
+    monkeypatch.setattr(qwen3_5_model, "AutoTokenizer", _PadsTokenizer)
+    (tmp_path / "config.json").write_text(json.dumps({
+        "model_type": "qwen3_5", "text_config": asdict(_config()),
+        "vision_config": dict(
+            depth=2, hidden_size=32, intermediate_size=64, num_heads=2, in_channels=3, patch_size=16,
+            temporal_patch_size=2, spatial_merge_size=2, num_position_embeddings=16, out_hidden_size=64,
+        ),
+    }))
+
+    model = Qwen3_5DenseModel(model_path_hf=str(tmp_path), mtp_num_draft_tokens=k)
+
+    towers = {"vision_encoder"} if not k else set()
+    assert set(model.nodes) == {"LLM", *towers}
+    assert {root.node for root in model.lora_roots()} == ({"LLM", *towers} if not k else set())
+    assert {media.modality for media in model.media} == ({"image", "video"} if towers else set())
+    assert (VISION_TOKENS in {each.name for each in model.declare_state()}) == bool(towers)
+    assert _lora_root_problems(model) == [] and state_declaration_problems(model) == []
+
+
+def test_a_drafting_nodes_decode_walk_is_the_engines_token_cuts():
+    """A verify row's run is cut by the engine (`TokenStop.verify_walk`), which takes the node: its token comes back
+    routed, its sampler is the contract's, and no combined walk holds its decode rows."""
+    model, sub = _model(K), _sub()
+    sampler = {SAMPLER: SimpleNamespace(sampler=SimpleNamespace(verify=K))}
+
+    assert sub.token_stop.verify_walk == "decode" and not sub.token_stop.runtime_check
+    assert sub.device_loopback is None and sub.resident_walks() == frozenset()
+    cut = Engine._verify_cut(model, "LLM", sub.token_stop, sampler, sub.device_loopback)
+    assert (cut.walk, cut.k) == ("decode", K) and set(cut._stop_ids) == {EOS}
+    plain = _sub(0)
+    assert plain.token_stop.verify_walk is None and plain.device_loopback is not None
+
+
+def test_only_a_drafting_model_loads_the_mtp_layer():
+    assert qwen3_5_name_remapper("mtp.fc.weight") is None
+    assert qwen3_5_mtp_name_remapper("mtp.layers.0.self_attn.q_proj.weight") == "mtp.layers.0.self_attn.q_proj.weight"
+    assert qwen3_5_mtp_name_remapper("model.language_model.norm.weight") == "model.norm.weight"
+
+
+def test_the_mtp_layer_writes_the_kv_layer_past_the_stack():
+    from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
+
+    assert Qwen3_5ForCausalLM(_config()).mtp is None
+    lm = Qwen3_5ForCausalLM(_config(mtp_num_draft_tokens=K))
+    assert lm.mtp.layers[0].self_attn.layer == 4
+    assert lm.checkpoint_rules().remap is qwen3_5_mtp_name_remapper
+
+
+# ── the submodule's steps ──
+
+
+def test_a_decode_step_verifies_a_block_on_both_arrays():
+    step = _sub().declare_step("decode", [1, 2], [ARNodeInputs(input_seq_len=K + 1)] * 2)
+
+    assert [seg.span for seg in step.segments] == [K + 1, K + 1]
+    assert step.state[KV_CACHE] == ArrayStep(verify=True) and step.state[GDN_STATE] == ArrayStep(verify=True)
+    assert step.state[MTP_SEED] == ArrayStep() and step.state[SAMPLER] == SampleStep(apply_penalty=False)
+
+
+def test_a_prompt_step_writes_the_seed_and_counts_no_prompt():
+    step = _sub().declare_step(PREFILL_TEXT, [1], [ARNodeInputs(input_seq_len=5, input_ids=torch.arange(5))])
+
+    assert step.state[MTP_SEED] == ArrayStep() and not step.state[KV_CACHE].verify
+    assert step.state[SAMPLER] == SampleStep(apply_penalty=False)
+    plain = _sub(0).declare_step(PREFILL_TEXT, [1], [ARNodeInputs(input_seq_len=5, input_ids=torch.arange(5))])
+    assert MTP_SEED not in plain.state and plain.state[SAMPLER].apply_penalty
+
+
+def test_a_decode_row_is_the_verify_block_from_the_last_runs_last_token():
+    sub = _sub()
+
+    row = sub.prepare_inputs("decode", None, {"text_inputs": [torch.tensor([5, 6, 9])]})
+
+    assert row.input_seq_len == K + 1 and row.input_ids.tolist() == [9]
+    assert sub.get_input_sequence_len("decode", None, {}).seq_len == K + 1
+    assert sub.speculative_input_seq_len("decode", None, 1) == K + 1
+
+
+def test_a_verify_step_hands_its_rows_blocks_to_the_token_cut(monkeypatch):
+    sub = _sub()
+    tokens, accepted = torch.tensor([[20, 21, 22, 23], [30, 31, 32, 33]]), torch.tensor([3, 0])
+    monkeypatch.setattr(sub, "_verify", lambda engine_inputs, input_ids, **tensors: (tokens, accepted))
+
+    out = sub.forward_batched("decode", None, torch.tensor([1, 2]))
+
+    assert out.row_outputs["new_token"] is tokens
+    assert out.check_stop_buffers == {VERIFY_TOKENS: tokens, VERIFY_ACCEPTED: accepted}
+    # the cut's verdict ends the loop
+    info = SimpleNamespace(graph_walk="decode")
+    host = HostRows((1, 2), {VERIFY_STOPPED: torch.tensor([False, True])})
+    assert sub.check_stop_batched([1, 2], {1: info, 2: info}, host) == {2: {"decode_loop"}}
+
+
+def test_a_chunk_reads_the_next_chunks_first_token_and_the_prompts_last_the_sampled_one():
+    sub = _sub()
+    prompt = ARNodeInputs(input_seq_len=6, input_ids=torch.tensor([10, 11, 12, 13, 14, 15]))
+
+    first = sub.split_inputs(PREFILL_TEXT, None, prompt, 0, 4)
+    last = sub.split_inputs(PREFILL_TEXT, None, prompt, 4, 6)
+
+    assert first.kwargs[MTP_NEXT].tolist() == [14]
+    assert MTP_NEXT not in last.kwargs
+    assert not _sub(0).split_inputs(PREFILL_TEXT, None, prompt, 0, 4).kwargs
+
+
+def test_a_prompt_step_stages_each_rows_next_token(monkeypatch):
+    monkeypatch.setattr(LLMSubmodule, "_rope_in_graph", staticmethod(lambda engine_inputs, walk: True))
+    sub = _sub()
+    rows = [
+        ARNodeInputs(input_seq_len=2, input_ids=torch.tensor([1, 2]), kwargs={MTP_NEXT: torch.tensor([3])}),
+        ARNodeInputs(input_seq_len=3, input_ids=torch.tensor([4, 5, 6])),
+    ]
+
+    out = sub.preprocess(PREFILL_TEXT, SimpleNamespace(captured=True), rows)
+
+    assert out[MTP_NEXT].tolist() == [3, -1]
+    anchors = [ARNodeInputs(input_seq_len=K + 1, input_ids=torch.tensor([9])), ARNodeInputs(
+        input_seq_len=K + 1, input_ids=torch.tensor([4]))]
+    decode = sub.preprocess("decode", SimpleNamespace(captured=True), anchors)
+    assert set(decode) == {"input_ids"} and decode["input_ids"].tolist() == [9, 4]
+
+
+def test_only_decode_is_captured_and_its_row_is_the_block():
+    (decode,) = _sub().get_accelerator_graph_configs(torch.device("cpu"))
+
+    assert decode.capture_graph_walk == "decode"
+    assert decode.single_request_inputs.input_seq_len == K + 1
+    assert decode.single_request_inputs.input_ids.tolist() == [0]
