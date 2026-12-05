@@ -327,9 +327,7 @@ def test_both_frontends_split_a_glm_reply_alike(case):
 
 
 def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
-    """As on the Python route, but for its ``[DONE]`` after the error, which
-    mstar-server's chat streams leave out (a failed request must not look
-    complete)."""
+    """As on the Python route: the error, then ``[DONE]``."""
     body = _chat("glm52", tools=[WEATHER])
     stub = _GlmStub()
     stub.reply, stub.fail_after = _pieces("plan</think>Checking " + CALL, 7), 4
@@ -340,8 +338,7 @@ def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
             want = (_normalized(status, data, stream), py_outcomes)
             (status, events), outcomes = _rust_reply(port, stub, body, stream)
             if stream:
-                assert want[0][1][-1] == "[DONE]" and want[0][1][-2]["error"]["code"] == 500
-                want = ((want[0][0], want[0][1][:-1]), want[1])
+                assert events[-1] == "[DONE]" and events[-2]["error"]["code"] == 500
             assert ((status, events), outcomes) == want
 
 

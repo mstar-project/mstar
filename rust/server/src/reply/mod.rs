@@ -164,6 +164,9 @@ struct Reader {
     usage: Usage,
     /// A call's head has gone out: a stop string can cut a call the parser read.
     calls_out: bool,
+    /// The finish of a reply a stop string or a single call ended, which goes
+    /// out in a batch of its own after that chunk's deltas.
+    finish_next: Option<Event>,
 }
 
 impl Reader {
@@ -201,6 +204,9 @@ impl Reader {
 
     /// The events of the next chunk that makes any; `None` once the reply is told.
     async fn next(&mut self) -> Option<Vec<Event>> {
+        if let Some(finish) = self.finish_next.take() {
+            return Some(vec![finish]);
+        }
         loop {
             let chunk = match self.stream.as_mut()?.next().await {
                 Some(Out::Chunk(chunk)) => chunk,
@@ -248,7 +254,14 @@ impl Reader {
                 // request in the engine, counted as a success
                 self.outcome.served();
                 self.stream = None;
-                events.push(self.finish(stop));
+                // in a batch of its own, as the Python route sends it however
+                // its chunks were batched: only what the end of the reply
+                // flushes rides on a chat's finish chunk
+                let finish = self.finish(stop);
+                if events.is_empty() {
+                    return Some(vec![finish]);
+                }
+                self.finish_next = Some(finish);
                 return Some(events);
             }
             if !events.is_empty() {
@@ -299,6 +312,7 @@ pub fn events(
         text: Utf8Stream::default(),
         usage: Usage::default(),
         calls_out: false,
+        finish_next: None,
     };
     futures::stream::unfold(reader, |mut r| async move {
         r.next().await.map(|events| (events, r))
@@ -632,5 +646,54 @@ mod tests {
             stop_string: None,
         };
         assert_eq!(events, vec![Event::Finish(finish)]);
+    }
+
+    /// The chat stream's events for `items` and `stops`: each data line's
+    /// delta and finish reason, or the line itself.
+    fn chat_stream(items: Vec<Out>, stops: &[&str]) -> Vec<Value> {
+        let parser = Box::new(ReplyParser::new(false, None, None, false));
+        let stream: OutStream = Box::pin(futures::stream::iter(items));
+        let stops = stops.iter().map(|s| s.to_string()).collect();
+        let batches = futures::executor::block_on(
+            events(stream, Outcome::default(), Some(parser), stops).collect::<Vec<_>>(),
+        );
+        let mut chat = chat::ChatReply::new("chatcmpl-0".into(), "glm52".into(), false);
+        let mut out: Vec<SseEvent> = batches.iter().flat_map(|b| chat.stream(b)).collect();
+        out.extend(chat.end());
+        out.iter()
+            .map(|e| match serde_json::from_str::<Value>(&e.data) {
+                Ok(v) if v.get("choices").is_some() => serde_json::json!([
+                    v["choices"][0]["delta"],
+                    v["choices"][0]["finish_reason"]
+                ]),
+                Ok(v) => v,
+                Err(_) => Value::from(e.data.clone()),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_stop_in_the_chunk_of_its_text_still_finishes_with_an_empty_chunk() {
+        // as the Python route sends it however its chunks were drained
+        let got = chat_stream(vec![text("OKEND", 2), usage(2, "stop")], &["END"]);
+        let want = serde_json::json!([
+            [{"role": "assistant", "content": "OK"}, null],
+            [{}, "stop"],
+            "[DONE]"
+        ]);
+        assert_eq!(Value::Array(got), want);
+    }
+
+    #[test]
+    fn a_chat_stream_that_fails_ends_in_done_after_its_error() {
+        let failure = Out::Error {
+            status: 500,
+            message: "engine failed".into(),
+            refused: false,
+        };
+        let got = chat_stream(vec![text("OK", 1), failure], &[]);
+        assert_eq!(got.len(), 3);
+        assert_eq!(got[1]["error"]["code"], 500);
+        assert_eq!(got[2], "[DONE]");
     }
 }

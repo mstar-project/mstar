@@ -56,10 +56,11 @@ fn delta_json(delta: &Delta) -> Map<String, Value> {
 }
 
 /// A chat's reply in OpenAI's shape. The stream sends a chunk per delta, with
-/// the role on the first and the delta just before the finish riding on the
-/// finish chunk, then the usage chunk when `include_usage`, then `[DONE]`. A
-/// failure is an in-band error with no `[DONE]`, as mstar-server's other chat
-/// streams end.
+/// the role on the first, and the finish chunk, on which the last delta the
+/// end of the reply flushes rides (a reply a stop string or a single call ended
+/// has an empty one, [`events`](super::events)), then the usage chunk when
+/// `include_usage`, then `[DONE]`. A failure is an in-band error, then `[DONE]`,
+/// as the Python chat route ends it.
 pub struct ChatReply {
     request_id: String,
     model: String,
@@ -166,7 +167,7 @@ impl WireFormat for ChatReply {
 
     fn end(&mut self) -> Vec<SseEvent> {
         if self.failed {
-            return Vec::new();
+            return vec![SseEvent::data("[DONE]")];
         }
         let mut out = Vec::new();
         if let (true, Some(usage)) = (self.include_usage, &self.usage) {

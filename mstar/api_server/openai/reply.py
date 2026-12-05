@@ -278,7 +278,11 @@ async def _events(batches, served, parser, stops, usage):
                     yield [Media(c.modality, c.data)]
             if stop is not None or parser is not None and parser.done:
                 served()  # before the close below, which would count an abort
-                yield [*events, Finish(finish_reason(parser, usage, stop, called), usage, stop)]
+                if events:
+                    yield events
+                # a list of its own, however the chunks were batched: only what
+                # the end of the reply flushes rides on a chat's finish chunk
+                yield [Finish(finish_reason(parser, usage, stop, called), usage, stop)]
                 return
             if events:
                 yield events
