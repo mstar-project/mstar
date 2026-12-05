@@ -1,9 +1,13 @@
-"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from two named differences.
+"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from the named differences.
 
 The hand-written specs and steps below are the reference, copied from the model as it stood before the port, so the
 adapter can't pass by agreeing with itself. The differences: MTP's draft seed is its own Value's pool, where the KDA
 pool held it as two blocks; and on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
 kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
+
+Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with two more: the DSA
+resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``; and ``dsa_shard_prefill`` is the
+resource's ``shard_prefill``, where #391's layers passed their TP group to each selection.
 """
 
 from __future__ import annotations
@@ -21,7 +25,8 @@ from request_walks import walk_runtime
 from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published, _StubResource
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
-from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
+from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec
+from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnBackend,
     LinearAttnConfig,
@@ -44,7 +49,17 @@ from mstar.engine.state.adapters import StateSetup, kv_layouts, node_handles, no
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
-from mstar.model.glm5_next.config import ATTN, COUNT, KDA, KDA_STATE, KV_CACHE, MTP_SEED, PROMPT_LEN, SAMPLER
+from mstar.model.glm5_next.config import (
+    ATTN,
+    COUNT,
+    INDEX_KEYS,
+    KDA,
+    KDA_STATE,
+    KV_CACHE,
+    MTP_SEED,
+    PROMPT_LEN,
+    SAMPLER,
+)
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, engine_step
@@ -69,12 +84,15 @@ def _hand_written(model: Glm5NextModel) -> list:
         )
         kda_blocks["mtp_draft"] = RecurrentBlockConfig(shape=(1,), dtype=torch.long, per_layer=False)
     kpe = 64 if k else 0
-    return [
+    specs = [
         KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
             num_layers=len(cfg.full_attn_layer_indices) + (1 if k else 0), num_kv_heads=1,
             head_dim=cfg.kv_lora_rank + kpe, max_seq_len=cfg.max_seq_len * (k + 1),
             num_qo_heads=cfg.num_attention_heads, layout=KVLayout.MLA, kv_lora_rank=cfg.kv_lora_rank,
             qk_rope_head_dim=kpe, dtype=model.kda_conv_dtype,
+            aux_planes={INDEX_PLANES: AuxPlanes(
+                num_layers=len(cfg.full_attn_layer_indices), width=3 * cfg.index_head_dim,
+            )} if cfg.dsa_long_context else {},
         )),
         AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
             kv_cache=KV_CACHE, backend=AttnBackend.FLASHINFER_MLA, sm_scale=cfg.qk_head_dim ** -0.5,
@@ -90,14 +108,23 @@ def _hand_written(model: Glm5NextModel) -> list:
             recurrent_state=KDA_STATE, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
         )),
     ]
+    if cfg.dsa_long_context:
+        specs.append(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
+            kv_cache=KV_CACHE, topk=cfg.index_topk, kpool=cfg.index_kpool, sm_scale=cfg.softmax_scale,
+            index_head_dim=cfg.index_head_dim,
+        )))
+    return specs
 
 
 def _reference(model: Glm5NextModel) -> list:
-    """The hand-written specs with the two named differences."""
+    """The hand-written specs with the named differences."""
     cfg, k = model.config, model.config.mtp_num_draft_tokens
     specs = _hand_written(model)
     by_key = {spec.resource_key: spec for spec in specs}
     by_key[KV_CACHE].config.max_seq_len = cfg.context_limit * (k + 1)
+    if cfg.dsa_long_context:
+        by_key["dsa"].resource_key = INDEX_KEYS
+        by_key["dsa"].config.shard_prefill = cfg.dsa_shard_prefill
     kda = by_key[KDA_STATE].config
     if k:
         del kda.blocks["mtp_hidden"], kda.blocks["mtp_draft"]
@@ -118,7 +145,9 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
 
 
 def test_the_published_configs_are_the_two_shipped_ones():
-    assert {path.stem for path in _published("Glm5NextModel")} == {"glm5_next_tp8", "glm5_next_tp8_mtp"}, (
+    assert {path.stem for path in _published("Glm5NextModel")} == {
+        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp8_longctx",
+    }, (
         "a config here that the port never compares would change with no test noticing"
     )
 
