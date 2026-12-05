@@ -27,6 +27,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    read_layers,
 )
 
 if TYPE_CHECKING:
@@ -114,6 +115,11 @@ class ArrayHandle(StepHandle):
         self._pool_layer = pool_layers(array)
         # replaced by the run of the array's verify entry, where its storage binds one
         self.verify = VerifyRun(self)
+        # each layer a scratch-only read reads, with its key; analysis keeps a layer's reads scratch-only on every
+        # walk or on none
+        self._scratch_reads = {
+            layer: key for key, read in array.reads.items() if read.scratch_only for layer in read_layers(array, read)
+        }
 
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
@@ -321,6 +327,11 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        # a kept add is the layer's last, so a layer in `_scratch` and not in `_kept` last added scratch
+        if layer in self._scratch_reads and (layer in self._kept or layer not in self._scratch):
+            raise self._refusal(f"a read on layer {layer} through reads[{self._scratch_reads[layer]!r}], which "
+                                "declares scratch_only, and the layer's latest add in the step isn't scratch "
+                                "(add(..., keep=False)), so it would see entries the step keeps")
         if layer not in self._scratch and layer not in self._kept:
             self._read_unwritten.add(layer)
         self._read.add(layer)

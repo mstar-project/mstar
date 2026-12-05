@@ -2468,6 +2468,12 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   verify step that ends without a ``settle`` raises. The pool and the position counter apply
   the counts at their next admit, or sooner where an offload, a drop or ``position()`` needs
   them.
+  An array whose ``verify_span`` is above 1 takes no read that sees a step whole, since a
+  settle keeps only part of the step's adds, unless the read declares ``scratch_only=True``:
+  it reads only the step's scratch adds of its layer, and nothing it returns feeds an add the
+  step keeps, as a block drafter's layers read their draft block. The handle refuses such a
+  read unless the layer's latest add in the step was scratch (``add(..., keep=False)``), and a
+  layer's reads are scratch-only on every walk or on none.
 - ``SampleStep(apply_penalty=, apply_filters=, prompt_tokens=, kept_rows=)``.
   ``prompt_tokens`` initializes the repetition-penalty mask with the prompt tokens. Only the
   prefill step passes them, because the sampler tracks every token it samples afterwards.

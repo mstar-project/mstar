@@ -9,6 +9,7 @@ its table would leave the pages and the positions apart, and no kernel would not
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import re
 import sys
@@ -47,6 +48,7 @@ from mstar.engine.state import (
     Bidirectional,
     Block,
     Causal,
+    DraftBlock,
     Entry,
     Fork,
     FrameWindow,
@@ -200,8 +202,75 @@ def test_a_verify_span_refuses_a_bidirectional_read():
     # the label a kept window's read reaches has a layout, so the verify span is the one problem
     assert state_declaration_problems(_StubModel(array, kv_labels={"kv": {"main": KVLabel()}})) == [
         "Array 'kv'.verify_span: 4 beside reads['attn']. Bidirectional sees each step's adds as a whole, and a settle "
-        "keeps only part of a verify step's adds"
+        "keeps only part of a verify step's adds; a read of only the step's scratch adds declares scratch_only"
     ], "keeping some of a step's adds changes what a read that saw the step whole saw"
+
+
+# a block drafter's layers: a scratch block read both ways, beside the target's causal layer
+_DRAFT = Read(mask=DraftBlock(hide_last=1), op=ATTEND, layers={1}, walks={"decode"}, scratch_only=True)
+
+
+def test_a_verify_span_takes_a_step_whole_read_of_scratch_adds_alone():
+    reads = {"attn": Read(mask=Causal(), op=ATTEND, layers={0}), "draft": _DRAFT}
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [], \
+        "what a scratch-only read sees is dropped with the step, and nothing kept is computed from it"
+    reads["draft"] = dataclasses.replace(_DRAFT, scratch_only=False)
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [
+        "Array 'kv'.verify_span: 4 beside reads['draft']. DraftBlock sees each step's adds as a whole, and a settle "
+        "keeps only part of a verify step's adds; a read of only the step's scratch adds declares scratch_only"
+    ]
+    with pytest.raises(ValueError, match="scratch_only must be a bool"):
+        Read(mask=Causal(), op=ATTEND, scratch_only=1)
+
+
+def test_a_layer_s_reads_are_scratch_only_on_every_walk_or_on_none():
+    reads = {"attn": Read(mask=Causal(), op=ATTEND, walks={"prefill"}), "draft": _DRAFT}
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [
+        "Array 'kv'.reads['attn']: it reads layers [1] without scratch_only, and another read of them declares it; a "
+        "layer's reads are scratch-only on every walk or on none"
+    ], "the handle checks a read against its layer's adds by the layer alone"
+
+
+def _scratch_handle():
+    array = _array(reads={"attn": Read(mask=Causal(), op=ATTEND, layers={0}),
+                          "draft": Read(mask=Causal(), op=ATTEND, layers={1}, scratch_only=True)})
+    resources = {"kv": _StubKV(), "attn": _StubAttn(), "draft": _StubAttn(), "rope": _StubPositions()}
+    return build_handle(array, resources, _resolve([array], StateSetup()))
+
+
+def test_a_scratch_only_read_follows_a_scratch_add_of_its_layer():
+    k = torch.randn(2 * SPAN, HEADS, DIM)
+    h = _scratch_handle()
+    step = _step(h)
+    h.begin_step(step)
+    # a drafter's step: scratch adds read both ways, the target's kept adds, the settle, then the drafter's kept adds
+    h.add(1, k=k, v=k, keep=False)
+    h.read(1, k)
+    h.add(1, k=k, v=k, keep=False)
+    h.read(1, k)
+    h.add(0, k=k, v=k)
+    h.read(0, k)
+    settle(h, torch.tensor([1, 3]))
+    h.add(1, k=k, v=k)
+    h.check_step(step)
+    h.end_step(step)
+
+
+@pytest.mark.parametrize("calls, cause", [
+    ([], "no add"),
+    ([("add", None)], "a kept add"),
+    ([("add", False), ("add", None)], "a scratch add, then the kept one"),
+], ids=["no_add", "kept_add", "scratch_then_kept"])
+def test_a_scratch_only_read_after_anything_but_a_scratch_add_is_refused(calls, cause):
+    k = torch.randn(2 * SPAN, HEADS, DIM)
+    h = _scratch_handle()
+    h.begin_step(_step(h, verify=False))
+    for _, keep in calls:
+        h.add(1, k=k, v=k, keep=keep)
+    _refused("a read on layer 1 through reads\\['draft'\\], which declares scratch_only, and the layer's latest add "
+             "in the step isn't scratch", lambda: h.read(1, k))
+    h.add(0, k=k, v=k)
+    h.read(0, k)
 
 
 def test_a_verify_span_refuses_prefix_keys():

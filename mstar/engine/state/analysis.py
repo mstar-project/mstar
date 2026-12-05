@@ -150,9 +150,19 @@ def _array_problems(array: Array) -> list[str]:
         elif not isinstance(read.mask, Block | BlockCausal) and array.max_len == 0:
             problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block or "
                             f"BlockCausal read, and this one is {type(read.mask).__name__}")
-        if array.verify_span > 1 and read.mask.sees_step_whole:
+        # what a scratch-only read sees is dropped with the step, and nothing the step keeps is computed from it
+        if array.verify_span > 1 and read.mask.sees_step_whole and not read.scratch_only:
             problems.append(f"{where}.verify_span: {array.verify_span} beside reads[{key!r}]. "
-                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds")
+                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds; "
+                            "a read of only the step's scratch adds declares scratch_only")
+    # the handle checks a layer's reads against its adds by the layer alone, whatever the walk
+    scratch = {layer for read in array.reads.values() if read.scratch_only for layer in read_layers(array, read)}
+    problems += [
+        f"{where}.reads[{key!r}]: it reads layers {sorted(both)} without scratch_only, and another read of them "
+        "declares it; a layer's reads are scratch-only on every walk or on none"
+        for key, read in array.reads.items() if not read.scratch_only
+        for both in (scratch & read_layers(array, read),) if both
+    ]
     if array.positions is not None:
         if array.rewritable or array.max_len == 0:
             problems.append(f"{where}.positions: positions sit only on an append-only array that keeps entries")

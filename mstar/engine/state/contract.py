@@ -444,10 +444,16 @@ class Read:
     # and the rest of its T padding.
     packed: bool = True
     segmented: bool = False                 # a request's segments lie end to end in one row
+    # Reads only this step's scratch adds (`add(..., keep=False)`) beside the entries the row keeps, and nothing it
+    # returns feeds an add the step keeps: a drafter's read, which a verifying array may then see the step whole
+    # through. The handle refuses a read of a layer whose latest add in the step isn't scratch; the rest is the model's.
+    scratch_only: bool = False
 
     def __post_init__(self):
         if not isinstance(self.mask, Mask):
             raise ValueError(f"Read.mask must be a Mask, got {self.mask!r}")
+        if type(self.scratch_only) is not bool:
+            raise ValueError(f"Read.scratch_only must be a bool, got {self.scratch_only!r}")
         unset = [name for name in Mask.__annotations__ if not hasattr(type(self.mask), name)]
         if unset:
             raise ValueError(f"Read.mask: {type(self.mask).__name__} leaves {unset} unset, which every mask declares")
