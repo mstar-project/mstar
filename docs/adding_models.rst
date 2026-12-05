@@ -845,8 +845,9 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``verify_span`` above 1 lets the ``Value`` take verify steps through the one update that settles
   them: ``KimiDelta``, which keeps verify blocks the next step replays from, or
   ``GatedDeltaNet``, whose ``settle`` reruns the kept tokens inside the step. The step's
-  ``settle`` comes after that update, and the ``Value`` can't be read whole, since part of a
-  ``KimiDelta`` entry lives in those blocks between steps.
+  ``settle`` comes after that update. A ``KimiDelta`` ``Value`` can't be read whole, since part
+  of its entry lives in those blocks between steps; a ``GatedDeltaNet`` one can't be read in a
+  verify step before its ``settle``, while its entry is still the step's starting one.
   ``openable`` gives how many more requests can open a label on the ``Value``, which at bind is
   its capacity.
 - ``max_len=0``: the array keeps nothing between steps, for attention within this step only.
@@ -2305,12 +2306,15 @@ each row's kept count on the device, and the GDN update's ``settle`` reruns the 
 slot with the rejected tokens' gates closed, the state's one write, and rebuilds each conv window
 from the untouched window and the kept tokens' inputs (one kernel a layer), inside the step's graph.
 At rest the state then equals a plain run over the kept tokens, within the kernel's float precision:
-nothing else in the model changes. KV on the node declares no verify span: it gives a verify step's
-rejected tokens back through the engine's take-back, which the ledger applies at a later admit
-without waiting for the step. The pool takes back its own token count and keeps no decode snapshot
+nothing else in the model changes. KV on the node declares no verify span, and startup refuses one
+(``verify_span_problems``): it gives a verify step's rejected tokens back through the engine's
+take-back, which the ledger applies at a later admit without waiting for the step, and a settle
+would move its lengths a second time. The pool takes back its own token count and keeps no decode snapshot
 of a verify step; prompt snapshots (prefill, the chunked kernel) are unaffected.
-The kernel reads a float32 pool only, so a verifying node with another state dtype is refused, as
-are KDA and Mamba-2, mixed splits, more than one label and a pool without a sink. So are a
+The kernel reads a float32 pool only, so a verifying node with another state dtype is refused. The
+engine's drafter path settles GDN's state only (KDA's settle replays at the next verify step from a
+step flag that path doesn't set, and Mamba-2 binds none), so KDA and Mamba-2 are refused there, as
+are mixed splits, more than one label and a pool without a sink. So are a
 worker off CUDA or whose FlashInfer lacks the kernel, and, until the rerun has a TP test, a node
 on more than one rank. It compiles per tile path, which the batch size picks: the resource compiles every one a verify step can reach
 when the walk binds, at startup. Either mode works: a resident verify step gathers each row's slot
