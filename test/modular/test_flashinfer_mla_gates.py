@@ -49,7 +49,7 @@ def test_build_takes_the_mla_backend_on_a_paged_cache():
                        max_num_pages=8, num_qo_heads=2, layout=KVLayout.MLA,
                        kv_lora_rank=32, qk_rope_head_dim=0)
     info = EngineResourceInfo(
-        device=torch.device("cpu"), kv_dtype=torch.float32,
+        device=torch.device("cpu"), compute_dtype=torch.float32,
         dependencies={"kv": KVSpec(resource_key="kv", nodes={"LLM"}, config=kv)},
     )
     spec = AttentionSpec(

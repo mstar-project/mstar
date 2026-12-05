@@ -8,7 +8,8 @@ it calls. One it forgot is an ``AttributeError`` rather than a stub answering fo
 """
 import torch
 
-from mstar.engine.engine import Engine, SubmoduleManagement
+from mstar.engine.engine import Engine, SubmoduleManagement, after_forward_of
+from mstar.model.submodule_base import NodeSubmodule
 
 
 def make_engine(**overrides) -> Engine:
@@ -38,6 +39,7 @@ def make_mgmt(submodule=None, **overrides) -> SubmoduleManagement:
     defaults = {
         "forward": getattr(submodule, "forward", None),
         "forward_batched": getattr(submodule, "forward_batched", None),
+        "after_forward": after_forward_of(submodule) if isinstance(submodule, NodeSubmodule) else None,
         "joint_comm_group": None,
         "resources": {},
         "head_shards": 1,

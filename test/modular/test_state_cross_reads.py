@@ -11,6 +11,7 @@ split did.
 from __future__ import annotations
 
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
 
 sys.path.insert(0, ".")
@@ -22,6 +23,7 @@ from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.resources.attn.config import AttentionStep
 from mstar.engine.resources.attn.ragged.config import (
     RaggedAttentionSpec,
+    RaggedAttnBackend,
     RaggedCrossAttentionSpec,
     RaggedCrossAttentionStep,
 )
@@ -29,7 +31,7 @@ from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.sequence_shard import SeqShardSpec
 from mstar.engine.resources.spec import resolve_spec_dependencies
 from mstar.engine.resources.step import ResourceStep, Segment, StepContext, SubmoduleStep
-from mstar.engine.state import Array, ArrayStep, Attend, Block, Causal, KVEntry, Read, TensorType, adapters
+from mstar.engine.state import Array, ArrayStep, Attend, Block, Causal, KVEntry, Positions, Read, TensorType, adapters
 from mstar.engine.state.adapters import (
     SDPA,
     WITHIN_STEP,
@@ -60,12 +62,14 @@ def _entry(heads=HEADS, dtype=None) -> Entry:
 
 
 def _array(
-    name, read=None, *, queries=None, label=None, heads=HEADS, nodes=("dit",), dtype=None, packed=False,
+    name, read=None, *, queries=None, label=None, heads=HEADS, nodes=("dit",), dtype=None, packed=False, scale=None,
 ) -> Array:
     return Array(
         name, nodes=set(nodes), layers={0, 1}, entry=_entry(heads, dtype), max_len=0,
         labels={label or name},
-        reads={read or f"{name}_read": Read(mask=Block(), op=Attend(q_heads=heads), queries=queries, packed=packed)},
+        reads={read or f"{name}_read": Read(
+            mask=Block(), op=Attend(q_heads=heads, scale=scale), queries=queries, packed=packed,
+        )},
     )
 
 
@@ -180,6 +184,16 @@ def test_a_declared_dtype_reaches_the_spec():
     assert spec.config.dtype is torch.bfloat16
 
 
+def test_a_read_s_scale_reaches_its_resource_on_either_side():
+    specs = build_specs([_array("a", scale=0.25), _array("b", queries="a", scale=0.25)])
+    assert [spec.config.sm_scale for spec in specs] == [0.25, 0.25], "the kernel would attend at head_dim ** -0.5"
+
+
+def test_reads_of_two_scales_never_share_a_resource():
+    specs = build_specs([_array("a"), _array("b", scale=0.25)])
+    assert [spec.resource_key for spec in specs] == ["a_read", "b_read"], "one read would attend at the other's scale"
+
+
 def test_the_new_settings_reach_the_shared_spec_from_any_of_its_reads():
     specs = build_specs(_av(), kernel_settings={
         "video_to_audio": {"workspace_mb": 128}, "audio_self": {"max_segments_per_request": 3},
@@ -191,11 +205,19 @@ def test_the_new_settings_reach_the_shared_spec_from_any_of_its_reads():
     assert by_key["video_self"].config.compile_op
 
 
+def test_a_within_step_read_takes_its_ragged_backend_from_the_kernel_settings():
+    by_key = {
+        spec.resource_key: spec
+        for spec in build_specs(_av(), kernel_settings={"video_self": {"backend": RaggedAttnBackend.DENSE}})
+    }
+    assert by_key["video_self"].config.backend is RaggedAttnBackend.DENSE, "FlashInfer would pad a head dim of 72"
+    on_sdpa = build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"backend": "dense"}})
+    assert on_sdpa == [], "SDPA builds no resource, so the setting goes nowhere"
+
+
 @pytest.mark.parametrize("array, cause", [
     (Array("a", nodes={"dit"}, layers={0}, entry=_entry(), max_len=0, labels={"x", "y"},
            reads={"r": Read(mask=Block(), op=Attend(q_heads=HEADS))}), "a plan runs under one label, and Array 'a'"),
-    (Array("a", nodes={"dit"}, layers={0}, entry=_entry(dtype=torch.bfloat16), max_len=8,
-           reads={"r": Read(mask=Causal(), op=Attend(q_heads=HEADS))}), "with no dtype"),
 ])
 def test_what_todays_specs_cant_hold_is_refused_by_name(array, cause):
     with pytest.raises(ValueError, match=f"Array 'a': no layout yet: .*{cause}"):
@@ -422,6 +444,11 @@ def test_a_resource_on_sdpa_builds_no_spec():
     assert build_specs([_array("a")], setup=_on_sdpa("a_read")) == []
 
 
+def test_a_scaled_read_on_sdpa_is_refused():
+    with pytest.raises(ValueError, match=r"Array 'a': no layout yet: reads\['a_read'\]\.op\.scale must be None"):
+        build_specs([_array("a", scale=0.25)], setup=_on_sdpa("a_read"))
+
+
 def test_kernel_settings_on_a_resource_on_sdpa_set_nothing_and_still_refuse_a_bad_field():
     assert build_specs([_array("a")], setup=_on_sdpa("a_read"), kernel_settings={"a_read": {"workspace_mb": 1}}) == []
     with pytest.raises(ValueError, match="it may set only"):
@@ -578,3 +605,56 @@ def test_a_segmented_read_over_two_requests_is_refused_when_it_opens():
     step.set_state_handles((_segmented_on_sdpa(),))
     with pytest.raises(ValueError, match="Array 'a': no layout yet: a segmented read in a step of several requests"):
         step.begin_calls()
+
+
+def _resampler() -> list[Array]:
+    """MiniCPM-o's resampler: learned queries, which no read attends among themselves, read a slice's patches."""
+    queries = Array("queries", nodes={"dit"}, layers={0}, entry=Entry({}), max_len=0, labels={"queries"})
+    return [_array("patch_kv", "resampler", queries="queries", label="patches"), queries]
+
+
+def test_an_array_with_no_reads_lays_out_a_cross_reads_queries_and_builds_no_spec():
+    arrays = _resampler()
+    (spec,) = build_specs(arrays)
+    assert type(spec) is RaggedCrossAttentionSpec and spec.resource_key == "resampler", spec
+    patches = (Segment(1, "patches", 9), Segment(1, "patches", 4))
+    queries = (Segment(1, "queries", 2), Segment(1, "queries", 2))
+    step = SubmoduleStep(state={"patch_kv": ArrayStep(segments=patches), "queries": ArrayStep(segments=queries)})
+    cross = state_steps(step, _handles(arrays)).steps["resampler"]
+    assert isinstance(cross, RaggedCrossAttentionStep) and cross.pairs == (("queries", "patches"),), cross
+    assert _by_label(cross) == {"queries": queries, "patches": patches}
+
+
+def test_a_step_of_only_an_array_with_no_reads_is_no_step_at_all():
+    step = SubmoduleStep(state={"queries": ArrayStep(segments=(Segment(1, "queries", 2),))})
+    assert state_steps(step, _handles(_resampler())) is None, "it would plan a resource that nothing reads"
+
+
+def test_a_kept_step_lists_an_array_with_no_reads_at_its_queries_span():
+    """MiniCPM-o's every image request failed here: its queries take no add, and the step keeps by default."""
+    patch_kv, queries = _resampler()
+    step = SubmoduleStep(state={"queries": ArrayStep(segments=(Segment(1, "queries", 2),))})
+    step.set_ctx(_ctx())
+    step.set_state_handles((_handles([patch_kv, queries])["queries"],))
+    step.begin_calls()
+    step.check_calls()
+    step.end_calls()
+
+
+@pytest.mark.parametrize("call, tensors", [("add", ("k", "v")), ("read", ("q",))])
+def test_an_array_with_no_reads_takes_no_add_or_read(call, tensors):
+    queries = _handles(_resampler())["queries"]
+    with pytest.raises(ValueError, match=f"no layout yet: {call} on a QueriesOnlyHandle"):
+        getattr(queries, call)(0, **{name: torch.ones(1, HEADS, DIM) for name in tensors})
+
+
+def test_an_array_with_no_reads_takes_no_positions():
+    patch_kv, queries = _resampler()
+    with pytest.raises(ValueError, match="Array 'queries': no layout yet: positions,"):
+        build_specs([patch_kv, replace(queries, positions=Positions())])
+
+
+def test_an_array_with_no_reads_holds_no_fields():
+    patch_kv, queries = _resampler()
+    with pytest.raises(ValueError, match=r"Array 'queries': entry must be Entry\(\{\}\)"):
+        build_specs([patch_kv, replace(queries, entry=_entry())])

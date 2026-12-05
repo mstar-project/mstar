@@ -11,7 +11,7 @@ import torch
 
 from mstar.distributed.communication import JointGroups
 from mstar.engine.resources.resident_hooks import ResidentHooks
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, require_unscaled_dtype
 from mstar.engine.resources.step import ADMIT_OK, AdmitOutcome, BucketKey, ResourceStep, StepContext
 
 if TYPE_CHECKING:
@@ -77,10 +77,11 @@ class EngineResourceInfo:
     device: torch.device
     joint_comm_group: JointGroups | None = None
     transfer_engine_info: "TransferEngineInfo | None" = None
-    kv_dtype: torch.dtype = torch.bfloat16
-    # the dtype this resource's nodes compute in (their autocast dtype); None when they
-    # disagree or run outside autocast
+    # the dtype this resource's nodes compute in (``NodePrecision.compute_dtype``:
+    # autocast's, else the params'), on every worker; None when they disagree or one has none
     compute_dtype: torch.dtype | None = None
+    # each of its nodes' resolved dtype, to name them when there is no common one
+    node_dtypes: "Mapping[str, torch.dtype | None]" = field(default_factory=dict)
     # Whether this logical resource has consumers in another worker instance.
     needs_remote_transfer: bool = True
     # this resource's local nodes
@@ -111,6 +112,26 @@ class EngineResourceInfo:
         its node's sequence shard splits (``RaggedAttentionSpec.sp_exchange``, derived): over TP x SP
         then, even where the node's pools place positions."""
         return head_shards(self.joint_comm_group, self.replicated_over_sp)
+
+    def resolve_dtype(self, declared: torch.dtype | None, resource_key: str) -> torch.dtype:
+        """A resource's storage dtype: its spec's, else its nodes' common dtype.
+
+        Never the engine-wide dtype, never a silent fp32, and never a quantized
+        dtype: fp8 KV needs scales, so it arrives through a quant config.
+        """
+        if declared is not None:
+            return require_unscaled_dtype(declared, f"resource {resource_key!r} dtype")
+        if self.compute_dtype is not None:
+            return self.compute_dtype
+        dtypes = {node: str(dtype) for node, dtype in sorted(self.node_dtypes.items())}
+        if len(set(self.node_dtypes.values())) > 1:
+            reason = f"its nodes run in different dtypes {dtypes}"
+        else:
+            reason = f"its nodes {dtypes} keep their build dtypes without autocast"
+        raise ValueError(
+            f"resource {resource_key!r} declares no dtype and {reason}; set "
+            "`dtype` on its config, or `resources.<key>.dtype` in YAML"
+        )
 
     def dependency(self, key: str) -> NodeResourceSpec:
         spec = self.dependencies.get(key)
@@ -217,6 +238,17 @@ class Resource(ResidentHooks, ABC):
 
     def can_capture(self) -> bool:
         return True
+
+    def can_capture_step(self, step) -> bool:
+        """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
+        `can_capture`, unless the answer depends on the step."""
+        return self.can_capture()
+
+    @property
+    def deferred_bytes(self) -> int:
+        """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
+        leaves out of what it gives graphs."""
+        return 0
 
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None

@@ -47,11 +47,13 @@ class BoundedPlan(NamedTuple):
 
 
 class _Request:
-    __slots__ = ("slot", "written")
+    __slots__ = ("slot", "written", "source")
 
     def __init__(self, slot: int):
         self.slot = slot
         self.written = 0
+        # the source its stream began from, which its retained keys are read from
+        self.source = None
 
 
 class BoundedKVManager(Resource):
@@ -60,14 +62,16 @@ class BoundedKVManager(Resource):
         if info.head_shards > 1:
             raise NotImplementedError("bounded KV does not shard heads across ranks yet")
         # resolved here, not written back: the config is the model's, shared by its specs
-        return cls(spec.config, info.device, info.kv_dtype)
+        return cls(spec.config, info.device, info.resolve_dtype(spec.config.dtype, spec.resource_key))
 
-    def __init__(self, config: BoundedKVConfig, device: torch.device, kv_dtype: torch.dtype | None = None):
-        """``kv_dtype`` (the engine's) stands in for ``config.dtype=None``."""
+    def __init__(self, config: BoundedKVConfig, device: torch.device, dtype: torch.dtype | None = None):
+        """``dtype`` is the resolved storage dtype, for ``config.dtype=None``."""
         self.config = config
         self._device = torch.device(device)
         c = config
-        dtype = c.dtype or kv_dtype or torch.get_default_dtype()
+        dtype = c.dtype or dtype
+        if dtype is None:
+            raise ValueError("bounded KV needs a dtype: set BoundedKVConfig.dtype")
         # layer-major so one layer's slots are a contiguous [slots, rows, H, cap, 2D]
         self._cache = torch.zeros(
             c.num_layers, c.max_slots, c.rows_per_request, c.num_heads, max(c.slot_tokens, 1),
@@ -116,7 +120,7 @@ class BoundedKVManager(Resource):
         source: torch.Tensor | None = None,
         plan: BoundedPlan | None = None,
         rel_bias: torch.Tensor | None = None,
-        ieee: bool = False,
+        ieee: bool | None = None,
         row_source: tuple[torch.Tensor, torch.Tensor] | None = None,
     ) -> torch.Tensor:
         """Attention for ``q, k, v [B * rows, H, T, D]`` over each row's retained
@@ -128,9 +132,12 @@ class BoundedKVManager(Resource):
         per-query window (``BoundedKVConfig.query_window``) it is indexed by distance,
         ``[B * rows, H, T, window + 1]``. Rows whose
         source is -1 read theirs from ``row_source = (storage [slots, rows, H, L, 2D],
-        slots [>= B])``, e.g. another resource's per-request entries."""
+        slots [>= B])``, e.g. another resource's per-request entries. ``ieee`` None takes the config's."""
         plan = plan or self.current
         cache = self._cache[layer_idx]
+        ieee = self.config.ieee if ieee is None else ieee
+        if ieee is None:
+            ieee = cache.dtype == torch.float32
         self._check_attend(q, k, v, cache, source, plan, rel_bias, row_source)
         if q.device.type == "cpu":
             return self._attend_torch(q, k, v, cache, source, plan, rel_bias, row_source)
@@ -262,6 +269,11 @@ class BoundedKVManager(Resource):
                     return AdmitOutcome(ok=False, ready=False, reason=AdmitRuntimeError(
                         f"{seg.request_id!r} declares {pos.written} written tokens; "
                         f"{req.written} were committed", request_ids=frozenset({seg.request_id})))
+                if req.written and pos.source != req.source:
+                    return AdmitOutcome(ok=False, ready=False, reason=AdmitRuntimeError(
+                        f"{seg.request_id!r} began from source {req.source}; its step names source {pos.source}",
+                        request_ids=frozenset({seg.request_id})))
+                req.source = pos.source
         return ADMIT_OK
 
     def rollback_admit(self, step: BoundedKVStep, ctx: StepContext) -> None:

@@ -1,0 +1,114 @@
+---
+title: "Whisper and Qwen3-ASR"
+description: "Pick Whisper for word times or Qwen3-ASR for live captions."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/whisper-qwen-asr" />
+
+Use Whisper for word or segment timestamps. Use Qwen3-ASR for realtime transcription in 30 languages. Both Qwen keys serve recordings and live captions. `qwen3_asr` loads the 1.7B checkpoint and `qwen3_asr_realtime` the smaller 0.6B one.
+
+<ModelGraphFigure
+  caption="Whisper"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "decoder", role: "llm", keeps: ["KV pages", "fixed encoder context", "decoder state", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }, { text: "3 optional walks" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "decoder" }]}
+/>
+
+<ModelGraphFigure
+  caption="Qwen3-ASR"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-whisper-large"></a>
+<a id="run-whisper-large-v3-turbo"></a>
+<a id="run-qwen3-asr"></a>
+<a id="run-qwen3-asr-realtime"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "whisper_large", "label": "whisper-large-v3", "anchor": "run-whisper-large", "weights": "https://huggingface.co/openai/whisper-large-v3",
+   "configs": [
+     {"file": "whisper_large.yaml", "gpus": 1, "name": "One worker"},
+     {"file": "whisper_large_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "A decode step never waits behind an encoder batch."},
+     {"file": "whisper_large_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "The decoder at TP2", "use": "It serves no word timestamps."}]},
+  {"key": "whisper_large_v3_turbo", "label": "whisper-large-v3-turbo", "anchor": "run-whisper-large-v3-turbo", "weights": "https://huggingface.co/openai/whisper-large-v3-turbo",
+   "configs": [
+     {"file": "whisper_large_v3_turbo.yaml", "gpus": 1, "name": "One worker", "layout": "One worker, with step_threads: serial", "tested": "H200, Nov 2026"},
+     {"file": "whisper_large_v3_turbo_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "A decode step never waits behind an encoder batch."}]},
+  {"key": "qwen3_asr", "label": "Qwen3-ASR-1.7B", "anchor": "run-qwen3-asr", "weights": "https://huggingface.co/Qwen/Qwen3-ASR-1.7B",
+   "configs": [
+     {"file": "qwen3_asr.yaml", "gpus": 1, "name": "One worker", "use": "3500 KV pages and 1536 offload pages, sized for an 80 GB GPU.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_asr_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "Bursts of whole long files. It holds 2048 KV pages and caps concurrency at 12 requests."}]},
+  {"key": "qwen3_asr_realtime", "label": "Qwen3-ASR-0.6B", "anchor": "run-qwen3-asr-realtime", "weights": "https://huggingface.co/Qwen/Qwen3-ASR-0.6B",
+   "configs": [
+     {"file": "qwen3_asr_realtime.yaml", "gpus": 1, "name": "One worker", "use": "Realtime sessions. It holds 1024 KV pages.", "tested": "H200, Nov 2026"},
+     {"file": "qwen3_asr_realtime_split.yaml", "gpus": 1, "name": "Two workers", "layout": "Encoder and decoder in two workers, with MPS", "use": "Realtime sessions. A decode step never waits behind an encoder batch."}]}
+]} />
+
+For `qwen3_asr_realtime`, you can also [connect a live caption client](/asr#realtime).
+
+The two-worker configs share one GPU with MPS ([Share a GPU between workers](/serving#shared-gpu)).
+
+## Send a request {#request}
+
+### Transcribe a recording {#transcribe}
+
+Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, so Whisper hears only its first 30 seconds. The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav", language="en"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F response_format=text
+```
+
+## Settings and defaults {#options}
+
+Request fields on `/v1/audio/transcriptions`. Fields that are not OpenAI's go in `extra_body` or as extra form fields.
+
+| Field | Default | Effect |
+|---|---|---|
+| `language` | detected | Forces the language: an ISO code, or for Qwen3-ASR also a name. |
+| `prompt` | none | Whisper: prior text as decoder context. Qwen3-ASR: system-turn context. `/generate` calls it `initial_prompt`. |
+| `task` | `transcribe` | Whisper only. `translate` translates into English. |
+| `response_format` | `json` | Choose `text` for plain text. On Whisper, `verbose_json`, `srt` and `vtt` request segment timestamps. |
+| `timestamp_granularities[]` | unset | On Whisper, request `segment` or `word` timestamps. |
+| `long_form` | `parallel` | On Whisper, `parallel` decodes all windows at once, each without the others' text. `sequential` decodes them in order and gives each window the text so far. It is slower, and it decodes a window again at a higher temperature when its text repeats. |
+| `window_seconds` | 30 s | From 5 s up to the longest clip the model hears in one request: 30 s on Whisper, 1200 s on Qwen3-ASR. `1200` sends a whole Qwen3-ASR file as one request. |
+| `assistant_prefix` | none | Qwen3-ASR: text the transcript continues from. |
+| `max_output_tokens` | 4096 (Qwen3-ASR) | Transcript token cap. |
+
+Deployment keys: `max_concurrent_requests` (64, or 12 in `qwen3_asr_split.yaml`), `resources.kv_cache.max_num_pages` and `cpu_offload_pages`, and `knobs: step_threads` ([Tuning](/asr#tuning)).
+
+## Limits {#limits}
+
+- Whisper hears 30 s per request. `/generate` drops audio past 30 s. Only the transcription route windows longer uploads.
+- Word timestamps need the decoder on one GPU. `whisper_large_tp2.yaml` answers a word-timestamp request with a 400.
+- Whisper's decoder caches hold 64 requests. Startup refuses a `max_concurrent_requests` they cannot hold.
+- Qwen3-ASR writes no timestamps and decodes greedily. `min_p` and `repetition_penalty` are refused.
+- When a request starts, the server reserves KV cache space for its prompt only. Many concurrent whole 20-minute files (`window_seconds=1200`) can fill the KV pools and wait on each other until they time out. `qwen3_asr.yaml` holds about 32 at full size. For that traffic, lower `max_concurrent_requests` or raise the pools with it.
+- Realtime transcription is served by the two Qwen3-ASR keys only.

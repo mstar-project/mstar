@@ -945,7 +945,7 @@ def test_a_walk_with_no_token_ladder_to_set_is_refused():
 
 def test_a_walk_a_node_captures_nothing_for_at_runtime_is_skipped(caplog):
     """GLM-5.2 captures nothing under ``dsa_long_context``, and serves eagerly
-    whatever the ladder."""
+    whatever the ladder, with a warning and no error."""
     import logging
 
     from mstar.model.glm52.config import Glm52ModelConfig
@@ -958,6 +958,7 @@ def test_a_walk_a_node_captures_nothing_for_at_runtime_is_skipped(caplog):
     with caplog.at_level(logging.WARNING):
         assert _captured_buckets(glm, "prefill", {"prefill": [64]}, engine) == []
     assert any(r.levelno == logging.WARNING for r in caplog.records)
+    assert not any(r.levelno >= logging.ERROR for r in caplog.records)
 
 
 def _graph_model():

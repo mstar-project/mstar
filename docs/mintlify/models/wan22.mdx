@@ -1,0 +1,111 @@
+---
+title: "Wan2.2"
+description: "Turn a prompt or first image into a silent MP4."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/wan22" />
+
+Wan2.2 TI2V-5B turns text, or text plus a first image, into an MP4. Use this model for silent video. For sound with the same request, choose [LTX-2.5](/models/ltx2-5), [MiniMax-H3](/models/minimax-h3) or [Cosmos3](/models/cosmos3) Nano or Super.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_image" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "video_gen", loop: "once per step" }, { name: "video_gen_i2v", loop: true }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "video_gen", out: "video" }, { name: "video_gen_i2v", out: "video" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-wan22"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="wan22" request="generate-video" checkpoints={[
+  {"key": "wan22", "label": "Wan2.2-TI2V-5B-Diffusers", "anchor": "run-wan22", "weights": "https://huggingface.co/Wan-AI/Wan2.2-TI2V-5B-Diffusers",
+   "configs": [
+     {"file": "wan22.yaml", "gpus": 1, "name": "Default", "tested": "H200 at a reduced size, Nov 2026"},
+     {"file": "wan22_cfg_parallel_2gpu.yaml", "gpus": 2, "name": "CFG2", "layout": "cfg_size: 2 on the DiT", "use": "Lower latency for guided requests. Each rank runs one guidance branch. Without guidance, both ranks compute the same step."},
+     {"file": "wan22_dp2.yaml", "gpus": 2, "name": "A replica per GPU", "use": "Throughput under concurrency. One request takes the one-GPU time."},
+     {"file": "wan22_cfg2_sp2_4gpu.yaml", "gpus": 4, "name": "CFG2 × SP2", "layout": "cfg_size: 2 and sp_size: 2", "use": "The lowest latency for one request. Split the guidance branches first, then add sp_size."}]}
+]} />
+
+`sp_size` must divide the DiT's 24 attention heads. [Choose a layout](/serving#placement) explains what each layout does.
+
+## Send a request {#request}
+
+### Generate a clip {#generate-video}
+
+These examples save an 81-frame MP4 at 1280×704. To condition it on a first frame, resize the image to exactly 1280×704 before uploading it. Pass the file in `images` with the SDK or as an `image` data URI on `/v1/videos/generations`.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    text='A train crosses a stone bridge in mountain fog.',
+    output_modalities=('video',),
+    height=704,
+    width=1280,
+    num_frames=81,
+)
+Path("clip.mp4").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "video"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=A train crosses a stone bridge in mountain fog.' \
+  --form-string output_modalities=video \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"height":704,"width":1280,"num_frames":81}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("clip.mp4", "wb") as file:
+    for chunk in outputs["video"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+Requests default to 1280×704 pixels, 81 frames, 50 denoising steps and guidance scale 5. Set `width` and `height` to positive multiples of 32 and match the conditioning image to that exact size. Set `num_frames` to one plus a multiple of four, such as 33 or 81. Use `num_inference_steps` and `guidance_scale` to override the denoising settings.
+
+Set the following deployment options under `model_kwargs` in the config.
+
+| Knob | If unset | Effect |
+|---|---|---|
+| `compile_dit` | `true` | Compile the DiT. Only the shapes in `compile_dit_sizes` run compiled. |
+| `compile_dit_sizes` | `["1280x704x81"]` | `WxHxF` shapes that use the compiled DiT, each compiled on first use with and without guidance. Other shapes run eager. |
+| `dit_max_batch_size` | `1` | Requests at one latent grid and guidance scale that share a DiT forward. |
+| `vae_decode_fast` | `true` | Compiled, channels-last VAE decode for the sizes in `vae_decode_fast_sizes`. |
+| `vae_decode_fast_sizes` | `["1280x704"]` | `WxH` sizes the fast decode compiles for. The shipped configs add `832x480`. |
+| `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short. `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
+| `max_video_pixels` | `268435456` | Ceiling on `height x width x num_frames`. Larger requests are a 400. |
+
+`backend: sdpa` under `resources: dit_self_attn` runs torch's SDPA instead of the kernel M\* picks for your GPU.
+
+## Limits {#limits}
+
+- No video conditioning. `video` in the request body gets a 400.
+- Each axis must fit the DiT's 1,024 rotary positions (`num_frames` up to 4,093), and height and width are at most 16,384.
+- No CUDA graph capture, and no offloading of model components to CPU.
+- `backend: sdpa` on `dit_self_attn` is refused on SP ranks.

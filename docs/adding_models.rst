@@ -189,7 +189,7 @@ You must implement these abstract methods:
    Qwen3.5 (through ``MultimodalDecoderModel``), Z-Image, Orpheus and Chatterbox are
    references.
 
-``get_submodule(self, node_name, device="cpu", tp_group=None, autocast_dtype=None, moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
+``get_submodule(self, node_name, device="cpu", tp_group=None, precision=NodePrecision(None), moe_parallel=None, cfg_group=None) -> NodeSubmodule | None``
    Build and return the ``NodeSubmodule`` for ``node_name``, and cache the result. Load
    weights here, on ``device``. Return ``None`` for dummy mode.
 
@@ -204,12 +204,48 @@ You must implement these abstract methods:
    ``MoeParallelConfig``. It is passed only to an EP-enabled node whose group sets one,
    so a model without MoE layers never receives it. See `Expert parallelism (MoE)`_.
 
-   ``autocast_dtype`` is the dtype in which the node's parameters must be allocated. If
-   you build the module on the ``meta`` device, cast it to this dtype before calling
-   ``to_empty(device)``. Casting after ``to_empty`` allocates every parameter in float32
-   first, which doubles the peak VRAM during loading.
+   ``precision`` is the node's policy as the deployment resolved it: ``get_node_precision``
+   with the YAML's ``nodes.<name>.precision`` over it. Allocate each parameter in its
+   final dtype before the checkpoint loads, so it loads unrounded, usually by building
+   the module on the ``meta`` device and calling ``materialize(module, precision, device)``
+   (from ``mstar.engine.precision``) in place of ``to_empty(device)``. When the
+   module is only a part of the node, pass its path in the submodule as ``at``
+   (``at="model"``), since the policy's globs name paths in the submodule. The engine
+   applies the policy to the module you return and refuses a tensor loaded narrower than
+   the policy gives it, such as an fp32 island loaded in bfloat16.
 
    See `Step 4 — Implement the submodules`_.
+
+``get_node_precision(self, node_name) -> NodePrecision``
+   How the node's numbers are stored and computed. ``NodePrecision`` has three fields:
+
+   - ``param_dtype`` is the dtype the node's floating parameters and buffers are cast to:
+     float32, bfloat16 or float16. ``None`` keeps the dtype the node was built in. An fp8
+     or fp4 dtype is refused: it needs scales and a kernel that reads them, not a cast. A
+     tensor already in such a format (from a pre-quantized checkpoint) is left as it is.
+   - ``fp32_modules`` is a tuple of ``fnmatch`` globs over the node's module, parameter
+     and buffer names. Whatever they match stays fp32, a module with everything under it.
+     A glob that matches nothing is a load error.
+   - ``autocast`` wraps every forward, warm-up and capture in
+     ``torch.amp.autocast(param_dtype)``. It defaults to ``False``: every op runs in its
+     inputs' dtypes, so where the model needs fp32 (a softmax, a norm, a timestep
+     embedding) it says so in ``fp32_modules`` or with an explicit ``.float()``. Keep
+     ``autocast=True`` only for a node whose reference numerics depend on autocast's
+     implicit fp32 ops and that has not been checked without them. ``autocast`` may also
+     name a dtype, for a node that keeps the dtypes it builds itself in
+     (``param_dtype=None``) but runs under autocast. Under autocast, ``rms_norm`` and
+     RoPE take the autocast dtype, as other ops do.
+
+   The policy is known before the submodule exists, so ``get_submodule`` can build in
+   it. The default is ``NodePrecision(torch.bfloat16)``. Nodes that share a module must
+   agree on its dtypes; the engine refuses to load otherwise. A deployment can tighten
+   a node's policy in YAML (see :ref:`Step 6 <config-yaml>`). Orpheus runs its LLM in
+   bf16 and its vocoder in fp32::
+
+      def get_node_precision(self, node_name):
+          if node_name == "LLM":
+              return NodePrecision(torch.bfloat16)
+          return NodePrecision(torch.float32)   # snac_decoder, as the reference
 
 .. note::
 
@@ -252,7 +288,7 @@ You must implement these abstract methods:
 The following methods have defaults and are optional to override:
 ``text_output``, ``postprocess`` and ``postprocess_inline`` (described next),
 ``get_request_resource_configs`` (described below), ``get_sampling_config``,
-``get_max_output_tokens``, ``get_autocast_dtype``, ``load_image``, ``load_audio``,
+``get_max_output_tokens``, ``get_node_precision``, ``load_image``, ``load_audio``,
 ``load_video``, ``load_decoded_image``, and the partition methods described at the end
 of this page. The default ``load_audio`` decodes an upload to mono at the class attribute
 ``AUDIO_INPUT_RATE`` (16 kHz) and refuses one longer than ``MAX_AUDIO_SECONDS`` (30
@@ -331,9 +367,9 @@ that no sampler declares fails the request.
   greedy token scores 0 there, so a trainer sampling greedily wants ``"raw"``. It renorms
   every step's distribution again, about 0.15 ms at batch 1 and 0.5 ms at batch 128 on a
   GB200 with a 248k vocabulary, so it is a separate switch.
-- ``repetition_window``, ``top_p_first`` and ``top_p_min_keep`` stay at their defaults
-  until a port needs them: they ask the node's sampler for a capability a ``Sampler``
-  declaration doesn't name yet.
+- ``repetition_window`` needs the node's ``Sampler`` to declare at least that window
+  (``repetition_window=``), and ``top_p_first`` or a ``top_p_min_keep`` above 1 needs
+  ``top_p_first=True``.
 
 A step whose every row samples greedily (temperature 0, no repetition penalty, no
 ``min_tokens`` and no log-probs) takes each row's argmax instead of the full sampler's draw,
@@ -421,8 +457,13 @@ the layout names there, so the model returns no ``KVReqConfig`` for them. On one
 doesn't name, it opens the labels ``kv_labels()`` lists for it, or ``main`` where that lists
 none, and a paged array needs a layout for each label it opens, so leaving one out fails the
 request: lay out every paged array. A layout may be empty where an opened label is never
-written. A Value's layout is ``Layout()``, because a Value takes one slot per label. A layout
-has four fields:
+written. A Value's layout is ``Layout()``, because a Value takes one slot per label. A sized
+Value is the exception: ``Value(..., largest={...})`` declares fields whose shapes name sizes
+(``Size("lat_h", scale=8)``), its layout gives the request's own (``Layout(sizes={...})``), and the
+engine admits the request by its fields' bytes at those sizes. A request that lays out no label of
+it holds none of it. Its ``read`` hands the row's
+tensors over and ``write`` keeps the ones it is given, with no copy either way, so a step
+writes or clears every field it read. A paged layout has five fields:
 
 - ``spans``: the committed writes known at intake, in walk order. A ``Span`` has a
   ``kind``: ``"ids"`` for token ids from the tensor ``source`` names, ``"digest"`` for KV
@@ -446,6 +487,10 @@ has four fields:
 - ``scratch``: the most entries one non-committing step writes past the kept length.
 - ``max_growth``: the most entries the growth reserves, below what the loops' caps give, for a
   label whose loops stop sooner than their caps say. None takes the caps.
+- ``kept_windows``: by read key, the ``KeptWindow(sink, window=)`` of each kept-window read,
+  in entries (``Bidirectional(kept_window=True)``, below). The storage keeps the label's first
+  ``sink`` entries and its last ``window`` and gives back what lies between them, so the
+  footprint is the window's.
 
 ``process_prompt`` may also return ``keyed_spans``, keyed by array and then label: how many
 leading spans the label's keys cover, by default every span before the first ``rows`` span.
@@ -720,18 +765,48 @@ share one namespace. Existing models define them as module-level constants in ``
 deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`).
 
 - ``Array(name, nodes=, layers=, entry=, max_len=, reads=, updates=, rewritable=, labels=,
-  positions=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
+  positions=, verify_span=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
   own layer ids. Layer sets of different arrays may overlap. ``labels`` names the streams a
   request may open, ``{"main"}`` by default.
+  ``verify_span``, 1 by default, is the most entries one verify step adds per row (see
+  ``ArrayStep``).
 - ``Entry({field: TensorType(shape, dtype=, shard=)})``: what one entry holds. Shapes are
   global, before sharding. ``dtype=None`` is the engine's compute dtype, and ``shard`` is
   the axis split across TP ranks, ``None`` when every GPU holds all of it.
   ``KVEntry(heads=, head_dim=)`` builds an entry of ``k`` and ``v`` sharded on their heads.
+  ``LatentEntry(rank=, rope_dim=)`` builds an MLA latent: ``ckv`` of ``rank`` and, with
+  ``rope_dim`` above 0, the decoupled RoPE key ``kpe``, neither sharded, since every query head
+  reads both.
+  A ``LatentEntry`` with ``rope_dim=0`` on an array whose ``verify_span`` is above 1, as GLM-5.3's
+  with MTP, keeps each verify block whole, so the next step's plan doesn't wait on this step's
+  counts: ``settle`` marks a row's rejected entries, which every later read skips. Its pool holds
+  ``max_len * verify_span`` entries a request, and it keeps no positions.
 - ``Read(mask=, op=, layers=, walks=)``: how a layer reads the array. Each row reads through
   the one read declared for its layer and walk, and loading refuses two reads over one
   layer and walk. ``Causal()`` sees every entry up to the query's own, ``Window(size)`` the
   last ``size`` of them, its own included, and ``Bidirectional()`` every entry the row keeps and
-  every entry this step adds for it. On an array that keeps entries, reads of one attention
+  every entry this step adds for it. ``Bidirectional(kept_window=True)`` sees, of what the row
+  kept before the step, the first ``sink`` entries and the last ``window`` that the request's
+  layout gives (``kept_windows``), and every entry this step adds, as LingBot-World's chunks
+  read their sink and latest window. It is held in the rolling store (`Rolling (compacted)
+  caches`_), which hands the read each row's sink, window and step as one range, so it is
+  its array's only read, on an array of one label with no positions, with no ``walks`` and no
+  ``queries``; loading refuses it anywhere else. It takes packed queries, a step that reads it
+  is never captured, and a step lists one row, adds one iteration of its loop's growth (the
+  step the store holds beside the window) and keeps its adds.
+  ``Bidirectional(kept_window=True, whole_pages=True)`` cuts the window on a paged pool's
+  pages instead: the pool releases whole pages past the sink's last and the read sees every
+  entry the row still holds, so it runs on the paged kernel, and on a captured step, beside
+  reads on other walks, as Cosmos3's generation steps read their windowed context beside its
+  prefill read.
+  ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
+  ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
+  all frame windows is held in a ring of frames per session, which a compiled region adds to
+  and reads through FlexAttention, as Waypoint's is. Each step adds one frame a row, and
+  ``position()`` counts the frames a request has committed. A read with ``op=None`` takes no
+  queries and returns the entries it reaches as ``Reached``, which the model attends itself.
+  It needs a kept window, as LingBot-World's ``reference_numerics`` reads one for its FA2.
+  On an array that keeps entries, reads of one attention
   config share one resource, unless a walk reads through two of them with different masks, and
   each step plans ``causal`` from the read its walk resolves to:
   BAGEL reads ``kv`` through ``attn`` (``Causal()``) on ``prefill_text`` and ``decode``, and
@@ -746,22 +821,50 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   tokens see. A keyed walk whose node doesn't take ``PrefixKeys.tensor``, as BAGEL's ``LLM`` on
   ``prefill_vit``, is checked per request instead: an ids span, or a digest span that shares its
   step, on such a walk fails the request.
-  ``Attend(q_heads=)`` is attention with the model's query heads, a multiple of
-  the entry's heads.
-- ``Value(name, nodes=, layers=, entry=, updates=)``: a rewritable array of one entry, such
-  as a recurrent state. ``updates`` names the kernels that read and write one of its fields
-  in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
-  ``GatedDeltaNet()`` a field ``state`` of shape ``(h_v, d_k, d_v)``, and ``Mamba2()`` a field
-  ``ssm`` of shape ``(heads, head_dim, state_size)``.
+  ``Attend(q_heads=, scale=)`` is attention with the model's query heads, a multiple of
+  the entry's heads, at softmax scale ``scale``, ``head_dim ** -0.5`` when None.
+  ``LatentAttend(q_heads=, scale=)`` is absorbed MLA over a ``LatentEntry``. The model folds
+  the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
+  value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
+  which the absorbed width doesn't give. ``TopK(count=, heads=)`` is DSA's indexer over an
+  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
+  each query's ``count`` best positions. ``Selected(of=)`` sees only the positions passed as
+  ``selected``, which the ``TopK`` read of array ``of`` picked, and with ``selected=None`` what
+  ``Causal()`` sees. The two arrays hold an entry at the same positions, so analysis refuses
+  them with different ``verify_span``.
+- ``Value(name, nodes=, layers=, entry=, updates=, verify_span=1)``: a rewritable array of one
+  entry, such as a recurrent state. ``updates`` names the kernels that read and write one of its
+  fields in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
+  ``GatedDeltaNet()`` a field ``state`` of shape ``(h_v, d_k, d_v)``, ``Mamba2()`` a field
+  ``ssm`` of shape ``(heads, head_dim, state_size)``, and ``KimiDelta(lower_bound=)`` both, ``conv`` of shape ``(3 * h * d, kernel - 1)`` and a float32
+  ``state`` of shape ``(h, d, d)``, as one update a layer runs through ``kimi_delta``. A
+  ``verify_span`` above 1 lets the ``Value`` take verify steps through the one update that keeps
+  verify blocks, ``KimiDelta``. The step's ``settle`` comes after that update, and the
+  ``Value`` can't be read whole, since part of its entry lives in those blocks between steps.
+  ``openable`` gives how many more requests can open a label on the ``Value``, which at bind is
+  its capacity.
 - ``max_len=0``: the array keeps nothing between steps, for attention within this step only.
-  Its one read uses ``Block()``, which sees only the entries of the token's own segment. See
-  `Cacheless attention (encoder towers)`_.
+  Its one read uses ``Block()``, which sees only the entries of the token's own segment, or
+  ``BlockCausal(size)``, which sees the segment's blocks of ``size`` entries up to the token's
+  own, as an audio tower that attends in chunks does. See `Cacheless attention (encoder towers)`_.
 - ``max_len=None``: the log has no bound, and the engine keeps what the reads can still reach.
-  Today such an array takes one label and one ``Window`` read through ``Attend``, with
-  ``packed=False`` and as many query heads as the entry, over every layer. A bounded KV holds it,
-  one slot per request (`Bounded (sink + window) caches`_). Its read takes ``distance_bias``,
+  Today such an array takes one label and one ``Window`` or kept-window read through ``Attend``,
+  with ``packed=False`` and as many query heads as the entry, over every layer. A bounded KV holds
+  it, one slot per request (`Bounded (sink + window) caches`_). Its read takes ``distance_bias``,
   ``(rows, q_heads, T, size)``, whose entry ``d`` adds to the score of the key at distance ``d``,
-  and ``Positions()`` is each request's count of committed entries.
+  and ``Positions()`` is each request's count of committed entries. A kept-window read keeps a
+  sink and a window of a stream that begins with the row's start, entries kept once and read
+  where they live, as a voice prompt every request in the voice reads. ``start_lengths`` is the
+  range of lengths a start may have, and ``kept_windows`` gives the read's base
+  ``KeptWindow(sink, window=, grows=)``, whose ``grows`` side, ``"sink"`` or ``"window"``, adds
+  the start's length; either side may be 0. ``Bidirectional(kept_window=True, last_first=True)``
+  joins each step's adds to the kept entries last-first, for attention that ignores key order, so
+  a cut keeps the entries a step adds first the longest. A row at span 0 attends its adds and keeps
+  none, as a stream's last window does; such an array takes no ``keep=False``. The handle takes the
+  starts once at bind
+  (``set_starts``, each field ``(layers, n, *shape)``), and each step names each row's by index
+  (``ArrayStep.starts``), which a region's step takes from the open step. Its ``distance_bias``
+  is ``(rows, q_heads, T, R)``, whose entry ``d + T - 1`` adds to the key at distance ``d``.
 - ``Positions(rope=)``: a position counter per request and label, on an append-only array
   that keeps entries. ``rope=None`` is a counter only. ``Rope`` carries ``theta``,
   ``rotary_dim``, ``interleave``, ``scale``, the Llama 3.1 factors (all three or none), the
@@ -773,13 +876,15 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   declares what its layer passed before. The counter is
   separate from log positions: a kept step advances it by each row's advance, a fork copies
   it, and a prefix hit advances it over the skipped spans.
-- ``Sampler(name, nodes=, vocab_size=, penalty=, min_p=, eos_ids=, draws=)``. ``penalty`` and
-  ``min_p`` declare capabilities, not intentions: each selects which kernel variant is
-  recorded into the captured graph. ``draws`` is how many draws each step that lists the
+- ``Sampler(name, nodes=, vocab_size=, penalty=, min_p=, eos_ids=, draws=, repetition_window=,
+  top_p_first=)``. ``penalty`` and ``min_p`` declare capabilities, not intentions: each selects
+  which kernel variant is recorded into the captured graph. So do ``repetition_window``, the
+  longest window a request's ``repetition_window`` may count, and ``top_p_first``, which lets a
+  request set ``top_p_first`` and ``top_p_min_keep``. ``draws`` is how many draws each step that lists the
   sampler makes, by ``sample`` or ``drew``. Each is a fresh draw that advances each kept row's
   sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
   above one draw.
-- ``SeqShard(name, nodes=, labels=, walks=, exchange=)``: the node's steps may split over its
+- ``SeqShard(name, nodes=, labels=, walks=, exchange=, independent=)``: the node's steps may split over its
   SP ranks. It extends the state contract of #1232 to sequence parallelism, and the engine
   builds a ``SeqShardSpec`` from it under ``name`` (see **Sequence and context parallelism**
   under `Tuning resources per deployment`_). Per step the engine decides whether the tokens of
@@ -797,9 +902,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   Wan2.2 and MiniMax-H3) and an axis other than the shard's (``dim=``); the reads and updates of the
   node's arrays exchange what a split step needs by themselves. Loading checks ``walks`` against the model's
   walks and the shard's nodes, and refuses a label no array on those nodes opens, and a shard
-  of more than one label, since its handle brackets one. A node with no arrays can't declare a
-  ``SeqShard``, since its label has none to match: it declares a ``SeqShardSpec`` directly, as
-  MiniMax-H3's video decoder does.
+  of more than one label, since its handle brackets one. ``independent=True`` declares that no
+  op on the nodes mixes the label's units, as MiniMax-H3's video decoder's clips, so no array
+  there opens it. The shard splits the segments the node's steps declare, each request's units
+  as one row, exchanges none of them, and may give a rank none. Its ``exchange`` is ``auto`` or
+  ``none``.
 
 Qwen3.5's declaration shows both kinds of state, its sequence shard and its ViT:
 
@@ -838,7 +945,10 @@ read, over one label, and its queries come from an append-only array that keeps 
 It is refused at load on a node that splits its steps over SP ranks, and where its pool or the
 queried array's pool is stored by position (``context_parallel``). A ``max_len=0`` cross read's
 queries come from an array of one label, and ``queries`` never names the
-read's own array. Separate token sets are separate arrays, and arrays of one kind and geometry on one node share one resource,
+read's own array. Queries that nothing on the node attends among themselves, as a resampler's
+learned queries, come from an array with ``max_len=0``, ``entry=Entry({})`` and no reads: its step
+plans nothing, it takes no add or read, and loading refuses one that no read's ``queries`` names.
+Separate token sets are separate arrays, and arrays of one kind and geometry on one node share one resource,
 each under its own label.
 
 Under sequence parallelism an array declares nothing: the node's sequence shard
@@ -885,10 +995,15 @@ a refused admit draws the same noise.
 
 ``kernel_settings(self)`` is a temporary hook for what the engine doesn't pick itself yet:
 ``splits``, ``decode_fmha`` and ``decode_tensor_cores`` on a read of a paged array,
-``splits`` on a ``GatedDeltaNet``, and ``max_segments_per_request``, ``max_segments_per_step``,
-``compile_op``, ``workspace_mb`` and ``backend`` on a ``Block`` read. Under an array's name it sets the default size of the array's pool, ``max_num_pages``
+``splits`` on a ``GatedDeltaNet``, ``ieee`` on a read of an unbounded array, and
+``max_segments_per_request``, ``max_segments_per_step``, ``compile_op``, ``workspace_mb`` and
+``backend`` on a ``Block`` or ``BlockCausal`` read of an array with ``max_len=0``. Under an
+array's name it sets the default size of the array's pool, ``max_num_pages``
 on a paged array and ``max_slots`` on a ``Value`` with tensor fields or an unbounded array, which a deployment's
-``resources:`` block overrides. A cross read on an array that keeps entries takes
+``resources:`` block overrides. ``max_slots_of`` names the pool a ``Value``'s pool takes its size from, for state
+every request holds beside its state there: a paged array, whose pages give it a slot per label for each request
+they could hold, or another ``Value``, whose pool size it takes, so a deployment that sizes that pool sizes both.
+A cross read on an array that keeps entries takes
 ``decode_tensor_cores`` alone, and two reads that share a resource can't set one field to two
 values. It refuses anything else.
 
@@ -901,10 +1016,8 @@ declared names. A model that hasn't moved to declarations still writes them by h
 ``[]`` by default. A new model package declares its state through the contract and is listed
 in ``PORTED`` in ``test/modular/test_state_lint.py``, which fails a package that is on
 neither ``PORTED`` nor its frozen ``UNPORTED`` list. ``get_node_resources`` remains for the
-packages on ``UNPORTED``. A ported file defines it only for a spec the contract can't
-declare, such as the sequence shard on MiniMax-H3's video decoder, a node with no arrays, and
-the lint lists that function with its reason. When the contract can't declare a model's state
-yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
+packages on ``UNPORTED``, and the lint refuses it in a ported file. When the contract can't
+declare a model's state yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
 has these common members:
 
 - ``resource_key`` is the name of this resource. Three places use this name, and all three
@@ -989,24 +1102,35 @@ The spec types are:
    * - ``AttentionSpec(config=AttentionConfig(kv_cache=...))``
      - Self-attention planned over the named cache. ``backend`` selects
        ``AttnBackend.AUTO`` (the default, which lets the engine pick the platform's
-       paged backend, FlashInfer for now), ``AttnBackend.FLASHINFER``,
+       paged backend), ``AttnBackend.FLASHINFER``, ``AttnBackend.AITER``,
        ``AttnBackend.DENSE``, ``AttnBackend.FLEX`` or ``AttnBackend.FLASHINFER_MLA``.
-       Leave it at ``AUTO`` unless the model needs a specific kernel. FlashInfer, dense
-       and MLA attention require a ``PagedKVConfig``; FlexAttention requires a
-       ``RingKVConfig``. ``DENSE`` runs one varlen pass over each stream's frozen
-       prefix (gathered from the pages once) and the step's fresh K/V, eager only:
-       FA3 (AITER on ROCm), or FlashInfer's ragged prefill where FA3 has no kernel for
-       the GPU, the same choice the ragged resources make (``dense_or_flashinfer``), with
-       ``flashinfer_backend`` picking its kernel. The engine plans and runs a tiny layout on
-       that kernel when it builds the resource, so a backend the GPU or FlashInfer build
-       cannot run stops the server with a ``ValueError`` naming it. Its wrappers share one
-       workspace, taken at build.
+       Leave it at ``AUTO`` unless the model needs a specific kernel. ``AUTO`` is
+       FlashInfer on NVIDIA. On AMD GPUs it is AITER's unified attention, except at
+       power-of-two page sizes up to 64, where that kernel reads the tail of a page
+       unmasked and ``AUTO`` picks AMD's FlashInfer build, which then has to be
+       installed (startup names it, or ``page_size: 128``). A
+       ``sliding_window``, or a cache that keeps one, makes ``AUTO`` FlashInfer there too,
+       since AITER reads no windowed pool, and so do an ``sm_scale``, a ``context_parallel``
+       pool and a node whose steps split over SP ranks, which AITER's manager doesn't take.
+       FlashInfer on ROCm runs its ``fa2`` kernels. The AITER kernel is causal only, so
+       a non-causal step with more than one query per row runs on AMD's FlashInfer
+       build, which then has to be installed (checked when the first such step is planned,
+       not at startup). FlashInfer, AITER, dense and MLA attention
+       require a ``PagedKVConfig``, and FlexAttention requires a ``RingKVConfig``.
+       ``DENSE`` runs one varlen pass over each stream's frozen prefix (gathered from the
+       pages once) and the step's fresh K/V, eager only: FA3 (AITER on ROCm), or
+       FlashInfer's ragged prefill where FA3 has no kernel for the GPU, the same choice the
+       ragged resources make (``dense_or_flashinfer``), with ``flashinfer_backend`` picking
+       its kernel. The engine plans and runs a tiny layout on that kernel when it builds the
+       resource, so a backend the GPU or FlashInfer build cannot run stops the server with a
+       ``ValueError`` naming it. Its wrappers share one workspace, taken at build.
        ``flashinfer_backend`` selects a kernel generation: ``"auto"``, ``"fa2"`` or
        ``"fa3"`` when the FlashInfer backend is selected. ``decode_tensor_cores``
        (default ``True``) runs one-token decode rows on FlashInfer's tensor-core
        kernel; ``False`` picks the CUDA-core decode kernel, which can be faster for
        MHA and narrow GQA (few query heads per KV head). Measure before changing it:
-       Whisper, Qwen3-ASR and Qwen3-TTS set ``False`` in ``kernel_settings``. ``decode_fmha`` (default ``False``) runs
+       Whisper, Qwen3-ASR and Qwen3-TTS set ``False`` in ``kernel_settings``. On AMD GPUs the
+       platform decides it from the GQA group instead (``flashinfer_kwargs``). ``decode_fmha`` (default ``False``) runs
        captured one-token decode rows on FlashInfer's trtllm-gen fmha kernel on Blackwell,
        with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
        the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
@@ -1053,22 +1177,26 @@ The spec types are:
        (replicas included) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
-     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step
-       declares ``DSAStep()``, and the resource takes each request's rows from the KV plan.
-       The model's indexer layers store their index keys (``store_keys``) and pick each
-       query's top ``topk`` positions by the indexer's score (``select``); a layer that
-       reuses an earlier layer's pick reads it with ``shared_selection``. ``attend`` runs
-       absorbed MLA over just the picked latents. The keys sit in per-request buffers
-       outside the paged pool and the selection runs per request on the host, so the
-       resource is eager only, a prompt must fit in ``topk`` and past ``topk`` a request
-       decodes one row per step. Once one row of a batch passes ``topk``, every row of it
-       attends its pick. GLM-5.2 declares it under ``dsa_long_context``. Planned: the keys
-       move onto the MLA cache's pages under its page table, so the allocator, eviction and
-       prefix caching cover them, and selection gets fixed-shape buffers so decode captures.
+     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step declares
+       ``DSAStep()``, and the resource takes each request's rows from the KV plan. The
+       model's indexer layers store their index keys (``store_keys``) and pick each query's
+       top ``topk`` positions by the indexer's score (``select``); a layer that reuses an
+       earlier layer's pick takes the last full pick, which the model carries. ``attend``
+       runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
+       outside the paged pool and the selection runs per request on the host, so the resource
+       can't capture: the runner drops each graph config whose step reaches it and logs the
+       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
+       row per step. Once one row of a batch passes ``topk``, every row of it attends its
+       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
+       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
+       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
+       table, so the allocator, eviction and prefix caching cover them, and selection gets
+       fixed-shape buffers so decode captures.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
-       ``backend`` defaults to ``AttnBackend.AUTO``. Only FlashInfer is implemented.
-       A step whose rows each query one token runs FlashInfer's decode kernel, and
+       ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for
+       ``AttentionSpec``. FlashInfer and AITER are implemented. On FlashInfer, a step
+       whose rows each query one token runs the decode kernel, and
        ``decode_tensor_cores`` picks its variant as for ``AttentionConfig``.
        See `Cross-attention (encoder-decoder models)`_.
    * - ``RaggedAttentionSpec(config=RaggedAttentionConfig(...))``
@@ -1076,9 +1204,9 @@ The spec types are:
        forward. Nothing is paged, and nothing carries to the next step.
        ``RaggedAttentionConfig`` holds ``num_qo_heads``, ``num_kv_heads`` and
        ``head_dim`` (all pre-sharding, as in ``KVConfig``), an ``sm_scale`` that
-       defaults to ``head_dim ** -0.5``, ``backend`` (``RaggedAttnBackend.AUTO``, the
-       default, ``RaggedAttnBackend.FLASHINFER``, ``RaggedAttnBackend.DENSE``, or
-       ``RaggedAttnBackend.CUDNN``), ``flashinfer_backend``, the
+       defaults to ``head_dim ** -0.5``, ``backend`` (``RaggedAttnBackend.AUTO`` by
+       default, which is FlashInfer on NVIDIA and AITER's varlen flash attention on
+       AMD GPUs, or ``FLASHINFER`` / ``AITER`` / ``DENSE`` / ``CUDNN``), ``flashinfer_backend``, the
        two CUDA-graph ceilings ``max_segments_per_request`` (``max_segments_per_step``
        for a ``one_row_per_step`` region) and
        ``max_tokens_per_request``, ``compile_op`` and ``workspace_mb``. ``CUDNN`` runs torch's
@@ -1128,7 +1256,10 @@ The spec types are:
        kernel that rotates inside a larger fusion, and ``interleave`` says which pairs that
        kernel must turn. A model with learned position
        embeddings also declares this spec, because it needs the position counter. Such a
-       model never applies RoPE.
+       model never applies RoPE. It sets ``rotates=False``, as does a model that applies its
+       own RoPE from the positions (an MRoPE), so on AMD GPUs the manager builds no cos/sin
+       cache it would never read; the State Contract sets it for ``Positions()`` without a
+       ``Rope``.
        ``longrope=LongRoPE.from_hf(config)`` (Phi-3, Phi-4-mini) builds a short and a long
        table, each with its per-dimension factors and attention scale (``LongRopeManager``).
        A request whose ``MAX_POSITION_KWARG`` (set by ``process_prompt``; the data worker
@@ -1178,21 +1309,20 @@ The spec types are:
      - Linear attention planned against a ``RecurrentStateSpec`` pool that holds its
        state: gated DeltaNet (``LinearAttnVariant.GDN``), Kimi delta attention (``KDA``:
        fused Triton kernels on CUDA, a torch reference elsewhere) or Mamba-2. A layer
-       calls gated DeltaNet through ``causal_conv`` and ``gated_delta_net``, Mamba-2
-       through ``causal_conv`` and ``mamba2``, and KDA through ``KDACallable``
-       (``mstar/engine/resources/convenience.py``), which hands the kernels the layer's
-       blocks of the pool, so the layer never names one. A KDA pool built with
+       calls gated DeltaNet through ``causal_conv`` and ``gated_delta_net``, Kimi delta
+       attention through ``kimi_delta`` on a ``Value`` with a ``KimiDelta``, and Mamba-2
+       through ``causal_conv`` and ``mamba2``. A KDA pool built with
        ``DeltaNetGeometry.to_blocks(speculative_tokens=k)`` also runs verify steps
-       (``LinearAttnStep(speculative=True)``), and ``KDACallable.set_prefix_len``
-       settles each one's accepted drafts. The layers are shared:
-       ``ParallelGatedDeltaNet`` and ``ParallelKimiDeltaAttention``
-       (``mstar/model/components/distributed/``, over ``KDAConfig``). A KDA layer tells
-       the resource its gates as it binds: with Kimi K3's full-rank output gate
-       (``full_rank_output_gate``) the resource runs the torch reference. Where the fused
+       (``LinearAttnStep(speculative=True)``), which a ``Value`` declares with
+       ``verify_span=k + 1``, and ``settle`` keeps each one's accepted drafts. The layers are
+       shared: ``ParallelGatedDeltaNet`` and ``ParallelKimiDeltaAttention``
+       (``mstar/model/components/distributed/``, over ``KDAConfig``). A ``KimiDelta``
+       declares its gates: with Kimi K3's full-rank output gate (``full_rank_gate``) the
+       resource runs the torch reference. Where the fused
        kernels run, activations other than bf16 or a forget-gate bound below -5 are a
        ValueError at load. The torch reference's prefill can't be captured
-       (``KDAManager.prefill_capturable`` is False), so the resource refuses a prefill
-       bucket on it and the model leaves those buckets out.
+       (``KDAManager.prefill_capturable`` is False), so ``KDAManager.can_capture``
+       refuses a prefill step on it and the runner drops that capture config, logging it.
    * - ``LoraSpec`` (built from ``lora_roots``)
      - Per-request LoRA adapters on the node's LoRA-capable linears: a pool of device
        slots, a pinned host tier, and the per-step addressing a LoRA kernel reads.
@@ -1217,6 +1347,38 @@ dropped bucket: its steps replay the plain bucket. Lean resources: the LoRA pool
 steps none of whose rows names an adapter, in every kind of capture; and a sampler (see
 ``SamplingReqConfig``), for steps whose rows all sample greedily, in batched captures. A
 model declares nothing for these.
+
+**Resource dtype.** ``KVConfig`` (paged and ring), ``BoundedKVConfig``,
+``AttentionConfig``, ``CrossAttentionConfig``, ``RaggedAttentionConfig`` and ``LoraSpec``
+each take an optional ``dtype``, as does each ``RecurrentBlockConfig`` of a recurrent pool.
+For a cache or pool, ``dtype`` is the storage dtype; for a LoRA pool, its slot weights'. For an attention resource, it is the dtype the
+kernel is planned in. The engine resolves each resource's dtype once, at load:
+
+1. the spec's own ``dtype``, if set;
+2. for ``AttentionSpec`` and ``CrossAttentionSpec`` only, the ``dtype`` of the KV cache
+   they read, because the kernel is planned against those pages;
+3. otherwise, the dtype that every local node of the resource computes in: its autocast
+   dtype if it runs under autocast, else its ``param_dtype``.
+
+If none of these gives a dtype, loading fails. This happens when one of the resource's
+nodes keeps its build dtypes without autocast (``param_dtype=None``, ``autocast=False``),
+or when the nodes compute in different dtypes. The engine never silently allocates fp32.
+Declare the dtype on the spec in those cases. A node that keeps its build dtypes but runs
+under autocast, as GLM-5.2 does (``NodePrecision(None, autocast=torch.bfloat16)``), gives
+its resources the autocast dtype.
+
+A resource can also store in a different dtype from the one its nodes compute in. A node
+in fp32 whose KV declares ``KVEntry(..., dtype=torch.bfloat16)`` gets bf16 pages, and its
+attention is planned in bf16. ``dtype`` is a plain storage dtype (float16, bfloat16,
+float32, or float64 for a CPU reference run): an fp8 or fp4 cache needs scales and a kernel that reads them, so a quantized
+dtype is a load error here, as is an integer or bool one. The FlashInfer, FlashInfer MLA
+and dense attention backends have kernels for float16 and bfloat16 only, so an attention
+on one of them that resolves to float32 is a load error. Of the CUDA backends, only flex,
+which reads ring caches, takes float32.
+
+RoPE has no storage dtype on CUDA. Its ``rope_dtype`` and ``rope_table_dtype`` set the
+rotation's math and table; on XPU, the cos/sin cache is stored in ``rope_dtype``, else in
+the nodes' dtype.
 
 Orpheus's declarations build four specs for its one autoregressive node, a ``KVSpec``, an
 ``AttentionSpec``, a ``PositionSpec`` and a ``SamplerSpec``. Its ``snac_decoder`` node appears
@@ -1263,8 +1425,10 @@ The rows below name specs where a declaration doesn't reach them yet.
        ``Bidirectional()`` read whose ``queries`` names the first; see `Cross-attention
        (encoder-decoder models)`_.
    * - An LLM with DeepSeek sparse attention (GLM-5.2)
-     - The specs above over an MLA cache (``KVLayout.MLA``, ``AttnBackend.FLASHINFER_MLA``),
-       plus a ``DSASpec`` over the same cache.
+     - An ``Array`` with a ``LatentEntry``, ``Positions`` and a ``LatentAttend`` read. Under
+       DSA its mask is ``Selected(of=...)``, naming a key ``Array`` of ``k`` with a ``TopK``
+       read. With MTP, ``verify_span`` is ``k + 1`` and a ``Value`` carries the next verify step's
+       input token and the draft's seed, so the decode loop carries only the count.
    * - A node that carries per-request state between steps of a loop (an RNN-T
        decoder, recurrent attention)
      - A ``Value`` with tensor fields, read and written whole, and for a linear-attention
@@ -1384,7 +1548,11 @@ An eager layout of unequal
 segments runs FlashInfer. It is self-attention only. A config that names ``backend: cudnn``
 fails at build where cuDNN can't run it: on a cross-attention or block-causal resource, under
 GQA, in a dtype other than bf16 / fp16, or at a head dim FlashInfer pads. Where no table has the
-geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
+geometry, ``AUTO`` is FlashInfer with its own ``auto`` choice. On ROCm ``AUTO`` is ``AITER``
+instead (AITER's varlen flash attention, or FlashInfer if AITER is missing, and always FlashInfer
+for block-causal attention), and reads no table. Key-prefix attention, and a node whose steps
+split over SP ranks, which the AITER managers don't take, get ``DENSE`` there: the same AITER
+kernel through the dense managers. ``RaggedAttnBackend.DENSE`` plans the same layouts into static
 ``cu_seqlens`` buffers and runs FA3 ``flash_attn_varlen`` (AITER on ROCm) instead, with
 no page scatter. If that kernel is not importable, or the spec is a
 ``RaggedBlockCausalAttentionSpec`` (whose overlapping prefixes varlen cannot express),
@@ -1529,7 +1697,10 @@ writes none), unmasked, and its writes land after. Pass
 from shared prefixes that the slots should not copy; each row reads the one its
 ``StreamPosition.source`` names, so rows of different prefixes share a batch and a graph. ``rel_bias`` adds a term that depends only on
 the query-key distance, for Transformer-XL-style relative positions. A streaming vocoder
-like MiniCPM-o's token2wav fits three of them: its two conformer caches and its DiT's.
+like MiniCPM-o's token2wav fits three of them: its two conformer caches and its DiT's. It
+declares each as an ``Array`` with ``max_len=None`` and a kept-window read
+(``token2wav_state`` in ``mstar/model/components/token2wav/state.py``): its voices' prompts
+are the arrays' starts, and the DiT's two guidance rows are heads of one entry.
 
 Two flags cover retention rules that are not quite a token FIFO.
 ``SinkWindow(window_includes_step=True)`` counts the step's own tokens toward the window.
@@ -1546,6 +1717,9 @@ within itself and matches the offline mask. ``rel_bias`` is then indexed by that
 ``[rows, H, T, left + 1]``, and passed unscaled (the kernel scales the sum by
 ``head_dim ** -0.5``). A per-query window takes no sink, and its right context is 0.
 ``retention`` may be a single ``SinkWindow`` when it does not depend on the source length.
+``BoundedKVConfig(ieee=True)`` attends a float32 cache in IEEE fp32 rather than TF32; on the
+state contract it is the read's kernel setting ``ieee``, on for a float32 cache, whether the entry
+names float32 or takes its nodes' dtype (``ieee=None``, settled with the dtype).
 ``BoundedKVConfig(dtype=None)`` stores the cache in the engine's KV dtype, for layers that
 compute in it. The streaming FastConformer (Nemotron VoiceChat's ``ENCODER_KV``, an ``Array``
 with ``max_len=None`` and a ``Window`` read, which the state contract holds in such a cache) is
@@ -1555,8 +1729,10 @@ Rolling (compacted) caches
 ^^^^^^^^^^^^^^^^^^^^^^^^^^
 
 A causal video DiT that denoises chunk after chunk against a sink and a sliding window of
-earlier chunks (Self-Forcing's rolling cache; LingBot-World's ``DIT_KV``) declares a
-``RollingKVSpec``. Its chunks are thousands of queries over tens of thousands of keys, so
+earlier chunks (Self-Forcing's rolling cache) can declare a ``RollingKVSpec``. A model on
+the contract declares a kept-window read instead (``Bidirectional(kept_window=True)``): an
+array of one label and no positions whose one read it is lands in this store, sized by each
+request's layout. Its chunks are thousands of queries over tens of thousands of keys, so
 the attention kernel dominates the step, and bounded KV's Triton kernel (built for short
 streaming steps) is several times slower there than the ragged FlashInfer one. The rolling
 store therefore runs no attention: it keeps the stream's first ``sink`` tokens and its last
@@ -1572,6 +1748,8 @@ the shift, once per step even when planned twice; the model then calls ``write(l
 The K/V live in one pool reserved at startup, ``pool_tokens`` a layer. The model declares
 each request's size by returning ``RollingKVReqConfig(tokens=sink + window)`` from
 ``get_request_resource_configs``; a request it declares nothing for fails at its first step.
+On the contract the store's spec builds it from the request's layout, and the storage
+declares each step's positions.
 A request waits in the engine's admission queue, in arrival order, until the pool has its
 room, which is then set aside for it, and one larger than the whole pool is a 400 at the
 conductor. Its first step takes a contiguous region of exactly that size (first fit), given
@@ -1579,11 +1757,11 @@ back when the request ends, so requests of different sizes share the pool instea
 holding the largest. When no free gap holds a new request but the free tokens do, the
 resident regions slide left to join the gaps, a copy of what they hold, between steps; one
 that slides across a short gap is copied through a staging block of 512 tokens a layer,
-reserved with the pool (90 MiB at LingBot-World's geometry), rather than in many small
+reserved with the pool (90 MiB at 30 layers of 12 heads of 128), rather than in many small
 copies. How many requests run at once is the deployment's ``max_concurrent_requests``, not
 the store's: the pool counts tokens, so it admits many small requests, and any state a
-model keeps per request outside the store is bounded only by that limit (LingBot-World
-requires it to be 1 for this reason). A step that declares this store runs eager (no
+model keeps per request outside the store is bounded only by that limit. A step that
+declares this store runs eager (no
 capture yet), and it does not shard across ranks yet.
 
 Per-request LoRA adapters
@@ -1781,9 +1959,8 @@ placed exactly as weights are.
   LoRA capture when the twin was not captured. The choice reads only which adapter each
   request named, the same on every rank, and the pool checks it again at plan;
   ``cg_key_info`` and ``declare_step`` still state only the node's own key.
-- **dtype.** The slot weights take the nodes' compute dtype (the serving config's
-  ``autocast_dtype``, e.g. ``float16``). A node that runs outside autocast sets
-  ``LoraSpec.dtype`` to its weights' dtype.
+- **dtype.** The slot weights take the dtype their nodes compute in. A node that keeps
+  its build dtypes without autocast sets ``LoraSpec.dtype`` to its weights' dtype.
 
 A request takes its adapter's slot on its first admit and holds it until it is removed.
 Slot 0 is a zero adapter (rank 0) that base-model rows and capture padding rows address,
@@ -2030,11 +2207,11 @@ methods are:
    ``fullgraph`` still compiles in model code. Qwen3.5's vision encoder and
    Omnilingual ASR are examples.
 
-   Some submodules must run in their own parameter dtype. One example is an fp32 vocoder
-   that is numerically sensitive. Such a submodule sets ``disable_autocast = True``. The
-   engine then does not cast its parameters to the autocast dtype, does not wrap its
-   forward in autocast, and explicitly disables any enclosing autocast. These two class
-   attributes replace the removed ``get_stateless_flavor`` method.
+   A submodule's dtypes are not its own attribute: the model declares them for its node
+   with ``get_node_precision`` (see `Step 2 — Implement the ``Model`` class`_). A numerically
+   sensitive fp32 vocoder, for example, is a node with ``NodePrecision(torch.float32)``.
+   With autocast off, the engine also shuts out any enclosing autocast, so the forward
+   runs in exactly the dtypes it was given.
 
    The engine runs float32 matmuls as TF32 in every process
    (``torch.set_float32_matmul_precision("high")``). A node that needs full fp32, for
@@ -2274,12 +2451,18 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   branches through one attention call. Every ``ResourceStep`` gets the mapping, so the KV
   plan and a sequence shard read the same grouping; positions take their packing from the
   KV plan, and ``PositionStep`` keys its ``pos_ids`` by the combined label.
-- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=)``.
+- ``ArrayStep(segments=, keep=, forks=, placeholders=, eager_add=, fixed_layout=, advance=, position_ids=, verify=)``.
   A step lists every array it touches, and a call on one it doesn't list raises. ``segments``
   gives one array its own spans, ``None`` being the step's. ``keep=False`` makes every add
   this step scratch. ``advance`` moves each row's position counter by something other than
   its span, for a prompt whose grid covers fewer positions than tokens, and ``position_ids``
   passes explicit ids.
+  ``verify=True`` makes each row's adds a verify block of 1 to ``verify_span`` entries, on one
+  label, kept, with no forks or placeholders. The forward calls ``settle(h, kept)`` once, and
+  row r keeps the first ``kept[r]`` entries of its block, the rest being as if never added. A
+  verify step that ends without a ``settle`` raises. The pool and the position counter apply
+  the counts at their next admit, or sooner where an offload, a drop or ``position()`` needs
+  them.
 - ``SampleStep(apply_penalty=, apply_filters=, prompt_tokens=, kept_rows=)``.
   ``prompt_tokens`` initializes the repetition-penalty mask with the prompt tokens. Only the
   prefill step passes them, because the sampler tracks every token it samples afterwards.
@@ -2324,8 +2507,8 @@ example above already does this.
 It is ``None`` for an eager step. If a submodule's declaration differs between the
 captured case and the eager case, it must check the lease, not its own capture key. The
 capture key only says that the batch could be captured. The lease says that the batch was
-captured. For example, Cosmos3 packs both guidance branches into a single plan for the
-captured shape, and uses the dense backend otherwise.
+captured. For example, Cosmos3's captured denoise step declares both guidance branches,
+inside a request's guidance interval or not, and its eager step only the branches it runs.
 
 ``piecewise_leases`` names the inner regions of this node that hold their own slot for
 this step. Such a region declares, plans and commits its own work. Any resource that the
@@ -2347,13 +2530,17 @@ form in parentheses:
   append-only array and copies a Value's entry.
 - ``placeholders`` (``sink``): ``(row, label)`` pairs that hold a place but read and keep
   nothing.
-- ``eager_add=True`` (``eager_write``): the step's adds run outside any captured graph, for
-  example in ``preprocess`` before the replay. Their addressing stays an ordinary plan rather
-  than the slot's static buffers, which are sized for the bucket's in-graph tokens. Whisper's
-  prefill uses it to write its 1500-token encoder context while replaying a graph sized by
-  its few prompt tokens. The reads of such a step attend the pages alone, so one that needs the
-  step's own k and v (an attention through an exchange, a context-parallel pool on a multi-token
-  step, the dense backend) is refused at the first add.
+- ``eager_add=True`` (``eager_write``): the step's calls on the array run outside any
+  captured graph. A paged array's adds run before the replay, for example in ``preprocess``.
+  Their addressing stays an ordinary plan rather than the slot's static buffers, which are
+  sized for the bucket's in-graph tokens. Whisper's prefill uses it to write its 1500-token
+  encoder context while replaying a graph sized by its few prompt tokens. The reads of such a
+  step attend the pages alone, so one that needs the step's own k and v (an attention through
+  an exchange, a context-parallel pool on a multi-token step, the dense backend) is refused at
+  the first add. A Value's read and write run after the forward, in the node's
+  ``after_forward``, before the step commits. A capture then needs no write, and every other
+  step, replays included, checks that the step wrote the fields no update op writes. A Value
+  whose update ops write every field is refused.
 - ``fixed_layout=True`` (``fixed_layout``): every replay of the step's capture bucket lays its
   rows out as the capture did, so a ragged self-attention may capture a kernel that bakes the
   layout in (cuDNN). A resource's step takes it only if every read on the resource declares it.
@@ -2422,8 +2609,8 @@ and each row's label comes from the step's segments, so there are no cursors:
 - ``write`` sets the step's rows' entries in place where the forward runs it, not at the step's commit.
 
 These raise, naming the array and the cause: a call on an array the step doesn't list or on
-a layer it doesn't declare, an add after a kept add, a kept add after a read in the same
-layer, and ``write`` on an append-only array. The checks run in eager steps and at capture, so
+a layer it doesn't declare, an add after a kept add, and ``write`` on an append-only array.
+The checks run in eager steps and at capture, so
 graph replays skip them. On an array with ``max_len=0`` a compiled block skips them too, since a
 check there would guard on the layer.
 
@@ -2438,6 +2625,9 @@ The rest are free functions in ``mstar.engine.state``:
    p    = position(self.kv, fwd_info.rid_handle, label)                    # a request's next position, on the host
    ids  = positions(self.kv)                  # this step's ids, on the device
    q, k = rope(self.kv, q, k)                 # rotate at this step's ids with the declared Rope
+   q, _ = rope(self.kv, q, None, at=ids)      # rotate q alone, at ids the model passes
+   needed = selects(self.index)               # whether some row reaches more than TopK picks
+   settle(self.kv, kept)                      # end a verify step: row r keeps kept[r] adds
    tokens = sample(self.sampler, logits)      # one token per row, each a fresh draw
    last = at_last_token(self.kv, hidden)      # each row's last token in this step
    ids  = last_sampled(self.sampler)          # each row's last sampled token, for a DeviceLoopback
@@ -2486,6 +2676,13 @@ attend its own ``k`` and ``v`` (a context-parallel pool's multi-token step) runs
 its reference on each listed format, what it returns included, and ``MSTAR_KV_DEBUG_ASSERTS=1``
 checks that an eager call writes nothing outside the step's slots.
 
+A latent array's state op takes ``PagedLatent`` and writes at a ``PagedLatentTarget``: the layer's
+pages of ``rank + rope_dim`` and, with ``rope_table=True``, the cos and sin rows of the step's
+positions. The handle takes that format only where the array's ``Rope`` declares a ``table_dtype``
+and interleaves, and the reference runs otherwise. GLM-5.2's ``mla_prep_attend``
+(``mstar/model/components/mla.py``) normalizes, rotates and writes its latents in one launch this
+way.
+
 Between steps, a model may keep a memo of a pure function of request inputs, whose loss costs time
 and changes no output, and scratch buffers that it makes at load and that no step reads before
 writing. Anything else it keeps between steps is declared state or an edge. This rests on the
@@ -2497,9 +2694,6 @@ A model on the contract reads no ``node_resources``, ``engine_inputs.resources``
 ``request_state`` or ``per_request_states``, imports the engine only through
 ``mstar.engine.state`` and defines no ``bind_resources``; ``test/modular/test_state_lint.py``
 holds each ported package to that.
-Qwen3-TTS's ``batch_postprocess`` keeps the opt-in watermark's per-stream state in
-``request_state`` under one named lint exception, until it moves to a watermark node's plain
-Value (issue #1447).
 
 ``ModelInputsFromEngine`` carries six other useful fields:
 
@@ -2517,9 +2711,10 @@ Value (issue #1447).
 - ``per_request_states`` is a ``Mapping`` that is resolved on first read.
 - ``piecewise_runners`` holds the piecewise CUDA-graph runners, keyed by region name.
 
-The shared layers take their layer id in the constructor. ``ParallelGatedDeltaNet`` takes a
-handle, and ``Attention``, ``ParallelAttention`` and ``VisionAttention`` pick their path at
-bind from what they receive: a handle under their key, or the resources.
+The shared layers take their layer id in the constructor. ``ParallelGatedDeltaNet`` and
+``ParallelKimiDeltaAttention`` take a handle, and ``Attention``, ``ParallelAttention`` and
+``VisionAttention`` pick their path at bind from what they receive: a handle under their key,
+or the resources.
 
 A model that hasn't moved reads ``engine_inputs.resources`` in the forward, keyed by
 ``resource_key``. In a layer, resources are resolved once at load time. The engine calls
@@ -2620,11 +2815,11 @@ Loading weights
 can the same code load both a single-GPU checkpoint and a tensor-parallel shard. See
 :ref:`Step 6 <tensor-parallelism>`. There are three layers:
 
-1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, materialize it
-   with ``to_empty(device=...)``, then call ``load_weights(module, source, device=...)``
-   from ``mstar.model.loader``. This function selects the correct safetensors iterator,
-   for a single file or for a sharded Hugging Face directory, and then calls
-   ``module.load_weights(weights)``.
+1. In ``get_submodule``, build the ``nn.Module`` on the ``meta`` device, allocate it
+   with ``materialize(module, precision, device)``, then call
+   ``load_weights(module, source, device=...)`` from ``mstar.model.loader``. This
+   function selects the correct safetensors iterator, for a single file or for a
+   sharded Hugging Face directory, and then calls ``module.load_weights(weights)``.
 2. Your module implements ``load_weights(self, weights)`` and delegates to
    ``load_hf_weights(self, weights, stacked_params=..., name_remapper=...)``. That
    function streams the ``(name, tensor)`` pairs and dispatches each pair to the
@@ -2638,11 +2833,11 @@ can the same code load both a single-GPU checkpoint and a tensor-parallel shard.
 .. code-block:: python
 
    # in the Model: build on meta, materialize, hand off to the driver
-   def _create_llm_submodule(self, device, tp_group=None):
+   def _create_llm_submodule(self, device, precision, tp_group=None):
        from mstar.model.loader import load_weights
        with torch.device("meta"):
            language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
-       language_model.to_empty(device=device)
+       language_model = materialize(language_model, precision, device, at="model")
        load_weights(language_model, local_dir, device=device)  # → module.load_weights(...)
        ...
 
@@ -2927,11 +3122,11 @@ Both types share the base ``PiecewiseCudaGraphConfig`` fields:
   replay, it copies your real tensors into them by name. ``shape`` provides ``bs``,
   ``seq_lens`` and ``total_tokens`` for the bucket being built. Allocate each buffer in the
   dtype of the tensor you pass for it, which for a hidden state is usually
-  ``autocast_dtype``. The copy before replay casts a value into a wider dtype of its kind
-  (int32 token ids into an int64 buffer, a bf16 table into an fp32 one). A value the
-  buffer may round (a narrower dtype, such as an fp32 hidden state into a bf16 buffer, or
-  an integer into a floating-point or complex buffer) is refused with a ``ValueError``
-  naming the buffer.
+  ``autocast_dtype`` (the node's param dtype, float32 for a node that keeps its build
+  dtype). The copy before replay casts a value into a wider dtype of its kind (int32 token
+  ids into an int64 buffer, a bf16 table into an fp32 one). A value the buffer may round (a
+  narrower dtype, such as an fp32 hidden state into a bf16 buffer, or an integer into a
+  floating-point or complex buffer) is refused with a ``ValueError`` naming the buffer.
 - ``forward_kwargs`` holds static keyword arguments that are passed to ``capture_fn`` on
   every call, for example a layer count or an ``is_causal`` flag.
 - ``required`` refuses to start the worker when any of the region's shapes is left out of
@@ -3165,9 +3360,9 @@ that a misspelled setting is never silently ignored:
      - Accepts
    * - ``KVSpec`` with ``PagedKVConfig``
      - ``max_num_pages``, ``page_size``, ``max_seq_len``, ``cpu_offload_pages``,
-       ``prefix_cache``, ``prefix_cache_salt``, ``context_parallel`` (see below)
+       ``prefix_cache``, ``prefix_cache_salt``, ``context_parallel`` (see below), ``dtype``
    * - ``KVSpec`` with ``RingKVConfig``
-     - ``num_sessions``
+     - ``num_sessions``, ``dtype``
    * - ``BoundedKVSpec``
      - ``max_slots``
    * - ``RollingKVSpec``
@@ -3178,23 +3373,27 @@ that a misspelled setting is never silently ignored:
        draw takes each row's argmax in a step whose rows all sample greedily, in a twin of
        each batched capture)
    * - ``RecurrentStateSpec``
-     - ``max_slots``, ``state_dtype`` (on a ``Value``, only with a ``GatedDeltaNet``),
+     - ``max_slots``, ``max_slots_of`` (a paged KV pool, whose ``max_num_pages`` size this
+       one, or another recurrent pool, whose ``max_slots`` it takes, unless its block sets
+       ``max_slots``), ``state_dtype`` (on a ``Value`` with a ``GatedDeltaNet`` or ``Mamba2``:
+       DeltaNet's ``state`` or Mamba2's ``ssm``),
        ``prefix_slots`` (see **Cross-request prefix reuse**).
        ``max_slots`` counts the sink unless ``disable_sink_slot``; a value that leaves no
        slot for a request is refused at startup.
    * - ``AttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer`` / ``dense`` / ``flex`` / ``xpu_paged``),
-       ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores``
-       (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``)
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``flex`` /
+       ``xpu_paged``), ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``),
+       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``
    * - ``CrossAttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer``), ``flashinfer_backend``
-       (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``)
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``), ``flashinfer_backend``
+       (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``),
+       ``dtype``
    * - ``RaggedAttentionSpec``
-     - ``backend`` (``auto`` / ``flashinfer`` / ``dense`` / ``cudnn``), ``flashinfer_backend``
+     - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``cudnn``), ``flashinfer_backend``
        (unset by default: a self-attention reads the ``ragged_attention`` kernel table; any name,
        ``auto`` / ``fa2`` / ``fa3`` / ``cudnn`` / ``cutlass``, runs that FlashInfer backend and no
        table), ``max_segments_per_request``,
-       ``max_segments_per_step``, ``max_tokens_per_request``. The ceilings size CUDA-graph
+       ``max_segments_per_step``, ``max_tokens_per_request``, ``dtype``. The ceilings size CUDA-graph
        buckets, which is a memory-against-coverage trade the deployment makes, not the model.
        A resource sized per step refuses ``max_segments_per_request``, which it would ignore.
    * - ``SeqShardSpec``
@@ -3212,8 +3411,14 @@ that a misspelled setting is never silently ignored:
        left with none gets no pool, while a YAML list keeping none at all is an error), ``runtime_updates`` (default false: serve
        ``/v1/load_lora_adapter`` and ``/v1/unload_lora_adapter``),
        ``runtime_update_timeout_s`` (default 120: how long the conductor waits for every
-       worker to answer one before giving up on it). The one ``lora:`` block sizes the
-       pool of every node the model's spec reaches
+       worker to answer one before giving up on it), ``dtype`` (the slot weights'; by
+       default the dtype the nodes compute in). The one ``lora:`` block sizes the pool of
+       every node the model's spec reaches
+
+``dtype`` takes a torch dtype name, such as ``bfloat16`` or ``torch.bfloat16``, and sets
+the resource's dtype as if the model had declared it on the spec (see
+:ref:`Step 2a <Step 2a — Declare your resources>`). A name that is not a torch dtype, or a
+dtype that is not a float of 16 bits or more, is a load error.
 
 Tune the cache shape on the KV resource, not on the attention resource that reads it. For
 example, ``configs/qwen3tts.yaml`` selects FA2 under ``talker_attn``,
@@ -3281,12 +3486,12 @@ Splitting is declared in four places:
   copied and only a bigger, eager step splits (``min_tokens`` only raises it). Declare
   the spec over every node of the attention resources that depend on it: a resource spanning
   nodes the shard doesn't cover is refused, as is a KV pool whose attentions depend on two specs.
-  ``exchanges=False`` declares that no op on the node mixes the label's units, so nothing
-  exchanges them: the node needs no attention, and a rank may get none of them (fewer units
-  than ranks still splits). MiniMax-H3's video decoder splits each
-  request's clips this way, reading ``shard.split_range(label)`` for its range and gathering the
-  decoded clips with ``shard.gather`` (``mstar/model/minimax_h3/submodules.py``); such a shard
-  is refused beside an attention that takes split steps.
+  ``exchanges=False`` (an independent ``SeqShard``) declares that no op on the node mixes the
+  label's units, so nothing exchanges them: the node needs no attention, and a rank may get none
+  of them (fewer units than ranks still splits). MiniMax-H3's video decoder splits each
+  request's clips this way, reading ``split_range`` on its shard's handle for its range and
+  gathering the decoded clips with ``gather`` (``mstar/model/minimax_h3/submodules.py``); such a
+  shard is refused beside an attention that takes split steps.
 - The model declares **no step** for the shard: its step is the node's segments and
   ``combined_labels`` (``SubmoduleStep``, as ``Resource.steps_from_segments`` says), added at any
   SP size (at one rank its plan is a constant), so a combined plan label gets a range too. A step
@@ -3522,8 +3727,8 @@ refused at load: a replay's padding rows would sit between its real ones.
 A step of one token a row attends the pages after its KV write (in TP mode on tensor cores
 whatever ``decode_tensor_cores`` says). Any other step attends its stored context on the pages
 and its own tokens from the ``k`` and ``v`` the layer passes ``run``, so a layer that calls
-``attn.run`` itself passes them (``AttentionCallable`` and ``MLAAttention`` without
-``mla_absorb`` do). A fused K/V write that leaves ``k`` unrotated asks ``reads_step_kv()`` first
+``attn.run`` itself passes them (``AttentionCallable`` does).
+A fused K/V write that leaves ``k`` unrotated asks ``reads_step_kv()`` first
 and rotates it when the step attends it (``AttentionCallable.norm_rope_attend``); a state op's fused
 kernel doesn't run on such a step, so its reference's ``add`` hands the handle ``k`` and ``v``.
 In SP mode, rank ``r`` attends only the step's
@@ -3579,6 +3784,27 @@ worker's own ``PrefixIndex`` and ``PageArena`` per replica, with no storage, tak
 request's lease, pages and index entries at dispatch, an item's end inside a page among
 them, and exists only where a walk keying the cache runs and ``opening_prefix_caches``
 says the workers open it.
+
+Tuning a node's precision
+~~~~~~~~~~~~~~~~~~~~~~~~~
+
+A ``nodes:`` block, keyed by node name, overrides the model's ``get_node_precision`` for
+one deployment:
+
+.. code-block:: yaml
+
+   nodes:
+     LLM:
+       precision:
+         param_dtype: float32          # or bfloat16 / float16
+         fp32_modules: ["*.norm"]       # added to the model's islands
+         autocast: false
+
+A deployment may tighten a policy but not loosen it: it may turn autocast off but never
+on, add fp32 modules but not drop the model's, and change ``param_dtype`` only on a node
+that has one (``None`` pins the dtype the node is built in). A node the deployment does
+not place, or an unknown key, is a load error. The model-wide ``autocast_dtype:`` key is
+no longer read; it raises an error naming this block.
 
 Preprocessing threads
 ~~~~~~~~~~~~~~~~~~~~~
@@ -3836,13 +4062,13 @@ Llama 3.2 3B LLM emits audio tokens, and a SNAC decoder converts them into 24 kH
 
 The two nodes have different needs. The LLM declares a paged array and a sampler, shown under
 `Resource specs`_. No declaration names ``snac_decoder``, so that node receives no state. The
-SNAC decoder instead declares how it must be run, using two class attributes on the submodule:
+SNAC decoder runs in fp32 (its policy, shown under ``get_node_precision`` above) and without
+compilation, a class attribute on the submodule:
 
 .. code-block:: python
 
    class SNACDecoderSubmodule(NodeSubmodule):
-       disable_torch_compile = True   # runs in fp32, without compilation
-       disable_autocast = True
+       disable_torch_compile = True
 
 There are three graph walks: ``prefill`` and a ``decode`` ``Loop`` on the LLM, plus a
 ``snac_chunk`` node that emits audio to the client:
@@ -4369,8 +4595,9 @@ A tower builds on the pieces in ``mstar/model/components/qwen3_vit.py``:
 ``bilinear_table_taps`` (the learned position table resampled onto a patch grid),
 ``VisionRotaryEmbedding`` (axial 2D rope; ``keep_fp32`` keeps its frequencies fp32
 through the node's dtype cast) and ``VisionBlock``, whose attention runs over the packed
-patches through the ragged resource under the block's ``label`` (Qwen3.5's frames;
-Muse Glimmer's windows and frames), q, k and v as one projection a split checkpoint
+patches, adding to the block's ``array`` at its ``layer`` and reading it there (Qwen3.5's
+frames; Muse Glimmer's windows and frames, two arrays on one ragged resource), q, k and v
+as one projection a split checkpoint
 loads by stacked-param rules. An encoder of another medium need only send its ``MediaEncoder.output``,
 a row per pad in prompt order: Higgs-Audio's audio tower and Qwen3-ASR's packed AuT
 encoder are plain ``NodeSubmodule`` s on the audio walk. That walk is ``prefill_audio``

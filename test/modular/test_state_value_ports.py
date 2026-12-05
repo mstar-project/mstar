@@ -17,9 +17,8 @@ import pytest
 import torch
 import yaml
 from test_startup_graph_validation import _FACTORIES, _bare
-from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _bind, _published
+from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _bind, _compute_dtype, _published
 
-from mstar.engine.node_dtype import resolve_model_dtype
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
@@ -36,7 +35,7 @@ from mstar.engine.resources.step import Segment, SubmoduleStep
 from mstar.engine.state import Span
 from mstar.engine.state.adapters import StateSetup, kv_layouts, node_resources, sampling_configs, state_steps
 from mstar.engine.state.analysis import declaration_digests, state_declaration_problems
-from mstar.model.base import LabelLayout, enabled_resources, parse_autocast_dtype, serving_resources
+from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.canary_qwen.canary_qwen_model import CanaryQwenModel
 from mstar.model.canary_qwen.submodules import CanaryQwenLLMSubmodule
 from mstar.model.components.aut_submodule import AUT_ENCODE
@@ -339,7 +338,7 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
         "FishS2ProModel": _fish_reference, "Qwen3TTSModel": _tts_reference,
     }[model_class](model)
     apply_yaml_overrides(expected, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, expected)
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 
@@ -558,7 +557,7 @@ def test_qwen3_tts_depth_regions_step_declares_the_sampler_through_state():
 
 
 def test_qwen3_tts_codec_step_equals_the_hand_written_one():
-    node = _bind(_node(TTSCodecSubmodule), _tts(), "Codec")
+    node = _bind(_node(TTSCodecSubmodule, watermarker=None), _tts(), "Codec")
     inputs = [ARNodeInputs(kwargs={"bucket": bucket}) for bucket in (3, 8)]
     step = engine_step(node, "codec_chunk", [1, 2], inputs)
     _assert_steps_equal(step, _reference_step({"codec_state": RecurrentStep()}, [1, 2], (1, 1), cg_key_info=8))

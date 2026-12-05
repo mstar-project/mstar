@@ -1,0 +1,95 @@
+---
+title: "Muse Glimmer"
+description: "Choose a one- or two-GPU layout and read the answer to an image question."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/muse-glimmer" />
+
+Muse-Glimmer-30B accepts text and images. It always reasons before it answers, and the reply text holds its reasoning followed by its answer.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "vision_encoder", to: "LLM" }]}
+/>
+
+## Deploy {#serve}
+
+The BF16 weights are about 60 GB. The default layout is sized for one 141 GB GPU. Pick TP2 for two 80 GB GPUs.
+
+<a id="run-muse-glimmer"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="bagel" request="describe-image" checkpoints={[
+  {"key": "muse_glimmer", "label": "Muse-Glimmer-30B", "anchor": "run-muse-glimmer", "weights": "https://huggingface.co/meta-models/Muse-Glimmer-30B",
+   "configs": [
+     {"file": "muse_glimmer.yaml", "gpus": 1, "name": "Default", "use": "One 141 GB GPU."},
+     {"file": "muse_glimmer_tp2.yaml", "gpus": 2, "name": "TP2", "use": "Two 80 GB GPUs. The model has two KV heads, so TP past 2 replicates the KV cache and saves no memory."}]}
+]} />
+
+Both configs keep 2048 KV pages and set `prefix_cache: false`. Each request holds every token of the global layers but only about the last 2048 tokens of the sliding ones.
+
+## Send a request {#request}
+
+### Ask about an image {#describe-image}
+
+Supply a photograph as `scene.png` and read the model’s description.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Describe this image.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this image.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI route.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `reasoning_effort` | the template's | Reasoning strength: `low`, `medium`, `high` or `xhigh`. `reasoning_strength` is the same knob under the template's own name. |
+| `enable_thinking` | | `false` means `low`. The template has no off switch, so the model still reasons. |
+| `current_date` | | A date string passed to the chat template. |
+| `top_k`, `min_p`, `repetition_penalty` | the checkpoint's | Sampling defaults come from the checkpoint's `generation_config.json`. The checkpoint sets no `min_p`, so one above 0 is refused. |
+
+`chat_template_kwargs` may carry any of these too, and a flat key wins.
+
+## Limits {#limits}
+
+- Video input is refused.
+- No prefix cache: a KV pool that keeps a sliding window does not prefix cache yet.
+- Images resize with torchvision's antialiased Lanczos, which needs torchvision 0.27 or newer. An older torchvision falls back to PIL's Lanczos with a warning, and its pixels differ slightly.
