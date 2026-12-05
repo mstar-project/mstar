@@ -72,7 +72,6 @@ from mstar.engine.accelerator_graph_config import (
     PackedAcceleratorGraphConfig,
     decode_rows_then_prompt,
 )
-from mstar.engine.resources.attn.config import AttentionStep
 from mstar.engine.resources.draft.drafter import Drafter, PrefillInputs
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.sampler.config import SamplerStep
@@ -279,17 +278,11 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         self, segments: list[Segment], prefill_tokens: Mapping[int, torch.Tensor], advance: tuple[int, ...] | None,
     ) -> SubmoduleStep:
         """`layer_steps` over ``segments``, with the sampler's step and the position resource's step around it."""
-        # a verifying node applies no repetition penalty, so tracks no prompt; the
-        # engine adds the drafter's share of the step (`drafter_step`)
-        sampler = SamplerStep(apply_penalty=False) if self._drafting else SamplerStep(
-            apply_penalty=True,
-            prefill_tracked_tokens=prefill_tokens,
-        )
         return SubmoduleStep(
             segments=segments,
             steps={
                 **self.layer_steps(),
-                SAMPLER: sampler,
+                SAMPLER: SamplerStep(apply_penalty=True, prefill_tracked_tokens=prefill_tokens),
                 self.POS_KEY: PositionStep(advance=advance),
             },
         )
@@ -670,31 +663,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
             advance,
         )
 
-    def verify_layer_steps(self) -> dict[str, ResourceStep]:
-        """A verify step's work on the layers' resources: `layer_steps`, each
-        attention on its verify kernel."""
-        return {
-            key: replace(step, verify=True) if isinstance(step, AttentionStep) else step
-            for key, step in self.layer_steps().items()
-        }
-
     def _declare_verify(self, request_ids: list[str], inputs: list[ARNodeInputs]) -> SubmoduleStep:
-        """A verify step: every row runs its block, ``k + 1`` tokens; the
-        sampler verifies one row a request, and the engine adds the drafter's
-        share (`drafter_step`)."""
-        return SubmoduleStep(
-            segments=[
-                Segment(request_id=rid, label="main", span=inp.input_seq_len)
-                for rid, inp in zip(request_ids, inputs, strict=True)
-            ],
-            steps={
-                **self.verify_layer_steps(),
-                SAMPLER: SamplerStep(
-                    segments=[Segment(request_id=rid, label="main", span=1) for rid in request_ids],
-                    apply_penalty=False,
-                ),
-                self.POS_KEY: PositionStep(),
-            },
+        raise NotImplementedError(
+            f"{type(self).__name__} drafts on resources: a drafting node is a DeclaredTokenDecoder"
         )
 
     # ------------------------------------------------------------------
@@ -808,13 +779,10 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
         state = {self.KV_CACHE: ArrayStep(advance=advance), self.SAMPLER: sampled}
         return SubmoduleStep(segments=segments, state=state)
 
-    def verify_layer_steps(self) -> dict[str, ResourceStep]:
-        # the engine runs the attentions of a step with verify rows on their verify kernels (`drafter_step`)
-        return {}
-
     def _declare_verify(self, request_ids: list[str], inputs: list[ARNodeInputs]) -> SubmoduleStep:
-        """A verify step: every row runs its block, ``k + 1`` tokens. The engine gives the sampler one row a request
-        and adds the drafter's share (`drafter_step`), and the sampler's verify is the step's draw (`verified`)."""
+        """A verify step: every row runs its block, ``k + 1`` tokens. The engine runs its attentions on their verify
+        kernels, gives the sampler one row a request and adds the drafter's share (`drafter_step`), and the
+        sampler's verify is the step's draw (`verified`)."""
         return SubmoduleStep(
             segments=[
                 Segment(request_id=rid, label="main", span=inp.input_seq_len)
