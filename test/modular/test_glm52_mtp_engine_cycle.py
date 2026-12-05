@@ -758,13 +758,21 @@ def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
 
 def test_a_chunked_mtp_prefill_seeds_as_a_whole_one():
     """A chunk short of its prompt's end pairs its last MTP row with the next chunk's first token, which its split
-    carries: prefilled in chunks, the prompt seeds the first verify step as prefilled whole, so both emit one stream."""
+    carries: prefilled in chunks, the prompt seeds the first verify step as prefilled whole, so both emit one stream.
+    The seed is compared too: verify emits greedy's tokens whatever the drafts, so a mispaired row shows only there."""
     k = 2
     cfg = _dsa_cfg(k)
     model = _model(cfg, seed=3)
 
     def stream(chunks):
         sub = Glm52LLMSubmodule(model, cfg)
+        seeds, write_seed = [], sub._write_seed
+
+        def record(h_head, token):
+            seeds.append(h_head.clone())
+            write_seed(h_head, token)
+
+        sub._write_seed = record
         driver = _Driver(sub, cfg, ["r0"])
         info = _fwd_info("r0", 20, True, prompt_len=_DSA_PROMPT.numel())
         whole = sub.prepare_inputs("prefill", info, {"text_inputs": [_DSA_PROMPT]})
@@ -776,11 +784,14 @@ def test_a_chunked_mtp_prefill_seeds_as_a_whole_one():
             sub.prepare_inputs = lambda walk, fwd, signals, cut=cut, **kwargs: cut
             out = driver.step("prefill", {"r0": (info, {})}, postprocess=end == _DSA_PROMPT.numel())["r0"]
         sub.prepare_inputs = prepare
+        seed = seeds[-1]  # the chunk that ends the prompt writes it last
         got = out["new_token"][0].tolist()
         for _ in range(4):
             out = driver.step("decode", {"r0": (info, _next(out))})["r0"]
             got += out["new_token"][0].tolist()
-        return got
+        return got, seed
 
-    whole = stream([(0, _DSA_PROMPT.numel())])
-    assert stream([(0, 3), (3, 5), (5, _DSA_PROMPT.numel())]) == whole
+    whole, whole_seed = stream([(0, _DSA_PROMPT.numel())])
+    chunked, chunked_seed = stream([(0, 3), (3, 5), (5, _DSA_PROMPT.numel())])
+    assert chunked == whole
+    torch.testing.assert_close(chunked_seed, whole_seed, atol=1e-5, rtol=0)
