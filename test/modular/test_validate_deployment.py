@@ -519,14 +519,24 @@ def test_a_node_storing_kv_by_position_keeps_its_window_layers_whole(resources, 
 
 
 @pytest.mark.parametrize("attention, pattern", [
-    (_attention, r"exchanges=False, which can hand a rank no tokens, beside an attention that exchanges"),
-    (_cross, r"ragged cross-attention 'xattn' .* declares exchanges=False, which can leave a rank no tokens"),
+    (_attention, r"is independent \(exchanges=False\), which can hand a rank no tokens, beside an attention that"),
+    (_cross, r"ragged cross-attention 'xattn' .* is independent \(exchanges=False\), which can leave a rank no tokens"),
 ], ids=["attention", "cross_attention"])
 def test_a_split_without_exchanges_beside_an_attention_is_refused(attention, pattern):
     """A split nothing exchanges can give a rank no tokens, which no attention over them can take."""
     shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
     refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).get_node_resources(), "llm", 1, 4)
     assert any(re.search(pattern, refusal) for refusal in refusals), refusals
+
+
+@pytest.mark.parametrize("exchange", ["ulysses", "all_gather", "ring"])
+def test_a_deployment_sets_an_independent_shards_exchange_to_auto_or_none(exchange, tmp_path):
+    """MiniMax-H3's ``vae_shard``: the model's `SeqShard` can't name an attention's exchange, nor can ``resources:``."""
+    shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": [0, 1], "sp_size": 2}],
+               resources={"shard": {"exchange": exchange}})
+    _refused(_Model(specs=[shard]), cfg, r"resources.shard: an independent shard \(exchanges=False\) exchanges "
+                                         rf"nothing, so its exchange is auto or none, not '{exchange}'")
 
 
 def test_expert_parallelism_on_a_node_that_splits_its_steps_is_refused():

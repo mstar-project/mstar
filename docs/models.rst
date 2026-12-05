@@ -223,9 +223,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        A request carries the whole camera trajectory as JSON in ``model_kwargs``, which the API
        server caps at 1 MiB: about 3,900 frames of ``[4, 4]`` float32 poses; send ``[F, 3, 4]``
        rows for up to the 4,077-frame maximum. One rollout at a time: the model refuses any
-       other ``max_concurrent_requests`` until each rollout's text K/V and VAE caches, which
-       are outside the rolling K/V pool (``resources: dit_kv: pool_tokens``), are engine
-       resources. The DiT's attention runs
+       other ``max_concurrent_requests``. The pool holds one rollout's sink, latest window and
+       chunk at 720x1280 (``resources: dit_kv: pool_tokens``, 64,800 tokens a layer), and the
+       engine keeps 9.5 GB free for that rollout's VAE caches (``resources: vae_caches:
+       max_bytes``); a deployment that serves only 464x832 can set 27144 and 3994438656. The VAE
+       decode needs cuDNN 9.16 or later for bf16. The DiT's attention runs
        through the engine's ragged attention resource, its blocks are compiled (Inductor's
        deterministic mode), the condition encode runs channels-last, and the VAE decode is
        channels-last, compiled and bf16 where cuDNN >= 9.16 (frames 51 dB from the fp32 decode).
@@ -964,8 +966,8 @@ false``, which uses the request's ``system_prompt`` instead, as vllm-omni does.
 ``configs/minicpm_o.yaml`` runs three workers on one GPU (LLM and encoders, TTS, vocoder);
 it sets ``mps: true``, so their kernels overlap (see *Several workers on one GPU* in :doc:`serving`). Each spoken
 reply holds a slot of each ``t2w_*`` resource (~0.4 GiB in all) while it speaks, so their
-``max_slots`` cap the replies being voiced at once. ``t2w_state`` has one more than each of the
-three ``t2w_*_kv`` (its sink); startup refuses counts that disagree. The slots don't hold
+``max_slots`` cap the replies being voiced at once. ``t2w_conv``, ``t2w_vocoder`` and ``t2w_tail`` each have
+one more than each of the three ``t2w_*_kv`` (their sink); startup refuses counts that disagree. The slots don't hold
 back the TTS, which keeps a spoken reply's ``tts_kv`` pages (up to 32) until its last code,
 so ``max_concurrent_requests`` caps the requests in flight and startup refuses a ``tts_kv``
 that can't hold that many full replies: overfilled, the TTS would stall. A reply's LLM
@@ -2130,7 +2132,7 @@ own ``window_decoder`` partition; a request opts in per call:
    * - ``session_id``
      - —
      - Names a world-state session: the DiT node keeps the rollout's last window
-       and the decoder its context. The most recent ``session_store_size`` idle
+       and the stream's decode context. The most recent ``session_store_size`` idle
        sessions are kept; a session with a request in flight is never evicted, and
        a second request on it is refused until the first finishes.
    * - ``resume_session``
@@ -2154,6 +2156,16 @@ own ``window_decoder`` partition; a request opts in per call:
      -F 'text=a drone flies over a coastal town at dawn' \
      -F 'output_modalities=video' \
      -F 'model_kwargs={"num_frames":241,"window_mode":"chained","stream_video":true}'
+
+The streaming decoder keeps each stream's VAE decoder cache between windows, 1.33 GiB at
+832x480 in bf16, and the engine admits a stream's decode by those bytes. Its budget holds
+one stream at 1280x720 (3.06 GiB) by default, so two 832x480 streams decode at once and a
+third waits for one to end; ``resources: decode_cache: max_bytes`` raises it. The windowed
+configs (``cosmos3_edge``, its ``sp2`` and ``dp2`` variants, and ``cosmos3_nano_ar``) set it to
+eight 832x480 streams (three at 1280x720). A windowed request past
+``windowed_decode_max_latent_area`` (3600 latent pixels, 1280x720) is a 400.
+``windowed_decode_warm_cache: false`` keeps no cache and decodes every window behind
+re-decoded context.
 
 .. warning::
 

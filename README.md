@@ -66,11 +66,12 @@ mstar serve bagel          # one command — launch a server (default: http://lo
 The PyPI package is `mstar-ai` (`mstar-project` and `mstar-serve` install the same thing); the import package
 and the CLI are `mstar`. Working from a checkout instead: `uv pip install --torch-backend=auto -e .[all]`,
 then build the [Rust extension and HTTP frontend](#rust-extension).
-Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see `docs/installation.rst`).
+Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see [additional packages](https://docs.m-star.org/installation)).
 
 To enable flash-attn support (recommended for BAGEL),
 ```bash
-# torch 2.10 built for CUDA 13.x (cu13); on a cu12 torch, build from source (docs/installation.rst)
+# torch 2.10 built for CUDA 13.x (cu13); on a cu12 torch, build from source:
+# https://docs.m-star.org/installation#manual-installs
 uv pip install \
   "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
 ```
@@ -221,7 +222,7 @@ If you use M\* in your research, please cite:
 }
 ```
 
-From Stanford University & the University of Washington. Correspondence: `atindra@cs.stanford.edu`.
+From Stanford University, the University of Washington and Carnegie Mellon University. Correspondence: `atindra@cs.stanford.edu`.
 
 ## Acknowledgments
 

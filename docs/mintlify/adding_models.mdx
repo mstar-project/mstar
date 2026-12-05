@@ -93,7 +93,9 @@ For attention, decide whether the context [persists across steps](/contributing/
 | Padded keys in a packed segment | A key-prefix read with each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment. | [Pick an attention read](/contributing/state-contract#attention) |
 | Block-causal attention over a KV cache | The position of each block boundary with the KV span. Query rows attend to the current block and earlier committed blocks. | [Pick an attention read](/contributing/state-contract#attention) |
 | A long stream read through a fixed window | A bounded cache, which keeps the trailing context for the next chunk. An unbounded stream with a fixed `Window` read holds a slot for its lifetime. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
-| A fixed sink plus the trailing window in contiguous storage | The rolling layout, which compacts both for the model’s own attention. | [Legacy layout reference](/contributing/legacy-resources) |
+| A fixed sink plus the trailing window in contiguous storage | A `Bidirectional(kept_window=True)` read with the layout's `kept_windows`, as LingBot-World's DiT declares. The engine holds it in the rolling store, which compacts both. | [Pick an attention read](/contributing/state-contract#attention) · [Legacy layout reference](/contributing/legacy-resources) |
+| Frames of a stream read through a window of frames | `FrameWindow` reads, held in a ring of frames per session and read through FlexAttention, as Waypoint's DiT declares. | [Pick an attention read](/contributing/state-contract#attention) |
+| Per-request tensors whose shapes follow the request, such as VAE caches | A sized Value (`largest=`), admitted by each request's bytes. | [Recurrent state](/contributing/state-contract#recurrent-state) |
 | Per-request LoRA adapters | The supported node weight roots, returned from `lora_roots`. The deployment allocates slots and names the adapters under `resources.lora`. | [LoRA weights](/contributing/state-contract#lora-pool) · [Adapter configuration](/models/lora#configure) |
 | Capacity a request holds until it is removed | A lifetime resource that reports demand before the request runs, reserves capacity at admission and releases it on teardown. | [Admission and routing](/contributing/state-contract#admission-hooks) |
 
@@ -282,7 +284,7 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
 
-- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one.
+- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it; the state lint refuses it in a ported file.
 
 - `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
 

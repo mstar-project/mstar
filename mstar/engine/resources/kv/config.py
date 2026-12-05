@@ -5,6 +5,7 @@ without pulling FlashInfer in behind it.
 """
 
 import copy
+import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.sequence_shard import SeqShardSpec
     from mstar.engine.resources.spec import Storage
+
+logger = logging.getLogger(__name__)
 
 
 class KVLayout(Enum):
@@ -437,6 +440,8 @@ class RingKVConfig(KVConfig):
     layers: tuple[RingKVLayerConfig, ...]
     # How many sessions are resident at once. NOT a batch.
     num_sessions: int = 1
+    # the most frames a request commits, which admit holds it to; None for no cap
+    max_frames: int | None = None
 
     @property
     def total_sessions(self) -> int:
@@ -466,6 +471,27 @@ class RingKVConfig(KVConfig):
                 f"num_sessions must be a positive int; got {self.num_sessions!r}. A node serving "
                 "zero sessions refuses every request at admit."
             )
+        if self.max_frames is not None and not (type(self.max_frames) is int and self.max_frames >= 1):
+            raise ValueError(f"max_frames must be None or a positive int; got {self.max_frames!r}")
+
+    def capacity_problem(
+        self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
+        axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request holds a session from its first step until it is torn down. Sessions past the cap are allocated
+        and never filled, which is only a warning."""
+        if requests > self.num_sessions:
+            return (
+                f"{requests} concurrent requests (max_concurrent_requests) need {requests} sessions of "
+                f"resources.{spec.resource_key}, which has {self.num_sessions}; raise num_sessions or lower "
+                "max_concurrent_requests"
+            )
+        if requests < self.num_sessions:
+            logger.warning(
+                "resources.%s holds %d sessions and max_concurrent_requests is %d, so %d of them are allocated and "
+                "never filled", spec.resource_key, self.num_sessions, requests, self.num_sessions - requests,
+            )
+        return None
 
     def apply_yaml_overrides(
         self, num_sessions: int | None = None, dtype: str | torch.dtype | None = None, **kwargs,
@@ -654,7 +680,7 @@ class KVReqConfig(ResourceReqConfig):
             return {}
         caps, room = self.loop_caps or {}, {}
         for layout in (self.kv_layout or {}).values():
-            if layout.retention is not None:
+            if layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len):
                 continue
             for loop, slots in layout.growth:
                 n = (spec.config.max_seq_len - layout.positions(caps) + slots * caps[loop]) // slots
@@ -675,17 +701,26 @@ class KVReqConfig(ResourceReqConfig):
 
     def validate(self, spec: "KVSpec | None" = None) -> None:
         """``ValueError`` (a 400) when a label would hold more positions at the request's caps
-        than its pool's ``max_seq_len``. A label under retention is left out, since Cosmos3,
-        the one model that declares one, computes its positions in each forward.
+        than its pool's ``max_seq_len``. A label whose retention can release entries is left out,
+        since its positions outrun what it keeps.
 
         Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool
         has for requests. The pool admits a preemptible request on its prompt alone, so a request this
-        large would be admitted and then could not finish even alone in an empty pool."""
+        large would be admitted and then could not finish even alone in an empty pool.
+
+        ``RuntimeError`` (the model's fault, a 500) when ``spec`` keeps a window and a label's layout has no
+        retention."""
         if spec is None or not isinstance(spec.config, PagedKVConfig):
             return
         for label, layout in (self.kv_layout or {}).items():
+            if spec.kept_window and layout.retention is None:
+                raise RuntimeError(
+                    f"{spec.resource_key!r}: label {label!r} is read through a kept window and its layout sizes none, "
+                    "so the read would reach every entry; lay the array out through `state_layout`"
+                )
             positions = layout.positions(self.loop_caps or {})
-            if layout.retention is None and positions > spec.config.max_seq_len:
+            releases = layout.retention is not None and layout.retention.can_release(spec.config.max_seq_len)
+            if not releases and positions > spec.config.max_seq_len:
                 raise ValueError(
                     f"this request needs {positions} positions of {label!r}, "
                     f"past the model's context of {spec.config.max_seq_len}"
@@ -754,6 +789,9 @@ def refuse_undeclared_labels(
 ) -> None:
     """The model is at fault and not the client, so this raises RuntimeError, which fails the request with a 500."""
     for key in declared.keys() | kv_layout.keys():
+        if key in configs and not isinstance(configs[key], KVReqConfig):
+            # a pool of no pages, which reads its own row (`RollingKVSpec.request_config`)
+            continue
         laid_out = set(kv_layout.get(key, ()))
         if extra := sorted(laid_out - set(declared.get(key, ()))):
             raise RuntimeError(f"{model} returned a kv_layout for {key!r}/{extra[0]!r}, which it does not declare")
@@ -879,6 +917,8 @@ class KVSpec(NodeResourceSpec):
     # Under CFG parallel, the node whose pool admits each request. The other nodes' pools hold no
     # more pages per request than the leader's, as long as the leader offloads nothing.
     leader: str | None = None
+    # A read attends through a window the pool keeps, which only a retention on each label's layout sizes.
+    kept_window: bool = False
 
     @property
     def resource_class(self) -> "type[Resource]":
@@ -905,6 +945,9 @@ class KVSpec(NodeResourceSpec):
         # stored by position, a split step's packed tokens are gathered or passed round; stored by
         # head, they trade for heads over every TP and SP rank (Ulysses)
         cfg = self.config
+        if isinstance(cfg, RingKVConfig):
+            return [f"KV {self.resource_key!r} is a ring, which takes no split steps, so node {node!r} can't split "
+                    "them: run it on TP ranks alone"]
         if not isinstance(cfg, PagedKVConfig):
             return []
         if cfg.context_parallel:
@@ -959,9 +1002,10 @@ class RetentionPolicy:
     generation): once the committed tokens behind ``protected_prefix`` exceed
     ``context_budget``, the oldest unprotected pages are released.
 
-    A committing step declares it for its stream on ``KVStep.retention`` and
-    ``KVManager.commit`` applies it, so the release happens between steps as
-    far as every planner is concerned: a pre-plan of the next step gates on
+    ``KVManager.commit`` applies it, a request layout's to its
+    stream (``LabelLayout.retention``) and a window group's to the group's
+    layers, so the release happens between steps as far as every planner is
+    concerned: a pre-plan of the next step gates on
     this commit and sees the compacted stream. Whole pages only (the page
     straddling the prefix boundary and a partial tail page stay), so the
     realized context can run over the budget by up to a page; the excess is
@@ -977,6 +1021,10 @@ class RetentionPolicy:
             raise ValueError(f"context_budget must be > 0, got {self.context_budget}")
         if self.protected_prefix < 0:
             raise ValueError(f"protected_prefix must be >= 0, got {self.protected_prefix}")
+
+    def can_release(self, length: int) -> bool:
+        """Whether a stream of ``length`` entries holds some the window no longer reaches, which a release frees."""
+        return self.protected_prefix + self.context_budget < length
 
     def max_pages(self, page_size: int, step: int = 0) -> int:
         """The most pages of ``page_size`` a stream under this policy holds, with a step of
@@ -1080,10 +1128,6 @@ class KVStep(ResourceStep):
     fork_rids: frozenset | None = None
     # (request_id, label) pairs that run against SINK_PAGE and hold no pages
     sink: frozenset[tuple[str, str]] = frozenset()
-    # (request_id, label) -> the retention a committing stream declares for
-    # itself this step, applied at commit. It rides with the step rather than
-    # living on the stream, so an offload has nothing to lose.
-    retention: Mapping[tuple[str, str], RetentionPolicy] = field(default_factory=dict)
     # Set by the manager when the step commits, while copies to the host are on: its count of commits so far.
     # The submodule doesn't declare it, as it doesn't declare `SubmoduleStep`'s context.
     commits: int = field(default=0, init=False, compare=False, repr=False)
@@ -1091,6 +1135,4 @@ class KVStep(ResourceStep):
 
 @dataclass(frozen=True, kw_only=True)
 class RingKVStep(ResourceStep):
-    """One ring clock per request in the step's batch."""
-
-    frames: tuple[tuple[str, int], ...]
+    """A step of a ring: one frame per row, which its commit counts."""

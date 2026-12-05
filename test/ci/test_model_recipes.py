@@ -10,6 +10,7 @@ from itertools import pairwise, takewhile
 from pathlib import Path
 from urllib.parse import urlsplit
 
+import yaml
 from packaging.requirements import Requirement
 
 from mstar.cli.main import DEFAULT_CONFIGS, build_parser
@@ -82,91 +83,8 @@ def install_extras(name, declared):
     return {family(name, declared)}
 
 
-# Placement uses YAML mappings, sequences and scalars. Tokenize punctuation only
-# outside quoted scalars, so the same reader handles block, flow and mixed YAML.
-YAML_TOKENS = re.compile(r"""
-    [ \t]+ | \n | \#[^\n]* | -(?=\s|$) | [][{},:]
-    | "(?:\\.|[^"\\])*" | '(?:''|[^'])*'
-    | (?:[^][{},:'"\#\n]|:(?=[^][{},\s]))+
-""", re.X)
-
-
-def yaml_scalar(token):
-    if token.startswith('"'):
-        return json.loads(" ".join(line.strip() for line in token.splitlines()))
-    if token.startswith("'"):
-        return token[1:-1].replace("''", "'")
-    return int(token) if token.lstrip("-+").isdecimal() else token
-
-
-def yaml_lines(source):
-    """Fold multiline flow collections and expand compact block sequence entries."""
-    pending = []
-    depth = 0
-    indent = 0
-    for match in YAML_TOKENS.finditer(source + "\n"):
-        token = match[0].strip()
-        if match[0] == "\n" and pending and not depth:
-            yield indent, pending
-            pending = []
-        if not token or token.startswith("#"):
-            continue
-        if not pending:
-            indent = match.start() - source.rfind("\n", 0, match.start()) - 1
-            if token in {"---", "..."}:
-                continue
-            if token == "-":
-                yield indent, ["-"]
-                continue
-        pending.append(token)
-        depth += (token in ("[", "{")) - (token in ("]", "}"))
-    if pending:
-        raise ValueError("unterminated YAML flow collection")
-
-
-def placement_yaml(source):
-    """Read the config collection subset, retaining integer ranks and device keys."""
-    lines = list(reversed(list(yaml_lines(source))))
-
-    def value(tokens):
-        if tokens[0] in ("{", "["):
-            # Flow collection delimiters match Python's. Quote YAML's plain
-            # scalar names before passing the collection to the literal parser.
-            return ast.literal_eval(" ".join(
-                t if t in ("{", "}", "[", "]", ":", ",") else repr(yaml_scalar(t)) for t in tokens
-            ))
-        return yaml_scalar("".join(tokens))
-
-    def block():
-        indent, first = lines[-1]
-        if first[0] in ("{", "["):
-            return value(lines.pop()[1])
-        sequence = first == ["-"]
-        result = [] if sequence else {}
-        while lines and lines[-1][0] == indent and (lines[-1][1] == ["-"]) == sequence:
-            _, tokens = lines.pop()
-            if sequence:
-                result.append(block())
-                continue
-            if len(tokens) == 1 or tokens[1] != ":":
-                return value(tokens)
-            key = yaml_scalar(tokens[0])
-            if tokens[2:]:
-                result[key] = value(tokens[2:])
-            elif lines and (lines[-1][0] > indent or lines[-1] == (indent, ["-"])):
-                result[key] = block()
-            else:
-                result[key] = None
-        return result
-
-    config = block()
-    if lines:
-        raise ValueError(f"unparsed YAML at {lines[-1]}")
-    return config
-
-
 def gpu_count(source):
-    config = placement_yaml(source)
+    config = yaml.safe_load(source)
     devices = {int(rank): int(device) for rank, device in (config.get("rank_devices") or {}).items()}
     ranks = {rank for group in config["node_groups"] for rank in group["ranks"]}
     if not ranks or any(type(i) is not int or i < 0 for i in (*ranks, *devices, *devices.values())):

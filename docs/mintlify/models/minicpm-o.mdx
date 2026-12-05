@@ -84,7 +84,7 @@ Request knobs in `model_kwargs`:
 | `max_slice_nums` | 9 | Most slices an image is cut into, 1 to 9. |
 | `temperature`, `top_p`, `top_k`, `repetition_penalty` | 0.7, 0.8, 100, 1.02 | Upstream `chat()`'s recipe, kept over the checkpoint's file. |
 
-Deployment keys: each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_state` has one more slot than each `t2w_*_kv` (its sink), and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
+Deployment keys: each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_conv`, `t2w_vocoder` and `t2w_tail` each have one more slot than each `t2w_*_kv` (their sink), and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
 
 ## Limits {#limits}
 

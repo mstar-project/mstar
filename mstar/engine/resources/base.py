@@ -239,6 +239,17 @@ class Resource(ResidentHooks, ABC):
     def can_capture(self) -> bool:
         return True
 
+    def can_capture_step(self, step) -> bool:
+        """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
+        `can_capture`, unless the answer depends on the step."""
+        return self.can_capture()
+
+    @property
+    def deferred_bytes(self) -> int:
+        """Device memory this resource keeps free for tensors it holds none of at load, which the capture plan
+        leaves out of what it gives graphs."""
+        return 0
+
     # this resource's key among the engine's resources, set by `build_resource`
     resource_key: str | None = None
 
