@@ -119,7 +119,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window gets a 400, and under MTP so does one past the room the prompt leaves.
 - On `glm52` with `dsa_long_context`, a prompt must still fit in 2048 tokens, and decode runs past it. The path is eager, and it cannot be combined with MTP.
-- On `glm5_next` with `dsa_long_context`, prompts and outputs run to `max_seq_len` (1M tokens in `glm5_next_tp8_longctx.yaml`), and it cannot be combined with MTP. The KV pool cannot offload or evict, so when live contexts outgrow it, decode holds requests until pages free up or they time out. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+- On `glm5_next` with `dsa_long_context`, prompts and outputs run to `max_seq_len` (1M tokens in `glm5_next_tp8_longctx.yaml`), and it cannot be combined with MTP. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running. The rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

@@ -21,21 +21,20 @@ from mstar.engine.chunking import ChunkRange
 from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.dsa.config import INDEX_PLANES
-from mstar.engine.resources.dsa.manager import KPoolDSA
+from mstar.engine.resources.dsa.manager import DSAManager
 from mstar.engine.resources.kv import manager as kv_mod
-from mstar.engine.resources.kv.config import AuxPlanes
+from mstar.engine.resources.kv.config import AuxPlanes, KVReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.resources.step import StepContext
-from mstar.engine.state import KPoolTopK, Selected
+from mstar.engine.state import KPoolTopK, Layout, Selected, Span
+from mstar.engine.state.adapters import kv_layouts
 from mstar.model.base import serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
 from mstar.model.glm5_next.config import ATTN, INDEX_KEYS, KV_CACHE, PROMPT_LEN, SAMPLER, TOPK, Glm5NextModelConfig
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights_after_loading
 from mstar.model.glm5_next.submodules import EAGER_PREFILL_KEY, LONG_PREFILL_CHUNK_TOKENS, Glm5NextLLMSubmodule
-from mstar.model.submodule_base import InputMetadata, chunk_loop_name
+from mstar.model.submodule_base import InputMetadata
 from mstar.testing_utils.resource import StubResource
-
-CHUNK_LOOP = chunk_loop_name("LLM", "prefill")
 
 
 class _GreedySampler(StubResource):
@@ -79,18 +78,19 @@ def _stubs(monkeypatch):
     monkeypatch.setattr(torch.cuda, "is_available", lambda: False)
 
 
-def _model(long_context: bool) -> Glm5NextModel:
+def _model(long_context: bool, kda_max_requests: int = 4) -> Glm5NextModel:
     """The reduced model under one config, which only ``long_context`` tells apart."""
-    model = Glm5NextModel("x", config_variant="reduced", kda_conv_dtype=torch.float32, kda_max_requests=4)
+    model = Glm5NextModel("x", config_variant="reduced", kda_conv_dtype=torch.float32,
+                          kda_max_requests=kda_max_requests)
     model.config = dataclasses.replace(
         Glm5NextModelConfig.reduced_long_context(max_seq_len=1024), dsa_long_context=long_context)
     return model
 
 
-def _engine(long_context: bool, seed: int = 0, pages: int | None = None):
+def _engine(long_context: bool, seed: int = 0, pages: int | None = None, kda_max_requests: int = 4):
     """``pages``: a pool of that many 8-token pages (the sink among them)."""
     torch.manual_seed(seed)
-    model = _model(long_context)
+    model = _model(long_context, kda_max_requests)
     cfg = model.config
     lm = Glm5NextForCausalLM(cfg)
     for p in lm.parameters():
@@ -119,23 +119,22 @@ def _engine(long_context: bool, seed: int = 0, pages: int | None = None):
     return engine, sub, cfg
 
 
-def _info(rid, walk, prompt_len=0, decode_iters=0, chunk_done=0):
+def _info(rid, walk, prompt_len=0, decode_iters=0):
     decode = walk == "decode"
-    loops = {"decode_loop": decode_iters} if decode else ({CHUNK_LOOP: chunk_done} if chunk_done else {})
     return CurrentForwardPassInfo(
         request_id=f"wire-{rid}", rid_handle=rid, graph_walk=walk, fwd_index=0, random_seed=0,
         max_tokens=4096, resource_configs={SAMPLER: SamplingReqConfig(temperature=0.0)},
-        dynamic_loop_iter_counts=loops, step_metadata={PROMPT_LEN: prompt_len} if decode else {})
+        dynamic_loop_iter_counts={"decode_loop": decode_iters} if decode else {},
+        step_metadata={PROMPT_LEN: prompt_len} if decode else {})
 
 
-def _step(engine, walk, inputs, prompt_lens=None, decode_iters=0, chunks=None):
-    """One step of ``walk``; ``chunks`` maps a prefill row to the ``(start, end)`` of its prompt this step runs, as
-    the worker's chunk Loop counts it."""
+def _batch(walk, inputs, prompt_lens=None, decode_iters=0, chunks=None) -> ExecutingBatch:
+    """A step of ``walk``; ``chunks`` maps a prefill row to the ``(start, end)`` of its prompt the step runs. Each row's
+    chunk loop counter stays where a speculated chunk's step leaves it, behind its start."""
     rids = list(inputs)
     chunks = chunks or {}
-    infos = {rid: _info(rid, walk, (prompt_lens or {}).get(rid, 0), decode_iters,
-                        chunks[rid][0] if rid in chunks else 0) for rid in rids}
-    batch = ExecutingBatch(
+    infos = {rid: _info(rid, walk, (prompt_lens or {}).get(rid, 0), decode_iters) for rid in rids}
+    return ExecutingBatch(
         node_name="LLM",
         per_request_info=infos,
         per_request_input_tensors={rid: {"text_inputs": [ids]} for rid, ids in inputs.items()},
@@ -147,6 +146,13 @@ def _step(engine, walk, inputs, prompt_lens=None, decode_iters=0, chunks=None):
             rid: ChunkRange(start, end, inputs[rid].shape[0], end if start == 0 else end - start)
             for rid, (start, end) in chunks.items()},
     )
+
+
+def _step(engine, walk, inputs, prompt_lens=None, decode_iters=0, chunks=None):
+    """One step of ``walk``, as `_batch` builds it."""
+    chunks = chunks or {}
+    rids = list(inputs)
+    batch = _batch(walk, inputs, prompt_lens, decode_iters, chunks)
     engine.prepare_inputs(batch)
     assert not batch.failed_requests, batch.failed_requests
     out = engine.exec_and_postprocess(batch)
@@ -205,7 +211,7 @@ def test_long_context_builds_aux_planes_and_the_paged_dsa_resource():
     cfg = model.config
     assert specs[KV_CACHE].config.aux_planes == {INDEX_PLANES: AuxPlanes(
         num_layers=len(cfg.full_attn_layer_indices), width=3 * cfg.index_head_dim)}
-    assert specs[INDEX_KEYS].resource_class is KPoolDSA
+    assert specs[INDEX_KEYS].resource_class is DSAManager
     dsa = specs[INDEX_KEYS].config
     assert (dsa.kv_cache, dsa.topk, dsa.kpool, dsa.sm_scale, dsa.shard_prefill) == (
         KV_CACHE, cfg.index_topk, cfg.index_kpool, cfg.softmax_scale, True)
@@ -213,15 +219,38 @@ def test_long_context_builds_aux_planes_and_the_paged_dsa_resource():
 
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     """A captured prefill scores pools within its bucket, so a step with a row past its prompt's first chunk takes a
-    capture key no bucket has."""
+    capture key no bucket has, and declares it too. The key reads where the chunk starts: a speculated chunk's step
+    leaves the row's chunk loop counter behind it, as `_batch` does."""
     (policy,) = _model(True).get_chunking_policies()["LLM"]
     assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == LONG_PREFILL_CHUNK_TOKENS
     assert _model(False).get_chunking_policies() == {}
-    _, sub, _ = _engine(long_context=True)
-    first, later = {1: _info(1, "prefill")}, {1: _info(1, "prefill", chunk_done=64), 2: _info(2, "prefill")}
-    assert sub.cg_key_info("prefill", first) is None
-    assert sub.cg_key_info("prefill", later) == EAGER_PREFILL_KEY
-    assert sub.cg_key_info("decode", later) is None
+    engine, sub, _ = _engine(long_context=True)
+    _add(engine, 1)
+    prompt = torch.randint(0, 250, (100,))
+    first = _batch("prefill", {1: prompt}, chunks={1: (0, 64)})
+    engine.prepare_inputs(first)
+    assert sub.cg_key_info("prefill", first.per_request_info) is None
+    engine.exec_and_postprocess(first)
+    engine.finalize_batch(first)
+    later = _batch("prefill", {1: prompt}, chunks={1: (64, 100)})
+    engine.prepare_inputs(later)  # the engine cuts the chunk before it leases the step's slot
+    assert sub.cg_key_info("prefill", later.per_request_info) == EAGER_PREFILL_KEY
+    step = sub.declare_step("prefill", [1], later.inputs, per_request_info=later.per_request_info)
+    assert step.cg_key_info == EAGER_PREFILL_KEY
+    assert sub.cg_key_info("decode", later.per_request_info) is None
+
+
+def test_a_request_between_its_chunks_keeps_its_kda_slot_in_the_prefill_cap():
+    """The prefill cap counts the KDA slots a step's new requests take; a request between its prompt's chunks holds
+    its own, so with every slot held its next chunk still fits."""
+    engine, sub, _ = _engine(long_context=True, kda_max_requests=1)
+    _add(engine, 1)
+    prompt = torch.randint(0, 250, (100,))
+    assert sub.max_batch_size("prefill") == 1
+    _step(engine, "prefill", {1: prompt}, chunks={1: (0, 64)})
+    assert sub.max_batch_size("prefill") == 1, "the request's next chunk would wait on a slot it holds"
+    _step(engine, "prefill", {1: prompt}, chunks={1: (64, 100)})
+    assert sub.max_batch_size("prefill") == 0
 
 
 def test_long_context_refuses_a_window_dense_attention_already_serves():
@@ -332,33 +361,41 @@ def test_the_engine_plans_the_key_array_s_dsa_step():
     assert engine._resources[INDEX_KEYS].current().host_pos == list(range(100))
 
 
-def _admits(engine, rid, token, prompt_len, it) -> bool:
-    """Whether one decode step of ``rid`` alone admits."""
-    info = _info(rid, "decode", prompt_len, it)
-    batch = ExecutingBatch(
-        node_name="LLM", per_request_info={rid: info},
-        per_request_input_tensors={rid: {"text_inputs": [torch.tensor([token])]}},
-        per_request_input_metadata={rid: InputMetadata(dynamic_loop_iter_counts={"decode_loop": it})},
-        step_context=StepContext(request_ids=(rid,), graph_walk="decode", slot=0, capture=False),
-    )
-    engine.prepare_inputs(batch)
-    engine.exec_and_postprocess(batch)
-    engine.finalize_batch(batch)
-    return batch.admit_error is None
+def _serving_kv(model, prompt_len: int, max_tokens: int) -> KVReqConfig:
+    """The KV config a request opens with, as the conductor and worker build it: the layout `process_prompt` lays
+    out (the prompt, then a row a decode step), its decode loop's cap, and not rebuildable, since GLM-5.3 declares no
+    rebuild policy, so the pool reserves what it can grow into."""
+    span = Span("ids", "prefill", prompt_len, prompt_len, "text_inputs")
+    state_layout = {KV_CACHE: {"main": Layout(spans=(span,), growth=(("decode_loop", 1),))}}
+    layout = kv_layouts(model.declare_state(), state_layout, {})[KV_CACHE]
+    config = KVReqConfig(needed_labels=list(layout))
+    config.apply_conductor_config(kv_layout={label: each.row() for label, each in layout.items()},
+                                  loop_caps=model.get_loop_caps(max_output_tokens=max_tokens))
+    config.rebuildable = False
+    return config
 
 
-@pytest.mark.xfail(strict=True, reason=(
-    "aux planes rule out cpu_offload_pages, so a full pool has no victim: once the live "
-    "contexts outgrow it, every decoding request waits on pages none of them frees; follow-up"))
-def test_a_full_pool_still_lets_a_decoding_request_finish():
-    """Two requests that together outgrow the pool: one must still decode on, or neither ever
-    frees its pages (the long-context yamls admit 64 requests to about one window's pages)."""
-    engine, _, _ = _engine(long_context=True, pages=8)  # 7 request pages beside the sink
-    for rid in "ab":
-        _add(engine, rid)
-    tokens = _step(engine, "prefill", {rid: torch.randint(0, 250, (20,)) for rid in "ab"})
-    live, it = set("ab"), 0
-    while live and it < 40:  # each takes a page every 8 tokens until none is left
-        live = {rid for rid in sorted(live) if _admits(engine, rid, tokens[rid], 20, it)}
-        it += 1
-    assert any(_admits(engine, rid, tokens[rid], 20, it) for rid in "ab")
+def test_a_request_waits_for_room_while_another_finishes():
+    """The pool can't offload pages holding index keys, so each request reserves the pages it can grow into, its
+    prompt and its max_tokens, before it runs: a second that doesn't fit beside the first waits at admission until
+    the first finishes, rather than both stalling mid-decode."""
+    model = _model(True)
+    assert model.rebuild_policies() == {}
+    engine, _, _ = _engine(long_context=True, pages=8)  # 7 request pages of 8 tokens beside the sink
+    # the loops that grow the pool's streams on this worker, which the worker sets from the walks it runs
+    engine._resources[KV_CACHE].local_loops = {"decode_loop"}
+    prompts = {rid: torch.randint(0, 250, (20,)) for rid in "ab"}
+    for rid in "ab":  # each grows into 20 + 16 rows: 5 pages
+        engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0), KV_CACHE: _serving_kv(model, 20, 17)})
+    for rid in "ab":  # each asks, in arrival order
+        engine.admit_request("LLM", rid, _info(rid, "prefill"))
+    engine.admit_waiting(lambda node, rid: None)
+    assert engine.admit_request("LLM", "a", _info("a", "prefill")) is None
+    assert engine.admit_request("LLM", "b", _info("b", "prefill")) is not None, "b would stall a mid-decode"
+    token = _step(engine, "prefill", {"a": prompts["a"]})["a"]
+    for it in range(16):
+        token = _step(engine, "decode", {"a": torch.tensor([token])}, {"a": 20}, it)["a"]
+    engine.remove_request("a")
+    engine.admit_waiting(lambda node, rid: None)
+    assert engine.admit_request("LLM", "b", _info("b", "prefill")) is None
+    _step(engine, "prefill", {"b": prompts["b"]})
