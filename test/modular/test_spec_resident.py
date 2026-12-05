@@ -23,7 +23,7 @@ from test_resident_planning import _stub_transfer  # noqa: E402,F401
 from mstar.engine.resources.base import CGSlotKey  # noqa: E402
 from mstar.engine.resources.draft.ledger import VerifyLedger  # noqa: E402
 from mstar.engine.resources.kv.config import KVLayerSet, KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
-from mstar.engine.resources.kv.manager import KVManager  # noqa: E402
+from mstar.engine.resources.kv.manager import KVManager, LaggedKey  # noqa: E402
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs  # noqa: E402
 from mstar.engine.resources.position.config import (  # noqa: E402
     LongRoPE,
@@ -162,7 +162,7 @@ class _Node:
             # per pass: each row's tokens of that pass
             out.lagged = []
             for p, n in enumerate(self.layout.passes):
-                state = res["kv"]._static_plan_state(slot, ("main", ("lag", "draft", p)), bs * n)
+                state = res["kv"]._static_plan_state(slot, LaggedKey("main", "draft", p), bs * n)
                 key = CGSlotKey(bucket=bucket, slot=slot, label=("main", "lag", p))
                 out.lagged.append((state.token_to_page.tolist(), state.token_to_cache.tolist(),
                                    res["rope"]._static_pos_ids[key].tolist()))

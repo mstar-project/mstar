@@ -17,7 +17,7 @@ from mstar.engine.resources.kv.config import (
     StreamLayout,
 )
 from mstar.engine.resources.kv.keys import chain
-from mstar.engine.resources.kv.manager import KVManager
+from mstar.engine.resources.kv.manager import KVManager, LaggedKey
 from mstar.engine.resources.step import Lag, Segment, StepContext
 
 PAGE = 8
@@ -164,3 +164,31 @@ def test_a_lagged_row_0_never_rewrites_a_sealed_prompt_page():
     kv.select_pass(None)
     assert torch.equal(kv.kv_cache.tensor[:, pages[1]], sealed)
 
+
+def test_lagged_states_live_apart_and_swap_with_a_promoted_pre_plan():
+    """A lagged set's addressing is kept under `LaggedKey`, apart from the per-group states: a pre-plan stages it
+    beside the pre-plan's own states, the step that promotes it takes both, and a cleared pre-plan leaves the
+    current step's alone."""
+    kv = _manager(DRAFT)
+    kv.ingest_request("r0")
+    _step(kv, "r0", 2 * PAGE)
+    keys = {LaggedKey("main", "draft", p) for p in range(len(LAG.passes))}
+    step = KVStep(segments=(Segment("r0", "main", 4),), lag={"draft": LAG})
+    ctx = StepContext(request_ids=("r0",), graph_walk="verify", slot=0, capture=False)
+    assert kv.admit(step, ctx).ok
+    kv.plan(step, StepContext(request_ids=("r0",), graph_walk="verify", slot=0, capture=False, is_preplan=True))
+    assert set(kv._preplan_lagged) == keys and not kv._current_lagged
+    assert all(isinstance(group, int) for _, group in kv._preplan_states)
+    kv.plan(step, ctx)
+    assert set(kv._current_lagged) == keys and not kv._preplan_lagged
+    assert _written(kv, "r0", kv.layer_set("draft").first, 1) == [17]
+    kv.select_pass(None)
+    kv.commit(step, ctx)
+
+    # a pre-plan that never runs: clearing it leaves the current step's states
+    nxt = KVStep(segments=(Segment("r0", "main", 4),), lag={"draft": LAG})
+    assert kv.admit(nxt, ctx).ok
+    kv.plan(nxt, StepContext(request_ids=("r0",), graph_walk="verify", slot=0, capture=False, is_preplan=True))
+    current = dict(kv._current_lagged)
+    kv.clear_preplan()
+    assert not kv._preplan_lagged and kv._current_lagged == current
