@@ -13,6 +13,7 @@ mstar serve <model> [options]
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `-h`, `--help` | exits | Show usage and exit. |
 | `model` | required | Model key from [Supported models](/models). With `--config`, the YAML's `model` decides what runs, and this key only picks the example commands printed at startup. |
 | `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server`, the default HTTP frontend, binds to it instead. |
 | `--port` | `8000` | HTTP port. |
@@ -32,6 +33,7 @@ mstar serve <model> [options]
 | `--enable-nvtx` | off | Emit NVTX markers for CUDA profiling. Ignored on other devices. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--python-frontend` | off | Serve HTTP from the deprecated uvicorn/FastAPI frontend instead of `mstar-server`. Cannot be combined with `--rust-frontend-bin`. |
+| `--rust-frontend` | off | Compatibility flag for selecting the default Rust frontend. |
 | `--rust-frontend-bin` | lookup | Path to the `mstar-server` binary. Without it the launcher tries `MSTAR_SERVER_BIN`, the environment's scripts directory, `$PATH`, then `rust/server/target/release` ([Frontends](/serving#frontends)). |
 
 Readiness begins with a successful `/health` response. [Startup sequence](/cold-start#startup-sequence)
@@ -42,10 +44,13 @@ Readiness begins with a successful `/health` response. [Startup sequence](/cold-
 mstar-serve --config <yaml> [options]
 ```
 
-The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. It shares the other flags with `mstar serve`, with the differences below.
+The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to select GPUs and `MSTAR_COMPILE_LEVEL` to set the compile level. It shares the other flags with `mstar serve`, with the differences below. A dash marks an argument the direct launcher does not accept.
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `model` | — | The YAML identifies the model. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
 | `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA-capable network card. Pass `SHM` to run without them ([Tensor transport](/serving#tensor-transport)). |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media, shared by every user on the host. |
@@ -84,6 +89,9 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 
 | Flag | Default | Meaning |
 |---|---|---|
+| `model` | — | The YAML identifies the model. |
+| `--gpus` | — | Use `CUDA_VISIBLE_DEVICES`. |
+| `-O`, `--compile-level` | — | Use `MSTAR_COMPILE_LEVEL`. |
 | `--config` | required | Path to the deployment YAML. |
 | `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |
 | `--served-model-name` | the config's `model` | Name the model registers under, which clients send as `model`. |
