@@ -478,6 +478,8 @@ REPLY_CASES = {
                       "plain answer END and the rest", "stop", True),
     "stop-not-in-thinking": ("glm5_next", {"stop_sequences": ["END"]}, "an END here</think>no stop", "stop",
                              False),
+    "stop-after-a-tool-use": ("glm52", {"tools": [TOOL], "stop_sequences": ["END"]},
+                              "x</think>" + CALL + "Done. END and more", "stop", True),
     "cut-call": ("glm52", {"tools": [TOOL], "max_tokens": 10}, "x</think>" + CALL[:60], "length", False),
     "single-call": ("glm52", {"tools": [TOOL], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
                     "go</think>" + CALL + CALL, "stop", True),

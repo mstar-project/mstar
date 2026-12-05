@@ -67,18 +67,19 @@ fn event(name: &'static str, data: Value) -> SseEvent {
     SseEvent::named(name, &data)
 }
 
-/// `stop_reason` and `stop_sequence`.
+/// `stop_reason` and `stop_sequence`: a stop sequence that ended the reply is
+/// the reason, after a whole call too, as Anthropic gives a `stop_sequence`
+/// with that reason only.
 fn stop(finish: &Finish) -> (&'static str, Value) {
+    if let Some(sequence) = &finish.stop_string {
+        return ("stop_sequence", Value::from(sequence.as_str()));
+    }
     let reason = match finish.reason {
         FinishReason::ToolCalls => "tool_use",
         FinishReason::Length => "max_tokens",
-        FinishReason::Stop if finish.stop_string.is_some() => "stop_sequence",
         FinishReason::Stop => "end_turn",
     };
-    (
-        reason,
-        finish.stop_string.clone().map_or(Value::Null, Value::from),
-    )
+    (reason, Value::Null)
 }
 
 impl WireFormat for MessageReply {
@@ -282,5 +283,22 @@ mod tests {
             (body["content"].clone(), body["stop_reason"].clone()),
             (json!([]), json!("end_turn"))
         );
+    }
+
+    #[test]
+    fn a_stop_sequence_after_a_whole_call_is_the_stop_reason() {
+        let mut end = finish(FinishReason::ToolCalls);
+        if let Event::Finish(f) = &mut end {
+            f.stop_string = Some("END".into());
+        }
+        let events = [Event::Start { prompt_tokens: 11 }, call(r#"{"a": 1}"#), end];
+        let body = reply().body(&events);
+        assert_eq!(
+            (&body["stop_reason"], &body["stop_sequence"], &body["content"][0]["type"]),
+            (&json!("stop_sequence"), &json!("END"), &json!("tool_use"))
+        );
+        let stream = reply().stream(&events);
+        let delta = stream.iter().find(|e| e.name == Some("message_delta")).unwrap();
+        assert!(delta.data.contains(r#""stop_reason":"stop_sequence","stop_sequence":"END""#));
     }
 }
