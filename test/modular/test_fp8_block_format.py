@@ -73,8 +73,8 @@ def test_quant_linear_wires_its_buffers_block_and_bias_into_the_op():
     assert torch.equal(quantized(x), expected), "the op got the buffers in another order, or another block"
 
 
-@pytest.mark.parametrize(("capability", "runs"), [((8, 9), False), ((9, 0), True), ((10, 3), True)])
-def test_fp8_block_needs_compute_capability_9_0(monkeypatch, capability, runs):
+@pytest.mark.parametrize(("capability", "runs"), [((8, 9), False), ((9, 0), True), ((10, 3), False), ((12, 0), False)])
+def test_fp8_block_runs_on_compute_capability_9_only(monkeypatch, capability, runs):
     monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
     monkeypatch.setattr(CudaPlatform, "cuda_capability", lambda self, device=None: capability)
     assert (FP8_BLOCK.unavailable_reason(torch.device("cuda", 0)) is None) is runs

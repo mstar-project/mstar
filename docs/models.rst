@@ -2275,8 +2275,8 @@ one.
 
 **Block FP8 DiT.** ``linear_dtype: fp8_block`` keeps the DiT blocks' attention and
 feed-forward weights in e4m3 with one fp32 scale per 128 x 128 block, quantized at
-load, and runs GLM-5.2's block-FP8 kernels on them. It needs compute capability 9.0
-or more. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a
+load, and runs GLM-5.2's block-FP8 kernels on them. It needs compute capability
+9.x, where those kernels' block-scaled GEMMs run. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a
 bf16 step holds a second copy of the DiT's weights.
 
 **UniPC runs inline, inside the DiT node.** The scheduler is the DiT scaffold's

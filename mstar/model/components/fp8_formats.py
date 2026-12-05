@@ -24,9 +24,11 @@ class Fp8BlockFormat(LinearFormat):
     block = (128, 128)
 
     def unavailable_reason(self, device: torch.device) -> str | None:
-        if current_platform.has_cuda_capability(9, 0, device):
+        # Off 9.x the op has only its w8a16 kernel, which runs a GEMM of many tokens slower than bf16.
+        capability = current_platform.cuda_capability(device)
+        if capability is not None and capability[0] == 9:
             return None
-        return "its kernels need CUDA compute capability 9.0 or more"
+        return "its block-scaled GEMMs, FlashInfer's and cuBLAS's, need CUDA compute capability 9.x"
 
     def check(self, out_features: int, in_features: int, dtype: torch.dtype) -> None:
         if dtype != torch.bfloat16:
