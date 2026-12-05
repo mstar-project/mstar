@@ -71,12 +71,12 @@ def test_direct_plan_matches_flashinfer_plan(use_tensor_cores, qo, kv, backend):
         assert torch.equal(full.run(q, cache), direct.run(q, cache))
 
 
-def _prefill_wrapper(backend):
+def _prefill_wrapper(backend, kv_data_type):
     ws = Workspace(torch.empty(128 * 1024 * 1024, dtype=torch.uint8, device="cuda"), "test")
     return wrappers.FlashInferPrefillWrapper(
         ws, num_qo_heads=QO, num_kv_heads=KV, head_dim=HD, page_size=PAGE,
         batch_size=BS, max_total_tokens=TOKENS, max_num_pages=PAGES,
-        device=torch.device("cuda"), accelerator_graph=True, backend=backend,
+        device=torch.device("cuda"), accelerator_graph=True, backend=backend, kv_data_type=kv_data_type,
     )
 
 
@@ -106,12 +106,19 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3
-@pytest.mark.parametrize("backend", ["auto", "fa2"])
-def test_prefill_direct_plan_matches_flashinfer_plan(backend):
+# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3.
+# An fp8 pool is read on fa2 only.
+@pytest.mark.parametrize("backend,kv_data_type", [
+    ("auto", torch.bfloat16),
+    ("fa2", torch.bfloat16),
+    pytest.param("fa2", torch.float8_e4m3fn, marks=pytest.mark.skipif(
+        torch.cuda.get_device_capability() < (8, 9), reason="FlashInfer reads e4m3 pages from compute capability 8.9",
+    )),
+])
+def test_prefill_direct_plan_matches_flashinfer_plan(backend, kv_data_type):
     rng = np.random.default_rng(1)
-    full, direct = _prefill_wrapper(backend), _prefill_wrapper(backend)
-    cache = torch.randn(PAGES, 2, PAGE, KV, HD, dtype=torch.bfloat16, device="cuda")
+    full, direct = _prefill_wrapper(backend, kv_data_type), _prefill_wrapper(backend, kv_data_type)
+    cache = torch.randn(PAGES, 2, PAGE, KV, HD, device="cuda").to(kv_data_type)
     for step in range(12):
         batch = _prefill_batch(rng, short=step % 2 == 1)
         full._planner_key = None  # forget the direct planner: a full FlashInfer plan
