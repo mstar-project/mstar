@@ -17,6 +17,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from mstar.engine.resources.attn.config import FA3_VERIFY_MAX_SPAN
 from mstar.engine.resources.draft.config import DraftMode
 from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode, carry_writes, pass_selector, verify_writes
 from mstar.engine.resources.draft.node import DrafterShare, DraftLag, NodeDraft
@@ -275,8 +276,6 @@ def resolve_mode(
         blockers.append(why_not_async or "async scheduling is off for the node")
     if not resident_planning:
         blockers.append("resident planning is off (MSTAR_RESIDENT_PLANNING)")
-    from mstar.engine.resources.attn.config import FA3_VERIFY_MAX_SPAN
-
     lag, _ = draft_lag(decl, specs)
     pass_refusal = lag is not None and decl.config.block <= FA3_VERIFY_MAX_SPAN
     for key, caps in node_capabilities(decl, specs).items():
