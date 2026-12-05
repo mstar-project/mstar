@@ -629,8 +629,9 @@ class _AtPositions:
 
 
 def bind_share(sub, k: int):
-    """What the engine binds into a verifying node at load (`NodeSubmodule.bind_draft`), for a
-    test that drives the node without one: its decode walk verifies ``k`` drafts."""
+    """A `DrafterShare` with just what a node's ``_block`` and capture configs read (its decode walk verifies
+    ``k`` drafts) and empty drafter steps, bound through `NodeSubmodule.bind_draft` for a test that drives the
+    node without an engine. Not the share the engine builds (`set_up_draft`)."""
     from mstar.engine.resources.draft.node import DrafterShare
 
     given = dict(verify_walk=sub.DECODE_WALK, sampler_key="sampler", num_draft_tokens=k,
