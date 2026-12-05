@@ -82,6 +82,16 @@ SNAPSHOT = {
     "CausalConv": [
         ["activation", "KEYWORD_ONLY", "'silu'"],
     ],
+    "Draft": [
+        ["name", "POSITIONAL_OR_KEYWORD", None],
+        ["nodes", "KEYWORD_ONLY", None],
+        ["array", "KEYWORD_ONLY", None],
+        ["sampler", "KEYWORD_ONLY", None],
+        ["walk", "KEYWORD_ONLY", None],
+        ["num_layers", "KEYWORD_ONLY", None],
+        ["hidden_size", "KEYWORD_ONLY", None],
+        ["input_kinds", "KEYWORD_ONLY", "frozenset({'text'})"],
+    ],
     "Entry": [
         ["tensors", "POSITIONAL_OR_KEYWORD", None],
         ["host", "KEYWORD_ONLY", '{}'],

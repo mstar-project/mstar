@@ -742,6 +742,40 @@ class SeqShard:
                              "brackets one, since no array plans several as one")
 
 
+@dataclass(frozen=True)
+class Draft:
+    """Speculative decoding on one node: what the model knows of it. A step of ``walk`` runs each row's last token
+    and the drafts, ``k + 1`` entries on ``array``, and keeps the run ``sampler`` verifies. A drafter's layers join
+    ``array``'s pool after the target's, as a layer set the target never reads.
+
+    Which drafter, its checkpoint, ``k`` and the mode are the deployment's (``model_kwargs.draft``, parsed once by
+    `DraftConfig.parse`), so they are not here: the model hands them over as `Model.draft_config` and
+    builds the drafter they name (`Model.drafter`). Without a draft block the declaration does nothing. The target's
+    geometry is the array's entry, the sampler's vocabulary, and ``num_layers`` and ``hidden_size`` here: on a hybrid
+    model the KV array holds only some of the layers, and a drafter's taps are checked against all of them.
+    """
+
+    name: str
+    _: KW_ONLY
+    nodes: frozenset[str]               # the one node that drafts and verifies
+    array: str
+    sampler: str
+    walk: str
+    num_layers: int                     # the target's depth
+    hidden_size: int                    # the target's residual width, which a drafter reading it must match
+    input_kinds: frozenset[str] = frozenset({"text"})
+
+    def __post_init__(self):
+        object.__setattr__(self, "nodes", frozenset(self.nodes))
+        object.__setattr__(self, "input_kinds", frozenset(self.input_kinds))
+        where = f"Draft {self.name!r}"
+        if len(self.nodes) != 1:
+            raise ValueError(f"{where}.nodes must name one node, got {sorted(self.nodes)}")
+        for name in ("num_layers", "hidden_size"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+
+
 @dataclass(frozen=True, kw_only=True)
 class SampleSettings:
     """A request's settings for one sampler, keyed by the sampler's name in `get_request_resource_configs`."""

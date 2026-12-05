@@ -130,6 +130,21 @@ Use `rank_devices` to place separate worker processes on one device. On NVIDIA, 
 
 The YAML’s `model_kwargs` go to the model constructor. Use them for deployment-wide choices such as a checkpoint or camera count. Sampling options, output length and voice usually belong to the individual request. [Model guides](/models) · [Generation parameters](/clients#generation-parameters)
 
+### Turn on speculative decoding {#speculative-decoding}
+
+A model that supports speculative decoding (drafting several tokens and verifying them in one target pass) turns it on with a `draft` block. Without one it decodes as usual. No shipped model declares a drafter yet.
+
+```yaml
+model_kwargs:
+  draft:
+    method: <method>              # the drafter
+    model: <checkpoint>           # its checkpoint, for a method that loads one
+    num_draft_tokens: 7
+    mode: auto                    # auto | synchronous | asynchronous
+```
+
+`mode: auto` runs asynchronously (the next step planned while one runs) where every rank can, which needs [FlashAttention-3 on Hopper](/installation#flash-attn-3-speculative-decoding-sm90) and, until FA3's paged verify kernel is tested at wider spans, `num_draft_tokens` of at most 7, and synchronously otherwise, logging why. `asynchronous` refuses to start where it can't run. Unknown keys, and a block on a model that serves none, are refused before any worker starts. Requests on such a deployment can't ask for `repetition_penalty` other than 1, `repetition_window`, `min_tokens`, `return_logprobs` or `penalize_prompt: false` ([Using a server](/clients)).
+
 ## Authenticate clients {#api-key}
 
 Both launchers bind `0.0.0.0` by default. For local use, pass `--host 127.0.0.1`. For bearer authentication, provide `MSTAR_API_KEY` in the server’s environment and send the same key with the client. An explicit `--api-key` overrides the environment, including an empty value. A missing or incorrect credential returns 401 on protected HTTP routes.

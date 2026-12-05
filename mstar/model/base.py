@@ -141,10 +141,12 @@ def _applying_chunking(build):
     return get_graph_walk_graphs
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.draft.config import DraftConfig
+    from mstar.engine.resources.draft.drafter import DrafterDecl, VerifyNode
     from mstar.model.components.moe_parallel import MoeParallelConfig
 
 if TYPE_CHECKING:
-    from mstar.engine.state import Array, Layout, Sampler, SampleSettings, SeqShard
+    from mstar.engine.state import Array, Draft, Layout, Sampler, SampleSettings, SeqShard
     from mstar.engine.state.adapters import StateSetup
     from mstar.model.components.lora.modules import LoraRoot
     from mstar.worker.scheduling_policy import WalkPriority
@@ -833,7 +835,7 @@ class Model(ABC):
         request picks one by its kwargs."""
         return ()
 
-    def declare_state(self) -> "list[Array | Sampler | SeqShard]":
+    def declare_state(self) -> "list[Array | Sampler | SeqShard | Draft]":
         """The state the model keeps between steps, from which the engine builds the specs for it.
 
         A pure function of the model's config and the deployment's settings, since each process calls it.
@@ -1029,6 +1031,51 @@ class Model(ABC):
     @abstractmethod
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         pass
+
+    def verify_nodes(self) -> "list[VerifyNode]":
+        """The nodes that draft and verify tokens (speculative decoding), from
+        the deployment's ``model_kwargs.draft`` (`DraftConfig.parse`).
+        Raises ``ValueError`` on a block the model can't serve. The default is
+        `declared_verify_nodes`: none without a draft block (`draft_config`),
+        which a model that doesn't draft never returns, so its declarations are
+        not read for it. A model on resources builds its own."""
+        return self.declared_verify_nodes()
+
+    def declared_verify_nodes(self) -> "list[VerifyNode]":
+        """One verify node per `Draft` the model declares, under its `draft_config`, its drafter from `drafter`;
+        none without a draft block."""
+        config = self.draft_config()
+        if config is None:
+            return []
+        from mstar.engine.state import Draft
+
+        declarations = self.declare_state()
+        drafts = [declared for declared in declarations if isinstance(declared, Draft)]
+        if not drafts:
+            return []
+        from mstar.engine.state.adapters import verify_node
+
+        drafter = self.drafter()
+        return [
+            verify_node(draft, declarations, drafter, config, **self.draft_node_fields(draft)) for draft in drafts
+        ]
+
+    def draft_config(self) -> "DraftConfig | None":
+        """The deployment's ``model_kwargs.draft`` block, which a model that drafts parses once in ``__init__``
+        (`DraftConfig.parse`). The drafter, its checkpoint, ``k`` and the mode are read from it, never
+        from a declaration. None, the default, leaves speculative decoding off."""
+        return None
+
+    def drafter(self) -> "DrafterDecl":
+        """The declaration (a draft-package `DrafterDecl`) of the drafter `draft_config` names, built by the model,
+        whose family's code it needs (its config's refusals, its tokenizer, its taps)."""
+        raise NotImplementedError(f"{type(self).__name__} declares a Draft but builds no drafter")
+
+    def draft_node_fields(self, draft: "Draft") -> dict:
+        """What ``draft``'s node declares of itself before any submodule exists:
+        its ``token_stop`` and ``device_loopback`` (`VerifyNode`), which
+        validation reads."""
+        return {}
 
     @abstractmethod
     def walk_plan(

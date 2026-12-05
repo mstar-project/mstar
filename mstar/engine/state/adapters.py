@@ -31,6 +31,8 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
+from mstar.engine.resources.draft.config import DraftConfig
+from mstar.engine.resources.draft.drafter import drafter_resources
 from mstar.engine.resources.dsa.config import DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.kv.bounded.config import (
     BoundedKVConfig,
@@ -106,6 +108,7 @@ from mstar.engine.state.contract import (
     BlockCausal,
     Causal,
     CausalConv,
+    Draft,
     Entry,
     FrameWindow,
     GatedDeltaNet,
@@ -143,6 +146,7 @@ from mstar.engine.state.host_fields import HostFields, is_host_value
 from mstar.model.components.diffusion.attention import FrameSDPA, joint_attention, sdpa_attention
 
 if TYPE_CHECKING:
+    from mstar.engine.resources.draft.drafter import VerifyNode
     from mstar.engine.state.state_op import StateOp
     from mstar.model.base import LabelLayout, Model
 
@@ -153,14 +157,44 @@ HOLE, HOLE_SLOT = -1.0e4, 64
 
 
 def node_resources(model: "Model", *, setup: "StateSetup | None" = None) -> list[NodeResourceSpec]:
-    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand."""
+    """The specs ``model`` declares through `declare_state`, then the ones it writes by hand, then, under the
+    deployment's draft block (`Model.draft_config`), each `Draft`'s drafter joined to them as the draft package
+    joins one (`drafter_resources`)."""
     declarations = model.declare_state()
     setup = _with_walks(model, declarations, setup or StateSetup())
     specs = build_specs(
         declarations, kernel_settings=model.kernel_settings(), setup=setup,
         combined_walks=model.get_combined_graph_walks(),
     )
-    return specs + list(model.get_node_resources() or [])
+    specs += list(model.get_node_resources() or [])
+    drafts = [declared for declared in declarations if isinstance(declared, Draft)]
+    config = model.draft_config() if drafts else None
+    if config is not None:
+        drafter = model.drafter()
+        for draft in drafts:
+            specs = drafter_resources(specs, drafter, set(draft.nodes), config)
+    return specs
+
+
+def verify_node(
+    draft: Draft, declarations: Sequence[Any], decl: Any, config: DraftConfig, **node_fields: Any,
+) -> "VerifyNode":
+    """The draft package's `VerifyNode` for ``draft`` under the deployment's ``config`` and its drafter's
+    declaration ``decl`` (`Model.drafter`), the target's `ModelGeometry` read off ``draft`` and ``declarations``.
+    ``node_fields`` are what the node's class declares (its ``token_stop``, ``device_loopback``)."""
+    from mstar.engine.resources.draft.drafter import ModelGeometry, VerifyNode
+
+    by_name = {declared.name: declared for declared in declarations}
+    heads, head_dim, _ = _kv_entry(by_name[draft.array], "PagedKVConfig")
+    target = ModelGeometry(
+        num_layers=draft.num_layers, num_kv_heads=heads, head_dim=head_dim, hidden_size=draft.hidden_size,
+        vocab_size=by_name[draft.sampler].vocab_size,
+    )
+    return VerifyNode(
+        next(iter(draft.nodes)), draft.walk, config, decl.needs, input_kinds=draft.input_kinds, target=target,
+        checkpoint_dir=decl.checkpoint_dir, prefill_steps=decl.prefill_steps(),
+        verify_steps=decl.verify_steps(), **node_fields,
+    )
 
 
 def _with_walks(model: "Model", declarations: Sequence[Array | Sampler], setup: "StateSetup") -> "StateSetup":
@@ -440,10 +474,12 @@ def node_handles(
         resolved = resolved._replace(walk_reads={
             array.name: _walk_reads(array, resolved.resource_of, combined_walks(array, combined)) for array in by_walk
         })
-    for declared in declarations:
-        if node in declared.nodes and declared.name not in built:
+    # a Draft has no handle: its drafter reaches the node's resources itself
+    held = [declared for declared in declarations if node in declared.nodes and not isinstance(declared, Draft)]
+    for declared in held:
+        if declared.name not in built:
             built[declared.name] = build_handle(declared, resources, resolved, setup)
-    return {declared.name: built[declared.name] for declared in declarations if node in declared.nodes}
+    return {declared.name: built[declared.name] for declared in held}
 
 
 def build_handle(

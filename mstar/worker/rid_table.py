@@ -25,7 +25,9 @@ RollingKVManager.{_requests, _admit_taken, _wants, _reserved} and SizedValueStor
 release), SamplerCells._cells and SamplerResource._sampled_rids (purged by the
 sampler's remove_request), HostFields._fields (purged by the engine's
 remove_request), RopeManager.{_counters, _deferred} and LongRopeManager._long_rids (purged by their
-remove_request), and WorkerProfileInfo.
+remove_request), VerifyLedger.{_entries, _steps_of, _unrecorded, _returning} and
+NodeDraft.{_emitted, _offsets, _rope_labels} (speculative decoding; purged by
+Engine.remove_request), and WorkerProfileInfo.
 
 Lockstep's follow count is the one deliberate exception: a
 ScheduleTPNode can arrive before the NEW_REQUEST that mints the handle, so it

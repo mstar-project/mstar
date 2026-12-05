@@ -31,6 +31,7 @@ Array(
 | A per-request tensor overwritten across steps | `Value` with fields, plus any named update ops | Read and write the current value or call the declared recurrent operator. |
 | Token draws, prompt penalties, and filters | `Sampler` plus per-request `SampleSettings` | Call `sample` on this node’s sampler handle. |
 | Steps split across sequence ranks | `SeqShard` with nodes, a label, walks and an exchange | Scatter or gather the declared token dimensions. |
+| Drafting and verifying tokens | `Draft` with the node, its KV array, its sampler, the verify walk and the target's depth and width | Nothing of its own. Under the deployment's draft block the engine joins the drafter's resources and marks the verify walk's steps ([Speculative decoding](/adding_models#speculative-decoding-drafting-and-verifying)). |
 
 An `ArrayStep` can override segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or supply explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context inserted before graph replay. Set `fixed_layout` only if all replays truly match the captured segment layout. A `SampleStep` can specify which rows’ samples are retained. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give all fields and their defaults. The [public import surface](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) lists the available model-side operations.
 
@@ -47,7 +48,7 @@ Use the declaration name under the deployment’s `resources:` block. An array�
 | Declaration | Resource | Key | `resources:` keys |
 |----|----|----|----|
 | `Array` with `max_len` above 0 | `KVSpec` with a `PagedKVConfig`: a paged KV pool | the array's name | `max_num_pages`, `page_size`, `max_seq_len`, `cpu_offload_pages`, `prefix_cache`, `prefix_cache_salt`, `prefix_cache_tp`, `context_parallel`, `dtype` |
-| its `Attend` read (`Causal`, `Window` or `Bidirectional`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype` |
+| its `Attend` read (`Causal`, `Window` or `Bidirectional`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype`, `verify_backend` (`auto`, `fa3`, `flashinfer`: a verifying node's verify kernel; FA3 is what asynchronous mode needs) |
 | its `Attend` read with `queries=` | `CrossAttentionSpec` over the pool | the read's key | `backend` (`auto`, `flashinfer`), `flashinfer_backend`, `decode_tensor_cores`, `dtype` |
 | its `Positions` | `PositionSpec` | `rope`, or `<x>_pos` for an array named `<x>_kv` | none |
 | `Array` of one unsharded `k` with a `TopK` read that a latent array's `Selected(of=)` mask names | `DSASpec` over the latent array's pool | the key array's name | none |
@@ -108,7 +109,7 @@ AMD ROCm support is in progress. The AMD rows describe backend selection on that
 | Paged attention workload | Default implementation |
 | --- | --- |
 | NVIDIA | FlashInfer. A deployment can select a supported kernel variant or explicitly choose another supported backend. |
-| AMD, ordinary paged causal attention | AITER’s unified attention when available, otherwise AMD FlashInfer. A non-causal step with one query per row can run there too. |
+| AMD, ordinary paged causal attention | AITER’s unified attention when available, otherwise AMD FlashInfer. A non-causal step with one query per row can run there too. Over a pool a node verifies drafts on, AMD FlashInfer at any page size: AITER has no verify kernel. |
 | AMD, power-of-two page size of 64 or less | AMD FlashInfer. The AITER kernel can read an unmasked page tail at these sizes. Install AMD FlashInfer or choose a supported layout such as 128-token pages. |
 | AMD, sliding windows, windowed pools, an explicit attention scale, context-parallel KV, or SP-split steps | AMD FlashInfer FA2. The AITER manager cannot handle these configurations. |
 | AMD, non-causal step with several queries per row | AMD FlashInfer FA2. This need is checked when the first such step is planned. |
@@ -168,7 +169,7 @@ When the conductor chooses among data-parallel replicas, a resource’s `routing
 
 ### Captures that omit unused operations {#lean-captures}
 
-A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
+A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. On a node that verifies drafts, an all-greedy verify step verifies by the target's argmax alone (`greedy_verify`): the same tokens and acceptance as the full verify, without its vocabulary-wide probabilities, in a twin of each verify bucket. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
 
 <a id="sequence-shard"></a>
 

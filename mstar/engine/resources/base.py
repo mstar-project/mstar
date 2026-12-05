@@ -26,6 +26,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.attn.workspace import WorkspacePool
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.kv.transfer import TransferEngineInfo
+    from mstar.engine.resources.spec import VerifyCapabilities
 
 
 @dataclass(frozen=True)
@@ -495,6 +496,38 @@ class Resource(ResidentHooks, ABC):
         Only what was freshly taken. A page retained from a shared prefix, or a
         lease converted onto a stream, belongs to whoever else holds it.
         """
+        return
+
+    # Speculative decoding: a verify step commits its whole block of k + 1
+    # tokens a row, and the runner later takes the rejected ones back
+
+    def committed_spans(self, step, rids, label: str, span: int) -> list[int]:
+        """The span ``step``'s commit counted for each of ``rids``' ``label``
+        stream, which a take-back may give back at most."""
+        return [span] * len(rids)
+
+    def verify_capabilities(self) -> "VerifyCapabilities":
+        """Its node verifies drafts: this worker's own refusals (its GPU, the
+        kernels installed, resolved dtypes), which the engine narrows the spec's
+        answer with (`VerifyCapabilities.narrowed`). Asked once at load,
+        before the node's mode is agreed. No side effects: what to run is
+        chosen in `bind_verify_walk`."""
+        from mstar.engine.resources.spec import VerifyCapabilities
+
+        return VerifyCapabilities.granting_all()
+
+    def take_back(self, rids, counts, label: str) -> None:
+        """Give back ``counts`` committed tokens of each of ``rids``' ``label``
+        stream: a verify step's rejected drafts, applied once, at the head of
+        a later admit (`StepRunner`). Only an override is called."""
+        return
+
+    def bind_verify_walk(self, walk: str, block: int, slack: int) -> None:
+        """Its node verifies drafts on ``walk``, ``block`` (``k + 1``) tokens a
+        row, and a request's reserved length runs up to ``slack`` past its
+        verified one. Called once at load on every resource of the node, after
+        its mode is agreed: pick kernels, size for the slack. A refusal belongs
+        in `verify_capabilities`, which ran before."""
         return
 
     def plan(self, step: ResourceStep, ctx: StepContext) -> Any:

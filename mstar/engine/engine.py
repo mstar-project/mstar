@@ -59,6 +59,16 @@ from mstar.engine.resources.base import (
     head_shards,
 )
 from mstar.engine.resources.context_parallel import position_pools
+from mstar.engine.resources.draft.startup import (
+    check_captures,
+    drafter_identity,
+    model_combined_walks,
+    model_verify_nodes,
+    node_chunks_prompts,
+    rebuild_policies_of,
+    set_up_draft,
+)
+from mstar.engine.resources.kv import manager as kv_manager
 from mstar.engine.resources.kv.config import instance_size, opening_prefix_caches, unrestorable
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -117,9 +127,11 @@ from mstar.utils.profiler import (
 
 if TYPE_CHECKING:
     from mstar.engine.resources.admission import Refusal
+    from mstar.engine.resources.draft.node import NodeDraft
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.model.base import Model
     from mstar.model.components.moe_parallel import MoeParallelConfig
+    from mstar.model.rebuild import RebuildPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -477,6 +489,8 @@ class ExecutingBatch:
     step: SubmoduleStep | None = None
     # the step the batch committed last: a batch run row by row commits once per row
     committed: SubmoduleStep | None = None
+    # the node's number for this step (`VerifyLedger`), on a node that verifies drafts
+    verify_seq: int | None = None
 
     # {request_id: {input_name: [tensor]}}, what prepare_inputs reads
     per_request_input_tensors: Mapping[str, NameToTensorList] = field(
@@ -685,6 +699,9 @@ class Engine:
     # node -> its precision policy, every placed node; set by load_model, read
     # into each prefix-cache root
     _node_precisions: Mapping[str, NodePrecision] = MappingProxyType({})
+    # node -> its speculative decoding state, for the nodes that verify drafts;
+    # empty unless `load_model` set one up (and on an engine a test builds by hand)
+    _drafts: "Mapping[str, NodeDraft]" = MappingProxyType({})
 
     @property
     def device_capability(self) -> DeviceCapability:
@@ -744,6 +761,8 @@ class Engine:
         # node without a planner -> the planners of the resources it shares,
         # fixed once every planner is built (`_bind_foreign_planners`)
         self._foreign_planners: dict[str, tuple[ResidentPlanner, ...]] = {}
+        # verifying nodes whose rebuild policy `rebuild_policies` has logged as off
+        self._rebuild_off_logged: set[str] = set()
         # Nodes this rank leads (journals its moves for the others) and nodes it
         # follows (may not move pages at all — see ``offload_request``). A node
         # that is not sharded is in neither: it owns its own eviction.
@@ -766,6 +785,7 @@ class Engine:
         region_ladders: Mapping[str, Any] | None = None,
         moe_parallel: "Mapping[str, MoeParallelConfig] | None" = None,
         node_precisions: Mapping[str, NodePrecision] | None = None,
+        async_scheduling: "Mapping[str, tuple[bool, str]] | None" = None,
     ):
         """``token_ladders`` and ``region_ladders``: the serving config's
         ``prefill_token_buckets``, node -> capture walk -> ladder and node ->
@@ -962,14 +982,40 @@ class Engine:
                 # reads them back on the device (see DeviceLoopback)
                 resources[loopback.sampler].enable_device_loopback_reader()
         share_slot_rotations(self._submodules.values())
+        self._drafts = {
+            decl.node: set_up_draft(
+                decl, self._submodules[decl.node], specs_by_key, (async_scheduling or {}).get(decl.node, (True, "")),
+                take_back_keys=self._runner.take_back_keys(self._submodules[decl.node].resources),
+                resource_nodes=self._resource_nodes, chunks=node_chunks_prompts(model, decl.node),
+                combined=model_combined_walks(model) if model is not None else {},
+            )
+            for decl in model_verify_nodes(model) if decl.node in self._submodules
+        }
+        undeclared = sorted(
+            node for node, mgmt in self._submodules.items()
+            if node not in self._drafts and getattr(mgmt.submodule, "drafter", None) is not None
+        )
+        if undeclared:
+            # it would never be bound, and its node would decode as if it had none
+            raise RuntimeError(f"nodes {undeclared} hold a drafter, and the model declares no VerifyNode for them")
         if model is not None:
             self._check_rebuild_policies(model)
             self._check_host_fields(model)
 
+    def rebuild_policies(self, model: "Model") -> "dict[str, RebuildPolicy]":
+        """`rebuild_policies_of` the model, logging once for each verifying node
+        here that declared a policy."""
+        verifying = {decl.node for decl in model_verify_nodes(model)}
+        for node in sorted((verifying & model.rebuild_policies().keys() & self._submodules.keys())
+                           - self._rebuild_off_logged):
+            self._rebuild_off_logged.add(node)
+            logger.info("speculative decoding on %s: rebuild is off, so the node never drops a request", node)
+        return rebuild_policies_of(model)
+
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
         combined = model.combined_walk_of()
-        for node, policy in model.rebuild_policies().items():
+        for node, policy in self.rebuild_policies(model).items():
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
@@ -1014,6 +1060,12 @@ class Engine:
         """The dtype ``node_name`` computes in (``NodePrecision.compute_dtype``), or None."""
         return self._submodules[node_name].precision.compute_dtype
 
+    def _refuse_uncaptured_verify(self, ag_runners: Mapping[str, AcceleratorGraphRunner]) -> None:
+        """Each verifying node's checks on what capture left (`check_captures`)."""
+        for node_name, draft in self._drafts.items():
+            mgmt = self._submodules[node_name]
+            check_captures(draft, mgmt.resources[draft.sampler_key], ag_runners.get(node_name), mgmt.resident)
+
     def _build_resident_planner(self, node_name: str, runner: AcceleratorGraphRunner) -> None:
         """Put ``node_name`` on resident tables if it can and the deployment
         lets it; the startup log says why a node that named walks stays on the
@@ -1032,17 +1084,29 @@ class Engine:
             node for node, mgmt in self._submodules.items()
             if node != node_name and mgmt.submodule is not None and mgmt.submodule.resident_walks()
         }
+        draft = self._drafts.get(node_name)
         submodule_mgmt.resident, refused = build_planner(
             node_name, walks,
             {key: resources[key] for key in self._runner.order if key in resources},
             self._resource_nodes, self._device, runner.max_capture_bs(walks),
             resident_nodes=resident_nodes,
             sharded_nodes=self._tp_leader_nodes | self._tp_follower_nodes,
+            max_span=1 if draft is None else draft.decl.config.block,
         )
         if submodule_mgmt.resident is None:
+            if draft is not None and draft.asynchronous:
+                raise RuntimeError(
+                    f"speculative decoding on {node_name}: asynchronous mode needs resident planning, "
+                    f"which stays off: {refused}"
+                )
             logger.warning("resident planning stays off on %s: %s", node_name, refused)
         else:
             self._resource_planners.update(dict.fromkeys(resources, submodule_mgmt.resident))
+            if draft is not None:
+                # a request with unapplied results keeps its device length through a rewrite,
+                # and one with unrecorded results keeps its slot
+                submodule_mgmt.resident.pending = draft.ledger.pending
+                submodule_mgmt.resident.unrecorded = draft.ledger.unrecorded
         runner.bind_resident(submodule_mgmt.resident)
 
     def _bind_foreign_planners(self) -> None:
@@ -1239,6 +1303,8 @@ class Engine:
             for label, runner in runners.items() if runner.required
             for bs, tokens in runner.dropped_shapes
         ])
+        self._refuse_uncaptured_verify(ag_runners)
+
         fail_if_graphs_required([
             f"{node_name} {key}"
             for node_name, runner in ag_runners.items()
@@ -1444,8 +1510,28 @@ class Engine:
         shared = [
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
             model.preprocess_fingerprint() if model is not None else "",
+            # a drafter whose KV layers share the target's pages: it names them too
+            *(drafter_identity(decl, checkpoint_identity) for decl in model_verify_nodes(model)),
         ]
         declared = keyed_labels(model) if model is not None else {}
+        # A verify step commits its whole block before its result is known, so a page it
+        # filled could be sealed holding rejected drafts: only prompt pages are keyed there.
+        verifying = frozenset((decl.node, decl.walk) for decl in model_verify_nodes(model))
+
+        def verifies(key: str, walk: str) -> bool:
+            """A node of KV ``key`` verifies drafts on ``walk``."""
+            return bool(verifying) and any((node, walk) in verifying for node in self._resource_nodes.get(key, ()))
+
+        for key, labels in declared.items():
+            for label, kv_label in labels.items():
+                dropped = {w for w in kv_label.keys.walks if verifies(key, w)} | {
+                    w for w, _ in kv_label.growth if verifies(key, w) and kv_label.keys.growth
+                }
+                if dropped:
+                    logger.info(
+                        "prefix keys on %s/%s: walks %s verify drafts, so their tokens are not keyed",
+                        key, label, sorted(dropped),
+                    )
         self._prefix_model = type(model).__name__
         opened_keys = opened & declared.keys()
         self._log_shut_caches(specs_by_key, declared.keys() - opened, opened, instance, checkpoint is not None)
@@ -1455,6 +1541,7 @@ class Engine:
             for node in specs_by_key[key].nodes:
                 self._keyed_walks.setdefault(node, set()).update(
                     walk for label in declared[key].values() for walk in label.keys.walks
+                    if (node, walk) not in verifying
                 )
         for key, spec in specs_by_key.items():
             if key in self._resources and spec.depends_on() <= self._resources.keys():
@@ -1479,7 +1566,10 @@ class Engine:
                         parts.append(mark)
             resource.enable_prefix_cache(fingerprint(*shared, *parts), {
                 label: KeyedWalks(
-                    kv_label.keys.walks, tuple(walk for walk, _ in kv_label.growth if kv_label.keys.growth),
+                    tuple(walk for walk in kv_label.keys.walks if not verifies(key, walk)),
+                    tuple(
+                        walk for walk, _ in kv_label.growth if kv_label.keys.growth and not verifies(key, walk)
+                    ),
                 )
                 for label, kv_label in declared.get(key, {}).items()
             })
@@ -1598,6 +1688,10 @@ class Engine:
                 return
         # a step of one walk probes (or not) for every row alike
         step_probes = not mixed and walk in keyed_walks
+        # a verify row runs its last token and k drafts: a row whose own prepare (its first verify
+        # step, before it loops back) declares another span would reserve and commit too few slots
+        draft = self._drafts.get(batch.node_name) if self._drafts else None
+        block = draft.decl.config.block if draft is not None and walk == draft.walk and not mixed else None
         for i, rid in enumerate(batch.request_ids):
             row_walk = walk_of(rid) if mixed else walk
             probe_prefix = (row_walk in keyed_walks) if mixed else step_probes
@@ -1632,6 +1726,11 @@ class Engine:
                 continue
             if req_inputs is None:
                 batch.skipped_rids.add(rid)
+            elif block is not None and req_inputs.input_seq_len != block:
+                batch.register_failure(rid, RuntimeError(
+                    f"{batch.node_name}: a verify step's row runs k + 1 = {block} tokens (its last token and the "
+                    f"drafts); prepare_inputs declared {req_inputs.input_seq_len}"
+                ), walk=row_walk)
             else:
                 node_inputs.append(req_inputs)
 
@@ -1664,7 +1763,11 @@ class Engine:
         # a rebuild row leaves its request's entry for the decode step it resumes
         rebuild = batch.step_context.rebuild_rids
         rids = [rid for rid in batch.request_ids if rid not in rebuild] if rebuild else batch.request_ids
-        if batch.rows_only:
+        draft = self._drafts.get(batch.node_name) if self._drafts else None
+        if draft is not None and batch.step_context.graph_walk == draft.walk:
+            # the verify wrote each row's bonus token to its loop-back slot in the graph
+            steps.update(dict.fromkeys(rids, (batch.node_name, draft.walk)))
+        elif batch.rows_only:
             steps.update(dict.fromkeys(
                 rids, (batch.node_name, batch.step_context.graph_walk),
             ))
@@ -1998,6 +2101,10 @@ class Engine:
             if batch.admit_error is None:
                 self._record_loopback(batch)
                 batch.outputs.loopback_rids = batch.loopback_rids
+                if self._drafts and batch.verify_seq is not None:
+                    draft = self._drafts.get(batch.node_name)
+                    if draft is not None and batch.step_context.graph_walk == draft.walk:
+                        batch.outputs.verify_step = True
             batch.outputs_ready.set()
             laps.lap("record_loopback")
             return batch.outputs
@@ -2313,7 +2420,11 @@ class Engine:
             range_push("engine.admit")
         t0 = phase_start()
         try:
-            admit_outcome = self._runner.admit(step)
+            draft = self._drafts.get(batch.node_name)
+            admit_outcome = self._runner.admit(step) if draft is None else self._runner.admit(step, draft.ledger)
+            if draft is not None and kv_manager._DEBUG_ASSERTS and ctx.graph_walk == draft.walk:
+                # the step's own rows: another row may be offloaded mid-flight
+                draft.check_offsets(self._submodules[batch.node_name].resources, batch.request_ids, step)
         finally:
             phase_end("engine.admit", t0)
             if nvtx:
@@ -2417,6 +2528,15 @@ class Engine:
                     "cg_key_info() and declare_step disagree"
                 )
             step.set_ctx(ctx)
+            draft = self._drafts.get(batch.node_name)
+            if draft is not None and ctx.graph_walk == draft.walk:
+                if draft.asynchronous and ctx.resident is None:
+                    # a host plan reads the reserved length as the attention length and write slot
+                    raise RuntimeError(
+                        f"{batch.node_name}: an asynchronous verify step of {len(request_ids)} rows "
+                        "found no resident capture"
+                    )
+                draft.refuse_step(step)
             # before any copy this plan issues, the resident stage's included
             self._order_after_pre_plans()
             # promoted and inline plans per resource, apart
@@ -2560,6 +2680,20 @@ class Engine:
                     # a node sharing a resident node's resources moves its rows on the host
                     for planner in self._foreign_planners.get(batch.node_name, ()):
                         planner.note_foreign_step(step, ctx)
+                draft = self._drafts.get(batch.node_name)
+                if draft is not None:
+                    if batch.verify_seq is not None and ctx.graph_walk == draft.walk:
+                        # one result a step: a batch run row by row would commit several
+                        raise RuntimeError(f"{batch.node_name}: a verify step runs batched, not row by row")
+                    # numbered before the commit event the next pre-plan waits on; nested in engine.commit
+                    t1 = phase_start()
+                    if draft.records(ctx.graph_walk, request_ids):
+                        batch.verify_seq = draft.committed(request_ids, step, submodule_mgmt.resources)
+                    else:
+                        batch.verify_seq = draft.ledger.count_commit()
+                    phase_end("engine.verify.commit", t1)
+                    if kv_manager._DEBUG_ASSERTS and ctx.graph_walk == draft.walk:
+                        draft.check_offsets(submodule_mgmt.resources, request_ids, step)
             finally:
                 phase_end("engine.commit", t0)
                 if nvtx:
@@ -3163,6 +3297,12 @@ class Engine:
             caps.append(
                 submodule_mgmt.capture_runner.max_batch_size_for(graph_walk)
             )
+        draft = self._drafts.get(node_name)
+        if draft is not None and draft.asynchronous and graph_walk == draft.walk:
+            # every asynchronous verify step replays a resident capture: the
+            # largest bucket captured, which the ranks agreed on, caps the step
+            runner = submodule_mgmt.accelerator_graph_runner
+            caps.append(runner.max_captured_bs(graph_walk) if runner is not None else 0)
         capped = [cap for cap in caps if cap is not None]
         return min(capped) if capped else None
 
@@ -3182,6 +3322,15 @@ class Engine:
         """Why no step of this walk can replay with no host work between, or
         None. After capture: its node must run the walk on resident tables,
         carry every loop-back signal, and every resource must allow it."""
+        draft = self._drafts.get(node_name)
+        if draft is not None and graph_walk == draft.walk:
+            # the ledger numbers a verify step by the node's commit and records one accepted count a
+            # row (`VerifyLedger.record`): a launch of several replays commits once, so its take-back
+            # would undo one block's rejected tokens of every replay's. From config, alike on every rank.
+            return (
+                "it verifies drafts: the verify ledger takes back one block a row per commit, and a "
+                "repeated step commits several blocks at once"
+            )
         mgmt = self._submodules[node_name]
         if mgmt.resident is None or graph_walk not in mgmt.resident.walks:
             return "it doesn't run on resident tables (resident_walks, resident_planning)"
@@ -3515,7 +3664,10 @@ class Engine:
         step.set_ctx(batch.step_context)
         try:
             t0 = phase_start()
-            admit_outcome = self._runner.pre_admit(step)
+            draft = self._drafts.get(batch.node_name)
+            admit_outcome = (
+                self._runner.pre_admit(step) if draft is None else self._runner.pre_admit(step, draft.ledger)
+            )
             phase_end("engine.pre_admit", t0)
             if not admit_outcome.ok:
                 # exec re-drives the step and reports the failure from there
@@ -3714,10 +3866,19 @@ class Engine:
         moved = freed > 0 or self.residency(node_name, request_id) is Residency.ON_HOST
         if moved:
             self._release_resident_slot(node_name, request_id)
+            if (draft := self._drafts.get(node_name)) is not None:
+                draft.ledger.mark_offloaded(request_id)
             if node_name in self._tp_leader_nodes:
                 self._journal(MoveKind.OFFLOAD, request_id, node=node_name, at=at)
         self._runner.readmit(request_id, node_name)
         return freed
+
+    def _rid_name(self, request_id: int) -> str:
+        """The request's id string for a log line; the handle on an engine with no
+        graph runtime (one a test builds)."""
+        if self._graph_runtime is None:
+            return str(request_id)
+        return self._graph_runtime.get_rid_string(request_id)
 
     def _release_resident_slot(self, node_name: str, request_id: int) -> None:
         """An offloaded request needs no slot: a reload is written whole anyway.
@@ -3758,10 +3919,7 @@ class Engine:
         # ``Admission._evict`` and as a follower's replay, so
         # the two ranks' resident-set moves can be lined up side by side.
         # A reload only happens after an eviction, so this is not chatty.
-        logger.info(
-            "Reloaded request %s on %s",
-            self._graph_runtime.get_rid_string(request_id), node_name,
-        )
+        logger.info("Reloaded request %s on %s", self._rid_name(request_id), node_name)
         if node_name in self._tp_leader_nodes:
             self._journal(MoveKind.RELOAD, request_id, node=node_name)
         return True
@@ -3912,6 +4070,10 @@ class Engine:
                         "Replayed rank 0's offload of request %s from %s "
                         "(%d reclaimed)", wire_rid, node_name, freed,
                     )
+                # in every branch: rank 0 marked it, and its results must be due at the
+                # same admit here, whichever state this rank's copy was in
+                if (draft := self._drafts.get(node_name)) is not None:
+                    draft.ledger.mark_offloaded(rid)
             elif self.residency(node_name, rid) is not Residency.ON_HOST:
                 logger.debug(
                     "Replay: %s already resident on %s", wire_rid, node_name,
@@ -4006,12 +4168,30 @@ class Engine:
         """Never publish ``keys`` for any request (see ``StepRunner.never_publish``)."""
         self._runner.never_publish(keys)
 
+    # Speculative decoding
+
+    def synchronous_verify_nodes(self) -> frozenset[str]:
+        """Nodes that verify drafts in synchronous mode: the worker never plans
+        their next step ahead of the last one's postprocess."""
+        return frozenset(name for name, draft in self._drafts.items() if not draft.asynchronous)
+
+    def verifying_nodes(self) -> frozenset[str]:
+        """Nodes that verify drafts, in either mode."""
+        return frozenset(self._drafts)
+
+    def node_drafts(self) -> "Mapping[str, NodeDraft]":
+        """Each verifying node's speculative decoding state (`NodeDraft`), by node; only verifying nodes."""
+        return MappingProxyType(self._drafts)
+
     def remove_request(self, request_id: str) -> set[str]:
         """Tear the request down on every resource. Returns the resources it
         held pages of that the teardown hands back, which `reclaimable` counts:
         a KV cache whose pages reach the free list or are left to the prefix
         index alone. An offloaded request, or one that never ran, frees none."""
         self._loopback_steps.pop(request_id, None)
+        # first: no take-back may find the ledger holding a row whose streams are gone
+        for draft in self._drafts.values():
+            draft.remove_request(request_id)
         freed = {
             key for key, resource in self._resources.items()
             if resource.reclaimable(request_id)

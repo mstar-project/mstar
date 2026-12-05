@@ -27,6 +27,7 @@ from mstar.model.base import Model, deployment_setup, node_moe_parallel_configs,
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.device import DeviceCapability
 from mstar.utils.streams import reset_device_scheduling
+from mstar.validation.draft import async_scheduling_of
 
 logger = logging.getLogger(__name__)
 
@@ -526,6 +527,7 @@ class EngineManager:
             token_ladders=walk_ladders,
             region_ladders=region_ladders,
             node_precisions=policies,
+            async_scheduling=async_scheduling_of(model, model_config),
         )
         if not all(isinstance(flag, bool) for flag in override_mixed.values()):
             raise ValueError(f"can_override_mixed_max_tokens takes node -> true/false, not {override_mixed!r}")
