@@ -47,6 +47,8 @@ SNAPSHOT = {
         ["rewritable", "KEYWORD_ONLY", 'False'],
         ["labels", "KEYWORD_ONLY", "frozenset({'main'})"],
         ["positions", "KEYWORD_ONLY", 'None'],
+        ["start_lengths", "KEYWORD_ONLY", 'None'],
+        ["kept_windows", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
         ["largest", "KEYWORD_ONLY", '{}'],
     ],
@@ -60,6 +62,7 @@ SNAPSHOT = {
         ["advance", "KEYWORD_ONLY", 'None'],
         ["position_ids", "KEYWORD_ONLY", 'None'],
         ["host", "KEYWORD_ONLY", '{}'],
+        ["starts", "KEYWORD_ONLY", '{}'],
         ["verify", "KEYWORD_ONLY", 'False'],
     ],
     "Attend": [
@@ -68,8 +71,12 @@ SNAPSHOT = {
     ],
     "Bidirectional": [
         ["kept_window", "KEYWORD_ONLY", 'False'],
+        ["last_first", "KEYWORD_ONLY", 'False'],
     ],
     "Block": [],
+    "BlockCausal": [
+        ["size", "POSITIONAL_OR_KEYWORD", None],
+    ],
     "Causal": [],
     "CausalConv": [
         ["activation", "KEYWORD_ONLY", "'silu'"],
@@ -101,6 +108,7 @@ SNAPSHOT = {
     "KeptWindow": [
         ["sink", "POSITIONAL_OR_KEYWORD", None],
         ["window", "KEYWORD_ONLY", None],
+        ["grows", "KEYWORD_ONLY", 'None'],
     ],
     "KimiDelta": [
         ["lower_bound", "KEYWORD_ONLY", None],
@@ -227,6 +235,8 @@ SNAPSHOT = {
         ["min_p", "KEYWORD_ONLY", 'False'],
         ["eos_ids", "KEYWORD_ONLY", '()'],
         ["draws", "KEYWORD_ONLY", '1'],
+        ["repetition_window", "KEYWORD_ONLY", '0'],
+        ["top_p_first", "KEYWORD_ONLY", 'False'],
     ],
     "Segment": [
         ["request_id", "POSITIONAL_OR_KEYWORD", None],

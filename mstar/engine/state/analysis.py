@@ -15,6 +15,7 @@ from mstar.engine.state.contract import (
     Array,
     Bidirectional,
     Block,
+    BlockCausal,
     Read,
     Sampler,
     Selected,
@@ -134,9 +135,9 @@ def _array_problems(array: Array) -> list[str]:
     for key, read in array.reads.items():
         if isinstance(read.mask, Block) and array.max_len != 0:
             problems.append(f"{where}.reads[{key!r}].mask: Block needs max_len 0, and max_len is {array.max_len}")
-        elif not isinstance(read.mask, Block) and array.max_len == 0:
-            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block read, "
-                            f"and this one is {type(read.mask).__name__}")
+        elif not isinstance(read.mask, Block | BlockCausal) and array.max_len == 0:
+            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block or "
+                            f"BlockCausal read, and this one is {type(read.mask).__name__}")
         if array.verify_span > 1 and read.mask.sees_step_whole:
             problems.append(f"{where}.verify_span: {array.verify_span} beside reads[{key!r}]. "
                             f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds")
@@ -179,8 +180,12 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
 
 def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
     by_name = {array.name: array for array in arrays}
+    named = {read.queries for array in arrays for read in array.reads.values()}
     problems: list[str] = []
     for array in arrays:
+        if array.max_len == 0 and not array.reads and array.name not in named:
+            problems.append(f"Array {array.name!r}.reads: with max_len 0 and no reads, the array only lays out another "
+                            f"read's queries, and no read's queries names {array.name!r}")
         for key, read in array.reads.items():
             if read.queries is None:
                 continue
@@ -509,7 +514,7 @@ def _canonical(value):
         return sorted(value)
     if isinstance(value, list | tuple):
         return [_canonical(item) for item in value]
-    if isinstance(value, torch.dtype) or get_origin(value) is tuple:
+    if isinstance(value, torch.dtype | range) or get_origin(value) is tuple:
         return str(value)
     if isinstance(value, type):
         return value.__name__

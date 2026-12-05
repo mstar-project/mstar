@@ -24,6 +24,7 @@ from torch._dynamo.utils import counters
 from mstar.engine import state
 from mstar.engine.resources.attn.base import AttentionManager
 from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv.bounded.config import StreamPosition
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.position.manager import RopeManager
@@ -38,13 +39,16 @@ from mstar.engine.state import (
     Array,
     ArrayStep,
     Attend,
+    Bidirectional,
     Block,
     Causal,
     CausalConv,
     Entry,
     Fork,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
+    Layout,
     Mamba2,
     Positions,
     Read,
@@ -75,6 +79,7 @@ from mstar.engine.state.adapters import (
     _resolve,
     build_handle,
     build_specs,
+    kv_layouts,
     state_steps,
 )
 from mstar.engine.state.calls import ArrayHandle, SamplerHandle
@@ -2046,3 +2051,253 @@ def test_a_region_s_rows_reach_a_value_with_host_fields():
     _region(h, [1])
     h.check_step(step)
     h.end_step(step)
+
+
+# An unbounded array whose rows begin from shared starts, read through a kept window.
+
+
+def _started(**overrides) -> Array:
+    return _unbounded(**{
+        "reads": {"enc": Read(mask=Bidirectional(kept_window=True), op=Attend(q_heads=HEADS), packed=False)},
+        "start_lengths": range(2, 5), "kept_windows": {"enc": KeptWindow(1, window=2, grows="sink")}, **overrides,
+    })
+
+
+def _start(n: int, dtype=torch.float32) -> dict[str, torch.Tensor]:
+    return {field: torch.randn(2, n, HEADS, BOUNDED_DIM, dtype=dtype) for field in ("k", "v")}
+
+
+def _with_starts(*lengths) -> tuple[ArrayHandle, BoundedKVManager, list[dict[str, torch.Tensor]]]:
+    h, kv = _bounded(_started())
+    starts = [_start(n) for n in lengths]
+    h.set_starts(starts)
+    return h, kv, starts
+
+
+def test_each_row_reads_the_start_its_step_names():
+    """Row 1 begins from the 3-entry start and row 2 from the 2-entry one. The read hands the manager both, laid out as
+    the layer's source, and each row's position names its own."""
+    h, kv, starts = _with_starts(2, 3)
+    step = _bounded_step(h, kv, spans=(2, 2), enc_kv=ArrayStep(starts={1: 1, 2: 0}))
+    assert step.steps[h.name].positions == {
+        1: StreamPosition(source_len=3, written=0, source=1), 2: StreamPosition(source_len=2, written=0, source=0),
+    }
+    q, k, v, _ = _frames(rows=2)
+    bias = torch.randn(2, HEADS, 2, 16)
+    h.add(6, k=k, v=v)
+    out = h.read(6, q, distance_bias=bias)
+    direct = BoundedKVManager(kv.config, torch.device("cpu"), torch.float32)
+    assert direct.admit(step.steps[h.name], step.ctx).ok
+    direct.plan(step.steps[h.name], step.ctx)
+    source = torch.zeros(2, 1, HEADS, 3, 2 * BOUNDED_DIM)
+    for i, start in enumerate(starts):
+        source[i, 0, :, :start["k"].shape[1]] = torch.cat([start["k"][1], start["v"][1]], dim=-1).transpose(0, 1)
+    expected = direct.attend(1, q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), source, rel_bias=bias)
+    assert torch.equal(out, expected), "each row attends its own start, then its step's entries"
+
+
+def test_a_region_takes_a_rows_start_from_the_open_step():
+    """The node's step names each row's start once, and a region's step inside it names none."""
+    h, kv, _ = _with_starts(2, 3)
+    _bounded_step(h, kv, spans=(2,), enc_kv=ArrayStep(starts={1: 1}))
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)]), {h.name: h})
+    assert region.steps[h.name].positions[1] == StreamPosition(source_len=3, written=0, source=1), (
+        "the region would plan row 1 as padding, with no start"
+    )
+
+
+def test_set_starts_after_the_first_step_is_refused():
+    h, kv, starts = _with_starts(2)
+    _bounded_step(h, kv, enc_kv=ArrayStep(starts={1: 0}))
+    _refused(r"Array 'enc_kv': set_starts after the handle's first step", lambda: h.set_starts(starts))
+
+
+def test_a_start_of_a_length_outside_start_lengths_is_refused():
+    h, _ = _bounded(_started())
+    _refused(rf"Array 'enc_kv': start 0's k is \(2, 5, {HEADS}, {BOUNDED_DIM}\), and a start is \(layers 2, n, heads "
+             rf"{HEADS}, head_dim {BOUNDED_DIM}\) with n in range\(2, 5\)", lambda: h.set_starts([_start(5)]))
+
+
+def test_a_start_in_another_dtype_than_the_cache_is_refused():
+    h, _ = _bounded(_started())
+    _refused(r"Array 'enc_kv': start 0's k is torch.float16, and the bounded KV holds torch.float32",
+             lambda: h.set_starts([_start(3, dtype=torch.float16)]))
+
+
+def test_a_real_row_with_no_start_is_refused():
+    """The bounded KV would plan it as padding, and it would attend none of its start."""
+    h, _, _ = _with_starts(2)
+    _refused(r"Array 'enc_kv': rows \[1\] begin from no start", lambda: _begin(h, segments=[Segment(1, "main", 2)]))
+
+
+def test_a_capture_s_rows_begin_from_no_start():
+    h, _, _ = _with_starts(2)
+    step = state_steps(_step(h, segments=[Segment("dummy", "main", 2)], ctx=_ctx(capture=True, rows=("dummy",))),
+                       {h.name: h})
+    h.begin_step(step)
+    assert step.steps[h.name].positions == {}, "a capture's rows are padding, which the bounded KV plans as such"
+
+
+def test_a_start_past_those_set_is_refused():
+    h, _, _ = _with_starts(2)
+    _refused(r"Array 'enc_kv': row 1 begins from start 1, and set_starts gave 1", lambda: state_steps(
+        _step(h, segments=[Segment(1, "main", 2)], enc_kv=ArrayStep(starts={1: 1})), {h.name: h},
+    ))
+
+
+def test_starts_on_an_array_with_no_start_lengths_are_refused():
+    h, _ = _bounded()
+    _refused(r"Array 'enc_kv': a step names starts, and the array declares no start_lengths",
+             lambda: _begin(h, enc_kv=ArrayStep(starts={1: 0})))
+
+
+def test_a_layout_that_sizes_an_unbounded_kept_window_is_refused():
+    with pytest.raises(RuntimeError, match=r"state_layout\['enc_kv'\]\['main'\]\.kept_windows: an unbounded array"):
+        kv_layouts([_started()], {"enc_kv": {"main": Layout(kept_windows={"enc": KeptWindow(1, window=2)})}}, {})
+
+
+def test_a_row_at_span_0_reads_its_adds_and_stores_none():
+    """A stream's last window attends its own entries and adds none to what the window keeps: it lists its row at
+    span 0, whose adds the bounded KV reads whole and stores none of."""
+    q, k, v, bias = _frames(t=3)
+    reads = []
+    for span in (3, 0):
+        h, kv = _bounded()
+        step = _bounded_step(h, kv, spans=(span,))
+        for layer in sorted(h.array.layers):
+            h.add(layer, k=k, v=v)
+            reads.append(h.read(layer, q, distance_bias=bias))
+        h.check_step(step)
+        kv.commit(step.steps[h.name], step.ctx)
+    assert all(map(torch.equal, reads[:2], reads[2:])), "a row at span 0 would read fewer of its adds"
+    assert kv.written(1) == 0 and not kv.layer(0).any() and not kv.layer(1).any(), "a row at span 0 kept its adds"
+
+
+# A region run eagerly inside the open step: its calls answer for its own step, as a replay's would.
+
+
+def _eager_value_region(h, pool, rows) -> SubmoduleStep:
+    """A region's step over ``rows`` at span 1, planned and opened on ``h`` inside its open step, as an eager run of
+    the region opens it."""
+    segments = [Segment(rid, "main", 1) for rid in rows]
+    _, ctx = _plan(pool, segments)
+    region = _step(h, segments=segments, ctx=ctx)
+    h.begin_region(region)
+    return region
+
+
+def test_two_regions_run_eagerly_in_one_step_each_answer_for_their_own_calls():
+    """Two windows' regions each read and write the Value; counted as the open step's, the second read would come
+    after the first write, and the second write would write its fields twice."""
+    h, pool = _plain_value()
+    step, _, _ = _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
+    for rid in (1, 2):
+        region = _eager_value_region(h, pool, [rid])
+        h.read(0)
+        h.write(0, x=torch.full((1, 2, 3), float(rid)), n=torch.tensor([rid]))
+        h.end_region(region, ran=True)
+    h.check_step(step)
+    assert h._step is step, "the handle would answer for the last region rather than the open step"
+
+
+def test_an_eager_region_that_leaves_a_field_unwritten_is_refused_at_its_end():
+    h, pool = _plain_value()
+    step, _, _ = _value_step(h, pool, [Segment(1, "main", 1)])
+    region = _eager_value_region(h, pool, [1])
+    h.write(0, x=torch.ones(1, 2, 3))
+    _refused(r"Array 'state': layer 0's fields \['n'\] are unwritten in a kept step for rows \[1\]",
+             lambda: h.end_region(region, ran=True))
+    assert h._step is step and h._open, "a refused region would leave the handle answering for it"
+
+
+def test_two_bounded_regions_run_eagerly_in_one_step_each_add_once_per_layer():
+    """A step's full windows and its last ones run in two regions, each adding to every layer once."""
+    h, kv = _bounded()
+    step = _bounded_step(h, kv, spans=(2, 2))
+    for rid in (1, 2):
+        region = state_steps(_step(h, segments=[Segment(rid, "main", 2)], ctx=_ctx(rows=(rid,))), {h.name: h})
+        kv.plan(region.steps[h.name], region.ctx)
+        h.begin_region(region)
+        q, k, v, bias = _frames()
+        for layer in (3, 6):
+            h.add(layer, k=k, v=v)
+            h.read(layer, q, distance_bias=bias)
+        h.end_region(region, ran=True)
+    h.check_step(step)
+
+
+def test_an_eager_region_takes_its_rows_starts_from_the_step_it_runs_in():
+    """The node's step names each row's start, and a region run eagerly inside it answers for its own step, whose rows
+    still begin from those starts."""
+    h, kv, _ = _with_starts(2, 3)
+    _bounded_step(h, kv, spans=(2,), enc_kv=ArrayStep(starts={1: 1}))
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)]), {h.name: h})
+    kv.plan(region.steps[h.name], region.ctx)
+    h.begin_region(region)
+    q, k, v, _ = _frames()
+    for layer in (3, 6):
+        h.add(layer, k=k, v=v)
+        h.read(layer, q, distance_bias=torch.randn(1, HEADS, 2, 16))
+    h.end_region(region, ran=True)
+
+
+def test_an_add_the_open_step_holds_for_its_read_is_not_the_region_s():
+    """A region run eagerly between the open step's add and its read starts with nothing held, and the open step gets
+    its add back after."""
+    h, kv = _bounded()
+    _bounded_step(h, kv, spans=(2,))
+    q, k, v, bias = _frames()
+    h.add(3, k=k, v=v)
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)], ctx=_ctx(rows=(1,))), {h.name: h})
+    kv.plan(region.steps[h.name], region.ctx)
+    h.begin_region(region)
+    for layer in (6, 3):
+        h.add(layer, k=k, v=v)
+        h.read(layer, q, distance_bias=bias)
+    h.end_region(region, ran=True)
+    assert h._held_layer == 3, "the open step would lose the add its layer 3 read takes"
+
+
+def test_a_region_one_handle_refuses_hands_every_handle_the_open_step_back():
+    """The first handle refuses the region's calls at its end; the next still answers for the open step again, rather
+    than for a region step that has ended."""
+    value, pool = _plain_value()
+    bounded, kv = _bounded()
+    segments = [Segment(1, "main", 1)]
+    _, ctx = _plan(pool, segments)
+
+    def opened() -> SubmoduleStep:
+        step = state_steps(_step(value, bounded, segments=segments, ctx=ctx), {h.name: h for h in (value, bounded)})
+        assert kv.admit(step.steps[bounded.name], ctx).ok
+        kv.plan(step.steps[bounded.name], ctx)
+        step.set_state_handles((value, bounded))
+        return step
+
+    step = opened()
+    step.begin_calls()
+    region = opened()
+    region.begin_region_calls()
+    _refused(r"Array 'state': layer 0's fields", lambda: region.end_region_calls(ran=True))
+    assert all(h._step is step and h._open and h._outer is None for h in (value, bounded)), (
+        "a handle after the refusing one would still answer for the region's step"
+    )
+
+
+def test_a_region_run_eagerly_leaves_the_open_step_s_calls_as_they_were():
+    """Every field the open step's calls set is back after a region that made calls of its own, so a field `begin_step`
+    sets that the handle doesn't set aside would show here. The open step reads and the region only writes, so each
+    call set differs between them. Only the rows the region gave entries are new."""
+    h, pool = _plain_value()
+    _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
+    h.read(0)
+    before = {name: value.copy() if isinstance(value, set | dict) else value for name, value in vars(h).items()}
+    region = _eager_value_region(h, pool, [2])
+    h.write(0, x=torch.full((1, 2, 3), 2.0), n=torch.tensor([2]))
+    h.end_region(region, ran=True)
+    after = vars(h)
+    moved = sorted(
+        name for name, value in before.items() if name != "_region_rows"
+        and not (after[name] is value or not isinstance(value, torch.Tensor) and after[name] == value)
+    )
+    assert moved == [], f"the open step's {moved} would carry the region's calls"
+    assert h._region_rows == {(2, "main")}, "the region's row would not count as given its entries"
