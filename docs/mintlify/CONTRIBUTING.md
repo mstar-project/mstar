@@ -41,6 +41,24 @@ For catalog edits, check launch keys against `DEFAULT_CONFIGS`, placement agains
 shipped YAML and extras against `pyproject.toml`. A fact you can't find in the code
 stays out, and so does a number nobody measured.
 
+### Page types
+
+The site follows [Diátaxis](https://diataxis.fr), which sorts pages by what the reader
+is doing:
+
+- **Tutorial**, for learning by doing. Quickstart takes a new user from install to a
+  first reply.
+- **How-to guide**, for a task the reader already has in mind. The Run a deployment
+  pages, the model recipes and Port a model are how-to guides.
+- **Reference**, for looking up a fact. The Reference group holds the flags, config
+  keys, environment variables, routes and metrics, and Supported models lists every
+  launch key.
+- **Explanation**, for understanding why. When to use M* and How a request runs are
+  explanations.
+
+Keep each page to one type. A guide that needs a table of keys links to the reference
+page, and one that needs the background links to the explanation.
+
 ### Page layout
 
 - A page's title matches its sidebar label. Headings name the task or the idea, such as
@@ -53,8 +71,7 @@ stays out, and so does a number nobody measured.
   `<AccordionGroup>`. Accordion titles show backticks literally, so leave them out. A
   warning the reader must not miss goes in a `<Warning>` or `<Note>`, never in an
   accordion.
-- Each fact lives on one page, and other pages link to it. Flags, config keys,
-  environment variables, routes and metrics live on the reference pages.
+- Each fact lives on one page, and other pages link to it.
 - Link within the site as `/page` or `/page#section-id`.
 - No table scrolls sideways in a 1280 px window.
 
