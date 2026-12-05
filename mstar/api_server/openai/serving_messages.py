@@ -2,9 +2,9 @@
 translated onto the chat path: the request becomes a chat request for the
 model's adapter, and its ``reply`` events come back as a message or its
 server-sent events. What the model cannot serve is a 400, not dropped: images
-and documents, server tools, redacted thinking, a final assistant turn
-(prefill) and unknown fields. ``metadata`` and ``cache_control`` are hints and
-drop.
+and documents, server tools, a client tool's ``strict`` schema, redacted
+thinking, a final assistant turn (prefill) and unknown fields. ``metadata`` and
+a block's ``cache_control`` are hints and drop.
 
 Where the APIs differ:
 
@@ -18,7 +18,11 @@ Where the APIs differ:
   search returns go to the template, which lists a deferred tool once a result
   references it (both GLM templates do). A result that mixes references with
   text names each referenced tool in the text.
-* A reply's ``thinking`` block carries an empty ``signature``.
+* A reply's ``thinking`` block carries an empty ``signature`` (a stream's ends
+  in a ``signature_delta`` of one): the reasoning is not signed, and a past
+  turn's thinking is read whatever its signature. ``thinking.display``
+  ``omitted`` sends the blocks empty; ``summarized`` and ``updates`` send the
+  reasoning whole, as nothing summarizes it.
 * A call cut off by ``max_tokens`` has no ``input``: the message leaves it
   out, and the stream ends inside its ``input_json_delta`` pieces.
 * Stop sequences match the answer's text, not the thinking or a call's input.
@@ -257,6 +261,8 @@ def _tools(tools) -> list[dict]:
             raise ValueError(f"tools take client tools with an input_schema; {kind!r} is a server tool")
         if not isinstance(tool.get("name"), str) or not isinstance(tool.get("input_schema"), dict):
             raise ValueError(f"a tool needs a name and an input_schema object; got {tool!r}")
+        if tool.get("strict"):
+            raise ValueError(f"tool {tool['name']!r}: strict schemas need constrained decoding; send strict: false")
         fn = {"name": tool["name"], "parameters": tool["input_schema"]}
         if tool.get("description"):
             fn["description"] = tool["description"]
@@ -316,16 +322,24 @@ def _output_config(config, efforts: tuple[str, ...]) -> dict:
         _EFFORT_RANK[effort], efforts, f"output_config.effort={effort!r}")}
 
 
+def _omits_thinking(thinking) -> bool:
+    """``thinking.display: "omitted"``: the reply's thinking blocks go out empty."""
+    return isinstance(thinking, dict) and thinking.get("type") != "disabled" and thinking.get("display") == "omitted"
+
+
 def _thinking(thinking, max_tokens) -> bool | None:
     if thinking is None:
         return None
     kind = thinking.get("type") if isinstance(thinking, dict) else None
     if kind == "disabled":
         return False
+    if kind not in ("enabled", "adaptive"):
+        raise ValueError(f"thinking takes type enabled, adaptive or disabled; got {thinking!r}")
+    display = thinking.get("display")
+    if display not in (None, "summarized", "omitted", "updates"):
+        raise ValueError(f"thinking.display takes summarized, omitted or updates; got {display!r}")
     if kind == "adaptive":
         return True
-    if kind != "enabled":
-        raise ValueError(f"thinking takes type enabled, adaptive or disabled; got {thinking!r}")
     budget = thinking.get("budget_tokens")
     if not isinstance(budget, int) or isinstance(budget, bool) or budget < 1024:
         raise ValueError(f"thinking.budget_tokens must be an integer of at least 1024; got {budget!r}")
@@ -342,11 +356,12 @@ async def create_message(api, model_name, adapter, body, raw_request=None):
     request_id = rid("msg")
     model_name = reply.submit(api, request_id, model_name, req, args)
     usage = reply.Usage()
+    omit = _omits_thinking(body.get("thinking"))
     if req.stream:
         events = await reply.stream_events(api, request_id, raw_request, parser, stops, usage)
-        return reply.sse_response(api, request_id, _stream(model_name, request_id, events, usage))
+        return reply.sse_response(api, request_id, _stream(model_name, request_id, events, usage, omit))
     events = reply.reply_events(api, request_id, parser, stops, usage)
-    return _message(model_name, request_id, await reply.collect(events, raw_request))
+    return _message(model_name, request_id, await reply.collect(events, raw_request), omit)
 
 
 async def count_tokens(api, adapter, body) -> dict:
@@ -388,12 +403,12 @@ def _stop(finish: reply.Finish) -> dict:
     return {"stop_reason": _STOP_REASONS.get(finish.reason, "end_turn"), "stop_sequence": None}
 
 
-def _message(model_name, request_id, events) -> dict:
+def _message(model_name, request_id, events, omit_thinking=False) -> dict:
     finish = events[-1]
     content = []
     for run in reply.runs(events):
         if run.kind == "reasoning":
-            content.append({"type": "thinking", "thinking": run.text, "signature": ""})
+            content.append({"type": "thinking", "thinking": "" if omit_thinking else run.text, "signature": ""})
         elif run.kind == "content":
             content.append({"type": "text", "text": run.text})
         else:
@@ -413,9 +428,11 @@ def _message(model_name, request_id, events) -> dict:
     }
 
 
-async def _stream(model_name, request_id, events, usage: reply.Usage):
+async def _stream(model_name, request_id, events, usage: reply.Usage, omit_thinking=False):
     """The Messages stream. ``message_start`` goes out with the first block,
-    not before it, as clients time the first token from the first event."""
+    not before it, as clients time the first token from the first event. A
+    thinking block ends in a ``signature_delta``, as Anthropic's do, of an empty
+    signature; with ``omit_thinking`` it has no ``thinking_delta``."""
     started = False
     block = None  # the open block's kind: "thinking", "text" or "tool_use"
     index = -1
@@ -440,8 +457,9 @@ async def _stream(model_name, request_id, events, usage: reply.Usage):
         nonlocal block
         if block is None:
             return []
+        out = [delta({"type": "signature_delta", "signature": ""})] if block == "thinking" else []
         block = None
-        return [sse({"type": "content_block_stop", "index": index}, "content_block_stop")]
+        return [*out, sse({"type": "content_block_stop", "index": index}, "content_block_stop")]
 
     def delta(d: dict) -> str:
         return sse({"type": "content_block_delta", "index": index, "delta": d}, "content_block_delta")
@@ -463,7 +481,8 @@ async def _stream(model_name, request_id, events, usage: reply.Usage):
             elif "reasoning_content" in e:
                 if block != "thinking":
                     out += open_block("thinking", {"type": "thinking", "thinking": "", "signature": ""})
-                out.append(delta({"type": "thinking_delta", "thinking": e["reasoning_content"]}))
+                if not omit_thinking:
+                    out.append(delta({"type": "thinking_delta", "thinking": e["reasoning_content"]}))
             elif "content" in e:
                 if block != "text":
                     out += open_block("text", {"type": "text", "text": ""})

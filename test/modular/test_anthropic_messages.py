@@ -289,6 +289,8 @@ def test_tool_choice_maps_onto_chat(choice, want):
     (_body(output_config={"format": {"type": "json_schema", "schema": {}}}), "constrained decoding"),
     (_body(output_config={"effort": "extreme"}), "output_config.effort"),
     (_body(prefix_cache="no"), "prefix_cache"),
+    (_body(tools=[{**WEATHER, "strict": True}]), "strict schemas need constrained decoding"),
+    (_body(thinking={"type": "adaptive", "display": "full"}), "thinking.display"),
     (_body(messages=[{"role": "user", "content": "hi"}] * 10_001), "at most 10000 messages"),
     (_body(tools=[WEATHER] * 1_001), "at most 1000 tools"),
     (_body(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * 100_001}]),
@@ -434,6 +436,27 @@ def test_the_stream_is_anthropics_event_sequence(client_and_stub):
     assert order.index(("content_block_stop", 0)) < order.index(("content_block_start", 1))
     assert events[-2]["delta"] == {"stop_reason": "tool_use", "stop_sequence": None}
     assert events[-2]["usage"] == {"output_tokens": 15}
+    # a thinking block ends in a signature_delta, as Anthropic's do, of an empty signature
+    thinking = [e for e in events if e.get("index") == 0]
+    assert [e["type"] for e in thinking[-2:]] == ["content_block_delta", "content_block_stop"]
+    assert thinking[-2]["delta"] == {"type": "signature_delta", "signature": ""}
+
+
+@pytest.mark.parametrize("display, shown", [("omitted", False), ("summarized", True), ("updates", True)])
+def test_thinking_display_omitted_sends_empty_thinking_blocks(client_and_stub, display, shown):
+    """summarized and updates get the reasoning whole, as nothing summarizes it."""
+    client, stub = client_and_stub
+    for stream in (False, True):
+        stub.next_chunks = _usage_chunks((b"secret plan</think>", 3), (b"Hi.", 1))
+        r = client.post("/v1/messages", json=_body(thinking={"type": "adaptive", "display": display},
+                                                   stream=stream))
+        assert ("secret plan" in r.text) is shown
+        if not stream:
+            assert r.json()["content"][0] == {"type": "thinking", "thinking": "secret plan" if shown else "",
+                                              "signature": ""}
+        else:
+            kinds = [e["delta"]["type"] for e in _events(r.text) if e["type"] == "content_block_delta"]
+            assert kinds == ["thinking_delta"] * shown + ["signature_delta", "text_delta"]
 
 
 def test_a_stream_reports_a_failure_in_band(client_and_stub):

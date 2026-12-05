@@ -2,9 +2,9 @@
 //! Code: a port of `serving_messages.py` (#813). The request becomes a chat for
 //! the model's adapter ([`request`]), and the reply comes back as a message or
 //! its server-sent events ([`reply`]). What the model cannot serve is a 400,
-//! not dropped: images and documents, server tools, redacted thinking, a final
-//! assistant turn (prefill) and unknown fields. `metadata` and `cache_control`
-//! are hints and drop.
+//! not dropped: images and documents, server tools, a client tool's `strict`
+//! schema, redacted thinking, a final assistant turn (prefill) and unknown
+//! fields. `metadata` and a block's `cache_control` are hints and drop.
 //!
 //! Where the APIs differ:
 //! * `thinking` absent leaves the model's default, where Anthropic does not
@@ -12,7 +12,11 @@
 //!   not enforced. `output_config.effort` picks the template's reasoning level.
 //! * `context_management` is served for keeping every thinking block, which the
 //!   template is told to do; other edits are a 400.
-//! * A reply's `thinking` block carries an empty `signature`.
+//! * A reply's `thinking` block carries an empty `signature` (a stream's ends in
+//!   a `signature_delta` of one): the reasoning is not signed, and a past turn's
+//!   thinking is read whatever its signature. `thinking.display` `omitted` sends
+//!   the blocks empty; `summarized` and `updates` send the reasoning whole, as
+//!   nothing summarizes it.
 //! * A call cut off by `max_tokens` has no `input`: the message leaves it out,
 //!   and the stream ends inside its `input_json_delta` pieces.
 //! * Stop sequences match the answer's text, not the thinking or a call's input.
@@ -94,7 +98,7 @@ pub async fn messages(State(st): State<AppState>, body: Result<Bytes, BytesRejec
     };
     let stream = sub.req.stream.unwrap_or(false);
     let request_id = rid("msg");
-    let format = MessageReply::new(request_id.clone(), sub.model);
+    let format = MessageReply::new(request_id.clone(), sub.model, translated.omit_thinking);
     crate::reply::serve(
         &st,
         sub.args,
