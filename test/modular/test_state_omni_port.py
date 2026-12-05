@@ -97,7 +97,10 @@ def _reference(c: Qwen3OmniModelConfig) -> list:
         )),
         AttentionSpec(resource_key=THINKER_ATTN, nodes={"Thinker"}, config=AttentionConfig(kv_cache=THINKER_KV)),
         AttentionSpec(resource_key=TALKER_ATTN, nodes={"Talker"}, config=AttentionConfig(kv_cache=TALKER_KV)),
-        PositionSpec(resource_key=THINKER_POS, nodes={"Thinker"}, config=PositionConfig(kv_cache=THINKER_KV)),
+        # the Thinker's layers apply their own 3D MRoPE, so nothing rotates through it
+        PositionSpec(
+            resource_key=THINKER_POS, nodes={"Thinker"}, config=PositionConfig(kv_cache=THINKER_KV, rotates=False),
+        ),
         # the four fields its layers passed per call, which the contract's `Rope` holds
         PositionSpec(resource_key=TALKER_POS, nodes={"Talker"}, config=replace(
             PositionConfig(kv_cache=TALKER_KV), rope_theta=1_000_000.0, low_freq_factor=1.0, high_freq_factor=1.0,

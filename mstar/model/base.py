@@ -25,6 +25,7 @@ from mstar.distributed.base import (
     mesh_groups,
     node_group_axis_sizes,
 )
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import NodeResourceSpec, ResourceReqConfig
 from mstar.engine.resources.kv.config import RetentionPolicy, Span, SpanKind
 from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG, LORA_DIGEST_KWARG
@@ -627,23 +628,12 @@ def built_resources(specs: list[NodeResourceSpec]) -> list[NodeResourceSpec]:
     return built
 
 
-def parse_autocast_dtype(value) -> torch.dtype | None:
-    """The serving YAML's ``autocast_dtype``, spelled as a string (``float16``). ``null``
-    stays None, as the serving config passed it before dtypes were parsed."""
-    if value is None or isinstance(value, torch.dtype):
-        return value
-    dtype = getattr(torch, str(value).removeprefix("torch."), None)
-    if not isinstance(dtype, torch.dtype):
-        raise ValueError(f"autocast_dtype {value!r} is not a torch dtype (e.g. bfloat16, float16)")
-    return dtype
-
-
 def deployment_setup(model: "Model", model_config: dict) -> "StateSetup":
     """The `StateSetup` ``model_config`` asks for, raising its first problem, for callers that skip
     ``validate_deployment``, which reports them all."""
     from mstar.engine.state.adapters import state_setup
 
-    setup, problems = state_setup(model_config, model.declare_state())
+    setup, problems = state_setup(model_config, model.declare_state(), model.kernel_settings())
     if problems:
         raise ValueError(problems[0])
     return setup
@@ -854,7 +844,8 @@ class Model(ABC):
         """By read, update or array name, what the engine doesn't pick itself yet: ``splits``, ``decode_fmha`` and
         ``decode_tensor_cores`` on a read of an array that keeps entries, ``splits`` on a GatedDeltaNet, the capture
         sizes and the ``backend`` of a ``Block`` read, and a pool's default size, ``max_num_pages`` on a paged array
-        and ``max_slots`` on a Value with tensor fields. A deployment's ``resources:`` block overrides each pool size.
+        and ``max_slots`` on a Value with tensor fields, or ``max_slots_of`` naming a paged array whose pages size it.
+        A deployment's ``resources:`` block overrides each pool size.
 
         A pure function of the model's config and the deployment's settings, as `declare_state` is, since each process
         calls it.
@@ -1284,7 +1275,7 @@ class Model(ABC):
     @abstractmethod
     def get_submodule(
         self, node_name: str, device="cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         moe_parallel: "MoeParallelConfig | None" = None, cfg_group=None,
     ) -> torch.nn.Module | None:
         """Return the nn.Module for this node, or None for dummy mode.
@@ -1305,17 +1296,13 @@ class Model(ABC):
         node's routed experts. Passed only for a node in ``ep_enabled_nodes``
         whose group sets one; build MoE layers with ``instantiate_moe_block``.
 
-        ``autocast_dtype`` is the dtype this node's params should be
-        allocated in. Models that build on the meta device must cast the
-        meta module to this dtype *before* ``to_empty(device)`` so storage
-        is allocated directly in the target dtype — casting after
-        ``to_empty`` first materialises every param in the meta default
-        (float32), doubling the load-time VRAM peak. It is always the
-        model-wide dtype (``get_autocast_dtype``, or YAML ``autocast_dtype``):
-        the submodule does not exist yet, so a node with ``disable_autocast``
-        gets it too. The engine manager's cast afterwards keeps such a node in
-        whatever dtype it was built in, and moves a node with its own
-        ``get_autocast_dtype`` to that dtype.
+        ``precision`` is the node's policy as the deployment resolved it
+        (``get_node_precision`` with ``nodes.<name>.precision`` over it).
+        Allocate each param in its final dtype before the checkpoint loads into
+        it, usually by building on the meta device and calling
+        `materialize(module, precision, device)` in place of ``to_empty``. The
+        engine manager then applies the policy to the returned module
+        (`apply_loaded_precision`).
         """
         pass
 
@@ -1348,11 +1335,21 @@ class Model(ABC):
         """
         return None
 
-    def get_autocast_dtype(self):
-        """The model-wide dtype nodes are cast to and autocast in. ``None``
-        runs every node without autocast, in the dtype it was built in; YAML
-        ``autocast_dtype`` may then only be ``null``."""
-        return torch.bfloat16
+    def session_node(self, model_kwargs: Mapping[str, Any]) -> str | None:
+        """The node whose session store this request reads or writes, or None when it names no session."""
+        return None
+
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """``node_name``'s precision policy: its param dtype, the modules kept
+        fp32, and whether its forward runs under autocast. Known before the
+        submodule exists, so ``get_submodule`` can build in it. A deployment may
+        tighten it under ``nodes.<name>.precision``.
+
+        Default: bf16 params, no autocast. Override it per node; a node that
+        needs fp32 somewhere says so in ``fp32_modules`` or in its own code.
+        """
+        del node_name
+        return NodePrecision(torch.bfloat16)
 
     def get_output_sample_rate(self, modality: str = "audio") -> int:
         """Sample rate (Hz) of audio output produced by ``postprocess``.

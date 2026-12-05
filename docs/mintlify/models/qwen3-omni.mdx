@@ -1,0 +1,135 @@
+---
+title: "Qwen3-Omni"
+description: "Get a text answer and a spoken answer from the same chat turn."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/qwen3-omni" />
+
+Use Qwen3-Omni for a conversation that returns text and optionally a spoken reply. It accepts text, images, audio and video. To have written words read verbatim, choose a [speech synthesis model](/models#speech-generation-and-conversation).
+
+The model runs in stages. The audio and vision encoders feed the Thinker, an LLM that writes the text reply. The Talker, a smaller LLM, turns the Thinker's output into codec tokens, and its code predictor fills in each frame's other codebooks. Code2Wav decodes the tokens to audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill_audio" }] },
+    { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
+    { name: "Thinker", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill_text" }, { name: "prefill_audio" }, { name: "prefill_vision" },
+        { name: "thinker_decode", loop: "once per token", out: "text" }, { text: "1 more for text-only replies" }] },
+    { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_last_prefill" }, { name: "talker_decode", loop: "once per frame" }] },
+    { name: "Code2Wav", role: "dec",
+      walks: [{ name: "code2wav_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "audio_encoder", to: "Thinker" },
+    { from: "vision_encoder", to: "Thinker" },
+    { from: "Thinker", to: "Talker", kind: "stream" },
+    { from: "Talker", to: "Code2Wav", kind: "stream" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The default uses two GPUs. Two 80 GB GPUs such as the H100 need the 80 GB config, and one 80 GB GPU holds every stage with a smaller shared context pool.
+
+<a id="run-qwen3-omni"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="qwen3_omni" request="spoken-reply" checkpoints={[
+  {"key": "qwen3_omni", "label": "Qwen3-Omni-30B-A3B-Instruct", "anchor": "run-qwen3-omni", "weights": "https://huggingface.co/Qwen/Qwen3-Omni-30B-A3B-Instruct",
+   "configs": [
+     {"file": "qwen3omni_2gpu.yaml", "gpus": 2, "name": "Default", "layout": "Thinker and encoders on GPU 1, Talker and Code2Wav on GPU 0", "use": "1,024 Thinker KV pages (128k tokens) plus 1,024 host pages.", "tested": "2× H200, Nov 2026"},
+     {"file": "qwen3omni_colocated.yaml", "gpus": 1, "name": "All stages together", "layout": "Every stage on one GPU", "use": "One 80 GB GPU. Its 176-page Thinker pool holds about 22k tokens of prompt and output, shared by all requests."},
+     {"file": "qwen3omni_2gpu_h100.yaml", "gpus": 2, "name": "For 80 GB GPUs", "layout": "As the default, with the encoders on the Talker's GPU", "use": "Two 80 GB GPUs such as the H100. 512 Thinker pages (64k tokens) plus 1,024 host pages."},
+     {"file": "qwen3omni_2gpu_large_kv.yaml", "gpus": 2, "name": "Large KV pool", "layout": "As the default", "use": "H200-class GPUs whose concurrent requests hold more than 128k tokens of Thinker KV. 2,048 pages (256k tokens), with no host pages and no request cap. Set max_concurrent_requests, 8 for requests of up to 32k tokens, or requests wait until they time out once the pool is full."},
+     {"file": "qwen3omni_pd_2gpu.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Thinker prefill on GPU 0 with the other stages, Thinker decode on GPU 1"},
+     {"file": "qwen3omni.yaml", "gpus": 3, "name": "One stage per GPU", "layout": "Encoders and Code2Wav on one GPU, the Thinker and the Talker on one each"},
+     {"file": "qwen3omni_pd_disaggregated.yaml", "gpus": 3, "name": "Prefill, decode and Talker apart", "layout": "Thinker prefill on GPU 0, Thinker decode on GPU 1, Talker on GPU 2"},
+     {"file": "qwen3omni_thinker_tp2.yaml", "gpus": 3, "name": "Thinker TP2", "layout": "The Thinker split over two GPUs"},
+     {"file": "qwen3omni_thinker_ep2.yaml", "gpus": 3, "name": "Thinker EP2", "layout": "The Thinker at TP2 with expert-parallel MoE", "use": "Each Thinker GPU holds 64 of the 128 experts at full width, and attention stays TP."},
+     {"file": "qwen3omni_full_tp2.yaml", "gpus": 4, "name": "Thinker and Talker TP2", "layout": "Both LLMs split over two GPUs each"},
+     {"file": "qwen3omni_thinker_tp4_sp2.yaml", "gpus": 8, "name": "Long prompts", "layout": "The Thinker at TP4 × SP2", "use": "A prefill of at least 16384 tokens splits over each SP pair."}]}
+]} />
+
+In every config, a request's prompt and output together can use up to the Thinker's `max_position_embeddings` in the checkpoint's `config.json`, 65536 on the released checkpoint, as long as the KV pool holds them.
+
+## Send a request {#request}
+
+### Ask for a spoken reply {#spoken-reply}
+
+Save a picture as `scene.png`. The SDK prints the text reply and writes the spoken reply to a WAV. curl saves the spoken reply as raw mono 16-bit PCM at 24 kHz.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    text='Describe this picture in one sentence.',
+    images='scene.png',
+    input_modalities=('image', 'text'),
+    output_modalities=('text', 'audio'),
+)
+reply.audio.to_wav("reply.wav")
+print(reply.text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Describe this picture in one sentence.' \
+  -F files=@scene.png \
+  --form-string input_modalities=image,text \
+  --form-string output_modalities=text,audio \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs go in `model_kwargs` on `/generate` and in `extra_body` on the OpenAI routes.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voice` | `Ethan` | The Talker's speaker, from the checkpoint. An unknown name is refused with the supported list. |
+| `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` | the checkpoint's | Plain keys set the Thinker, except on `/v1/audio/speech`, where `temperature` and `top_p` set the Talker. |
+| `thinker_*`, `talker_*`, `code_predictor_*` | the checkpoint's, else built-in | The same knobs for one stage on every route, such as `talker_top_k`. A stage key wins over a plain one. |
+| `max_output_tokens` | the checkpoint's | The Thinker's output budget. |
+| `talker_max_output_tokens` | the checkpoint's | The Talker's output budget, 4096 on the released checkpoint. |
+| `ignore_eos` | `false` | Decode past the Thinker's stop token. |
+| `seed` | | Seeds the request's sampling. |
+
+<Accordion title="Deployment knobs in the YAML">
+
+| Knob | Default | Effect |
+|---|---|---|
+| `model_kwargs.codec_chunk_schedule` | `[12, 13]` | The sizes of the first streamed audio chunks, in codec frames. The first holds 12 frames (0.96 s) and the second 13. After them, each chunk holds `codec_chunk_frames` (25) new frames. Code2Wav decodes each chunk with up to `codec_left_context_frames` (25) earlier frames as context. `[]` starts with a 25-frame chunk: first audio comes later, and the Talker needs less headroom over real time. |
+| `resources.thinker_kv.max_num_pages`, `cpu_offload_pages` | per config | Thinker KV pool in 128-token pages, and host pages a full pool moves a request to. |
+| `max_concurrent_requests` | unset | A full GPU pool moves a running request to the host pages. Where that can free nothing (no host pages, as in `large_kv`, or full ones), requests wait until they time out, so set the cap to the GPU pages over the pages of the longest request. For requests of up to 32k tokens: 8 for `large_kv`, 4 for the default, 2 for the H100 config. |
+| `prefill_token_buckets` | `{Thinker: {prefill_text: [128 ... 2048]}}` | The Thinker's captured text and audio prefill ladder. A longer step runs eagerly. See [Config reference](/reference/config). |
+| `resources.vision_attn.flashinfer_backend`, `resources.audio_attn.flashinfer_backend` | unset | The encoders' FlashInfer kernel, such as `cutlass`. Unset, the GPU's kernel table or FlashInfer's own `auto` picks. |
+
+</Accordion>
+
+## Limits {#limits}
+
+- `/v1/audio/speech` returns the audio of the model's spoken reply to `input`, not `input` read aloud. Use a TTS model to read text.
+- The Talker batches at most 32 requests. Past that, requests queue, and a request's playback can pause when the Talker falls below real time.
+- An encoder step past its largest captured bucket (8192 vision patches, about one 1920x1080 image, or 4096 audio tokens) runs eagerly.
+- A clip under 1 s is zero-padded to a full chunk before the encoder's convolutions, so its embeddings differ from Hugging Face's for a clip encoded alone.
+- The Thinker's fused q/k norm and RoPE run in fp32 and round once, so outputs are close to Hugging Face's but not bit-exact.

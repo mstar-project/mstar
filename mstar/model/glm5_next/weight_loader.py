@@ -183,7 +183,7 @@ def build_glm5_next_stacked_params(
 
 
 # Parameter-name suffixes the checkpoint stores in fp32 and that must stay
-# fp32 after ``model.to(autocast_dtype)`` narrows every float param to bf16.
+# fp32 after ``model.to(dtype)`` narrows every float param to bf16.
 FP32_PARAM_SUFFIXES = (
     "e_score_correction_bias",  # DeepSeek-V3 router selection bias
     "_scale_inv",               # fp8 block scales

@@ -51,6 +51,7 @@ import torch.nn.functional as F
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources.kv.config import DEFAULT_PAGE_SIZE
 from mstar.engine.state import (
     Array,
@@ -874,29 +875,43 @@ class NemotronDuplexModel(Model):
     # Submodule loading
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        if node_name == "nano_llm":
+            return NodePrecision(torch.bfloat16)
+        if node_name == "eartts_talker":
+            # bf16 without autocast; the talker's fp32 norms, pooling and MoG
+            # sampling are explicit (components/eartts_talker.py), and the codec
+            # it decodes with is bf16 with its inverse STFT in fp32
+            return NodePrecision(torch.bfloat16)
+        if node_name == "conformer_encoder":
+            # the shared FastConformer (also canary / parakeet) still takes its
+            # fp32 LayerNorms and softmax from autocast
+            return NodePrecision(torch.bfloat16, autocast=True)
+        raise ValueError(f"Unknown Nemotron duplex node {node_name!r}")
+
     def get_submodule(
         self,
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         **kwargs,
     ) -> NodeSubmodule | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
-        submodule = self._create_submodule(node_name, device, autocast_dtype=autocast_dtype)
+        submodule = self._create_submodule(node_name, device, precision)
         self._submodule_cache[node_name] = submodule
         return submodule
 
     def _create_submodule(
-        self, node_name: str, device: str, autocast_dtype: torch.dtype | None = None,
+        self, node_name: str, device: str, precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name == "nano_llm":
-            return self._create_nano_submodule(device, autocast_dtype=autocast_dtype)
+            return self._create_nano_submodule(device, precision)
         if node_name == "conformer_encoder":
-            return self._create_conformer_submodule(device, autocast_dtype=autocast_dtype)
+            return self._create_conformer_submodule(device, precision)
         if node_name == "eartts_talker":
-            return self._create_talker_submodule(device, autocast_dtype=autocast_dtype)
+            return self._create_talker_submodule(device, precision)
         return None
 
     def _json_config(self, local_dir: str) -> NemotronDuplexConfig:
@@ -932,8 +947,11 @@ class NemotronDuplexModel(Model):
                     f"the checkpoint's config.json sizes resources.{key} as {needed}, not as declared ({declared})"
                 )
 
-    def _build_and_load(self, module: torch.nn.Module, device: str, autocast_dtype, local_dir: str):
-        """meta-build -> cast -> materialize -> load the module's checkpoint subtree.
+    def _build_and_load(
+        self, module: torch.nn.Module, device: str, precision: NodePrecision, local_dir: str, at: str,
+    ):
+        """meta-build -> materialize -> load the module's checkpoint subtree.
+        ``at`` is the module's path in its node, as `materialize` takes it.
 
         Each component's ``load_weights`` streams the single composite
         ``model.safetensors`` and keeps only its own subtree. Every checkpoint
@@ -942,27 +960,21 @@ class NemotronDuplexModel(Model):
         """
         from mstar.model.loader import load_weights
 
-        if autocast_dtype is not None:
-            module = module.to(autocast_dtype)
-        module.to_empty(device=device)
+        module = materialize(module, precision, device, at)
         load_weights(module, local_dir, device=device)
         return module.eval()
 
-    def _create_nano_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_nano_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.nemotron_duplex.components.nemotron_h import NemotronHForCausalLM
         from mstar.model.nemotron_duplex.submodules import NemotronHLLMSubmodule
 
         local_dir = _resolve_local_hf_snapshot(self.model_path_hf, cache_dir=self.cache_dir)
         with torch.device("meta"):
             language_model = NemotronHForCausalLM(self.config.nano)
-        language_model = self._build_and_load(language_model, device, autocast_dtype, local_dir)
+        language_model = self._build_and_load(language_model, device, precision, local_dir, "language_model")
         return NemotronHLLMSubmodule(language_model=language_model, config=self.config)
 
-    def _create_conformer_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_conformer_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.components.fastconformer import load_nemo_perception
         from mstar.model.components.fastconformer_stream import FastConformerStreamSubmodule
         from mstar.model.loader.iterators import iter_safetensors_shards
@@ -973,7 +985,7 @@ class NemotronDuplexModel(Model):
         weights = ((name.removeprefix(prefix), tensor)
                    for name, tensor in iter_safetensors_shards(local_dir, device=device, prefix=prefix))
         encoder, proj, log_mel = load_nemo_perception(
-            stt.encoder, stt.output_dim, weights, device=device, dtype=autocast_dtype,
+            stt.encoder, stt.output_dim, weights, device=device, dtype=precision.param_dtype,
             kv_key=ENCODER_KV, conv_key=ENCODER_STATE, **stt.log_mel_settings,
         )
         return FastConformerStreamSubmodule(
@@ -981,9 +993,7 @@ class NemotronDuplexModel(Model):
             front_key=ENCODER_FRONT, stream_key=ENCODER_STREAM, batch_sizes=SESSION_BATCH_SIZES,
         )
 
-    def _create_talker_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
-    ) -> NodeSubmodule:
+    def _create_talker_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.nemotron_duplex.components.audio_codec import AudioCodec
         from mstar.model.nemotron_duplex.components.eartts_talker import EarTTSTalker
         from mstar.model.nemotron_duplex.submodules import EarTTSTalkerSubmodule
@@ -993,10 +1003,9 @@ class NemotronDuplexModel(Model):
         with torch.device("meta"):
             talker = EarTTSTalker(cfg.eartts)
             codec = AudioCodec(cfg.codec)
-        talker = self._build_and_load(talker, device, autocast_dtype, local_dir)
-        # the codec decodes in the talker's step, in the engine's dtype like the
-        # talker (it turns autocast off itself)
-        codec = self._build_and_load(codec, device, autocast_dtype, local_dir)
+        talker = self._build_and_load(talker, device, precision, local_dir, "talker")
+        # the codec decodes in the talker's step, in the talker's dtype
+        codec = self._build_and_load(codec, device, precision, local_dir, "codec")
         from mstar.model.nemotron_duplex.components.eartts_talker import build_char_vocab, subword_to_char_ids
         tok = self._talker_tokenizer()
         cv = build_char_vocab(tok)
