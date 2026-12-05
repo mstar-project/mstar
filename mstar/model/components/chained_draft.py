@@ -1,5 +1,6 @@
 """The chain a drafter that drafts one token a pass runs over a verify block: each pass reads the
-last pass's output and draft, so a drafter supplies only its head and how its output becomes a draft."""
+last pass's output and draft, so a drafter supplies only its head and how its output becomes a draft. And
+where a prompt step's rows end, for such a drafter's prefill."""
 from __future__ import annotations
 
 from collections.abc import Callable
@@ -40,7 +41,23 @@ def kept_rows(block: torch.Tensor, accepted: torch.Tensor) -> torch.Tensor:
     return torch.arange(n, device=block.device) * width + accepted
 
 
+@torch.compiler.disable
+def prompt_last_rows(attn, tokens: int, device: torch.device, label: str = "main") -> tuple[torch.Tensor, torch.Tensor]:
+    """Each row's last token index in a packed prompt step of ``tokens``, from the query offsets ``attn`` (the
+    step's attention resource) planned (`qo_indptr_buf`), and where the row writes a per-row value into a
+    ``tokens + 1`` buffer: its last index, or for a padding row (no tokens of its own) the sink at ``tokens``,
+    so no padding row lands on a real row's. A plan of one-token rows keeps no query offsets: then every row
+    is its own last."""
+    qo = attn.qo_indptr_buf(label)
+    if qo is None:
+        last = torch.arange(tokens, device=device)
+        return last, last
+    qo = qo.long()
+    last = qo[1:] - 1
+    return last, torch.where(qo[1:] > qo[:-1], last, torch.full_like(last, tokens))
+
+
 def at_last_rows(values: torch.Tensor, at: torch.Tensor, tokens: int) -> torch.Tensor:
-    """``[tokens]``: each prompt's ``values`` entry at its last row (`AttentionManager.prompt_last_rows`'s
-    ``at``; a padding row's goes to the sink, then dropped), zeros elsewhere."""
+    """``[tokens]``: each prompt's ``values`` entry at its last row (`prompt_last_rows`'s ``at``; a padding
+    row's goes to the sink, then dropped), zeros elsewhere."""
     return values.new_zeros(tokens + 1).index_copy(0, at, values)[:tokens]

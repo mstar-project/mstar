@@ -35,7 +35,7 @@ from mstar.engine.resources.draft.drafter import (
 from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 from mstar.engine.resources.taps.config import TapSpec, TapStep
-from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows
+from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows, prompt_last_rows
 from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl
 
 logger = logging.getLogger(__name__)
@@ -305,7 +305,7 @@ class Eagle3Drafter(nn.Module, HostedDrafter):
         last chunk."""
         input_ids, sampled = inputs.input_ids, inputs.sampled
         tokens = input_ids.shape[0]
-        last, at = inputs.resources[self.decl.attn_key].prompt_last_rows(tokens, input_ids.device, LABEL)
+        last, at = prompt_last_rows(inputs.resources[self.decl.attn_key], tokens, input_ids.device, LABEL)
         # -1 marks a prompt's last row (a padding row's writes go to the sink at ``tokens``)
         fill = at_last_rows(sampled.reshape(-1).to(input_ids.dtype), at, tokens)
         following = inputs.tensors[DRAFT_FOLLOWING]

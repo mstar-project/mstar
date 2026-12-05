@@ -1,13 +1,12 @@
-"""The pieces a drafter that drafts one token a pass is built from (`mstar.model.components.chained_draft`) and
-`AttentionManager.prompt_last_rows`, which places a prompt step's per-row values: each against a plain
-reference, on the CPU."""
+"""The pieces a drafter that drafts one token a pass is built from (`mstar.model.components.chained_draft`),
+`prompt_last_rows`, which places a prompt step's per-row values, among them: each against a plain reference, on
+the CPU."""
 from __future__ import annotations
 
 import pytest
 import torch
 
-from mstar.engine.resources.attn.base import AttentionManager
-from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows
+from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows, prompt_last_rows
 
 HIDDEN, VOCAB, ROWS = 4, 13, 3
 
@@ -98,14 +97,11 @@ class _Attn:
     def qo_indptr_buf(self, label="main"):
         return self.qo
 
-    # the real one, over this plan's offsets
-    prompt_last_rows = AttentionManager.prompt_last_rows
-
 
 def test_a_padded_prompt_steps_padding_rows_leave_the_real_rows_values():
     """A captured packed step pads with rows of no tokens, whose last index is the last real row's: their
     per-row values go to the sink, not over it."""
-    last, at = _Attn(torch.tensor([0, 3, 7, 7, 7])).prompt_last_rows(7, torch.device("cpu"))
+    last, at = prompt_last_rows(_Attn(torch.tensor([0, 3, 7, 7, 7])), 7, torch.device("cpu"))
     assert last.tolist() == [2, 6, 6, 6] and at.tolist() == [2, 6, 7, 7]
     assert at_last_rows(torch.tensor([11, 22, 99, 98]), at, 7).tolist() == [0, 0, 11, 0, 0, 0, 22]
 
@@ -113,6 +109,6 @@ def test_a_padded_prompt_steps_padding_rows_leave_the_real_rows_values():
 @pytest.mark.parametrize("qo", [torch.tensor([0, 1, 2, 3]), None], ids=["planned", "no_offsets"])
 def test_a_prompt_step_of_one_token_rows_has_every_row_its_own_last(qo):
     """A step whose rows are one token each, planned with offsets or (an eager step) without."""
-    last, at = _Attn(qo).prompt_last_rows(3, torch.device("cpu"))
+    last, at = prompt_last_rows(_Attn(qo), 3, torch.device("cpu"))
     assert last.tolist() == [0, 1, 2] and at.tolist() == [0, 1, 2]
     assert at_last_rows(torch.tensor([11, 22, 33]), at, 3).tolist() == [11, 22, 33]
