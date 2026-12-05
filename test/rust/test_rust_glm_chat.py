@@ -268,17 +268,14 @@ class _GlmStub(_StubAPIServer):
 
 
 class _CountingModel:
-    """``process_prompt`` as count_tokens calls it: a "prompt" whose length is
-    that of its arguments written out, the template's messages and tools in
+    """``count_prompt_tokens`` as count_tokens calls it: a "prompt" whose length
+    is that of its arguments written out, the template's messages and tools in
     their order, so two frontends count alike only for the same arguments."""
 
-    def process_prompt(self, text, input_modalities, output_modalities, prompt_parts=None, **model_kwargs):
-        from types import SimpleNamespace
-
+    def count_prompt_tokens(self, text, input_modalities, output_modalities, prompt_parts=None, **model_kwargs):
         parts = [asdict(p) for p in prompt_parts or []]
         kwargs = {k: model_kwargs[k] for k in sorted(model_kwargs)}
-        n = len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
-        return {"text_inputs": [SimpleNamespace(numel=lambda: n)]}
+        return len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
 
 
 # what differs per request, per frontend: ids, timestamps, a call's id

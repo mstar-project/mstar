@@ -1106,6 +1106,22 @@ class Model(ABC):
         """
         pass
 
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        """The tokens ``process_prompt`` renders a prompt to, for Anthropic's
+        ``count_tokens``. A client counts to learn whether a conversation still
+        fits, so a model whose ``process_prompt`` refuses a prompt past its
+        serving limit overrides this to count without that refusal."""
+        out = self.process_prompt(prompt, input_modalities, output_modalities, prompt_parts=prompt_parts, **kwargs)
+        tensors = out.new_input_tensors if isinstance(out, ProcessPromptOutput) else out
+        return sum(ids.numel() for ids in tensors.get("text_inputs", ()))
+
     def prompt_tokens(self, tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) -> int:
         """A response's ``usage.prompt_tokens``: the positions the prompt fills,
         attachments included, as OpenAI and vLLM count them. ``tensors`` and

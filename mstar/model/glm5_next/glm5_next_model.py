@@ -46,7 +46,7 @@ from mstar.model.glm5_next.config import (
     SAMPLER,
     Glm5NextModelConfig,
 )
-from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, render_chat_template
+from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, PromptPart, render_chat_template
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -315,15 +315,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     f"repetition_penalty={sampling.repetition_penalty}); serve with mtp_num_draft_tokens: 0"
                 )
 
-        if self._tokenizer_mode == "byte":
-            # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO;
-            # the reply prefix (a forced tool call) follows the prompt
-            vocab = self.config.vocab_size
-            text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
-            input_ids = torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
-        else:
-            input_ids = render_chat_template(
-                self.tokenizer, prompt, kwargs.get("prompt_parts"), kwargs, GLM_TEMPLATE_KWARGS)
+        input_ids = self._prompt_ids(prompt, kwargs.get("prompt_parts"), kwargs)
 
         # Decode runs at least one step, and one more may already be scheduled
         # when it stops, so the prompt leaves two steps' tokens of the context
@@ -357,6 +349,28 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         return ProcessPromptOutput(
             {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
         )
+
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        # the prompt process_prompt renders, past the context limit too
+        if prompt is None:
+            return 0
+        return self._prompt_ids(prompt, prompt_parts, normalize_generation_kwargs(kwargs)).numel()
+
+    def _prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, kwargs: dict) -> torch.Tensor:
+        if self._tokenizer_mode == "byte":
+            # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO;
+            # the reply prefix (a forced tool call) follows the prompt
+            vocab = self.config.vocab_size
+            text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
+            return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
+        return render_chat_template(self.tokenizer, prompt, prompt_parts, kwargs, GLM_TEMPLATE_KWARGS)
 
     def max_decode_steps(self) -> int:
         """Decode iterations a one-token prompt can run before its context

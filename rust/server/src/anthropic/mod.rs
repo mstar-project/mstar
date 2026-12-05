@@ -97,17 +97,20 @@ pub async fn messages(State(st): State<AppState>, body: Result<Bytes, BytesRejec
     .await
 }
 
-/// The most `count_tokens` calls rendered at once. Each renders its prompt on
-/// the API server and generates nothing, so it runs outside the admission cap;
-/// a flood waits here instead of queueing there.
+/// The most `count_tokens` calls worked on at once, as many as the Python
+/// side's counting threads (`serving_messages.COUNT_THREADS`). Each renders its
+/// prompt on the API server and generates nothing, so it runs outside the
+/// admission cap; a flood waits here, before its body is read, instead of
+/// queueing there.
 static COUNTING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(8);
 
 /// `POST /v1/messages/count_tokens`: `input_tokens` of the prompt the request
-/// renders, counted by the model's own `process_prompt` behind the bridge.
-pub async fn count_tokens(
-    State(st): State<AppState>,
-    body: Result<Bytes, BytesRejection>,
-) -> Response {
+/// renders, past the model's serving limit too, counted behind the bridge as
+/// the Python route counts it (`serving_messages.prompt_tokens`).
+pub async fn count_tokens(State(st): State<AppState>, request: axum::extract::Request) -> Response {
+    // the semaphore is never closed, so this always holds a permit
+    let _permit = COUNTING.acquire().await;
+    let body = axum::extract::FromRequest::from_request(request, &st).await;
     let (adapter, body) = match read(&st, body) {
         Ok(read) => read,
         Err(r) => return r,
@@ -116,14 +119,18 @@ pub async fn count_tokens(
         Ok(translated) => translated.chat,
         Err(e) => return error(400, &scrub_paths(&e)),
     };
+    let model = req.model.clone();
     let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
     let args = match crate::blocking(move || adapter.chat_to_request(&req, &dir, remote)).await {
         Ok(args) => args,
         Err(e) => return error(400, &scrub_paths(&e)),
     };
     crate::schedule_upload_cleanup(&st.upload_dir, &args);
-    // the semaphore is never closed, so this always holds a permit
-    let _permit = COUNTING.acquire().await;
+    // the LoRA adapter its model names is checked as generation checks it; the
+    // count is the prompt's, whichever adapter would run it
+    if let Err(e) = st.served.select(model.as_deref(), &mut args.model_kwargs.clone()) {
+        return error(400, &scrub_paths(&e));
+    }
     let Some(bridge) = &st.bridge else {
         return error(
             503,

@@ -457,34 +457,58 @@ def test_count_tokens_counts_what_the_real_model_returns(client_and_stub, model_
     assert r.json() == {"input_tokens": out.new_input_tensors["text_inputs"][0].numel()}
 
 
-@pytest.mark.xfail(strict=True, reason="count_tokens runs process_prompt, which refuses a prompt past the "
-                   "context limit as a 400 instead of counting it; follow-up")
-def test_count_tokens_counts_a_prompt_past_the_context_limit(client_and_stub):
-    """A client counts to learn whether a conversation still fits, so the count is the answer."""
+@pytest.mark.parametrize("model_name", ["glm52", "glm5_next"])
+def test_count_tokens_counts_a_prompt_past_the_serving_limit(client_and_stub, model_name):
+    """A client counts to learn whether a conversation still fits, so the count is
+    the answer, where generation refuses the prompt."""
+    from mstar.api_server.openai import serving_messages
+    from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
     from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
+    from mstar.model.glm52.glm52_model import Glm52Model
 
     client, stub = client_and_stub
-    stub.model_name = "glm5_next"
-    stub.model = Glm5NextModel(model_path_hf="", tokenizer_mode="byte")
-    text = "x" * (stub.model.config.context_limit + 1)
-    r = client.post("/v1/messages/count_tokens", json={"messages": [{"role": "user", "content": text}]})
+    stub.model_name = model_name
+    if model_name == "glm52":
+        stub.model = Glm52Model("", tokenizer_mode="byte", config_variant="full")
+        limit = stub.model.config.max_prompt_tokens
+    else:
+        stub.model = Glm5NextModel(model_path_hf="", tokenizer_mode="byte")
+        limit = stub.model.config.context_limit
+    body = {"messages": [{"role": "user", "content": "x" * (limit + 1)}]}
+    r = client.post("/v1/messages/count_tokens", json=body)
     assert r.status_code == 200, r.text
-    assert r.json()["input_tokens"] >= len(text)
+    assert r.json()["input_tokens"] > limit
+    req, _ = serving_messages.to_chat_request(body, counting=True)
+    args = ADAPTER_REGISTRY[model_name].chat_to_request(req, None)
+    with pytest.raises(ValueError, match="served with at most"):
+        stub.model.process_prompt(args.text, args.input_modalities, args.output_modalities, **args.model_kwargs)
 
 
-def test_count_tokens_renders_the_prompt_as_the_request_does(client_and_stub):
-    """process_prompt gets what the data worker passes it for the request, each turn's
-    role included, and nothing is submitted."""
+def test_count_tokens_checks_the_lora_adapter_its_model_names(client_and_stub):
+    """As generation checks it, so an unknown adapter is not counted and then refused."""
     import torch
 
     client, stub = client_and_stub
+    stub.served_models = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32})
+    stub.model.count_prompt_tokens = lambda *a, **kw: torch.zeros(3).numel()
+    body = {"messages": [{"role": "user", "content": "hi"}]}
+    assert client.post("/v1/messages/count_tokens", json={**body, "model": "sql"}).json() == {"input_tokens": 3}
+    r = client.post("/v1/messages/count_tokens", json={**body, "model": "nope"})
+    assert r.status_code == 400 and "unknown LoRA adapter" in r.json()["error"]["message"]
+    assert r.json() == client.post("/v1/messages", json={**body, "model": "nope", "max_tokens": 8}).json()
+
+
+def test_count_tokens_renders_the_prompt_as_the_request_does(client_and_stub):
+    """The model counts what the data worker renders for the request, each turn's
+    role included, and nothing is submitted."""
+    client, stub = client_and_stub
     calls = []
 
-    def process_prompt(text, input_modalities, output_modalities, **kw):
+    def count_prompt_tokens(text, input_modalities, output_modalities, **kw):
         calls.append(((text, input_modalities, output_modalities), kw))
-        return {"text_inputs": [torch.zeros(3, dtype=torch.long)]}
+        return 3
 
-    stub.model.process_prompt = process_prompt
+    stub.model.count_prompt_tokens = count_prompt_tokens
     body = {"system": "Be brief.", "tools": [WEATHER],
             "messages": [{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hello."},
                          {"role": "user", "content": "bye"}]}

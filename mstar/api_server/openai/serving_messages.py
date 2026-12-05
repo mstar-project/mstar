@@ -32,9 +32,15 @@ import json
 from mstar.api_server.openai import reply
 from mstar.api_server.openai._util import rid, sse
 from mstar.api_server.openai.protocol import ChatCompletionRequest
-from mstar.model.base import ProcessPromptOutput
+from mstar.utils.threads import ThreadPool
 
-_FIELDS = {"model", "messages", "system", "max_tokens", "stop_sequences", "stream", "temperature", "top_p",
+# count_tokens renders and tokenizes on these threads, on either frontend, as many
+# at once as mstar-server's permits (anthropic::COUNTING): a flood of counts waits
+# here rather than filling the executor every to_thread call shares
+COUNT_THREADS = 8
+_counting = ThreadPool(max_workers=COUNT_THREADS, thread_name_prefix="mstar-count")
+
+_FIELDS ={"model", "messages", "system", "max_tokens", "stop_sequences", "stream", "temperature", "top_p",
            "top_k", "tools", "tool_choice", "thinking", "metadata", "context_management", "output_config",
            "prefix_cache"}
 _COUNT_FIELDS = {"model", "messages", "system", "tools", "tool_choice", "thinking", "context_management",
@@ -318,16 +324,33 @@ async def create_message(api, model_name, adapter, body, raw_request=None):
 
 
 async def count_tokens(api, adapter, body) -> dict:
-    """``input_tokens`` of the prompt a Messages request renders: the model's
-    own ``process_prompt``, called as the data worker calls it."""
+    """``input_tokens`` of the prompt a Messages request renders, past the
+    model's serving limit too (``prompt_tokens``). Translated and counted on
+    the counting threads."""
+    return {"input_tokens": await on_counting_threads(_count, api, adapter, body)}
+
+
+def _count(api, adapter, body) -> int:
     req, _ = to_chat_request(body, counting=True, efforts=adapter.reasoning_efforts)
     args = adapter.chat_to_request(req, api.upload_dir)
-    tensors = await asyncio.to_thread(
-        api.model.process_prompt, args.text, args.input_modalities, args.output_modalities,
-        prompt_parts=args.prompt_parts, **args.model_kwargs)
-    if isinstance(tensors, ProcessPromptOutput):  # a model that also lays out its KV
-        tensors = tensors.new_input_tensors
-    return {"input_tokens": sum(t.numel() for t in tensors.get("text_inputs", []))}
+    # the LoRA adapter its model names is checked as generation checks it; the
+    # count is the prompt's, whichever adapter would run it
+    api.lora_kwargs(req.model, args.model_kwargs)
+    return prompt_tokens(api.model, args.text, args.input_modalities, args.output_modalities, args.prompt_parts,
+                         args.model_kwargs)
+
+
+async def on_counting_threads(fn, *args):
+    return await asyncio.get_running_loop().run_in_executor(_counting, fn, *args)
+
+
+def prompt_tokens(model, text, input_modalities, output_modalities, prompt_parts, model_kwargs) -> int:
+    """The tokens ``model`` renders a submission's prompt to, as the data worker
+    would, but past its serving limit too (``Model.count_prompt_tokens``): a
+    client counts to learn whether a conversation still fits. Both frontends'
+    ``count_tokens`` count with this."""
+    return model.count_prompt_tokens(text, input_modalities, output_modalities, prompt_parts=prompt_parts,
+                                     **(model_kwargs or {}))
 
 
 def _stop(finish: reply.Finish) -> dict:
