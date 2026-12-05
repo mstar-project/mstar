@@ -3222,13 +3222,17 @@ rows, and today a step’s forks must all name the same rows. A fork shares the 
 append-only array and copies a Value’s entry.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">placeholders</span></code> (<code class="docutils literal notranslate"><span class="pre">sink</span></code>): <code class="docutils literal notranslate"><span class="pre">(row,</span> <span class="pre">label)</span></code> pairs that hold a place but read and keep
 nothing.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">eager_add=True</span></code> (<code class="docutils literal notranslate"><span class="pre">eager_write</span></code>): the step’s adds run outside any captured graph, for
-example in <code class="docutils literal notranslate"><span class="pre">preprocess</span></code> before the replay. Their addressing stays an ordinary plan rather
-than the slot’s static buffers, which are sized for the bucket’s in-graph tokens. Whisper’s
-prefill uses it to write its 1500-token encoder context while replaying a graph sized by
-its few prompt tokens. The reads of such a step attend the pages alone, so one that needs the
-step’s own k and v (an attention through an exchange, a context-parallel pool on a multi-token
-step, the dense backend) is refused at the first add.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">eager_add=True</span></code> (<code class="docutils literal notranslate"><span class="pre">eager_write</span></code>): the step’s calls on the array run outside any
+captured graph. A paged array’s adds run before the replay, for example in <code class="docutils literal notranslate"><span class="pre">preprocess</span></code>.
+Their addressing stays an ordinary plan rather than the slot’s static buffers, which are
+sized for the bucket’s in-graph tokens. Whisper’s prefill uses it to write its 1500-token
+encoder context while replaying a graph sized by its few prompt tokens. The reads of such a
+step attend the pages alone, so one that needs the step’s own k and v (an attention through
+an exchange, a context-parallel pool on a multi-token step, the dense backend) is refused at
+the first add. A Value’s read and write run after the forward, in the node’s
+<code class="docutils literal notranslate"><span class="pre">after_forward</span></code>, before the step commits. A capture then needs no write, and every other
+step, replays included, checks that the step wrote the fields no update op writes. A Value
+whose update ops write every field is refused.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fixed_layout=True</span></code> (<code class="docutils literal notranslate"><span class="pre">fixed_layout</span></code>): every replay of the step’s capture bucket lays its
 rows out as the capture did, so a ragged self-attention may capture a kernel that bakes the
 layout in (cuDNN). A resource’s step takes it only if every read on the resource declares it.</p></li>
@@ -3361,10 +3365,7 @@ predictor’s frame-local KV is scratch.</p>
 <p>A model on the contract reads no <code class="docutils literal notranslate"><span class="pre">node_resources</span></code>, <code class="docutils literal notranslate"><span class="pre">engine_inputs.resources</span></code>,
 <code class="docutils literal notranslate"><span class="pre">request_state</span></code> or <code class="docutils literal notranslate"><span class="pre">per_request_states</span></code>, imports the engine only through
 <code class="docutils literal notranslate"><span class="pre">mstar.engine.state</span></code> and defines no <code class="docutils literal notranslate"><span class="pre">bind_resources</span></code>; <code class="docutils literal notranslate"><span class="pre">test/modular/test_state_lint.py</span></code>
-holds each ported package to that.
-Qwen3-TTS’s <code class="docutils literal notranslate"><span class="pre">batch_postprocess</span></code> keeps the opt-in watermark’s per-stream state in
-<code class="docutils literal notranslate"><span class="pre">request_state</span></code> under one named lint exception, until it moves to a watermark node’s plain
-Value (issue #1447).</p>
+holds each ported package to that.</p>
 <p><code class="docutils literal notranslate"><span class="pre">ModelInputsFromEngine</span></code> carries six other useful fields:</p>
 <ul class="simple">
 <li><p><code class="docutils literal notranslate"><span class="pre">step</span></code> is this step’s <code class="docutils literal notranslate"><span class="pre">SubmoduleStep</span></code>. A forward that must match its own declaration

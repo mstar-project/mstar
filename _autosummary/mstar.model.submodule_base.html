@@ -851,8 +851,8 @@
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.after_forward"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.after_forward()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.batch_cap_varies"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.batch_cap_varies()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.batch_postprocess"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.batch_postprocess()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.bind_node_resources"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.bind_node_resources()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.bind_node_state"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.bind_node_state()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.can_batch"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.can_batch()</span></code></a></li>
@@ -2085,34 +2085,28 @@ its own type back without restating this.</p>
 <p>Base class for a model’s compute units: defines the prepare_inputs →
 preprocess → forward(_batched) contract the engines drive.</p>
 <dl class="py method">
-<dt class="sig sig-object py" id="mstar.model.submodule_base.NodeSubmodule.batch_cap_varies">
-<span class="sig-name descname"><span class="pre">batch_cap_varies</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph_walk</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/submodule_base.html#NodeSubmodule.batch_cap_varies"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.submodule_base.NodeSubmodule.batch_cap_varies" title="Link to this definition">#</a></dt>
-<dd><p>Whether <code class="docutils literal notranslate"><span class="pre">max_batch_size(graph_walk)</span></code> follows state that changes while
-serving (free slots, say). The scheduler caches every other cap.</p>
-<dl class="field-list simple">
-<dt class="field-odd">Parameters<span class="colon">:</span></dt>
-<dd class="field-odd"><p><strong>graph_walk</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a>)</p>
-</dd>
-<dt class="field-even">Return type<span class="colon">:</span></dt>
-<dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)">bool</a></p>
-</dd>
-</dl>
-</dd></dl>
-
-<dl class="py method">
-<dt class="sig sig-object py" id="mstar.model.submodule_base.NodeSubmodule.batch_postprocess">
-<span class="sig-name descname"><span class="pre">batch_postprocess</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">outputs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">request_infos</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">inputs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">piecewise_runners</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/submodule_base.html#NodeSubmodule.batch_postprocess"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.submodule_base.NodeSubmodule.batch_postprocess" title="Link to this definition">#</a></dt>
+<dt class="sig sig-object py" id="mstar.model.submodule_base.NodeSubmodule.after_forward">
+<span class="sig-name descname"><span class="pre">after_forward</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">outputs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">request_infos</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">inputs</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">piecewise_runners</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/submodule_base.html#NodeSubmodule.after_forward"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.submodule_base.NodeSubmodule.after_forward" title="Link to this definition">#</a></dt>
 <dd><p>Once per step, for work that batches across the step’s requests
-(e.g. watermarking the audio chunks <code class="docutils literal notranslate"><span class="pre">postprocess</span></code> trimmed). Works on
-<code class="docutils literal notranslate"><span class="pre">outputs</span></code> in place: its rows on a rows-only step, which has no
-per-request outputs, and otherwise the per-request outputs after
-every request’s <code class="docutils literal notranslate"><span class="pre">postprocess</span></code>, for the requests whose
-<code class="docutils literal notranslate"><span class="pre">postprocess</span></code> succeeded (<code class="docutils literal notranslate"><span class="pre">request_infos</span></code>’ keys, in the order of
-<code class="docutils literal notranslate"><span class="pre">inputs</span></code>); a raise then fails every one of them. Optional; only
-called when overridden.</p>
+(e.g. watermarking each row’s audio). It runs inside the step, after
+the forward and before the step’s state is checked and committed, and
+before any request’s <code class="docutils literal notranslate"><span class="pre">postprocess</span></code>. Optional; only called when
+overridden.</p>
+<p><code class="docutils literal notranslate"><span class="pre">outputs</span></code> is the forward’s own output, padding rows included. Under a
+replay it is the captured graph’s static output, so change its tensors
+in place and never rebind or drop an entry. Its per-request entries are
+keyed by the step’s ids, which under a replay are the capture’s.
+<code class="docutils literal notranslate"><span class="pre">request_infos</span></code> and <code class="docutils literal notranslate"><span class="pre">inputs</span></code> are the real rows, in step order.</p>
+<p>The step’s state handles are open, and a Value written here is declared
+<code class="docutils literal notranslate"><span class="pre">ArrayStep(eager_add=True)</span></code>, since a capture runs the forward alone.
+Its reads and writes cover the padded rows. A raise fails the step as a
+raise in the forward does, so under TP every rank raises alike. It runs
+under the node’s autocast scope, and once per request on the
+per-request path.</p>
 <p><code class="docutils literal notranslate"><span class="pre">piecewise_runners</span></code> are this node’s captured regions
 (<code class="docutils literal notranslate"><span class="pre">get_piecewise_accelerator_graph_configs</span></code>), as <code class="docutils literal notranslate"><span class="pre">engine_inputs</span></code> hands
-them to the forward, so this work can replay a capture too.</p>
+them to the forward, so this work can replay a capture too. A region
+replayed here declares no step.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -2124,6 +2118,21 @@ them to the forward, so this work can replay a capture too.</p>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="mstar.model.submodule_base.NodeSubmodule.batch_cap_varies">
+<span class="sig-name descname"><span class="pre">batch_cap_varies</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">graph_walk</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/model/submodule_base.html#NodeSubmodule.batch_cap_varies"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.model.submodule_base.NodeSubmodule.batch_cap_varies" title="Link to this definition">#</a></dt>
+<dd><p>Whether <code class="docutils literal notranslate"><span class="pre">max_batch_size(graph_walk)</span></code> follows state that changes while
+serving (free slots, say). The scheduler caches every other cap.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>graph_walk</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#str" title="(in Python v3.12)"><em>str</em></a>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p><a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)">bool</a></p>
 </dd>
 </dl>
 </dd></dl>
@@ -2869,8 +2878,8 @@ reads it, so a forward (and its captured graphs) can keep a fixed width
 and still emit a length known only on the device, without a host read.
 The cut is a view, and a row whose span covers its whole output is left
 as it is.</p>
-<p>The engine-side <code class="docutils literal notranslate"><span class="pre">postprocess</span></code> and <code class="docutils literal notranslate"><span class="pre">batch_postprocess</span></code> see the
-uncut output. A spanned output must not feed a node this worker
+<p><code class="docutils literal notranslate"><span class="pre">after_forward</span></code> and the engine-side <code class="docutils literal notranslate"><span class="pre">postprocess</span></code> see the uncut
+output. A spanned output must not feed a node this worker
 speculates into, which would read it before the cut; startup refuses
 that unless one of the two nodes sets <code class="docutils literal notranslate"><span class="pre">enable_async_scheduling=False</span></code>.
 Not for a signal kept on the device or sent inline, which have no
@@ -3716,8 +3725,8 @@ refuses for want of a plan (<code class="docutils literal notranslate"><span cla
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.after_forward"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.after_forward()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.batch_cap_varies"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.batch_cap_varies()</span></code></a></li>
-<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.batch_postprocess"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.batch_postprocess()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.bind_node_resources"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.bind_node_resources()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.bind_node_state"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.bind_node_state()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.model.submodule_base.NodeSubmodule.can_batch"><code class="docutils literal notranslate"><span class="pre">NodeSubmodule.can_batch()</span></code></a></li>

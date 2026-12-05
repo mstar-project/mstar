@@ -2472,8 +2472,8 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        The cut is a view, and a row whose span covers its whole output is left</span>
 <span class="sd">        as it is.</span>
 
-<span class="sd">        The engine-side ``postprocess`` and ``batch_postprocess`` see the</span>
-<span class="sd">        uncut output. A spanned output must not feed a node this worker</span>
+<span class="sd">        ``after_forward`` and the engine-side ``postprocess`` see the uncut</span>
+<span class="sd">        output. A spanned output must not feed a node this worker</span>
 <span class="sd">        speculates into, which would read it before the cut; startup refuses</span>
 <span class="sd">        that unless one of the two nodes sets ``enable_async_scheduling=False``.</span>
 <span class="sd">        Not for a signal kept on the device or sent inline, which have no</span>
@@ -2719,26 +2719,37 @@ window.runMermaid = runMermaid;</script>
         <span class="k">return</span></div>
 
 
-<div class="viewcode-block" id="NodeSubmodule.batch_postprocess">
-<a class="viewcode-back" href="../../../_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.batch_postprocess">[docs]</a>
-    <span class="k">def</span><span class="w"> </span><span class="nf">batch_postprocess</span><span class="p">(</span>
+<div class="viewcode-block" id="NodeSubmodule.after_forward">
+<a class="viewcode-back" href="../../../_autosummary/mstar.model.submodule_base.html#mstar.model.submodule_base.NodeSubmodule.after_forward">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">after_forward</span><span class="p">(</span>
         <span class="bp">self</span><span class="p">,</span> <span class="n">outputs</span><span class="p">:</span> <span class="n">BatchedModelOutput</span><span class="p">,</span>
         <span class="n">request_infos</span><span class="p">:</span> <span class="nb">dict</span><span class="p">[</span><span class="nb">int</span><span class="p">,</span> <span class="n">CurrentForwardPassInfo</span><span class="p">],</span>
         <span class="n">inputs</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="n">NodeInputs</span><span class="p">],</span>
         <span class="n">piecewise_runners</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="n">PiecewiseAcceleratorGraphRunner</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Once per step, for work that batches across the step's requests</span>
-<span class="sd">        (e.g. watermarking the audio chunks ``postprocess`` trimmed). Works on</span>
-<span class="sd">        ``outputs`` in place: its rows on a rows-only step, which has no</span>
-<span class="sd">        per-request outputs, and otherwise the per-request outputs after</span>
-<span class="sd">        every request's ``postprocess``, for the requests whose</span>
-<span class="sd">        ``postprocess`` succeeded (``request_infos``' keys, in the order of</span>
-<span class="sd">        ``inputs``); a raise then fails every one of them. Optional; only</span>
-<span class="sd">        called when overridden.</span>
+<span class="sd">        (e.g. watermarking each row's audio). It runs inside the step, after</span>
+<span class="sd">        the forward and before the step's state is checked and committed, and</span>
+<span class="sd">        before any request's ``postprocess``. Optional; only called when</span>
+<span class="sd">        overridden.</span>
+
+<span class="sd">        ``outputs`` is the forward's own output, padding rows included. Under a</span>
+<span class="sd">        replay it is the captured graph's static output, so change its tensors</span>
+<span class="sd">        in place and never rebind or drop an entry. Its per-request entries are</span>
+<span class="sd">        keyed by the step's ids, which under a replay are the capture's.</span>
+<span class="sd">        ``request_infos`` and ``inputs`` are the real rows, in step order.</span>
+
+<span class="sd">        The step's state handles are open, and a Value written here is declared</span>
+<span class="sd">        ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.</span>
+<span class="sd">        Its reads and writes cover the padded rows. A raise fails the step as a</span>
+<span class="sd">        raise in the forward does, so under TP every rank raises alike. It runs</span>
+<span class="sd">        under the node's autocast scope, and once per request on the</span>
+<span class="sd">        per-request path.</span>
 
 <span class="sd">        ``piecewise_runners`` are this node's captured regions</span>
 <span class="sd">        (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands</span>
-<span class="sd">        them to the forward, so this work can replay a capture too."""</span></div>
+<span class="sd">        them to the forward, so this work can replay a capture too. A region</span>
+<span class="sd">        replayed here declares no step."""</span></div>
 
 
 <div class="viewcode-block" id="NodeSubmodule.check_stop">

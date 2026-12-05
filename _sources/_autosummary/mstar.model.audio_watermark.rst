@@ -14,6 +14,7 @@ mstar.model.audio\_watermark
    .. autosummary::
    
       import_audioseal
+      watermark_geometry
    
    
 
@@ -26,6 +27,7 @@ mstar.model.audio\_watermark
       AudioSealDetector
       AudioSealWatermarker
       AudioWatermarkConfig
+      WatermarkGeometry
       WatermarkStream
    
    
