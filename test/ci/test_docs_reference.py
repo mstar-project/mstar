@@ -50,6 +50,20 @@ def flag_defaults(parser, values):
             for action in parser._actions for flag in action.option_strings or [action.dest]}
 
 
+def dynamo_flags():
+    """``{flag: default}`` for the Dynamo worker, read from its source, since importing the worker
+    loads the serving stack. A flag left unset (``None``) is resolved by the worker at launch."""
+    tree = ast.parse((ROOT / "mstar/integrations/dynamo/worker.py").read_text())
+    main = next(node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name == "main")
+    flags = {}
+    for call in ast.walk(main):
+        if isinstance(call, ast.Call) and ast.unparse(call.func) == "parser.add_argument":
+            options = {k.arg: ast.literal_eval(k.value) for k in call.keywords if k.arg in ("required", "default")}
+            default = "required" if options.get("required") else options.get("default")
+            flags.update((ast.literal_eval(name), default) for name in call.args)
+    return flags
+
+
 class ReferenceTests(unittest.TestCase):
     maxDiff = None
 
@@ -96,6 +110,22 @@ class ReferenceTests(unittest.TestCase):
                          documented["--socket-path-prefix"].replace("<user>", "docuser").replace("<port>", "8123"))
         self.assertEqual({k: v for k, v in documented.items() if v != "—"}, flag_defaults(direct, defaults),
                          "mstar-serve")
+
+    def test_dynamo_flags(self):
+        documented = {}
+        for names, default, _ in table_rows((REFERENCE / "cli.mdx").read_text(), "dynamo"):
+            if default == "—":
+                continue  # an `mstar serve` option the worker doesn't take
+            flags = [name.strip().strip("`") for name in names.split(",")]
+            # One row can list several flags, with their defaults in the same order.
+            defaults = default.replace("`", "").split(", ") if len(flags) > 1 else [default.replace("`", "")]
+            documented.update(zip(flags, defaults, strict=True))
+        code = dynamo_flags()
+        self.assertEqual(documented.keys(), code.keys())
+        for flag, default in code.items():
+            if default is not None:
+                with self.subTest(flag=flag):
+                    self.assertEqual(documented[flag], f"{default:g}" if isinstance(default, float) else default)
 
     def test_http_routes(self):
         from scripts.ci.rust_source import served_routes
