@@ -11,6 +11,7 @@ stream, and the outcome the request was stopped with; cut into smaller chunks,
 the model's bytes must come to the same reply. Skipped unless
 the ``mstar_rust`` extension is installed and the server binary is built."""
 import contextlib
+import json
 
 import pytest
 
@@ -25,6 +26,7 @@ from test_rust_glm_chat import (
     _glm_stack,
     _GlmStub,
     _pieces,
+    _python_answer,
     _python_side,
     _rust_answer,
     _translated_alike,
@@ -249,6 +251,16 @@ REQUEST_CASES = {
         "reasoning.effort takes none, minimal, low, medium, high or xhigh; got 'max'"),
     "prefix-cache-not-a-bool": (_codex(prefix_cache=1),
         "prefix_cache must be a boolean; got 1"),
+    "max-output-tokens-bool": (_codex(max_output_tokens=True),
+        "max_output_tokens must be a number, not a boolean; got True"),
+    "top-p-bool": (_codex(top_p=False),
+        "top_p must be a number, not a boolean; got False"),
+    "reasoning-content-a-number": (_codex(input=[{"type": "reasoning", "content": 7},
+                                                {"type": "message", "role": "user", "content": "q"}]),
+        "a reasoning item's content and summary are text parts; got {'type': 'reasoning', 'content': 7}"),
+    "reasoning-summary-a-string": (_codex(input=[{"type": "reasoning", "summary": "plan"},
+                                                {"type": "message", "role": "user", "content": "q"}]),
+        "a reasoning item's content and summary are text parts; got {'type': 'reasoning', 'summary': 'plan'}"),
     # the caps, refused before the request is translated
     "input-past-the-cap": (_codex(input=[{"type": "message", "role": "user", "content": "hi"}] * 10_001),
         "input takes at most 10000 items; got 10001"),
@@ -349,9 +361,29 @@ def test_a_body_that_is_not_json_is_a_400(servers):
         assert body["error"]["message"].startswith("the request body is not JSON: ")
 
 
-def test_a_client_that_leaves_mid_response_aborts_it():
-    import json
+def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(servers):
+    """serde reads an integer past 64 bits as a float, where Python keeps it whole,
+    so both frontends refuse one, in the same words; smaller ones, past a float's
+    53 bits too, echo whole on both."""
+    port, stub = servers["glm52"]
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = [b"ok"], "stop", False, None
+    for past in ("18446744073709551617", "-9223372036854775809"):
+        raw = f'{{"model": "glm52", "input": "hi", "metadata": {{"n": {past}}}}}'.encode()
+        (status, body), _, submitted = _rust_answer(port, stub, "/v1/responses", raw)
+        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
+        assert (status, body) == (py.status, json.loads(py.data)) and submitted is None
+        assert body["error"]["message"] == f"the request body is not JSON: {past} is out of range"
+    big, small = 12345678901234567891, -9223372036854775807
+    tool = {**TOOL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}}}
+    body = _codex(tools=[tool], metadata={"n": small})
+    answer, _, _ = _rust_answer(port, stub, "/v1/responses", body)
+    py = _python_answer("/v1/responses", body, [b"ok"], "stop")
+    assert answer == _answer(py.status, py.data, False)
+    assert answer[1]["tools"][0]["parameters"]["properties"]["n"]["maximum"] == big
+    assert answer[1]["metadata"] == {"n": small}
 
+
+def test_a_client_that_leaves_mid_response_aborts_it():
     from test_rust_release import _leave, _until
 
     stub = _GlmStub()

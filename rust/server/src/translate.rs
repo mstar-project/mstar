@@ -43,7 +43,57 @@ pub fn read<F: WireFormat>(
     let bytes = body.map_err(|rej| F::error(400, &rej.body_text()))?;
     let body = serde_json::from_slice(&bytes)
         .map_err(|e| F::error(400, &format!("the request body is not JSON: {e}")))?;
+    if let Some(token) = integer_past_64_bits(&bytes) {
+        // the Python route's words (router._json_body)
+        let message = format!("the request body is not JSON: {token} is out of range");
+        return Err(F::error(400, &message));
+    }
     Ok((adapter, body))
+}
+
+/// The first integer literal past 64 bits in `json`, which parsed: serde reads
+/// one as a float, where Python keeps it whole, so both refuse it.
+fn integer_past_64_bits(json: &[u8]) -> Option<&str> {
+    let mut i = 0;
+    while i < json.len() {
+        match json[i] {
+            b'"' => {
+                // a string, its escapes skipped
+                i += 1;
+                while i < json.len() && json[i] != b'"' {
+                    i += if json[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < json.len() && matches!(json[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+                let token = std::str::from_utf8(&json[start..i]).ok()?;
+                let integer = !token.contains(['.', 'e', 'E']);
+                if integer && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+                    return Some(token);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
+}
+
+/// A boolean is no number in these fields (`reply.refuse_bool_numbers`), where
+/// Python's chat request model would take `true` as 1.
+pub fn refuse_bool_numbers(body: &Map<String, Value>, keys: &[&str]) -> Result<(), String> {
+    for key in keys {
+        if let Some(v @ Value::Bool(_)) = body.get(*key) {
+            return Err(format!(
+                "{key} must be a number, not a boolean; got {}",
+                py_value_repr(v)
+            ));
+        }
+    }
+    Ok(())
 }
 
 /// Refuses a field outside `fields`, listed as Python lists `sorted(set(body) - fields)`.
@@ -118,4 +168,20 @@ pub fn template_level(
         "reasoning_effort".to_string(),
         Value::from(level),
     )]))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_integer_past_64_bits_is_found_outside_strings_only() {
+        let found = |json: &str| integer_past_64_bits(json.as_bytes()).map(str::to_string);
+        assert_eq!(found(r#"{"a": 18446744073709551615, "b": -9223372036854775808}"#), None);
+        assert_eq!(found(r#"{"a": [1, 18446744073709551617]}"#).as_deref(), Some("18446744073709551617"));
+        assert_eq!(found(r#"{"a": -9223372036854775809}"#).as_deref(), Some("-9223372036854775809"));
+        // a float, however large, is serde's to read; digits in a string are text
+        assert_eq!(found(r#"{"a": 1e400, "b": 123456789012345678901.5}"#), None);
+        assert_eq!(found(r#"{"a": "99999999999999999999 \" 99999999999999999999"}"#), None);
+    }
 }

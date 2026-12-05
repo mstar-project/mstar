@@ -68,6 +68,7 @@ def to_chat_request(body, efforts: tuple[str, ...]) -> ChatCompletionRequest:
     messages += _input(body.get("input"))
     # the model names a LoRA adapter as on chat completions; with none served any name runs the model
     chat: dict = {"model": body.get("model"), "messages": messages, "stream": body.get("stream") or False}
+    reply.refuse_bool_numbers(body, ("max_output_tokens", "temperature", "top_p"))
     if body.get("max_output_tokens") is not None:
         chat["max_tokens"] = body["max_output_tokens"]
     for key in ("temperature", "top_p", "parallel_tool_calls"):
@@ -151,6 +152,9 @@ def _input(items) -> list[dict]:
                 flush()
                 out.append({"role": role, "content": text})
         elif kind == "reasoning":
+            # lists or absent, as mstar-server reads them: a number is refused, not taken for empty
+            if not all(item.get(key) is None or isinstance(item[key], list) for key in ("content", "summary")):
+                raise ValueError(f"a reasoning item's content and summary are text parts; got {item!r}")
             texts = [p.get("text") for p in item.get("content") or [] if isinstance(p, dict)] or \
                 [p.get("text") for p in item.get("summary") or [] if isinstance(p, dict)]
             if not all(isinstance(t, str) for t in texts):

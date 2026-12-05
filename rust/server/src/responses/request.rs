@@ -138,6 +138,7 @@ pub fn to_chat_request(
             Value::Bool(false)
         },
     );
+    translate::refuse_bool_numbers(body, &["max_output_tokens", "temperature", "top_p"])?;
     if !get("max_output_tokens").is_null() {
         chat.insert("max_tokens".into(), get("max_output_tokens").clone());
     }
@@ -274,6 +275,13 @@ fn input(items: &Value) -> Result<Vec<Value>, String> {
                 }
             }
             Some("reasoning") => {
+                // lists or absent, as Python reads them: a number is refused, not taken for empty
+                if !["content", "summary"].iter().all(|k| get(k).is_null() || get(k).is_array()) {
+                    return Err(format!(
+                        "a reasoning item's content and summary are text parts; got {}",
+                        py_value_repr(item)
+                    ));
+                }
                 let texts = |key: &str| -> Vec<Value> {
                     get(key).as_array().map_or(Vec::new(), |parts| {
                         parts.iter().filter(|p| p.is_object()).map(|p| p.get("text").cloned().unwrap_or(Value::Null)).collect()
