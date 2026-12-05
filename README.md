@@ -69,7 +69,7 @@ then build the [Rust extension and HTTP frontend](#rust-extension).
 Qwen3-TTS also needs `uv pip install --no-deps "qwen-tts==0.1.1"` (see [additional packages](https://docs.m-star.org/installation#manual-installs)).
 
 FlashAttention is recommended for BAGEL. This wheel is for torch 2.10 built with CUDA 13.x.
-With a CUDA 12 build of torch, [build FlashAttention from source](https://docs.m-star.org/installation#manual-installs).
+With a CUDA 12 build of torch, [build FlashAttention from source](https://docs.m-star.org/installation#flash-attention).
 ```bash
 uv pip install \
   "https://github.com/Dao-AILab/flash-attention/releases/download/v2.8.3/flash_attn-2.8.3+cu13torch2.10cxx11abiTRUE-cp312-cp312-linux_x86_64.whl"
