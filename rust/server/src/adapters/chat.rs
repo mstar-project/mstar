@@ -2,7 +2,7 @@
 
 use super::*;
 
-/// The VLM chat models (Qwen3.5, Qwen3.8, Muse Glimmer, Phi-4-multimodal, GLM-5.3-Flash): multimodal chat.
+/// Qwen3.5: multimodal chat.
 pub struct Qwen3_5;
 
 impl OpenAIAdapter for Qwen3_5 {
@@ -64,7 +64,7 @@ impl OpenAIAdapter for Qwen3Omni {
     }
 }
 
-/// Text-only LLMs (GLM-5.2, Ripple): chat, refusing what a text-only model cannot serve.
+/// Text-only LLMs (GLM-5.x): chat, refusing what a text-only model cannot serve.
 pub struct TextChat;
 
 impl OpenAIAdapter for TextChat {

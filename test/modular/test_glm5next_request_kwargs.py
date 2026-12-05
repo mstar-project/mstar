@@ -88,7 +88,7 @@ def test_min_p_is_forwarded_and_refused_at_admission(k):
 
 
 def test_request_kwargs_are_the_keys_it_reads():
-    # Qwen3_5Adapter maps temperature, top_p and max_tokens onto these; seed is the conductor's
+    # TextChatAdapter maps temperature, top_p and max_tokens onto these; seed is the conductor's
     assert _model().request_kwargs() == {
         "max_output_tokens", "temperature", "top_p", "top_k", "min_p",
         "repetition_penalty", "penalize_prompt", "ignore_eos",

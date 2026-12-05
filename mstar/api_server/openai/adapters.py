@@ -521,7 +521,7 @@ class Qwen3OmniAdapter(OpenAIAdapter):
 
 
 class Qwen3_5Adapter(OpenAIAdapter):
-    """The VLM chat models (Qwen3.5, Qwen3.8, Muse Glimmer, Phi-4-multimodal and GLM-5.3-Flash):
+    """The VLM chat models (Qwen3.5, Qwen3.8, Muse Glimmer and Phi-4-multimodal):
     text, image, video and audio chat (``image_url`` / ``video_url`` /
     ``audio_url`` / ``input_audio`` parts, as the model takes them), text out.
 
@@ -534,8 +534,7 @@ class Qwen3_5Adapter(OpenAIAdapter):
     * ``repetition_penalty`` — counts the prompt's tokens as well as the
       generated ones unless ``penalize_prompt`` is false.
     * ``enable_thinking`` (default true) — Qwen's template opens a ``<think>``
-      block; for Muse Glimmer false means reasoning strength low. GLM-5.3-Flash
-      always thinks and ignores it.
+      block; for Muse Glimmer false means reasoning strength low.
     * ``reasoning_effort`` — Muse Glimmer's reasoning strength.
 
     ``chat_template_kwargs`` keys are read as flat ones, and a flat key wins.
@@ -1781,8 +1780,7 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "flux2_klein_9b": DiffusionImageAdapter(),
     "z_image_turbo": DiffusionImageAdapter(),
     "glm52": TextChatAdapter(),
-    # chat with images and videos (image_url and video_url parts)
-    "glm5_next": Qwen3_5Adapter(),
+    "glm5_next": TextChatAdapter(),
     # chat with images; reasoning_effort and the sampling defaults are the model's
     "muse_glimmer": Qwen3_5Adapter(),
     # chat with images and audio (image_url, audio_url and input_audio parts)

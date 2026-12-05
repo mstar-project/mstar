@@ -604,9 +604,10 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
   so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
   ``max_tokens`` past the room the prompt leaves is refused too.
-- GLM-5.3-Flash takes images and videos on ``POST /generate`` and
-  ``/v1/chat/completions`` (``image_url`` and ``video_url`` parts) in a deployment that
-  sets ``model_kwargs.vision: true`` and places a ``vision_encoder`` node, as
+- GLM-5.3-Flash takes images and videos on ``POST /generate`` (its
+  ``/v1/chat/completions`` takes text only and refuses ``image_url`` and ``video_url``
+  parts) in a deployment that sets ``model_kwargs.vision: true`` and places a
+  ``vision_encoder`` node, as
   ``configs/glm5_next_tp2_vision.yaml`` does (TP2 on GPUs of 288 GB, tested on 2x B300;
   the tower takes about 1.1 GB of bf16 on rank 0). Without it the model serves text only,
   as the TP8 configs do. Images are resized and padded as the checkpoint's processor does

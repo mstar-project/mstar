@@ -75,7 +75,7 @@ GLM-5.3-Flash reads images and video only in a deployment that sets `model_kwarg
 mstar serve glm5_next --config configs/glm5_next_tp2_vision.yaml
 ```
 
-Send `image_url` and `video_url` parts to `/v1/chat/completions`, or upload the files to `POST /generate` ([clients](/clients)).
+Upload the files to `POST /generate` ([clients](/clients)). `/v1/chat/completions` takes text only on `glm5_next` and refuses `image_url` and `video_url` parts.
 
 If NCCL's NVLS setup fails at startup on a slice of a host's GPUs (CUDA error 401, as on two GPUs of a B300 host), set `NCCL_NVLS_ENABLE=0`.
 
@@ -108,7 +108,7 @@ Deployment keys under `model_kwargs`:
 | `num_hidden_layers` | `glm5_next` | all 45 | Serve only the first N text layers, without MTP, to test the serving path on fewer GPUs. Its replies are not the model's. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
-Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached. GLM-5.3-Flash always thinks first and ignores `enable_thinking`.
+Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
 
 ## Limits {#limits}
 
