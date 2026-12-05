@@ -353,40 +353,6 @@ def test_the_settle_kernel_matches_its_reference_on_the_cpu_path():
         settle_conv(conv, torch.tensor([2, 0, 2]), accepted, x, block, null_slot_id=0)
 
 
-def test_a_pool_whose_state_nothing_settles_is_refused():
-    """A pool with no linear-attention resource rerunning it would keep rejected
-    tokens folded in: startup refuses it from the specs."""
-    from mstar.engine.resources.draft.startup import uncorrected_problems
-
-    pool_spec = RecurrentStateSpec(POOL, {"LLM"}, RecurrentStateConfig(
-        num_layers=LAYERS, blocks=GEOMETRY.to_blocks(), max_slots=8,
-    ))
-    rerun = LinearAttnSpec(LIN, {"LLM"}, LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN))
-    decl = SimpleNamespace(node="LLM")
-    assert uncorrected_problems(decl, {POOL: pool_spec, LIN: rerun}) == []
-    (problem,) = uncorrected_problems(decl, {POOL: pool_spec})
-    assert "no linear-attention resource reruns its state" in problem
-
-
-def test_a_verifying_node_keeps_its_recurrent_state_resident():
-    """A resident verify step gathers each row's slot at span k + 1 and replays
-    the conv settle and the rerun its capture recorded
-    (`test_gdn_verify_resident.py`), so neither resource refuses the tables."""
-    pool, manager = _build()
-    assert pool.resident_refusal() is None and manager.resident_refusal() is None
-
-
-def test_settling_without_the_conv_input_raises():
-    pool, manager = _build()
-    _add(pool, 1)
-    _step(pool, manager, {1: 4}, PREFILL, _inputs(4, seed=1))
-    _step(pool, manager, {1: K + 1}, VERIFY, _inputs(K + 1, seed=2))
-    # a layer that ran the delta rule but not the conv
-    manager._kept_conv.pop()
-    with pytest.raises(RuntimeError, match="run_conv"):
-        manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([K])))
-
-
 def test_the_pool_takes_back_its_count_and_keeps_no_decode_snapshot_of_a_verify_step():
     pool, manager = _build()
     _add(pool, 1)

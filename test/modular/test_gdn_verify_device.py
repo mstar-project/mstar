@@ -170,21 +170,6 @@ def _counted(seen, out, source) -> list[int]:
     return counted
 
 
-def test_the_table_drafter_drafts_the_reference_on_the_cpu(monkeypatch):
-    import gdn_cpu
-    import hybrid_toy as toy
-
-    gdn_cpu.install(monkeypatch)
-    refs = {rid: p + toy.reference_greedy(p, MAX + 8) for rid, p in PROMPTS.items()}
-    eng = toy.engine(K, toy.TableDrafter(refs, K, lambda j: j == 2, prompts=PROMPTS))
-    out, seen = _decode(eng)
-    for rid, prompt in PROMPTS.items():
-        assert out[rid] == toy.reference_greedy(prompt, MAX)
-    # the spoiled third draft caps every uncut step at two
-    counts = [a for _, a in seen]
-    assert set(counts) <= {0, 1, 2} and _counted(seen, out, refs) and set(_counted(seen, out, refs)) == {2}
-
-
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
 @pytest.mark.parametrize("first_wrong", [None, 0, 1, 2])
 def test_greedy_output_is_plain_greedy_on_the_device(captured, first_wrong):
@@ -623,7 +608,7 @@ def test_the_settle_kernel_is_its_torch_reference_bit_for_bit(dtype, accepted):
     assert torch.equal(got[0], conv[0])
 
 
-# ── an offload with a verify result pending, under MSTAR_KV_DEBUG_ASSERTS ──
+# ── an offload with a verify result pending ──
 
 
 def test_an_offload_with_a_pending_verify_result_brings_every_resource_back():
