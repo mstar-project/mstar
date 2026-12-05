@@ -158,12 +158,17 @@ def render_chat_template(
     """Token ids of a chat through ``tokenizer``'s chat template, with the assistant turn
     opened: the chat API's ``messages`` and ``tools``, else the prompt's turns, each in its
     own role. ``chat_template_kwargs`` may set only ``switches``; other keys collide with
-    ``apply_chat_template``'s own arguments. A tokenizer with no chat template tokenizes
-    ``prompt`` as it is. The ids of ``reply_prefix``, what the reply opens with (a forced
-    tool call), follow either. A malformed chat, or one the template refuses, is a
-    ValueError, which reaches the client as a 400."""
+    ``apply_chat_template``'s own arguments. A tokenizer with no chat template tokenizes a
+    bare ``prompt`` as it is, and refuses a chat: its roles, tools, switches and forced
+    call need the template, and a reply parser would read an answer the model never
+    opened as reasoning or a call. The ids of ``reply_prefix``, what the reply opens
+    with (a forced tool call), follow the template's. A malformed chat, or one the
+    template refuses, is a ValueError, which reaches the client as a 400."""
     if getattr(tokenizer, "chat_template", None):
         input_ids = _apply_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, switches)
+    elif any(request_kwargs.get(k) for k in ("messages", "tools", "chat_template_kwargs", "reply_prefix")):
+        raise ValueError("this checkpoint's tokenizer has no chat template, which a chat's roles, tools "
+                         "and reasoning need; send a bare prompt to /generate")
     else:
         input_ids = tokenizer(prompt, return_tensors="pt").input_ids[0]
     if prefix := request_kwargs.get("reply_prefix"):

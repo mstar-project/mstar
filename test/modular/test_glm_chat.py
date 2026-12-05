@@ -546,6 +546,32 @@ def test_process_prompt_renders_the_chat(make, tmp_path):
         m.process_prompt("hello", ["text"], ["text"])
 
 
+class _NoTemplateTokenizer(_RecordingTokenizer):
+    chat_template = None
+
+    def __call__(self, text, return_tensors=None):
+        import types
+
+        import torch
+
+        return types.SimpleNamespace(input_ids=torch.tensor([[7, 8]]))
+
+
+@pytest.mark.parametrize("make", [_glm52, _glm53])
+@pytest.mark.parametrize("body", [{}, {"tools": [WEATHER]}, {"tools": [WEATHER], "tool_choice": "required"}])
+def test_a_checkpoint_without_a_chat_template_refuses_a_chat(make, body, tmp_path):
+    """Flattened, the chat would lose its roles and tools, and the reply parser
+    would read an answer the template never opened as reasoning or a call."""
+    pytest.importorskip("torch")
+    m = make()
+    m._tokenizer = _NoTemplateTokenizer()
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path).model_kwargs
+    with pytest.raises(ValueError, match="no chat template"):
+        m.process_prompt("ignored", ["text"], ["text"], **mk)
+    # a bare prompt (/generate) still tokenizes as it is
+    assert m.process_prompt("hello", ["text"], ["text"]).new_input_tensors["text_inputs"][0].tolist() == [7, 8]
+
+
 @pytest.mark.parametrize("make", [_glm52, _glm53])
 def test_process_prompt_ends_with_the_reply_prefix(make, tmp_path):
     pytest.importorskip("torch")
