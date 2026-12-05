@@ -619,6 +619,15 @@ def test_a_plain_value_is_refused_on_a_node_with_prefix_keys():
     assert "wouldn't restore its entry" in problem, "a plain field has no kernel to write mid-prefill snapshots"
 
 
+def test_a_plain_value_each_prompt_rewrites_loads_on_a_node_with_prefix_keys():
+    """A Value the step ending each prompt writes whole (MTP's draft seed) needs no snapshot: a hit skips only steps
+    before that one."""
+    labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
+    seed = Value("plain", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=True,
+                 entry=Entry({"x": TensorType((2,), dtype=torch.float32)}))
+    assert state_declaration_problems(_StubModel(_array(reads={"r": _read()}), seed, kv_labels=labels)) == []
+
+
 def test_a_gated_delta_net_with_no_causal_conv_is_refused_on_a_node_with_prefix_keys():
     """The rule comes from what the ops write, not the Value's kind: with no CausalConv the step writes conv itself, and
     a prefix hit would bring conv back as zeros."""
