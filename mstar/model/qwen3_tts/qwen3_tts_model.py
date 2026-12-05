@@ -601,24 +601,9 @@ class Qwen3TTSModel(Model):
             CODEC_STATE: {"max_slots": self.MAX_CODEC_STREAMS + 1},
         }
         if self.audio_watermark.enabled:
-            settings[WATERMARK_STATE] = {"max_slots": self.MAX_CODEC_STREAMS + 1}
+            # every codec step reads and writes both pools for each row, so a stream holds a slot in each
+            settings[WATERMARK_STATE] = {"max_slots_of": CODEC_STATE}
         return settings
-
-    def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a watermark pool sized apart from the codec's: every codec step reads and writes both for each row,
-        so a stream without a watermark slot would wait while its codec slot sat idle."""
-        if not self.audio_watermark.enabled:
-            return
-        resources = config.get("resources") or {}
-        slots = {
-            label: int((resources.get(label) or {}).get("max_slots") or self.MAX_CODEC_STREAMS + 1)
-            for label in (CODEC_STATE, WATERMARK_STATE)
-        }
-        if slots[CODEC_STATE] != slots[WATERMARK_STATE]:
-            raise ValueError(
-                f"{config_path}: resources.{CODEC_STATE} holds {slots[CODEC_STATE]} slots and "
-                f"resources.{WATERMARK_STATE} {slots[WATERMARK_STATE]}, and with audio_watermark on they must match"
-            )
 
     # -----------------------------------------------------------------------
     # Model ABC: walk graph declaration

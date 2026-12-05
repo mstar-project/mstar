@@ -549,7 +549,8 @@ class AudioSealWatermarker:
         finals = finals or [False] * len(chunks)
         results: list[torch.Tensor | None] = [None] * len(chunks)
         whole, other = [], []
-        for i, (chunk, stream) in enumerate(zip(chunks, streams, strict=True)):
+        # with finals, so a list of another length is refused before any stream is marked
+        for i, (chunk, stream, _) in enumerate(zip(chunks, streams, finals, strict=True)):
             if stream.finished:
                 raise RuntimeError("watermark stream got a chunk after its final one")
             samples = chunk.numel()
