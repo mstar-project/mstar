@@ -107,6 +107,30 @@ def test_the_plan_runs_on_one_intra_op_thread():
         torch.set_num_threads(before)
 
 
+def test_a_captured_plan_skips_a_re_plan_whose_lengths_did_not_change(monkeypatch):
+    """Once a decode row's context passes the plan's width its length stops changing, so the re-plan before the next
+    replay is skipped; a change in any length, held to the width, plans again."""
+    import sys
+    from types import SimpleNamespace
+
+    class _Event:
+        def record(self):
+            pass
+
+        def synchronize(self):
+            pass
+
+    planned = []
+    mla = SimpleNamespace(BatchMLAPagedAttentionWrapper=lambda *args, **kwargs: object())
+    monkeypatch.setitem(sys.modules, "flashinfer", SimpleNamespace(mla=mla))
+    monkeypatch.setattr(sparse_mla, "_plan", lambda workspace, wrapper, indices, lens, *args: planned.append(lens))
+    monkeypatch.setattr(torch.cuda, "Event", _Event)
+    plan = sparse_mla.SparseGraphPlan(rows=2, width=4, workspace=_workspace())
+    for lens in ([3, 4], [5, 9], [6, 4], [4, 4], [4, 3]):
+        plan.plan(lens, 16, 32, 0, 0.1)
+    assert planned == [[3, 4], [4, 4], [4, 3]]
+
+
 def test_pack_lays_the_slots_out_as_the_plan_describes():
     """The plan describes packed rows, which FlashInfer >= 0.7 checks against each row's
     length, and ``_pack`` lays the slots out the same way."""
