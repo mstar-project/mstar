@@ -634,21 +634,27 @@ def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine, _threads):
     layout = {"offset": [4], "tokens": [3], "output": ["vision_embeds"], "grid": [[1, 2, 6]]}
     torch.manual_seed(3)
     rows = torch.randn(3, lm.config.hidden_size)
-    for rid in ("img", "pads", "two"):
+    for rid in ("img", "ref", "pads", "two"):
         engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0)})
     got = _step(engine, VISION_WALK, {"img": {"text_inputs": [ids], "vision_embeds": [rows]}}, {"img": layout})
-    # the trunk over the spliced embeddings, by hand
-    with torch.no_grad():
-        embeds = lm.model.embed_tokens(ids)
-        embeds[4:7] = rows
-        want = int(lm.lm_head(lm.model(ids, inputs_embeds=embeds)[-1:]).argmax(-1))
+
+    # The trunk over the spliced embeddings, by hand: a text prefill of the same ids whose embeddings get the rows at
+    # the pads. Its KDA layers run only inside a planned step, so the reference is one too.
+    def splice(module, args, out):
+        out = out.clone()
+        out[4:7] = rows
+        return out
+
+    hook = lm.model.embed_tokens.register_forward_hook(splice)
+    want = _step(engine, "prefill", {"ref": {"text_inputs": [ids]}})["ref"]
+    hook.remove()
     assert got["img"] == want
     # rows that are the pads' own embeddings prefill exactly as the text walk does
     pads = lm.model.embed_tokens(ids[4:7]).detach()
     media = _step(engine, VISION_WALK, {"pads": {"text_inputs": [ids], "vision_embeds": [pads]}}, {"pads": layout})
     text = _step(engine, "prefill", {"two": {"text_inputs": [ids]}})
     assert media["pads"] == text["two"]
-    for rid in ("img", "pads", "two"):
+    for rid in ("img", "ref", "pads", "two"):
         engine.remove_request(rid)
 
 
