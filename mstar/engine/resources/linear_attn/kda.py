@@ -13,18 +13,18 @@ stages the layout into buffers that stay put under capture.
 from __future__ import annotations
 
 import logging
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import NamedTuple
 
 import torch
 
-from mstar.engine.resources.base import CGSlotKey, CGSlotSpec
+from mstar.engine.resources.base import CGSlotKey, CGSlotSpec, Resource
 from mstar.engine.resources.linear_attn import kda_torch, kda_triton
 from mstar.engine.resources.linear_attn.base import LinearAttnManager
 from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep
 from mstar.engine.resources.recurrent.config import DeltaNetGeometry
-from mstar.engine.resources.recurrent.pool import RecurrentAddressing
+from mstar.engine.resources.recurrent.pool import RecurrentAddressing, RecurrentStatePool
 from mstar.engine.resources.step import Segment, StepContext
 from mstar.platforms import current_platform
 from mstar.utils.h2d import PinnedStager
@@ -85,6 +85,10 @@ class KDAPlan:
     # every row is a verify block of `block` tokens (LinearAttnStep.speculative)
     is_verify: bool = False
     block: int = 1
+    # (row, offset into the row, slot): the states this prefill keeps for prefix reuse, and
+    # whether `layout` carries their section (a captured step's always does, on a keyed walk)
+    snapshots: tuple[tuple[int, int, int], ...] = ()
+    snapshot_section: bool = False
     # the verify step's accepted count went to the pool (`KDAManager.settle_verify`)
     settled: bool = False
     # the bucket slot a captured verify step records, so its replays know it settles
@@ -156,6 +160,8 @@ class KDAManager(LinearAttnManager):
         # k of the pool's speculative blocks: a verify block spans up to k + 1 tokens
         self.speculative_tokens = speculative_tokens
 
+        # the pool, whose snapshot slots a prefill fills (`bind_dependencies`)
+        self._pool: RecurrentStatePool | None = None
         # per (bucket, slot, label): a captured graph reads its layout here
         self._cg_layout: dict[CGSlotKey, torch.Tensor] = {}
         # the verify captures that settled their count, which their replays then repeat
@@ -207,6 +213,17 @@ class KDAManager(LinearAttnManager):
         """Whether a step of ``spans`` runs the prefill kernels: no verify step, and packed, empty or with a row of
         other than one token."""
         return not speculative and (force_prefill or not spans or any(span != 1 for span in spans))
+
+    def bind_dependencies(self, resources: Mapping[str, Resource]) -> None:
+        # the base binds the node's sequence shard, where it can split
+        super().bind_dependencies(resources)
+        self._pool = resources.get(self._pool_key)
+        if self._pool is not None:
+            # the kernels store each snapshot themselves, through no checkpoint buffer, and only
+            # the state and conv tail, at a chunk end
+            self._pool.bind_snapshot_writer(
+                buffered=False, blocks=("state", "conv"), chunk=getattr(self.kernels, "chunk", 1),
+            )
 
     # Step lifecycle
 
@@ -295,10 +312,27 @@ class KDAManager(LinearAttnManager):
                     f"({lease.bucket}): a packed config whose largest bucket has one token a row "
                     "passes can_capture and still reaches here"
                 )
-            host = self.kernels.layout(spans, num_tokens, lease is not None)
+            targets = self._snapshot_targets(label, addressing, ctx)
+            plan.snapshots = targets or ()
+            # an eager step without targets runs the kernels that keep none
+            plan.snapshot_section = targets is not None and (lease is not None or bool(targets))
+            host = self.kernels.layout(
+                spans, num_tokens, lease is not None, plan.snapshots if plan.snapshot_section else None,
+            )
             if host is not None:
                 plan.layout = self._stage_layout(host, label, ctx)
         return plan
+
+    def _snapshot_targets(
+        self, label: str, addressing: RecurrentAddressing, ctx: StepContext,
+    ) -> tuple[tuple[int, int, int], ...] | None:
+        """The pool's snapshot targets for this prefill, or None on a walk the KV cache doesn't
+        key, where the pool keeps none."""
+        walk = ctx.slot_lease.bucket.graph_walk if ctx.slot_lease is not None else ctx.graph_walk
+        if not addressing.snapshot_every or self._pool is None or walk not in self._pool.keyed_walks(label):
+            assert not addressing.snapshots, f"kda: a {walk!r} step keeps snapshots its KV cache doesn't key"
+            return None
+        return tuple((t.row, t.offset, t.slot) for t in addressing.snapshots)
 
     def _stage_layout(self, host: list[int], label: str, ctx: StepContext) -> torch.Tensor:
         """A fresh device copy eager; under a lease, the static buffer of that

@@ -105,6 +105,7 @@ def _hand_written(model: Glm5NextModel) -> list:
         ),
         RecurrentStateSpec(resource_key=KDA_STATE, nodes={"LLM"}, config=RecurrentStateConfig(
             num_layers=len(cfg.kda_layer_indices), blocks=kda_blocks, max_slots=model.kda_max_requests + 1,
+            kv_cache=KV_CACHE,
         )),
         LinearAttnSpec(resource_key=KDA, nodes={"LLM"}, config=LinearAttnConfig(
             recurrent_state=KDA_STATE, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
