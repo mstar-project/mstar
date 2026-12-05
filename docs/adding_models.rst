@@ -654,7 +654,11 @@ cache, when that cache isn't on every node of the pool, or when its ``prefix_cac
 off or can't open at the pool's world size; in those cases the pool allocates no snapshot
 slots. Neither does a pool whose cache the engine keeps shut for another reason, such as a
 model that names no checkpoint and sets no salt. Every cache on the node of a pool without
-snapshots stays shut, and the engine logs which pool kept it shut.
+snapshots stays shut, and the engine logs which pool kept it shut. A Value the step ending
+each prompt writes whole before any step reads it, as MTP's draft seed is, declares
+``prefill_rewrites=True``: a hit skips only steps before that one, so its pool restores
+nothing (``restores_prefix`` is False) and keeps no cache shut. A Value with an update, or
+a sized one, can't declare it.
 ``opening_prefix_caches`` in ``mstar/engine/resources/kv/config.py`` is that rule over the
 specs. The engine evaluates it once, before it builds any resource, and opens exactly the
 caches it returns of those it holds; the conductor's routing and the API server's prompt

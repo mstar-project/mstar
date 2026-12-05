@@ -531,6 +531,9 @@ class Array:
     page only from a request whose tokens agree that far, and a page whose entries read past its prompt is never
     shared. Its keys stop at the prompt. An array that verifies and keys its prompt declares it, 0 included, since the
     layers that read ahead are drafters', which join a verifying array.
+    A Value with ``prefill_rewrites`` is written whole by the step that ends each prompt, before any step reads it, as
+    MTP's draft seed is. A prefix hit skips only steps before that one, so it needs nothing of the Value restored, and
+    the prefix caches on its nodes can open beside it.
     """
 
     name: str
@@ -549,6 +552,7 @@ class Array:
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
     lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
+    prefill_rewrites: bool = False    # a Value each prompt's last step writes whole before any read of it
 
     def __post_init__(self):
         object.__setattr__(self, "largest", FrozenMap(self.largest))
@@ -579,6 +583,7 @@ class Array:
             raise ValueError(f"{where}.lookahead: only an append-only array that keeps its entries has prefix pages")
         self._check_entry()
         self._check_starts()
+        self._check_prefill_rewrites()
         for key, read in self.reads.items():
             self._check_read(key, read)
         for key, update in self.updates.items():
@@ -616,6 +621,19 @@ class Array:
         for key, kept in self.kept_windows.items():
             if not isinstance(kept, KeptWindow):
                 raise ValueError(f"{where}.kept_windows[{key!r}] must be a KeptWindow, got {kept!r}")
+
+    def _check_prefill_rewrites(self) -> None:
+        if not self.prefill_rewrites:
+            return
+        where = f"Array {self.name!r}.prefill_rewrites"
+        if not is_value(self):
+            raise ValueError(f"{where}: only a Value (rewritable, max_len 1) is written whole in one step")
+        if self.updates:
+            # a delta rule or a conv continues the version the skipped steps wrote
+            raise ValueError(f"{where}: an update reads the version before it, which a prefix hit's skipped steps "
+                             f"wrote; {sorted(self.updates)} need it restored")
+        if self.largest:
+            raise ValueError(f"{where}: a sized Value's store takes no prefix hits yet")
 
     def _check_read(self, key: str, read: Read) -> None:
         where = f"Array {self.name!r}.reads[{key!r}]"
@@ -692,11 +710,11 @@ def read_layers(array: Array, read: Read) -> frozenset[int]:
     return read.layers or array.layers
 
 
-def Value(name, *, nodes, layers, entry, updates=EMPTY, verify_span=1, largest=EMPTY) -> Array:
+def Value(name, *, nodes, layers, entry, updates=EMPTY, verify_span=1, largest=EMPTY, prefill_rewrites=False) -> Array:
     """A rewritable array of one entry."""
     return Array(
         name, nodes=nodes, layers=layers, entry=entry, updates=updates, max_len=1, rewritable=True,
-        verify_span=verify_span, largest=largest,
+        verify_span=verify_span, largest=largest, prefill_rewrites=prefill_rewrites,
     )
 
 
