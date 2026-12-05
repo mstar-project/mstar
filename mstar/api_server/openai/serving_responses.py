@@ -4,8 +4,9 @@ events come back as a response object or its server-sent events. What needs
 state or a server this does not have (``previous_response_id``,
 ``conversation``, ``store: true``, built-in and custom tools), constrained
 decoding (a ``strict`` schema, structured output), images and files are a
-400, as are unknown fields. ``metadata``, ``client_metadata``, ``user``,
-``prompt_cache_key``, ``safety_identifier`` and ``stream_options`` are hints and drop.
+400, as are unknown fields. ``metadata`` comes back in the response object
+and reaches nothing else; ``client_metadata``, ``user``, ``prompt_cache_key``,
+``safety_identifier`` and ``stream_options`` are hints and drop.
 
 Where the APIs differ:
 

@@ -761,22 +761,23 @@ GLM-5.2 (``glm52``) and GLM-5.3 (``glm5_next``) serve the three APIs coding agen
 (Codex). All three run one chat path, on ``mstar-server`` and the Python frontend alike: the
 messages and ``tools`` go to the checkpoint's chat template, and the reply comes back with its
 reasoning and tool calls split out, streamed or whole. Any ``model`` name gets the loaded
-model (with LoRA adapters served, ``model`` picks one as on chat completions),
-``count_tokens`` counts the prompt as the same request would render it, and responses are
-stateless. Anthropic's routes answer every refusal in Anthropic's error shape, a body over
-``MSTAR_MAX_BODY_MB`` included (``request_too_large``). On ``mstar-server``, a stream that
-fails after it started ends with an error event in its API's shape and no ``[DONE]`` or
-``message_stop``.
+model (with LoRA adapters served, ``model`` picks one as on chat completions, and names no
+other, counting included), ``count_tokens`` counts the prompt as the same request would
+render it, past the serving limit too, and responses are stateless. Each route answers a
+refusal in its API's error shape, a body over ``MSTAR_MAX_BODY_MB``, a method other than
+``POST`` and ``mstar-server``'s concurrency cap included. A stream that fails after it started
+ends with an error event in its API's shape: chat completions then sends ``[DONE]``, a
+Messages stream has no ``message_stop``, and a Responses stream ends in ``response.failed``.
 
 - **Stop strings.** ``stop`` (chat completions, at most 4) and ``stop_sequences`` (Messages,
   at most 16 of at most 256 characters) match the answer only, not the reasoning or a call's arguments. The first to appear ends
-  the reply before it (``finish_reason: "stop"``, ``stop_reason: "stop_sequence"``) and stops
-  the request in the engine.
+  the reply before it (``finish_reason: "stop"``, ``stop_reason: "stop_sequence"``, after a
+  whole call too) and stops the request in the engine.
 - **Forced calls.** ``tool_choice`` ``"required"`` or a named function (Messages: ``any`` or
   ``tool``) ends the prompt with the opening of the call, so the reply is that call, without
   reasoning: asking for thinking as well is a ``400``. With several tools, ``"required"``
-  leaves the name to the model. Nothing constrains the arguments, and a ``strict`` tool on
-  ``/v1/responses`` is a ``400``.
+  leaves the name to the model. Nothing constrains the arguments, and a ``strict`` tool is a
+  ``400``.
 - **One call.** ``parallel_tool_calls: false`` (Messages: ``tool_choice`` with
   ``disable_parallel_tool_use``) ends the reply, and the request, at the end of its first call.
 - **Reasoning.** GLM-5.3 always reasons, so turning it off (``enable_thinking: false``,
@@ -787,14 +788,23 @@ fails after it started ends with an error event in its API's shape and no ``[DON
   default) and ``medium`` are GLM's ``high``, ``max`` and ``xhigh`` its ``max``.
   ``context_management`` is served for keeping every thinking block; other edits are a
   ``400``. Claude Code's deferred tools (``defer_loading``) and its tool search's ``tool_reference`` results go to the
-  template, which lists a deferred tool once a result references it. Thinking blocks carry
-  an empty ``signature``; a Responses reply carries its reasoning as a ``reasoning`` item's
-  text.
+  template, which lists a deferred tool once a result references it, beside text too.
+  Thinking blocks carry an empty ``signature`` (a streamed one ends in a ``signature_delta``
+  of it), and a past turn's thinking is read whatever its signature; ``thinking.display:
+  "omitted"`` sends them empty, ``summarized`` and ``updates`` the reasoning whole. A
+  Responses reply carries its reasoning as a ``reasoning`` item's text.
+- **Responses.** A reply cut inside a call's arguments, by ``max_output_tokens`` or by the
+  model, is ``incomplete``, and so is that call; ``incomplete_details`` names
+  ``max_output_tokens`` only for the budget. ``usage.input_tokens_details.cached_tokens`` is 0.
 - **Refused, not dropped.** On ``/v1/messages`` and ``/v1/responses``: fields the route does
   not know, images and documents (the model reads text), server tools, a reply prefilled with
-  a final assistant turn, and what needs stored state (``previous_response_id``,
-  ``store: true``, ``background``). Hints (``metadata``, ``cache_control``,
-  ``prompt_cache_key``, ``client_metadata``) are dropped.
+  a final assistant turn, what needs stored state (``previous_response_id``,
+  ``store: true``, ``background``), a boolean where a number goes, and an integer past 64
+  bits. A request lists at most 10,000 messages or input items, 100,000 content blocks or
+  parts in all, and 1,000 tools or tool references. ``/v1/messages`` drops ``metadata`` and a
+  block's ``cache_control`` (a top-level ``cache_control`` is a field it does not know);
+  ``/v1/responses`` echoes ``metadata`` in the response and drops ``prompt_cache_key``,
+  ``client_metadata``, ``user``, ``safety_identifier`` and ``stream_options``.
 - **MTP** (``mtp_num_draft_tokens > 0``) verifies greedily: a ``temperature`` above 0 is a
   ``400``, and a request that sets none runs greedy.
 
