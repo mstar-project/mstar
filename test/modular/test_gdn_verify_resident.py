@@ -16,7 +16,6 @@ from __future__ import annotations
 
 import collections
 import random
-from types import SimpleNamespace
 
 import pytest
 import torch
@@ -124,7 +123,7 @@ class _Node:
             q, k, v = _split(gdn.run_conv(x, pool.block("conv", layer), w.conv_w, w.conv_b))
             gdn.run(q, k, v, a, b, pool.block("state", layer), w.a_log, w.dt_bias)
         counts = [accepted[r] for r in rids] + [0] * (bs - len(rids))
-        gdn.correct_verify_state(SimpleNamespace(accepted=torch.tensor(counts)))
+        gdn.settle(torch.tensor(counts) + 1)
         planner.commit_in_graph(captured)
 
         pool.commit(rstep, ctx)

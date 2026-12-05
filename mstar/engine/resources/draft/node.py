@@ -44,8 +44,6 @@ class DrafterShare(NamedTuple):
     # the drafter's own resources' steps (`VerifyNode.prefill_steps`, `VerifyNode.verify_steps`)
     prompt_steps: Mapping[str, ResourceStep]
     verify_steps: Mapping[str, ResourceStep]
-    # the node's resources that correct a verify step's state in its graph, in dependency order
-    correcting_keys: tuple[str, ...] = ()
 
     @property
     def block(self) -> int:
@@ -57,9 +55,9 @@ def drafter_step(step, graph_walk: str, share: DrafterShare | None):
     """``step`` with its drafter's share, as a new step: on a prompt or verify step, the drafter's resource
     steps and its loop-back writes on the node's sampler step. The engine derives all of it from the drafter's
     declaration, so a captured graph and each step it replays agree by construction. A step with verify rows also
-    runs the node's attentions on their verify kernels, and a verify step samples one row a request: what verifying
-    means, which a node on the state contract has no step field to declare and a node on resources declares the
-    same."""
+    runs the node's attentions on their verify kernels, a verify step samples one row a request, and its arrays that
+    declare a verify span verify (``ArrayStep.verify``, which their `settle` needs): what verifying means, which a
+    node on resources declares the same."""
     if share is None or step is None:
         return step
     if graph_walk == share.verify_walk:
@@ -89,7 +87,17 @@ def drafter_step(step, graph_walk: str, share: DrafterShare | None):
         steps[share.sampler_key] = replace(sampler_step, loopback_writes=sampler_step.loopback_writes | writes)
     # fresh each step, as a declaration's are: a resource may stamp its own step (KV's commit count)
     steps.update((key, replace(resource_step)) for key, resource_step in own.items())
-    out = replace(step, steps=steps)
+    state = step.state
+    if graph_walk == share.verify_walk and step.state_handles:
+        spans = {
+            getattr(handle, "name", None): getattr(getattr(handle, "array", None), "verify_span", 1)
+            for handle in step.state_handles
+        }
+        state = {
+            name: replace(declared, verify=True) if spans.get(name, 1) > 1 and not declared.verify else declared
+            for name, declared in state.items()
+        }
+    out = replace(step, steps=steps, state=state)
     # the handles of the state an expanded step declares, which `replace` leaves behind
     out.set_state_handles(step.state_handles)
     return out

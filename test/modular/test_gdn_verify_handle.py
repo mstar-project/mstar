@@ -1,9 +1,8 @@
 """Speculative decoding: a GDN verify step driven through the state contract's handle, as a model on the
-contract runs it (`calls.causal_conv`, `calls.gated_delta_net`), on model layers 1 and 3, which the pool
-holds at indices 0 and 1. The rerun corrects the views those layers ran on, with no layer cursor set."""
+contract runs it (`calls.causal_conv`, `calls.gated_delta_net`, then `calls.settle`), on model layers 1 and 3,
+which the pool holds at indices 0 and 1. The settle reruns the views those layers ran on, with no layer cursor
+set."""
 from __future__ import annotations
-
-from types import SimpleNamespace
 
 import pytest
 import test_gdn_verify as T
@@ -26,7 +25,7 @@ from mstar.engine.state import (
     Value,
 )
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle
-from mstar.engine.state.calls import causal_conv, gated_delta_net
+from mstar.engine.state.calls import causal_conv, gated_delta_net, settle
 
 MODEL_LAYERS = (1, 3)
 
@@ -45,14 +44,14 @@ def _handle(pool, manager):
         "conv": TensorType((g.conv_dim, g.conv_kernel_size - 1), dtype=None),
     })
     array = Value(T.POOL, nodes={"LLM"}, layers=frozenset(MODEL_LAYERS), entry=entry,
-                  updates={"conv": CausalConv(), T.LIN: GatedDeltaNet(qk_l2norm=True)})
+                  updates={"conv": CausalConv(), T.LIN: GatedDeltaNet(qk_l2norm=True)}, verify_span=T.K + 1)
     holder = Array("kv", nodes={"LLM"}, layers=frozenset(MODEL_LAYERS), entry=KVEntry(heads=1, head_dim=8),
                    max_len=1, reads={"attn": Read(mask=Causal(), op=Attend(q_heads=1))})
     resolved = _resolve([holder, array], StateSetup())
     return build_handle(array, {T.POOL: pool, T.LIN: manager}, resolved)
 
 
-def _hstep(h, pool, manager, rows, walk, inputs):
+def _hstep(h, pool, manager, rows, walk, inputs, kept=None, verify=None):
     rids = list(rows)
     ctx = StepContext(request_ids=rids, graph_walk=walk, slot=0, capture=False)
     segments = tuple(Segment(rid, "main", span) for rid, span in rows.items())
@@ -60,7 +59,8 @@ def _hstep(h, pool, manager, rows, walk, inputs):
     assert pool.admit(rstep, ctx).ok
     ctx.plan_results[T.POOL] = pool.plan(rstep, ctx)
     manager.plan(LinearAttnStep(segments=segments), ctx)
-    step = SubmoduleStep(segments=list(segments), state={T.POOL: ArrayStep()})
+    verify = kept is not None if verify is None else verify
+    step = SubmoduleStep(segments=list(segments), state={T.POOL: ArrayStep(verify=verify)})
     step.set_ctx(ctx)
     h.begin_step(step)
     for i, (x, a, b) in enumerate(inputs):
@@ -68,6 +68,9 @@ def _hstep(h, pool, manager, rows, walk, inputs):
         qkv = causal_conv(h, MODEL_LAYERS[i], x, weight=w.conv_w, bias=w.conv_b)
         q, k, v = T._split(qkv)
         gated_delta_net(h, MODEL_LAYERS[i], q, k, v, a, b, w.a_log, w.dt_bias)
+    if kept is not None:
+        settle(h, kept)
+    h.check_step(step)
     h.end_step(step)
     pool.commit(rstep, ctx)
 
@@ -81,6 +84,16 @@ def test_a_verify_step_through_the_handle_settles_each_layer_at_the_kept_tokens(
     prompt = T._inputs(5, seed=1)
     _hstep(h, pool, manager, {1: 5}, T.PREFILL, prompt)
     block = T._inputs(T.K + 1, seed=2)
-    _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, block)
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([accepted])))
+    _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, block, kept=torch.tensor([accepted + 1]))
     T._assert_rows(pool, {1: T._cat(prompt, T._head(block, accepted + 1))})
+
+
+def test_a_verify_step_whose_calls_dont_settle_is_refused():
+    """The state contract's guard: a verify step on a Value that declares a verify span ends with a settle, or
+    its state keeps every token the block ran."""
+    pool, manager = T._build()
+    h = _handle(pool, manager)
+    T._add(pool, 1)
+    _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1))
+    with pytest.raises(ValueError, match="ends with no settle"):
+        _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, T._inputs(T.K + 1, seed=2), kept=None, verify=True)

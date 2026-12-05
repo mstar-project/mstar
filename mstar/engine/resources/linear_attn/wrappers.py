@@ -641,7 +641,7 @@ CLOSED_GATE = -1e4
 
 @dataclass(slots=True)
 class ConvRerun:
-    """What `GDNManager.correct_verify_state` rebuilds one layer's conv windows from, which
+    """What `GDNManager.settle` rebuilds one layer's conv windows from, which
     `GDNVerifyWrapper.run_conv` fills: the pool view the layer was given, the block's conv input,
     and the rows' slots."""
     conv: torch.Tensor | None = None
@@ -652,7 +652,7 @@ class ConvRerun:
 
 @dataclass(slots=True)
 class DeltaRerun:
-    """What `GDNManager.correct_verify_state` reruns the delta rule over for one layer, which
+    """What `GDNManager.settle` reruns the delta rule over for one layer, which
     `GDNVerifyWrapper.run` fills: the pool view the layer was given, the block's k, v and raw gates,
     the kernel slots, the output buffer and the kernel's own settings."""
     state: torch.Tensor | None = None
@@ -672,7 +672,7 @@ class GDNVerifyWrapper(GDNWrapper):
     """A verify step's rows, ``block`` (k + 1) tokens each, through FlashInfer's
     recurrent multi-token kernel (`gated_delta_rule_mtp`), and their conv through
     the multi-token `causal_conv1d_update`. The forward leaves every row's state
-    and conv window as they were: `GDNManager.correct_verify_state` reruns the kept
+    and conv window as they were: `GDNManager.settle` reruns the kept
     tokens from the state, the rejected ones' gates closed, and rebuilds the
     window; those are the only writes. A padding row (the
     null slot) goes to the kernel as -1, which it neither reads nor writes, and
@@ -755,14 +755,14 @@ class GDNVerifyWrapper(GDNWrapper):
             conv_state_indices=self._plan_state.slots,
             null_block_id=self._null_slot_id,
             out=out.transpose(1, 2),
-            # the window stays as it was; `GDNManager.correct_verify_state` writes it after the kept tokens
+            # the window stays as it was; `GDNManager.settle` writes it after the kept tokens
             update_state=False,
         )
         return out.reshape(rows * block, dim)
 
     def run(self, q, k, v, a, b, state, a_log, dt_bias, rerun: DeltaRerun | None = None):
         """The forward over each row's block from its slot, outputs only.
-        ``rerun`` (`GDNManager.correct_verify_state`) receives what the rerun reads:
+        ``rerun`` (`GDNManager.settle`) receives what the rerun reads:
         the block's k, v and raw gates, and the rows' kernel slots."""
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 

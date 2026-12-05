@@ -1,6 +1,6 @@
 """Speculative decoding on GDN: a verify step's forward runs all ``k + 1``
 tokens of a row for their outputs and leaves its recurrent state and conv
-window as they were; `GDNManager.correct_verify_state` reruns the kept ones from the
+window as they were; `GDNManager.settle` reruns the kept ones from the
 slot with the rejected tokens' gates closed and rebuilds the window from it and
 the kept inputs. The state and window at rest must equal a sequential float32 reference
 that only ever saw the kept tokens, for every accepted count, across steps, in
@@ -196,7 +196,7 @@ def test_the_state_at_rest_is_the_kept_tokens_alone(accepted):
     _step(pool, manager, {1: 5}, PREFILL, prompt)
     block = _inputs(K + 1, seed=2)
     _step(pool, manager, {1: K + 1}, VERIFY, block)
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([accepted])))
+    manager.settle(torch.tensor([accepted]) + 1)
     _assert_rows(pool, {1: _cat(prompt, _head(block, accepted + 1))})
 
 
@@ -232,7 +232,7 @@ def test_consecutive_steps_and_a_batch_of_rows_settle_each_row():
         blocks = {rid: _inputs(K + 1, seed=100 * step + rid) for rid in rids}
         packed = _cat(*blocks.values())
         _step(pool, manager, dict.fromkeys(rids, K + 1), VERIFY, packed)
-        manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor(accepted)))
+        manager.settle(torch.tensor(accepted) + 1)
         for rid, n in zip(rids, accepted, strict=True):
             kept[rid] = _cat(kept[rid], _head(blocks[rid], n + 1))
     _assert_rows(pool, kept)
@@ -243,7 +243,7 @@ def test_a_slot_another_request_held_settles_from_its_own_window():
     _add(pool, 1)
     _step(pool, manager, {1: 4}, PREFILL, _inputs(4, seed=1))
     _step(pool, manager, {1: K + 1}, VERIFY, _inputs(K + 1, seed=2))
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([K])))
+    manager.settle(torch.tensor([K]) + 1)
     slot = _slot(pool, 1)
     pool.remove_request(1)
     _add(pool, 2)
@@ -251,7 +251,7 @@ def test_a_slot_another_request_held_settles_from_its_own_window():
     _step(pool, manager, {2: 6}, PREFILL, prompt)
     assert _slot(pool, 2) == slot
     _step(pool, manager, {2: K + 1}, VERIFY, block)
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([1])))
+    manager.settle(torch.tensor([1]) + 1)
     _assert_rows(pool, {2: _cat(prompt, _head(block, 2))})
 
 
@@ -263,7 +263,7 @@ def test_nothing_accepted_keeps_the_last_token_and_its_window():
     prompt, block = _inputs(2, seed=5), _inputs(K + 1, seed=6)
     _step(pool, manager, {1: 2}, PREFILL, prompt)
     _step(pool, manager, {1: K + 1}, VERIFY, block)
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([0])))
+    manager.settle(torch.tensor([0]) + 1)
     # the window is rebuilt as [p0, p1, x0]: the slot window's last two columns and the one kept input
     _assert_rows(pool, {1: _cat(prompt, _head(block, 1))})
 
@@ -274,7 +274,7 @@ def test_a_prompt_step_records_nothing_and_settles_nothing():
     _step(pool, manager, {1: 5}, PREFILL, _inputs(5, seed=1))
     assert not manager._kept_conv and not manager._kept_delta and manager._verify_block is None
     before = pool.block("state", 0).clone()
-    manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([0])))
+    manager.settle(torch.tensor([0]) + 1)
     assert torch.equal(pool.block("state", 0), before)
 
 
@@ -315,7 +315,7 @@ def test_a_step_planned_ahead_writes_no_verify_state_until_it_runs(verifying, ru
         keeps = verifying and walk == VERIFY
         assert manager._verify_block == (K + 1 if keeps else None)
         assert len(manager._kept_conv) == len(manager._kept_delta) == (LAYERS if keeps else 0)
-        manager.correct_verify_state(SimpleNamespace(accepted=torch.tensor([1])))
+        manager.settle(torch.tensor([1]) + 1)
         assert not manager._kept_conv and not manager._kept_delta
 
     _run(pool, manager, *_plan(pool, manager, rows[running], running), _inputs(spans[running], seed=7))

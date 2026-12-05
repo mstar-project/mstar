@@ -783,15 +783,15 @@ class RecurrentStatePool(Resource):
 
     def bind_verify_walk(self, walk: str, block: int, slack: int) -> None:
         """``walk`` verifies drafts, ``block`` tokens a row. Its linear-attention
-        resource reruns the kept tokens into the slots in the graph
-        (`GDNManager.correct_verify_state`); the pool corrects its own count (`take_back`)."""
+        resource reruns the kept tokens into the slots in the graph (the Value's
+        `settle`, `GDNManager.settle`); the pool corrects its own count (`take_back`)."""
         del block, slack
         self._verify_walks = self._verify_walks | {walk}
 
     def take_back(self, rids, counts, label: str) -> None:
         """A verify step's rejected tokens out of each row's count: the state
         itself was rerun to the kept ones in the step's own graph. Startup refuses
-        a pool no linear-attention resource reruns (`uncorrected_problems`)."""
+        a pool whose Value declares no verify span (`unsettled_problems`)."""
         with self._lock:
             for rid, n in zip(rids, counts, strict=True):
                 labels = self._slots.get(rid)

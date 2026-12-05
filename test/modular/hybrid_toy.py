@@ -1,7 +1,9 @@
 """A tiny hybrid model, two GDN layers around one attention layer (as Qwen3.5
 interleaves them), verifying drafts on the real `Engine` with real recurrent,
 linear-attention, KV, position and sampler resources, on the CPU through
-`gdn_cpu`'s and `qwen3_cpu`'s kernel stand-ins.
+`gdn_cpu`'s and `qwen3_cpu`'s kernel stand-ins. Its KV and GDN state are declared
+on the state contract, as Qwen3.5's are: the layers call their handles, and a
+verifying node's GDN Value declares a verify span, which its `settle` takes back.
 
 Its drafter proposes a reference continuation, spoiled where a test says, so a
 step accepts any count the test chooses; the output must still be plain greedy
@@ -15,6 +17,7 @@ must be a near-tie.
 """
 from __future__ import annotations
 
+import types
 from dataclasses import dataclass
 from types import SimpleNamespace
 
@@ -26,7 +29,6 @@ from torch import nn
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.engine import Engine
 from mstar.engine.precision import NodePrecision, apply_precision
-from mstar.engine.resources.attn.config import AttentionConfig, AttentionStep
 from mstar.engine.resources.draft.config import DRAFT_METHODS, DraftConfig, DraftMethod
 from mstar.engine.resources.draft.drafter import (
     ChunkBoundary,
@@ -37,22 +39,25 @@ from mstar.engine.resources.draft.drafter import (
     VerifyNode,
     drafter_resources,
 )
-from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig
-from mstar.engine.resources.linear_attn.config import (
-    LinearAttnConfig,
-    LinearAttnSpec,
-    LinearAttnStep,
-    LinearAttnVariant,
-)
-from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
-from mstar.engine.resources.recurrent.config import (
-    DeltaNetGeometry,
-    RecurrentStateConfig,
-    RecurrentStateSpec,
-    RecurrentStep,
-)
+from mstar.engine.resources.kv.config import KVSpec
+from mstar.engine.resources.recurrent.config import DeltaNetGeometry, RecurrentStateSpec
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplerStep
 from mstar.engine.resources.step import Segment, SubmoduleStep
+from mstar.engine.state import (
+    Array,
+    ArrayStep,
+    Attend,
+    Causal,
+    CausalConv,
+    Entry,
+    KVEntry,
+    Positions,
+    Read,
+    Rope,
+    TensorType,
+    Value,
+)
+from mstar.engine.state import GatedDeltaNet as GatedDeltaNetOp
 from mstar.model.base import KVLabel, PrefixKeys
 from mstar.model.components.attention import Attention
 from mstar.model.components.linear_attn import GatedDeltaNet, GDNProjLayout
@@ -69,8 +74,10 @@ NODE = "LLM"
 VOCAB = 64
 STOP = 63
 PAGE = 4
-# the stack: kind of each layer, in order
+# the stack: kind of each layer, in order; a layer's index is its id in the arrays that declare it
 LAYERS = ("gdn", "attn", "gdn")
+KV, GDN_STATE, LINEAR_ATTN = "kv", "gdn_state", "linear_attn"
+ROPE_THETA = 10_000.0
 
 
 @dataclass(frozen=True)
@@ -98,76 +105,25 @@ CUDA_SHAPES = Shapes(
 )
 
 
-class _GDNMix:
-    """The pool's blocks handed to the linear-attention resource by layer index. Main's shared `GatedDeltaNet`
-    reaches its state only through a state handle, and the toy declares specs, not state (`declare_state`), so
-    its layer calls the resource the way the shared layer did before the state contract."""
-
-    def __init__(self, pool, attn):
-        self.pool, self.attn, self._layer = pool, attn, 0
-
-    @torch.compiler.disable
-    def bind_step(self, label: str) -> None:
-        self.attn.set_default_label(label)
-
-    @torch.compiler.disable
-    def set_layer_idx(self, layer: int) -> None:
-        """The layer's index among the recurrent layers, not the stack's."""
-        self._layer = layer
-
-    @torch.compiler.disable
-    def conv(self, x, weight, bias=None):
-        return self.attn.run_conv(x, conv_layer=self.pool.block("conv", self._layer), weight=weight, bias=bias)
-
-    @torch.compiler.disable
-    def __call__(self, q, k, v, a, b, a_log, dt_bias):
-        return self.attn.run(
-            q, k, v, a, b, state_layer=self.pool.block("state", self._layer), a_log=a_log, dt_bias=dt_bias,
-        )
-
-
-class ToyGatedDeltaNet(GatedDeltaNet):
-    """Main's layer, its weights and projections, run on the toy's resources (`_GDNMix`)."""
-
-    def __init__(self, *, linear_attn_key: str, state_key: str, **kwargs):
-        super().__init__(state_key=state_key, **kwargs)
-        self._linear_attn_key = linear_attn_key
-        self.mix = None
-
-    def bind_resources(self, resources: dict) -> None:
-        self.mix = _GDNMix(resources.get(self._state_key), resources.get(self._linear_attn_key))
-
-    def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
-        num_tokens = hidden_states.shape[0]
-        project = self._project_split if self.layout is GDNProjLayout.SPLIT else self._project_fused
-        qkv, z, a, b = project(hidden_states)
-        qkv = self.mix.conv(qkv, weight=self.conv1d.weight.squeeze(1), bias=self.conv1d.bias)
-        q, k, v = torch.split(qkv, [self.key_dim, self.key_dim, self.value_dim], dim=-1)
-        q = q.view(num_tokens, self.num_k_heads, self.head_k_dim)
-        k = k.view(num_tokens, self.num_k_heads, self.head_k_dim)
-        v = v.view(num_tokens, self.num_v_heads, self.head_v_dim)
-        core = self.mix(q, k, v, a, b, self.A_log, self.dt_bias)
-        return self.out_proj(self.norm(core, z).reshape(num_tokens, self.value_dim))
-
-
 class Block(nn.Module):
     """A pre-norm residual mixer: ``x + mixer(norm(x))``."""
 
-    def __init__(self, kind: str, shapes: Shapes):
+    def __init__(self, kind: str, shapes: Shapes, layer: int):
         super().__init__()
         self.kind = kind
         self.norm = RMSNorm(shapes.hidden)
         if kind == "gdn":
             g = shapes.geometry
-            self.mixer = ToyGatedDeltaNet(
+            self.mixer = GatedDeltaNet(
                 hidden_size=shapes.hidden, num_k_heads=g.num_k_heads, num_v_heads=g.num_v_heads,
                 head_k_dim=g.head_k_dim, head_v_dim=g.head_v_dim, conv_kernel_size=g.conv_kernel_size,
-                linear_attn_key="linear_attn", state_key="gdn_state",
+                state_key=GDN_STATE, layer=layer,
             )
         else:
             self.mixer = Attention(
                 hidden_size=shapes.hidden, num_heads=shapes.attn_heads, num_kv_heads=1,
-                head_dim=shapes.attn_head_dim, rope_theta=10_000.0, attn_key="attn", kv_key="kv", pos_key="rope",
+                head_dim=shapes.attn_head_dim, rope_theta=ROPE_THETA, attn_key="attn", kv_key=KV, pos_key="rope",
+                layer=layer,
             )
 
 
@@ -176,7 +132,7 @@ class TinyHybrid(nn.Module):
         super().__init__()
         hidden = shapes.hidden
         self.embed = nn.Embedding(VOCAB, hidden)
-        self.blocks = nn.ModuleList(Block(kind, shapes) for kind in LAYERS)
+        self.blocks = nn.ModuleList(Block(kind, shapes, layer) for layer, kind in enumerate(LAYERS))
         self.norm = RMSNorm(hidden)
         self.head = nn.Linear(hidden, VOCAB, bias=False)
         gen = torch.Generator().manual_seed(seed)
@@ -192,19 +148,14 @@ class TinyHybrid(nn.Module):
         apply_precision(self.to(device=shapes.device), NodePrecision(shapes.dtype, fp32_modules=FP32_MODULES))
 
     def forward(self, ids: torch.Tensor) -> torch.Tensor:
-        """Logits of every token."""
+        """Logits of every token. On the engine each layer calls its array's handle; the dense reference
+        (`dense_net`) binds no handle, so its attention takes the resource cursors."""
         x = self.embed(ids)
-        gdn = attn = 0
         for block in self.blocks:
             mixer = block.mixer
-            if block.kind == "gdn":
-                mixer.mix.bind_step("main")
-                mixer.mix.set_layer_idx(gdn)
-                gdn += 1
-            else:
+            if block.kind == "attn" and mixer.state is None:
                 mixer.attend.bind_step("main")
-                mixer.attend.set_layer_idx(attn)
-                attn += 1
+                mixer.attend.set_layer_idx(0)
             x = x + mixer(block.norm(x))
         return self.head(self.norm(x))
 
@@ -318,16 +269,13 @@ class HybridLM(ARNodeSubmodule):
         ]
 
     def declare_step(self, graph_walk, request_ids, inputs, **kwargs):
-        verify = graph_walk == "decode" and self.verifies
+        # a verify step's attention kernel, the sampler's one row a request and the GDN Value's verify flag are
+        # the engine's to add (`drafter_step`)
         segments = [Segment(rid, "main", inp.input_seq_len) for rid, inp in zip(request_ids, inputs, strict=True)]
-        one = [Segment(rid, "main", 1) for rid in request_ids] if verify else None
         return SubmoduleStep(
-            steps={
-                "kv": KVStep(), "rope": PositionStep(), "attn": AttentionStep(causal=True, verify=verify),
-                "gdn_state": RecurrentStep(), "linear_attn": LinearAttnStep(),
-                "sampler": SamplerStep(segments=one, apply_penalty=False),
-            },
+            steps={"sampler": SamplerStep(apply_penalty=False)},
             segments=segments,
+            state={KV: ArrayStep(), GDN_STATE: ArrayStep()},
         )
 
     def preprocess(self, graph_walk, engine_inputs, inputs):
@@ -368,9 +316,10 @@ SCRIPTED = {**DRAFT_METHODS, "scripted": DraftMethod("scripted", needs_model=Fal
 class HybridModel:
     """What `Engine.load_model` and validation read of a model."""
 
-    def __init__(self, k: int, mode: str = "synchronous", stop=None, verifies: bool = True, prefix: bool = False):
+    def __init__(self, k: int, mode: str = "synchronous", stop=None, verifies: bool = True, prefix: bool = False,
+                 shapes: Shapes = CPU_SHAPES):
         self.config = DraftConfig.parse({"method": "scripted", "num_draft_tokens": k, "mode": mode}, SCRIPTED)
-        self._stop, self._verifies, self._prefix = stop, verifies, prefix
+        self._stop, self._verifies, self._prefix, self._shapes = stop, verifies, prefix, shapes
 
     def verify_nodes(self):
         if not self._verifies:
@@ -383,8 +332,29 @@ class HybridModel:
         return None
 
     def declare_state(self):
-        # the toy builds its resources from specs, as a model off the state contract does
-        return []
+        """Its KV array (the attention layer's) and its GDN Value, whose verify span is the verify block when it
+        verifies, so the GDN update's `settle` takes the rejected tokens back. The sampler is a spec."""
+        shapes, g = self._shapes, self._shapes.geometry
+        gdn = Entry({
+            "state": TensorType((g.num_v_heads, g.head_k_dim, g.head_v_dim), dtype=torch.float32),
+            "conv": TensorType((g.conv_dim, g.conv_kernel_size - 1), dtype=None),
+        })
+        return [
+            Array(
+                KV, nodes={NODE}, layers=frozenset(i for i, kind in enumerate(LAYERS) if kind == "attn"),
+                entry=KVEntry(heads=1, head_dim=shapes.attn_head_dim), max_len=256,
+                positions=Positions(rope=Rope(theta=ROPE_THETA)),
+                reads={"attn": Read(mask=Causal(), op=Attend(q_heads=shapes.attn_heads))},
+            ),
+            Value(
+                GDN_STATE, nodes={NODE}, layers=frozenset(i for i, kind in enumerate(LAYERS) if kind == "gdn"),
+                entry=gdn, updates={"conv": CausalConv(), LINEAR_ATTN: GatedDeltaNetOp(qk_l2norm=True)},
+                verify_span=self.config.block if self._verifies else 1,
+            ),
+        ]
+
+    def kernel_settings(self):
+        return {}
 
     def preprocess_fingerprint(self):
         return ""
@@ -419,36 +389,28 @@ class _HybridDecl(DrafterDecl):
 
 
 def specs(k: int, shapes: Shapes = CPU_SHAPES, verifies: bool = True, prefix: bool = False, offload: bool = False):
-    """The node's specs as a model declares them, through `drafter_resources` when it verifies,
-    which holds the KV slack past the 256-token limit and makes the sampler a verifying one."""
+    """The node's specs: its declared state's (`node_resources`), sized for the toy, and its sampler, through
+    `drafter_resources` when it verifies, which holds the KV slack past the 256-token limit and makes the sampler
+    a verifying one."""
     from mstar.engine.resources.attn.config import AttentionSpec
+    from mstar.engine.state.adapters import node_resources
 
-    attn_layers = sum(kind == "attn" for kind in LAYERS)
-    if shapes.device == "cpu":
-        from qwen3_cpu import CPUAttentionSpec as AttentionSpec  # noqa: N814
-    declared = [
-        KVSpec("kv", {NODE}, config=PagedKVConfig(
-            num_layers=attn_layers, num_kv_heads=1, num_qo_heads=shapes.attn_heads, head_dim=shapes.attn_head_dim,
-            max_seq_len=256, max_num_pages=256, page_size=shapes.page,
-            prefix_cache_salt="toy" if prefix else None,
+    declared = []
+    for spec in node_resources(HybridModel(k, verifies=verifies, prefix=prefix, shapes=shapes)):
+        if isinstance(spec, AttentionSpec) and shapes.device == "cpu":
+            from qwen3_cpu import CPUAttentionSpec
+
+            spec = CPUAttentionSpec(resource_key=spec.resource_key, nodes=spec.nodes, config=spec.config)
+        if isinstance(spec, KVSpec):
+            spec.config.max_num_pages, spec.config.page_size = 256, shapes.page
+            spec.config.prefix_cache_salt = "toy" if prefix else None
             # host pages a request's KV offloads to (`Engine.offload_request`)
-            cpu_offload_pages=256 if offload else 0,
-        )),
-        AttentionSpec("attn", {NODE}, AttentionConfig(kv_cache="kv")),
-        PositionSpec("rope", {NODE}, PositionConfig(kv_cache="kv")),
-        RecurrentStateSpec("gdn_state", {NODE}, RecurrentStateConfig(
-            num_layers=sum(kind == "gdn" for kind in LAYERS),
-            blocks=shapes.geometry.to_blocks(
-                state_dtype=torch.float32, conv_dtype=torch.float32 if shapes.device == "cpu" else shapes.dtype,
-            ),
-            max_slots=16,
+            spec.config.cpu_offload_pages = 256 if offload else 0
+        if isinstance(spec, RecurrentStateSpec):
             # prompt snapshots at the KV cache's page boundaries, which a prefix hit restores
-            prefix_slots=8 if prefix else 0, kv_cache="kv" if prefix else None,
-        )),
-        LinearAttnSpec("linear_attn", {NODE}, LinearAttnConfig(recurrent_state="gdn_state",
-                                                               variant=LinearAttnVariant.GDN)),
-        SamplerSpec("sampler", {NODE}, vocab_size=VOCAB, enable_repetition_penalty=False),
-    ]
+            spec.config.max_slots, spec.config.prefix_slots = 16, 8 if prefix else 0
+        declared.append(spec)
+    declared.append(SamplerSpec("sampler", {NODE}, vocab_size=VOCAB, enable_repetition_penalty=False))
     if not verifies:
         return declared
     config = DraftConfig.parse({"method": "scripted", "num_draft_tokens": k}, SCRIPTED)
@@ -468,7 +430,7 @@ def engine(k: int, drafter, mode: str = "synchronous", seed: int = 0, shapes: Sh
         {NODE: sub}, specs(k, shapes, verifies, prefix, offload), WorkerParallelGroups(num_workers=1, global_rank=0),
         _indexed(shapes.device), transfer_engine_info=None,
         node_precisions={NODE: NodePrecision(shapes.dtype, fp32_modules=FP32_MODULES, autocast=not cpu)},
-        model=HybridModel(k, mode, sub.token_stop, verifies, prefix),
+        model=HybridModel(k, mode, sub.token_stop, verifies, prefix, shapes),
     )
     if captured:
         eng.warmup()
@@ -537,38 +499,27 @@ class PlainDriver(Driver):
 # ── the reference: no engine, every state from zeros ──
 
 
-class _DenseGDN:
-    """The linear-attention resource for a whole sequence from zero state."""
+def _dense_gdn(mixer: GatedDeltaNet, hidden_states: torch.Tensor) -> torch.Tensor:
+    """``mixer``'s forward over a whole sequence from zero state, with no handle: its projections, conv and
+    delta rule written out."""
+    import gdn_cpu
 
-    def __init__(self):
-        self.default_label = "main"
-
-    def set_default_label(self, label):
-        pass
-
-    def set_default_layer_idx(self, idx):
-        pass
-
-    def run_conv(self, x, conv_layer, weight, bias=None, activation="silu", label=None):
-        width = weight.shape[1] - 1
-        seq = torch.cat([x.new_zeros(width, x.shape[1]), x])
-        y = sum(weight[:, j] * seq[j: j + x.shape[0]] for j in range(width + 1))
-        return F.silu(y + (0 if bias is None else bias))
-
-    def run(self, q, k, v, a, b, state_layer, a_log, dt_bias, label=None):
-        import gdn_cpu
-
-        q, k = F.normalize(q, dim=-1), F.normalize(k, dim=-1)
-        alpha = torch.exp(-torch.exp(a_log) * F.softplus(a + dt_bias))
-        beta = torch.sigmoid(b)
-        state = q.new_zeros(v.shape[1], v.shape[2], k.shape[2])
-        out, _ = gdn_cpu.delta_rule(q, k, v, alpha, beta, state, k.shape[-1] ** -0.5)
-        return out
-
-
-class _NoPool:
-    def block(self, name, layer):
-        return None
+    n = hidden_states.shape[0]
+    project = mixer._project_split if mixer.layout is GDNProjLayout.SPLIT else mixer._project_fused
+    qkv, z, a, b = project(hidden_states)
+    weight, bias = mixer.conv1d.weight.squeeze(1), mixer.conv1d.bias
+    width = weight.shape[1] - 1
+    seq = torch.cat([qkv.new_zeros(width, qkv.shape[1]), qkv])
+    qkv = F.silu(sum(weight[:, j] * seq[j: j + n] for j in range(width + 1)) + (0 if bias is None else bias))
+    q, k, v = torch.split(qkv, [mixer.key_dim, mixer.key_dim, mixer.value_dim], dim=-1)
+    q = F.normalize(q.view(n, mixer.num_k_heads, mixer.head_k_dim), dim=-1)
+    k = F.normalize(k.view(n, mixer.num_k_heads, mixer.head_k_dim), dim=-1)
+    v = v.view(n, mixer.num_v_heads, mixer.head_v_dim)
+    alpha = torch.exp(-torch.exp(mixer.A_log) * F.softplus(a + mixer.dt_bias))
+    beta = torch.sigmoid(b)
+    state = q.new_zeros(v.shape[1], v.shape[2], k.shape[2])
+    core, _ = gdn_cpu.delta_rule(q, k, v, alpha, beta, state, k.shape[-1] ** -0.5)
+    return mixer.out_proj(mixer.norm(core, z).reshape(n, mixer.value_dim))
 
 
 def dense_net(seed: int = 0, like: TinyHybrid | None = None) -> TinyHybrid:
@@ -580,12 +531,12 @@ def dense_net(seed: int = 0, like: TinyHybrid | None = None) -> TinyHybrid:
     if like is not None:
         net = TinyHybrid(seed, Shapes(**{**CUDA_SHAPES.__dict__, "dtype": torch.float32, "device": "cpu"})).eval()
         copy_weights(net, like)
-    gdn, attn, pos = _DenseGDN(), _DenseAttention(), _DensePositions()
+    attn, pos = _DenseAttention(), _DensePositions()
     for block in net.blocks:
         if block.kind == "gdn":
-            block.mixer.bind_resources({"linear_attn": gdn, "gdn_state": _NoPool()})
+            block.mixer.forward = types.MethodType(_dense_gdn, block.mixer)
         else:
-            block.mixer.bind_resources({"attn": attn, "kv": attn, "rope": pos})
+            block.mixer.bind_resources({"attn": attn, KV: attn, "rope": pos})
     return net
 
 

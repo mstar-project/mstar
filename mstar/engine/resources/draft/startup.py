@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Callable, Collection, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -325,20 +325,19 @@ def chunking_problem(decl: VerifyNode, chunks_prompts: bool) -> str | None:
     return None
 
 
-def uncorrected_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
-    """Each recurrent pool of the node that no linear-attention resource reruns
-    after a verify step (a `LinearAttnSpec` naming it as its ``recurrent_state``):
-    it would keep the rejected tokens in its state. `LinearAttnSpec` refuses the
-    variants that don't rerun, so naming the pool is enough."""
-    from mstar.engine.resources.linear_attn.config import LinearAttnSpec
+def unsettled_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+    """Each recurrent pool of the node whose Value declares a verify span below the verify block: its update's
+    `settle` would leave the rejected tokens in its state. Only a Value on the state contract settles, so a pool
+    written by hand is refused too."""
     from mstar.engine.resources.recurrent.config import RecurrentStateSpec
 
-    on_node = [spec for spec in specs.values() if decl.node in spec.nodes]
-    rerun = {spec.config.recurrent_state for spec in on_node if isinstance(spec, LinearAttnSpec)}
+    block = decl.config.block
     return [
-        f"node {decl.node!r}: recurrent pool {spec.resource_key!r}: no linear-attention resource reruns its state "
-        "after a verify step (only GDN's does); its rejected tokens would stay in the state"
-        for spec in on_node if isinstance(spec, RecurrentStateSpec) and spec.resource_key not in rerun
+        f"node {decl.node!r}: recurrent pool {spec.resource_key!r} settles a verify block of at most "
+        f"{spec.verify_span} tokens, and the node verifies {block}; declare its Value with verify_span "
+        f"{block}, so the state contract's settle takes the rejected tokens back out of its state"
+        for spec in specs.values()
+        if decl.node in spec.nodes and isinstance(spec, RecurrentStateSpec) and spec.verify_span < block
     ]
 
 
@@ -350,7 +349,7 @@ def node_problems(
     `check_deployment` (before workers spawn, ``max_seq_len`` the serving config's) and the engine at load (with
     the built submodule's ``token_stop``) run, so the two can't disagree."""
     problems = shape_problems(decl, token_stop, specs) + geometry_problems(decl, specs)
-    problems += resource_problems(decl, specs) + uncorrected_problems(decl, specs)
+    problems += resource_problems(decl, specs) + unsettled_problems(decl, specs)
     for problem in (chunking_problem(decl, chunks_prompts), combined_problem(decl, combined_walk_of or {})):
         if problem is not None:
             problems.append(problem)
@@ -398,14 +397,13 @@ def set_up_draft(
     decl: VerifyNode, mgmt: SubmoduleManagement, specs_by_key: Mapping[str, NodeResourceSpec],
     async_scheduling: tuple[bool, str], *, take_back_keys: Collection[str],
     resource_nodes: Mapping[str, Collection[str]], chunks: bool = False,
-    combined: Mapping[tuple[str, str], str] | None = None, runner_order: Sequence[str] = (),
+    combined: Mapping[tuple[str, str], str] | None = None,
 ) -> NodeDraft:
     """Check a verifying node again against what was built, pick its mode,
     and bind what its verify steps read: the sampler's ``k``, the ledger, and
     the node's share (`NodeSubmodule.bind_draft`). ``take_back_keys`` are the
     node's resources a result corrects, in dependency order; ``resource_nodes``
-    the nodes of this engine that use each resource; ``runner_order`` every
-    resource in dependency order."""
+    the nodes of this engine that use each resource."""
     submodule = mgmt.submodule
     problems = submodule_problems(decl, submodule)
     if problems:
@@ -434,19 +432,10 @@ def set_up_draft(
         # the instance's leader logs the agreed mode once
         log_mode(decl, mode, reason)
         warn_hostless(decl.node, mgmt.resources)
-    # the resources whose state a verify step's block wrote in place (GDN's), in dependency order
-    from mstar.engine.resources.base import Resource
-
-    correcting_keys = tuple(
-        key for key in runner_order
-        if key in mgmt.resources
-        and type(mgmt.resources[key]).correct_verify_state is not Resource.correct_verify_state
-    )
     # from here every step the engine declares for the node, capture's and each replay's, carries its drafter's share
     submodule.bind_draft(DrafterShare(
         decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
         carry_writes(decl.needs), decl.prefill_steps, decl.verify_steps,
-        correcting_keys,
     ))
     return draft
 

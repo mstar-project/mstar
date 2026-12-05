@@ -1695,6 +1695,28 @@ class ARNodeSubmodule(NodeSubmodule):
             raise ValueError(f"Sampler {loopback.sampler!r}: a device loop-back reads one token per step, and draws "
                              f"is {sampler.sampler.draws}")
 
+    def _settle_values(self):
+        """What settles this node's arrays that declare a verify span (the state contract's `settle`, GDN's rerun
+        among them), or None: KV gives a verify step back through the engine's take-back instead. Found once, from
+        the handles the engine bound."""
+        handles = getattr(self, "state_handles", {})
+        cached = getattr(self, "_settling", None)
+        if cached is not None and cached[0] is handles:
+            return cached[1]
+        from mstar.engine.state.calls import ArrayHandle, settle
+
+        values = [
+            handle for handle in handles.values()
+            if isinstance(handle, ArrayHandle) and handle.array.verify_span > 1
+        ]
+
+        def settle_all(kept: torch.Tensor) -> None:
+            for handle in values:
+                settle(handle, kept)
+
+        self._settling = (handles, settle_all if values else None)
+        return self._settling[1]
+
     def draft_verify_step(
         self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, target,
     ) -> "VerifyResult":
@@ -1713,7 +1735,7 @@ class ARNodeSubmodule(NodeSubmodule):
             raise RuntimeError(f"{type(self).__name__}: a verify step on a node the engine never bound a drafter to")
         result = draft_verify_step(
             engine_inputs.resources[share.sampler_key], engine_inputs.request_ids, input_ids, target,
-            self.drafter, engine_inputs.resources, engine_inputs.resident, share.correcting_keys,
+            self.drafter, engine_inputs.resources, engine_inputs.resident, self._settle_values(),
         )
         # on a node on the state contract, the verify is the step's draw on its sampler's handle
         handle = getattr(self, "state_handles", {}).get(share.sampler_key)

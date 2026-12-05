@@ -978,7 +978,6 @@ class Engine:
             decl.node: set_up_draft(
                 decl, self._submodules[decl.node], specs_by_key, (async_scheduling or {}).get(decl.node, (True, "")),
                 take_back_keys=self._runner.take_back_keys(self._submodules[decl.node].resources),
-                runner_order=self._runner.order,
                 resource_nodes=self._resource_nodes, chunks=node_chunks_prompts(model, decl.node),
                 combined=model_combined_walks(model) if model is not None else {},
             )

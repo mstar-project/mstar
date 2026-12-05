@@ -141,7 +141,7 @@ class LinearAttnSpec(NodeResourceSpec):
 
     def verify_capabilities(self, ctx) -> VerifyCapabilities:
         # GDN reruns a verify step's kept tokens from the slot, which the forward leaves as it was
-        # (`GDNManager.correct_verify_state`)
+        # (`GDNManager.settle`, the state contract's `settle` on its Value)
         verify = None
         if self.config.variant is not LinearAttnVariant.GDN:
             verify = f"undoing a verify step's rejected tokens is implemented for GDN, not {self.config.variant.value}"

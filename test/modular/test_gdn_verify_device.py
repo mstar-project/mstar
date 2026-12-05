@@ -227,7 +227,7 @@ def test_without_the_rerun_the_device_output_leaves_plain_greedy(monkeypatch):
 
     from mstar.engine.resources.linear_attn.gdn import GDNManager
 
-    monkeypatch.setattr(GDNManager, "correct_verify_state", lambda self, result: None)
+    monkeypatch.setattr(GDNManager, "settle", lambda self, kept: None)
     twin = _bf16_twin()
     # every draft rejected: three kept-out tokens a step, which this toy's greedy output
     # can't absorb at a near-tie the margin rule allows (one a step, it can)
@@ -393,7 +393,6 @@ def test_the_rerun_leaves_the_state_of_the_kept_tokens_alone(monkeypatch, device
         gdn_cpu.install(monkeypatch)
     elif (reason := _cuda_reason()) is not None:
         pytest.skip(reason)
-    from types import SimpleNamespace
 
     geometry, ((vpool, verifier), _) = _state_pair(False, monkeypatch, device)
     gen = torch.Generator(device=device).manual_seed(accepted)
@@ -412,7 +411,7 @@ def test_the_rerun_leaves_the_state_of_the_kept_tokens_alone(monkeypatch, device
     _gdn_step(vpool, verifier, geometry, 5, "prefill", *prompt, weights)
     # copied before the settle, whose rerun writes the same buffer (the model has read it by then)
     out = _gdn_step(vpool, verifier, geometry, K + 1, "decode", *block, weights).clone()
-    verifier.correct_verify_state(SimpleNamespace(accepted=torch.tensor([accepted], device=device)))
+    verifier.settle(torch.tensor([accepted], device=device) + 1)
 
     def upto(n):
         return _fp64_reference(geometry, weights, *(torch.cat([p, t[:n]]) for p, t in zip(prompt, block, strict=True)))
@@ -451,7 +450,6 @@ def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows
         gdn_cpu.install(monkeypatch)
     elif (reason := _cuda_reason()) is not None:
         pytest.skip(reason)
-    from types import SimpleNamespace
 
     wide = DeltaNetGeometry(**QWEN3_5_9B_GDN) if device == "cuda" else None
     geometry, ((vpool, verifier), _) = _state_pair(False, monkeypatch, device, rows=rows, geometry=wide)
@@ -470,7 +468,7 @@ def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows
     _gdn_step(vpool, verifier, geometry, K + 1, "decode", *map(torch.cat, zip(*blocks, strict=True)), weights,
               rows=rows)
     accepted = torch.arange(rows, device=device) % (K + 1)
-    verifier.correct_verify_state(SimpleNamespace(accepted=accepted))
+    verifier.settle(accepted + 1)
 
     for row in range(rows):
         kept = int(accepted[row]) + 1

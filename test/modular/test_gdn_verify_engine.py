@@ -57,24 +57,32 @@ def _check(out):
         assert at is None or margins[at] < 1e-4, (rid, at, ref, out[rid])
 
 
-def test_the_verify_step_corrects_only_the_resources_bound_at_load():
-    """correcting_keys: the node's resources that correct the block's state in the graph, found once at
-    load in the runner's order; the verify step calls those and no other."""
+def test_the_verify_step_settles_the_values_that_declare_a_verify_span(monkeypatch):
+    """A verify step settles each array of the node that declares a verify span, the GDN Value here, with each
+    row's kept count; the KV array declares none and gives its tokens back through the take-back. A node with no
+    such array settles nothing."""
     import hybrid_toy as toy
     from spec_toy import NODE as SPEC_NODE
     from spec_toy import engine as spec_engine
     from spec_toy import oracle
 
-    eng = toy.engine(3, toy.ForcedDrafter(_references()))
-    assert eng._submodules[toy.NODE].submodule.drafter_share.correcting_keys == ("linear_attn",)
+    from mstar.engine.state import calls
+
+    settled = []
+    real = calls.settle
+    monkeypatch.setattr(calls, "settle", lambda h, kept: settled.append((h.name, kept.tolist())) or real(h, kept))
+    _decode(3, lambda j: j == 1)
+    assert settled and {name for name, _ in settled} == {toy.GDN_STATE}
+    # the spoiled second draft caps every row at its anchor and one draft
+    assert all(set(kept) <= {1, 2} for _, kept in settled), settled
     plain = spec_engine(3, oracle)
-    assert plain._submodules[SPEC_NODE].submodule.drafter_share.correcting_keys == ()
+    assert plain._submodules[SPEC_NODE].submodule._settle_values() is None
 
 
-def test_a_verifying_node_with_a_pool_nothing_reruns_is_refused_before_and_at_load(monkeypatch):
-    """A second recurrent pool on the node that no linear-attention resource names would keep a
-    verify step's rejected tokens folded into its state. The spec check is the only guard, so it
-    is tested where it runs: validation's `check_deployment` and the engine's load."""
+def test_a_verifying_node_with_a_pool_nothing_settles_is_refused_before_and_at_load(monkeypatch):
+    """A recurrent pool on the node whose Value declares no verify span (here one written by hand, as off the
+    state contract) would keep a verify step's rejected tokens folded into its state. The spec check is the
+    only guard, so it is tested where it runs: validation's `check_deployment` and the engine's load."""
     import hybrid_toy as toy
     import torch
 
@@ -88,11 +96,12 @@ def test_a_verifying_node_with_a_pool_nothing_reruns_is_refused_before_and_at_lo
     specs = toy.specs(3) + [orphan]
     decls = toy.HybridModel(3, "synchronous", None, True, False).verify_nodes()
     problems = check_deployment(decls, {s.resource_key: s for s in specs}, {}, (), {}, True)
-    assert any("'orphan_state'" in p and "no linear-attention resource reruns its state" in p for p in problems)
+    assert any("'orphan_state'" in p and "settles a verify block of at most 1" in p for p in problems), problems
+    assert not any("'gdn_state'" in p for p in problems), problems
 
     real = toy.specs
     monkeypatch.setattr(toy, "specs", lambda *args, **kwargs: real(*args, **kwargs) + [orphan])
-    with pytest.raises(RuntimeError, match="no linear-attention resource reruns its state"):
+    with pytest.raises(RuntimeError, match="settles a verify block of at most 1"):
         toy.engine(3, toy.ForcedDrafter(_references()))
 
 
@@ -106,11 +115,11 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(k, first_wrong, batch
 
 
 def test_without_the_rerun_the_state_keeps_rejected_tokens(monkeypatch):
-    """Negative control: with correct_verify_state a no-op, rejected tokens stay folded
+    """Negative control: with GDN's settle a no-op, rejected tokens stay folded
     into the GDN state and the output leaves plain greedy decoding."""
     from mstar.engine.resources.linear_attn.gdn import GDNManager
 
-    monkeypatch.setattr(GDNManager, "correct_verify_state", lambda self, result: None)
+    monkeypatch.setattr(GDNManager, "settle", lambda self, kept: None)
     out = _decode(3, lambda j: j == 1)
     with pytest.raises(AssertionError):
         _check(out)

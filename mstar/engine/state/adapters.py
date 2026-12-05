@@ -874,6 +874,11 @@ class OpBinding:
         """The pool blocks beyond ``array``'s fields that the op, a Value's update, keeps between verify steps."""
         return EMPTY
 
+    def settles(self, array: Array) -> bool:
+        """Whether the op, a Value's update, settles ``array``'s verify steps: by default, one that keeps verify
+        blocks between them."""
+        return bool(self.verify_blocks(array))
+
     def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
         """Settle this verify step on ``run``, the update's: row r keeps what its first ``kept[r]`` tokens ran."""
         raise ValueError(f"{type(self).__name__} keeps no verify blocks, so it settles no verify step")
@@ -1865,6 +1870,15 @@ class GDN(LinearAttnBinding):
 
     def from_stored(self, stored: torch.Tensor) -> torch.Tensor:
         return stored.transpose(-1, -2)
+
+    def settles(self, array: Array) -> bool:
+        """A verify step's rerun settles it inside the step and keeps no blocks between steps (`GDNManager.settle`)."""
+        return array.verify_span > 1
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        """Rerun each layer the step ran over the row's first ``kept[r]`` tokens, from the slots the forward left
+        as they were: device ops a capture records, padding rows on the sink."""
+        run.settle(kept)
 
 
 class KDA(LinearAttnBinding):
@@ -3932,6 +3946,7 @@ class ValueStorage(Storage):
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
             ),
+            verify_span=array.verify_span,
         )
         return [pool, *ops], bound
 
@@ -4275,14 +4290,15 @@ def _bindings(
 
 
 def _settling_update(array: Array) -> BoundOp:
-    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding keeps
-    verify blocks."""
+    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding
+    settles them (`OpBinding.settles`)."""
     storage = storage_of(array)
     settling = [
         BoundOp(key, op, BINDINGS[(storage, type(op))]) for key, op in array.updates.items()
-        if BINDINGS[(storage, type(op))].verify_blocks(array)
+        if BINDINGS[(storage, type(op))].settles(array)
     ]
     if len(settling) != 1:
+        # GDN's update settles with no blocks (`GDN.settles`); the message keeps naming the blocks KDA's keeps
         raise _no_layout(array, f"a Value verifies through one update that keeps verify blocks, and the array has "
                                 f"{[each.key for each in settling]}")
     return settling[0]

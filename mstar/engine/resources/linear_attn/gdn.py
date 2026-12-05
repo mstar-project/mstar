@@ -86,7 +86,7 @@ class GDNManager(LinearAttnManager):
     supports_drop = True
     # Speculative decoding: walk -> its verify block (k + 1), and the block of the step planned
     # (None for any other step). A manager bound no verify walk never writes the block, so a node that
-    # doesn't verify plans without it. A verify step keeps, per layer, what `correct_verify_state` reruns.
+    # doesn't verify plans without it. A verify step keeps, per layer, what `settle` reruns.
     # The walks and the block are rebound, never mutated, so their class defaults are safe to share; only a
     # verify step's plan gives the instance lists of its own to keep its reruns in.
     _verify_walks: Mapping[str, int] = MappingProxyType({})
@@ -592,7 +592,7 @@ class GDNManager(LinearAttnManager):
             return self._conv_split(label, x, conv_layer, weight, bias, activation)
         plan = self.current_plan(label)
         if self._verify_block is not None:
-            # the verify conv leaves each window as it was; correct_verify_state rebuilds it from these inputs
+            # the verify conv leaves each window as it was; `settle` rebuilds it from these inputs
             rerun = ConvRerun()
             self._kept_conv.append(rerun)
             return plan.run_conv(
@@ -647,7 +647,7 @@ class GDNManager(LinearAttnManager):
     def bind_verify_walk(self, walk: str, block: int, slack: int) -> None:
         """``walk`` verifies drafts, ``block`` (k + 1) tokens a row, on the recurrent
         multi-token kernel: its steps leave each row's state and conv window as
-        they were, and `correct_verify_state` reruns the kept tokens once the result is
+        they were, and `settle` reruns the kept tokens once the result is
         known. Compiles every variant a verify step can reach before the node
         serves; what the kernel can't run, `capabilities` refused."""
         del slack
@@ -686,21 +686,21 @@ class GDNManager(LinearAttnManager):
         )
 
     @torch.compiler.disable
-    def correct_verify_state(self, result) -> None:
+    def settle(self, kept: torch.Tensor) -> None:
         """Each layer reruns the delta rule over the block with the rejected
         tokens' gates closed, so its state ends after the kept tokens. Each conv
         window is rebuilt from the kept tokens' inputs.
 
-        Runs in the verify step's graph right after the sampler's verify, from
-        the slots the forward left as they were; fixed shapes and no host reads,
-        so it captures."""
+        The state contract's `settle` on the Value, right after the sampler's
+        verify: ``kept`` is (rows,) on the device, padding rows included, and the
+        rerun reads the slots the forward left as they were; fixed shapes and no
+        host reads, so it captures."""
         if self._verify_block is None or not (self._kept_conv or self._kept_delta):
             return
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 
         from mstar.engine.resources.linear_attn.settle_conv import settle_conv
 
-        accepted = result.accepted
         if len(self._kept_conv) != len(self._kept_delta):
             # a layer's state or its conv window would keep the rejected tokens
             raise RuntimeError(
@@ -710,11 +710,10 @@ class GDNManager(LinearAttnManager):
         # every layer's rows and block are the step's
         first = self._kept_delta[0]
         rows, block = first.k.shape[0], first.k.shape[1]
-        accepted = accepted[:rows]
         # a row keeps its last token and the drafts it accepted
-        kept = accepted.clamp(max=block - 1) + 1
-        live = (torch.arange(block, device=accepted.device)[None, :] < kept[:, None])[..., None]
-        closed = torch.full((), CLOSED_GATE, dtype=first.a.dtype, device=accepted.device)
+        kept = kept[:rows].clamp(min=1, max=block)
+        live = (torch.arange(block, device=kept.device)[None, :] < kept[:, None])[..., None]
+        closed = torch.full((), CLOSED_GATE, dtype=first.a.dtype, device=kept.device)
         for rerun in self._kept_delta:
             k, a, b = rerun.k, rerun.a, rerun.b
             # the outputs are discarded: k stands in for q
@@ -725,7 +724,7 @@ class GDNManager(LinearAttnManager):
                 output=rerun.out, disable_state_update=False, use_qk_l2norm=rerun.qk_l2norm,
             )
         for rerun in self._kept_conv:
-            settle_conv(rerun.conv, rerun.slots, accepted, rerun.x, block, rerun.null_slot_id)
+            settle_conv(rerun.conv, rerun.slots, kept - 1, rerun.x, block, rerun.null_slot_id)
         self._kept_conv, self._kept_delta = [], []
 
     # Engine lifecycle

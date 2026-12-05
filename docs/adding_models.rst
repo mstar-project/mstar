@@ -842,9 +842,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   ``GatedDeltaNet()`` a field ``state`` of shape ``(h_v, d_k, d_v)``, ``Mamba2()`` a field
   ``ssm`` of shape ``(heads, head_dim, state_size)``, and ``KimiDelta(lower_bound=)`` both, ``conv`` of shape ``(3 * h * d, kernel - 1)`` and a float32
   ``state`` of shape ``(h, d, d)``, as one update a layer runs through ``kimi_delta``. A
-  ``verify_span`` above 1 lets the ``Value`` take verify steps through the one update that keeps
-  verify blocks, ``KimiDelta``. The step's ``settle`` comes after that update, and the
-  ``Value`` can't be read whole, since part of its entry lives in those blocks between steps.
+  ``verify_span`` above 1 lets the ``Value`` take verify steps through the one update that settles
+  them: ``KimiDelta``, which keeps verify blocks the next step replays from, or
+  ``GatedDeltaNet``, whose ``settle`` reruns the kept tokens inside the step. The step's
+  ``settle`` comes after that update, and the ``Value`` can't be read whole, since part of a
+  ``KimiDelta`` entry lives in those blocks between steps.
   ``openable`` gives how many more requests can open a label on the ``Value``, which at bind is
   its capacity.
 - ``max_len=0``: the array keeps nothing between steps, for attention within this step only.
@@ -2295,12 +2297,18 @@ Speculative decoding has never run on AMD hardware.
 **Recurrent state (GDN).** A verify step runs a row's ``k + 1`` tokens through FlashInfer's
 recurrent multi-token kernel (``gated_delta_rule_mtp``) for their outputs, and through the
 multi-token short conv (``causal_conv1d_update(..., update_state=False)``), both leaving the
-row's state and conv window as they were. Right after the sampler's verify, the engine calls each
-resource that overrides ``correct_verify_state(result)`` (bound once at load, ``DrafterShare.correcting_keys``), and the GDN resource reruns the delta rule from the slot with
-the rejected tokens' gates closed, the state's one write, and rebuilds each conv window from the
-untouched window and the kept tokens' inputs (one kernel a layer), inside the step's graph. At rest the state then
-equals a plain run over the kept tokens, within the kernel's float precision: nothing else in the model changes. The pool takes back its own token count and keeps no
-decode snapshot of a verify step; prompt snapshots (prefill, the chunked kernel) are unaffected.
+row's state and conv window as they were. The model declares its GDN ``Value`` with
+``verify_span=k + 1``, and the engine marks the Value's step on the verify walk as verifying
+(``ArrayStep.verify``, `drafter_step`). Right after the sampler's verify the engine calls the state
+contract's ``settle(h, kept)`` on each such Value (``ARNodeSubmodule.draft_verify_step``), with
+each row's kept count on the device, and the GDN update's ``settle`` reruns the delta rule from the
+slot with the rejected tokens' gates closed, the state's one write, and rebuilds each conv window
+from the untouched window and the kept tokens' inputs (one kernel a layer), inside the step's graph.
+At rest the state then equals a plain run over the kept tokens, within the kernel's float precision:
+nothing else in the model changes. KV on the node declares no verify span: it gives a verify step's
+rejected tokens back through the engine's take-back, which the ledger applies at a later admit
+without waiting for the step. The pool takes back its own token count and keeps no decode snapshot
+of a verify step; prompt snapshots (prefill, the chunked kernel) are unaffected.
 The kernel reads a float32 pool only, so a verifying node with another state dtype is refused, as
 are KDA and Mamba-2, mixed splits, more than one label and a pool without a sink. So are a
 worker off CUDA or whose FlashInfer lacks the kernel, and, until the rerun has a TP test, a node
@@ -2321,9 +2329,9 @@ label)``, which the runner calls once per result. A resource can also override
 the mode is agreed: pick its kernels (FlashInfer chooses FA3 here) and size for the reserved
 ``slack``; ``walk`` and ``block`` are for a resource whose verify kernels depend on them, such as
 a recurrent state's. It never refuses; a refusal belongs in ``verify_capabilities``.
-A resource can also override ``correct_verify_state(result)``, called inside the verify step's
-graph right after the sampler's verify (correct what the block wrote in place, as GDN does).
-Startup refuses a recurrent pool on the node that no linear-attention resource reruns.
+State a verify step's block writes in place settles through the state contract (a ``Value`` with
+a ``verify_span``, its update's ``settle``); startup refuses a recurrent pool on the node whose
+Value declares a verify span below the block, or none (``unsettled_problems``).
 ``mode: auto`` picks asynchronous mode (step N+1 planned while N runs, needing FA3's
 paged kernel, ``verify_backend`` on the attention resource, and resident planning) when every
 resource allows it and logs why it falls back to synchronous otherwise; ``validate_deployment``
