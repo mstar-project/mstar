@@ -1485,10 +1485,14 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
         The step's state handles are open, and a Value written here is declared
         ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.
-        Its reads and writes cover the padded rows. A raise fails the step as a
-        raise in the forward does, so under TP every rank raises alike. It runs
-        under the node's autocast scope, and once per request on the
-        per-request path.
+        Its reads and writes cover the padded rows, at the host's plan of the
+        step, so a resident walk, whose steps the host doesn't plan, can't
+        declare one, and neither can a region's step, whose replay would count
+        calls that never ran. A node with this hook repeats no walk, since a
+        repeat runs no host work between replays. A raise fails the step as a
+        raise in the forward does, so under TP it must raise on every rank or
+        on none. It runs under the node's autocast scope, and once per request
+        on the per-request path.
 
         ``piecewise_runners`` are this node's captured regions
         (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands
