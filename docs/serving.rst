@@ -1029,9 +1029,11 @@ model declares a drafter yet; a block looks like this:
        mode: auto                                  # auto | synchronous | asynchronous
 
 ``mode: auto`` runs asynchronously (the next step planned while one runs) where every rank
-can, which needs FlashAttention-3 on Hopper (see :doc:`installation`), and synchronously
-otherwise, logging why; ``asynchronous`` refuses to start where it can't run. The engine
-refuses unknown keys, and a block on a model that serves none. Requests on such a
+can, which needs FlashAttention-3 on Hopper (see :doc:`installation`) and, until FA3's
+paged verify kernel is tested at wider spans, ``num_draft_tokens`` of at most 7, and
+synchronously otherwise, logging why; ``asynchronous`` refuses to start where it can't run.
+Unknown keys, and a block on a model that serves none, are refused before any worker
+starts. Requests on such a
 deployment can't ask for ``repetition_penalty`` other than 1, ``repetition_window``,
 ``min_tokens``, ``return_logprobs`` or ``penalize_prompt: false`` (see :doc:`clients`).
 

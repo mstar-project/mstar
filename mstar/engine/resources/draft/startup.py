@@ -196,7 +196,7 @@ def node_capabilities(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -
     from mstar.engine.resources.spec import VerifyCapabilitiesCtx
 
     node_specs = {key: spec for key, spec in specs.items() if decl.node in spec.nodes}
-    ctx = VerifyCapabilitiesCtx(decl.node, node_specs)
+    ctx = VerifyCapabilitiesCtx(decl.node, node_specs, decl.config.block)
     return {key: spec.verify_capabilities(ctx) for key, spec in node_specs.items()}
 
 

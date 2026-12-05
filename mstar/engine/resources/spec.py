@@ -136,9 +136,11 @@ class VerifyCapabilities:
 
 
 class VerifyCapabilitiesCtx(NamedTuple):
-    """What a spec's `verify_capabilities` may read: the node asking and every spec on it, by key."""
+    """What a spec's `verify_capabilities` may read: the node asking, every spec on it, by key, and the
+    tokens a verify step runs a row (``k + 1``)."""
     node: str
     node_specs: Mapping[str, "NodeResourceSpec"]
+    block: int = 1
 
 
 @dataclass

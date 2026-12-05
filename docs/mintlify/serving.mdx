@@ -143,7 +143,7 @@ model_kwargs:
     mode: auto                    # auto | synchronous | asynchronous
 ```
 
-`mode: auto` runs asynchronously (the next step planned while one runs) where every rank can, which needs [FlashAttention-3 on Hopper](/installation#flash-attn-3-speculative-decoding-sm90), and synchronously otherwise, logging why. `asynchronous` refuses to start where it can't run. Unknown keys, and a block on a model that serves none, are refused before any worker starts. Requests on such a deployment can't ask for `repetition_penalty` other than 1, `repetition_window`, `min_tokens`, `return_logprobs` or `penalize_prompt: false` ([Using a server](/clients)).
+`mode: auto` runs asynchronously (the next step planned while one runs) where every rank can, which needs [FlashAttention-3 on Hopper](/installation#flash-attn-3-speculative-decoding-sm90) and, until FA3's paged verify kernel is tested at wider spans, `num_draft_tokens` of at most 7, and synchronously otherwise, logging why. `asynchronous` refuses to start where it can't run. Unknown keys, and a block on a model that serves none, are refused before any worker starts. Requests on such a deployment can't ask for `repetition_penalty` other than 1, `repetition_window`, `min_tokens`, `return_logprobs` or `penalize_prompt: false` ([Using a server](/clients)).
 
 ## Authenticate clients {#api-key}
 

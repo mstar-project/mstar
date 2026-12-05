@@ -483,6 +483,21 @@ def test_verify_backend_is_one_enum_and_the_flashinfer_pin_is_reported_by_the_sp
     assert "flashinfer" in caps.async_verify_refusal and caps.verify_refusal is None
 
 
+@pytest.mark.parametrize("k", [7, 8])
+def test_fa3_verifies_only_spans_up_to_the_widest_tested(k):
+    """Above `FA3_VERIFY_MAX_SPAN`, from config alone: ``auto`` plans verify steps on the host, so ``mode: auto``
+    runs synchronously and ``asynchronous`` is refused, and the fa3 pin is refused."""
+    from mstar.engine.resources.attn.config import FA3_VERIFY_MAX_SPAN, AttentionConfig, AttentionSpec
+
+    decl = _decl()._replace(config=DraftConfig.parse({**_BLOCK, "num_draft_tokens": k}))
+    wide = decl.config.block > FA3_VERIFY_MAX_SPAN
+    auto = _specs(attn=AttentionSpec("attn", {NODE}, AttentionConfig(kv_cache="kv_cache")))
+    mode, reason = resolve_mode(decl, auto, async_scheduling=True)
+    assert (mode == DraftMode.SYNCHRONOUS) is wide and ("untested" in reason) is wide
+    pinned = _specs(attn=AttentionSpec("attn", {NODE}, AttentionConfig(kv_cache="kv_cache", verify_backend="fa3")))
+    assert any("verify_backend fa3" in p for p in resource_problems(decl, pinned)) is wide
+
+
 @pytest.mark.parametrize("loopback", [None, _LOOPBACK._replace(walk="prefill"), _LOOPBACK._replace(sampler="other")])
 def test_a_verify_walk_without_its_device_loopback_is_refused(loopback):
     """A verify walk's next step reads each row's token off the loop-back slot."""

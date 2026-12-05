@@ -38,6 +38,12 @@ class VerifyBackend(Enum):
             raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
 
 
+# The widest verify span (k + 1) at which FA3's paged kernel is tested to read nothing past a row's length
+# (`test_spec_page_sizes.py`, NaN past every row's length at spans 4 and 8). A wider span verifies on FlashInfer,
+# planned on the host, until a probe at wider spans lifts the cap.
+FA3_VERIFY_MAX_SPAN = 8
+
+
 class AttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
@@ -172,8 +178,9 @@ class AttentionSpec(NodeResourceSpec):
 
     def verify_capabilities(self, ctx) -> VerifyCapabilities:
         """Asynchronous verify steps need lengths read on the device: FA3's paged
-        kernel. A config fact only; whether FA3 runs on the workers' GPUs is
-        theirs to say at load (`FlashInferManager.verify_capabilities`)."""
+        kernel, up to `FA3_VERIFY_MAX_SPAN`. Config facts only; whether FA3 runs
+        on the workers' GPUs is theirs to say at load
+        (`FlashInferManager.verify_capabilities`)."""
         cfg = self.config
         verify = None
         if cfg.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
@@ -189,10 +196,22 @@ class AttentionSpec(NodeResourceSpec):
         elif cfg.splits:
             # a split runs a combined walk's rows, and a verify row there would commit a block no take-back follows
             verify = "mixed prompt-plus-verify steps are not supported: declare no splits on a verifying node"
-        host = "verify_backend flashinfer plans lengths on the host"
+        pinned = cfg.verify_backend is VerifyBackend.FLASHINFER
+        if verify is not None or pinned or ctx.block <= FA3_VERIFY_MAX_SPAN:
+            return VerifyCapabilities(
+                verify_refusal=verify,
+                async_verify_refusal="verify_backend flashinfer plans lengths on the host" if pinned else None,
+            )
+        untested = (
+            f"FA3's paged verify kernel is untested above num_draft_tokens {FA3_VERIFY_MAX_SPAN - 1}, a cap lifted "
+            "once a probe at wider spans runs"
+        )
+        if cfg.verify_backend is VerifyBackend.FA3:
+            return VerifyCapabilities(
+                verify_refusal=f"verify_backend fa3: {untested}; name auto or flashinfer", async_verify_refusal=None,
+            )
         return VerifyCapabilities(
-            verify_refusal=verify,
-            async_verify_refusal=host if cfg.verify_backend is VerifyBackend.FLASHINFER else None,
+            verify_refusal=None, async_verify_refusal=f"{untested}, so verify steps plan on the host (FlashInfer)",
         )
 
     @property

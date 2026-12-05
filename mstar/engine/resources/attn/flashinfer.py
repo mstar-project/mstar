@@ -16,7 +16,7 @@ from mstar.engine.resources.attn.base import (
     one_token_rows,
     own_queries,
 )
-from mstar.engine.resources.attn.config import AttentionStep, VerifyBackend, refuse_context_only
+from mstar.engine.resources.attn.config import FA3_VERIFY_MAX_SPAN, AttentionStep, VerifyBackend, refuse_context_only
 from mstar.engine.resources.attn.workspace import Workspace
 from mstar.engine.resources.attn.wrappers import (
     FlashInferDecodeWrapper,
@@ -218,8 +218,12 @@ class FlashInferManager(PlacedAttention):
         )
 
     def bind_verify_walk(self, walk: str, block: int, slack: int) -> None:
-        del walk, block, slack
-        self._verify_fa3 = self._verify_backend is not VerifyBackend.FLASHINFER and self._fa3_reason is None
+        del walk, slack
+        # above the tested span `AttentionSpec.verify_capabilities` has refused asynchronous mode and the fa3 pin
+        self._verify_fa3 = (
+            self._verify_backend is not VerifyBackend.FLASHINFER and self._fa3_reason is None
+            and block <= FA3_VERIFY_MAX_SPAN
+        )
 
     def resident_refusal(self) -> str | None:
         if self._window_left >= 0:
