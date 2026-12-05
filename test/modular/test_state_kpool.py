@@ -241,6 +241,47 @@ def test_a_key_array_sits_on_one_latent_array_s_pages(arrays, cause):
     _no_layout(cause, arrays)
 
 
+def test_a_latent_array_s_pages_hold_one_key_array():
+    """Two key arrays on one latent's disjoint layers would each take that pool's one set of planes from plane 0, so
+    their keys would alias."""
+    reads = {"attn0": Read(mask=Selected("keys"), op=LatentAttend(HEADS, scale=SCALE), layers=frozenset({0})),
+             "attn1": Read(mask=Selected("keys2"), op=LatentAttend(HEADS, scale=SCALE), layers=frozenset({1}))}
+    arrays = [_latent(reads=reads), _keys(layers=frozenset({0})), Array("keys2", **{
+        "nodes": {"LLM"}, "layers": frozenset({1}), "entry": _keys().entry, "max_len": SLOTS,
+        "reads": {"topk2": Read(mask=Causal(), op=KPoolTopK(COUNT, heads=HEADS, pool=KPOOL))},
+    })]
+    _no_layout(r"key arrays \['keys', 'keys2'\]", arrays)
+
+
+def test_an_unset_latent_dtype_takes_keys_of_any_declared_dtype():
+    """An unset dtype is the node's, which the keys' declared one may well be: only two declared dtypes can differ."""
+    latent = _latent(entry=LatentEntry(rank=RANK, rope_dim=0))
+    keys = _keys(entry=Entry(tensors={"k": TensorType((DIM,), dtype=torch.bfloat16),
+                                      "gate": TensorType((DIM,), dtype=torch.bfloat16)}))
+    specs = {spec.resource_key: spec for spec in build_specs([latent, keys])}
+    assert specs["kv"].config.aux_planes
+
+
+def test_a_step_lays_the_keys_out_over_the_latents_rows():
+    """The resource plans the keys' rows from the latent pool's plan, so a step that lays the keys out otherwise, or
+    lists them without the latents, would write a key at another token's slot."""
+    from mstar.engine.state.adapters import state_steps
+
+    pages = _Pages(3 * DIM)
+    arrays = [_latent(), _keys()]
+    resolved = _resolve(arrays, StateSetup())
+    handles = {array.name: build_handle(array, {"kv": pages, "attn": _StubMLA(), "keys": _dsa(pages)}, resolved)
+               for array in arrays}
+    segments = [Segment(1, "main", 1), Segment(2, "main", 2)]
+    state_steps(SubmoduleStep(segments=segments, state={"kv": ArrayStep(), "keys": ArrayStep()}), handles)
+    swapped = [Segment(1, "main", 2), Segment(2, "main", 1)]
+    with pytest.raises(ValueError, match="over other rows than 'kv'"):
+        state_steps(SubmoduleStep(segments=segments, state={"kv": ArrayStep(), "keys": ArrayStep(segments=swapped)}),
+                    handles)
+    with pytest.raises(ValueError, match="without 'kv'"):
+        state_steps(SubmoduleStep(segments=segments, state={"keys": ArrayStep()}), handles)
+
+
 def test_the_box_tunes_the_dsa_resource_through_the_key_array():
     settings = {"keys": {"shard_prefill": True, "workspace_mb": 64, "shard_min_rows": 32}}
     specs = {spec.resource_key: spec for spec in build_specs([_latent(), _keys()], kernel_settings=settings)}

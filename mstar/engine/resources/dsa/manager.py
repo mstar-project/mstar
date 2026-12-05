@@ -348,14 +348,17 @@ class KPoolDSA(Resource):
                 # the kernels take bf16; the torch paths sync with the host and capture nothing
                 raise ValueError(f"DSA serves a bf16 KV cache on CUDA, not {dtype}: declare "
                                  f"{spec.config.kv_cache}'s dtype as bfloat16")
+            if d & (d - 1):
+                # the Triton kernels lay a key out with tl.arange, which takes a power of two
+                raise ValueError(f"DSA's kernels take an index_head_dim that is a power of two, not {d}")
             if not _flashinfer_at_least("0.6.18"):
                 raise ValueError("DSA needs FlashInfer >= 0.6.18, whose "
                                  "top_k_page_table_transform takes a page_size")
+        # as the KV resource shards the pool: over the node's TP and SP ranks, not its CFG ranks
+        kv_config.shard(info.head_shards)
         group = None
-        if info.joint_comm_group is not None:
-            kv_config.shard(info.joint_comm_group.world_size)
-            if spec.config.shard_prefill:
-                group = info.joint_comm_group.tp_group
+        if info.joint_comm_group is not None and spec.config.shard_prefill:
+            group = info.joint_comm_group.tp_group
         return cls(spec.config, kv_config, info.device, spec.resource_key, shard_group=group)
 
     def __init__(self, config: DSAConfig, kv_config, device: torch.device, name: str = "dsa",
