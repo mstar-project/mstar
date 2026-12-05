@@ -334,8 +334,15 @@ pub trait OpenAIAdapter: Send + Sync {
         Err("image editing is not supported by this model".to_string())
     }
 
+    /// What a chat may list, checked before anything is copied (GLM's caps).
+    fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
+        let _ = req;
+        Ok(())
+    }
+
     /// A chat's submission. Not for adapters to override: they implement [`OpenAIAdapter::chat_args`].
     fn chat_to_request(&self, req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
+        self.check_chat(req)?;
         let mut req = req.clone();
         let mut extra = std::mem::take(&mut req.extra);
         let (tool_calls, stop_strings) = (self.serves_tool_calls(), self.serves_stop_strings());

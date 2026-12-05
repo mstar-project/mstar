@@ -296,6 +296,31 @@ def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
     assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"id": 18446744073709551615}
 
 
+@pytest.mark.parametrize("body, message", [
+    ({"messages": [{"role": "user", "content": "hi"}] * (glm_chat.MAX_MESSAGES + 1)}, "at most 10000 messages"),
+    ({"tools": [WEATHER] * (glm_chat.MAX_TOOLS + 1)}, "at most 1000 tools"),
+    ({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}] * (glm_chat.MAX_PARTS + 1)}]},
+     "at most 100000 content parts"),
+    ({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+        {"function": {"name": "f", "arguments": "{}"}}] * (glm_chat.MAX_PARTS + 1)}]}, "past calls in all"),
+])
+def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, tmp_path):
+    with pytest.raises(ValueError, match=message):
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+
+
+def test_a_long_run_of_one_roles_messages_flattens_in_linear_time(tmp_path):
+    """Their text joins once: joined message by message, 6,000 messages of 4 kB
+    copied some 70 GB."""
+    import time
+
+    messages = [{"role": "user", "content": "x" * 4096} for _ in range(6000)]
+    start = time.perf_counter()
+    text, _, _, parts = adapters.flatten_messages(messages, tmp_path)
+    assert time.perf_counter() - start < 1.0
+    assert len(parts) == 1 and parts[0].text == text == "\n".join(m["content"] for m in messages)
+
+
 @pytest.mark.parametrize("role", ["function", "observation", None])
 def test_a_role_the_templates_skip_is_refused(role):
     with pytest.raises(ValueError, match="role"):

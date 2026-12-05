@@ -42,6 +42,13 @@ pub fn template_facts() -> &'static TemplateFacts {
     })
 }
 
+/// What one chat may list (`glm_chat.MAX_*`): the work before the prompt's
+/// token limit (copying, flattening, the template's render, which goes over
+/// each message, tool and past call) is bounded by more than the body's size.
+pub const MAX_MESSAGES: usize = 10_000;
+pub const MAX_TOOLS: usize = 1_000;
+pub const MAX_PARTS: usize = 100_000;
+
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
 pub struct GlmChat;
 
@@ -65,6 +72,46 @@ impl OpenAIAdapter for GlmChat {
 
     fn serves_stop_strings(&self) -> bool {
         true
+    }
+
+    /// `glm_chat.check_counts`.
+    fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
+        if req.messages.len() > MAX_MESSAGES {
+            return Err(format!(
+                "a chat takes at most {MAX_MESSAGES} messages; got {}",
+                req.messages.len()
+            ));
+        }
+        if let Some(Value::Array(tools)) = req.extra.get("tools") {
+            if tools.len() > MAX_TOOLS {
+                return Err(format!(
+                    "a chat takes at most {MAX_TOOLS} tools; got {}",
+                    tools.len()
+                ));
+            }
+        }
+        let parts: usize = req
+            .messages
+            .iter()
+            .map(|m| {
+                let content = match &m.content {
+                    Some(Content::Parts(parts)) => parts.len(),
+                    _ => 0,
+                };
+                let calls = m
+                    .extra
+                    .get("tool_calls")
+                    .and_then(Value::as_array)
+                    .map_or(0, Vec::len);
+                content + calls
+            })
+            .sum();
+        if parts > MAX_PARTS {
+            return Err(format!(
+                "a chat takes at most {MAX_PARTS} content parts and past calls in all; got {parts}"
+            ));
+        }
+        Ok(())
     }
 
     fn chat_args(
