@@ -268,14 +268,21 @@ def test_nothing_accepted_keeps_the_last_token_and_its_window():
     _assert_rows(pool, {1: _cat(prompt, _head(block, 1))})
 
 
-def test_a_prompt_step_records_nothing_and_settles_nothing():
+def test_a_settle_the_plan_didnt_prepare_for_raises():
+    """A prompt step records nothing, so a settle on it (a Value whose step said it verifies, on a walk this
+    resource wasn't bound to verify) raises rather than leave the state as it was; so does a verify step whose
+    layers ran nothing."""
     pool, manager = _build()
     _add(pool, 1)
     _step(pool, manager, {1: 5}, PREFILL, _inputs(5, seed=1))
     assert not manager._kept_conv and not manager._kept_delta and manager._verify_block is None
     before = pool.block("state", 0).clone()
-    manager.settle(torch.tensor([0]) + 1)
+    with pytest.raises(RuntimeError, match="settle on a step that doesn't verify"):
+        manager.settle(torch.tensor([0]) + 1)
     assert torch.equal(pool.block("state", 0), before)
+    _plan(pool, manager, {1: K + 1}, VERIFY)
+    with pytest.raises(RuntimeError, match="ran neither the conv nor the delta rule"):
+        manager.settle(torch.tensor([1]))
 
 
 @pytest.mark.parametrize("preplan", [False, True], ids=["planned", "preplanned"])
@@ -315,7 +322,11 @@ def test_a_step_planned_ahead_writes_no_verify_state_until_it_runs(verifying, ru
         keeps = verifying and walk == VERIFY
         assert manager._verify_block == (K + 1 if keeps else None)
         assert len(manager._kept_conv) == len(manager._kept_delta) == (LAYERS if keeps else 0)
-        manager.settle(torch.tensor([1]) + 1)
+        if keeps:
+            manager.settle(torch.tensor([1]) + 1)
+        else:
+            with pytest.raises(RuntimeError, match="settle on a step that doesn't verify"):
+                manager.settle(torch.tensor([1]) + 1)
         assert not manager._kept_conv and not manager._kept_delta
 
     _run(pool, manager, *_plan(pool, manager, rows[running], running), _inputs(spans[running], seed=7))

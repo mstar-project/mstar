@@ -1658,8 +1658,9 @@ class UpdateSettleRun(VerifyRun):
         unrun = sorted({(field, layer) for field in updated for layer in h.array.layers} - h._updated)
         if unrun:
             raise h._refusal(f"settle before the updates of {unrun}, and it comes after the step's last update")
-        self._settled = True
+        # marked once the binding settled, so a binding that raises leaves the step unsettled
         self._binding.settle(self._run, kept, h.label)
+        self._settled = True
 
     def end(self, ctx) -> None:
         if self._verifying and not self._settled:

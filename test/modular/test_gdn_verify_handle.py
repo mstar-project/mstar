@@ -97,3 +97,15 @@ def test_a_verify_step_whose_calls_dont_settle_is_refused():
     _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1))
     with pytest.raises(ValueError, match="ends with no settle"):
         _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, T._inputs(T.K + 1, seed=2), kept=None, verify=True)
+
+
+def test_a_settle_the_gdn_plan_didnt_prepare_raises_and_leaves_the_step_unsettled():
+    """A Value whose step says it verifies, on a walk the GDN resource planned as no verify step: its settle
+    raises, as a paged array's does on a step that doesn't verify, and the step stays unsettled, so the
+    contract's end-of-step guard would refuse it too."""
+    pool, manager = T._build()
+    h = _handle(pool, manager)
+    T._add(pool, 1)
+    with pytest.raises(RuntimeError, match="settle on a step that doesn't verify"):
+        _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1), kept=torch.tensor([5]))
+    assert not h.verify._settled

@@ -694,9 +694,18 @@ class GDNManager(LinearAttnManager):
         The state contract's `settle` on the Value, right after the sampler's
         verify: ``kept`` is (rows,) on the device, padding rows included, and the
         rerun reads the slots the forward left as they were; fixed shapes and no
-        host reads, so it captures."""
-        if self._verify_block is None or not (self._kept_conv or self._kept_delta):
-            return
+        host reads, so it captures.
+
+        The Value's step says it verifies, and this resource plans a verify step from its bound verify walks
+        (the same walk, `bind_verify_walk` and `drafter_step`): a settle the plan didn't prepare for, or after
+        no layer ran, would leave the rejected tokens in the state, so it raises."""
+        if self._verify_block is None:
+            raise RuntimeError(
+                "gdn: settle on a step that doesn't verify: the Value's step says it does, and this resource "
+                f"planned none, its walk being none of the bound verify walks {sorted(self._verify_walks)}"
+            )
+        if not (self._kept_conv or self._kept_delta):
+            raise RuntimeError("gdn: settle on a verify step whose layers ran neither the conv nor the delta rule")
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 
         from mstar.engine.resources.linear_attn.settle_conv import settle_conv
@@ -710,7 +719,10 @@ class GDNManager(LinearAttnManager):
         # every layer's rows and block are the step's
         first = self._kept_delta[0]
         rows, block = first.k.shape[0], first.k.shape[1]
-        # a row keeps its last token and the drafts it accepted
+        # a row keeps its last token and the drafts it accepted. A real row's count is the sampler's accepted + 1,
+        # already in 1..block; the clamp is for padding rows, whose count is whatever the sampler left there and
+        # whose rerun goes to the sink slot, so no request's state depends on it (checking real rows here would
+        # need a host read)
         kept = kept[:rows].clamp(min=1, max=block)
         live = (torch.arange(block, device=kept.device)[None, :] < kept[:, None])[..., None]
         closed = torch.full((), CLOSED_GATE, dtype=first.a.dtype, device=kept.device)
