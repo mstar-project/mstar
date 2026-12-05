@@ -55,7 +55,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="../_static/searchtools.js"></script>
@@ -841,20 +841,24 @@
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle"><code class="docutils literal notranslate"><span class="pre">StepHandle</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.begin_region"><code class="docutils literal notranslate"><span class="pre">StepHandle.begin_region()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.begin_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.begin_step()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.check_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.check_step()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.commit_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.commit_step()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.end_region"><code class="docutils literal notranslate"><span class="pre">StepHandle.end_region()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.end_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.end_step()</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.begin_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.begin_calls()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.begin_region_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.begin_region_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.cg_key_info"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.cg_key_info</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.check_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.check_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.combined_labels"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.combined_labels</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.commit_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.commit_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.ctx"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.ctx</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.end_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.end_calls()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.end_region_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.end_region_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.get"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.get()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.keys"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.keys()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.segments"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.segments</span></code></a></li>
@@ -1583,6 +1587,21 @@ should reserve, address and commit nothing on its behalf.</p>
 <dd><p>Bases: <a class="reference external" href="https://docs.python.org/3.12/library/abc.html#abc.ABC" title="(in Python v3.12)"><code class="xref py py-class docutils literal notranslate"><span class="pre">ABC</span></code></a></p>
 <p>What a layer holds for something a step’s <code class="docutils literal notranslate"><span class="pre">state</span></code> lists. The engine opens it around each step’s calls.</p>
 <dl class="py method">
+<dt class="sig sig-object py" id="mstar.engine.resources.step.StepHandle.begin_region">
+<span class="sig-name descname"><span class="pre">begin_region</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">step</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/step.html#StepHandle.begin_region"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.step.StepHandle.begin_region" title="Link to this definition">#</a></dt>
+<dd><p>Answer for <code class="docutils literal notranslate"><span class="pre">step</span></code>, a region’s step run eagerly inside the open step, until <cite>end_region</cite>, as a replay of
+it would. By default the region’s calls count as the open step’s own.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>step</strong> (<a class="reference internal" href="#mstar.engine.resources.step.SubmoduleStep" title="mstar.engine.resources.step.SubmoduleStep"><em>SubmoduleStep</em></a>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
 <dt class="sig sig-object py" id="mstar.engine.resources.step.StepHandle.begin_step">
 <span class="property"><span class="k"><span class="pre">abstractmethod</span></span><span class="w"> </span></span><span class="sig-name descname"><span class="pre">begin_step</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">step</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/step.html#StepHandle.begin_step"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.step.StepHandle.begin_step" title="Link to this definition">#</a></dt>
 <dd><p>Answer for <code class="docutils literal notranslate"><span class="pre">step</span></code> from here on. Raises if the handle is already open.</p>
@@ -1617,6 +1636,23 @@ should reserve, address and commit nothing on its behalf.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><p><strong>step</strong> (<a class="reference internal" href="#mstar.engine.resources.step.SubmoduleStep" title="mstar.engine.resources.step.SubmoduleStep"><em>SubmoduleStep</em></a>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="mstar.engine.resources.step.StepHandle.end_region">
+<span class="sig-name descname"><span class="pre">end_region</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">step</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ran</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/step.html#StepHandle.end_region"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.step.StepHandle.end_region" title="Link to this definition">#</a></dt>
+<dd><p>Answer for the open step again, once the region’s calls are refused as a whole if its forward <code class="docutils literal notranslate"><span class="pre">ran</span></code>.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><ul class="simple">
+<li><p><strong>step</strong> (<a class="reference internal" href="#mstar.engine.resources.step.SubmoduleStep" title="mstar.engine.resources.step.SubmoduleStep"><em>SubmoduleStep</em></a>)</p></li>
+<li><p><strong>ran</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a>)</p></li>
+</ul>
 </dd>
 <dt class="field-even">Return type<span class="colon">:</span></dt>
 <dd class="field-even"><p>None</p>
@@ -1666,6 +1702,16 @@ should reserve, address and commit nothing on its behalf.</p>
 </dl>
 </dd></dl>
 
+<dl class="py method">
+<dt class="sig sig-object py" id="mstar.engine.resources.step.SubmoduleStep.begin_region_calls">
+<span class="sig-name descname"><span class="pre">begin_region_calls</span></span><span class="sig-paren">(</span><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/step.html#SubmoduleStep.begin_region_calls"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.step.SubmoduleStep.begin_region_calls" title="Link to this definition">#</a></dt>
+<dd><dl class="field-list simple">
+<dt class="field-odd">Return type<span class="colon">:</span></dt>
+<dd class="field-odd"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
 <dl class="py attribute">
 <dt class="sig sig-object py" id="mstar.engine.resources.step.SubmoduleStep.cg_key_info">
 <span class="sig-name descname"><span class="pre">cg_key_info</span></span><span class="property"><span class="p"><span class="pre">:</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/typing.html#typing.Any" title="(in Python v3.12)"><span class="pre">Any</span></a><span class="w"> </span><span class="p"><span class="pre">|</span></span><span class="w"> </span><a class="reference external" href="https://docs.python.org/3.12/library/constants.html#None" title="(in Python v3.12)"><span class="pre">None</span></a></span><span class="property"><span class="w"> </span><span class="p"><span class="pre">=</span></span><span class="w"> </span><span class="pre">None</span></span><a class="headerlink" href="#mstar.engine.resources.step.SubmoduleStep.cg_key_info" title="Link to this definition">#</a></dt>
@@ -1707,6 +1753,21 @@ should reserve, address and commit nothing on its behalf.</p>
 <dd><dl class="field-list simple">
 <dt class="field-odd">Return type<span class="colon">:</span></dt>
 <dd class="field-odd"><p>None</p>
+</dd>
+</dl>
+</dd></dl>
+
+<dl class="py method">
+<dt class="sig sig-object py" id="mstar.engine.resources.step.SubmoduleStep.end_region_calls">
+<span class="sig-name descname"><span class="pre">end_region_calls</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">ran</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/step.html#SubmoduleStep.end_region_calls"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.step.SubmoduleStep.end_region_calls" title="Link to this definition">#</a></dt>
+<dd><p>Every handle answers for the open step again, those after one that refuses the region’s calls too, so none
+keeps the region’s step past it.</p>
+<dl class="field-list simple">
+<dt class="field-odd">Parameters<span class="colon">:</span></dt>
+<dd class="field-odd"><p><strong>ran</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a>)</p>
+</dd>
+<dt class="field-even">Return type<span class="colon">:</span></dt>
+<dd class="field-even"><p>None</p>
 </dd>
 </dl>
 </dd></dl>
@@ -1946,20 +2007,24 @@ replay, in the order it tries them.</p>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle"><code class="docutils literal notranslate"><span class="pre">StepHandle</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.begin_region"><code class="docutils literal notranslate"><span class="pre">StepHandle.begin_region()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.begin_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.begin_step()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.check_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.check_step()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.commit_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.commit_step()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.end_region"><code class="docutils literal notranslate"><span class="pre">StepHandle.end_region()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.StepHandle.end_step"><code class="docutils literal notranslate"><span class="pre">StepHandle.end_step()</span></code></a></li>
 </ul>
 </li>
 <li class="toc-h2 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep</span></code></a><ul class="pst-show_toc_level nav section-nav flex-column">
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.begin_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.begin_calls()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.begin_region_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.begin_region_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.cg_key_info"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.cg_key_info</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.check_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.check_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.combined_labels"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.combined_labels</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.commit_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.commit_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.ctx"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.ctx</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.end_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.end_calls()</span></code></a></li>
+<li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.end_region_calls"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.end_region_calls()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.get"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.get()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.keys"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.keys()</span></code></a></li>
 <li class="toc-h3 nav-item toc-entry"><a class="reference internal nav-link" href="#mstar.engine.resources.step.SubmoduleStep.segments"><code class="docutils literal notranslate"><span class="pre">SubmoduleStep.segments</span></code></a></li>
@@ -2004,7 +2069,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

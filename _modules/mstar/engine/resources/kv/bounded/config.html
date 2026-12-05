@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="../../../../../../_static/searchtools.js"></script>
@@ -1082,6 +1082,9 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># None is its nodes' common dtype (``EngineResourceInfo.resolve_dtype``), settled</span>
     <span class="c1"># when the resource is built</span>
     <span class="n">dtype</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">dtype</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="c1"># attention on a float32 cache in IEEE fp32 rather than TF32, where ``attend`` is given no ``ieee``; None is IEEE</span>
+    <span class="c1"># exactly when the settled dtype is float32, for a cache declared in its nodes' dtype</span>
+    <span class="n">ieee</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">False</span>
     <span class="c1"># A step's tokens join the stream last-first. Only for attention that</span>
     <span class="c1"># ignores key order, where it decides which of the oldest step's tokens are</span>
     <span class="c1"># evicted first: Step-Audio2's flow decoder keeps the front of each chunk.</span>
@@ -1256,7 +1259,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

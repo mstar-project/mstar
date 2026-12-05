@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="../../../../_static/searchtools.js"></script>
@@ -1321,6 +1321,21 @@ window.runMermaid = runMermaid;</script>
     <span class="nd">@abstractmethod</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">commit_step</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="s2">"SubmoduleStep"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Apply what the handle itself holds of a step the resources just committed."""</span></div>
+
+
+<div class="viewcode-block" id="StepHandle.begin_region">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.step.html#mstar.engine.resources.StepHandle.begin_region">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">begin_region</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="s2">"SubmoduleStep"</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Answer for ``step``, a region's step run eagerly inside the open step, until `end_region`, as a replay of</span>
+<span class="sd">        it would. By default the region's calls count as the open step's own."""</span>
+        <span class="k">return</span></div>
+
+
+<div class="viewcode-block" id="StepHandle.end_region">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.step.html#mstar.engine.resources.StepHandle.end_region">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">end_region</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">step</span><span class="p">:</span> <span class="s2">"SubmoduleStep"</span><span class="p">,</span> <span class="n">ran</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Answer for the open step again, once the region's calls are refused as a whole if its forward ``ran``."""</span>
+        <span class="k">return</span></div>
 </div>
 
 
@@ -1418,6 +1433,28 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">end_calls</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
         <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">state_handles</span><span class="p">:</span>
             <span class="n">handle</span><span class="o">.</span><span class="n">end_step</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="SubmoduleStep.begin_region_calls">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.step.html#mstar.engine.resources.SubmoduleStep.begin_region_calls">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">begin_region_calls</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+        <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">state_handles</span><span class="p">:</span>
+            <span class="n">handle</span><span class="o">.</span><span class="n">begin_region</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span></div>
+
+
+<div class="viewcode-block" id="SubmoduleStep.end_region_calls">
+<a class="viewcode-back" href="../../../../_autosummary/mstar.engine.resources.step.html#mstar.engine.resources.SubmoduleStep.end_region_calls">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">end_region_calls</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">ran</span><span class="p">:</span> <span class="nb">bool</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Every handle answers for the open step again, those after one that refuses the region's calls too, so none</span>
+<span class="sd">        keeps the region's step past it."""</span>
+        <span class="n">refusal</span> <span class="o">=</span> <span class="kc">None</span>
+        <span class="k">for</span> <span class="n">handle</span> <span class="ow">in</span> <span class="bp">self</span><span class="o">.</span><span class="n">state_handles</span><span class="p">:</span>
+            <span class="k">try</span><span class="p">:</span>
+                <span class="n">handle</span><span class="o">.</span><span class="n">end_region</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">ran</span> <span class="ow">and</span> <span class="n">refusal</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">)</span>
+            <span class="k">except</span> <span class="ne">Exception</span> <span class="k">as</span> <span class="n">e</span><span class="p">:</span>  <span class="c1"># noqa: BLE001 - raised once every handle is back</span>
+                <span class="n">refusal</span> <span class="o">=</span> <span class="n">refusal</span> <span class="ow">or</span> <span class="n">e</span>
+        <span class="k">if</span> <span class="n">refusal</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="n">refusal</span></div>
 
 
 <div class="viewcode-block" id="SubmoduleStep.get">
@@ -1593,7 +1630,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

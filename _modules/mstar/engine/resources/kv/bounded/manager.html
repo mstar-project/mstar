@@ -410,7 +410,7 @@ window.runMermaid = runMermaid;</script>
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="../../../../../../_static/searchtools.js"></script>
@@ -1080,11 +1080,13 @@ window.runMermaid = runMermaid;</script>
 
 
 <span class="k">class</span><span class="w"> </span><span class="nc">_Request</span><span class="p">:</span>
-    <span class="vm">__slots__</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"slot"</span><span class="p">,</span> <span class="s2">"written"</span><span class="p">)</span>
+    <span class="vm">__slots__</span> <span class="o">=</span> <span class="p">(</span><span class="s2">"slot"</span><span class="p">,</span> <span class="s2">"written"</span><span class="p">,</span> <span class="s2">"source"</span><span class="p">)</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">slot</span><span class="p">:</span> <span class="nb">int</span><span class="p">):</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">slot</span> <span class="o">=</span> <span class="n">slot</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">written</span> <span class="o">=</span> <span class="mi">0</span>
+        <span class="c1"># the source its stream began from, which its retained keys are read from</span>
+        <span class="bp">self</span><span class="o">.</span><span class="n">source</span> <span class="o">=</span> <span class="kc">None</span>
 
 
 <div class="viewcode-block" id="BoundedKVManager">
@@ -1167,7 +1169,7 @@ window.runMermaid = runMermaid;</script>
         <span class="n">source</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">plan</span><span class="p">:</span> <span class="n">BoundedPlan</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">rel_bias</span><span class="p">:</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
-        <span class="n">ieee</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span><span class="p">,</span>
+        <span class="n">ieee</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
         <span class="n">row_source</span><span class="p">:</span> <span class="nb">tuple</span><span class="p">[</span><span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">,</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">]</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span><span class="p">,</span>
     <span class="p">)</span> <span class="o">-&gt;</span> <span class="n">torch</span><span class="o">.</span><span class="n">Tensor</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Attention for ``q, k, v [B * rows, H, T, D]`` over each row's retained</span>
@@ -1179,9 +1181,12 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">        per-query window (``BoundedKVConfig.query_window``) it is indexed by distance,</span>
 <span class="sd">        ``[B * rows, H, T, window + 1]``. Rows whose</span>
 <span class="sd">        source is -1 read theirs from ``row_source = (storage [slots, rows, H, L, 2D],</span>
-<span class="sd">        slots [&gt;= B])``, e.g. another resource's per-request entries."""</span>
+<span class="sd">        slots [&gt;= B])``, e.g. another resource's per-request entries. ``ieee`` None takes the config's."""</span>
         <span class="n">plan</span> <span class="o">=</span> <span class="n">plan</span> <span class="ow">or</span> <span class="bp">self</span><span class="o">.</span><span class="n">current</span>
         <span class="n">cache</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">_cache</span><span class="p">[</span><span class="n">layer_idx</span><span class="p">]</span>
+        <span class="n">ieee</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">ieee</span> <span class="k">if</span> <span class="n">ieee</span> <span class="ow">is</span> <span class="kc">None</span> <span class="k">else</span> <span class="n">ieee</span>
+        <span class="k">if</span> <span class="n">ieee</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="n">ieee</span> <span class="o">=</span> <span class="n">cache</span><span class="o">.</span><span class="n">dtype</span> <span class="o">==</span> <span class="n">torch</span><span class="o">.</span><span class="n">float32</span>
         <span class="bp">self</span><span class="o">.</span><span class="n">_check_attend</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">cache</span><span class="p">,</span> <span class="n">source</span><span class="p">,</span> <span class="n">plan</span><span class="p">,</span> <span class="n">rel_bias</span><span class="p">,</span> <span class="n">row_source</span><span class="p">)</span>
         <span class="k">if</span> <span class="n">q</span><span class="o">.</span><span class="n">device</span><span class="o">.</span><span class="n">type</span> <span class="o">==</span> <span class="s2">"cpu"</span><span class="p">:</span>
             <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">_attend_torch</span><span class="p">(</span><span class="n">q</span><span class="p">,</span> <span class="n">k</span><span class="p">,</span> <span class="n">v</span><span class="p">,</span> <span class="n">cache</span><span class="p">,</span> <span class="n">source</span><span class="p">,</span> <span class="n">plan</span><span class="p">,</span> <span class="n">rel_bias</span><span class="p">,</span> <span class="n">row_source</span><span class="p">)</span>
@@ -1325,6 +1330,11 @@ window.runMermaid = runMermaid;</script>
                     <span class="k">return</span> <span class="n">AdmitOutcome</span><span class="p">(</span><span class="n">ok</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">ready</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="n">AdmitRuntimeError</span><span class="p">(</span>
                         <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">seg</span><span class="o">.</span><span class="n">request_id</span><span class="si">!r}</span><span class="s2"> declares </span><span class="si">{</span><span class="n">pos</span><span class="o">.</span><span class="n">written</span><span class="si">}</span><span class="s2"> written tokens; "</span>
                         <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">req</span><span class="o">.</span><span class="n">written</span><span class="si">}</span><span class="s2"> were committed"</span><span class="p">,</span> <span class="n">request_ids</span><span class="o">=</span><span class="nb">frozenset</span><span class="p">({</span><span class="n">seg</span><span class="o">.</span><span class="n">request_id</span><span class="p">})))</span>
+                <span class="k">if</span> <span class="n">req</span><span class="o">.</span><span class="n">written</span> <span class="ow">and</span> <span class="n">pos</span><span class="o">.</span><span class="n">source</span> <span class="o">!=</span> <span class="n">req</span><span class="o">.</span><span class="n">source</span><span class="p">:</span>
+                    <span class="k">return</span> <span class="n">AdmitOutcome</span><span class="p">(</span><span class="n">ok</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">ready</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">reason</span><span class="o">=</span><span class="n">AdmitRuntimeError</span><span class="p">(</span>
+                        <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">seg</span><span class="o">.</span><span class="n">request_id</span><span class="si">!r}</span><span class="s2"> began from source </span><span class="si">{</span><span class="n">req</span><span class="o">.</span><span class="n">source</span><span class="si">}</span><span class="s2">; its step names source </span><span class="si">{</span><span class="n">pos</span><span class="o">.</span><span class="n">source</span><span class="si">}</span><span class="s2">"</span><span class="p">,</span>
+                        <span class="n">request_ids</span><span class="o">=</span><span class="nb">frozenset</span><span class="p">({</span><span class="n">seg</span><span class="o">.</span><span class="n">request_id</span><span class="p">})))</span>
+                <span class="n">req</span><span class="o">.</span><span class="n">source</span> <span class="o">=</span> <span class="n">pos</span><span class="o">.</span><span class="n">source</span>
         <span class="k">return</span> <span class="n">ADMIT_OK</span></div>
 
 
@@ -1485,7 +1495,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

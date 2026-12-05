@@ -55,7 +55,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="_static/searchtools.js"></script>
@@ -1787,8 +1787,8 @@ request with a system prompt of its own is refused (400) unless it sets <code cl
 <p><code class="docutils literal notranslate"><span class="pre">configs/minicpm_o.yaml</span></code> runs three workers on one GPU (LLM and encoders, TTS, vocoder);
 it sets <code class="docutils literal notranslate"><span class="pre">mps:</span> <span class="pre">true</span></code>, so their kernels overlap (see <em>Several workers on one GPU</em> in <a class="reference internal" href="serving.html"><span class="doc">Serving</span></a>). Each spoken
 reply holds a slot of each <code class="docutils literal notranslate"><span class="pre">t2w_*</span></code> resource (~0.4 GiB in all) while it speaks, so their
-<code class="docutils literal notranslate"><span class="pre">max_slots</span></code> cap the replies being voiced at once. <code class="docutils literal notranslate"><span class="pre">t2w_state</span></code> has one more than each of the
-three <code class="docutils literal notranslate"><span class="pre">t2w_*_kv</span></code> (its sink); startup refuses counts that disagree. The slots don’t hold
+<code class="docutils literal notranslate"><span class="pre">max_slots</span></code> cap the replies being voiced at once. <code class="docutils literal notranslate"><span class="pre">t2w_conv</span></code>, <code class="docutils literal notranslate"><span class="pre">t2w_vocoder</span></code> and <code class="docutils literal notranslate"><span class="pre">t2w_tail</span></code> each have
+one more than each of the three <code class="docutils literal notranslate"><span class="pre">t2w_*_kv</span></code> (their sink); startup refuses counts that disagree. The slots don’t hold
 back the TTS, which keeps a spoken reply’s <code class="docutils literal notranslate"><span class="pre">tts_kv</span></code> pages (up to 32) until its last code,
 so <code class="docutils literal notranslate"><span class="pre">max_concurrent_requests</span></code> caps the requests in flight and startup refuses a <code class="docutils literal notranslate"><span class="pre">tts_kv</span></code>
 that can’t hold that many full replies: overfilled, the TTS would stall. A reply’s LLM
@@ -3629,7 +3629,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

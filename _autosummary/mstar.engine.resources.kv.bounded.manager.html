@@ -55,7 +55,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="../_static/searchtools.js"></script>
@@ -827,7 +827,7 @@ before the per-request plan -&gt; forward -&gt; commit cycle.</p>
 
 <dl class="py method">
 <dt class="sig sig-object py" id="mstar.engine.resources.kv.bounded.manager.BoundedKVManager.attend">
-<span class="sig-name descname"><span class="pre">attend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">layer_idx</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">q</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">plan</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rel_bias</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ieee</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">False</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/kv/bounded/manager.html#BoundedKVManager.attend"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.kv.bounded.manager.BoundedKVManager.attend" title="Link to this definition">#</a></dt>
+<span class="sig-name descname"><span class="pre">attend</span></span><span class="sig-paren">(</span><em class="sig-param"><span class="n"><span class="pre">layer_idx</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">q</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">k</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">v</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">plan</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">rel_bias</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">ieee</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em>, <em class="sig-param"><span class="n"><span class="pre">row_source</span></span><span class="o"><span class="pre">=</span></span><span class="default_value"><span class="pre">None</span></span></em><span class="sig-paren">)</span><a class="reference internal" href="../_modules/mstar/engine/resources/kv/bounded/manager.html#BoundedKVManager.attend"><span class="viewcode-link"><span class="pre">[source]</span></span></a><a class="headerlink" href="#mstar.engine.resources.kv.bounded.manager.BoundedKVManager.attend" title="Link to this definition">#</a></dt>
 <dd><p>Attention for <code class="docutils literal notranslate"><span class="pre">q,</span> <span class="pre">k,</span> <span class="pre">v</span> <span class="pre">[B</span> <span class="pre">*</span> <span class="pre">rows,</span> <span class="pre">H,</span> <span class="pre">T,</span> <span class="pre">D]</span></code> over each row’s retained
 keys (<code class="docutils literal notranslate"><span class="pre">source</span> <span class="pre">[sources,</span> <span class="pre">rows,</span> <span class="pre">H,</span> <span class="pre">L,</span> <span class="pre">2D]</span></code> is this layer’s source prefixes,
 each row’s picked by its <code class="docutils literal notranslate"><span class="pre">StreamPosition.source</span></code>) and this
@@ -837,7 +837,7 @@ step’s own, then this step’s keys into the slots. <code class="docutils lite
 per-query window (<code class="docutils literal notranslate"><span class="pre">BoundedKVConfig.query_window</span></code>) it is indexed by distance,
 <code class="docutils literal notranslate"><span class="pre">[B</span> <span class="pre">*</span> <span class="pre">rows,</span> <span class="pre">H,</span> <span class="pre">T,</span> <span class="pre">window</span> <span class="pre">+</span> <span class="pre">1]</span></code>. Rows whose
 source is -1 read theirs from <code class="docutils literal notranslate"><span class="pre">row_source</span> <span class="pre">=</span> <span class="pre">(storage</span> <span class="pre">[slots,</span> <span class="pre">rows,</span> <span class="pre">H,</span> <span class="pre">L,</span> <span class="pre">2D],</span>
-<span class="pre">slots</span> <span class="pre">[&gt;=</span> <span class="pre">B])</span></code>, e.g. another resource’s per-request entries.</p>
+<span class="pre">slots</span> <span class="pre">[&gt;=</span> <span class="pre">B])</span></code>, e.g. another resource’s per-request entries. <code class="docutils literal notranslate"><span class="pre">ieee</span></code> None takes the config’s.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">
@@ -848,7 +848,7 @@ source is -1 read theirs from <code class="docutils literal notranslate"><span c
 <li><p><strong>source</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>plan</strong> (<a class="reference internal" href="#mstar.engine.resources.kv.bounded.manager.BoundedPlan" title="mstar.engine.resources.kv.bounded.manager.BoundedPlan"><em>BoundedPlan</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>rel_bias</strong> (<a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em> | </em><em>None</em>)</p></li>
-<li><p><strong>ieee</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a>)</p></li>
+<li><p><strong>ieee</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/functions.html#bool" title="(in Python v3.12)"><em>bool</em></a><em> | </em><em>None</em>)</p></li>
 <li><p><strong>row_source</strong> (<a class="reference external" href="https://docs.python.org/3.12/library/stdtypes.html#tuple" title="(in Python v3.12)"><em>tuple</em></a><em>[</em><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em>, </em><a class="reference external" href="https://docs.pytorch.org/docs/stable/tensors.html#torch.Tensor" title="(in PyTorch v2.15)"><em>Tensor</em></a><em>] </em><em>| </em><em>None</em>)</p></li>
 </ul>
 </dd>
@@ -1229,7 +1229,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>

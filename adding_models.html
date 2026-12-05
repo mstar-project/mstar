@@ -54,7 +54,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 04, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
   
     
     <script src="_static/searchtools.js"></script>
@@ -1148,9 +1148,9 @@ instead: after the penalty, temperature, min-p, top-k/top-p and min-tokens floor
 greedy token scores 0 there, so a trainer sampling greedily wants <code class="docutils literal notranslate"><span class="pre">&quot;raw&quot;</span></code>. It renorms
 every step’s distribution again, about 0.15 ms at batch 1 and 0.5 ms at batch 128 on a
 GB200 with a 248k vocabulary, so it is a separate switch.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">repetition_window</span></code>, <code class="docutils literal notranslate"><span class="pre">top_p_first</span></code> and <code class="docutils literal notranslate"><span class="pre">top_p_min_keep</span></code> stay at their defaults
-until a port needs them: they ask the node’s sampler for a capability a <code class="docutils literal notranslate"><span class="pre">Sampler</span></code>
-declaration doesn’t name yet.</p></li>
+<li><p><code class="docutils literal notranslate"><span class="pre">repetition_window</span></code> needs the node’s <code class="docutils literal notranslate"><span class="pre">Sampler</span></code> to declare at least that window
+(<code class="docutils literal notranslate"><span class="pre">repetition_window=</span></code>), and <code class="docutils literal notranslate"><span class="pre">top_p_first</span></code> or a <code class="docutils literal notranslate"><span class="pre">top_p_min_keep</span></code> above 1 needs
+<code class="docutils literal notranslate"><span class="pre">top_p_first=True</span></code>.</p></li>
 </ul>
 <p>A step whose every row samples greedily (temperature 0, no repetition penalty, no
 <code class="docutils literal notranslate"><span class="pre">min_tokens</span></code> and no log-probs) takes each row’s argmax instead of the full sampler’s draw,
@@ -1593,14 +1593,27 @@ verify blocks, <code class="docutils literal notranslate"><span class="pre">Kimi
 <code class="docutils literal notranslate"><span class="pre">openable</span></code> gives how many more requests can open a label on the <code class="docutils literal notranslate"><span class="pre">Value</span></code>, which at bind is
 its capacity.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">max_len=0</span></code>: the array keeps nothing between steps, for attention within this step only.
-Its one read uses <code class="docutils literal notranslate"><span class="pre">Block()</span></code>, which sees only the entries of the token’s own segment. See
-<a class="reference internal" href="#cacheless-attention-encoder-towers">Cacheless attention (encoder towers)</a>.</p></li>
+Its one read uses <code class="docutils literal notranslate"><span class="pre">Block()</span></code>, which sees only the entries of the token’s own segment, or
+<code class="docutils literal notranslate"><span class="pre">BlockCausal(size)</span></code>, which sees the segment’s blocks of <code class="docutils literal notranslate"><span class="pre">size</span></code> entries up to the token’s
+own, as an audio tower that attends in chunks does. See <a class="reference internal" href="#cacheless-attention-encoder-towers">Cacheless attention (encoder towers)</a>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">max_len=None</span></code>: the log has no bound, and the engine keeps what the reads can still reach.
-Today such an array takes one label and one <code class="docutils literal notranslate"><span class="pre">Window</span></code> read through <code class="docutils literal notranslate"><span class="pre">Attend</span></code>, with
-<code class="docutils literal notranslate"><span class="pre">packed=False</span></code> and as many query heads as the entry, over every layer. A bounded KV holds it,
-one slot per request (<a class="reference internal" href="#bounded-sink-window-caches">Bounded (sink + window) caches</a>). Its read takes <code class="docutils literal notranslate"><span class="pre">distance_bias</span></code>,
+Today such an array takes one label and one <code class="docutils literal notranslate"><span class="pre">Window</span></code> or kept-window read through <code class="docutils literal notranslate"><span class="pre">Attend</span></code>,
+with <code class="docutils literal notranslate"><span class="pre">packed=False</span></code> and as many query heads as the entry, over every layer. A bounded KV holds
+it, one slot per request (<a class="reference internal" href="#bounded-sink-window-caches">Bounded (sink + window) caches</a>). Its read takes <code class="docutils literal notranslate"><span class="pre">distance_bias</span></code>,
 <code class="docutils literal notranslate"><span class="pre">(rows,</span> <span class="pre">q_heads,</span> <span class="pre">T,</span> <span class="pre">size)</span></code>, whose entry <code class="docutils literal notranslate"><span class="pre">d</span></code> adds to the score of the key at distance <code class="docutils literal notranslate"><span class="pre">d</span></code>,
-and <code class="docutils literal notranslate"><span class="pre">Positions()</span></code> is each request’s count of committed entries.</p></li>
+and <code class="docutils literal notranslate"><span class="pre">Positions()</span></code> is each request’s count of committed entries. A kept-window read keeps a
+sink and a window of a stream that begins with the row’s start, entries kept once and read
+where they live, as a voice prompt every request in the voice reads. <code class="docutils literal notranslate"><span class="pre">start_lengths</span></code> is the
+range of lengths a start may have, and <code class="docutils literal notranslate"><span class="pre">kept_windows</span></code> gives the read’s base
+<code class="docutils literal notranslate"><span class="pre">KeptWindow(sink,</span> <span class="pre">window=,</span> <span class="pre">grows=)</span></code>, whose <code class="docutils literal notranslate"><span class="pre">grows</span></code> side, <code class="docutils literal notranslate"><span class="pre">&quot;sink&quot;</span></code> or <code class="docutils literal notranslate"><span class="pre">&quot;window&quot;</span></code>, adds
+the start’s length; either side may be 0. <code class="docutils literal notranslate"><span class="pre">Bidirectional(kept_window=True,</span> <span class="pre">last_first=True)</span></code>
+joins each step’s adds to the kept entries last-first, for attention that ignores key order, so
+a cut keeps the entries a step adds first the longest. A row at span 0 attends its adds and keeps
+none, as a stream’s last window does; such an array takes no <code class="docutils literal notranslate"><span class="pre">keep=False</span></code>. The handle takes the
+starts once at bind
+(<code class="docutils literal notranslate"><span class="pre">set_starts</span></code>, each field <code class="docutils literal notranslate"><span class="pre">(layers,</span> <span class="pre">n,</span> <span class="pre">*shape)</span></code>), and each step names each row’s by index
+(<code class="docutils literal notranslate"><span class="pre">ArrayStep.starts</span></code>), which a region’s step takes from the open step. Its <code class="docutils literal notranslate"><span class="pre">distance_bias</span></code>
+is <code class="docutils literal notranslate"><span class="pre">(rows,</span> <span class="pre">q_heads,</span> <span class="pre">T,</span> <span class="pre">R)</span></code>, whose entry <code class="docutils literal notranslate"><span class="pre">d</span> <span class="pre">+</span> <span class="pre">T</span> <span class="pre">-</span> <span class="pre">1</span></code> adds to the key at distance <code class="docutils literal notranslate"><span class="pre">d</span></code>.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">Positions(rope=)</span></code>: a position counter per request and label, on an append-only array
 that keeps entries. <code class="docutils literal notranslate"><span class="pre">rope=None</span></code> is a counter only. <code class="docutils literal notranslate"><span class="pre">Rope</span></code> carries <code class="docutils literal notranslate"><span class="pre">theta</span></code>,
 <code class="docutils literal notranslate"><span class="pre">rotary_dim</span></code>, <code class="docutils literal notranslate"><span class="pre">interleave</span></code>, <code class="docutils literal notranslate"><span class="pre">scale</span></code>, the Llama 3.1 factors (all three or none), the
@@ -1612,9 +1625,11 @@ this picks the kernel, and a shared layer’s <code class="docutils literal notr
 declares what its layer passed before. The counter is
 separate from log positions: a kept step advances it by each row’s advance, a fork copies
 it, and a prefix hit advances it over the skipped spans.</p></li>
-<li><p><code class="docutils literal notranslate"><span class="pre">Sampler(name,</span> <span class="pre">nodes=,</span> <span class="pre">vocab_size=,</span> <span class="pre">penalty=,</span> <span class="pre">min_p=,</span> <span class="pre">eos_ids=,</span> <span class="pre">draws=)</span></code>. <code class="docutils literal notranslate"><span class="pre">penalty</span></code> and
-<code class="docutils literal notranslate"><span class="pre">min_p</span></code> declare capabilities, not intentions: each selects which kernel variant is
-recorded into the captured graph. <code class="docutils literal notranslate"><span class="pre">draws</span></code> is how many draws each step that lists the
+<li><p><code class="docutils literal notranslate"><span class="pre">Sampler(name,</span> <span class="pre">nodes=,</span> <span class="pre">vocab_size=,</span> <span class="pre">penalty=,</span> <span class="pre">min_p=,</span> <span class="pre">eos_ids=,</span> <span class="pre">draws=,</span> <span class="pre">repetition_window=,</span>
+<span class="pre">top_p_first=)</span></code>. <code class="docutils literal notranslate"><span class="pre">penalty</span></code> and <code class="docutils literal notranslate"><span class="pre">min_p</span></code> declare capabilities, not intentions: each selects
+which kernel variant is recorded into the captured graph. So do <code class="docutils literal notranslate"><span class="pre">repetition_window</span></code>, the
+longest window a request’s <code class="docutils literal notranslate"><span class="pre">repetition_window</span></code> may count, and <code class="docutils literal notranslate"><span class="pre">top_p_first</span></code>, which lets a
+request set <code class="docutils literal notranslate"><span class="pre">top_p_first</span></code> and <code class="docutils literal notranslate"><span class="pre">top_p_min_keep</span></code>. <code class="docutils literal notranslate"><span class="pre">draws</span></code> is how many draws each step that lists the
 sampler makes, by <code class="docutils literal notranslate"><span class="pre">sample</span></code> or <code class="docutils literal notranslate"><span class="pre">drew</span></code>. Each is a fresh draw that advances each kept row’s
 sampling state. Log-probs and a device loop-back take one token per step, so loading refuses both
 above one draw.</p></li>
@@ -1676,7 +1691,10 @@ read, over one label, and its queries come from an append-only array that keeps 
 It is refused at load on a node that splits its steps over SP ranks, and where its pool or the
 queried array’s pool is stored by position (<code class="docutils literal notranslate"><span class="pre">context_parallel</span></code>). A <code class="docutils literal notranslate"><span class="pre">max_len=0</span></code> cross read’s
 queries come from an array of one label, and <code class="docutils literal notranslate"><span class="pre">queries</span></code> never names the
-read’s own array. Separate token sets are separate arrays, and arrays of one kind and geometry on one node share one resource,
+read’s own array. Queries that nothing on the node attends among themselves, as a resampler’s
+learned queries, come from an array with <code class="docutils literal notranslate"><span class="pre">max_len=0</span></code>, <code class="docutils literal notranslate"><span class="pre">entry=Entry({})</span></code> and no reads: its step
+plans nothing, it takes no add or read, and loading refuses one that no read’s <code class="docutils literal notranslate"><span class="pre">queries</span></code> names.
+Separate token sets are separate arrays, and arrays of one kind and geometry on one node share one resource,
 each under its own label.</p>
 <p>Under sequence parallelism an array declares nothing: the node’s sequence shard
 (the <code class="docutils literal notranslate"><span class="pre">SeqShard</span></code> in <code class="docutils literal notranslate"><span class="pre">declare_state</span></code>) lists the labels whose tokens split, and an array
@@ -1718,8 +1736,10 @@ returns, and the step declares the next one in <code class="docutils literal not
 a refused admit draws the same noise.</p>
 <p><code class="docutils literal notranslate"><span class="pre">kernel_settings(self)</span></code> is a temporary hook for what the engine doesn’t pick itself yet:
 <code class="docutils literal notranslate"><span class="pre">splits</span></code>, <code class="docutils literal notranslate"><span class="pre">decode_fmha</span></code> and <code class="docutils literal notranslate"><span class="pre">decode_tensor_cores</span></code> on a read of a paged array,
-<code class="docutils literal notranslate"><span class="pre">splits</span></code> on a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code>, and <code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>,
-<code class="docutils literal notranslate"><span class="pre">compile_op</span></code>, <code class="docutils literal notranslate"><span class="pre">workspace_mb</span></code> and <code class="docutils literal notranslate"><span class="pre">backend</span></code> on a <code class="docutils literal notranslate"><span class="pre">Block</span></code> read. Under an array’s name it sets the default size of the array’s pool, <code class="docutils literal notranslate"><span class="pre">max_num_pages</span></code>
+<code class="docutils literal notranslate"><span class="pre">splits</span></code> on a <code class="docutils literal notranslate"><span class="pre">GatedDeltaNet</span></code>, <code class="docutils literal notranslate"><span class="pre">ieee</span></code> on a read of an unbounded array, and
+<code class="docutils literal notranslate"><span class="pre">max_segments_per_request</span></code>, <code class="docutils literal notranslate"><span class="pre">max_segments_per_step</span></code>, <code class="docutils literal notranslate"><span class="pre">compile_op</span></code>, <code class="docutils literal notranslate"><span class="pre">workspace_mb</span></code> and
+<code class="docutils literal notranslate"><span class="pre">backend</span></code> on a <code class="docutils literal notranslate"><span class="pre">Block</span></code> or <code class="docutils literal notranslate"><span class="pre">BlockCausal</span></code> read of an array with <code class="docutils literal notranslate"><span class="pre">max_len=0</span></code>. Under an
+array’s name it sets the default size of the array’s pool, <code class="docutils literal notranslate"><span class="pre">max_num_pages</span></code>
 on a paged array and <code class="docutils literal notranslate"><span class="pre">max_slots</span></code> on a <code class="docutils literal notranslate"><span class="pre">Value</span></code> with tensor fields or an unbounded array, which a deployment’s
 <code class="docutils literal notranslate"><span class="pre">resources:</span></code> block overrides. <code class="docutils literal notranslate"><span class="pre">max_slots_of</span></code> names the pool a <code class="docutils literal notranslate"><span class="pre">Value</span></code>’s pool takes its size from, for state
 every request holds beside its state there: a paged array, whose pages give it a slot per label for each request
@@ -2411,7 +2431,10 @@ writes none), unmasked, and its writes land after. Pass
 from shared prefixes that the slots should not copy; each row reads the one its
 <code class="docutils literal notranslate"><span class="pre">StreamPosition.source</span></code> names, so rows of different prefixes share a batch and a graph. <code class="docutils literal notranslate"><span class="pre">rel_bias</span></code> adds a term that depends only on
 the query-key distance, for Transformer-XL-style relative positions. A streaming vocoder
-like MiniCPM-o’s token2wav fits three of them: its two conformer caches and its DiT’s.</p>
+like MiniCPM-o’s token2wav fits three of them: its two conformer caches and its DiT’s. It
+declares each as an <code class="docutils literal notranslate"><span class="pre">Array</span></code> with <code class="docutils literal notranslate"><span class="pre">max_len=None</span></code> and a kept-window read
+(<code class="docutils literal notranslate"><span class="pre">token2wav_state</span></code> in <code class="docutils literal notranslate"><span class="pre">mstar/model/components/token2wav/state.py</span></code>): its voices’ prompts
+are the arrays’ starts, and the DiT’s two guidance rows are heads of one entry.</p>
 <p>Two flags cover retention rules that are not quite a token FIFO.
 <code class="docutils literal notranslate"><span class="pre">SinkWindow(window_includes_step=True)</span></code> counts the step’s own tokens toward the window.
 <code class="docutils literal notranslate"><span class="pre">BoundedKVConfig(reverse_step_order=True)</span></code> appends each step’s tokens last-first, which
@@ -2426,6 +2449,9 @@ within itself and matches the offline mask. <code class="docutils literal notran
 <code class="docutils literal notranslate"><span class="pre">[rows,</span> <span class="pre">H,</span> <span class="pre">T,</span> <span class="pre">left</span> <span class="pre">+</span> <span class="pre">1]</span></code>, and passed unscaled (the kernel scales the sum by
 <code class="docutils literal notranslate"><span class="pre">head_dim</span> <span class="pre">**</span> <span class="pre">-0.5</span></code>). A per-query window takes no sink, and its right context is 0.
 <code class="docutils literal notranslate"><span class="pre">retention</span></code> may be a single <code class="docutils literal notranslate"><span class="pre">SinkWindow</span></code> when it does not depend on the source length.
+<code class="docutils literal notranslate"><span class="pre">BoundedKVConfig(ieee=True)</span></code> attends a float32 cache in IEEE fp32 rather than TF32; on the
+state contract it is the read’s kernel setting <code class="docutils literal notranslate"><span class="pre">ieee</span></code>, on for a float32 cache, whether the entry
+names float32 or takes its nodes’ dtype (<code class="docutils literal notranslate"><span class="pre">ieee=None</span></code>, settled with the dtype).
 <code class="docutils literal notranslate"><span class="pre">BoundedKVConfig(dtype=None)</span></code> stores the cache in the engine’s KV dtype, for layers that
 compute in it. The streaming FastConformer (Nemotron VoiceChat’s <code class="docutils literal notranslate"><span class="pre">ENCODER_KV</span></code>, an <code class="docutils literal notranslate"><span class="pre">Array</span></code>
 with <code class="docutils literal notranslate"><span class="pre">max_len=None</span></code> and a <code class="docutils literal notranslate"><span class="pre">Window</span></code> read, which the state contract holds in such a cache) is
@@ -5565,7 +5591,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 04, 2026.
+  Last updated on Dec 05, 2026.
   <br/>
 </p>
   </div>
