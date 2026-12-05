@@ -53,13 +53,13 @@ The mask also tells the engine what the model never says outright. Under `Window
 
 ### State overwritten in place {#updates}
 
-For a `Value`, the model declares the kernels that overwrite it and the fields each one changes: `CausalConv` overwrites `conv`, `GatedDeltaNet` overwrites `state`, and `Mamba2` overwrites `ssm`. This tells the engine which fields to copy before a kernel runs, when it needs the old value.
+For a `Value`, the model declares the kernels that overwrite it and the fields each one changes: `CausalConv` overwrites `conv`, `GatedDeltaNet` overwrites `state`, `Mamba2` overwrites `ssm`, and `KimiDelta` overwrites both `conv` and `state`. This tells the engine which fields to copy before a kernel runs, when it needs the old value.
 
 ### Positions {#positions}
 
 An `Array` can also keep a position counter for each request and label, with `Positions()`. The counter lives on the host and moves when a step is planned: by the row's span, by `ArrayStep.advance` or by `ArrayStep.position_ids`. It's a separate number from the log position, because an image in the prompt can add more entries than positions. On its own, the counter serves learned position embeddings.
 
-For rotary embeddings, add `Rope(...)` and call `rope(handle, q, k)` in the layer, and the engine picks the kernel. On AMD, leaving `Rope` off a node that doesn't rotate saves building its tables. Match the checkpoint's partial rotary dimensions, interleaving and scaling. With `LongRoPE`, switch between the short and long tables at the length the reference implementation uses, and make that choice part of the prefix identity.
+For rotary embeddings, add `Rope(...)` and call `rope(handle, q, k)` in the layer, and the engine picks the kernel. `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD, leaving `Rope` off a node that doesn't rotate saves building its tables. Match the checkpoint's partial rotary dimensions, interleaving and scaling. With `LongRoPE`, switch between the short and long tables at the length the reference implementation uses, and make that choice part of the prefix identity.
 
 ## Pick a declaration {#names}
 
@@ -113,6 +113,7 @@ Before a request runs, the engine needs to know how much it will write, so it ca
 - the spans the prompt writes. A span is one write known up front: its kind, its walk, how many entries it adds and how far it moves the position counter.
 - how many entries each loop iteration adds
 - the most a scratch step writes, and an optional cap on growth
+- for a [kept-window read](#kept-window), its `KeptWindow(sink, window=)` in entries, under `kept_windows`. The storage keeps the label's first `sink` entries and its last `window` and gives back what lies between, so the footprint is the window's.
 
 Orpheus's text prompt is one span, plus one entry per decode step:
 
@@ -153,7 +154,7 @@ return SubmoduleStep(
 ```
 
 <Accordion title="More options on ArrayStep and SampleStep">
-An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the context must be written before graph replay. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
+An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
 </Accordion>
 
 <a id="step-rules"></a>
@@ -165,9 +166,17 @@ A step follows four rules, and the handle raises when one breaks:
 3. A kept add after a read on the same layer raises.
 4. A step keeps or drops all of its adds together, so every layer ends the step with the same number of entries.
 
+<a id="verify-steps"></a>
+
+<Accordion title="Verify steps for drafted tokens">
+A verify step, `ArrayStep(verify=True)`, makes each row's adds a verify block of 1 to the array's `verify_span` entries (1 by default), on one label, kept, with no forks or placeholders. The forward calls `settle(handle, kept)` once, and row r keeps the first `kept[r]` entries of its block, as if the rest were never added. A verify step that ends without a `settle` raises. The pool and the position counter apply the counts at their next admit, or sooner where an offload, a drop or `position()` needs them. GLM-5.2's MTP drafting verifies this way: with `k` draft tokens its latent array's `verify_span` is `k + 1`, and a `Value` carries the next verify step's input token and the draft's seed, so the decode loop carries only the count.
+
+GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A `Value` with a `verify_span` above 1 takes verify steps through `KimiDelta`, the one update that keeps verify blocks. The step's `settle` comes after that update, and the `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
+</Accordion>
+
 ### In the forward: handle calls {#forward}
 
-`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`) are free functions that take a handle as their first argument. The shared attention layer:
+`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`, `kimi_delta`) are free functions that take a handle as their first argument. The shared attention layer:
 
 ```python
 from mstar.engine.state import add_read, rope
@@ -195,6 +204,41 @@ The engine builds a resource from each declaration, and a deployment tunes it un
 
 For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
 
+<a id="kept-window"></a>
+
+Two masks keep part of a long stream:
+
+- `Bidirectional(kept_window=True)` sees the first `sink` and last `window` entries the row kept before the step, and every entry the step adds. On an unbounded array a bounded cache holds it ([Bound a stream’s history](#bounded-kv)). On a finite array, the layout's `kept_windows` gives the sizes, as LingBot-World's chunks read their sink and latest window, and the engine holds the array in the rolling store, which hands the read each row's sink, window and step as one range.
+- `FrameWindow(tokens, frames=, stride=1)` sees frames of `tokens` entries: every `stride`-th of the latest `frames`, and the step's own frame. An array whose reads are all frame windows is held in a ring of frames per session, which a compiled region adds to and reads through FlexAttention, as Waypoint's is. Each step adds one frame per row, and `position()` counts the frames a request has committed.
+
+A read with `op=None` takes no queries and returns the entries it reaches as `Reached`, and the model runs attention over them itself. It needs a kept window, as LingBot-World's `reference_numerics` reads one for its FlashAttention-2.
+
+<AccordionGroup>
+<Accordion title="Kept windows in the rolling store">
+In the rolling store, the kept-window read must be its array's only read, on an array of one label with no positions, `walks` or `queries`. Without `whole_pages`, loading refuses it on any other finite array. It takes packed queries, a step that reads it is never captured, and each step lists one row, adds one iteration of its loop's growth and keeps its adds.
+
+With `whole_pages=True` the cut falls on a paged pool's pages instead: the pool releases whole pages past the sink's last, and the read sees every entry the row still holds. That read runs on the paged kernel, on a captured step too, beside reads on other walks, as Cosmos3's generation steps read their windowed context beside its prefill read.
+</Accordion>
+
+<a id="mla"></a>
+
+<Accordion title="Latent attention (MLA)">
+An MLA checkpoint declares a `LatentEntry(rank=, rope_dim=)`: the latent `ckv` of `rank` and, with `rope_dim` above 0, the decoupled RoPE key `kpe`. Neither is sharded, since every query head reads both. Its `LatentAttend(q_heads=, scale=)` read runs absorbed MLA. The model folds the key up-projection into `q`, passes each head's RoPE part as `q_pe`, and applies the value up-projection to what the read returns. `scale` is the original query-key head dim's, which the absorbed width doesn't give.
+
+A latent array's state op takes `PagedLatent` and writes at a `PagedLatentTarget`: the layer's pages of `rank + rope_dim` and, with `rope_table=True`, the cos and sin rows of the step's positions. The handle takes that format only where the array's `Rope` declares a `table_dtype` and interleaves, and the reference runs otherwise. GLM-5.2's [`mla_prep_attend`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/mla.py) normalizes, rotates and writes its latents in one launch this way.
+</Accordion>
+
+<a id="dsa"></a>
+
+<Accordion title="DeepSeek sparse attention (DSA)">
+DSA takes two arrays:
+
+- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and returns each query's `count` best positions. `selects(handle)` says whether some row reaches more than `count` picks.
+- `Selected(of=)` on the latent read sees only the positions passed as `selected`, which the `TopK` read of array `of` picked, and with `selected=None` what `Causal()` sees. The two arrays hold an entry at the same positions, so analysis refuses them with different `verify_span`.
+
+The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`. Its keys sit in per-request buffers outside the paged pool and the selection runs per request on the host, so it can't be captured: GLM-5.2 offers no graph config under `dsa_long_context`, and the runner drops any config whose step reaches it. A prompt must fit in `count`, and past it a request decodes one row per step. Once one row of a batch passes `count`, every row of it attends its pick. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
+</Accordion>
+
 <Accordion title="Default kernels on NVIDIA and AMD">
 AMD ROCm support is in progress, and the AMD rows describe how the backend is chosen on that path.
 
@@ -208,10 +252,13 @@ AMD ROCm support is in progress, and the AMD rows describe how the backend is ch
 
 On FlashInfer, paged cross-attention with one query per row uses the decode path, and `decode_tensor_cores` picks its variant. Paged cross-attention also runs on AITER, with the limits above. Measure a backend change on the actual model and batch. [Paged backend selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/base.py) · [AITER constraints](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/aiter.py) · [Choose your hardware](/hardware)
 </Accordion>
+</AccordionGroup>
 
 ### Keep attention within one step {#ragged-attention}
 
 An array with `max_len=0` and a `Block()` read holds only the tokens of the current forward. Use it for an encoder, or a diffusion transformer that keeps no KV between steps. A block read with `queries=` pairs separate query and key spans for each request, so keep each request's pair together when you pack several rows.
+
+`BlockCausal(size)` instead sees the segment's blocks of `size` entries up to the token's own, as an audio tower that attends in chunks does. `kernel_settings()` can set `backend` on a `Block` or `BlockCausal` read. Queries that nothing on the node attends among themselves, such as a resampler's learned queries, come from an array with `max_len=0`, `entry=Entry({})` and no reads. Its step plans nothing, it takes no add or read, and loading refuses one that no read's `queries` names.
 
 <Accordion title="Kernel choice and capture limits">
 Ragged `auto` uses FlashInfer on NVIDIA. On the in-progress AMD backend it uses AITER's varlen attention, and AMD FlashInfer when AITER is missing. Self-attention with no backend forced can use a measured kernel from the architecture's tuning table. Cross-attention, an explicit `flashinfer_backend` or an explicit `backend` skips that table. Self-attention segments of unequal length fall back to FlashInfer. An explicit cuDNN backend is refused for cross, key-prefix and block-causal attention, and a capture replays its cuDNN layout only if the step keeps that layout fixed. `max_tokens_per_request`, `max_segments_per_request` and `max_segments_per_step` size what a capture can hold. [Ragged selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/ragged/base.py) · [Tuning tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables/ragged_attention)
@@ -222,17 +269,33 @@ Ragged `auto` uses FlashInfer on NVIDIA. On the in-progress AMD backend it uses 
 <AccordionGroup>
 <a id="bounded-kv"></a>
 <Accordion title="Bound a stream’s history">
-An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for as long as it runs. Under the [legacy resources](/contributing/legacy-resources#hand-written-specs), a compacted rolling cache instead keeps the sink and the trailing window contiguous for the model's own attention. [Bounded cache implementation](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/kv/bounded) · [Rolling layout](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/rolling/config.py)
+An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for as long as it runs. A [kept-window read](#kept-window) instead keeps the sink and the trailing window contiguous in the rolling store, which runs no attention of its own. A [legacy](/contributing/legacy-resources#hand-written-specs) `RollingKVSpec` declares the same store by hand.
+
+An unbounded array can take one kept-window read in place of the `Window` read. It keeps a sink and a window of a stream that begins with the row's start: entries kept once and read where they live, as a voice prompt that every request in the voice reads. `start_lengths` is the range of lengths a start may have, and the array's `kept_windows` gives the read's base `KeptWindow(sink, window=, grows=)`, whose `grows` side, `"sink"` or `"window"`, adds the start's length. Either side may be 0. The handle takes the starts once at bind (`set_starts`, each field `(layers, n, *shape)`), and each step names each row's start by index (`ArrayStep.starts`), which a region's step takes from the open step.
+
+- `Bidirectional(kept_window=True, last_first=True)` joins each step's adds to the kept entries last-first, for attention that ignores key order, so a cut keeps the entries a step adds first the longest.
+- A row at span 0 attends its adds and keeps none, as a stream's last window does, so such an array takes no `keep=False`.
+- Its `distance_bias` is `(rows, q_heads, T, R)`, whose entry `d + T - 1` adds to the key at distance `d`.
+- A float32 cache attends in IEEE fp32 rather than TF32. The read's kernel setting `ieee` is on for a float32 cache, whether the entry names float32 or takes its nodes' dtype.
+
+MiniCPM-o's token2wav declares its two conformer caches and its DiT's cache this way ([`token2wav_state`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/token2wav/state.py)). Its voices' prompts are the arrays' starts, and the DiT's two guidance rows are heads of one entry.
+
+[Bounded cache implementation](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/kv/bounded) · [Rolling layout](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/rolling/config.py)
 </Accordion>
 
 <a id="sampler"></a>
 <Accordion title="Samplers">
-Set `penalty` and `min_p` on the `Sampler` to match what the checkpoint supports. If a request asks for a penalty or a min-p filter the checkpoint doesn't support, refuse it when the request arrives or at admission. A node with two independent draws, as in a multi-stage model, declares two samplers with different names, each with its own settings, step and handle. A padding row's sample, or one the step throws away, must never become the next real token. [Sampling declarations](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py)
+Set `penalty`, `min_p`, `repetition_window` and `top_p_first` on the `Sampler` to match what the checkpoint supports. Each selects the kernel variant recorded into the captured graph. A request's `repetition_window` needs the sampler to declare at least that window, and its `top_p_first`, or a `top_p_min_keep` above 1, needs `top_p_first=True`. If a request asks for a penalty or a min-p filter the checkpoint doesn't support, refuse it when the request arrives or at admission. A node with two independent draws, as in a multi-stage model, declares two samplers with different names, each with its own settings, step and handle. A padding row's sample, or one the step throws away, must never become the next real token. [Sampling declarations](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py)
 </Accordion>
 
 <a id="recurrent-state"></a>
 <Accordion title="Recurrent state">
-Use a `Value` for per-request state that each step overwrites, and declare the `GatedDeltaNet`, `Mamba2` or `CausalConv` ops that change it. Layers call the bound op on the current rows, so each request, and each padding row, works on its own slot. On a recurrent model, a prefix hit also needs the recurrent state saved at that point. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
+Use a `Value` for per-request state that each step overwrites, and declare the `GatedDeltaNet`, `Mamba2`, `CausalConv` or `KimiDelta` ops that change it. `KimiDelta(lower_bound=)` needs both a `conv` field of shape `(3 * h * d, kernel - 1)` and a float32 `state` of shape `(h, d, d)`, and a layer runs it as one update through `kimi_delta`, as GLM-5.3-Flash's `ParallelKimiDeltaAttention` does. Layers call the bound op on the current rows, so each request, and each padding row, works on its own slot. On a recurrent model, a prefix hit also needs the recurrent state saved at that point. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
+</Accordion>
+
+<a id="sized-value"></a>
+<Accordion title="Per-request tensors sized by the request">
+A sized Value, `Value(..., largest={...})`, has fields whose shapes name sizes, such as `Size("lat_h", scale=8)`. Its layout gives each request's own sizes (`Layout(sizes={...})`), and the engine admits the request by its fields' bytes at those sizes, against `max_bytes`. A request whose fields take more bytes than at `largest` is refused at intake, and a request that lays out no label of it holds none of it. Its `read` hands the row's tensors over and `write` keeps the ones it is given, with no copy either way, so a step writes or clears every field it read. LingBot-World's VAE caches are a sized Value.
 </Accordion>
 
 <a id="lora-pool"></a>

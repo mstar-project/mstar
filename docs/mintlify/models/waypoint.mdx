@@ -95,8 +95,8 @@ curl -fsS http://localhost:8000/generate \
 
 | Key | Knob | Effect |
 |---|---|---|
-| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` | Rollouts held in GPU memory at once, one per request. Raise both together. |
-| `waypoint` | `step_batch_size` | Rows per rollout step, at most `num_sessions`. |
+| `waypoint` | `max_concurrent_requests` with `resources: kv: num_sessions` and `resources: decoder: max_slots` | Rollouts held in GPU memory at once, one per request. Raise all three together. The decoder's `max_slots` is one more, for the pool's sink slot. |
+| `waypoint` | `step_batch_size` | Rows per rollout step, at most `max_concurrent_requests`. |
 
 ## Limits {#limits}
 

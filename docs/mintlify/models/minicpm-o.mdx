@@ -104,7 +104,7 @@ Request knobs in `model_kwargs`:
 | `temperature`, `top_p`, `top_k`, `repetition_penalty` | 0.7, 0.8, 100, 1.02 | Upstream `chat()`'s recipe, kept over the checkpoint's file. |
 
 <Accordion title="Size the TTS and vocoder pools">
-Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_state` has one spare slot more than each `t2w_*_kv`, and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
+Each spoken reply holds a slot of each `t2w_*` resource while it speaks, so their `max_slots` cap the replies voiced at once. `t2w_conv`, `t2w_vocoder` and `t2w_tail` each have one spare slot more than each `t2w_*_kv`, and startup refuses counts that disagree. Startup also refuses a `tts_kv` pool that cannot hold `max_concurrent_requests` full replies.
 </Accordion>
 
 ## Limits {#limits}

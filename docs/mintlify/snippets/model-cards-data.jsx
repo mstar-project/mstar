@@ -6,7 +6,7 @@
 
 export const modelCards = [
   {
-    name: "Qwen3.5 and Qwen3.8",
+    name: "Qwen3, Qwen3.5 and Qwen3.8",
     vendor: "Qwen",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6215ca5692c0ecfba9186921/hrRM50-6XcdWgg2AKpENG.jpeg",
     href: "/models/qwen",
