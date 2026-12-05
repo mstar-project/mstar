@@ -2403,6 +2403,13 @@ video VAE's decoder at load for ``vae_compile_shapes``, by default the same shap
 from the eager decode; other shapes decode eager). The SP2 config doesn't capture 1088x1920
 but lists it there, so its two-stage decode runs compiled too.
 
+**Block FP8 DiT.** ``linear_dtype: fp8_block`` keeps the DiT blocks' attention and
+feed-forward weights in e4m3 with one fp32 scale per 128 x 128 block, quantized at load,
+as for Wan2.2, on compute capability 9.x. Under ``ltx2_5_tp2`` each rank quantizes its own
+shard. Every merged and QKV part on a rank is whole blocks, so each rank quantizes the
+same blocks a single GPU does. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a bf16
+step holds a second copy of the DiT's weights.
+
 MiniMax-H3 (``minimax_h3``)
 ---------------------------
 
@@ -2610,8 +2617,8 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    36 to 44 GiB compiled.
 
 ``linear_dtype``
-   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image (Wan2.2 takes ``fp8_block``,
-   see its section). Runs the block linears
+   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image (Wan2.2 and LTX-2.5 take
+   ``fp8_block``, see their sections). Runs the block linears
    the model declares (``QUANTIZABLE_LINEARS`` beside each transformer) in that format: a
    ``QuantLinear`` holding the weight quantized once at load, after any ``lora``, whose forward
    is one op (``mstar::mxfp8_linear`` / ``mstar::nvfp4_linear``) that quantizes the activation
