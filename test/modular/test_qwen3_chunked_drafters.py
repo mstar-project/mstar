@@ -1,6 +1,6 @@
 """A verifying Qwen3 node's prompts prefill in chunks (`Qwen3Model.get_chunking_policies`) under the
 EAGLE-3 and draft-model drafters too. EAGLE-3 reads each prompt row's following token from the prompt
-step (`ChunkBoundary.FOLLOWING`, `DRAFT_FOLLOWING`), so a chunk's last row reads the next chunk's
+step (`ChunkBoundary.FOLLOWING`, `Eagle3.prompt_inputs`), so a chunk's last row reads the next chunk's
 first; a draft model's state at a row is its own causal stack's, as the target's is. EAGLE-3 runs on
 the CPU harness (`qwen3_cpu`), in float64; the draft model's lagged passes need a GPU's attention, so
 its chunked prompts are checked in `test_qwen3_draft_model_device`."""
@@ -13,11 +13,11 @@ import torch
 from qwen3_cpu import TARGET, Driver, drafter_first_layer, engine, make_model, patch_cpu, prompt_kv, write_checkpoints
 from test_eagle3_config import _cpu_eagle3
 
-from mstar.engine.resources.draft.drafter import DRAFT_CARRY, DRAFT_FOLLOWING, ChunkBoundary
+from mstar.engine.resources.draft.drafter import DRAFT_CARRY, ChunkBoundary
 from mstar.engine.resources.draft.startup import check_deployment
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.state.adapters import node_resources
-from mstar.model.components.eagle3 import Eagle3Drafter
+from mstar.model.components.eagle3 import FOLLOWING, Eagle3Drafter
 
 PROMPTS = {1: [5, 9, 2, 7, 11, 3], 2: [17], 3: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10]}
 MAX = 12
@@ -116,9 +116,9 @@ def test_eagle3_reads_each_chunks_following_tokens(tmp_path, monkeypatch):
 
 
 def test_a_prefix_hit_still_cuts_an_eagle3_prompt(tmp_path, monkeypatch):
-    """The prompt step's `DRAFT_FOLLOWING` is cut with its ids (`cuts_tensor_inputs`), so the engine's probe
-    still finds a cached prefix: the second request's prompt step runs its uncached tail alone, reads the
-    tail's following tokens, and stores the carry the cold request did."""
+    """The prompt step's following tokens (`FOLLOWING`) are cut with its ids (`cuts_tensor_inputs`), so the
+    engine's probe still finds a cached prefix: the second request's prompt step runs its uncached tail alone,
+    reads the tail's following tokens, and stores the carry the cold request did."""
     target, _ = write_checkpoints(tmp_path)
     model = make_model(target, _cpu_eagle3(tmp_path), max_seq_len=512)
     eng = engine(model, prefix_cache=True)
@@ -128,7 +128,7 @@ def test_a_prefix_hit_still_cuts_an_eagle3_prompt(tmp_path, monkeypatch):
 
     def recorded(self, inputs):
         rows.append(inputs.input_ids.shape[0])
-        following.append(inputs.tensors[DRAFT_FOLLOWING].tolist())
+        following.append(inputs.tensors[FOLLOWING].tolist())
         return prefill(self, inputs)
 
     monkeypatch.setattr(Eagle3Drafter, "prefill", recorded)

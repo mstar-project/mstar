@@ -3,20 +3,34 @@ built from config alone, and the module it builds on a worker."""
 from __future__ import annotations
 
 from abc import abstractmethod
+from collections.abc import Callable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING, Protocol
+from typing import TYPE_CHECKING, NamedTuple, Protocol
+
+import torch
 
 from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.draft.drafter import Drafter, DrafterDecl, PrefillInputs
 
 if TYPE_CHECKING:
-    import torch
     from torch import nn
 
     from mstar.engine.resources.step import ResourceStep
 
 
+class PromptInput(NamedTuple):
+    """A ``[tokens]`` input a hosted drafter's prompt step reads beside the ids, under its name in
+    `PrefillInputs.tensors`. ``build`` maps a whole prompt's ``[tokens]`` ids to it before the step cuts the
+    prompt, so a chunk or a cached prefix cuts it with the ids, and a chunk's last row can read what follows
+    the chunk. The scaffold builds, cuts, packs and captures it by name (`SampledTokenDecoder`)."""
+    build: Callable[[torch.Tensor], torch.Tensor]
+    dtype: torch.dtype = torch.long
+
+
 class HostedDrafter(Drafter, Protocol):
+    # its declaration, which the scaffold reads (`needs`, `prompt_inputs`)
+    decl: HostedDrafterDecl
+
     @abstractmethod
     def prefill(self, inputs: PrefillInputs) -> torch.Tensor | None:
         """Its state over a prompt step's rows, after the target's forward wrote what it reads. Returns
@@ -38,6 +52,10 @@ class HostedDrafterDecl(DrafterDecl, Protocol):
     def verify_steps(self) -> dict[str, ResourceStep]:
         """Its resources' steps on a verify step (`VerifyNode.verify_steps`)."""
         ...
+
+    def prompt_inputs(self) -> Mapping[str, PromptInput]:
+        """The per-token inputs its prompt step reads beside the ids, by name; none by default."""
+        return {}
 
     @abstractmethod
     def build(

@@ -89,6 +89,22 @@ def test_its_declaration_reads_three_taps_carries_its_prenorm_and_joins_one_laye
     assert taps.layers == (2, 18, 33) and taps.hidden_size == 4096
 
 
+def test_its_prompt_step_reads_each_rows_following_token_and_no_other_drafter_reads_any():
+    """EAGLE-3 declares its following tokens as a prompt input (`HostedDrafterDecl.prompt_inputs`), built from a
+    whole prompt; a drafter with no rule past its own rows declares none."""
+    from test_draft_model_method import DRAFT
+
+    from mstar.model.components.draft_model import DraftModel
+    from mstar.model.components.eagle3 import FOLLOWING, following_tokens
+
+    decl = Eagle3(Eagle3Config.from_hf(SPECULATORS), 3, taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope",
+                  attn_key="attn")
+    (name, spec), = decl.prompt_inputs().items()
+    assert name == FOLLOWING and spec.build is following_tokens and spec.dtype == torch.long
+    assert following_tokens(torch.tensor([5, 9, 2, 7])).tolist() == [9, 2, 7, -1]
+    assert DraftModel(DRAFT, 3, kv_key="kv_cache", pos_key="rope").prompt_inputs() == {}
+
+
 # RedHatAI/Qwen3-8B-speculator.eagle3's model.safetensors header (name -> shape), as read on the GPU node
 SPECULATOR_SHAPES = {
     "d2t": [32000], "embed_tokens.weight": [151936, 4096], "fc.weight": [4096, 12288],

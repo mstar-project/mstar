@@ -23,7 +23,6 @@ from torch import nn
 from mstar.distributed.communication import CommGroup
 from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.resources.draft.drafter import (
-    DRAFT_FOLLOWING,
     CarrySpec,
     ChunkBoundary,
     DrafterNeeds,
@@ -36,12 +35,20 @@ from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 from mstar.engine.resources.taps.config import TapSpec, TapStep
 from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows, prompt_last_rows
-from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl, checkpoint_weights_dir
+from mstar.model.components.hosted_drafter import (
+    HostedDrafter,
+    HostedDrafterDecl,
+    PromptInput,
+    checkpoint_weights_dir,
+)
 
 logger = logging.getLogger(__name__)
 
 LAYER_SET = "eagle3"
 LABEL = "main"
+# its prompt step's input beside the ids: each row's following prompt token, -1 at a prompt's last row, which
+# follows with the token the step samples (`Eagle3.prompt_inputs`)
+FOLLOWING = "draft_following"
 CARRY_DTYPE = torch.float32
 # a variant no supported checkpoint uses: refused rather than drafted wrong
 _REFUSED_FLAGS = ("norm_before_fc", "fc_norm", "norm_output", "parallel_drafting", "use_parallel_drafting")
@@ -107,6 +114,11 @@ class Eagle3Config:
         )
 
 
+def following_tokens(ids: torch.Tensor) -> torch.Tensor:
+    """Each of a whole prompt's ``[tokens]`` rows' following token, -1 at its last."""
+    return torch.cat([ids[1:], ids.new_full((1,), -1)])
+
+
 def default_taps(target_layers: int) -> tuple[int, ...]:
     """The layers EAGLE-3 reads when its checkpoint names none: an early, the middle and a late one (the inputs of
     layers 2, L/2 and L-3, as its reference training and vLLM take them)."""
@@ -154,7 +166,7 @@ class Eagle3(HostedDrafterDecl):
             taps=self.taps, tap_key=self.tap_key,
             kv=geometry.layer_set(self.kv_key, LAYER_SET),
             carry=CarrySpec(cfg.hidden_size, CARRY_DTYPE),
-            # each prompt row reads the next prompt token, which the prompt step brings (`DRAFT_FOLLOWING`)
+            # each prompt row reads the next prompt token, which the prompt step brings (`prompt_inputs`)
             chunk_boundary=ChunkBoundary.FOLLOWING,
             geometry=geometry,
         )
@@ -165,6 +177,9 @@ class Eagle3(HostedDrafterDecl):
 
     def prefill_steps(self) -> dict[str, ResourceStep]:
         return {self.tap_key: TapStep()}
+
+    def prompt_inputs(self) -> dict[str, PromptInput]:
+        return {FOLLOWING: PromptInput(following_tokens)}
 
     def verify_steps(self) -> dict[str, ResourceStep]:
         return {self.tap_key: TapStep()}
@@ -301,8 +316,8 @@ class Eagle3Drafter(nn.Module, HostedDrafter):
     # ── prompt step ──
 
     def prefill(self, inputs: PrefillInputs) -> torch.Tensor:
-        """The layer over a prompt step's rows: each row reads the next prompt token (`DRAFT_FOLLOWING`; a
-        chunk's last row the next chunk's first), a prompt's last row the token the step sampled. Returns
+        """The layer over a prompt step's rows: each row reads the next prompt token (`FOLLOWING`; a chunk's
+        last row the next chunk's first), a prompt's last row the token the step sampled. Returns
         each prompt's carry: the output at its last row in the step, which the node keeps from a prompt's
         last chunk."""
         input_ids, sampled = inputs.input_ids, inputs.sampled
@@ -310,7 +325,7 @@ class Eagle3Drafter(nn.Module, HostedDrafter):
         last, at = prompt_last_rows(inputs.resources[self.decl.attn_key], tokens, input_ids.device, LABEL)
         # -1 marks a prompt's last row (a padding row's writes go to the sink at ``tokens``)
         fill = at_last_rows(sampled.reshape(-1).to(input_ids.dtype), at, tokens)
-        following = inputs.tensors[DRAFT_FOLLOWING]
+        following = inputs.tensors[FOLLOWING]
         following = torch.where(following < 0, fill, following)
         out = self._head(self._fused_taps(), following, keep=last)
         return out.to(CARRY_DTYPE)

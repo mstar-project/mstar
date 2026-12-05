@@ -2215,9 +2215,8 @@ What the model writes, and nothing more:
 - A node that prefills prompts in chunks needs a drafter that declares its rule at a chunk
   boundary (``DrafterNeeds.chunk_boundary``): ``NONE`` when its state at a row depends on that
   row and the rows before it alone (DSpark, a draft model); ``FOLLOWING`` when it also reads the
-  next prompt token (EAGLE-3). A scaffold node then gives its prompt step each row's following
-  token (``DRAFT_FOLLOWING``, cut with the ids, -1 at a prompt's last row, which follows with the
-  sampled token), so a chunk's last row reads the next chunk's first.
+  next prompt token (EAGLE-3), which its prompt step then needs as an input of its own (a hosted
+  drafter's ``prompt_inputs``, below), so a chunk's last row reads the next chunk's first.
 
 **On the decoder scaffold.** A ``MultimodalDecoderModel`` whose LLM node is a
 ``SampledTokenDecoder`` writes less: the verify path is the scaffold's, and switches on
@@ -2259,7 +2258,12 @@ with the block's mask and its ``TapSpec``). A target that builds and runs a
 drafter module (Qwen3) types it as ``HostedDrafterDecl`` (``mstar/model/components/hosted_drafter.py``):
 ``num_draft_tokens``, ``prefill_steps()``, ``verify_steps()``, ``build(...)``, and the module's
 ``prefill``, which returns each prompt's first carry for a drafter that declares one (the
-node stores it with ``store_draft_carry``), None otherwise. ``build`` allocates the module in the
+node stores it with ``store_draft_carry``), None otherwise. ``prompt_inputs()`` names the
+per-token inputs its prompt step reads beside the ids (none by default), each a
+``PromptInput(build)`` that maps a whole prompt's ids to its ``[tokens]`` values: the scaffold builds
+them before the prompt is cut, cuts them with the ids at a chunk and at a cached prefix, packs and
+captures them by name, and the drafter reads them in ``PrefillInputs.tensors`` (EAGLE-3's
+following tokens, -1 at a prompt's last row, where it reads the sampled token). ``build`` allocates the module in the
 hosting node's ``NodePrecision`` (``materialize`` at ``drafter``, its path in the node). A drafter
 whose layers write the target's KV declares them as a ``KVLayerSet(kv_cache, name, num_layers, num_kv_heads,
 head_dim)`` in ``DrafterNeeds.kv``, the checkpoint's unsharded counts, derived from its
