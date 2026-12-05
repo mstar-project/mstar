@@ -752,7 +752,7 @@ class StepExecutor:
         to the take-back."""
         if self._verifying_nodes and batch_N.node_name in self._verifying_nodes:
             name = batch_N.node_name
-            self.engine_manager.get_engine(name).node_draft(name).record_step(batch_N.node_batch, outputs)
+            self.engine_manager.get_engine(name).node_drafts()[name].record_step(batch_N.node_batch, outputs)
 
     def postprocess(
         self, batch_N: PendingBatch,
@@ -899,7 +899,7 @@ class StepExecutor:
         if self._verifying_nodes and batch_N.node_name in self._verifying_nodes:
             # a verify step's runs, cut at stops and the budget before the
             # prefix chains, the stop check or the store read them
-            engine.node_draft(batch_N.node_name).cut_step(batch_N.node_batch, outputs, host_rows)
+            engine.node_drafts()[batch_N.node_name].cut_step(batch_N.node_batch, outputs, host_rows)
         # Until its last chunk a row's sampled token is not a real sample, so it
         # keys no prefix and decides no stop (`_check_stops`).
         engine.step_finished(

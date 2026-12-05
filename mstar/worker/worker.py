@@ -19,8 +19,9 @@ from mstar.communication.tensors import (
 )
 from mstar.distributed.base import ShardingConfig
 from mstar.distributed.communication import WorkerParallelGroups
-from mstar.engine.engine import Engine, rebuild_policies_of
+from mstar.engine.engine import Engine
 from mstar.engine.resources import ResourceReqConfig
+from mstar.engine.resources.draft.startup import rebuild_policies_of
 from mstar.engine.resources.kv.config import KVReqConfig
 from mstar.engine.resources.kv.transfer import (
     TransferEngineInfo,

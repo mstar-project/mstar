@@ -61,8 +61,11 @@ from mstar.engine.resources.base import (
 from mstar.engine.resources.context_parallel import position_pools
 from mstar.engine.resources.draft.startup import (
     check_captures,
+    drafter_identity,
     model_combined_walks,
+    model_verify_nodes,
     node_chunks_prompts,
+    rebuild_policies_of,
     set_up_draft,
 )
 from mstar.engine.resources.kv import manager as kv_manager
@@ -124,7 +127,6 @@ from mstar.utils.profiler import (
 
 if TYPE_CHECKING:
     from mstar.engine.resources.admission import Refusal
-    from mstar.engine.resources.draft.drafter import VerifyNode
     from mstar.engine.resources.draft.node import NodeDraft
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.model.base import Model
@@ -218,23 +220,6 @@ def checkpoint_identity(path: str | Path) -> bytes:
     return fingerprint(*parts)
 
 
-def drafter_identity(decl: "VerifyNode") -> bytes:
-    """A verifying node's drafter as a prefix-cache root names it. A prompt page holds the drafter's KV layers beside
-    the target's, so a page cached under one drafter must not be reused under another. Its method and the draft
-    block's ``model`` (the same YAML on every rank), and what `checkpoint_identity` reads of its local
-    ``checkpoint_dir``, as of the target's: the safetensors index and ``config.json``, or without an index the
-    shard names and sizes. A ``checkpoint_dir`` that is not a directory reads as nothing; it is logged, not
-    raised, since a raise on one rank would leave the others waiting."""
-    path = decl.checkpoint_dir
-    if path is not None and not Path(path).is_dir():
-        logger.warning(
-            "speculative decoding on %s: the drafter's checkpoint_dir %r is not a directory, so the prefix cache "
-            "names the drafter by its method and model name alone", decl.node, path,
-        )
-    files = checkpoint_identity(path) if path is not None else b""
-    return fingerprint(decl.config.method, decl.config.model or "", files)
-
-
 class PagedKVCache(NamedTuple):
     key: str
     # the nodes on this engine that use it
@@ -264,23 +249,6 @@ class SlotRotation:
             slot = self.next_slot
             self.next_slot = (self.next_slot + 1) % self.num_slots
             return slot
-
-
-def _verify_nodes(model) -> list:
-    """The model's verifying nodes; none for a model, or a test's stand-in, that declares none."""
-    verify_nodes = getattr(model, "verify_nodes", None)
-    return list(verify_nodes()) if verify_nodes is not None else []
-
-
-def rebuild_policies_of(model) -> "dict[str, RebuildPolicy]":
-    """The model's rebuild policies less its verifying nodes', which the engine's
-    check and the worker's rebuilds read. A rebuild replays the prompt and the
-    kept samples, which nothing checks against a request's verify state (its
-    pending take-backs, the drafter's carry), so a verifying node never drops a
-    request. From the model's declarations alone, so every rank and worker
-    agrees."""
-    verifying = {decl.node for decl in _verify_nodes(model)}
-    return {node: policy for node, policy in model.rebuild_policies().items() if node not in verifying}
 
 
 @dataclass
@@ -1013,7 +981,7 @@ class Engine:
                 resource_nodes=self._resource_nodes, chunks=node_chunks_prompts(model, decl.node),
                 combined=model_combined_walks(model) if model is not None else {},
             )
-            for decl in _verify_nodes(model) if decl.node in self._submodules
+            for decl in model_verify_nodes(model) if decl.node in self._submodules
         }
         undeclared = sorted(
             node for node, mgmt in self._submodules.items()
@@ -1029,7 +997,7 @@ class Engine:
     def rebuild_policies(self, model: "Model") -> "dict[str, RebuildPolicy]":
         """`rebuild_policies_of` the model, logging once for each verifying node
         here that declared a policy."""
-        verifying = {decl.node for decl in _verify_nodes(model)}
+        verifying = {decl.node for decl in model_verify_nodes(model)}
         for node in sorted((verifying & model.rebuild_policies().keys() & self._submodules.keys())
                            - self._rebuild_off_logged):
             self._rebuild_off_logged.add(node)
@@ -1535,12 +1503,12 @@ class Engine:
             checkpoint_identity(checkpoint) if checkpoint is not None else b"",
             model.preprocess_fingerprint() if model is not None else "",
             # a drafter whose KV layers share the target's pages: it names them too
-            *(drafter_identity(decl) for decl in _verify_nodes(model)),
+            *(drafter_identity(decl, checkpoint_identity) for decl in model_verify_nodes(model)),
         ]
         declared = keyed_labels(model) if model is not None else {}
         # A verify step commits its whole block before its result is known, so a page it
         # filled could be sealed holding rejected drafts: only prompt pages are keyed there.
-        verifying = frozenset((decl.node, decl.walk) for decl in _verify_nodes(model))
+        verifying = frozenset((decl.node, decl.walk) for decl in model_verify_nodes(model))
 
         def verifies(key: str, walk: str) -> bool:
             """A node of KV ``key`` verifies drafts on ``walk``."""
@@ -4218,13 +4186,8 @@ class Engine:
         return frozenset(self._drafts)
 
     def node_drafts(self) -> "Mapping[str, NodeDraft]":
-        """Each verifying node's speculative decoding state (its counters, for the worker's metrics)."""
+        """Each verifying node's speculative decoding state (`NodeDraft`), by node; only verifying nodes."""
         return MappingProxyType(self._drafts)
-
-    def node_draft(self, node_name: str) -> "NodeDraft":
-        """``node_name``'s speculative decoding state; a KeyError off a verifying
-        node (`node_drafts` maps only verifying ones)."""
-        return self._drafts[node_name]
 
     def remove_request(self, request_id: str) -> set[str]:
         """Tear the request down on every resource. Returns the resources it

@@ -302,7 +302,7 @@ def test_an_offload_marks_its_victim_and_its_results_come_due_at_its_first_admit
     driver.step([1])
     ledger = eng._drafts[NODE].ledger
     # row 2's result is recorded but not applied: a victim
-    assert ledger.pending(2) and not eng.node_draft(NODE).ledger.unrecorded(2)
+    assert ledger.pending(2) and not eng.node_drafts()[NODE].ledger.unrecorded(2)
     assert eng.offload_request(NODE, 2) > 0
     # nothing is applied at the offload: the host copy holds the reserved length, and the
     # results stay until the row's first admit back, which has them all due
@@ -337,7 +337,7 @@ def test_a_returning_row_with_an_unrecorded_result_trips_its_first_admit():
     driver.add(1, PROMPTS[1], 30)
     ledger = eng._drafts[NODE].ledger
     ledger.committed([1], {"kv": "main", "rope": "main"}, [4])
-    assert eng.node_draft(NODE).ledger.unrecorded(1)
+    assert eng.node_drafts()[NODE].ledger.unrecorded(1)
     ledger.mark_offloaded(1)
     with pytest.raises(RuntimeError, match="never recorded"):
         ledger.take_due(ledger.next_step, {1})
@@ -537,7 +537,7 @@ def test_a_step_that_fails_before_its_record_is_voided_and_blocks_nothing():
     eng.prepare_inputs(batch)
     eng.exec_and_postprocess(batch)  # committed, never cut or recorded
     assert eng._drafts[NODE].ledger.unrecorded(1)
-    eng.node_draft(NODE).void_step(batch)
+    eng.node_drafts()[NODE].void_step(batch)
     eng.remove_request(1)
     driver.step([2])
     driver.add(3, PROMPTS[3], 30)

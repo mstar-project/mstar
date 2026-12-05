@@ -13,12 +13,14 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mstar.engine.resources.draft.config import DraftMode
 from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode
 from mstar.engine.resources.draft.node import DrafterShare, NodeDraft
+from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
 from mstar.utils import knobs
 
@@ -28,6 +30,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
     from mstar.engine.resources.resident import ResidentPlanner
     from mstar.engine.resources.sampler.resource import SamplerResource
+    from mstar.model.rebuild import RebuildPolicy
 
 logger = logging.getLogger(__name__)
 
@@ -253,6 +256,23 @@ def combined_problem(decl: VerifyNode, combined_walk_of: Mapping[tuple[str, str]
         f"{combined!r}, whose steps would commit verify blocks with no take-back; mixed prompt-plus-verify steps "
         "are not supported, so declare none on a verifying node"
     )
+
+
+def model_verify_nodes(model) -> list[VerifyNode]:
+    """The model's verifying nodes; none for a model, or a test's stand-in, that declares none."""
+    verify_nodes = getattr(model, "verify_nodes", None)
+    return list(verify_nodes()) if verify_nodes is not None else []
+
+
+def rebuild_policies_of(model) -> dict[str, RebuildPolicy]:
+    """The model's rebuild policies less its verifying nodes', which the engine's
+    check and the worker's rebuilds read. A rebuild replays the prompt and the
+    kept samples, which nothing checks against a request's verify state (its
+    pending take-backs, the drafter's carry), so a verifying node never drops a
+    request. From the model's declarations alone, so every rank and worker
+    agrees."""
+    verifying = {decl.node for decl in model_verify_nodes(model)}
+    return {node: policy for node, policy in model.rebuild_policies().items() if node not in verifying}
 
 
 def model_combined_walks(model) -> Mapping[tuple[str, str], str]:
@@ -491,6 +511,23 @@ def warn_hostless(node: str, resources: Mapping[str, Resource]) -> None:
                 "resources.%s.cpu_offload_pages to let it preempt by moving requests to the host",
                 node, key, key,
             )
+
+
+def drafter_identity(decl: VerifyNode, checkpoint_identity: Callable[[str], bytes]) -> bytes:
+    """A verifying node's drafter as a prefix-cache root names it. A prompt page holds the drafter's KV layers beside
+    the target's, so a page cached under one drafter must not be reused under another. Its method and the draft
+    block's ``model`` (the same YAML on every rank), and what ``checkpoint_identity`` (the engine's, which names the
+    target) reads of its local ``checkpoint_dir``: the safetensors index and ``config.json``, or without an index
+    the shard names and sizes. A ``checkpoint_dir`` that is not a directory reads as nothing; it is logged, not
+    raised, since a raise on one rank would leave the others waiting."""
+    path = decl.checkpoint_dir
+    if path is not None and not Path(path).is_dir():
+        logger.warning(
+            "speculative decoding on %s: the drafter's checkpoint_dir %r is not a directory, so the prefix cache "
+            "names the drafter by its method and model name alone", decl.node, path,
+        )
+    files = checkpoint_identity(path) if path is not None else b""
+    return fingerprint(decl.config.method, decl.config.model or "", files)
 
 
 def check_captures(
