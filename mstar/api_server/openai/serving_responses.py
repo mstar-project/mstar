@@ -45,6 +45,7 @@ def to_chat_request(body, efforts: tuple[str, ...]) -> ChatCompletionRequest:
     unknown = sorted(set(body) - _FIELDS)
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
+    _check_counts(body)
     for key, off in _OFF.items():
         if body.get(key) not in off:
             raise ValueError(f"{key}={body[key]!r} is not served: responses are stateless and not stored")
@@ -78,6 +79,20 @@ def to_chat_request(body, efforts: tuple[str, ...]) -> ChatCompletionRequest:
         chat["tool_choice"] = _tool_choice(body["tool_choice"])
     chat.update(_reasoning(body.get("reasoning"), efforts))
     return ChatCompletionRequest(**chat)
+
+
+def _check_counts(body: dict) -> None:
+    """Refuses a request past ``reply``'s caps before it is translated."""
+    items = body.get("input") if isinstance(body.get("input"), list) else []
+    if len(items) > reply.MAX_ITEMS:
+        raise ValueError(f"input takes at most {reply.MAX_ITEMS} items; got {len(items)}")
+    tools = body.get("tools")
+    if isinstance(tools, list) and len(tools) > reply.MAX_TOOLS:
+        raise ValueError(f"tools takes at most {reply.MAX_TOOLS} tools; got {len(tools)}")
+    parts = sum(len(item[key]) for item in items if isinstance(item, dict)
+                for key in ("content", "summary", "output") if isinstance(item.get(key), list))
+    if parts > reply.MAX_BLOCKS:
+        raise ValueError(f"a request takes at most {reply.MAX_BLOCKS} content parts in all; got {parts}")
 
 
 def _parts_text(content, where: str) -> str:

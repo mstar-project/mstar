@@ -70,6 +70,7 @@ pub fn to_chat_request(
             FIELDS
         },
     )?;
+    check_counts(body)?;
     let get = |key: &str| body.get(key).filter(|v| !v.is_null());
     let mut messages = system(body.get("system"))?;
     messages.extend(turns(body.get("messages"))?);
@@ -149,6 +150,55 @@ pub fn to_chat_request(
         chat,
         stop_sequences,
     })
+}
+
+/// Refuses a request past the caps (`translate::MAX_*`) before it is translated.
+fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
+    let empty = Vec::new();
+    let messages = body.get("messages").and_then(Value::as_array).unwrap_or(&empty);
+    if messages.len() > translate::MAX_ITEMS {
+        return Err(format!(
+            "messages takes at most {} messages; got {}",
+            translate::MAX_ITEMS,
+            messages.len()
+        ));
+    }
+    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > translate::MAX_TOOLS) {
+        return Err(format!(
+            "tools takes at most {} tools; got {n}",
+            translate::MAX_TOOLS
+        ));
+    }
+    let (mut blocks, mut refs) = (0, 0);
+    let contents = std::iter::once(body.get("system")).chain(messages.iter().map(|m| m.get("content")));
+    for content in contents.filter_map(|c| c.and_then(Value::as_array)) {
+        blocks += content.len();
+        for block in content {
+            if block.get("type") != Some(&Value::from("tool_result")) {
+                continue;
+            }
+            if let Some(inner) = block.get("content").and_then(Value::as_array) {
+                blocks += inner.len();
+                refs += inner
+                    .iter()
+                    .filter(|b| b.get("type") == Some(&Value::from("tool_reference")))
+                    .count();
+            }
+        }
+    }
+    if blocks > translate::MAX_BLOCKS {
+        return Err(format!(
+            "a request takes at most {} content blocks in all; got {blocks}",
+            translate::MAX_BLOCKS
+        ));
+    }
+    if refs > translate::MAX_TOOLS {
+        return Err(format!(
+            "tool results take at most {} tool references in all; got {refs}",
+            translate::MAX_TOOLS
+        ));
+    }
+    Ok(())
 }
 
 /// `kind`'s name for a block, as a refusal quotes it: its `type`, or Python's

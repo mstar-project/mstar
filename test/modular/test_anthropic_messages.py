@@ -289,6 +289,12 @@ def test_tool_choice_maps_onto_chat(choice, want):
     (_body(output_config={"format": {"type": "json_schema", "schema": {}}}), "constrained decoding"),
     (_body(output_config={"effort": "extreme"}), "output_config.effort"),
     (_body(prefix_cache="no"), "prefix_cache"),
+    (_body(messages=[{"role": "user", "content": "hi"}] * 10_001), "at most 10000 messages"),
+    (_body(tools=[WEATHER] * 1_001), "at most 1000 tools"),
+    (_body(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * 100_001}]),
+     "at most 100000 content blocks"),
+    (_body(messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
+        {"type": "tool_reference", "tool_name": "WebFetch"}] * 1_001}]}]), "at most 1000 tool references"),
     (_body(messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
         {"type": "tool_reference"}]}]}]), "tool_name"),
     # a forced call opens the reply, so Anthropic refuses it with thinking on too

@@ -131,6 +131,10 @@ def test_effort_none_turns_thinking_off_where_the_model_can(client_and_stub):
     ({"truncation": "auto"}, "truncation"),
     ({"seed": 3}, "seed"),
     ({"tool_choice": {"type": "file_search"}}, "tool_choice"),
+    ({"input": [{"role": "user", "content": "hi"}] * 10_001}, "at most 10000 items"),
+    ({"tools": [SHELL] * 1_001}, "at most 1000 tools"),
+    ({"input": [{"role": "user", "content": [{"type": "input_text", "text": "x"}] * 100_001}]},
+     "at most 100000 content parts"),
 ])
 def test_what_needs_state_or_a_server_tool_is_a_400(client_and_stub, field, message):
     client, stub = client_and_stub

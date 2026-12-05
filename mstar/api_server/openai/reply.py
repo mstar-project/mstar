@@ -14,8 +14,9 @@
 
 A failed reply has no ``Finish``.
 
-``template_level`` is the request side the two agent routes share: the
-template's reasoning level for the effort a client names.
+``template_level`` and the caps are the request side the two agent routes
+share: the template's reasoning level for the effort a client names, and what
+one request may list.
 """
 
 from __future__ import annotations
@@ -167,6 +168,14 @@ def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> str |
         if stop is not None:
             return stop
     return None
+
+
+# What one Messages or Responses request may list, checked before it is
+# translated, the same on both frontends (translate.rs): messages or input
+# items, content blocks or parts in all, and tools (tool references in all too,
+# each of which the template expands into a tool's definition). The body's size
+# alone left translation and the template's render unbounded in the count.
+MAX_ITEMS, MAX_BLOCKS, MAX_TOOLS = 10_000, 100_000, 1_000
 
 
 def template_level(rank: int, efforts: tuple[str, ...], asked: str) -> str:
