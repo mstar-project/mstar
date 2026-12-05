@@ -31,6 +31,7 @@ if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.sequence_shard import SeqShardSpec
     from mstar.engine.resources.spec import Storage
+    from mstar.engine.resources.step import Lag
 
 logger = logging.getLogger(__name__)
 
@@ -1276,6 +1277,11 @@ class KVStep(ResourceStep):
     fork_rids: frozenset | None = None
     # (request handle, label) pairs that run against SINK_PAGE and hold no pages
     sink: frozenset[tuple[int, str]] = frozenset()
+    # layer set -> its lag (`Lag`): its layers write each token ``rows`` positions before the step's
+    # other layers do (a draft model's verify block, one row behind the target's), one pass of rows at
+    # a time (`KVManager.select_pass`). Set by the engine from the drafter's declaration (`drafter_step`),
+    # never by a submodule.
+    lag: "Mapping[str, Lag]" = field(default_factory=dict)
     # Set by the manager when the step commits, while copies to the host are on: its count of commits so far.
     # The submodule doesn't declare it, as it doesn't declare `SubmoduleStep`'s context.
     commits: int = field(default=0, init=False, compare=False, repr=False)

@@ -19,6 +19,7 @@ from mstar.engine.resources.step import ResourceStep
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
     from mstar.engine.resources.sequence_shard import SeqShardSpec
+    from mstar.engine.resources.step import Lag
 
 logger = logging.getLogger(__name__)
 
@@ -99,6 +100,10 @@ class AttentionConfig:
     # (Hopper only), or FlashInfer's, planned on the host (synchronous mode). "auto" takes
     # FA3 where it runs.
     verify_backend: VerifyBackend = VerifyBackend.AUTO
+    # An attention over layer set ``layer_set`` of the pool alone: a lagged drafter's (a draft model's
+    # over its own layers of the target's pool), whose verify steps plan each pass's extent
+    # (`AttentionStep.lag`). None attends over the pool as its layers write it.
+    layer_set: str | None = None
 
     def __post_init__(self) -> None:
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
@@ -411,6 +416,10 @@ class AttentionStep(ResourceStep):
     # Rows at the end of each row's block that no query attends to, the block
     # otherwise seen whole (non-causal): DSpark's drafter over a verify block.
     hide_last: int = 0
+    # a lagged binding's (`Lag`: a draft model one token behind its target, `DrafterNeeds.lag`): it plans
+    # each pass's rows over its own extent, and runs the selected one (`select_pass`). Set by the engine
+    # (`drafter_step`), never by a submodule.
+    lag: "Lag | None" = None
 
     def __post_init__(self):
         if self.hide_last and self.causal:

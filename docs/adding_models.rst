@@ -2204,9 +2204,10 @@ What the model writes, and nothing more:
   which the engine stores; a prompt step stores the first, which a scaffold drafter's
   ``prefill`` returns and the scaffold stores, and any other node with
   ``self.store_draft_carry(engine_inputs, carry)``; it is kept for the rows whose token the step
-  keeps (a prompt's last prefill). A captured verify step reads the carry off the sampler's
-  loop-back masters, which only the in-graph scatter keeps fixed, so a carrying drafter is
-  refused where it is off (``MSTAR_SAMPLER_INGRAPH_SCATTER=0``, or above one rank).
+  keeps (a prompt's last prefill). A captured verify step reads the carry (and a lagged drafter's
+  keep flag) from rows the sampler stages off its loop-back masters before the forward
+  (``SamplerResource.bind_graph_reads``, which the engine binds for the verify walk), so the
+  masters may grow, as they do above one rank: a carrying drafter runs under TP.
 - A drafter whose ``observe`` reads the target's hidden states declares
   ``DrafterNeeds(target_hidden=True)``; ``target`` returns a ``TargetOutput(logits, hidden)``,
   its hidden states set only then.
@@ -2294,6 +2295,23 @@ resolves ``auto`` to FlashInfer at any page size (``aiter_paged_refusal``), and 
 ``aiter`` is refused at startup. There is no FA3 there, so under ``mode: auto`` such a node runs in
 synchronous mode, and ``mode: asynchronous`` or ``verify_backend: fa3`` is refused at startup.
 Speculative decoding has never run on AMD hardware.
+
+A drafter whose layers run a token behind the target (a separate draft model) declares it once,
+as ``DrafterNeeds.lag = Lag(rows, passes)``: its verify block is the target's shifted back
+``rows``, run in ``passes`` (``(2, 1, ..., 1)``: ``[prev, bonus]``, then a draft a pass). The
+model never puts a lag on a step: the engine copies the declaration into the verify walk's KV
+writes of the drafter's layer set, the positions over the pool and the drafter's attention binding,
+the one attention over the pool declared with ``AttentionConfig(layer_set=name)`` (FlashInfer only)
+(``drafter_step``), and checks at capture and on every verify step that they agree (``check_lag``).
+Each pass gets its own write addressing, positions and attention extent; the drafter picks the
+one it runs with ``DraftInputs.select_pass(p)``, a selector the engine builds once per node over
+those three resources, and a layer of the set writing outside a pass raises. The engine also keeps
+a per-request ``DRAFT_KEEP_FIRST`` flag (``accepted == k`` last step), which it adds to the verify
+step's loop-back writes, and sends the drafter's row 0, the token before the block, to the sink
+page in the graph unless it is set. FA3 plans every pass's extent on the device; FlashInfer plans them on
+the host, so a lagged drafter on FlashInfer runs synchronously. A lagged drafter
+can't rotate through LongRoPE positions, whose table ids keep no lagged copy;
+startup refuses it.
 
 **Recurrent state (GDN).** A verify step runs a row's ``k + 1`` tokens through FlashInfer's
 recurrent multi-token kernel (``gated_delta_rule_mtp``) for their outputs, and through the

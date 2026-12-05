@@ -2,7 +2,7 @@ import logging
 import os
 import threading
 from collections import Counter
-from collections.abc import Callable, Collection, Sequence
+from collections.abc import Callable, Collection, Mapping, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
@@ -62,6 +62,7 @@ from mstar.engine.resources.step import (
     AdmitOutcome,
     AdmitRuntimeError,
     AllocationFailed,
+    Lag,
     RequestOffloading,
     Segment,
     SettingValue,
@@ -557,6 +558,18 @@ class KVPlanState:
     # view of (``KVManager._stage_static``)
     staging: torch.Tensor | None = None
     slot_buffer: "_SlotBuffer | None" = None
+    # a lagged state's tokens a row (`KVStep.lag`): row i's first token, the one a row-0 select can sink
+    # (`KVManager.sink_lagged_rows`), is token ``i * row_span``
+    row_span: int | None = None
+
+
+class LaggedKey(NamedTuple):
+    """A lagged layer set's write addressing for one pass of a verify step (`KVStep.lag`), kept apart from the
+    per-group states so a pool that never lags never looks at it."""
+
+    label: str
+    layer_set: str
+    p: int
 
 
 class _SlotBuffer:
@@ -697,6 +710,20 @@ class KVManager(AttentionResource):
         for g, group in enumerate(self._groups):
             for layer in group.layers:
                 self._layer_group[layer] = g
+        # layer -> its layer set, which a step can lag (`KVStep.lag`): its writes then take the
+        # addressing kept under a `LaggedKey` rather than at (label, group)
+        self._layer_set_of: list[str | None] = [None] * cfg.num_layers
+        for set_name, slot in cfg.layer_sets.items():
+            for layer in range(slot.first, slot.first + slot.num_layers):
+                self._layer_set_of[layer] = set_name
+        # (bucket, slot) -> the lagged addressing a captured step keeps: ((label, set, Lag), ...), which the
+        # resident gather refills each replay
+        self._lagged_captures: dict[tuple, tuple[tuple[str, str, Lag], ...]] = {}
+        # the pass of a lagged step its lagged sets' layers write (`select_pass`)
+        self._draft_pass: int | None = None
+        # set once a step first lags a layer set: until then no write can take a lagged addressing, so a
+        # pool that never lags (every pool off a draft model's node) skips the lookup on every write
+        self._lags = False
         # (node, walk) -> (label, stop buffer name) per request, for the
         # decode-step chain extension; dropped with the request
         self._chain_lookup: dict[str, dict[tuple[str, str], tuple]] = {}
@@ -833,6 +860,10 @@ class KVManager(AttentionResource):
         self.reset_default_cursors()
 
         self._preplan_states: dict[tuple[str, int], KVPlanState] = {}
+        # a lagged layer set's write addressing per pass (`_setup_lagged_states`), this step's and the pre-plan's,
+        # swapped and cleared with the two above
+        self._current_lagged: dict[LaggedKey, KVPlanState] = {}
+        self._preplan_lagged: dict[LaggedKey, KVPlanState] = {}
         self._preplanned = False
         self._preplan_key = None
         self._cached_plan_output: dict[str, KVPlanOutput] | None = None
@@ -894,7 +925,7 @@ class KVManager(AttentionResource):
             if len(sink_pages) < need:
                 sink_pages.extend([SINK_PAGE] * (need - len(sink_pages)))
 
-    def _static_plan_state(self, slot: int, label: tuple[str, int], capture_len: int) -> KVPlanState:
+    def _static_plan_state(self, slot: int, label: "tuple[str, int] | LaggedKey", capture_len: int) -> KVPlanState:
         """The captured write addressing of a slot's ``capture_len``-token
         buckets. A slot and label keep one buffer: each length's state is its
         first ``2 * capture_len`` slots, the pages then the offsets, so a step
@@ -2592,13 +2623,16 @@ class KVManager(AttentionResource):
         return self._stage_static(static_state, both[:total], both[total:], total)
 
     def _packed_addressing(
-        self, indptrs: PagedIndptrs, total: int, page_size: int, *, placement: "ContextParallel | None",
+        self, indptrs: PagedIndptrs, total: int, page_size: int, lag: int = 0, *,
+        placement: "ContextParallel | None",
     ) -> np.ndarray:
         """Each new token's page, then each one's offset in it (``2 * total``
         int64), from the plan's host indptrs: tokens are appended after each
-        row's stored length. One Rust call when the extension has it."""
+        row's stored length, or ``lag`` positions before that (`KVStep.lag`;
+        a padding row's then floor at its sink page's first slot). One Rust
+        call when the extension has it and nothing lags."""
         qo = indptrs.qo_indptr.numpy()
-        if _rust_packed_addressing is not None:
+        if _rust_packed_addressing is not None and not lag:
             both = np.empty(2 * total, np.int64)
             _rust_packed_addressing(
                 qo, indptrs.paged_kv_indptr.numpy(), indptrs.paged_kv_indices.numpy(),
@@ -2620,6 +2654,8 @@ class KVManager(AttentionResource):
                 f"(spans {spans.tolist()}, kv indptr {kvp.tolist()}, last page lens {last.tolist()})"
             )
         pos = (kv_after - spans - qo[:-1])[seg] + np.arange(total)
+        if lag:
+            pos = np.maximum(pos - lag, 0)
         both = np.empty(2 * total, np.int64)
         page, both[total:] = np.divmod(pos, page_size)
         both[:total] = indptrs.paged_kv_indices.numpy()[kvp[:-1][seg] + page]
@@ -2724,6 +2760,85 @@ class KVManager(AttentionResource):
             else:
                 self._current_plan_states[label] = plan_state
 
+
+    def _setup_lagged_states(
+        self, plan_output: dict[str, KVPlanOutput], ctx: StepContext, lease, lag: "Mapping[str, Lag]",
+    ) -> None:
+        """The write addressing of each lagged layer set (`KVStep.lag`), one state a pass (`LaggedKey`):
+        each of the pass's tokens ``lag.rows`` positions before where the step's other layers write it. A
+        verify step's rows are one span each."""
+        if len(self._groups) > 1:
+            raise ValueError(f"KV {self.name}: a pool with full and sliding layers can't lag a layer set")
+        if self.placement is not None:
+            raise ValueError(f"KV {self.name}: a context-parallel pool can't lag a layer set")
+        unknown = set(lag) - set(self.config.layer_sets)
+        if unknown:
+            raise KeyError(f"KV {self.name}: a step lags layer sets {sorted(unknown)} the pool doesn't hold")
+        self._lags = True
+        page_size = self._groups[0].page_size
+        states = self._preplan_lagged if ctx.is_preplan else self._current_lagged
+        lagged = []
+        for plan_label, indptrs in plan_output.items():
+            if indptrs.is_decode:
+                raise ValueError(f"KV {self.name}: a one-token step can't lag a layer set (label {plan_label!r})")
+            cpu = indptrs.cpu_indptrs
+            spans = np.diff(cpu.qo_indptr.numpy())
+            if len(spans) == 0 or (spans != spans[0]).any():
+                raise ValueError(f"KV {self.name}: a lagged step's rows are one span each, got {spans.tolist()}")
+            span, rows, total = int(spans[0]), len(spans), int(spans.sum())
+            for name, layout in lag.items():
+                if sum(layout.passes) != span:
+                    raise ValueError(f"KV {self.name}: set {name!r}'s passes {layout.passes} cover {span} rows")
+                both = self._packed_addressing(cpu, total, page_size, lag=layout.rows, placement=None)
+                for p, (start, n) in enumerate(zip(layout.starts, layout.passes, strict=True)):
+                    # pass p's tokens of each row, row-major
+                    at = (np.arange(rows)[:, None] * span + start + np.arange(n)).reshape(-1)
+                    pages, offsets = both[:total][at], both[total:][at]
+                    key = LaggedKey(plan_label, name, p)
+                    if lease is not None:
+                        state = self._stage_static(
+                            self._static_plan_state(lease.slot, key, lease.bucket.bs * n), pages, offsets, len(at),
+                        )
+                    else:
+                        dev = torch.empty(2 * len(at), dtype=torch.long, device=self._device)
+                        self._plan_stager.copy_(dev, np.concatenate([pages, offsets]))
+                        state = KVPlanState(token_to_page=dev[:len(at)], token_to_cache=dev[len(at):],
+                                            total_tokens=len(at))
+                    state.row_span = n
+                    states[key] = state
+                if lease is not None:
+                    lagged.append((plan_label, name, layout))
+        if lease is not None:
+            self._lagged_captures[(lease.bucket, lease.slot)] = tuple(lagged)
+
+    def select_pass(self, p: int | None) -> None:
+        """The pass of a lagged step (`KVStep.lag`) the lagged sets' layers write next; None outside one."""
+        self._draft_pass = p
+
+    def _write_state(self, label: str, layer_idx: int) -> KVPlanState:
+        """Layer ``layer_idx``'s write addressing this step: its set's lagged one, for the selected pass,
+        if the step lags it."""
+        name = self._layer_set_of[layer_idx] if self._lags else None
+        if name is not None and LaggedKey(label, name, 0) in self._current_lagged:
+            if self._draft_pass is None:
+                raise RuntimeError(f"KV {self.name}: layer {layer_idx} of lagged set {name!r} writes outside a pass "
+                                   "(select_pass)")
+            return self._current_lagged[LaggedKey(label, name, self._draft_pass)]
+        return self._current_plan_states[label, self._layer_group[layer_idx]]
+
+    def sink_lagged_rows(self, keep: torch.Tensor) -> None:
+        """Send each row's first lagged write (its first pass's first token) to the sink page unless ``keep``
+        (``[rows]`` bool, on the device) says to write it: a draft model's row 0 rewrites the token before
+        the step's first, which it wrote last step unless the target accepted every draft. In the graph,
+        no host read."""
+        rows = keep.shape[0]
+        for key, state in self._current_lagged.items():
+            if key.p:
+                continue
+            first = torch.arange(rows, device=keep.device) * state.row_span
+            pages, offsets = state.token_to_page, state.token_to_cache
+            pages.index_copy_(0, first, torch.where(keep, pages.index_select(0, first), SINK_PAGE))
+            offsets.index_copy_(0, first, torch.where(keep, offsets.index_select(0, first), 0))
 
     def _plan_output(
         self, views: list[SequenceView], page_size: int, ring: PinnedIndexRing | None,
@@ -2982,6 +3097,8 @@ class KVManager(AttentionResource):
         )
         laps = PhaseLaps(f"{ctx.plan_phase}.{self.name}.")
         self.reset_default_cursors()
+        # a pass selected for an earlier step's writes is never this step's
+        self._draft_pass = None
         if ctx.resident is not None:
             bucket = ctx.slot_lease.bucket
             if bucket in ctx.resident.host_plan_free:
@@ -3004,6 +3121,7 @@ class KVManager(AttentionResource):
         if self._preplanned:
             if self._preplan_key == self._plan_key(step, ctx):
                 self._current_plan_states = self._preplan_states
+                self._current_lagged = self._preplan_lagged
                 res = self._cached_plan_output
 
                 # Promotion: apply the fork copies staging left undone; see
@@ -3068,8 +3186,14 @@ class KVManager(AttentionResource):
         )
         laps.lap("full")
         if ctx.resident is None:
+            if self._lags:
+                # a lagged state is this step's or none: the dict outlives a step, and a stale one
+                # would take a later step's writes of its set (`_write_state`)
+                (self._preplan_lagged if ctx.is_preplan else self._current_lagged).clear()
             for g, outputs in enumerate(res.groups):
                 self._setup_plan_states(outputs, ctx, ctx.slot_lease, g, eager_write=step.eager_write)
+            if step.lag:
+                self._setup_lagged_states(res.groups[0], ctx, None if step.eager_write else ctx.slot_lease, step.lag)
         else:
             # the replay fills the slot's addressing (a stream the step only
             # reads has none), so no reuse may skip re-staging it
@@ -3150,6 +3274,7 @@ class KVManager(AttentionResource):
         self._preplanned = False
         self._preplan_key = None
         self._preplan_states = {}
+        self._preplan_lagged = {}
         self._cached_plan_output = None
 
     @property
@@ -5831,6 +5956,10 @@ class KVManager(AttentionResource):
             return
         state = self._static_plan_state(step.slot, (stream.label, 0), step.bucket.num_tokens)
         tables.gather(step, state.token_to_page, state.token_to_cache)
+        for label, name, layout in self._lagged_captures.get((step.bucket, step.slot), ()):
+            for p, (start, n) in enumerate(zip(layout.starts, layout.passes, strict=True)):
+                state = self._static_plan_state(step.slot, LaggedKey(label, name, p), step.bucket.bs * n)
+                tables.gather_lagged(step, state.token_to_page, state.token_to_cache, n, start - layout.rows)
 
     def resident_commit(self, step: "CapturedResidentStep") -> None:
         self._resident.commit(step)
@@ -5973,7 +6102,7 @@ class KVManager(AttentionResource):
             self._sequence_shard.check_bypass(label, "KV write_target", by_head=self.placement is None)
         if self.kv_cache.layout != KVLayout.NHD:
             raise NotImplementedError(f"write_target is not implemented for layout {self.kv_cache.layout}")
-        state = self._current_plan_states[label, self._layer_group[layer_idx]]
+        state = self._write_state(label, layer_idx)
         if state.ready is not None:
             torch.cuda.current_stream().wait_event(state.ready)
         return (
@@ -6020,7 +6149,7 @@ class KVManager(AttentionResource):
             label = self._default_label
         if self._sequence_shard is not None:
             self._sequence_shard.check_bypass(label, "KV write_kv", by_head=self.placement is None)
-        plan_state = self._current_plan_states[label, self._layer_group[layer_idx]]
+        plan_state = self._write_state(label, layer_idx)
         if plan_state.ready is not None:
             torch.cuda.current_stream(k.device).wait_event(plan_state.ready)
         if tokens is not None:
