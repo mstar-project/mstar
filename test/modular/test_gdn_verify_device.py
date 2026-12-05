@@ -123,7 +123,7 @@ def _decode(eng, prompts=None):
     for rid, prompt in prompts.items():
         driver.add(rid, prompt, MAX)
     seen = []
-    draft = eng.node_draft(next(iter(eng._drafts)))
+    draft = eng.node_drafts()[next(iter(eng.node_drafts()))]
     real = draft.cut_step
 
     def cut(batch, outputs, host):

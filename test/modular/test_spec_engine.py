@@ -915,7 +915,7 @@ def _decode_with_accepted(eng, k):
     for rid, prompt in PROMPTS.items():
         driver.add(rid, prompt, 24)
     accepted = []
-    draft = eng.node_draft(NODE)
+    draft = eng.node_drafts()[NODE]
     real = draft.cut_step
 
     def cut(batch, outputs, host):
@@ -1283,7 +1283,7 @@ def test_a_carry_survives_many_requests_a_recycled_handle_and_an_offload(monkeyp
     k = 3
     eng = engine(k, carry_oracle)
     accepted: dict[int, list[int]] = {}
-    draft = eng.node_draft(NODE)
+    draft = eng.node_drafts()[NODE]
     real = draft.cut_step
 
     def cut(batch, outputs, host):
