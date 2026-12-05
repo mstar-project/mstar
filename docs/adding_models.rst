@@ -648,6 +648,10 @@ the pool's world size (above one rank, only with ``prefix_cache_tp``); in those 
 pool allocates no snapshot slots. Neither does a pool whose cache the engine keeps shut for
 another reason, such as a model that names no checkpoint and sets no salt. Every cache on
 the node of a pool without snapshots stays shut, and the engine logs which pool kept it shut.
+A Value the step ending each prompt writes whole before any step reads it, as MTP's draft
+seed is, declares ``prefill_rewrites=True``: a hit skips only steps before that one, so its
+pool restores nothing (``restores_prefix`` is False) and keeps no cache shut. A Value with an
+update, or a sized one, can't declare it.
 Above one rank rank 0 leases a request's snapshot as it sends the step, as it does the KV
 pages, and the other ranks restore the same slot. A prompt cut into chunks is leased as rank 0
 measures it, so every chunk starts past the hit, and only its first chunk carries the lease.

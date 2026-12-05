@@ -51,6 +51,7 @@ SNAPSHOT = {
         ["kept_windows", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
         ["largest", "KEYWORD_ONLY", '{}'],
+        ["prefill_rewrites", "KEYWORD_ONLY", 'False'],
     ],
     "ArrayStep": [
         ["segments", "KEYWORD_ONLY", 'None'],
@@ -295,6 +296,7 @@ SNAPSHOT = {
         ["updates", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
         ["largest", "KEYWORD_ONLY", '{}'],
+        ["prefill_rewrites", "KEYWORD_ONLY", 'False'],
     ],
     "Window": [
         ["size", "POSITIONAL_OR_KEYWORD", None],

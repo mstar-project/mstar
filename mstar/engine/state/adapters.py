@@ -4054,6 +4054,7 @@ class ValueStorage(Storage):
                 blocks=blocks,
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
+                prefill_rewrites=array.prefill_rewrites,
             ),
         )
         return [pool, *ops], bound

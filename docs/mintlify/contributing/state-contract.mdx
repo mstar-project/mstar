@@ -164,7 +164,7 @@ Declare supported weight targets in `lora_roots()`. The deployment chooses confi
 
 ### Reuse a prefix {#prefix-cache}
 
-A model opts in by supplying stable prefix keys and a checkpoint identity. Include any input that changes KV, such as image content, adapter identity, and a position-scaling variant. Reuse only up to the boundary that every relevant resource can restore. For a prefix cache spanning a multi-rank group, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
+A model opts in by supplying stable prefix keys and a checkpoint identity. Include any input that changes KV, such as image content, adapter identity, and a position-scaling variant. Reuse only up to the boundary that every relevant resource can restore. A `Value` the step ending each prompt writes whole before any step reads it, such as MTP's draft seed, declares `prefill_rewrites=True`: a hit restores nothing of it, so it keeps no prefix cache on its nodes shut. A Value with an update, or a sized one, can't declare it. For a prefix cache spanning a multi-rank group, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
 
 ### Admission and routing {#admission-hooks}
 
