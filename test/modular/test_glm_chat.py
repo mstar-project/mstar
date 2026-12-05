@@ -622,6 +622,31 @@ def test_a_stop_in_the_space_before_a_call_ends_the_reply_before_it(pieces):
     assert reply.runs(events)[0].text == "Done."
 
 
+def test_a_stop_finishes_with_an_empty_chunk_however_the_chunks_were_batched():
+    """As mstar-server sends it, which reads a chunk at a time: the text before
+    the stop in its own chunk, then an empty finish chunk, then [DONE]."""
+    import asyncio
+
+    from mstar.api_server.openai import reply
+    from mstar.api_server.request_types import ResultChunk
+
+    chunks = [ResultChunk(request_id="r", modality="text", data=t, metadata={}, num_tokens=1, prompt_tokens=3)
+              for t in (b"OK", b"END")]
+
+    async def batches():
+        yield chunks  # both drained at once
+
+    async def run():
+        events = reply._events(batches(), lambda: None, _parser(thinking=False), ["END"], reply.Usage())
+        return "".join([s async for s in serving_chat._stream_events(events, "glm52", "r")])
+
+    sse = asyncio.run(run())
+    data = [json.loads(b[len("data: "):]) for b in sse.split("\n\n") if b.startswith("data: {")]
+    assert [(d["choices"][0]["delta"], d["choices"][0]["finish_reason"]) for d in data] == [
+        ({"role": "assistant", "content": "OK"}, None), ({}, "stop")]
+    assert sse.endswith("data: [DONE]\n\n")
+
+
 def test_a_stop_at_the_end_of_a_reply_the_budget_cut_is_its_finish():
     events = _reply_events(["Done.", "\n\n"], _parser(thinking=False), ["\n\n"], finish="length")
     assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
