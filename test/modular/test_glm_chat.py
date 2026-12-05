@@ -753,6 +753,24 @@ def test_a_stop_finishes_with_an_empty_chunk_however_the_chunks_were_batched():
     assert sse.endswith("data: [DONE]\n\n")
 
 
+def test_a_chat_stream_sends_no_modality_but_text_audio_and_images():
+    """As on main: a chunk of another modality goes nowhere, rather than out as an image."""
+    import asyncio
+
+    from mstar.api_server.openai import reply
+
+    async def events():
+        yield [reply.Media("video_frame", b"\0\1")]
+        yield [{"content": "hi"}, Finish("stop", Usage())]
+
+    async def run():
+        return "".join([s async for s in serving_chat._stream_events(events(), "m", "r")])
+
+    data = [json.loads(b[len("data: "):]) for b in asyncio.run(run()).split("\n\n") if b.startswith("data: {")]
+    assert [(d["choices"][0]["delta"], d["choices"][0]["finish_reason"]) for d in data] == [
+        ({"role": "assistant", "content": "hi"}, "stop")]
+
+
 def test_a_stop_at_the_end_of_a_reply_the_budget_cut_is_its_finish():
     events = _reply_events(["Done.", "\n\n"], _parser(thinking=False), ["\n\n"], finish="length")
     assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
