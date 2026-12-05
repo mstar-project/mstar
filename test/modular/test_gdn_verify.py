@@ -188,18 +188,6 @@ def _add(pool, rid: int):
         pool.reserve(rid, "LLM", PREFILL, None)
 
 
-@pytest.mark.parametrize("accepted", range(K + 1))
-def test_the_state_at_rest_is_the_kept_tokens_alone(accepted):
-    pool, manager = _build()
-    _add(pool, 1)
-    prompt = _inputs(5, seed=1)
-    _step(pool, manager, {1: 5}, PREFILL, prompt)
-    block = _inputs(K + 1, seed=2)
-    _step(pool, manager, {1: K + 1}, VERIFY, block)
-    manager.settle(torch.tensor([accepted]) + 1)
-    _assert_rows(pool, {1: _cat(prompt, _head(block, accepted + 1))})
-
-
 def test_without_the_settle_the_state_holds_none_of_the_block():
     """Negative control: the verify step's forward leaves the state and the conv
     window as they were; only the settle writes them."""

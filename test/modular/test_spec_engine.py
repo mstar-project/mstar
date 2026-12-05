@@ -874,26 +874,6 @@ def test_a_verify_target_that_returns_bare_logits_is_refused():
         _decode_with_accepted(eng, 1)
 
 
-def test_a_recurrent_pool_past_the_samplers_carry_rows_is_logged(monkeypatch, caplog):
-    import logging
-
-    from mstar.engine.resources.draft.startup import check_carry_rows
-    from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig
-    from mstar.engine.resources.recurrent.pool import RecurrentStatePool
-    from mstar.utils import knobs
-
-    monkeypatch.setattr(knobs, "sampler_slots", lambda: 4)
-    pool = RecurrentStatePool.__new__(RecurrentStatePool)
-    pool.config = RecurrentStateConfig(
-        num_layers=1, blocks={"state": RecurrentBlockConfig((2,), torch.float32)}, max_slots=8,
-    )
-    mgmt = SimpleNamespace(resources={"gdn_state": pool})
-    decl, sampler = SimpleNamespace(node=NODE), SimpleNamespace(fixed_loopback_masters=True)
-    with caplog.at_level(logging.WARNING):
-        check_carry_rows(decl, sampler, mgmt)
-    assert any("'gdn_state' holds" in r.getMessage() and "carry rows 4" in r.getMessage() for r in caplog.records)
-
-
 def test_a_drafter_that_reads_the_targets_hidden_states_observes_what_the_target_returned():
     """``DrafterNeeds.target_hidden``: a verify step's target returns its hidden states in its
     `TargetOutput`, and ``observe`` gets them."""

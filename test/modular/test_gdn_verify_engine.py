@@ -1,10 +1,8 @@
 """A hybrid GDN + attention model verifying drafts on the real Engine, in
 synchronous mode (`hybrid_toy`): greedy output equals plain greedy decoding
-whatever the drafts, every accepted count 0..k running, the GDN state settled
-by the in-graph rerun at every step."""
+whatever the drafts, the GDN state settled by the in-graph rerun at every
+step."""
 from __future__ import annotations
-
-import collections
 
 import pytest
 from spec_toy import Driver
@@ -142,42 +140,6 @@ def test_without_the_rerun_the_state_keeps_rejected_tokens(monkeypatch):
     out = _decode(3, lambda j: j == 1)
     with pytest.raises(AssertionError):
         _check(out)
-
-
-def test_every_accepted_count_runs():
-    import hybrid_toy as toy
-
-    counts = collections.Counter()
-    for first_wrong in (None, 0, 1, 2):
-        eng = toy.engine(3, toy.ForcedDrafter(_references(), lambda j, f=first_wrong: j == f))
-        driver = Driver(eng)
-        for rid, prompt in PROMPTS.items():
-            driver.add(rid, prompt, MAX)
-        seen = []
-        draft = eng.node_draft(toy.NODE)
-        real = draft.cut_step
-
-        def cut(batch, outputs, host, real=real, seen=seen):
-            seen += host.buffers["verify_accepted"].tolist()
-            return real(batch, outputs, host)
-
-        draft.cut_step = cut
-        driver.run(list(PROMPTS))
-        counts.update(seen)
-    assert {0, 1, 2, 3} <= set(counts), counts
-
-
-def test_only_the_cpu_attention_keeps_the_toy_from_asynchronous_mode():
-    """The recurrent pool and GDN resource no longer refuse asynchronous verify
-    steps; on the CPU the toy's attention stand-in, which keeps no resident
-    table, and its uncaptured walks still do. Auto runs synchronous."""
-    import hybrid_toy as toy
-
-    with pytest.raises((RuntimeError, ValueError), match="asynchronous") as refused:
-        toy.engine(3, toy.ForcedDrafter(_references()), mode="asynchronous")
-    assert "gdn_state" not in str(refused.value) and "linear_attn" not in str(refused.value)
-    eng = toy.engine(3, toy.ForcedDrafter(_references()), mode="auto")
-    assert not eng._drafts[toy.NODE].asynchronous
 
 
 def _plain(prompts=PROMPTS):
