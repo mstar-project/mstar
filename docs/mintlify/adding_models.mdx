@@ -218,8 +218,7 @@ Use the same model name everywhere you register it:
 - `MODEL_REGISTRY` in [mstar/model/registry.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py) takes the module path and class name, so the class is imported only when it is served.
 - `HF_MODELS` in the same file takes the Hugging Face checkpoint, if the model downloads one.
 - `DEFAULT_CONFIGS` in [mstar/cli/main.py](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py) takes the deployment YAML, so `mstar serve <name>` finds it.
-- A table in `docs/models.rst` takes the name in its first column.
-- `docs/mintlify/models.mdx` takes a row in the matrix, and the model's page in the Models group takes a recipe section. Add a card in `docs/mintlify/snippets/model-cards-data.jsx` too.
+- `docs/mintlify/models.mdx` takes a row in the [matrix](/models#matrix) with the name in its first column, and the model's page in the Models group takes a recipe section. Add a card in `docs/mintlify/snippets/model-cards-data.jsx` too.
 
 `test/modular/test_model_registration.py` checks the first four, and `test/ci/test_model_recipes.py` checks the docs.
 
