@@ -2200,8 +2200,8 @@ What the model writes, and nothing more:
 only for a node given a drafter, so a model without a draft block runs as before.
 Qwen3 (``mstar/model/qwen3``), on the state contract, is the example. The model:
 
-- parses the block once in its ``__init__`` (``self.parse_draft(block)``, which is
-  ``DraftConfig.from_model_kwargs``) into ``draft``, and builds ``drafter_decl`` from it, with the
+- parses the block once in its ``__init__`` (``self.parse_draft(block)``: ``DraftConfig.parse``,
+  or None without a block) into ``draft``, and builds ``drafter_decl`` from it, with the
   drafter's local checkpoint directory as ``checkpoint_dir``; the base returns them from
   ``draft_config()`` and ``drafter()``;
 - declares its KV array and sampler as for a plain deployment, the attention's splits
@@ -2210,16 +2210,12 @@ Qwen3 (``mstar/model/qwen3``), on the state contract, is the example. The model:
 - returns its LLM node's class from ``llm_node_class()``, whose ``node_token_stop`` and
   ``node_device_loopback`` the base adds to the verify node (``draft_node_fields``).
 
-A model on the scaffold still on resources writes ``verify_node_fields()`` (``input_kinds``,
-the target's ``ModelGeometry``, and a hosted drafter's ``checkpoint_dir`` and steps), declares its
-attention resources with ``splits=self.mixed_splits()``, and passes its specs through
-``drafter_resources(specs, self.drafter_decl, nodes, self.draft)`` itself.
-
-The base then turns off what a verifying node doesn't run (combined walks and the mixed split,
-so a drafting node captures no mixed step: a verify walk in a combined walk would commit
-blocks no take-back follows; the engine turns rebuild off; ``drafter_resources`` makes the sampler a verifying one with
-no repetition penalty), and refuses at startup a checkpoint whose ``generation_config.json`` defaults a
-``repetition_penalty`` other than 1, since every request would inherit it. A model that
+The base then turns off combined walks and the mixed split, so a drafting node captures no
+mixed step. Neither is supported on a verifying node: a verify walk in a combined walk would
+commit blocks no take-back follows. The engine turns rebuild off, and ``drafter_resources``
+makes the sampler a verifying one with no repetition penalty. The base also refuses at startup a
+checkpoint whose ``generation_config.json`` defaults a ``repetition_penalty`` other than 1,
+since every request would inherit it. A model that
 declares a chunking budget for the mixed step drops it itself while drafting:
 ``chunking_policy_of`` refuses a policy for a combined walk the model no longer has.
 
@@ -2230,8 +2226,8 @@ declares the verify step and runs it through ``draft_verify_step``, and after ea
 samples it calls the drafter's ``prefill(PrefillInputs)``. On resources the step is
 ``verify_layer_steps()``, ``layer_steps()`` with each attention on its verify kernel; a
 ``DeclaredTokenDecoder`` declares its array and sampler (``SampleStep(apply_penalty=False)``),
-the engine marks the verify (``drafter_step``), and ``draft_verify_step`` counts the sampler's
-verify as the step's draw. The scaffold hands a drafter that reads taps its ``TapResource``
+the engine marks the verify (``drafter_step``), and ``ARNodeSubmodule.draft_verify_step`` counts
+the sampler's verify as the step's draw. The scaffold hands a drafter that reads taps its ``TapResource``
 (``decoder_kwargs``), called only with a drafter.
 
 **Drafter resources.** A drafter is declared from config alone (``DrafterDecl``): its
@@ -2301,9 +2297,13 @@ reports every config-level problem before a worker spawns; what only the built r
 is refused when the engine loads. After capture, an asynchronous node also fails startup if any
 captured verify bucket was planned on the host (an attention without ``AttentionStep(verify=True)``
 on the verify walk), since that plan could attend over the reserved lengths.
-A context-parallel KV pool, a sequence shard (``SeqShardSpec``, which keeps the base refusal)
-and repeated decode on the verify walk (``Engine.repeat_refusal``) are refused for now, and a verify
-walk inside a combined walk is refused (its steps would commit blocks no take-back follows).
+Some deployments are not supported with a verifying node, and are refused at startup: a
+context-parallel KV pool, which stores K/V by position across GPUs where verify attention and
+drafter layer sets don't address it; a sequence shard (``SeqShardSpec``), which states no verify
+capabilities and so keeps the base refusal; repeated decode on the verify walk
+(``Engine.repeat_refusal``), since the ledger takes back one block a row per commit and a
+repeated step commits several; and a verify walk inside a combined walk, whose steps would
+commit blocks no take-back follows.
 A verifying node never drops a request: ``rebuild_policies_of`` leaves it out of the model's
 rebuild policies, which the engine's checks and the worker's rebuilds both read, so a model needs
 no drafting case in ``rebuild_policies``. With no host pool (``cpu_offload_pages`` 0) every request on the
