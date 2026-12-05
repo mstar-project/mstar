@@ -894,7 +894,6 @@ def test_t3_stop_on_eos():
     prefill = SimpleNamespace(**{**vars(_fwd_info("b")), "graph_walk": "prefill"})
     assert sub.check_stop("b", prefill, eos) == {END_PARTITION}
     sub.cleanup_request("b")
-    assert not sub.request_states
 
 
 # ---------------------------------------------------------------------------

@@ -677,7 +677,7 @@ def test_the_store_is_empty_after_a_removal_and_a_recycled_handle_starts_clean()
     fields = both.node.stream.host_fields
     fields.remove_request(4)
     both.node.cleanup_request(4)
-    assert not fields._fields and not both.node.request_states
+    assert not fields._fields
     # the handle comes back for another request, over the entry the last one left in the Value's stub
     del both.histories[4], both.before.streams[4]
     ported, before = both.step({4: (tokens[30:], True)})

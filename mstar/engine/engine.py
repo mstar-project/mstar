@@ -90,7 +90,6 @@ from mstar.model.submodule_base import (
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
-    LazyRequestStates,
     ModelInputsFromEngine,
     NodeInputs,
     NodeSubmodule,
@@ -928,8 +927,7 @@ class Engine:
         for node_name, submodule in submodules.items():
             # Inference only. `exec` is under no_grad, but `prepare_inputs` and
             # `postprocess_batch` are not, so anything they derive from a
-            # parameter would build a graph and pin its intermediates — for the
-            # whole request, once stashed in a `PerRequestState`.
+            # parameter would build a graph and pin its intermediates.
             submodule.requires_grad_(False)
             resources = {
                 label: self._resources[label] for label in node_to_resources.get(node_name, [])
@@ -2482,9 +2480,6 @@ class Engine:
             resources=submodule_mgmt.resources,
             piecewise_runners=submodule_mgmt.piecewise_runners,
             piecewise_leases=ctx.piecewise_leases,
-            # padding rows get their own states, like their cache streams:
-            # the submodule indexes this by step id, not by real rid
-            per_request_states=LazyRequestStates(submodule, rids),
             captured=lease is not None,
             # `inputs` is padded after the real rows under a lease
             real_seq_len=sum(inp.input_seq_len for inp in inputs[:len(request_ids)]),

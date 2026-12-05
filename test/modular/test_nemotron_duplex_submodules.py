@@ -41,7 +41,7 @@ def _fwd_info(iters: int, max_tokens: int) -> SimpleNamespace:
     )
 
 
-_ENGINE = SimpleNamespace(request_ids=["r"], resources={}, per_request_states=None)
+_ENGINE = SimpleNamespace(request_ids=["r"], resources={})
 
 
 def _fuse(nano, walk, inputs):
@@ -61,7 +61,7 @@ def test_nano_never_stops_on_a_token():
 
 
 def _decode_engine(rids):
-    return SimpleNamespace(request_ids=rids, resources={}, per_request_states=None)
+    return SimpleNamespace(request_ids=rids, resources={})
 
 
 def test_nano_forward_hands_over_row_outputs_and_nothing_for_the_stop_check(monkeypatch):
@@ -294,7 +294,7 @@ def test_nano_frame_batch_fuses_rows_exactly_like_the_per_request_path():
         })
         for i in range(3)
     ]
-    eng = SimpleNamespace(request_ids=["a", "b", "c"], resources={}, per_request_states=None)
+    eng = SimpleNamespace(request_ids=["a", "b", "c"], resources={})
     pre = nano.preprocess("decode", eng, inputs)
     per_request = torch.cat([nano._fuse(inp, torch.device("cpu")) for inp in inputs])
     assert pre["seq_lens"] == [1, 1, 1]
