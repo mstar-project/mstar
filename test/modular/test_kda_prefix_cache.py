@@ -465,6 +465,36 @@ def _agree(ranks: tuple[_Node, _Node], rid: str) -> None:
     assert not leader.pool._snap_refs and not follower.pool._snap_refs
 
 
+def test_kda_keeps_each_chunks_end_on_a_kernel_chunk_and_a_resend_restores_the_last():
+    """A long prompt prefills in chunks, steps of their own (GLM-5.3 under dsa_long_context), where #1114 split a
+    step's KDA into token windows. The scheduler cuts each chunk whole pages long (the pool's chunk_alignment while it
+    keeps snapshots), so every chunk starts on one of KDA's 64-token chunks, and the targets the pool hands each chunk,
+    its own end and its last page boundary, land on chunk ends of the kernels' scan. Each kept state is the one a
+    prompt ending there leaves, and a resend restores past the later chunk and runs on as a cold run does."""
+    node, cut, cold = _Node(prefix_slots=4), _Node(), _Node(prefix_slots=0)
+    b = _tokens(5 * PAGE + 9, seed=12)
+    node.ingest("b", b)
+    engine = _chunking_engine(node, b)
+    engine._tp_leader_nodes = set()  # one rank: the probe looks the hit up itself
+    first, second = _chunks(engine, "b", len(b), budget=3 * PAGE + 20)
+    assert (first.start, first.end) == (0, 3 * PAGE), "the cut fell off a page"
+    for chunk in (first, second):
+        _run_chunk(node, engine, "b", b, chunk)()
+    # the first chunk's end, which its step ended on: the bits a prompt ending there leaves
+    cut.prefill("three", b[:3 * PAGE])
+    for kept, ref in zip(node.state(node.snapshot("b", 3 * PAGE)), cut.state(cut.slot("three")), strict=True):
+        assert torch.equal(kept, ref), "the first chunk's end isn't the state a prompt ending there leaves"
+    # the later chunk's last page boundary, inside its step: within rounding (one launch runs the cold conv)
+    cold.prefill("five", b[:5 * PAGE])
+    for kept, ref in zip(node.state(node.snapshot("b", 5 * PAGE)), cold.state(cold.slot("five")), strict=True):
+        torch.testing.assert_close(kept, ref, rtol=1e-5, atol=1e-5)
+    out, held = node.prefill("again", b)
+    assert held == 5 * PAGE, "the resend missed the later chunk's snapshot"
+    ref, cold_held = _Node(prefix_slots=0).prefill("whole", b)
+    assert cold_held == 0
+    torch.testing.assert_close(out, ref[held:], rtol=1e-5, atol=1e-5)
+
+
 @pytest.fixture
 def _gdn_ranks(monkeypatch):
     monkeypatch.setattr(pool_mod, "_DEBUG_ASSERTS", True)
