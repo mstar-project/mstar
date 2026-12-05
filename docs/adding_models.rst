@@ -1211,7 +1211,9 @@ The spec types are:
        pooled key per ``kpool`` tokens (GLM-5.3); ``dense_below_topk`` attends densely while no
        row sees more than ``topk`` keys (GLM-5.2); ``sm_scale`` is the absorbed MLA's softmax
        scale, which every sparse attention runs at, and ``shard_prefill`` splits a prefill's
-       selection across the node's TP ranks. The build refuses a cache it cannot use: a page
+       selection across the node's TP ranks. It takes part in prefix reuse
+       (``prefix_skip_safe``): a hit hands a request the pages, keys and all, and its plan
+       starts where the KV plan's rows do, past the hit. The build refuses a cache it cannot use: a page
        size that is not a power-of-two multiple of ``kpool``, and on CUDA a cache that is not
        bf16, an ``index_head_dim`` that is not a power of two or a FlashInfer before 0.6.18.
        On the state contract the engine builds it for a key ``Array`` with a ``TopK`` or

@@ -217,6 +217,24 @@ def test_long_context_builds_aux_planes_and_the_paged_dsa_resource():
         KV_CACHE, cfg.index_topk, cfg.index_kpool, cfg.softmax_scale, True)
 
 
+def test_a_long_context_node_keyed_for_prefix_reuse_loads_with_its_dsa_resource():
+    """The DSA resource keeps its keys on the latent pages and nothing per request (`DSAManager.prefix_skip_safe`), so
+    the load check that refuses a resource a prefix hit would break passes a long-context GLM-5.3 whose prompts key
+    its cache."""
+    from mstar.model.base import KVLabel, PrefixKeys
+    from mstar.validation.resources import _unskippable_resources
+
+    class _Keyed(Glm5NextModel):
+        def kv_labels(self):
+            keys = PrefixKeys("text_inputs", ("prefill",))
+            return {KV_CACHE: {"main": KVLabel(keys=keys, growth=(("decode", "decode_loop"),))}}
+
+    model = _Keyed("x", config_variant="reduced_long_context", tokenizer_mode="byte")
+    specs = serving_resources(model, {})
+    assert INDEX_KEYS in {spec.resource_key for spec in specs}
+    assert list(_unskippable_resources(specs, model)) == []
+
+
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     """A captured prefill scores pools within its bucket, so a step with a row past its prompt's first chunk takes a
     capture key no bucket has, and declares it too. The key reads where the chunk starts: a speculated chunk's step
