@@ -22,16 +22,28 @@ DRAFT = Qwen3LMConfig(hidden_size=1024, num_hidden_layers=28, num_attention_head
 TARGET = ModelGeometry(num_layers=36, num_kv_heads=8, head_dim=128, hidden_size=4096, vocab_size=151936)
 
 
-def test_the_methods_default_and_bound_k():
-    assert DraftConfig.parse({"method": "draft_model", "model": "m"}).num_draft_tokens == 3
-    assert DraftConfig.parse({"method": "eagle3", "model": "m"}).num_draft_tokens == 3
-    assert DraftConfig.parse({"method": "draft_model", "model": "m", "num_draft_tokens": 4}).num_draft_tokens == 4
-    with pytest.raises(ValueError, match="at most 4 tokens"):
-        DraftConfig.parse({"method": "draft_model", "model": "m", "num_draft_tokens": 7})
+@pytest.mark.parametrize("method", ["dspark", "eagle3", "draft_model"])
+def test_every_method_needs_k_and_its_own_checkpoint(method):
+    assert DraftConfig.parse({"method": method, "model": "m", "num_draft_tokens": 7}).num_draft_tokens == 7
     with pytest.raises(ValueError, match="num_draft_tokens must be a positive integer"):
-        DraftConfig.parse({"method": "dspark", "model": "m"})
+        DraftConfig.parse({"method": method, "model": "m"})
     with pytest.raises(ValueError, match="set model"):
-        DraftConfig.parse({"method": "draft_model"})
+        DraftConfig.parse({"method": method, "num_draft_tokens": 3})
+
+
+def test_a_draft_model_past_the_measured_k_warns_and_drafts(caplog):
+    """Past k = 4 its passes were measured to cost more than they save; replies are unchanged, so it is a
+    warning, and the declaration is the one at any k."""
+    import logging
+
+    from mstar.model.components.draft_model import MEASURED_K
+
+    with caplog.at_level(logging.WARNING):
+        DraftModel(DRAFT, MEASURED_K, kv_key="kv_cache", pos_key="rope")
+    assert not caplog.records
+    with caplog.at_level(logging.WARNING):
+        decl = DraftModel(DRAFT, 7, kv_key="kv_cache", pos_key="rope")
+    assert "past the 4 measured to pay" in caplog.text and decl.needs.lag == Lag(1, (2,) + (1,) * 6)
 
 
 def test_a_binding_names_its_set_and_an_unknown_set_is_refused():
@@ -153,7 +165,7 @@ def test_a_binding_plans_and_reads_its_set_with_its_own_query_heads():
         q.float().transpose(0, 1), k.transpose(0, 1), v.transpose(0, 1), attn_mask=mask,
     ).transpose(0, 1)
     torch.testing.assert_close(out.float(), ref, atol=2e-2, rtol=2e-2)
-@pytest.mark.parametrize("k", [1, 3, 4])
+@pytest.mark.parametrize("k", [1, 3, 4, 6])
 def test_a_draft_model_lags_one_row_in_one_row_passes(k):
     decl = DraftModel(DRAFT, k, kv_key="kv_cache", pos_key="rope")
     needs = decl.needs

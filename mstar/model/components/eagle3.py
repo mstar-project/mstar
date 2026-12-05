@@ -129,10 +129,12 @@ class Eagle3(HostedDrafterDecl):
     cache_dir: str | None = None
 
     def __post_init__(self):
+        # the config sets k; the checkpoint says how deep it was trained to chain (`trained_depth`), and past
+        # that acceptance falls while replies stay right, so it is a warning, not a refusal
         depth = self.config.trained_depth
         if depth is not None and self.num_draft_tokens > depth:
             logger.warning("EAGLE-3 drafts %d tokens a step, past the %d its checkpoint was trained to chain: "
-                           "acceptance past that depth is untested", self.num_draft_tokens, depth)
+                           "acceptance past that depth falls, and replies are unchanged", self.num_draft_tokens, depth)
 
     @property
     def needs(self) -> DrafterNeeds:

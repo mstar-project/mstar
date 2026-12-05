@@ -55,10 +55,11 @@ def test_the_variants_no_reference_pair_uses_are_refused(change, why):
         Eagle3Config.from_hf({"model_type": "llama", "draft_vocab_size": 32000})
 
 
-def test_k_defaults_to_three_runs_to_seven_and_warns_past_the_trained_depth(caplog):
-    assert DraftConfig.parse({"method": "eagle3", "model": "m"}).num_draft_tokens == 3
-    with pytest.raises(ValueError, match="at most 7"):
-        DraftConfig.parse({"method": "eagle3", "model": "m", "num_draft_tokens": 8})
+def test_k_is_the_configs_and_warns_past_the_checkpoints_trained_depth(caplog):
+    """The config sets k, as for every method; the checkpoint's trained depth (speculators_config's
+    speculative_tokens, 3 here) is where acceptance was trained, so past it the drafter warns and still drafts."""
+    with pytest.raises(ValueError, match="num_draft_tokens must be a positive integer"):
+        DraftConfig.parse({"method": "eagle3", "model": "m"})
     config = Eagle3Config.from_hf(SPECULATORS)
     with caplog.at_level(logging.WARNING):
         Eagle3(config, 3, taps=(2, 18, 33), kv_key="kv_cache", pos_key="rope", attn_key="attn")

@@ -12,6 +12,7 @@ keep flag says otherwise (`DRAFT_KEEP_FIRST`). A prompt step writes every prompt
 """
 from __future__ import annotations
 
+import logging
 from dataclasses import dataclass
 
 import torch
@@ -33,8 +34,15 @@ from mstar.engine.resources.step import Lag, ResourceStep
 from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl
 from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
 
+logger = logging.getLogger(__name__)
+
 LAYER_SET = "draft_model"
 LABEL = "main"
+# The largest k measured to pay: Qwen3-0.6B's k one-row passes cost 0.60-0.85x of Qwen3-8B's verify step at
+# k = 4 and 1.04-1.41x at k = 7 (one H100, rows 1-64, benchmark/draft_model_cost/step_cost.py), and in a
+# throughput sweep k = 4, 5 and 6 ran 4-17% below k = 3 at c16 and 8-23% below at c32 (one H100). Past it
+# replies stay right; the drafts cost more than they save.
+MEASURED_K = 4
 
 
 def draft_model_refusals(hf: dict, target_vocab: int) -> list[str]:
@@ -66,6 +74,15 @@ class DraftModel(HostedDrafterDecl):
     attn_key: str = "draft_model_attn"
     checkpoint: str | None = None
     cache_dir: str | None = None
+
+    def __post_init__(self):
+        if self.num_draft_tokens > MEASURED_K:
+            logger.warning(
+                "the draft model drafts %d tokens a step, past the %d measured to pay: Qwen3-0.6B's passes cost "
+                "0.60-0.85x of Qwen3-8B's verify step at k = 4 and 1.04-1.41x at k = 7 "
+                "(benchmark/draft_model_cost/step_cost.py), so a larger k is likely slower; replies are unchanged",
+                self.num_draft_tokens, MEASURED_K,
+            )
 
     @property
     def lag(self) -> Lag:
