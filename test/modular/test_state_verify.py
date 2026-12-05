@@ -154,7 +154,11 @@ def _array(span=SPAN, **overrides) -> Array:
 def _handle(array=None, kv=None, positions=None):
     array = array or _array()
     resources = {"kv": kv or _StubKV(), "attn": _StubAttn(), "rope": positions or _StubPositions()}
-    return build_handle(array, resources, _resolve([array], StateSetup()))
+    resolved = _resolve([array], StateSetup())
+    if adapters.storage_of(array) is adapters.PAGED_BY_WALK:
+        # as `node_handles` resolves them, on a model with no combined walks
+        resolved = resolved._replace(walk_reads={"kv": adapters._walk_reads(array, resolved.resource_of, {})})
+    return build_handle(array, resources, resolved)
 
 
 def _ctx(rows=(1, 2), lease=None, capture=False) -> StepContext:
@@ -225,6 +229,13 @@ def test_a_verify_span_takes_a_step_whole_read_of_scratch_adds_alone():
     ]
     with pytest.raises(ValueError, match="scratch_only must be a bool"):
         Read(mask=Causal(), op=ATTEND, scratch_only=1)
+
+
+def test_a_drafter_s_verifying_pool_has_a_layout():
+    """Its block read runs on decode alone, so its reads differ by walk, and that pool rewinds as a paged one does."""
+    array = _array(reads={"attn": Read(mask=Causal(), op=ATTEND, layers={0}), "draft": _DRAFT})
+    assert adapters.storage_of(array) is adapters.PAGED_BY_WALK
+    assert build_specs([array])
 
 
 def test_a_layer_s_reads_are_scratch_only_on_every_walk_or_on_none():
@@ -314,7 +325,6 @@ def _host_value(**entry) -> Array:
 
 
 @pytest.mark.parametrize("arrays, storage", [
-    ([_array(span=2, reads={"attn": Read(mask=Causal(), op=ATTEND, walks={"decode"})})], "PagedByWalkStorage"),
     ([Array("q", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=HEADS, head_dim=DIM), max_len=SLOTS,
             reads={"self": Read(mask=Causal(), op=ATTEND)}),
       _array(span=2, positions=None, reads={"cross": Read(mask=Bidirectional(), op=ATTEND, queries="q")})],
@@ -431,9 +441,13 @@ def test_a_verify_step_whose_capture_repeats_is_refused():
 # The counts
 
 
-def test_the_rewind_hands_each_real_row_its_settled_count():
+@pytest.mark.parametrize("walks", [None, {"decode"}], ids=["paged", "by_walk"])
+def test_the_rewind_hands_each_real_row_its_settled_count(walks):
+    """A drafter that reads its block only on decode, and adds its context on prefill, keeps a pool whose reads differ
+    by walk, which rewinds as any paged pool does."""
     kv, positions = _StubKV(), _StubPositions()
-    h = _handle(kv=kv, positions=positions)
+    h = _handle(_array(reads={"attn": Read(mask=Causal(), op=ATTEND, walks=walks)}), kv=kv, positions=positions)
+    assert type(h).__name__ == ("PagedByWalkHandle" if walks else "PagedArrayHandle")
     step = SubmoduleStep(segments=[Segment(1, "main", 4), Segment(2, "main", 3), Segment(-1, "main", 4)],
                          state={"kv": ArrayStep(verify=True)})
     step.set_ctx(_ctx(rows=(1, 2)))
