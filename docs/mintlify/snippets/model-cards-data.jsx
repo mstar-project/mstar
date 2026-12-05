@@ -17,7 +17,7 @@ export const modelCards = [
   {
     name: "Muse Glimmer",
     vendor: "Meta",
-    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
+    logo: "/images/logos/meta.png",
     href: "/models/muse-glimmer",
     blurb: "Answers questions about images on one or two GPUs.",
     inputs: ["text", "image"],
@@ -206,7 +206,7 @@ export const modelCards = [
   {
     name: "Omnilingual ASR",
     vendor: "Meta",
-    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
+    logo: "/images/logos/meta.png",
     href: "/models/omnilingual-asr",
     blurb: "Transcribes more than 1,600 languages without a language hint.",
     inputs: ["audio"],
@@ -287,7 +287,7 @@ export const modelCards = [
   {
     name: "V-JEPA 2",
     vendor: "Meta",
-    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/646cf8084eefb026fb8fd8bc/oCTqufkdTkjyGodsx1vo1.png",
+    logo: "/images/logos/meta.png",
     href: "/models/vjepa2#run-vjepa2",
     blurb: "Video embeddings, with an action-conditioned variant.",
     inputs: ["video", "action"],
