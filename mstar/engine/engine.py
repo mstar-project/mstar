@@ -2553,11 +2553,6 @@ class Engine:
                 )
             step.set_ctx(ctx)
             draft = self._drafts.get(batch.node_name)
-            if draft is not None and ctx.request_walks and ctx.graph_walk != draft.walk and any(
-                walk == draft.walk for walk in ctx.request_walks.values()
-            ):
-                # its rows would commit k + 1 tokens no ledger entry ever takes back
-                raise RuntimeError(f"{batch.node_name}: verify walk {draft.walk!r} rows inside a combined step")
             if draft is not None and ctx.graph_walk == draft.walk:
                 if draft.asynchronous and ctx.resident is None:
                     # a host plan reads the reserved length as the attention length and write slot
