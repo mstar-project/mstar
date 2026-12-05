@@ -163,9 +163,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         h, d = cfg.linear_num_heads, cfg.linear_head_dim
         # dsa_long_context: past index_topk each row attends the pools its layer's indexer picks
         mask = Selected(of=INDEX_KEYS) if cfg.dsa_long_context else Causal()
+        # the full-attention layers, and with MTP its layer's plane after the trunk's
+        latent_layers = {*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])}
         state = [
             Array(
-                KV_CACHE, nodes=nodes, layers={*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])},
+                # under MTP held with holes, or, picked through under dsa_long_context, rewound (`storage_of`)
+                KV_CACHE, nodes=nodes, layers=latent_layers,
                 # the LLM runs outside autocast, so its latents name the trunk's dtype
                 entry=LatentEntry(rank=cfg.kv_lora_rank, rope_dim=0, dtype=self.kda_conv_dtype),
                 max_len=cfg.context_limit, verify_span=k + 1,
@@ -198,10 +201,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 }),
             ))
         if cfg.dsa_long_context:
-            # each full-attention layer's k-pool index keys and gates, on KV_CACHE's pages
+            # each full-attention layer's k-pool index keys and gates, the MTP layer's too, on KV_CACHE's pages; they
+            # verify with the latents, whose settle takes a block's rejected rows back, theirs with them
             key = TensorType((cfg.index_head_dim,), dtype=self.kda_conv_dtype)
             state.append(Array(
-                INDEX_KEYS, nodes=nodes, layers=set(cfg.full_attn_layer_indices), max_len=cfg.context_limit,
+                INDEX_KEYS, nodes=nodes, layers=latent_layers, max_len=cfg.context_limit, verify_span=k + 1,
                 entry=Entry({"k": key, "gate": key}),
                 reads={TOPK: Read(mask=Causal(), op=KPoolTopK(cfg.index_topk, heads=cfg.index_n_heads,
                                                               pool=cfg.index_kpool))},

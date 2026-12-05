@@ -7,7 +7,9 @@ kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_t
 
 Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with two more: the DSA
 resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``; and ``dsa_shard_prefill`` is the
-resource's ``shard_prefill``, where #391's layers passed their TP group to each selection.
+resource's ``shard_prefill``, where #391's layers passed their TP group to each selection. With MTP as well (#398's
+glm/09-mtp-longctx) the latents are rewound, not held with holes: no rope slot to mark them, a pool of the context's
+rows, not ``k + 1`` a token, and an index plane for the MTP layer too, whose seed pass selects.
 """
 
 from __future__ import annotations
@@ -125,6 +127,12 @@ def _reference(model: Glm5NextModel) -> list:
     if cfg.dsa_long_context:
         by_key["dsa"].resource_key = INDEX_KEYS
         by_key["dsa"].config.shard_prefill = cfg.dsa_shard_prefill
+        if k:
+            # rewound latents: no rope slot marking holes, the context's rows, and the MTP layer's index plane
+            kv = by_key[KV_CACHE].config
+            kv.head_dim, kv.qk_rope_head_dim, kv.max_seq_len = cfg.kv_lora_rank, 0, cfg.context_limit
+            kv.aux_planes = {INDEX_PLANES: AuxPlanes(
+                num_layers=len(cfg.full_attn_layer_indices) + 1, width=3 * cfg.index_head_dim)}
     kda = by_key[KDA_STATE].config
     if k:
         del kda.blocks["mtp_hidden"], kda.blocks["mtp_draft"]
@@ -146,7 +154,7 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
 
 def test_the_published_configs_are_the_two_shipped_ones():
     assert {path.stem for path in _published("Glm5NextModel")} == {
-        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp8_longctx",
+        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp8_longctx", "glm5_next_tp8_longctx_mtp",
     }, (
         "a config here that the port never compares would change with no test noticing"
     )

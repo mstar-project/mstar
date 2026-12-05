@@ -259,10 +259,11 @@ def test_long_context_refuses_a_window_dense_attention_already_serves():
         cfg.check_long_context()
 
 
-def test_long_context_refuses_mtp():
+def test_long_context_takes_mtp():
+    """With MTP the latents a DSA read picks through are rewound, so the k-pool indexer pools no hole: the window check
+    alone stands (test_glm5next_mtp_cpu.py serves it)."""
     cfg = dataclasses.replace(Glm5NextModelConfig.reduced_long_context(), mtp_num_draft_tokens=1)
-    with pytest.raises(ValueError, match="with MTP is not supported"):
-        cfg.check_long_context()
+    cfg.check_long_context()
 
 
 @pytest.mark.parametrize("kwargs", [

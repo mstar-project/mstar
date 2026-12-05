@@ -144,9 +144,12 @@ def test_model_kwarg_dsa_long_context():
 
     with pytest.raises(ValueError, match="mla_absorb"):
         Glm52Model(model_path_hf="", config_variant="reduced", dsa_long_context=True)
-    # the verify step would settle the latent array and leave the index keys a block ahead
+    # under MTP the keys verify with the latents, a plane for the MTP layer too, whose seed pass selects
     mtp = Glm52Model(model_path_hf="", dsa_long_context=True, mtp_num_draft_tokens=2)
-    assert any(f"Array {INDEX_KEYS!r} has other verify_span" in each for each in state_declaration_problems(mtp))
+    assert state_declaration_problems(mtp) == []
+    declared = {each.name: each for each in mtp.declare_state()}
+    assert declared[INDEX_KEYS].verify_span == declared[KV].verify_span == 3
+    assert mtp.config.num_hidden_layers in declared[INDEX_KEYS].layers
 
 
 def test_reduced_variant_grows_trunk_for_mtp():

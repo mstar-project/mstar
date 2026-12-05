@@ -54,6 +54,8 @@ _SEED = 0
 LONG_PREFILL_CHUNK_TOKENS = 8192
 # the capture key of a prefill step with a row past its prompt's first chunk, which no capture has
 EAGER_PREFILL_KEY = "eager"
+# a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
+MTP_NEXT = "mtp_next"
 
 
 class _Count(NamedTuple):
@@ -107,6 +109,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self._mtp_stat_acc_hist = [0] * (config.mtp_num_draft_tokens + 1)
         # dsa_long_context: requests whose prefill has run a chunk past its first
         self._past_first_chunk: set[int] = set()
+        # dsa_long_context under MTP: requests whose last chunk run stopped short of their prompt's end
+        self._mid_prefill: set[int] = set()
 
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
@@ -145,7 +149,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         verify = self.mtp_k > 0 and graph_walk == "decode"
         state = {KV: ArrayStep(verify=verify)}
         if self.config.dsa_long_context:
-            state[INDEX_KEYS] = ArrayStep()
+            # the keys sit on the latents' rows, whose settle takes a verify block's rejected ones back
+            state[INDEX_KEYS] = ArrayStep(verify=verify)
         if self.mtp_k > 0:
             state[MTP_SEED] = ArrayStep()
         if not verify:
@@ -180,11 +185,20 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             # where the chunk starts, which the step's capture key reads (`_cg_key`): the engine cuts a chunk before it
             # leases the step's slot, and a speculated chunk's loop counter lags its start
             self._past_first_chunk.add(fwd_info.rid_handle)
-        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        cut = super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        if self.mtp_k > 0 and graph_walk == "prefill":
+            if end < inputs.input_seq_len:
+                # the MTP pass pairs a chunk's last row with the next chunk's first token, not the token it samples
+                cut.kwargs = {MTP_NEXT: inputs.input_ids[end:end + 1]}
+                self._mid_prefill.add(fwd_info.rid_handle)
+            else:
+                self._mid_prefill.discard(fwd_info.rid_handle)
+        return cut
 
     def cleanup_request(self, request_id) -> None:
         super().cleanup_request(request_id)
         self._past_first_chunk.discard(request_id)
+        self._mid_prefill.discard(request_id)
 
     def cg_key_info(
         self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
@@ -195,10 +209,12 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def _cg_key(self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo] | None) -> str | None:
         """The step's capture key, which ``declare_step`` stamps too: every capture's (None), or, for a prefill step
         with a row past its prompt's first chunk, one no capture has. A captured prefill selects within its bucket's
-        rows, and a later chunk's rows reach the chunks before it."""
+        rows, and a later chunk's rows reach the chunks before it. Under MTP a chunk short of its prompt's end runs
+        eager too: its MTP pass takes the next chunk's first token (MTP_NEXT), an input no capture holds."""
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        if not self._past_first_chunk.isdisjoint(per_request_info or {}):
+        rows = per_request_info or {}
+        if not self._past_first_chunk.isdisjoint(rows) or not self._mid_prefill.isdisjoint(rows):
             return EAGER_PREFILL_KEY
         return None
 
@@ -401,9 +417,17 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         if self.mtp_k > 0 and graph_walk == "decode":
             self._open_mailbox(engine_inputs)
             return {}
-        return {
+        packed = {
             "input_ids": inputs[0].input_ids if len(inputs) == 1 else torch.cat([inp.input_ids for inp in inputs]),
         }
+        if any(MTP_NEXT in inp.kwargs for inp in inputs):
+            # each request's next chunk's first token, -1 where the chunk ends its prompt and pairs its sampled token
+            device = packed["input_ids"].device
+            packed[MTP_NEXT] = torch.cat([
+                inp.kwargs[MTP_NEXT].to(device) if MTP_NEXT in inp.kwargs else torch.full((1,), -1, device=device)
+                for inp in inputs
+            ]).long()
+        return packed
 
     def _hidden(
         self,
@@ -442,7 +466,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # captured, a slice of the slot's buffer
         position_ids = positions(self.kv)[: input_ids.shape[0]]
         if self.mtp_k > 0 and graph_walk == "prefill":
-            return self._mtp_prefill(engine_inputs, input_ids, position_ids)
+            return self._mtp_prefill(engine_inputs, input_ids, position_ids, kwargs.get(MTP_NEXT))
         if graph_walk not in ("prefill", "decode"):
             raise ValueError(f"Batched forward not supported for graph walk: {graph_walk!r}")
         rows = None
@@ -469,10 +493,13 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     def _mtp_prefill(
         self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, position_ids: torch.Tensor,
+        chunk_next: torch.Tensor | None = None,
     ) -> dict[str, NameToTensorList]:
         """The trunk over the prompt and its sampled token, then the MTP pass over every prompt
         row (each request's last row pairs with its sampled token): it fills the MTP plane and
-        seeds the first decode step."""
+        seeds the first decode step. ``chunk_next``: per request, the next chunk's first token
+        where its chunk doesn't end the prompt (-1 where it does), which that last row pairs with;
+        such a chunk's seed is written again by the chunk that ends the prompt."""
         lm = self.language_model
         hidden = self._hidden(input_ids, position_ids)
         last = self._last_row_index(input_ids.shape[0], input_ids.device)
@@ -480,7 +507,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # roll, not a shifted copy into empty memory: a captured bucket's tail is padding,
         # and every row must hold a valid id for the embedding
         nxt = torch.roll(input_ids, -1)
-        nxt.index_copy_(0, last, new_tokens.to(nxt.dtype))
+        paired = new_tokens.to(nxt.dtype)
+        if chunk_next is not None:
+            paired = torch.where(chunk_next >= 0, chunk_next.to(nxt.dtype), paired)
+        nxt.index_copy_(0, last, paired)
         # the MTP plane pairs the trunk's post-final-norm state, as the reference does
         h_head, _ = lm.mtp(lm.model.embed_tokens(nxt), hidden, position_ids + 1)
         self._write_seed(h_head.index_select(0, last), new_tokens.long())

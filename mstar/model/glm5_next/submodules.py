@@ -69,6 +69,8 @@ PREFILL_CAPTURE_BATCH_SIZES = (1, 2, 4)
 LONG_PREFILL_CHUNK_TOKENS = 8192
 # the capture key of a prefill step with a row past its prompt's first chunk, which no capture has
 EAGER_PREFILL_KEY = "eager"
+# a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
+MTP_NEXT = "mtp_next"
 
 
 def _real_row_values(last: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
@@ -336,7 +338,11 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 self._mid_prefill.add(rid)
             else:
                 self._mid_prefill.discard(rid)
-        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        cut = super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        if self.mtp_k > 0 and graph_walk == "prefill" and end < inputs.input_seq_len:
+            # the MTP pass pairs a chunk's last row with the next chunk's first token, not with the token it samples
+            cut.kwargs = {MTP_NEXT: inputs.input_ids[end:end + 1]}
+        return cut
 
     def cleanup_request(self, request_id) -> None:
         super().cleanup_request(request_id)
@@ -353,10 +359,12 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         """The step's capture key, which ``declare_step`` stamps too: every capture's (None), or, for a prefill step
         with a row past its prompt's first chunk, one no capture has. DSA scores a captured prefill's rows within its
         bucket, and a later chunk's rows reach the chunks before it. Read from where each row's chunk starts, not from
-        its chunk loop's counter, which a speculated chunk's step leaves behind."""
+        its chunk loop's counter, which a speculated chunk's step leaves behind. Under MTP a chunk short of its
+        prompt's end runs eager too: its MTP pass takes the next chunk's first token, an input no capture holds."""
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        if not self._past_first_chunk.isdisjoint(per_request_info or {}):
+        rows = per_request_info or {}
+        if not self._past_first_chunk.isdisjoint(rows) or (self.mtp_k > 0 and not self._mid_prefill.isdisjoint(rows)):
             return EAGER_PREFILL_KEY
         return None
 
@@ -393,6 +401,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if self.mtp_k > 0 and graph_walk == "decode":
             # the verify and the drafts are argmaxes in the forward, so the step samples nothing
             state = {KV_CACHE: ArrayStep(verify=True), KDA_STATE: ArrayStep(verify=True), MTP_SEED: ArrayStep()}
+            if self.config.dsa_long_context:
+                # the keys sit on the latents' rows, whose settle takes a verify block's rejected ones back
+                state[INDEX_KEYS] = ArrayStep(verify=True)
             return SubmoduleStep(segments=segments, state=state)
         prompt_tokens = {}
         if graph_walk == "prefill":
@@ -433,14 +444,21 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             out["last_rows"] = self._last_rows(inputs)
         if self.mtp_k > 0 and graph_walk == "prefill":
             out["mtp_keep"] = self._mtp_keep(inputs, out["input_ids"].shape[0])
+            if any(MTP_NEXT in inp.kwargs for inp in inputs):
+                # each row's next chunk's first token, -1 where its chunk ends the prompt and pairs its sampled token
+                device = out["input_ids"].device
+                out[MTP_NEXT] = torch.cat([
+                    inp.kwargs[MTP_NEXT].to(device) if MTP_NEXT in inp.kwargs else torch.full((1,), -1, device=device)
+                    for inp in inputs
+                ]).long()
         return out
 
     def _mtp_keep(self, inputs: list[ARNodeInputs], num_tokens: int) -> torch.Tensor:
-        """1 per prefill token, 0 at each row's first token: GLM-5.3 declares no chunking, so
-        that token sits at position 0, where the MTP pass zeroes its embedding, as vLLM does."""
+        """1 per prefill token, 0 at each prompt's position 0, where the MTP pass zeroes its embedding, as vLLM
+        does: a row's first token, unless the row is a chunk past its prompt's first."""
         keep, start = [1.0] * num_tokens, 0
         for inp in inputs:
-            if inp.input_seq_len > 0 and start < num_tokens:
+            if inp.input_seq_len > 0 and start < num_tokens and inp.chunk_start == 0:
                 keep[start] = 0.0
             start += inp.input_seq_len
         # staged in fp32 (no bf16 host view), cast on the device
@@ -482,6 +500,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         input_ids: torch.Tensor,
         last_rows: torch.Tensor | None = None,
         mtp_keep: torch.Tensor | None = None,
+        mtp_next: torch.Tensor | None = None,
     ) -> torch.Tensor:
         last = None  # prefill samples each row's last token: the model computes only those
         if last_rows is not None:
@@ -495,7 +514,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             hidden = self.language_model.model(input_ids)
             last = last.long()
             new_tokens = sample(self.sampler, self.lm_head(hidden.index_select(0, last)))
-            self._mtp_prefill(input_ids, hidden, last, new_tokens, mtp_keep)
+            self._mtp_prefill(input_ids, hidden, last, new_tokens, mtp_keep, mtp_next)
             return new_tokens
         hidden = self.language_model.model(input_ids, rows=last, decode=graph_walk == "decode")
         return sample(self.sampler, self.lm_head(hidden))
@@ -530,15 +549,20 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         the draft for the token after ``token``."""
         self.seed.write(0, token=token, hidden=hidden, draft=self._draft_tokens(hidden, token))
 
-    def _mtp_prefill(self, input_ids, hidden, last, new_tokens, mtp_keep) -> None:
+    def _mtp_prefill(self, input_ids, hidden, last, new_tokens, mtp_keep, chunk_next=None) -> None:
         """The MTP pass over the prompt: row i pairs the trunk's state at token i with the
-        embedding of token i + 1 (each request's last row: its sampled token). It fills the
-        MTP layer's KV plane and drafts d1 from each request's last row."""
+        embedding of token i + 1 (each request's last row: its sampled token, or where its chunk
+        doesn't end the prompt the next chunk's first token, ``chunk_next``, -1 elsewhere). It fills
+        the MTP layer's KV plane and drafts d1 from each request's last row, which the chunk ending
+        the prompt drafts again."""
         lm = self.language_model
         # roll, not a shifted copy into empty memory: a captured bucket's last slot is
         # padding, and every slot must hold a valid id for the embedding
         nxt = torch.roll(input_ids, -1)
-        nxt.index_copy_(0, last, _real_row_values(last, new_tokens).to(nxt.dtype))
+        paired = _real_row_values(last, new_tokens).to(nxt.dtype)
+        if chunk_next is not None:
+            paired = torch.where(chunk_next >= 0, chunk_next.to(nxt.dtype), paired)
+        nxt.index_copy_(0, last, paired)
         embeds = lm.model.embed_tokens(nxt) * mtp_keep[:, None]
         self._mtp_seed(lm.mtp(embeds, hidden).index_select(0, last), new_tokens.long())
 
@@ -596,7 +620,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if self.mtp_k > 0 and graph_walk == "decode":
             return self.forward_batched(graph_walk, engine_inputs)
         return {"new_token": self._forward(
-            graph_walk, engine_inputs, input_ids, last_rows, mtp_keep)}
+            graph_walk, engine_inputs, input_ids, last_rows, mtp_keep, kwargs.get(MTP_NEXT))}
 
     def can_batch(self, batch: ExecutingBatch, model_inputs: list[NodeInputs]) -> bool:
         return True
@@ -614,7 +638,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             # the emitted tokens are cut on the host (unpack_packed_outputs), and the next input stays in the seed
             self._mtp_decode(engine_inputs)
             return {}
-        new_tokens = self._forward(graph_walk, engine_inputs, input_ids, last_rows, mtp_keep)
+        new_tokens = self._forward(graph_walk, engine_inputs, input_ids, last_rows, mtp_keep, kwargs.get(MTP_NEXT))
         # row i is request i: one clone out of the graph and one host copy a step
         return BatchedModelOutput(
             row_outputs={"new_token": new_tokens},
@@ -779,8 +803,9 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         """Whether a verify step ends the decode loop: on a stop token among its tokens
         (``is_eos``), at max_tokens, or while two more blocks fit in the context (the next
         step may already be scheduled when this stop lands). ``count`` is the tokens emitted
-        up to this step. The context is the stricter bound: every verify step keeps its whole
-        block in the cache, rejected rows as holes, and the cache holds ``k + 1`` rows for
-        each token of the context."""
+        up to this step. The context is the bound: every verify step keeps its whole block in
+        the cache, rejected rows as holes, and the cache holds ``k + 1`` rows for each token of
+        the context; under dsa_long_context the next admit takes the rejected rows back, so the
+        cache holds the context and the block in flight."""
         full = prompt_len + count + 2 * self.mtp_block > self.config.context_limit
         return is_eos or count >= max_tokens or full

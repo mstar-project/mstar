@@ -236,9 +236,11 @@ class Glm52Model(ByteLevelTextOutput, Model):
             Sampler(SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, min_p=bool(self.sampling_defaults.get("min_p"))),
         ]
         if cfg.dsa_long_context:
-            full = frozenset(i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i))
+            # a plane per FULL layer, the MTP layer's too (it lands FULL, `_check_mtp`), whose seed pass selects; the
+            # keys verify with the latents, whose settle takes a block's rejected rows back, theirs with them
+            full = frozenset(i for i in layers if is_full_indexer_layer(cfg, i))
             state.append(Array(
-                INDEX_KEYS, nodes=nodes, layers=full, max_len=self.context_limit(),
+                INDEX_KEYS, nodes=nodes, layers=full, max_len=self.context_limit(), verify_span=k + 1,
                 entry=Entry({"k": TensorType((cfg.index_head_dim,), dtype=None)}),
                 reads={TOPK: Read(mask=Causal(), op=TopK(count=cfg.index_topk, heads=cfg.index_n_heads))},
             ))
