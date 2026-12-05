@@ -43,7 +43,9 @@ class Fp8BlockFormat(LinearFormat):
         return {"weight": q, "weight_scale_inv": scale_inv}
 
     def linear(self, x, weight, weight_scale_inv):
-        return fp8_block_linear(x, weight, weight_scale_inv, self.block)
+        # The op's kernels read the weight as uint8, the container `Fp8Linear` keeps it in. Its w8a16 kernel fills a
+        # masked load with 0 before the bitcast to e4m3, which doesn't compile on an e4m3 pointer.
+        return fp8_block_linear(x, weight.view(torch.uint8), weight_scale_inv, self.block)
 
     def prepare_device(self, device):
         if device.type == "cuda":
