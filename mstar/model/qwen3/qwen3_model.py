@@ -103,7 +103,7 @@ class Qwen3Model(DeclaredDecoderModel):
         # its query heads, KV geometry and RoPE base are checked at startup (`geometry_problems`)
         return DraftModel(
             qwen3_lm_config(hf), draft.num_draft_tokens, kv_key=KV_CACHE, pos_key=ROPE, checkpoint=draft.model,
-            cache_dir=self.cache_dir,
+            cache_dir=self.cache_dir, checkpoint_dir=str(directory),
         )
 
     def _eagle3(self, draft, directory):
@@ -119,7 +119,7 @@ class Qwen3Model(DeclaredDecoderModel):
         # its query heads, KV geometry, RoPE base and the width it reads are checked at startup (`geometry_problems`)
         return Eagle3(
             config, draft.num_draft_tokens, taps=taps, kv_key=KV_CACHE, pos_key=ROPE, attn_key=ATTN,
-            checkpoint=draft.model, cache_dir=self.cache_dir,
+            checkpoint=draft.model, cache_dir=self.cache_dir, checkpoint_dir=str(directory),
         )
 
     def _stop_token_ids(self, hf: dict) -> frozenset[int]:

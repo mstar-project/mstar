@@ -266,3 +266,39 @@ def test_the_draft_model_selects_each_pass_through_the_engines_selector_before_i
     assert drafter.propose(inputs).shape == (n, k)
     assert events == [("select", 0), ("run", 2 * n), ("select", 1), ("run", n), ("select", 2), ("run", n),
                       ("select", None)]
+
+
+@pytest.mark.parametrize("method", ["eagle3", "draft_model"])
+def test_a_drafter_reads_its_weights_from_the_snapshot_its_config_came_from(tmp_path, monkeypatch, method):
+    """EAGLE-3 and the draft model, as DSpark: the declaration carries the directory its config was read in
+    (`checkpoint_dir`, which roots the prefix cache), and build fetches a hub id's weights at that snapshot's
+    commit (`checkpoint_weights_dir`); a local checkpoint is read where it is."""
+    import huggingface_hub
+    from qwen3_cpu import make_model, write_checkpoints
+    from test_drafter_share import DRAFT_MODEL, EAGLE3
+
+    from mstar.model.components.hosted_drafter import checkpoint_weights_dir
+
+    target, _ = write_checkpoints(tmp_path)
+    local = tmp_path / method
+    local.mkdir()
+    config = json.dumps({"draft_model": DRAFT_MODEL, "eagle3": EAGLE3}[method])
+    (local / "config.json").write_text(config)
+    decl = make_model(target, {"method": method, "model": str(local), "num_draft_tokens": 3}).drafter_decl
+    assert decl.checkpoint_dir == str(local)
+    assert checkpoint_weights_dir(decl.checkpoint, decl.checkpoint_dir, decl.cache_dir) == local
+    calls = []
+    snapshot = tmp_path / "snapshots" / "0123abcd"
+
+    def download(repo_id, **kwargs):
+        calls.append(kwargs.get("revision"))
+        snapshot.mkdir(parents=True, exist_ok=True)
+        (snapshot / "config.json").write_text(config)
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    hub = {"method": method, "model": "org/drafter", "num_draft_tokens": 3}
+    decl = make_model(target, hub).drafter_decl
+    assert decl.checkpoint_dir == str(snapshot) and calls == [None]
+    assert checkpoint_weights_dir(decl.checkpoint, decl.checkpoint_dir, decl.cache_dir) == snapshot
+    assert calls == [None, "0123abcd"]

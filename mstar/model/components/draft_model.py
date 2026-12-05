@@ -31,7 +31,7 @@ from mstar.engine.resources.draft.drafter import (
 )
 from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import Lag, ResourceStep
-from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl
+from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl, checkpoint_weights_dir
 from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
 
 logger = logging.getLogger(__name__)
@@ -72,8 +72,13 @@ class DraftModel(HostedDrafterDecl):
     pos_key: str
     # its own: an attention binding with its query heads over its layer set
     attn_key: str = "draft_model_attn"
+    # the checkpoint as the draft block names it (a Hugging Face id or a path), None for deterministic random
+    # weights (tests), and the cache ``build`` fetches its weights through
     checkpoint: str | None = None
     cache_dir: str | None = None
+    # the local directory ``checkpoint`` resolved to when the model read its config: ``build`` loads the weights
+    # from it, and the prefix-cache root reads it (`DrafterDecl`)
+    checkpoint_dir: str | None = None
 
     def __post_init__(self):
         if self.num_draft_tokens > MEASURED_K:
@@ -143,11 +148,8 @@ class DraftModel(HostedDrafterDecl):
                     param.data.copy_(init.to(param.dtype))
         else:
             from mstar.model.loader.iterators import iter_safetensors_shards
-            from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
-            directory = resolve_snapshot_dir(
-                self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
-            )
+            directory = checkpoint_weights_dir(self.checkpoint, self.checkpoint_dir, self.cache_dir)
             module.lm.load_weights((name.removeprefix("model."), tensor)
                                    for name, tensor in iter_safetensors_shards(directory, device=device))
         return module.requires_grad_(False).eval()

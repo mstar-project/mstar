@@ -47,6 +47,9 @@ class NullDrafterDecl(HostedDrafterDecl):
     """A drafter declaration with nothing to declare: the node verifies, and the step is the target's."""
 
     num_draft_tokens: int
+    # the prefix-cache root reads a drafter's checkpoint directory (`DrafterDecl.checkpoint_dir`): the target's
+    # own stands in
+    checkpoint_dir: str | None = None
     needs: object = field(default=None)
 
     def __post_init__(self):
@@ -79,9 +82,7 @@ def qwen3_model(path: str, k: int | None, prefill_buckets: list[int] | None = No
     draft = None
     if k is not None:
         def _drafter(self, cfg):
-            # the prefix root reads the drafter's checkpoint directory: the target's own stands in
-            self._drafter_dir = self.local_dir
-            return NullDrafterDecl(cfg.num_draft_tokens)
+            return NullDrafterDecl(cfg.num_draft_tokens, checkpoint_dir=str(self.local_dir))
 
         Qwen3Model._drafter = _drafter
         draft = {"method": "dspark", "model": "stand-in", "num_draft_tokens": k, "mode": mode}

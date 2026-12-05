@@ -36,7 +36,7 @@ from mstar.engine.resources.spec import NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 from mstar.engine.resources.taps.config import TapSpec, TapStep
 from mstar.model.components.chained_draft import at_last_rows, chain_drafts, kept_rows, prompt_last_rows
-from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl
+from mstar.model.components.hosted_drafter import HostedDrafter, HostedDrafterDecl, checkpoint_weights_dir
 
 logger = logging.getLogger(__name__)
 
@@ -125,8 +125,13 @@ class Eagle3(HostedDrafterDecl):
     pos_key: str
     attn_key: str
     tap_key: str = "eagle3_taps"
+    # the checkpoint as the draft block names it (a Hugging Face id or a path), None for deterministic random
+    # weights (tests), and the cache ``build`` fetches its weights through
     checkpoint: str | None = None
     cache_dir: str | None = None
+    # the local directory ``checkpoint`` resolved to when the model read its config: ``build`` loads the weights
+    # from it, and the prefix-cache root reads it (`DrafterDecl`)
+    checkpoint_dir: str | None = None
 
     def __post_init__(self):
         # the config sets k; the checkpoint says how deep it was trained to chain (`trained_depth`), and past
@@ -182,11 +187,8 @@ class Eagle3(HostedDrafterDecl):
                 param.data.copy_((torch.randn(param.shape, generator=gen) * 0.02).to(param.dtype))
         else:
             from mstar.model.loader.iterators import iter_safetensors_shards
-            from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
-            directory = resolve_snapshot_dir(
-                self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
-            )
+            directory = checkpoint_weights_dir(self.checkpoint, self.checkpoint_dir, self.cache_dir)
             module.load_weights(iter_safetensors_shards(directory, device=device), target=target)
         module.bind_token_map()
         return module.requires_grad_(False).eval()

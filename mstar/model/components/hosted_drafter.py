@@ -3,6 +3,7 @@ built from config alone, and the module it builds on a worker."""
 from __future__ import annotations
 
 from abc import abstractmethod
+from pathlib import Path
 from typing import TYPE_CHECKING, Protocol
 
 from mstar.engine.precision import NodePrecision
@@ -45,3 +46,19 @@ class HostedDrafterDecl(DrafterDecl, Protocol):
     ) -> HostedDrafter:
         """The drafter on ``device``, allocated in the hosting node's ``precision``."""
         ...
+
+
+def checkpoint_weights_dir(checkpoint: str, checkpoint_dir: str | None, cache_dir: str | None) -> Path:
+    """The directory a hosted drafter's ``build`` loads ``checkpoint``'s weights from: ``checkpoint_dir``, the
+    local directory the model read its config in (`DrafterDecl.checkpoint_dir`), with its weights in it. A hub
+    id's are fetched at the commit its config was read at (the snapshot directory's name), so the weights and the
+    prefix-cache root read one snapshot even if the hub's branch moved since."""
+    from mstar.utils.hf_snapshot import resolve_snapshot_dir
+
+    directory = Path(checkpoint_dir or checkpoint)
+    if Path(checkpoint).is_dir():
+        return directory
+    return resolve_snapshot_dir(
+        checkpoint, cache_dir=cache_dir, allow_patterns=["*.json", "*.safetensors"],
+        revision=directory.name if checkpoint_dir else None,
+    )
