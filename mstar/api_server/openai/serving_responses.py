@@ -16,7 +16,9 @@ Where the APIs differ:
   ``high`` (``medium``, ``high``) or ``max`` (``xhigh``), or for its lowest
   level when it has no such one; ``none`` turns thinking off.
 * A reply cut off by ``max_output_tokens`` is ``incomplete``, and so is a call
-  it cut, its ``arguments`` as far as they got.
+  it cut, its ``arguments`` as far as they got. A reply the model ended inside
+  a call's arguments is ``incomplete`` too, call and response, with no
+  ``incomplete_details``: OpenAI names no reason for it.
 """
 
 from __future__ import annotations
@@ -261,8 +263,8 @@ class _Response:
             out.append(("response.failed", {"response": self.body()}))
         elif isinstance(e, reply.Finish):
             self.finish = e
-            out += self._close("incomplete" if e.reason == "length" else "completed")
-            kind = "response.incomplete" if e.reason == "length" else "response.completed"
+            out += self._close("incomplete" if _incomplete(e) else "completed")
+            kind = "response.incomplete" if _incomplete(e) else "response.completed"
             out.append((kind, {"response": self.body()}))
         elif "reasoning_content" in e:
             out += self._text("reasoning", e["reasoning_content"])
@@ -335,7 +337,7 @@ class _Response:
         else:
             out.append(("response.function_call_arguments.done", {
                 "item_id": item["id"], "output_index": index, "name": item["name"], "arguments": item["arguments"]}))
-        # what the token budget cut is incomplete: a call's arguments are not whole
+        # what the token budget or the model cut is incomplete: a call's arguments are not whole
         item["status"] = status
         out.append(("response.output_item.done", {"output_index": index, "item": _copy(item)}))
         return out
@@ -345,12 +347,13 @@ class _Response:
         finish, failure = self.finish, self.failure
         if status is None:
             status = "failed" if failure else "in_progress" if finish is None else \
-                "incomplete" if finish.reason == "length" else "completed"
+                "incomplete" if _incomplete(finish) else "completed"
+        budget = status == "incomplete" and finish is not None and finish.reason == "length"
         body = {
             "id": self.id, "object": "response", "created_at": self.created, "status": status,
             "background": False,
             "error": {"code": "server_error", "message": failure.message} if failure else None,
-            "incomplete_details": {"reason": "max_output_tokens"} if status == "incomplete" else None,
+            "incomplete_details": {"reason": "max_output_tokens"} if budget else None,
             "instructions": req.get("instructions"), "max_output_tokens": req.get("max_output_tokens"),
             "metadata": req.get("metadata") or {}, "model": self.model_name,
             "output": [_copy(i) for i in self.output],
@@ -366,6 +369,11 @@ class _Response:
                              "output_tokens_details": {"reasoning_tokens": u.reasoning},
                              "total_tokens": u.prompt + u.completion}
         return body
+
+
+def _incomplete(finish: reply.Finish) -> bool:
+    """The token budget cut the reply, or it ended inside a call."""
+    return finish.reason == "length" or finish.cut_call
 
 
 def _part(item: dict) -> dict | None:

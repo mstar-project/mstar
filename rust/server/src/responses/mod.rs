@@ -16,7 +16,9 @@
 //!   (`medium`, `high`) or `max` (`xhigh`), or for its lowest level when it has
 //!   no such one; `none` turns thinking off.
 //! * A reply cut off by `max_output_tokens` is `incomplete`, and so is a call
-//!   it cut, its `arguments` as far as they got.
+//!   it cut, its `arguments` as far as they got. A reply the model ended inside
+//!   a call's arguments is `incomplete` too, call and response, with no
+//!   `incomplete_details`: OpenAI names no reason for it.
 
 mod reply;
 mod request;

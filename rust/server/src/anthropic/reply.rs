@@ -181,6 +181,7 @@ mod tests {
             reason,
             usage,
             stop_string: None,
+            cut_call: false,
         })
     }
 

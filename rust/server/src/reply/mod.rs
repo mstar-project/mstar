@@ -59,6 +59,8 @@ pub trait OutputParser: Send {
     fn done(&self) -> bool;
     /// The reply made tool calls, every one of them whole.
     fn made_calls(&self) -> bool;
+    /// The reply ended inside a call, whose arguments are not whole.
+    fn cut_call(&self) -> bool;
 }
 
 /// A reply's token counts. Text chunks add up `completion` and carry `prompt`
@@ -91,6 +93,9 @@ pub struct Finish {
     pub usage: Usage,
     /// The stop string that ended the reply.
     pub stop_string: Option<String>,
+    /// The reply ended inside its last call's arguments, which are not whole,
+    /// whatever ended it.
+    pub cut_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -206,6 +211,7 @@ impl Reader {
             reason,
             usage: self.usage,
             stop_string,
+            cut_call: self.calls_out && self.parser.as_ref().is_some_and(|p| p.cut_call()),
         })
     }
 
@@ -678,7 +684,8 @@ mod tests {
                 Event::Finish(Finish {
                     reason: FinishReason::Stop,
                     usage: want,
-                    stop_string: None
+                    stop_string: None,
+                    cut_call: false,
                 })
             ]
         );

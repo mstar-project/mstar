@@ -73,11 +73,14 @@ class Failure:
 @dataclass
 class Finish:
     """``reason`` is ``stop`` (a stop token or ``stop_string``), ``length``
-    (the token budget) or ``tool_calls`` (the reply made calls, all whole)."""
+    (the token budget) or ``tool_calls`` (the reply made calls, all whole).
+    ``cut_call``: the reply ended inside its last call's arguments, which are
+    not whole, whatever ended it."""
 
     reason: str
     usage: Usage
     stop_string: str | None = None
+    cut_call: bool = False
 
 
 @dataclass
@@ -329,7 +332,8 @@ async def _events(batches, served, parser, stops, usage):
     stop = passed(deltas, events)
     if stop is None and matcher is not None and (held := matcher.flush()):
         events.append({"content": held})
-    events.append(Finish(finish_reason(parser, usage, stop, called), usage, stop))
+    cut = called and parser is not None and parser.cut_call
+    events.append(Finish(finish_reason(parser, usage, stop, called), usage, stop, cut))
     yield events
 
 
