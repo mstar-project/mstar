@@ -60,7 +60,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``zai-org/GLM-5.3-Flash``
      - GLM-5.3-Flash (320B/18B): hybrid KDA linear-attention + MLA MoE causal
        LM, text in / text out, fp8 checkpoint, TP8. ``configs/glm5_next_tp8_mtp.yaml``
-       drafts with MTP k=3 (greedy only).
+       drafts with MTP k=3 (greedy only). ``configs/glm5_next_tp8_longctx.yaml`` serves a
+       1M-token window; ``python -m benchmark.glm.longctx_probe`` measures decode
+       speed and passkey retrieval by prompt length against a running server.
    * - ``kokoro``
      - ``hexgrad/Kokoro-82M``
      - TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet
@@ -600,8 +602,9 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or
   ``max_seq_len`` with ``dsa_long_context``). GLM-5.3-Flash holds contexts to
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
-  so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
-  ``max_tokens`` past the room the prompt leaves is refused too.
+  unless ``dsa_long_context`` serves up to ``max_seq_len``; a ``max_tokens`` past its window
+  is a 400 rather than being shortened, and under MTP, a ``max_tokens`` past the room the
+  prompt leaves is refused too.
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------

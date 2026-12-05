@@ -76,6 +76,7 @@ print(text.decode())
 | `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Eager DSA decode to 8192 tokens, with at most 24 concurrent requests. |
 | `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
 | `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
+| `configs/glm5_next_tp8_longctx.yaml` | 8 | TP8 | Contexts to 1M tokens through the k-pool DSA, with at most 64 concurrent requests. |
 
 To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
 
@@ -88,16 +89,28 @@ Deployment keys under `model_kwargs`:
 | `kernels` | `glm52` | `auto` | `auto` runs the tuned kernels, among them the fused fp8 MoE that lets decode capture. `reference` runs the numerics anchor, eager. |
 | `moe_quant_kernel` | `glm5_next` | `reference`; `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
 | `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
-| `dsa_long_context` | `glm52` | `false` | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. `glm5_next` refuses it. |
+| `dsa_long_context` | both | `false`; `true` in the `longctx` configs | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. On `glm5_next`, every MLA layer runs through the k-pool indexer and sparse MLA, captured. |
+| `dsa_shard_prefill` | `glm5_next` | `false`; `true` in `glm5_next_tp8_longctx.yaml` | With `dsa_long_context`, each TP rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
+
+With `dsa_long_context`, `glm5_next` prefills a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk replays a captured bucket where one fits, and every later chunk runs eager.
+
+Deployment keys under `resources.index_keys`, for `glm5_next` with `dsa_long_context`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `workspace_mb` | 128 | MiB each FlashInfer workspace of the sparse plans starts at: one per walk and capture slot, one for eager steps. |
+| `prefill_score_bytes` | 268435456 (256 MiB) | Bytes of fp32 scores an eager prefill's selection holds per launch. |
+| `shard_min_rows` | 64 | Rows per rank from which a prefill's selection splits across the TP ranks. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
 
 ## Limits {#limits}
 
-- Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 is a 400, and under MTP so is one past the room the prompt leaves.
-- With `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
+- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window is a 400, and under MTP so is one past the room the prompt leaves.
+- On `glm52` with `dsa_long_context`, a prompt must still fit in 2048 tokens; decode runs past it. The path is eager, and it cannot be combined with MTP.
+- On `glm5_next` with `dsa_long_context`, prompts and outputs run to `max_seq_len` (1M tokens in `glm5_next_tp8_longctx.yaml`), and it cannot be combined with MTP. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running; the rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.
