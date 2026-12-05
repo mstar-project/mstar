@@ -52,6 +52,19 @@ impl StopMatcher {
     pub fn flush(&mut self) -> String {
         std::mem::take(&mut self.held)
     }
+
+    /// `text` ends the answer and drops, unless a stop ends in it: what goes
+    /// out (the held text, or the text before the stop) and the stop if one has
+    /// appeared. Nothing stays held.
+    pub fn drop(&mut self, text: &str) -> (String, Option<String>) {
+        let held = self.held.clone();
+        let (out, stop) = self.feed(text);
+        if stop.is_some() {
+            return (out, stop);
+        }
+        self.held.clear();
+        (held, None)
+    }
 }
 
 /// Length of the longest end of `text` that begins `stop`, short of all of it.
