@@ -314,6 +314,10 @@ class RecurrentStateConfig:
     # hold, or another recurrent pool, whose max_slots this one takes.
     max_slots_of: str | None = None
 
+    # The step that ends each prompt writes every block whole before any step reads it (a Value's
+    # `prefill_rewrites`), so a prefix hit, which skips only steps before that one, restores nothing here.
+    prefill_rewrites: bool = False
+
     def __post_init__(self):
         if not self.blocks:
             raise ValueError("a recurrent state pool must declare a block")
@@ -392,12 +396,15 @@ class RecurrentStateSpec(NodeResourceSpec):
         return []
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
-        # snapshots are keyed by `kv_cache`'s pages, and kept at one rank only
-        return bool(self.config.prefix_slots) and self.config.kv_cache is not None and world_size == 1
+        # snapshots are keyed by `kv_cache`'s pages, so they keep only where that cache opens:
+        # above one rank, only where rank 0 decides its hits (`prefix_cache_tp`) and leases the
+        # snapshot with them
+        del world_size, checkpoint_named
+        return bool(self.config.prefix_slots) and self.config.kv_cache is not None
 
     @property
     def restores_prefix(self) -> bool:
-        return True
+        return not self.config.prefill_rewrites
 
     def capacity_problem(
         self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),

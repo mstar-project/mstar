@@ -142,8 +142,9 @@ def _unskippable_resources(
     tokens it never saw would plan its step against a sequence that never ran.
     A recurrent pool restores its state from snapshots instead, when every
     resource over it writes them, and such a resource plans against what the
-    pools restore. The engine keeps the node's caches shut where a pool keeps
-    no snapshots.
+    pools restore. A pool each prompt's last step writes whole (a Value's
+    ``prefill_rewrites``) needs nothing restored. The engine keeps the node's
+    caches shut where any other pool keeps no snapshots.
     """
     declared = set(keyed_labels(model))
     if not declared:
@@ -158,6 +159,8 @@ def _unskippable_resources(
     for spec in specs:
         shared = spec.nodes & cached_nodes
         if not shared or spec.resource_class.prefix_skip_safe:
+            continue
+        if spec.resource_key in pools and not spec.restores_prefix:
             continue
         if spec.resource_key in pools and readers[spec.resource_key] and all(
             reader.writes_prefix_snapshots for reader in readers[spec.resource_key]
