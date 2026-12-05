@@ -75,6 +75,11 @@ from mstar.observability.metrics import (
     ServingMetrics,
     mark_submitted,
 )
+from mstar.observability.tracing import (
+    RequestSpan,
+    RequestTracing,
+    require_tracing,
+)
 from mstar.profile.display import pretty_print_profile
 from mstar.profile.format import OutputInfo, RequestProfile, RequestTiming
 from mstar.utils import cpus, knobs, profiler
@@ -335,6 +340,7 @@ class PendingRequest:
     input_modalities: list[str]
     output_modalities: list[str]
     profile: RequestProfile
+    trace: RequestSpan | None = None
     event: threading.Event = field(default_factory=threading.Event)
     # Unread outputs; a streaming consumer takes ownership of each drained list.
     chunks: list[ResultChunk] = field(default_factory=list)
@@ -576,6 +582,7 @@ class APIServer:
         self.log_stats_file = log_stats_file
         # Prometheus metrics; None until enable_metrics().
         self.metrics: ServingMetrics | None = None
+        self.tracing: RequestTracing | None = None
 
         # Kept so the OpenAI-compatible layer can look up the per-model adapter
         # (``model_name``) and query model-level metadata such as the audio
@@ -817,6 +824,11 @@ class APIServer:
         self.preprocess_worker.report_preprocess_finish()
         self.preprocess_worker.enable_worker_metrics()
 
+    def enable_tracing(self, endpoint: str) -> None:
+        """Trace requests after warmup, using the existing timing reports."""
+        self.tracing = RequestTracing(self.model_name, endpoint)
+        self.preprocess_worker.report_preprocess_finish()
+
     # ----------------------------------------------------------
     # Submitting a request
     # ----------------------------------------------------------
@@ -850,6 +862,7 @@ class APIServer:
         file_streams: dict[str, list[str | None]] | None = None,
         raw_inputs: dict[str, list[torch.Tensor]] | None = None,
         report_usage: bool = False,
+        traceparent: str | None = None,
     ) -> str:
         """Build a :class:`NewRequestConductor` and send it to the conductor.
 
@@ -936,6 +949,7 @@ class APIServer:
             self._check_call_input(input_bytes)
 
         # Register pending request
+        child_traceparent = None
         with self.request_lock:
             if self.fatal_error is not None:
                 raise HTTPException(status_code=503, detail=self.fatal_error)
@@ -957,6 +971,11 @@ class APIServer:
                 input_bytes=input_bytes,
                 report_usage=report_usage,
             )
+            if self.tracing is not None:
+                self.pending_requests[key].trace = self.tracing.start(
+                    self.pending_requests[key], key, traceparent,
+                )
+                child_traceparent = self.pending_requests[key].trace.traceparent
         if self.metrics is not None:
             mark_submitted()
 
@@ -973,6 +992,7 @@ class APIServer:
             ends=ending,
             streaming=streaming,
             raw_inputs=raw_inputs,
+            traceparent=child_traceparent,
         ))
 
         request_log.debug(
@@ -1919,11 +1939,15 @@ class APIServer:
         """Count a request that just left ``pending_requests``. Only the
         caller whose ``pop`` returned it calls this, so each request counts
         once; callers must NOT hold ``request_lock``."""
-        if self.metrics is None:
-            return
         if req.error is not None:
             outcome = "error"
-        self.metrics.record(req, outcome)
+        if self.tracing is not None:
+            try:
+                self.tracing.finish(req, outcome)
+            except Exception:
+                logger.exception("Could not finish request trace")
+        if self.metrics is not None:
+            self.metrics.record(req, outcome)
 
     def _finalize_profile(self, req: PendingRequest) -> None:
         """Stamp the finish time, attach output totals, and emit the report.
@@ -3211,6 +3235,10 @@ def main(argv: list[str] | None = None):
         help="Serve Prometheus metrics at /metrics (needs mstar-ai[metrics])",
     )
     parser.add_argument(
+        "--otlp-traces-endpoint", type=str, default=None,
+        help="Export request traces to this OTLP traces endpoint (needs mstar-ai[tracing])",
+    )
+    parser.add_argument(
         "--python-frontend", action="store_true",
         help="Serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
              "of mstar-server, the default",
@@ -3228,6 +3256,11 @@ def main(argv: list[str] | None = None):
         parser.error("--python-frontend serves without mstar-server, so it takes no --rust-frontend(-bin)")
     if args.enable_metrics and MISSING_DEPENDENCY is not None:
         parser.error(INSTALL_HINT)
+    if args.otlp_traces_endpoint:
+        try:
+            require_tracing()
+        except (RuntimeError, ValueError) as exc:
+            parser.error(str(exc))
     if args.socket_path_prefix is None:
         args.socket_path_prefix = per_port_socket_prefix(args.port)
 
@@ -3349,6 +3382,8 @@ def main(argv: list[str] | None = None):
             _run_warmup_requests(api_server, warmups, replicas, cache_dir=args.cache_dir)
         if args.enable_metrics:
             api_server.enable_metrics()
+        if args.otlp_traces_endpoint:
+            api_server.enable_tracing(args.otlp_traces_endpoint)
         if not args.python_frontend:
             import tempfile
 
@@ -3426,6 +3461,8 @@ def main(argv: list[str] | None = None):
             shutil.rmtree(bridge_dir, ignore_errors=True)
         if api_server is not None:
             api_server.cleanup()
+            if tracing := getattr(api_server, "tracing", None):
+                tracing.shutdown()
         ws_frames.stop()
         _shutdown_conductor_process(conductor_proc)
     # A worker or conductor death is a failed run. A SIGINT stop still exits 0.
