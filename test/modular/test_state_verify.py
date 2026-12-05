@@ -133,12 +133,16 @@ class _Row(NamedTuple):
 
 
 class _Count:
-    """A correction of ``rids`` whose step has run: ``delta`` tokens each, or what the row ``delta`` reads."""
+    """A correction of ``rids`` whose step has run: ``delta`` tokens each, or what the row ``delta`` reads. It is due
+    at the next admit, as a step's is where the next step is planned once its counts land."""
 
     label = "main"
 
     def __init__(self, delta, *rids):
         self._delta, self.rids = delta, rids
+
+    def due(self):
+        return True
 
     def delta(self, rid):
         return self._delta.delta() if isinstance(self._delta, _Row) else self._delta
@@ -738,7 +742,7 @@ def test_a_request_left_out_of_the_next_step_still_gets_its_count(_kv):
     assert (_stored(_kv, "a"), _stored(_kv, "b")) == (SPAN, 1), (
         "every admit applies every held count, so b's can't wait until a later step reuses its table"
     )
-    assert _kv._deferred == {}
+    assert not _kv._deferred
 
 
 @pytest.mark.parametrize("unreadable", ["overwritten", "tp_ranks_apart"])
@@ -761,16 +765,17 @@ def test_a_count_read_that_raises_keeps_the_count_held(_kv, monkeypatch, unreada
         for _ in range(2):
             with pytest.raises(RuntimeError):
                 admit()
-            assert resource._deferred == {"a": held}, "a count read that raises would drop the count"
+            assert resource._deferred._held == {held: {"a"}}, "a count read that raises would drop the count"
     assert (_stored(_kv), rope._counters["a"]["main"]) == (SPAN, SPAN), "the pages and the positions would move apart"
 
 
 def test_a_victim_s_count_is_applied_before_its_offload_or_drop(_kv):
+    _kv._cpu_pool = host._HostPool(64)
     _grow(_kv, SPAN + 2, SPAN + 2)
     _kv.defer_correct_len(_Count(-2, "a"))
     _kv.defer_correct_len(_Count(-1, "b"))
     _kv.offload("a")
-    assert _stored(_kv, "a") == SPAN, "an offload copies the stream at its settled length"
+    assert _hosted(_kv) == SPAN, "an offload copies the stream at its settled length"
     _kv.check_drop("b", SPAN + 1)
     assert _stored(_kv, "b") == SPAN + 1, "a drop is checked against the settled length"
 
@@ -781,7 +786,7 @@ def test_a_32_row_correction_is_held_with_no_object_per_row(_kv):
     for resource in (_kv, rope):
         alive = _left_alive(lambda resource=resource: resource.defer_correct_len(count))
         assert alive < 4, f"holding one step's correction left {alive} objects alive"
-        assert set(resource._deferred.values()) == {count} and len(resource._deferred) == 32
+        assert resource._deferred._held == {count: set(count.rids)}
 
 
 def test_one_request_s_count_is_applied_without_the_rest_of_its_step_s(_kv):
@@ -791,7 +796,7 @@ def test_one_request_s_count_is_applied_without_the_rest_of_its_step_s(_kv):
     _kv.defer_correct_len(count)
     _kv.check_drop("a", SPAN)
     assert (_stored(_kv, "a"), _stored(_kv, "b")) == (SPAN, SPAN + 2), "the drop check moved a stream it wasn't asked"
-    assert _kv._deferred == {"b": count}
+    assert _kv._deferred._held == {count: {"b"}}
     _grow(_kv, 1)
     assert _stored(_kv, "b") == SPAN, "the next admit applies what the step still holds"
 
@@ -869,7 +874,7 @@ def test_a_removed_or_reset_request_leaves_no_count(_kv):
     for resource in (_kv, rope):
         resource.remove_request("a")
         resource.reset_request("b")
-        assert resource._deferred == {}, "a recycled handle must not inherit a count"
+        assert not resource._deferred, "a recycled handle must not inherit a count"
 
 
 def test_position_waits_for_a_pending_count():
@@ -881,7 +886,7 @@ def test_position_waits_for_a_pending_count():
     assert rope.position("a", "main") == 5, "a position read after a verify step waits for its count"
     rope.admit(PositionStep(segments=(Segment("b", "main", 1),)), StepContext(
         request_ids=("b",), graph_walk="decode", slot=0, capture=False))
-    assert rope._counters["b"]["main"] == 5 and rope._deferred == {}, "the next admit applies every held count"
+    assert rope._counters["b"]["main"] == 5 and not rope._deferred, "the next admit applies every held count"
 
 
 # Verify on a Value

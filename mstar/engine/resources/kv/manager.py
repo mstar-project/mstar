@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -24,6 +24,7 @@ from mstar.engine.resources.base import (
     Residency,
     StepAllowance,
 )
+from mstar.engine.resources.corrections import Correction, HeldCorrections
 from mstar.engine.resources.kv.arena import PageArena, StreamPages, columns_from_raw, new_page_arena, plan_columns
 from mstar.engine.resources.kv.cache import GroupPages, KVCache, held_pages, on_pages
 from mstar.engine.resources.kv.config import (
@@ -572,17 +573,6 @@ class _SlotBuffer:
         self.zero_prefix = buffer.numel()  # allocated zeroed
 
 
-class Correction(Protocol):
-    """A verify step's moves of the ``label`` stream of each request in ``rids``, known once the step has run on the
-    device."""
-
-    label: str
-    rids: Collection[str]
-
-    def delta(self, rid: str) -> int:
-        """The tokens the request's stream moves by, which waits for the step's counts to reach the host."""
-
-
 class KVManager(AttentionResource):
     prefix_skip_safe = True
     # written through an exchange (`sequence_shard`): the step's every token, or a ring's own ones
@@ -680,8 +670,9 @@ class KVManager(AttentionResource):
         # Each request whose layout holds a retention that can release, with each such label's policy, which its commit
         # applies. One that can't release at the pool's length keeps every entry, as no retention does.
         self._retentions: dict[str, dict[str, RetentionPolicy]] = {}
-        # rid -> label -> a verify step's correction of the stream, which waits for the next admit, offload or drop
-        self._deferred: dict[str, Correction] = {}
+        # each verify step's correction of its streams, which waits for the admit it falls due at, or its request's
+        # offload or drop
+        self._deferred = HeldCorrections()
         # dropped request -> what it returns with, until its rebuild lands
         self._dropped: dict[str, Dropped] = {}
         # rebuilt request -> the tokens it had written when its rebuild landed
@@ -2143,7 +2134,8 @@ class KVManager(AttentionResource):
 
     def admit(self, step: KVStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
-            self._apply_deferred()
+            with self._lock:
+                self._deferred.apply_due(self.correct_len)
         if self._preplanned and not ctx.is_preplan:
             if self._preplan_key == self._plan_key(step, ctx):
                 # pages were already reserved by the preplan pass — and the record
@@ -3140,26 +3132,12 @@ class KVManager(AttentionResource):
         return None if self._comm_group is None else self._comm_group.tp_group
 
     def defer_correct_len(self, correction: Correction) -> None:
-        """Move each of the correction's streams through `correct_len` before anything next reads its length: at the
-        next `admit`, `offload` or `check_drop`. The pool holds the step's one correction under each of its requests."""
+        """Move each of the correction's streams through `correct_len` once it falls due: at an `admit`, or at its
+        request's offload or drop, which take the stream at the length it settles at. Until then the request isn't
+        settled (`in_step`), and neither moves it. A move whose count read raises stays held, and the next admit raises
+        again."""
         with self._lock:
-            for rid in correction.rids:
-                assert rid not in self._deferred, (
-                    f"KV {self.name}: a second correction of {rid} before the first applied"
-                )
-                self._deferred[rid] = correction
-
-    def _apply_deferred(self, rids: Collection[str] | None = None) -> None:
-        """Apply the held corrections of ``rids``, or every one. An admit applies every one, not only its step's
-        rows, so a request the next steps leave out can't find its verify step's count table reused. A correction
-        whose count read raises stays held, and the next admit raises again."""
-        with self._lock:
-            for rid in list(self._deferred) if rids is None else rids:
-                correction = self._deferred.get(rid)
-                if correction is not None:
-                    delta = correction.delta(rid)
-                    del self._deferred[rid]
-                    self.correct_len(rid, correction.label, delta)
+            self._deferred.hold(correction)
 
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
@@ -3547,12 +3525,15 @@ class KVManager(AttentionResource):
         return Residency.ON_HOST if self.is_offloaded(rid) else Residency.RESIDENT
 
     def in_step(self, rid: str) -> bool:
+        """Whether a step or a read is in flight on ``rid``'s pages, or a verify step's correction of it waits for a
+        step still to commit. A TP follower replays rank 0's move of it only after: rank 0 moved it settled, and its
+        corrections fall due at the same commit here."""
         with self._lock:
-            return any(stream.step_in_flight or stream.read_pending for stream in self._streams[rid].values())
+            return not self._deferred.settled(rid) or any(
+                stream.step_in_flight or stream.read_pending for stream in self._streams[rid].values()
+            )
 
     def check_drop(self, rid: str, tokens: int) -> str | None:
-        if self._deferred:
-            self._apply_deferred((rid,))
         if self._world_size > 1 and not self._counts:
             return (
                 f"KV {self.name}: dropping {rid} on one of {self._world_size} ranks "
@@ -3566,9 +3547,11 @@ class KVManager(AttentionResource):
         with self._lock:
             if rid in self._guaranteed or not self._movable(rid):
                 return (
-                    f"KV {self.name}: {rid} is guaranteed, has a step or a read in flight on its pages, or holds a "
-                    "lease no walk's admit has taken over"
+                    f"KV {self.name}: {rid} is guaranteed, has a step or a read in flight on its pages, holds a verify "
+                    "step's correction not due yet, or holds a lease no walk's admit has taken over"
                 )
+            # due, since it is movable: the drop is checked against the length they settle at
+            self._deferred.apply_request(rid, self.correct_len)
             if self._rebuilt.get(rid, -1) >= self._written(rid):
                 return f"KV {self.name}: {rid} has written nothing since its rebuild landed, which a drop would waste"
             if not self._overrides[rid].rebuildable:
@@ -3701,8 +3684,6 @@ class KVManager(AttentionResource):
         A victim `preempt` chose that doesn't move comes off its earmark with
         nothing freed.
         """
-        if self._deferred:
-            self._apply_deferred((rid,))
         if self._cpu_pool is None or rid not in self._streams:
             return 0
         claimed, read_futures = self._claim_for_offload(rid)
@@ -3781,6 +3762,11 @@ class KVManager(AttentionResource):
             # A stream offloaded before `plan` copies its cached image end would reload without it.
             if any(stream is pending for stream in streams.values() for _, pending in self._image_ends):
                 return [], []
+            # Its verify steps' corrections, under the lock of the claim: the host copy keeps the length they settle
+            # at. One not due yet waits for a step still to commit (`_movable`), as a step in flight does.
+            if not self._deferred.settled(rid):
+                return [], []
+            self._deferred.apply_request(rid, self.correct_len)
             for label, stream in streams.items():
                 if stream.offloaded or not stream.page_indices:
                     continue
@@ -4251,7 +4237,7 @@ class KVManager(AttentionResource):
             if stream.read_future is not None:
                 wait([stream.read_future])
         with self._lock:
-            self._deferred.pop(rid, None)
+            self._deferred.forget(rid)
             for stream in self._streams.get(rid, {}).values():
                 assert not stream.offloaded and stream.host_copy is None, (
                     f"KV {self.name}: reset {rid}, whose pages are on their way to or from the host"
@@ -4314,7 +4300,7 @@ class KVManager(AttentionResource):
             self._looked_up.discard(rid)
             self._overrides.pop(rid, None)
             self._retentions.pop(rid, None)
-            self._deferred.pop(rid, None)
+            self._deferred.forget(rid)
             self._classify(rid, guaranteed=False)
             self._footprints.pop(rid, None)
             self._dropped.pop(rid, None)
@@ -5172,10 +5158,12 @@ class KVManager(AttentionResource):
         it waits holding its allotment with no page written, when moving it only undoes its admission. ``rid``
         also stays while it holds a lease, until a walk's admit takes the lease over. The probe that took the lease
         moved the position counter, which a smaller hit after a move couldn't move back, and a walk the cache served
-        keeps its KV only in the lease."""
+        keeps its KV only in the lease. Nor does a move take it while it holds a verify step's correction not due
+        yet: its length waits for a step still to commit, and applying the correction early on rank 0 alone would
+        set its TP followers' plans apart."""
         if rid in self._guaranteed and not (rid in self._stalled and self._unwritten(rid)):
             return False
-        return rid not in self._dropped and not any(
+        return rid not in self._dropped and self._deferred.settled(rid) and not any(
             stream.step_in_flight or stream.read_pending or stream.lease is not None
             for stream in self._streams[rid].values()
         )

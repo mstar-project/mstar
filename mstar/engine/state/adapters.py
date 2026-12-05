@@ -1400,13 +1400,21 @@ class _CountTable:
 
 class _Counts:
     """A verify step's `Correction`: each request of ``rows`` moves back by the entries of its row's verify block it
-    didn't keep. The counts are read from the step's table when the first request is applied. A read that raises
-    keeps nothing, so every later read of the step's rows raises too."""
+    didn't keep, once ``run`` has committed ``due_after`` steps of its array. The counts are read from the step's table
+    when the first request is applied. A read that raises keeps nothing, so every later read of the step's rows raises
+    too."""
 
-    def __init__(self, table: _CountTable, number: int, label: str, spans: tuple[int, ...], rows: dict[Any, int]):
+    def __init__(
+        self, table: _CountTable, number: int, label: str, spans: tuple[int, ...], rows: dict[Any, int],
+        run: "RewindRun", due_after: int,
+    ):
         self._table, self._number, self._spans, self._done = table, number, spans, table.landed
         self.label, self.rids, self._rows = label, rows.keys(), rows
+        self._run, self._due_after = run, due_after
         self._kept: list[int] | None = None
+
+    def due(self) -> bool:
+        return self._run.commits >= self._due_after
 
     def delta(self, rid: Any) -> int:
         if self._kept is None:
@@ -1435,10 +1443,21 @@ class _Counts:
 
 class RewindRun(VerifyRun):
     """The verify steps of a paged array. Each settles into a count table on the host: one per capture slot, made at
-    capture, and two for eager steps, by the parity of the step's number."""
+    capture, and for eager steps one per commit a correction waits through, two at least.
 
-    def __init__(self, handle: ArrayHandle, kv: Any):
+    A step's correction falls due ``lag`` of the array's commits after its own: 1 where the next step is planned once
+    this one's counts are on the host, so they apply at the next admit, and 2 where it is planned while this one runs,
+    so a request holds this step's correction and the next one's. The commits are numbered the same on every TP rank,
+    so every rank applies a count at the same admit. Lag 2 only moves the host's lengths: it is right where the step
+    planned ahead places its entries after the ones this step kept, on the device, and every model today runs lag 1."""
+
+    def __init__(self, handle: ArrayHandle, kv: Any, lag: int = 1):
         super().__init__(handle)
+        if lag < 1:
+            raise ValueError(f"a verify step's correction falls due at an admit after its commit, and lag is {lag}")
+        self.lag = lag
+        # the array's steps committed outside capture
+        self.commits = 0
         self._kv = kv
         self._device = kv.layer_view(0).device
         # under MSTAR_KV_DEBUG_ASSERTS, the pool's TP group, whose ranks must settle the same counts
@@ -1465,7 +1484,9 @@ class RewindRun(VerifyRun):
         _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
         lease = ctx.slot_lease
         captured = lease is not None and lease.bucket is not None
-        key = (lease.slot, lease.bucket) if captured else ("eager", (self._number + 1) % 2)
+        # By the commit it will be, as its correction falls due: commit c's applies by the admit of commit c + lag's
+        # step, ahead of that step's begin taking its table, and a step that never commits counts toward neither.
+        key = (lease.slot, lease.bucket) if captured else ("eager", (self.commits + 1) % max(2, self.lag))
         table = self._tables.get(key)
         if table is None or (not captured and table.rows < len(segments)):
             table = self._tables[key] = _CountTable(len(segments), self._ranks, self._device)
@@ -1522,24 +1543,28 @@ class RewindRun(VerifyRun):
             raise self.handle._refusal("a verify step ends with no settle, and its pages keep every entry it added")
 
     def commit(self, ctx) -> None:
-        if self._table is None or ctx.capture:
+        if ctx.capture:
             return
         rows: dict[Any, int] = {}
-        for row, segment in enumerate(self._segments):
+        for row, segment in enumerate(self._segments if self._table is not None else ()):
             if ctx.is_real_row(segment.request_id):
                 assert segment.request_id not in rows, (
                     f"a verify step with two rows of request {segment.request_id}, and its count table holds one row "
                     "per request"
                 )
                 rows[segment.request_id] = row
-        if not rows:
-            return
-        spans = tuple(segment.span for segment in self._segments)
-        # one object for the step, which both resources hold until they apply it
-        counts = _Counts(self._table, self._number, self._segments[0].label, spans, rows)
-        self._kv.defer_correct_len(counts)
-        if self.handle.positions is not None:
-            self.handle.positions.defer_correct_len(counts)
+        if rows:
+            spans = tuple(segment.span for segment in self._segments)
+            # One object for the step, which both resources hold until they apply it, held before this commit counts:
+            # the resources' check that a row holds no correction its step's admit should have applied reads the
+            # clock that admit read.
+            counts = _Counts(
+                self._table, self._number, self._segments[0].label, spans, rows, self, self.commits + self.lag,
+            )
+            self._kv.defer_correct_len(counts)
+            if self.handle.positions is not None:
+                self.handle.positions.defer_correct_len(counts)
+        self.commits += 1
 
 
 class Holes(OpBinding):

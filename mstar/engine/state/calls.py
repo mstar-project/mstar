@@ -76,7 +76,7 @@ class VerifyRun:
         """Refuse a verify step whose calls didn't settle it, in an eager step or at capture."""
 
     def commit(self, ctx) -> None:
-        """Hand the resources what a committed verify step kept."""
+        """Hand the resources what a verify step kept, before they commit it."""
 
 
 class ArrayHandle(StepHandle):

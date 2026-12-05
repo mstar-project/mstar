@@ -1089,11 +1089,10 @@ The spec types are:
        leader the node that runs every walk any of its nodes runs, ``LLM`` for BAGEL under CFG
        parallel, and none where no node or several do.
        ``correct_len(rid, label, delta)`` moves a stream's length between steps, never
-       between a step's admit and commit. A speculative verify step commits its whole block,
-       and the next ``declare_step`` takes its rejected tail back (``delta < 0``) before
-       admit. The caller also calls the position resource's ``correct_len``, which doesn't
-       move by itself. A cache with KV groups refuses it. GLM-5.2's MTP is the user, and
-       this is interim until draft-verify is an engine resource (#1195).
+       between a step's admit and commit. A verify step commits its whole block, and its
+       ``settle`` takes the rejected tail back (``delta < 0``) through it, beside the position
+       resource's ``correct_len``, once the step's correction falls due (see
+       ``ArrayStep(verify=True)`` below). A cache with KV groups refuses it.
    * - ``KVSpec(config=RingKVConfig(...))``
      - A fixed-capacity frame ring. It adds ``tokens_per_frame``, one
        ``RingKVLayerConfig`` per layer, and the deployment-tunable ``num_sessions``.
@@ -2494,8 +2493,11 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   label, kept, with no forks or placeholders. The forward calls ``settle(h, kept)`` once, and
   row r keeps the first ``kept[r]`` entries of its block, the rest being as if never added. A
   verify step that ends without a ``settle`` raises. The pool and the position counter apply
-  the counts at their next admit, or sooner where an offload, a drop or ``position()`` needs
-  them.
+  each step's counts at the admit they fall due at: the next one, where the next step is
+  planned once the counts land. Where steps are planned ahead of their counts, they fall due
+  later, and a request holds one correction per verify step still to settle, applied in step
+  order. ``position()`` applies those due, an offload or a drop applies them before it copies
+  or frees the stream, and neither takes a request holding one not due yet.
   An array whose ``verify_span`` is above 1 takes no read that sees a step whole, since a
   settle keeps only part of the step's adds, unless the read declares ``scratch_only=True``:
   it reads only the step's scratch adds of its layer, and nothing it returns feeds an add the

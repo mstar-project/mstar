@@ -2716,8 +2716,9 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, data.shape)
             data.graph.replay()
             if step is not None:
-                self._step_runner.commit(step)
+                # the handles first, as `Engine._drive_step` commits them
                 step.commit_calls()
+                self._step_runner.commit(step)
         finally:
             self._dummy_rows.reset(data.dummy_rids[real_bs:data.shape.bs])
 

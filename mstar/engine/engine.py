@@ -2605,8 +2605,11 @@ class Engine:
                 range_push("engine.commit")
             t0 = phase_start()
             try:
-                self._runner.commit(step)
+                # The handles first: a verify step's correction must be held before the pool's commit clears the
+                # step's in-flight mark, which lets an offload claim the stream (or a TP follower replay one) at the
+                # length the correction moves.
                 step.commit_calls()
+                self._runner.commit(step)
                 batch.committed = step
                 if submodule_mgmt.resident is not None:
                     submodule_mgmt.resident.commit(step, ctx)
