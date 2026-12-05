@@ -48,7 +48,7 @@ class Qwen3Model(DeclaredDecoderModel):
         planning, so a draft block verifies synchronously)."""
         super().__init__(model_path_hf, cache_dir)
         self.accelerator_graph = bool(accelerator_graph)
-        self.hf_config = hf = json.loads((Path(self.local_dir) / "config.json").read_text())
+        hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
         self.draft = self.parse_draft(draft)
