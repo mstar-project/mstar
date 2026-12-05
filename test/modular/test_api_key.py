@@ -112,7 +112,7 @@ class _GlmServer:
         self.served_models = ServedModels.of(self.model_name, None)
         self.model = types.SimpleNamespace(
             get_output_sample_rate=lambda modality="audio": 24000,
-            process_prompt=lambda *a, **kw: {"text_inputs": [types.SimpleNamespace(numel=lambda: 3)]})
+            count_prompt_tokens=lambda *a, **kw: 3)
 
     def submit_request(self, **kw):
         return kw["request_id"]

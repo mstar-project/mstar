@@ -354,14 +354,7 @@ class Glm52Model(ByteLevelTextOutput, Model):
                     f"MTP drafting is greedy only (temperature={sampling.temperature}, "
                     f"repetition_penalty={sampling.repetition_penalty}); serve with mtp_num_draft_tokens: 0"
                 )
-        if self._tokenizer_mode == "byte":
-            # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO;
-            # the reply prefix (a forced tool call) follows the prompt
-            vocab = self.config.vocab_size
-            text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
-            input_ids = torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
-        else:
-            input_ids = render_chat_template(self.tokenizer, prompt, prompt_parts, kwargs, GLM_TEMPLATE_KWARGS)
+        input_ids = self._prompt_ids(prompt, prompt_parts, kwargs)
 
         # here, in the data worker, a ValueError reaches the client as a 400
         if input_ids.numel() > self.config.max_prompt_tokens:
@@ -377,6 +370,26 @@ class Glm52Model(ByteLevelTextOutput, Model):
         return ProcessPromptOutput(
             {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
         )
+
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],
+        output_modalities: list[str],
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        # the prompt process_prompt renders, past max_prompt_tokens too
+        return 0 if prompt is None else self._prompt_ids(prompt, prompt_parts, kwargs).numel()
+
+    def _prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, kwargs: dict) -> torch.Tensor:
+        if self._tokenizer_mode == "byte":
+            # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO;
+            # the reply prefix (a forced tool call) follows the prompt
+            vocab = self.config.vocab_size
+            text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
+            return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
+        return render_chat_template(self.tokenizer, prompt, prompt_parts, kwargs, GLM_TEMPLATE_KWARGS)
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,

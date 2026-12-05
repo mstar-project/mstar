@@ -788,23 +788,22 @@ class RustFrontendBridge:
         self.loop.create_task(run())
 
     def _count_tokens(self, msg: dict) -> None:
-        """``/v1/messages/count_tokens``: the tokens the model's own
-        ``process_prompt`` renders the submission's prompt to, called as the data
-        worker calls it and off the loop; or the error the Python route answered
-        (``exception_status_text``)."""
+        """``/v1/messages/count_tokens``: the tokens the model renders the
+        submission's prompt to, counted as the Python route counts them
+        (``serving_messages.prompt_tokens``, on its counting threads); or the
+        error the Python route answered (``exception_status_text``)."""
+        from mstar.api_server.openai import serving_messages
+
         reply = {"t": "count_tokens", "rid": msg.get("rid"), "sub": msg.get("sub"), "data": b"", "metadata": {}}
 
         async def run() -> None:
             try:
                 parts = msg.get("prompt_parts")
-                tensors = await asyncio.to_thread(
-                    self.server.model.process_prompt, msg.get("text"), list(msg.get("input_modalities") or []),
-                    list(msg.get("output_modalities") or ["text"]),
-                    prompt_parts=[PromptPart(**p) for p in parts] if parts else None,
-                    **dict(msg.get("model_kwargs") or {}))
-                # a model that also lays out its KV returns a ProcessPromptOutput
-                tensors = getattr(tensors, "new_input_tensors", tensors)
-                reply["metadata"] = {"input_tokens": sum(t.numel() for t in tensors.get("text_inputs", []))}
+                n = await serving_messages.on_counting_threads(
+                    serving_messages.prompt_tokens, self.server.model, msg.get("text"),
+                    list(msg.get("input_modalities") or []), list(msg.get("output_modalities") or ["text"]),
+                    [PromptPart(**p) for p in parts] if parts else None, dict(msg.get("model_kwargs") or {}))
+                reply["metadata"] = {"input_tokens": n}
             except Exception as exc:  # noqa: BLE001 — the call fails, the bridge goes on
                 status, text = exception_status_text(exc, "/v1/messages/count_tokens", log=logger)
                 reply["metadata"] = {"error": {"status": status, "message": text}}

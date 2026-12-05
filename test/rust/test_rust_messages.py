@@ -27,6 +27,7 @@ from test_rust_glm_chat import (
     _glm_stack,
     _GlmStub,
     _pieces,
+    _python_answer,
     _python_side,
     _rust_answer,
     _translated_alike,
@@ -392,9 +393,9 @@ COUNT_CASES = {
 
 @pytest.mark.parametrize("case", sorted(COUNT_CASES))
 def test_count_tokens_counts_the_prompt_python_rendered(case, servers, tmp_path):
-    """Asks the model's ``process_prompt`` (here one that counts its arguments)
-    for the prompt the chat renders, so the count matches only for the same
-    rendered request."""
+    """Asks the model's ``count_prompt_tokens`` (here one that counts its
+    arguments) for the prompt the chat renders, so the count matches only for
+    the same rendered request."""
     pytest.importorskip("pydantic")
     from test_rust_openai_adapters import _python_request
 
@@ -408,11 +409,52 @@ def test_count_tokens_counts_the_prompt_python_rendered(case, servers, tmp_path)
         except ValueError as e:
             want = str(e)
         else:
-            rendered = _CountingModel().process_prompt(args.text, args.input_modalities, args.output_modalities,
-                                                       prompt_parts=args.prompt_parts, **args.model_kwargs)
-            assert (status, answer) == (200, {"input_tokens": rendered["text_inputs"][0].numel()})
+            rendered = _CountingModel().count_prompt_tokens(args.text, args.input_modalities, args.output_modalities,
+                                                            prompt_parts=args.prompt_parts, **args.model_kwargs)
+            assert (status, answer) == (200, {"input_tokens": rendered})
             return
     assert (status, answer["error"]["message"]) == (400, want)
+
+
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_count_tokens_counts_a_prompt_past_the_serving_limit_on_both(model):
+    """The real GLM, in its reduced byte mode, behind both frontends: a prompt
+    generation refuses is counted, alike."""
+    from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
+    from mstar.model.glm52.glm52_model import Glm52Model
+
+    if model == "glm52":
+        real = Glm52Model("", tokenizer_mode="byte", config_variant="full")
+        limit = real.config.max_prompt_tokens
+    else:
+        real = Glm5NextModel(model_path_hf="", tokenizer_mode="byte")
+        limit = real.config.context_limit
+    body = {"model": model, "messages": [{"role": "user", "content": "x" * (limit + 1)}]}
+    stub = _GlmStub()
+    stub.model = real
+    with _glm_stack(model, stub) as (port, _upload):
+        (status, answer), _, submitted = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
+    py = _python_answer("/v1/messages/count_tokens", body, [], "stop", model=real)
+    assert (status, answer) == (py.status, json.loads(py.data))
+    assert status == 200 and answer["input_tokens"] > limit and submitted is None
+
+
+def test_count_tokens_checks_the_lora_adapter_on_both():
+    """With LoRA served, an adapter the deployment does not serve is generation's
+    400 on both, and one it serves is counted alike."""
+    from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
+    from mstar.api_server.served_models import ServedModels
+
+    served = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32}, lora=True)
+    stub = _GlmStub()
+    stub.model = _CountingModel()
+    with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
+        for name in ("sql", "no-such-adapter"):
+            body = {"model": name, "messages": [{"role": "user", "content": "hi"}]}
+            (status, answer), _, _ = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
+            py = _python_answer("/v1/messages/count_tokens", body, [], "stop", served=served, model=_CountingModel())
+            assert (status, answer) == (py.status, json.loads(py.data)), name
+            assert status == (200 if name == "sql" else 400)
 
 
 # name: (model, request fields, the model's reply, its finish reason, whether the frontend ends it)
