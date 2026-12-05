@@ -98,8 +98,8 @@ def _read(mask, **fields) -> Read:
     (lambda: Bidirectional(kept_window=True, whole_pages=1), "Bidirectional.whole_pages must be a bool, got 1"),
     (lambda: Bidirectional(whole_pages=True), "Bidirectional.whole_pages cuts a kept window, and kept_window is False"),
     (lambda: KeptWindow(-1, window=4), "KeptWindow.sink must be an int >= 0, got -1"),
-    (lambda: KeptWindow(2, window=-1), "KeptWindow.window must be an int >= 1, got -1"),
-    (lambda: KeptWindow(2, window=0), "KeptWindow.window must be an int >= 1, got 0"),
+    (lambda: KeptWindow(2, window=-1), "KeptWindow.window must be an int >= 0, got -1"),
+    (lambda: KeptWindow(0, window=0), "KeptWindow keeps nothing: its sink and its window are both 0"),
     (lambda: KeptWindow(2.0, window=4), "KeptWindow.sink must be an int >= 0, got 2.0"),
     (lambda: KeptWindow(True, window=4), "KeptWindow.sink must be an int >= 0, got True"),
     (lambda: FrameWindow(0, frames=16), "FrameWindow.tokens must be a positive int, got 0"),
@@ -925,3 +925,28 @@ def test_a_removed_request_leaves_its_retention_behind():
     assert "a" in pool._retentions, "a reset keeps the request's layout, and so its policy"
     pool.remove_request("a")
     assert "a" not in pool._retentions
+
+
+def test_a_request_s_kept_window_still_refuses_no_window():
+    """A sink alone is an unbounded array's base; the rolling store keeps a window of at least one entry."""
+    with pytest.raises(RuntimeError, match=r"kept_windows\['self_attn'\] keeps no window"):
+        kv_layouts([_rolling_array()], {"dit_kv": {"main": Layout(growth=(("rollout", CHUNK),), kept_windows={
+            "self_attn": KeptWindow(SINK, window=0),
+        })}}, {})
+
+
+def test_a_request_s_kept_window_refuses_a_growing_base():
+    """A request's layout gives its sizes whole, so nothing grows them."""
+    with pytest.raises(RuntimeError, match=r"kept_windows\['self_attn'\]\.grows is 'sink'"):
+        kv_layouts([_rolling_array()], {"dit_kv": {"main": Layout(growth=(("rollout", CHUNK),), kept_windows={
+            "self_attn": KeptWindow(SINK, window=WINDOW, grows="sink"),
+        })}}, {})
+
+
+def test_the_rolling_store_refuses_last_first():
+    """The rolling store keeps a step's adds in order, so it can't cut them last-first."""
+    with pytest.raises(ValueError, match=r"reads\['self_attn'\]\.mask\.last_first, and the rolling store keeps a "
+                                         r"step's adds in order"):
+        build_specs([_array("dit_kv", reads={
+            "self_attn": _read(Bidirectional(kept_window=True, last_first=True)),
+        }, max_len=4096)])
