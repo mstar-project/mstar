@@ -1,6 +1,7 @@
 """The old documentation URLs redirect to the Mintlify site, and links into the site resolve."""
 
 import hashlib
+import importlib.util
 import json
 import os
 import re
@@ -23,6 +24,9 @@ GUIDE_LINK = re.compile(r'(?:\]\(|href=")([^\s)"]+)')
 REPO_REFERENCE = re.compile(r"docs/mintlify/([\w./-]+\.\w+)(?:#([\w-]+))?")
 LIVE_REFERENCE = re.compile(r"https://docs\.m-star\.org(/[\w./-]*)?(?:#([\w-]+))?")
 SPHINX_SOURCE = re.compile(r"(?<![\w/.-])docs/[\w./-]+\.rst\b")
+_SPEC = importlib.util.spec_from_file_location("freeze_docs", ROOT / "scripts/freeze_docs.py")
+freeze_docs = importlib.util.module_from_spec(_SPEC)
+_SPEC.loader.exec_module(freeze_docs)
 
 
 def mdx_anchors(path):
@@ -44,24 +48,10 @@ def guide_file(path):
     return target if target.suffix and target.is_file() else Path(f"{target}.mdx")
 
 
-def nav_pages(nav):
-    if isinstance(nav, str):
-        yield nav
-    elif isinstance(nav, list):
-        for item in nav:
-            yield from nav_pages(item)
-    elif isinstance(nav, dict):
-        for key in ("pages", "groups", "tabs", "anchors", "root"):
-            yield from nav_pages(nav.get(key, []))
-
-
 def main_pages():
-    """Every page except the release copies scripts/freeze_docs.py adds to the version menu.
+    """Every page except the release copies scripts/freeze_docs.py writes under v<version>/.
     A frozen copy is not edited afterwards, so these checks leave it alone."""
-    nav = json.loads((SITE / "docs.json").read_text())["navigation"]
-    frozen = {(SITE / f"{page}.mdx").resolve() for version in nav.get("versions", [])
-              if version["version"] != "main" for page in nav_pages(version)}
-    return {path.resolve() for path in SITE.rglob("*.mdx")} - frozen
+    return {path.resolve() for path in SITE.rglob("*.mdx") if not freeze_docs.is_frozen(path.relative_to(SITE))}
 
 
 class RedirectPage(HTMLParser):

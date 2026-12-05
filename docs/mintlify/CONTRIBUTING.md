@@ -134,15 +134,23 @@ Mintlify's GitHub App publishes this directory to https://docs.m-star.org from `
 
 ## Versions
 
-The pages at the top level describe `main`. At each release, on the release commit, run:
+The pages at the top level describe `main`, the default version, tagged Latest in the version
+menu. At each release, on the release commit, run:
 
 ```bash
 python scripts/freeze_docs.py <version>
 ```
 
 `<version>` is the version in `pyproject.toml`, without the v. The script copies every page and
-snippet under `v/<version>/`, sets `release` in the copied install snippets so they install the
-wheel, points clone commands and GitHub links at the tag `v<version>`, adds the version to the version menu in `docs.json`, and links it from the banner. A frozen copy is not edited afterwards, except to fix an error in it.
+snippet under `v<version>/`, so `/v0.3.1/serving` is the frozen `/serving` and switching versions
+keeps the reader on the same page. It sets `release` in the copied install snippets so they install the
+wheel, points clone commands and GitHub links at the tag `v<version>`, adds the version to the version
+menu in `docs.json` tagged Latest stable release, and links it from the banner. A frozen copy is not
+edited afterwards, except to fix an error in it. The checks in `test/ci` skip the frozen copies, and
+so does a search with ripgrep, which reads `.ignore`.
+
+The release workflow runs `python scripts/freeze_docs.py --check <version>` before it publishes, and
+fails when the version menu has no entry for the release or names a page that doesn't exist.
 
 ## Redirects for old URLs
 

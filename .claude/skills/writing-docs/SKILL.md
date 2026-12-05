@@ -13,7 +13,7 @@ The rules are in the Writing section of [docs/mintlify/CONTRIBUTING.md](../../..
 - Decide which Diátaxis type the content is, as the Page types rules describe: a task goes in a how-to guide, a fact to look up on a reference page, and the reason behind a design on an explanation page. A flag, config key, environment variable, route or metric goes on its reference page under `reference/`, and guides link there.
 - A change to what a model declares goes in `contributing/state-contract.mdx`, and in the "Common needs" table in `adding_models.mdx` when it gives a model author a new option.
 - A new model gets a recipe page from the template, a card in `snippets/model-cards-data.jsx`, a row in `models.mdx` and an entry under Models in `docs.json`. Start from a recipe of the same shape: `models/qwen.mdx` for an LLM with several checkpoints, `models/lingbot-world.mdx` for a streaming world model.
-- Pages under `v/<version>/` are frozen copies of a release. Leave them alone unless the fix is for an error in that release's docs.
+- Pages under `v<version>/` (`v0.3.1/serving.mdx`) are frozen copies of a release. Leave them alone unless the fix is for an error in that release's docs. A ripgrep search skips them, through `docs/mintlify/.ignore`; `grep -r` and `git grep` don't.
 
 ## Write it
 
