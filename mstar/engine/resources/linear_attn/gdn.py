@@ -687,15 +687,13 @@ class GDNManager(LinearAttnManager):
 
     @torch.compiler.disable
     def correct_verify_state(self, result) -> None:
-        """Undo a verify step's rejected tokens, in its own graph, right after
-        the sampler's verify (`draft_verify_step`). Each layer reruns the delta
-        rule over the block from the slot (the forward left it as it was), the
-        rejected tokens' gates closed (decay 1, rate 0: the state passes through
-        unchanged), so the slot ends after the kept tokens, within the kernel's
-        float precision; and each conv
-        window (the forward left it as it was too) is rebuilt as the last
-        ``width`` entries of the window and the kept tokens' inputs. Fixed
-        shapes, no host reads: capturable."""
+        """Each layer reruns the delta rule over the block with the rejected
+        tokens' gates closed, so its state ends after the kept tokens. Each conv
+        window is rebuilt from the kept tokens' inputs.
+
+        Runs in the verify step's graph right after the sampler's verify, from
+        the slots the forward left as they were; fixed shapes and no host reads,
+        so it captures."""
         if self._verify_block is None or not (self._kept_conv or self._kept_delta):
             return
         from flashinfer.gdn_decode import gated_delta_rule_mtp
