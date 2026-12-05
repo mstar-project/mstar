@@ -35,6 +35,9 @@ class Glm5NextVisionEncoderSubmodule(PackedBlockLoopEncoder):
     # Eager outside the captured block loop; the engine's compile of the whole forward would guard on each
     # step's request count.
     disable_torch_compile = True
+    # The tower is built bf16 and runs without autocast (`Glm5NextModel.get_node_precision`), where the engine
+    # hands a region float32 buffers: the block loop's hold what `embed` hands it.
+    BLOCK_LOOP_DTYPE = torch.bfloat16
 
     # the processors' smallest run, ``min_image_tokens``
     MIN_RUN_TOKENS = 16

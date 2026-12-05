@@ -349,3 +349,12 @@ def test_the_vision_capture_check_reads_the_ceiling_in_effect():
     node = _vision_node()
     node.vision.reads[VISION_ATTN].max_segments_per_step = 2
     assert node._fits_replay(16, 2) and not node._fits_replay(16, 3), "a YAML override should hold"
+
+
+def test_the_vision_block_loop_captures_in_the_towers_dtype():
+    """The tower runs without autocast, where the engine hands a region float32 (`_build_piecewise_runners`). Its
+    bf16 hidden states in a float32 buffer would fail the capture, and the block loop would run eager."""
+    node = _vision_node()
+    config = node.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)[VISION_BLOCK_LOOP]
+    buffers = config.make_static_inputs(SimpleNamespace(total_tokens=16))
+    assert {name: t.dtype for name, t in buffers.items()} == dict.fromkeys(("hidden", "cos", "sin"), torch.bfloat16)
