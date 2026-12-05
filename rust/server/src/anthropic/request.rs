@@ -51,6 +51,8 @@ pub enum Route {
 pub struct Translated {
     pub chat: ChatCompletionRequest,
     pub stop_sequences: Vec<String>,
+    /// `thinking.display: "omitted"`: the reply's thinking blocks go out empty.
+    pub omit_thinking: bool,
 }
 
 /// The chat request a Messages body asks `adapter` for.
@@ -146,9 +148,13 @@ pub fn to_chat_request(
         return Err(format!("stop_sequences takes at most {MAX_STOPS} strings of at most {MAX_STOP_CHARS} characters"));
     }
     let chat = serde_json::from_value(Value::Object(chat)).map_err(|e| e.to_string())?;
+    let omit_thinking = get("thinking").is_some_and(|t| {
+        t.get("type") != Some(&Value::from("disabled")) && t.get("display") == Some(&Value::from("omitted"))
+    });
     Ok(Translated {
         chat,
         stop_sequences,
+        omit_thinking,
     })
 }
 
@@ -463,6 +469,12 @@ fn tools(tools: &Value) -> Result<Value, String> {
                 py_value_repr(tool)
             ));
         };
+        if tool.get("strict").is_some_and(truthy) {
+            return Err(format!(
+                "tool {}: strict schemas need constrained decoding; send strict: false",
+                crate::media::py_repr(name.as_str().unwrap_or_default())
+            ));
+        }
         let mut function = json!({"name": name, "parameters": schema});
         if let Some(d) = tool.get("description").filter(|d| truthy(d)) {
             function["description"] = d.clone();
@@ -584,16 +596,30 @@ fn thinking(thinking: Option<&Value>, max_tokens: Option<&Value>) -> Result<Opti
     let Some(thinking) = thinking else {
         return Ok(None);
     };
-    match thinking.get("type").and_then(Value::as_str) {
+    let kind = thinking.get("type").and_then(Value::as_str);
+    match kind {
         Some("disabled") => return Ok(Some(false)),
-        Some("adaptive") => return Ok(Some(true)),
-        Some("enabled") => {}
+        Some("adaptive" | "enabled") => {}
         _ => {
             return Err(format!(
                 "thinking takes type enabled, adaptive or disabled; got {}",
                 py_value_repr(thinking)
             ))
         }
+    }
+    let display = thinking.get("display").unwrap_or(&Value::Null);
+    let shown = display.is_null()
+        || ["summarized", "omitted", "updates"]
+            .iter()
+            .any(|d| display == *d);
+    if !shown {
+        return Err(format!(
+            "thinking.display takes summarized, omitted or updates; got {}",
+            py_value_repr(display)
+        ));
+    }
+    if kind == Some("adaptive") {
+        return Ok(Some(true));
     }
     let budget = thinking.get("budget_tokens").unwrap_or(&Value::Null);
     let Some(n) = budget.as_i64().filter(|&n| n >= 1024) else {

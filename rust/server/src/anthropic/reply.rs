@@ -15,26 +15,34 @@ enum Block {
 
 /// A reply in Anthropic's shape. `message_start` goes out with the first
 /// block, not before it, as clients time the first token from the first event.
+/// A thinking block ends in a `signature_delta`, as Anthropic's do, of an empty
+/// signature.
 pub struct MessageReply {
     request_id: String,
     model: String,
+    /// `thinking.display: "omitted"`: thinking blocks go out empty.
+    omit_thinking: bool,
     open: Option<Block>,
     /// The open block's index; `-1` before the first.
     index: i64,
 }
 
 impl MessageReply {
-    pub fn new(request_id: String, model: String) -> Self {
+    pub fn new(request_id: String, model: String, omit_thinking: bool) -> Self {
         Self {
             request_id,
             model,
+            omit_thinking,
             open: None,
             index: -1,
         }
     }
 
     fn close(&mut self, out: &mut Vec<SseEvent>) {
-        if self.open.take().is_some() {
+        if let Some(block) = self.open.take() {
+            if block == Block::Thinking {
+                out.push(self.delta(json!({"type": "signature_delta", "signature": ""})));
+            }
             out.push(event(
                 "content_block_stop",
                 json!({"type": "content_block_stop", "index": self.index}),
@@ -88,6 +96,7 @@ impl WireFormat for MessageReply {
         for run in runs(events) {
             match run {
                 Run::Reasoning(t) => {
+                    let t = if self.omit_thinking { String::new() } else { t };
                     content.push(json!({"type": "thinking", "thinking": t, "signature": ""}))
                 }
                 Run::Content(t) => content.push(json!({"type": "text", "text": t})),
@@ -139,7 +148,9 @@ impl WireFormat for MessageReply {
                 }
                 Event::Delta(Delta::Reasoning(t)) => {
                     self.open(&mut out, Block::Thinking, json!({"type": "thinking", "thinking": "", "signature": ""}));
-                    out.push(self.delta(json!({"type": "thinking_delta", "thinking": t})));
+                    if !self.omit_thinking {
+                        out.push(self.delta(json!({"type": "thinking_delta", "thinking": t})));
+                    }
                 }
                 Event::Delta(Delta::Content(t)) => {
                     self.open(&mut out, Block::Text, json!({"type": "text", "text": ""}));
@@ -202,7 +213,7 @@ mod tests {
     }
 
     fn reply() -> MessageReply {
-        MessageReply::new("msg_1".into(), "glm52".into())
+        MessageReply::new("msg_1".into(), "glm52".into(), false)
     }
 
     #[test]
@@ -220,6 +231,7 @@ mod tests {
                 "message_start",
                 "content_block_start",
                 "content_block_delta",
+                "content_block_delta",
                 "content_block_stop",
                 "content_block_start",
                 "content_block_delta",
@@ -228,8 +240,10 @@ mod tests {
                 "message_stop"
             ]
         );
-        assert!(stream[5].data.contains(r#""partial_json":"{\"a\": ""#));
-        assert!(stream[7].data.contains(r#""stop_reason":"max_tokens""#));
+        // the thinking block ends in its (empty) signature
+        assert!(stream[3].data.contains(r#""delta":{"type":"signature_delta","signature":""}"#));
+        assert!(stream[6].data.contains(r#""partial_json":"{\"a\": ""#));
+        assert!(stream[8].data.contains(r#""stop_reason":"max_tokens""#));
         let body = reply().body(&events);
         assert_eq!(
             body["content"],
@@ -283,6 +297,25 @@ mod tests {
         assert_eq!(
             (body["content"].clone(), body["stop_reason"].clone()),
             (json!([]), json!("end_turn"))
+        );
+    }
+
+    #[test]
+    fn omitted_thinking_goes_out_as_empty_blocks() {
+        let events = [
+            Event::Start { prompt_tokens: 11 },
+            Event::Delta(Delta::Reasoning("secret".into())),
+            Event::Delta(Delta::Content("Hi".into())),
+            finish(FinishReason::Stop),
+        ];
+        let mut omitting = MessageReply::new("msg_1".into(), "glm52".into(), true);
+        let stream = omitting.stream(&events);
+        assert!(!stream.iter().any(|e| e.data.contains("secret") || e.data.contains("thinking_delta")));
+        assert!(stream.iter().any(|e| e.data.contains("signature_delta")));
+        let body = MessageReply::new("msg_1".into(), "glm52".into(), true).body(&events);
+        assert_eq!(
+            body["content"],
+            json!([{"type": "thinking", "thinking": "", "signature": ""}, {"type": "text", "text": "Hi"}])
         );
     }
 
