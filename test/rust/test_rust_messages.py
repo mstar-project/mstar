@@ -593,6 +593,80 @@ def test_a_body_over_the_limit_is_an_anthropic_413():
             assert body == _python_413(path, len(big))
 
 
+AGENT_PATHS = ("/v1/messages", "/v1/messages/count_tokens", "/v1/responses")
+
+
+def _send(port, method, path, data=None):
+    """mstar-server's status, ``allow`` header and JSON body; ``data`` may be a
+    generator, which goes chunked, with no Content-Length."""
+    import urllib.error
+    import urllib.request
+
+    req = urllib.request.Request(f"http://127.0.0.1:{port}{path}", data=data, method=method,
+                                 headers={"Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            return r.status, r.headers.get("allow"), json.loads(r.read() or b"null")
+    except urllib.error.HTTPError as e:
+        return e.code, e.headers.get("allow"), json.loads(e.read() or b"null")
+
+
+@pytest.mark.parametrize("model", ["glm52", "qwen3_5_0.8b"])
+def test_a_chunked_body_over_the_limit_is_413_whatever_the_model_serves(model):
+    """The body limit comes before the model is asked whether it serves the route,
+    for a chunked body too, which only a read can measure: both frontends read
+    it first (test_body_limit.py holds the Python one to it)."""
+    from test_rust_frontend import _model_stack, _StubAPIServer
+
+    def chunks():
+        for _ in range(32):
+            yield b"x" * (64 << 10)
+
+    stack = (_glm_stack(model, _GlmStub(), MSTAR_MAX_BODY_MB="1") if model == "glm52"
+             else _model_stack(model, _StubAPIServer(), env={"MSTAR_MAX_BODY_MB": "1"}))
+    with stack as (port, _upload):
+        for path in AGENT_PATHS:
+            status, _allow, body = _send(port, "POST", path, chunks())
+            assert (status, body) == (413, _python_413(path, 2 << 20)), path
+
+
+def test_a_method_the_route_does_not_take_is_its_405_in_the_protocols_shape(servers):
+    """As the Python routes answer it, not the framework's empty or {"detail": ...} body."""
+    pytest.importorskip("fastapi")
+    from fastapi.testclient import TestClient
+
+    from mstar.api_server import entrypoint
+
+    port, _stub = servers["glm52"]
+    client = TestClient(entrypoint.app)
+    for path in AGENT_PATHS:
+        for method in ("GET", "PUT", "DELETE", "PATCH"):
+            py = client.request(method, path)
+            want = (py.status_code, py.headers.get("allow"), py.json())
+            assert _send(port, method, path) == want, (method, path)
+            assert want[:2] == (405, "POST")
+    assert py.json() == {"error": {"message": "Method Not Allowed", "type": "invalid_request_error", "code": 405}}
+
+
+def test_a_saturated_server_refuses_in_the_protocols_shape():
+    """mstar-server's admission cap (the Python frontend has none): Messages keeps
+    Anthropic's envelope and Responses M*'s, as each route's own writer makes a
+    503; count_tokens runs outside the cap."""
+    from mstar.api_server.openai import router, serving_messages
+
+    message = "server saturated: too many concurrent requests"
+    stub = _GlmStub()
+    stub.model = _CountingModel()
+    with _glm_stack("glm52", stub, MSTAR_MAX_CONCURRENT_REQUESTS="0") as (port, _upload):
+        status, _, body = _send(port, "POST", "/v1/messages", json.dumps(_body()).encode())
+        assert (status, body) == (503, serving_messages.error_body(503, message))
+        status, _, body = _send(port, "POST", "/v1/responses", json.dumps({"model": "glm52", "input": "hi"}).encode())
+        assert (status, body) == (503, json.loads(router._error(503, message).body))
+        status, _, body = _send(port, "POST", "/v1/messages/count_tokens",
+                                json.dumps({"messages": [{"role": "user", "content": "hi"}]}).encode())
+        assert status == 200 and set(body) == {"input_tokens"}
+
+
 def test_a_body_that_is_not_json_is_an_anthropic_400(servers):
     """The decoder's own words differ (serde's and Python's json share none)."""
     port, stub = servers["glm52"]

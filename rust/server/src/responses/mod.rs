@@ -41,6 +41,15 @@ fn read(
     crate::translate::read::<ResponseReply>(body, || crate::resolve(st, crate::Surface::Responses))
 }
 
+/// A method the route does not take: its 405 in M*'s OpenAI envelope, in
+/// FastAPI's words, as the Python route answers it.
+pub async fn method_not_allowed() -> Response {
+    let mut response = ResponseReply::error(405, "Method Not Allowed");
+    let allow = axum::http::HeaderValue::from_static("POST");
+    response.headers_mut().insert(axum::http::header::ALLOW, allow);
+    response
+}
+
 /// `POST /v1/responses`.
 pub async fn responses(
     State(st): State<AppState>,

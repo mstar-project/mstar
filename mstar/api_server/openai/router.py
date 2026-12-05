@@ -209,13 +209,15 @@ def _anthropic_error(status: int, message: str) -> JSONResponse:
 
 async def _anthropic(require: str, raw_request: Request, handle):
     """Runs ``handle(api, model_name, adapter, body)`` for an Anthropic route,
-    its errors in Anthropic's shape."""
+    its errors in Anthropic's shape. The body is read first, so one past the
+    body limit is its 413 whatever the model serves, as mstar-server answers it."""
+    raw = await raw_request.body()
     try:
         api, model_name, adapter = _serving(require)
     except RouteError as e:
         return _anthropic_error(e.status, e.message)
     try:
-        body = _json_body(await raw_request.body())
+        body = _json_body(raw)
     except ValueError as e:
         return _anthropic_error(400, f"the request body is not JSON: {e}")
     try:
@@ -243,12 +245,14 @@ async def messages_count_tokens(raw_request: Request):
 
 @router.post("/v1/responses")
 async def responses(raw_request: Request):
-    """OpenAI's Responses API, stateless, on the chat path (see ``serving_responses``)."""
+    """OpenAI's Responses API, stateless, on the chat path (see ``serving_responses``).
+    The body is read first, as on the Anthropic routes."""
+    raw = await raw_request.body()
     api, model_name, adapter, err = _resolve("supports_responses")
     if err is not None:
         return err
     try:
-        body = _json_body(await raw_request.body())
+        body = _json_body(raw)
     except ValueError as e:
         return _error(400, f"the request body is not JSON: {e}")
     try:
@@ -258,6 +262,27 @@ async def responses(raw_request: Request):
     if isinstance(result, dict):
         return JSONResponse(result)
     return result  # serving_responses builds the streaming response
+
+
+# The agent routes take POST alone; another method is their 405, in each protocol's
+# shape, as mstar-server answers it, rather than the framework's {"detail": ...}.
+_NOT_POST = ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
+
+
+def _not_allowed(response: JSONResponse) -> JSONResponse:
+    response.headers["allow"] = "POST"
+    return response
+
+
+@router.api_route("/v1/messages", methods=_NOT_POST, include_in_schema=False)
+@router.api_route("/v1/messages/count_tokens", methods=_NOT_POST, include_in_schema=False)
+async def messages_method_not_allowed():
+    return _not_allowed(_anthropic_error(405, "Method Not Allowed"))
+
+
+@router.api_route("/v1/responses", methods=_NOT_POST, include_in_schema=False)
+async def responses_method_not_allowed():
+    return _not_allowed(_error(405, "Method Not Allowed"))
 
 
 @router.post("/v1/audio/speech")

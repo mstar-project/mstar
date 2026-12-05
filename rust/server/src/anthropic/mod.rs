@@ -58,6 +58,15 @@ pub fn error(status: u16, message: &str) -> Response {
     (code, Json(error_body(status, message))).into_response()
 }
 
+/// A method these routes do not take: their 405 in Anthropic's shape, in
+/// FastAPI's words, as the Python routes answer it.
+pub async fn method_not_allowed() -> Response {
+    let mut response = error(405, "Method Not Allowed");
+    let allow = axum::http::HeaderValue::from_static("POST");
+    response.headers_mut().insert(axum::http::header::ALLOW, allow);
+    response
+}
+
 #[allow(clippy::result_large_err)] // the error is the response to send
 fn read(
     st: &AppState,
