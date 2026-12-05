@@ -73,12 +73,13 @@ from mstar.engine.accelerator_graph_config import (
     PackedAcceleratorGraphConfig,
     decode_rows_then_prompt,
 )
-from mstar.engine.resources.draft.drafter import Drafter, PrefillInputs, TargetOutput
+from mstar.engine.resources.draft.drafter import PrefillInputs, TargetOutput
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.sampler.config import SamplerStep
 from mstar.engine.resources.step import ResourceStep, Segment, SubmoduleStep
 from mstar.engine.resources.taps.resource import step_taps
 from mstar.engine.state import ArrayStep, SampleStep, at_last_token, last_sampled, position, sample
+from mstar.model.components.hosted_drafter import HostedDrafter
 from mstar.model.components.token_step import TokenStepNode
 from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, ROPE, SAMPLER
 from mstar.model.multimodal import MEDIA_LAYOUT, MediaEncoder, media_rows, media_walk_names, splice_media
@@ -171,7 +172,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         config: Any,
         encoders: Sequence[MediaEncoder] = (),
         text_prompts: bool = True,
-        drafter: Drafter | None = None,
+        drafter: HostedDrafter | None = None,
         accelerator_graph: bool = True,
     ):
         """``encoders`` are the model's media encoders, as its walks declare
@@ -191,9 +192,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         if drafter is not None:
             self.drafter = drafter
             self._drafting = True
-            decl = getattr(drafter, "decl", None)
-            if decl is not None:
-                self._prompt_inputs = dict(decl.prompt_inputs())
+            self._prompt_inputs = dict(drafter.decl.prompt_inputs())
         self.token_stop = self.node_token_stop(config.stop_token_ids, self._encoders, text_prompts)
 
     @property
