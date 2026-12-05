@@ -1,22 +1,24 @@
 """GLM-5.2 / GLM-5.3 chat on mstar-server (``GlmChat``, rust/server/src/adapters/glm.rs).
 
-A chat reaches the backend as the Python ``GlmChatAdapter`` builds it, checked
-live against the adapter: the messages and tools in their order, the template
-switches, a forced call's prefix, and each refusal word for word. The reply
-comes back split into reasoning, content and tool calls as the Python chat
-route splits it (live, over a data plane handing out the same chunks), whole
-and streamed, stop strings and ``parallel_tool_calls: false`` included; cut into
-smaller chunks, the model's bytes must come to the same reply. Skipped unless
-the ``mstar_rust`` extension is installed and the server binary is built."""
+Each chat goes to both frontends over HTTP: mstar-server over the real bridge,
+the Python route through FastAPI, each over a data plane handing out the same
+chunks. A chat reaches the backend as the Python route submits it: the messages
+and tools in their order, the template switches, a forced call's prefix; or is
+refused alike, status and body. The reply comes back as the Python route
+writes it, split into reasoning, content and tool calls, whole and streamed,
+event by event, stop strings and ``parallel_tool_calls: false`` included, in
+every chunking of the model's bytes. Skipped unless the ``mstar_rust``
+extension is installed and the server binary is built."""
 import json
 from dataclasses import asdict
+from typing import NamedTuple
 
 import pytest
 
 pytest.importorskip("mstar_rust")
 
 from test_rust_frontend import BINARY, _Chunk, _model_stack, _StubAPIServer
-from test_rust_openai_adapters import PNG, _normalized, _post, _python_request
+from test_rust_openai_adapters import PNG, _normalized, _post
 
 from mstar.api_server.entrypoint import APIServer
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
@@ -134,10 +136,12 @@ GLM_CASES = {
         {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"x": NaN}'}}]}]},
     "arguments-past-64-bits": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
+        {"role": "assistant", "tool_calls": [
+            {"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
     "arguments-u64-max": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"},
-        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]},
+        {"role": "assistant", "tool_calls": [
+            {"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]},
         {"role": "tool", "content": "ok"}]},
     "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
@@ -159,6 +163,9 @@ GLM_CASES = {
     "image": {"model": "glm5_next", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is this?"},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}}]}]},
+    # a refusal that quotes the client: paths cut to their base names on both
+    "refusal-quoting-a-path": _chat("glm52", tools=[WEATHER], tool_choice={
+        "type": "function", "function": {"name": "/srv/secrets/key.pem"}}),
     "logprobs": _chat("glm52", logprobs=True),
     "n": _chat("glm52", n=2),
 }
@@ -178,30 +185,40 @@ def glm_servers():
         yield servers
 
 
+def _submission(text, input_modalities, output_modalities, model_kwargs, prompt_parts):
+    """What a submit carried, the template's messages and tools also as text,
+    which keeps their key order."""
+    mk = model_kwargs or {}
+    return {"text": text, "in": list(input_modalities), "out": list(output_modalities), "mk": mk,
+            "parts": [asdict(p) for p in prompt_parts or []],
+            "ordered": [json.dumps(mk.get("messages")), json.dumps(mk.get("tools"))]}
+
+
+def _python_submission(kw):
+    """``_submission`` of the kwargs the Python route called ``submit_request`` with."""
+    return _submission(kw["text"], kw["input_modalities"], kw["output_modalities"], kw["model_kwargs"],
+                       kw["prompt_parts"])
+
+
 @pytest.mark.parametrize("case", sorted(GLM_CASES))
-def test_a_glm_chat_reaches_the_backend_as_the_python_adapter_builds_it(case, glm_servers, tmp_path):
-    """Refused alike, word for word, or submitted alike: the template's messages
-    and tools also in the same key order, which the template renders."""
+def test_a_glm_chat_reaches_the_backend_as_the_python_route_submits_it(case, glm_servers):
+    """Both routes over HTTP: refused alike, status and body, or submitted
+    alike, the template's messages and tools also in the same key order, which
+    the template renders."""
     pytest.importorskip("pydantic")
     body = GLM_CASES[case]
-    try:
-        want, refusal = ADAPTER_REGISTRY[body["model"]].chat_to_request(_python_request(body), tmp_path), None
-    except ValueError as e:
-        want, refusal = None, str(e)
+    py = _python_answer("/v1/chat/completions", body, [b"ok"], "stop")
     port, _upload, stub = glm_servers[body["model"]]
     before = len(stub.submitted)
     status, data = _post(port, "/v1/chat/completions", body, timeout=30)
-    if refusal is not None:
-        assert (status, json.loads(data)["error"]["message"]) == (400, refusal)
-        assert len(stub.submitted) == before
+    if py.status != 200:
+        assert (status, json.loads(data)) == (py.status, json.loads(py.data))
+        assert len(stub.submitted) == before and not py.submitted
         return
     assert status == 200, data
     sub = stub.submitted[-1]
-    assert (sub["text"], sub["in"], sub["out"]) == (want.text, want.input_modalities, want.output_modalities)
-    assert [asdict(p) for p in sub["parts"]] == [asdict(p) for p in want.prompt_parts]
-    assert sub["mk"] == want.model_kwargs
-    for key in ("messages", "tools", "chat_template_kwargs", "reply_prefix"):
-        assert json.dumps(sub["mk"].get(key)) == json.dumps(want.model_kwargs.get(key)), key
+    assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == \
+        _python_submission(py.submitted[-1])
     assert not sub["files"]
 
 
@@ -337,18 +354,18 @@ def test_both_frontends_split_a_glm_reply_alike(case):
     stub = _GlmStub()
     stub.finish, stub.ends_early = finish, ends_early
     with _glm_stack(model, stub) as (port, _upload):
-        whole = {}
         for chunking, size in CHUNKINGS.items():
             stub.reply = _pieces(reply, size)
             for stream in (False, True):
                 answer, outcomes = _rust_reply(port, stub, body, stream)
-                if size is None:
-                    status, data, py_outcomes = _python_side("/v1/chat/completions", {**body, "stream": stream},
-                                                             stub.reply, finish)
-                    assert (answer, outcomes) == (_normalized(status, data, stream), py_outcomes), stream
-                    whole[stream] = (_folded(answer), outcomes)
-                else:
-                    assert (_folded(answer), outcomes) == whole[stream], (chunking, stream)
+                # in every chunking, the whole body or every event of the stream (finish,
+                # usage and [DONE] too); the Python route also drains a stream's chunks two
+                # at a time, as a loaded server does, where mstar-server reads one
+                for batch in (1, 2) if stream else (1,):
+                    py = _python_answer("/v1/chat/completions", {**body, "stream": stream}, stub.reply, finish,
+                                        batch=batch)
+                    assert (answer, outcomes) == (_normalized(py.status, py.data, stream), py.outcomes), (
+                        chunking, stream, batch)
 
 
 def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
@@ -382,10 +399,25 @@ def test_a_client_that_leaves_mid_reply_aborts_it():
 
 # ── the Python side ──────────────────────────────────────────────────────────
 
+class PythonAnswer(NamedTuple):
+    status: int
+    data: bytes
+    # how the route stopped the request, sorted
+    outcomes: list
+    # the kwargs of each submit_request call
+    submitted: list
+
+
 def _python_side(path, body, reply, finish, fail_after=None):
+    """``_python_answer``'s status, raw body and outcomes."""
+    return _python_answer(path, body, reply, finish, fail_after)[:3]
+
+
+def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=None) -> PythonAnswer:
     """What the Python route answers ``body`` with, over a data plane that hands
-    out ``reply``'s chunks one per batch as ``_GlmStub`` does: the status, the
-    raw body, and the outcomes it stopped the request with."""
+    out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch. ``served``
+    are the served models (none but the GLM by default), and ``model`` the
+    loaded model, which ``count_tokens`` asks."""
     import tempfile
 
     pytest.importorskip("fastapi")
@@ -393,18 +425,20 @@ def _python_side(path, body, reply, finish, fail_after=None):
 
     from mstar.api_server import entrypoint
 
-    model = body["model"] if body.get("model") in ADAPTER_REGISTRY else "glm52"
+    name = body["model"] if isinstance(body, dict) and body.get("model") in ADAPTER_REGISTRY else "glm52"
 
     class _PythonGlm:
         open_result_stream = APIServer.open_result_stream
         lora_kwargs = APIServer.lora_kwargs
 
         def __init__(self, upload_dir):
-            self.model_name, self.upload_dir, self.model = model, upload_dir, None
-            self.served_models = ServedModels.of(model, None)
+            self.model_name, self.upload_dir, self.model = name, upload_dir, model
+            self.served_models = served or ServedModels.of(name, None)
             self.outcomes = {}
+            self.submitted = []
 
         def submit_request(self, **kw):
+            self.submitted.append(kw)
             return kw["request_id"]
 
         def submission_key(self, request_id):
@@ -418,16 +452,19 @@ def _python_side(path, body, reply, finish, fail_after=None):
             pass
 
         async def iter_result_chunk_batches(self, request_id):
+            chunks = []
+            for i, data in enumerate(reply):
+                if i == fail_after:
+                    chunks.append(_Chunk("error", b"engine failed", {"status": 500}))
+                    break
+                chunks.append(_Chunk("text", data, num_tokens=1, prompt_tokens=11))
+            else:
+                chunks.append(_Chunk("usage", b"", {"prompt_tokens": 11, "completion_tokens": len(reply),
+                                                    "finish_reason": finish}))
             finished = False
             try:
-                for i, data in enumerate(reply):
-                    if i == fail_after:
-                        yield [_Chunk("error", b"engine failed", {"status": 500})]
-                        finished = True
-                        return
-                    yield [_Chunk("text", data, num_tokens=1, prompt_tokens=11)]
-                yield [_Chunk("usage", b"", {"prompt_tokens": 11, "completion_tokens": len(reply),
-                                             "finish_reason": finish})]
+                for i in range(0, len(chunks), batch):
+                    yield chunks[i:i + batch]
                 finished = True
             finally:
                 if not finished:  # the route stopped reading: the engine's request is aborted
@@ -437,7 +474,9 @@ def _python_side(path, body, reply, finish, fail_after=None):
     with tempfile.TemporaryDirectory() as upload_dir:
         entrypoint.api_server = server = _PythonGlm(upload_dir)
         try:
-            r = TestClient(entrypoint.app).post(path, json=body)
+            client = TestClient(entrypoint.app)
+            r = (client.post(path, content=body, headers={"content-type": "application/json"})
+                 if isinstance(body, bytes) else client.post(path, json=body))
         finally:
             entrypoint.api_server = saved
-    return r.status_code, r.content, sorted(server.outcomes.values())
+    return PythonAnswer(r.status_code, r.content, sorted(server.outcomes.values()), server.submitted)
