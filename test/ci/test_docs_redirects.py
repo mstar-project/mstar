@@ -237,7 +237,7 @@ class RedirectTests(unittest.TestCase):
 
     def test_repository_references(self):
         # Tests are left out: some name made-up docs paths as data.
-        listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True)
+        listed = subprocess.run(["git", "ls-files", "-z"], cwd=ROOT, capture_output=True, check=False)
         if listed.returncode:
             self.skipTest("needs a git checkout")
         pages = main_pages()
