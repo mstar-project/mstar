@@ -97,6 +97,7 @@
               "models/wan22",
               "models/ltx2-5",
               "models/minimax-h3",
+              "models/minimax-h3-image",
               "models/world-models"
             ]
           }

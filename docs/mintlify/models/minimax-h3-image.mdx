@@ -1,0 +1,103 @@
+---
+title: "MiniMax-H3-Image"
+description: "Generate an image from a prompt, or edit with up to 16 reference images."
+---
+
+MiniMax-H3-Image generates an image from a prompt, or edits one or more reference images, up to 16 MP at any aspect ratio. It runs MiniMax-H3's 33B DiT without the audio stream and the same Qwen3-VL-32B conditioner, distilled to a fixed six-step grid with one output head per step and no guidance.
+
+## Install and start {#serve}
+
+### `minimax_h3_image` {#run-minimax-h3-image}
+
+Text, image → image. The default `minimax_h3_image.yaml` uses 2 GPUs: the DiT on one, the conditioner and the VAE on the other. Beta. The [weights](https://huggingface.co/MiniMaxAI/MiniMax-H3-Image) use the MiniMax-H3-Image Community License.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[all]"
+mstar serve minimax_h3_image
+```
+
+[Send the request](#generate-image).
+
+## Send a request {#request}
+
+Run either client example in a second terminal after `/health` returns 200.
+
+### Generate an image {#generate-image}
+
+Save the returned PNG. Without `width` and `height` the image is 2048×2048.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+image = client.generate_image("A lighthouse on a sea cliff at dawn.")
+Path("image.png").write_bytes(image)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"A lighthouse on a sea cliff at dawn."}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
+  | base64 --decode > image.png
+```
+
+To edit, send up to 16 reference images with `client.edit_image` or `/generate`, or one with `/v1/images/edits`. The model labels them `Picture 1`, `Picture 2` and so on, in upload order, so the prompt can refer to each by that name.
+
+## Deployment configs {#configs}
+
+| File | GPUs | Parallelism | When to use |
+|---|---|---|---|
+| `configs/minimax_h3_image.yaml` | 2 | none | Default. The DiT runs alone on rank 0, so the next request's encode and the last one's decode overlap the denoise. |
+| `configs/minimax_h3_image_sp2.yaml` | 2 | `sp_size: 2` | Lowest latency per image. Rank 1 holds about 120 GiB, so it needs 141 GB GPUs. |
+| `configs/minimax_h3_image_1gpu.yaml` | 1 | none | One GPU with room for every node. One H200 had about 119 GiB in use at 16 MP. |
+
+In the SP config the image decoder runs in the DiT's SP group on an independent sequence shard, and each rank decodes half of the tiles between denoise steps. Every shipped config sets `compile: true` and `vae_tile_batch: 64`.
+
+Seconds per image, one text-to-image request at a time, each engine on the same H200s. The runs used seed 42 and report the median of three after two warmups. M* ran on torch 2.11.0+cu128 and FlashInfer 0.7.2. The benchmark client sends `min_generation_area=1024`, so a 1024² request generates at 1024²; with the default it renders on the 2048² canvas and took 2.14 s. [Benchmark client](https://github.com/mstar-project/mstar/blob/main/benchmark/minimax_h3_image/bench_image.py)
+
+| s/image | 1024² | 2048² | 4096² |
+|---|---|---|---|
+| M*, 1 GPU (`minimax_h3_image_1gpu.yaml`) | 0.64 | 2.20 | 11.07 |
+| SGLang (main `fc6d3b6f9`), 1 GPU | 0.56 | 2.08 | 10.71 |
+| M*, SP2 (`minimax_h3_image_sp2.yaml`) | 0.51 | 1.44 | 6.87 |
+| SGLang, Ulysses 2 | 0.37 | 1.26 | 6.24 |
+| vllm-omni (main `02d7bc47e`), USP 2 | (2048² canvas) | 1.41 | 6.73 |
+
+The 2-GPU default took 0.65, 2.18 and 11.13 s, the same as one GPU at one request: it overlaps requests, not steps. Diffusers' pipeline on two H200s (encoder on one, the rest on the other, no HTTP) took 1.05, 4.20 and 18.65 s. SGLang ran `--performance-mode speed`. vllm-omni ran its H200 recipe's SP2 profile, which did not honour `extra_args.min_generation_area` at 1024². At SP2 and 4096², one denoise step takes 0.94 s.
+
+To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+## Settings and defaults {#options}
+
+| Request field | Default | Accepted values |
+|---|---|---|
+| `width`, `height` | 2048×2048 | Set both together. The image comes back at exactly this size. |
+| `min_generation_area` | 4,194,304 | 1,024 to 16,777,216 pixels. A smaller image is generated on a canvas of this area at the same aspect ratio, both sides rounded to 32, then resized back with LANCZOS. 1024 generates at the requested size. |
+
+`seed` and the OpenAI image output fields also apply. Set the following deployment options under `model_kwargs` in the config.
+
+| Knob | Default | Effect |
+|---|---|---|
+| `compile` | `false` | Compile the DiT blocks, one graph per row bucket. |
+| `row_bucket` | 256 with `compile`, else 1 | Packed rows pad up to a multiple of this and of the SP size. |
+| `vae_tile_batch` | `1` | 256-pixel tiles per decoder call. One at a time is the reference's order and leaves the decode launch-bound: a 16 MP decode took 9.2 s on a B300 at 1 and 0.45 s at 64. The batched decode is bit-identical. |
+| `vae_compile` | `false` | Compile the decoder blocks. |
+| `max_packed_rows` | `131072` | Ceiling on prompt, reference and image rows. The default fits the reference's largest request, 16 MP with 16 references. Larger requests are a 400. |
+
+`backend: sdpa` on the `dit_attn` and `refiner_attn` resources runs the reference's attention kernel; without it FlashInfer runs.
+
+At `backend: sdpa`, `test/minimax_h3_image/parity.py` found every stage bit-identical to diffusers' pipeline on a B300: the packed layout, the seeded noise, the reference latents, each step and the decoded image. It covered text-to-image at 1024², 2048² and 4096² and edits with one and four references, and a server at `sdpa` returned the same pixels. FlashInfer and the compiled DiT are not bit-exact. Served on two H200s, images were 19.9 to 36.8 dB PSNR from diffusers'. Diffusers on another SDPA kernel lands 21.3 to 38.5 dB from itself, because the six-step sampler amplifies small kernel differences.
+
+## Limits {#limits}
+
+- One request per denoise step.
+- At most 16 reference images. `/v1/images/edits` takes one; send several with the SDK or `/generate`.
+- A reference needs at least 32 pixels on each side. Each keeps its own aspect ratio: the VAE's copy is resized to a short edge from 1024 to 2048 pixels, and the text encoder's to 1024.
+- The prompt is cut to 4096 tokens, as the reference cuts it. A prompt that contains Qwen's vision tokens is a 400.
+- Not ported: the H3-Image-Context-IR prompt rewriter. No accelerator-graph capture and no tensor parallelism.
