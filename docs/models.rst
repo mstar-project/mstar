@@ -659,9 +659,10 @@ variant) adds DeepSeek's DSpark drafter for Qwen3-8B
 (``deepseek-ai/dspark_qwen3_8b_block7``) under ``model_kwargs.draft``: every
 decode step drafts ``num_draft_tokens`` tokens and the target verifies them in
 the same forward. A sampled reply is distributed as the plain one. A greedy reply
-is not always token-identical to the plain one: where two tokens are nearly tied,
-the verify step (``k + 1`` positions a request, on other kernels) can round to the
-other. The drafter's five layers are extra layers of
+is not always token-identical to the plain one: where two tokens are nearly tied it
+can pick the other, likely because the verify step runs ``k + 1`` positions a request
+(``k`` is ``num_draft_tokens``) through a multi-token attention kernel and GEMMs of
+other row counts than plain decode's, which round differently. The drafter's five layers are extra layers of
 the target's KV pool (36 + 5), so ``resources.kv_cache.max_num_pages`` sizes both
 and a cached prompt prefix carries the drafter's context too. The model declares the
 drafter on the state contract, a ``Draft`` beside its KV array (see *Speculative
