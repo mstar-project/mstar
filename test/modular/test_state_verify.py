@@ -197,7 +197,8 @@ def test_a_verify_span_needs_kept_entries():
 
 def test_a_verify_span_refuses_a_bidirectional_read():
     array = _array(reads={"attn": Read(mask=Bidirectional(kept_window=True), op=ATTEND)})
-    assert state_declaration_problems(_StubModel(array)) == [
+    # the label a kept window's read reaches has a layout, so the verify span is the one problem
+    assert state_declaration_problems(_StubModel(array, kv_labels={"kv": {"main": KVLabel()}})) == [
         "Array 'kv'.verify_span: 4 beside reads['attn']. Bidirectional sees each step's adds as a whole, and a settle "
         "keeps only part of a verify step's adds"
     ], "keeping some of a step's adds changes what a read that saw the step whole saw"

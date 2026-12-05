@@ -24,6 +24,7 @@ from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import (
+    KVReqConfig,
     KVSpec,
     PagedKVConfig,
     RetentionPolicy,
@@ -31,6 +32,7 @@ from mstar.engine.resources.kv.config import (
     RingKVLayerConfig,
     RingKVStep,
 )
+from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.ring import RingKVManager
 from mstar.engine.resources.kv.rolling import RollingKVReqConfig, RollingKVStep, RollingPosition
 from mstar.engine.resources.kv.rolling.manager import RollingKVManager, row_layout
@@ -73,7 +75,7 @@ from mstar.engine.state.adapters import (
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.engine.state.calls import kernel_setting
 from mstar.graph.base import GraphNode, Loop
-from mstar.model.base import KVLabel, PrefixKeys
+from mstar.model.base import KVLabel, LabelLayout, PrefixKeys
 from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy
 
@@ -93,6 +95,8 @@ def _read(mask, **fields) -> Read:
 
 @pytest.mark.parametrize(("make", "message"), [
     (lambda: Bidirectional(kept_window=1), "Bidirectional.kept_window must be a bool, got 1"),
+    (lambda: Bidirectional(kept_window=True, whole_pages=1), "Bidirectional.whole_pages must be a bool, got 1"),
+    (lambda: Bidirectional(whole_pages=True), "Bidirectional.whole_pages cuts a kept window, and kept_window is False"),
     (lambda: KeptWindow(-1, window=4), "KeptWindow.sink must be an int >= 0, got -1"),
     (lambda: KeptWindow(2, window=-1), "KeptWindow.window must be an int >= 0, got -1"),
     (lambda: KeptWindow(0, window=0), "KeptWindow keeps nothing: its sink and its window are both 0"),
@@ -103,8 +107,8 @@ def _read(mask, **fields) -> Read:
     (lambda: FrameWindow(512, frames=16, stride=0), "FrameWindow.stride must be a positive int, got 0"),
     (lambda: FrameWindow(512, frames=12, stride=8), "FrameWindow.frames must be a multiple of stride 8, got 12"),
 ], ids=[
-    "kept_window_int", "sink_negative", "window_negative", "window_zero", "sink_float", "sink_bool", "tokens_zero",
-    "frames_zero", "stride_zero", "frames_off_stride",
+    "kept_window_int", "whole_pages_int", "whole_pages_alone", "sink_negative", "window_negative", "window_zero",
+    "sink_float", "sink_bool", "tokens_zero", "frames_zero", "stride_zero", "frames_off_stride",
 ])
 def test_a_window_refuses_its_own_bad_fields(make, message):
     with pytest.raises(ValueError, match=f"^{message}$"):
@@ -149,7 +153,7 @@ def test_a_rebuild_refuses_a_kept_window_on_its_decode_walks():
     """A rebuild recomputes the decode steps in prefill rows, where a kept window cuts other entries than each step
     saw. Only the kept window takes the loop's walks."""
     kept = _array(reads={"attn": _read(Bidirectional(kept_window=True), walks={"decode"})})
-    assert state_declaration_problems(_Model(kept, rebuilt=True)) == [
+    assert state_declaration_problems(_Model(kept, rebuilt=True, kv_labels={"kv": {"main": KVLabel()}})) == [
         "Array 'kv'.reads['attn']: Bidirectional on walk 'decode', which dit's rebuild policy replaces with its "
         "prefill rows. A kept window cuts other entries from a prefill row than from the steps it replaces, so drop "
         "the rebuild policy"
@@ -387,13 +391,13 @@ def _text_pool(**config) -> KVSpec:
 def test_the_engine_refuses_a_ring_on_sp_ranks():
     """A ring declares nothing about sequence parallelism and refuses nothing about it. Alone on SP ranks, its node
     is refused as any node that neither splits its steps nor places a pool. Beside a pool whose attention takes
-    split steps, a shard splits the node's steps, and the engine's build refuses the ring by name."""
+    split steps, a shard splits the node's steps, and the ring's spec refuses them by name."""
     with pytest.raises(ValueError, match="node 'dit' runs on 2 SP ranks but neither splits tokens"):
         _load_on_sp_ranks([build_specs([_ring_array()])[0]])
     attention = AttentionSpec(resource_key="text_attn", nodes={"dit"},
                               config=AttentionConfig("text_kv", backend=AttnBackend.FLASHINFER))
-    with pytest.raises(ValueError, match=r"resource 'kv' \(RingKVManager\) does not support steps split over SP "
-                                         r"ranks, and node 'dit' splits them"):
+    with pytest.raises(ValueError, match=r"KV 'kv' is a ring, which takes no split steps, so node 'dit' can't split "
+                                         r"them"):
         _load_on_sp_ranks([
             build_specs([_ring_array()])[0], _text_pool(), attention, SeqShardSpec("shard", {"dit"}, ("main",), 0),
         ])
@@ -639,6 +643,26 @@ def test_a_kept_window_picks_its_binding_only_through_for_mask():
     assert isinstance(BINDINGS[PAGED, type(None)].for_mask(plain), PagedNoOp)
 
 
+# A window cut on whole pages, which a paged pool keeps (Cosmos3's), not the rolling store
+
+
+def _whole(**fields) -> Read:
+    return _read(Bidirectional(kept_window=True, whole_pages=True), **fields)
+
+
+def test_a_window_of_whole_pages_stays_in_pages():
+    """The rolling store keeps a window by entry, so one cut on pages is a paged pool's, on the paged kernel's spec."""
+    pool, attn = build_specs([_array("dit_kv", reads={"self_attn": _whole()}, max_len=4096)])
+    assert isinstance(pool, KVSpec) and pool.kept_window and type(attn) is AttentionSpec
+
+
+def test_a_read_with_no_op_keeps_no_window_of_whole_pages():
+    """No binding gathers a window of whole pages for a read that attends nothing itself."""
+    reach = Read(mask=Bidirectional(kept_window=True, whole_pages=True))
+    with pytest.raises(ValueError, match=r"Array 'dit_kv'.*reads\['reach'\]\.op"):
+        build_specs([_array("dit_kv", reads={"reach": reach}, max_len=4096, labels=frozenset({"main", "other"}))])
+
+
 def test_a_backend_s_binding_keeps_a_window_where_the_default_binding_does(monkeypatch):
     """A request has no setup, so its layout sizes a read's window by the binding `BINDINGS` gives the read. A backend
     whose binding kept no window would run the read over every entry the store holds. The setup leaves such a read on
@@ -849,6 +873,58 @@ def test_a_frame_fits_the_block_mask_by_one_rule(tokens, fits):
     else:
         with pytest.raises(ValueError, match="must be a multiple of the sparse block size"):
             build()
+
+
+# A kept window cut on whole pages, which a paged pool holds (Cosmos3's)
+WHOLE = Bidirectional(kept_window=True, whole_pages=True)
+
+
+@pytest.mark.parametrize(("reads", "message"), [
+    ({"self_attn": _read(WHOLE, layers={0}), "attn": _read(Causal(), layers={1})},
+     r"reads\['self_attn'\] keeps a window beside reads \['attn'\], which share one of its walks or name none"),
+    ({"self_attn": _read(WHOLE, layers={0}, walks={"rollout"}),
+      "attn": _read(Causal(), layers={1}, walks={"rollout", "prefill"})},
+     r"reads\['self_attn'\] keeps a window beside reads \['attn'\]"),
+    ({"self_attn": _read(WHOLE, layers={0}, walks={"rollout"}),
+      "other": _read(WHOLE, layers={1}, walks={"prefill"})},
+     r"reads \['self_attn', 'other'\] each keep a window, and the pool keeps one a label"),
+    ({"self_attn": _read(WHOLE, layers={0}), "reach": Read(mask=Bidirectional(kept_window=True), layers={1})},
+     r"reads\['self_attn'\] keeps a window beside reads \['reach'\]"),
+], ids=["beside_a_read_on_every_walk", "beside_a_read_on_its_walk", "beside_kept_window", "beside_a_read_with_no_op"])
+def test_a_kept_window_read_shares_no_walk_with_a_neighbour(reads, message):
+    """The pool releases what one read's window no longer reaches, which a read on one of its walks may reach, and it
+    keeps one window a label."""
+    with pytest.raises(ValueError, match=f"Array 'dit_kv': no layout yet: {message}"):
+        build_specs([_array("dit_kv", reads=reads, max_len=4096)])
+
+
+def test_a_window_of_whole_pages_may_name_its_walks():
+    pool, attn = build_specs([_array("dit_kv", reads={"self_attn": _read(WHOLE, walks={"rollout"})}, max_len=4096)])
+    assert pool.kept_window and type(attn) is AttentionSpec, "a read on its own walks would lose its window"
+
+
+def test_a_kept_window_read_takes_no_queries():
+    arrays = [_array("q", reads={"own": _read(Causal())}),
+              _array("dit_kv", reads={"self_attn": _read(WHOLE, queries="q")}, max_len=4096)]
+    with pytest.raises(ValueError, match=r"Array 'dit_kv': no layout yet: .*reads\['self_attn'\].queries must be None"):
+        build_specs(arrays)
+
+
+def test_a_removed_request_leaves_its_retention_behind():
+    """A handle comes back for another request, which would inherit the policy."""
+    pool = KVManager(
+        cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=1, max_seq_len=512, max_num_pages=64, page_size=8),
+        name="kv", joint_comm_group=None, transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")),
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    layout = LabelLayout(growth=(("rollout", 1),), retention=RetentionPolicy(8, 3))
+    request = KVReqConfig(needed_labels=["main"])
+    request.apply_conductor_config(kv_layout={"main": layout.row()}, loop_caps={"rollout": 10_000})
+    pool.ingest_request("a", overrides=request)
+    pool.reset_request("a")
+    assert "a" in pool._retentions, "a reset keeps the request's layout, and so its policy"
+    pool.remove_request("a")
+    assert "a" not in pool._retentions
 
 
 def test_a_request_s_kept_window_still_refuses_no_window():

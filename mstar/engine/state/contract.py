@@ -1,6 +1,12 @@
 """What a model declares about the state it keeps between steps.
 
 Declarations are values: mappings are read-only, sets are frozensets, and everything hashes.
+
+A node may also keep a session store: values one request leaves for a later request that names the same session. It is
+keyed by the client's session id, held in the node's process, bounded by count and by idle time, and an entry is pinned
+while a request uses it. Nothing else outlives a request. A lost entry is refused once, at the resuming request's first
+step, and a request that names a session is refused at submission when the node runs more than one replica
+(`Model.session_node`).
 """
 
 from collections.abc import Iterator, Mapping
@@ -155,19 +161,27 @@ class Bidirectional(Mask):
     ``Array.kept_windows`` grown by the length of the row's start. There the read takes ``distance_bias``, (rows,
     q_heads, T, R), whose entry d + T - 1 adds to the score of the key at distance d, negative for the step's later
     entries. With ``last_first`` each step's adds join the kept entries last-first, so a cut keeps the entries a step
-    adds first the longest; the mask ignores their order, which shows only in what the window keeps."""
+    adds first the longest; the mask ignores their order, which shows only in what the window keeps.
+
+    With ``whole_pages`` too, the cut falls on the pages the array is stored in. The row loses whole pages from the
+    first one past ``sink``, while more than ``window`` entries would stay behind ``sink``, and sees every entry it
+    still holds: under a page more than ``window`` in all. The entries that share the last page of ``sink`` are never
+    lost and count among them, so the latest entries it sees can fall that many short of ``window``."""
 
     uses_query_position = False
     sees_step_whole = True
 
     _: KW_ONLY
     kept_window: bool = False
+    whole_pages: bool = False
     last_first: bool = False
 
     def __post_init__(self):
-        for name in ("kept_window", "last_first"):
+        for name in ("kept_window", "whole_pages", "last_first"):
             if type(getattr(self, name)) is not bool:
                 raise ValueError(f"Bidirectional.{name} must be a bool, got {getattr(self, name)!r}")
+        if self.whole_pages and not self.kept_window:
+            raise ValueError("Bidirectional.whole_pages cuts a kept window, and kept_window is False")
         if self.last_first and not self.kept_window:
             raise ValueError("Bidirectional.last_first orders what a kept window cuts, and kept_window is False")
 
@@ -209,6 +223,9 @@ class BlockCausal(Mask):
     def __post_init__(self):
         if not _is_positive(self.size):
             raise ValueError(f"BlockCausal.size must be a positive int, got {self.size!r}")
+
+    def split_step_change(self) -> str:
+        return "A step boundary inside a block cuts what the block's queries see"
 
 
 @dataclass(frozen=True)
@@ -677,19 +694,21 @@ class SeqShard:
     `scatter` before and `gather` after; at one SP rank, and on a copied step, both pass their inputs through. Reads
     and updates of the node's arrays exchange what a split step needs by themselves.
 
-    ``labels`` lists one label, since the shard's handle brackets one, and an array on ``nodes`` opens it unless the
-    shard is ``independent``. The shard cuts the label's tensors as the node's reads take queries on it: packed tokens
-    or a request's segments in one row contiguously, rows of one span (``Read.packed`` False, not ``segmented``) each
-    row alike; the reads take one of the two. ``walks`` are the walks whose steps may split, as a row's walk (a
-    combined walk splits where a walk it combines is listed); None: every walk.
+    ``labels`` are the labels the shard splits. An array on ``nodes`` opens each of them unless the shard is
+    ``independent``, and a step that opens several plans them as one combined label, which the shard's handle
+    brackets. The shard cuts a label's tensors as the node's reads take queries on it: packed tokens or a request's
+    segments in one row contiguously, rows of one span (``Read.packed`` False, not ``segmented``) each row alike; the
+    reads take one of the two. ``walks`` are the walks whose steps may split, as a row's walk (a combined walk splits
+    where a walk it combines is listed); None: every walk.
     ``exchange`` is the author's default for how a split step reaches the node's paged attentions, which the
     deployment's ``resources:`` block overrides under the shard's name: ``auto`` (Ulysses over KV stored by head,
     copied over KV stored by position), ``none`` (never split), ``ulysses``, ``all_gather`` or ``ring``.
 
     ``independent`` declares that no op on ``nodes`` mixes the label's units (a video decoder's clips), so no array
-    there opens the label. A split step then exchanges none of them, and a rank may get none. The shard splits the
-    segments the node's steps declare, each request's units as one row, so the requests of a step hold one count
-    each, which the step's plan checks. ``exchange`` is then ``auto`` or ``none``, the switch that stops it splitting.
+    there opens the label, and the shard lists one label, since no array plans several as one. A split step then
+    exchanges none of them, and a rank may get none. The shard splits the segments the node's steps declare, each
+    request's units as one row, so the requests of a step hold one count each, which the step's plan checks.
+    ``exchange`` is then ``auto`` or ``none``, the switch that stops it splitting.
     """
 
     name: str
@@ -718,6 +737,9 @@ class SeqShard:
         if self.independent and self.exchange not in ("auto", "none"):
             raise ValueError(f"{where}.exchange: an independent shard exchanges nothing, so it takes auto or none, not "
                              f"{self.exchange!r}")
+        if self.independent and len(self.labels) > 1:
+            raise ValueError(f"{where}.labels: {sorted(self.labels)} are several, and an independent shard's handle "
+                             "brackets one, since no array plans several as one")
 
 
 @dataclass(frozen=True, kw_only=True)

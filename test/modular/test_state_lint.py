@@ -38,13 +38,12 @@ PORTED = (
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
     "mstar/model/components/fastconformer_stream.py", "mstar/model/components/token2wav",
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
-    "mstar/model/muse", "mstar/model/glm52",
+    "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
     "mstar/model/components/mla.py",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
-    "mstar/model/cosmos3", "mstar/model/cosyvoice3",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -72,6 +71,7 @@ ALLOWED = {
     ("mstar.engine.resources.lora.checkpoint", "LoraFile"): "a model's static LoRA merge at load, which holds no state",
     ("mstar.engine.resources.kv.config", "DEFAULT_PAGE_SIZE"):
         "the page size a model's default pool sizes count in, until the pool sizes itself",
+    ("mstar.engine.windowing", "WindowSchedule"): "a windowed rollout's window arithmetic, which holds no state",
 } | {
     ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
     "in; it holds no state"
@@ -89,6 +89,12 @@ OUTSIDE = {("mstar.model.components.lora.modules", name): _LORA for name in ("Ad
 ALLOWED_IN: dict[tuple[str, str, str], str] = {
     ("mstar/model/bagel/bagel_model.py", "mstar.engine.resources", "KVReqConfig"):
         "per-node and publish labels under CFG parallel and P/D, until P/D labels",
+    ("mstar/model/cosmos3/cosmos3_model.py", "mstar.engine.resources.attn.ragged.config", "RaggedAttnBackend"):
+        "the vision tower's FA3 kernel among its kernel settings, which goes when the engine picks kernels itself",
+    ("mstar/model/cosmos3/cosmos3_model.py", "mstar.engine.resources.spec", "CombinedSplit"):
+        "the reasoner's mixed-step split among its kernel settings, which the contract doesn't type yet",
+    ("mstar/model/cosmos3/submodules.py", "mstar.engine.fp32_precision", "cudnn_benchmark"):
+        "the VAE decode's cuDNN autotune switch, which holds no state",
 } | {
     ("mstar/model/chatterbox/components/s3gen_graphs.py", module, name):
         "S3Gen's own captures per shape, which hold no state"
