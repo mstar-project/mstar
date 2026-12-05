@@ -55,7 +55,7 @@ export const modelCards = [
     vendor: "Z.ai",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
     href: "/models/glm",
-    blurb: "Text models on eight GPUs, with a long-context config for GLM-5.2.",
+    blurb: "Text models on eight GPUs, with long-context configs to 256k and 1M tokens.",
     inputs: ["text"],
     outputs: ["text"],
   },
