@@ -98,6 +98,9 @@ def flatten_messages(
     """
     parts: list[PromptPart] = []
     file_paths: dict[str, list[str]] = {}
+    # a text part's pieces, by its index, joined once at the end: joined as they
+    # came, a long run of one role's messages copied its text once per message
+    pieces: dict[int, list[str]] = {}
 
     def add_file(modality: str, path: str) -> None:
         # shortcut: always a user turn, so the model can't tell an image it made from one it was
@@ -114,8 +117,9 @@ def flatten_messages(
         # role change separates gets its own part, and the rendered prompt
         # keeps the separator it used to have.
         if parts and parts[-1].modality == "text" and parts[-1].role == role:
-            parts[-1] = replace(parts[-1], text=f"{parts[-1].text}\n{text}")
+            pieces[len(parts) - 1].append(text)
             return
+        pieces[len(parts)] = [text]
         parts.append(PromptPart(modality="text", text=text, role=role))
 
     try:
@@ -160,6 +164,7 @@ def flatten_messages(
         media_io.remove_uploads(file_paths, upload_dir)
         raise
 
+    parts = [replace(p, text="\n".join(pieces[i])) if len(pieces.get(i, ())) > 1 else p for i, p in enumerate(parts)]
     text_parts = [p.text for p in parts if p.modality == "text"]
     text = "\n".join(text_parts) if text_parts else None
     return text, file_paths, [p.modality for p in parts], parts
@@ -1777,6 +1782,7 @@ class GlmChatAdapter(TextChatAdapter):
         self.always_thinks = always_thinks
 
     def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"))
         # flatten_messages refuses a tool turn; the template takes each turn's role
         # from template_messages below, so the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [

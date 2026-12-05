@@ -141,6 +141,15 @@ GLM_CASES = {
         {"role": "tool", "content": "ok"}]},
     "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
+    # the caps, refused before the chat is copied
+    "messages-past-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * 10_001},
+    "tools-past-the-cap": _chat("glm52", tools=[WEATHER] * 1_001),
+    "parts-past-the-cap": {"model": "glm52", "messages": [
+        {"role": "user", "content": [{"type": "text", "text": "x"}] * 100_001}]},
+    "calls-past-the-cap": {"model": "glm52", "messages": [
+        {"role": "user", "content": "go"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}] * 100_001}]},
+    "messages-at-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * 10_000},
     "call-without-name": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}]},
     "call-without-function": {"model": "glm52", "messages": [

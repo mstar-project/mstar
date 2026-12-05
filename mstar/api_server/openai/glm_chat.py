@@ -23,6 +23,28 @@ _CALL_TAGS = {"name": (ARG_KEY, CALL_END), "text": (CALL_END,), "args": (ARG_KEY
               "key": (ARG_KEY_END, CALL_END), "value": (ARG_VALUE_END, CALL_END)}
 
 
+# What one chat may list, the same on both frontends (glm.rs): the work before
+# the prompt's token limit (copying, flattening, the template's render, which
+# goes over each message, tool and past call) is bounded by more than the
+# body's size.
+MAX_MESSAGES, MAX_TOOLS, MAX_PARTS = 10_000, 1_000, 100_000
+
+
+def check_counts(messages, tools) -> None:
+    """Refuses a chat past the caps: ``messages`` (``ChatMessage``), its content
+    parts and past calls in all, and ``tools``."""
+    if len(messages) > MAX_MESSAGES:
+        raise ValueError(f"a chat takes at most {MAX_MESSAGES} messages; got {len(messages)}")
+    if isinstance(tools, list) and len(tools) > MAX_TOOLS:
+        raise ValueError(f"a chat takes at most {MAX_TOOLS} tools; got {len(tools)}")
+    parts = 0
+    for m in messages:
+        calls = (m.model_extra or {}).get("tool_calls")
+        parts += (len(m.content) if isinstance(m.content, list) else 0) + (len(calls) if isinstance(calls, list) else 0)
+    if parts > MAX_PARTS:
+        raise ValueError(f"a chat takes at most {MAX_PARTS} content parts and past calls in all; got {parts}")
+
+
 def template_messages(messages) -> list[dict]:
     """The messages as the templates read them: a call's ``arguments`` as the
     object the template iterates (clients send a JSON string), no null fields

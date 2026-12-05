@@ -755,7 +755,9 @@ async fn chat_completions(
         stops,
     } = match chat_submission(&st, adapter, req).await {
         Ok(sub) => sub,
-        Err(e) => return error(400, &e, "invalid_request_error"),
+        // a refusal may quote what the client sent: paths cut to their base
+        // names, as the Python route answers every refusal
+        Err(e) => return error(400, &scrub_paths(&e), "invalid_request_error"),
     };
     let include_usage = req
         .stream_options
