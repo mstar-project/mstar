@@ -140,7 +140,7 @@ class VerifyCapabilitiesCtx(NamedTuple):
     tokens a verify step runs a row (``k + 1``)."""
     node: str
     node_specs: Mapping[str, "NodeResourceSpec"]
-    block: int = 1
+    block: int
 
 
 @dataclass

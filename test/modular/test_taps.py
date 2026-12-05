@@ -96,7 +96,7 @@ def test_taps_verify_without_correction():
     from mstar.engine.resources.taps.config import TapSpec
 
     spec = TapSpec("taps", {"LLM"}, layers=(2,), hidden_size=HIDDEN)
-    assert spec.verify_capabilities(VerifyCapabilitiesCtx("LLM", {})) == VerifyCapabilities.granting_all()
+    assert spec.verify_capabilities(VerifyCapabilitiesCtx("LLM", {}, block=4)) == VerifyCapabilities.granting_all()
 
 
 def test_a_node_with_taps_can_run_on_resident_tables():

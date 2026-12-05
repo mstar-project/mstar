@@ -31,7 +31,7 @@ from mstar.engine.resources.spec import (  # noqa: E402
 from mstar.model.submodule_base import DeviceLoopback, TokenStop  # noqa: E402
 
 NODE = "LLM"
-_CTX = VerifyCapabilitiesCtx(NODE, {})
+_CTX = VerifyCapabilitiesCtx(NODE, {}, block=4)
 
 
 # a drafter that loads no checkpoint, served by its own table, as a test's scripted drafter is
