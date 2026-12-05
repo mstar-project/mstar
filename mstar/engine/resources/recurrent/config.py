@@ -12,7 +12,13 @@ from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes, parse_yaml_dtype
+from mstar.engine.resources.spec import (
+    NodeResourceSpec,
+    ResourceReqConfig,
+    VerifyCapabilities,
+    check_sizes,
+    parse_yaml_dtype,
+)
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -357,6 +363,22 @@ STATE_BLOCKS = ("state", "ssm")
 @dataclass
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
+    # The most entries a verify step adds a row on the pool's Value (`Array.verify_span`), which the state contract
+    # sets from the declaration; 1, no verify step. A verifying node needs it at least its verify block, since that
+    # is what the Value's `settle` takes back (`unsettled_problems`). Left out of equality: it describes the
+    # declaration, not the resource the spec builds, and the state-contract ports compare their declared specs
+    # with the specs a model wrote by hand before (GLM5-Next's, test_glm5next_state), which never set it.
+    verify_span: int = field(default=1, compare=False)
+
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
+        verify = None
+        if self.config.disable_sink_slot:
+            verify = "a verify step's padding rows rerun into the sink slot, which disable_sink_slot removes"
+        elif len(self.config.labels) != 1:
+            # the undo keeps one label's inputs and maps its rows to the sampler's
+            verify = f"a verify step corrects one label's state, and this pool declares {list(self.config.labels)}"
+        # its linear-attention resource's rerun, in the graph, needs nothing of the host
+        return VerifyCapabilities(verify_refusal=verify, async_verify_refusal=None)
 
     @property
     def storage(self) -> "Storage":

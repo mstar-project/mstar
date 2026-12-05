@@ -919,6 +919,13 @@ class SamplerResource(Resource):
         self._keep_last_token = device_loopback_enabled()
 
     @property
+    def fixed_loopback_masters(self) -> bool:
+        """Whether the loop-back masters are allocated once at their full rows
+        (the in-graph scatter): what a captured forward reading a loop-back
+        state needs, since a grown master is a new tensor its graph never sees."""
+        return self._keep_last_token and sampler_ingraph_scatter() and self._decides
+
+    @property
     def has_slot_masters(self) -> bool:
         """Whether the last sampled token of every request is kept on the
         device by slot (the graph-buffer path): what the device-side

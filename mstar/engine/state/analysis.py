@@ -84,6 +84,11 @@ def _draft_problems(draft: Draft, declarations, walks: Mapping[str, set[str]]) -
         problems.append(f"{where}.sampler: {draft.sampler!r} is not a sampler of {node!r}")
     if node not in walks.get(draft.walk, ()):
         problems.append(f"{where}.walk: {node!r} steps on no walk {draft.walk!r}")
+    from mstar.engine.resources.draft.startup import verify_span_problems
+
+    problems += [f"{where}: {problem}" for problem in verify_span_problems(
+        node, (declared for declared in declarations if isinstance(declared, Array)),
+    )]
     return problems
 
 

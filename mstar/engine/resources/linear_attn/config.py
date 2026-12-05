@@ -10,7 +10,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, VerifyCapabilities
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -138,6 +138,27 @@ class LinearAttnSpec(NodeResourceSpec):
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
+
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
+        # GDN reruns a verify step's kept tokens from the slot, which the forward leaves as it was
+        # (`GDNManager.settle`, the state contract's `settle` on its Value)
+        verify = None
+        if self.config.variant is not LinearAttnVariant.GDN:
+            # KDA's settle replays at the request's next verify step, which KDA plans from
+            # LinearAttnStep.speculative; the drafter path marks the Value's step as verifying after that resource
+            # step is built (`drafter_step`), and Mamba-2 binds no settle
+            verify = (
+                "the engine's drafter path undoes a verify step for GDN's recurrent state only, not "
+                f"{self.config.variant.value}'s"
+            )
+        elif self.config.splits:
+            verify = (
+                "splits are not supported on a verifying node: a verify walk in a combined walk would commit "
+                "blocks no take-back follows; declare no splits"
+            )
+        # a resident verify step replays the rerun its capture recorded, from the slots the pool's
+        # tables gather
+        return VerifyCapabilities(verify_refusal=verify, async_verify_refusal=None)
 
     @property
     def writes_prefix_snapshots(self) -> bool:

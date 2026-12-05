@@ -15,10 +15,10 @@ import dataclasses
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mstar.engine.resources.draft.config import DraftMode
-from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode
+from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode, carry_writes
 from mstar.engine.resources.draft.node import DrafterShare, NodeDraft
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.spec import NodeResourceSpec, VerifyCapabilities
@@ -65,6 +65,16 @@ def shape_problems(decl: VerifyNode, token_stop, specs: Mapping[str, NodeResourc
             "sets on the one sampler serving the node"
         )
     needs = decl.needs
+    if needs.carry is not None and isinstance(sampler, SamplerSpec):
+        from mstar.engine.resources.draft.drafter import DRAFT_CARRY
+
+        state = (sampler.loopback_state or {}).get(DRAFT_CARRY)
+        if state is None or (state.width, state.dtype) != (needs.carry.width, needs.carry.dtype):
+            have = None if state is None else (state.width, state.dtype)
+            problems.append(
+                f"{where}: the drafter carries {needs.carry.width} values of {needs.carry.dtype} a request, which "
+                f"the sampler keeps as loop-back state {DRAFT_CARRY!r}; it declares {have}"
+            )
     if needs.kv_overhang:
         problems.append(f"{where}: the drafter writes {needs.kv_overhang} KV slots past the verify block")
     missing = decl.input_kinds - needs.input_kinds
@@ -315,6 +325,48 @@ def chunking_problem(decl: VerifyNode, chunks_prompts: bool) -> str | None:
     return None
 
 
+def unsettled_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+    """Each recurrent pool of the node whose Value declares a verify span below the verify block: its update's
+    `settle` would leave the rejected tokens in its state. Only a Value on the state contract settles, so a pool
+    written by hand is refused too."""
+    from mstar.engine.resources.recurrent.config import RecurrentStateSpec
+
+    block = decl.config.block
+    return [
+        f"node {decl.node!r}: recurrent pool {spec.resource_key!r} settles a verify block of at most "
+        f"{spec.verify_span} tokens, and the node verifies {block}; declare its Value with verify_span "
+        f"{block}, so the state contract's settle takes the rejected tokens back out of its state"
+        for spec in specs.values()
+        if decl.node in spec.nodes and isinstance(spec, RecurrentStateSpec) and spec.verify_span < block
+    ]
+
+
+def settling_values(handles: Mapping[str, Any]) -> frozenset[str]:
+    """The names of the Values among a node's state ``handles`` that declare a verify span, which a verify step
+    settles (`DrafterShare.settling_values`)."""
+    from mstar.engine.state.contract import is_value
+
+    return frozenset(
+        name for name, handle in handles.items()
+        if hasattr(handle, "array") and is_value(handle.array) and handle.array.verify_span > 1
+    )
+
+
+def verify_span_problems(node: str, arrays: Iterable[Any]) -> list[str]:
+    """Each array of ``node`` that keeps entries (not a Value) and declares a verify span: on a verifying node the
+    engine's take-back gives its tokens back, and the state contract's settle would move its lengths a second time
+    (`RewindRun`'s deferred correction beside the ledger's)."""
+    from mstar.engine.state.contract import is_value
+
+    return [
+        f"node {node!r}: array {array.name!r} declares verify_span {array.verify_span}, and on a verifying node the "
+        "engine's take-back gives its tokens back; a settle would move its lengths a second time, so leave its "
+        "verify_span at 1 (only a Value the block writes in place declares one)"
+        for array in arrays
+        if node in array.nodes and not is_value(array) and array.verify_span > 1
+    ]
+
+
 def node_problems(
     decl: VerifyNode, token_stop, specs: Mapping[str, NodeResourceSpec], chunks_prompts: bool,
     combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None,
@@ -323,7 +375,7 @@ def node_problems(
     `check_deployment` (before workers spawn, ``max_seq_len`` the serving config's) and the engine at load (with
     the built submodule's ``token_stop``) run, so the two can't disagree."""
     problems = shape_problems(decl, token_stop, specs) + geometry_problems(decl, specs)
-    problems += resource_problems(decl, specs)
+    problems += resource_problems(decl, specs) + unsettled_problems(decl, specs)
     for problem in (chunking_problem(decl, chunks_prompts), combined_problem(decl, combined_walk_of or {})):
         if problem is not None:
             problems.append(problem)
@@ -389,12 +441,18 @@ def set_up_draft(
     # the submodule's own, which is what runs
     decl = decl._replace(device_loopback=getattr(submodule, "device_loopback", None))
     problems = node_problems(decl, stop, specs_by_key, chunks, combined)
+    problems += verify_span_problems(decl.node, (
+        handle.array for handle in getattr(submodule, "state_handles", {}).values() if hasattr(handle, "array")
+    ))
     if problems:
         raise RuntimeError("speculative decoding: " + "; ".join(problems))
     mode, reason = agreed_mode(decl, mgmt, specs_by_key, async_scheduling, resource_nodes)
     if stop.runtime_check:
         logger.info("speculative decoding on %s: the runtime stop check is off for walk %s", decl.node, decl.walk)
-    mgmt.resources[stop.sampler].bind_verify(decl.config.num_draft_tokens)
+    sampler = mgmt.resources[stop.sampler]
+    if decl.needs.carry is not None:
+        check_carry_rows(decl, sampler, mgmt)
+    sampler.bind_verify(decl.config.num_draft_tokens)
     for resource in mgmt.resources.values():
         # never refuses: what a resource can't do, its capabilities said before the agreement
         resource.bind_verify_walk(decl.walk, decl.config.block, decl.config.kv_slack)
@@ -406,9 +464,35 @@ def set_up_draft(
     # from here every step the engine declares for the node, capture's and each replay's, carries its drafter's share
     submodule.bind_draft(DrafterShare(
         decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
-        decl.prefill_steps, decl.verify_steps,
+        carry_writes(decl.needs), decl.prefill_steps, decl.verify_steps,
+        settling_values(getattr(submodule, "state_handles", {})),
     ))
     return draft
+
+
+def check_carry_rows(decl: VerifyNode, sampler, mgmt: SubmoduleManagement) -> None:
+    """A captured verify step reads the drafter's carry off the sampler's
+    loop-back masters, which must then never be replaced: refused where they
+    grow (the in-graph scatter off, as above one rank). A recurrent pool
+    holding more requests than those rows only idles its extra slots."""
+    from mstar.utils.knobs import sampler_slots
+
+    if not sampler.fixed_loopback_masters:
+        raise RuntimeError(
+            f"speculative decoding on {decl.node}: its drafter's carry is read in the captured verify step "
+            "off the sampler's loop-back rows, which grow (and move) unless the in-graph scatter keeps them "
+            "fixed: MSTAR_SAMPLER_INGRAPH_SCATTER=1, device loop-back on, and one rank (not yet under TP)"
+        )
+    from mstar.engine.resources.recurrent.pool import RecurrentStatePool
+
+    rows = sampler_slots()
+    for key, resource in mgmt.resources.items():
+        if isinstance(resource, RecurrentStatePool) and resource.config.usable_slots > rows:
+            logger.warning(
+                "speculative decoding on %s: %r holds %d requests, the sampler's carry rows %d "
+                "(MSTAR_SAMPLER_SLOTS); requests past those wait while its slots idle",
+                decl.node, key, resource.config.usable_slots, rows,
+            )
 
 
 def agreed_mode(

@@ -802,7 +802,7 @@ def _value_step(h, verify=True) -> SubmoduleStep:
 ], ids=["none", "two"])
 def test_a_value_verifies_only_through_an_update_with_verify_blocks(monkeypatch, updates, found):
     _keeps_blocks(monkeypatch)
-    _refused(re.escape(f"a Value verifies through one update that keeps verify blocks, and the array has {found}"),
+    _refused(re.escape(f"a Value verifies through one update that settles it, and the array has {found}"),
              lambda: build_specs([_array(span=1), _value(updates)]))
 
 

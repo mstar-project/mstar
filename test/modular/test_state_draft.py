@@ -189,6 +189,14 @@ def test_a_draft_names_what_its_node_declares():
     assert [p.split(":")[0] for p in problems] == ["Draft 'draft'.array", "Draft 'draft'.sampler", "Draft 'draft'.walk"]
 
 
+def test_a_drafting_node_whose_kv_declares_a_verify_span_is_refused():
+    """The engine's take-back gives a verifying node's KV back, so a paged array that also declared a verify span
+    would have its lengths moved twice (the state contract's settle beside the ledger's take-back)."""
+    kv, sampler = _arrays()
+    problems = state_declaration_problems(_model([replace(kv, verify_span=K + 1), sampler, _draft()]))
+    assert any("'kv_cache' declares verify_span" in p and "take-back" in p for p in problems), problems
+
+
 @pytest.mark.parametrize("fields, message", [
     (dict(nodes={NODE, "other"}), "must name one node"),
     (dict(hidden_size=0), "hidden_size must be a positive int"),

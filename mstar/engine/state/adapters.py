@@ -874,6 +874,11 @@ class OpBinding:
         """The pool blocks beyond ``array``'s fields that the op, a Value's update, keeps between verify steps."""
         return EMPTY
 
+    def settles(self, array: Array) -> bool:
+        """Whether the op, a Value's update, settles ``array``'s verify steps: by default, one that keeps verify
+        blocks between them."""
+        return bool(self.verify_blocks(array))
+
     def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
         """Settle this verify step on ``run``, the update's: row r keeps what its first ``kept[r]`` tokens ran."""
         raise ValueError(f"{type(self).__name__} keeps no verify blocks, so it settles no verify step")
@@ -1613,7 +1618,8 @@ class HolesRun(VerifyRun):
 
 
 class UpdateSettle(OpBinding):
-    """Verify steps on a Value, which the update that keeps verify blocks settles in the graph."""
+    """Verify steps on a Value, which its settling update (`OpBinding.settles`) settles in the graph: one that keeps
+    verify blocks the next step replays from (KDA's), or one that reruns the kept tokens in the step (GDN's)."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
         _settling_update(array)
@@ -1623,8 +1629,9 @@ class UpdateSettle(OpBinding):
 
 
 class UpdateSettleRun(VerifyRun):
-    """The verify steps of a Value. Between them part of the entry lives in the settling update's verify blocks, so
-    the Value is never read whole."""
+    """The verify steps of a Value. An update that keeps verify blocks holds part of the entry in them between
+    steps, so that Value is never read whole; one that reruns the step holds the whole entry once the step has
+    settled, and before that, in its verify step, the entry is the step's starting one."""
 
     def __init__(self, handle: "ValueHandle"):
         super().__init__(handle)
@@ -1636,8 +1643,12 @@ class UpdateSettleRun(VerifyRun):
         self._verifying, self._settled = declared.verify, False
 
     def check_read(self) -> None:
-        raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its update's "
-                                     "verify blocks between verify steps")
+        if self._binding.verify_blocks(self.handle.array):
+            raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its "
+                                         "update's verify blocks between verify steps")
+        if self._verifying and not self._settled:
+            raise self.handle._refusal("a read in a verify step before its settle, while the entry is still the "
+                                       "step's starting one")
 
     def check_update(self) -> None:
         if self._settled:
@@ -1653,8 +1664,9 @@ class UpdateSettleRun(VerifyRun):
         unrun = sorted({(field, layer) for field in updated for layer in h.array.layers} - h._updated)
         if unrun:
             raise h._refusal(f"settle before the updates of {unrun}, and it comes after the step's last update")
-        self._settled = True
+        # marked once the binding settled, so a binding that raises leaves the step unsettled
         self._binding.settle(self._run, kept, h.label)
+        self._settled = True
 
     def end(self, ctx) -> None:
         if self._verifying and not self._settled:
@@ -1865,6 +1877,15 @@ class GDN(LinearAttnBinding):
 
     def from_stored(self, stored: torch.Tensor) -> torch.Tensor:
         return stored.transpose(-1, -2)
+
+    def settles(self, array: Array) -> bool:
+        """A verify step's rerun settles it inside the step and keeps no blocks between steps (`GDNManager.settle`)."""
+        return array.verify_span > 1
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        """Rerun each layer the step ran over the row's first ``kept[r]`` tokens, from the slots the forward left
+        as they were: device ops a capture records, padding rows on the sink."""
+        run.settle(kept)
 
 
 class KDA(LinearAttnBinding):
@@ -3933,6 +3954,7 @@ class ValueStorage(Storage):
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
             ),
+            verify_span=array.verify_span,
         )
         return [pool, *ops], bound
 
@@ -4276,15 +4298,15 @@ def _bindings(
 
 
 def _settling_update(array: Array) -> BoundOp:
-    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding keeps
-    verify blocks."""
+    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding
+    settles them (`OpBinding.settles`)."""
     storage = storage_of(array)
     settling = [
         BoundOp(key, op, BINDINGS[(storage, type(op))]) for key, op in array.updates.items()
-        if BINDINGS[(storage, type(op))].verify_blocks(array)
+        if BINDINGS[(storage, type(op))].settles(array)
     ]
     if len(settling) != 1:
-        raise _no_layout(array, f"a Value verifies through one update that keeps verify blocks, and the array has "
+        raise _no_layout(array, f"a Value verifies through one update that settles it, and the array has "
                                 f"{[each.key for each in settling]}")
     return settling[0]
 
