@@ -204,16 +204,16 @@ class AttentionSpec(NodeResourceSpec):
                 verify_refusal=verify,
                 async_verify_refusal="verify_backend flashinfer plans lengths on the host" if pinned else None,
             )
-        untested = (
-            f"FA3's paged verify kernel is untested above num_draft_tokens {FA3_VERIFY_MAX_SPAN - 1}, a cap lifted "
-            "once a probe at wider spans runs"
+        capped = (
+            f"FA3's paged verify kernel is capped at num_draft_tokens {FA3_VERIFY_MAX_SPAN - 1}: over 128-token "
+            "pages it reads past a row's length once span x GQA group size passes 128"
         )
         if cfg.verify_backend is VerifyBackend.FA3:
             return VerifyCapabilities(
-                verify_refusal=f"verify_backend fa3: {untested}; name auto or flashinfer", async_verify_refusal=None,
+                verify_refusal=f"verify_backend fa3: {capped}; name auto or flashinfer", async_verify_refusal=None,
             )
         return VerifyCapabilities(
-            verify_refusal=None, async_verify_refusal=f"{untested}, so verify steps plan on the host (FlashInfer)",
+            verify_refusal=None, async_verify_refusal=f"{capped}, so verify steps plan on the host (FlashInfer)",
         )
 
     @property

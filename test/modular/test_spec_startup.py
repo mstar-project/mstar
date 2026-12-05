@@ -493,7 +493,7 @@ def test_fa3_verifies_only_spans_up_to_the_widest_tested(k):
     wide = decl.config.block > FA3_VERIFY_MAX_SPAN
     auto = _specs(attn=AttentionSpec("attn", {NODE}, AttentionConfig(kv_cache="kv_cache")))
     mode, reason = resolve_mode(decl, auto, async_scheduling=True)
-    assert (mode == DraftMode.SYNCHRONOUS) is wide and ("untested" in reason) is wide
+    assert (mode == DraftMode.SYNCHRONOUS) is wide and ("capped at num_draft_tokens" in reason) is wide
     pinned = _specs(attn=AttentionSpec("attn", {NODE}, AttentionConfig(kv_cache="kv_cache", verify_backend="fa3")))
     assert any("verify_backend fa3" in p for p in resource_problems(decl, pinned)) is wide
 
