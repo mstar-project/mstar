@@ -36,6 +36,7 @@ from mstar.model.submodule_base import (
     ARNodeSubmodule,
     BatchedModelOutput,
     HostRows,
+    InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
     TokenStop,
@@ -48,6 +49,11 @@ _MAIN = "main"
 _VERDICT_DEADLINE_S = 300.0
 # the MTP seed's one layer
 _SEED = 0
+# dsa_long_context: the tokens a prefill step runs, the chunks a longer prompt prefills in, unless the serving config's
+# max_batch_tokens sets them; it bounds a step's activations however long the prompt
+LONG_PREFILL_CHUNK_TOKENS = 8192
+# the capture key of a prefill step with a row past its prompt's first chunk, which no capture has
+EAGER_PREFILL_KEY = "eager"
 
 
 class _Count(NamedTuple):
@@ -99,6 +105,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self._mtp_stat_steps = 0
         self._mtp_stat_logged = 0
         self._mtp_stat_acc_hist = [0] * (config.mtp_num_draft_tokens + 1)
+        # dsa_long_context: requests whose prefill has run a chunk past its first
+        self._past_first_chunk: set[int] = set()
 
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
@@ -130,6 +138,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         inputs: list[ARNodeInputs],
         slot_lease: SlotLease | None = None,
         piecewise_leases=None,
+        per_request_info: Mapping[int, CurrentForwardPassInfo] | None = None,
         **kwargs,
     ) -> SubmoduleStep | None:
         # The verify and the drafts are argmaxes in the forward: no sampler.
@@ -144,14 +153,54 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
                 {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
                 if graph_walk == "prefill" else {}
             )
-            state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts)
+            # a chunk before its prompt's last samples a token nothing takes, which leaves the sampler as it was
+            kept = None
+            if not all(inp.is_final_chunk for inp in inputs):
+                kept = frozenset(rid for rid, inp in zip(request_ids, inputs, strict=True) if inp.is_final_chunk)
+            state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts, kept_rows=kept)
         return SubmoduleStep(
             segments=[
                 Segment(rid, _MAIN, inp.input_seq_len)
                 for rid, inp in zip(request_ids, inputs, strict=True)
             ],
             state=state,
+            cg_key_info=self._cg_key(graph_walk, per_request_info),
         )
+
+    def get_input_sequence_len(
+        self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs,
+    ) -> InputSeqLenInfo | None:
+        # dsa_long_context chunks a prompt's prefill by its length, which prepare_inputs keeps whole
+        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+            return None
+        return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
+
+    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        if self.config.dsa_long_context and graph_walk == "prefill" and start > 0:
+            # where the chunk starts, which the step's capture key reads (`_cg_key`): the engine cuts a chunk before it
+            # leases the step's slot, and a speculated chunk's loop counter lags its start
+            self._past_first_chunk.add(fwd_info.rid_handle)
+        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+
+    def cleanup_request(self, request_id) -> None:
+        super().cleanup_request(request_id)
+        self._past_first_chunk.discard(request_id)
+
+    def cg_key_info(
+        self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
+        per_request_input_metadata=None, **kwargs,
+    ) -> str | None:
+        return self._cg_key(graph_walk, per_request_info)
+
+    def _cg_key(self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo] | None) -> str | None:
+        """The step's capture key, which ``declare_step`` stamps too: every capture's (None), or, for a prefill step
+        with a row past its prompt's first chunk, one no capture has. A captured prefill selects within its bucket's
+        rows, and a later chunk's rows reach the chunks before it."""
+        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+            return None
+        if not self._past_first_chunk.isdisjoint(per_request_info or {}):
+            return EAGER_PREFILL_KEY
+        return None
 
     def step_is_input_free(self, graph_walk: str) -> bool:
         # every decode row spans one block, as the capture's template row does, and declares nothing else
@@ -203,8 +252,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     @property
     def disable_torch_compile(self) -> bool:
         # graph_compile covers the uncaptured steps too, which the engine compiles. An MTP
-        # decode step is one captured graph, and its uncaptured fallback runs eager.
-        return self.config.mtp_num_draft_tokens > 0 or not self.config.graph_compile
+        # decode step is one captured graph, and its uncaptured fallback runs eager; under
+        # dsa_long_context those run eager, and the frame would key on each prompt's length
+        return (self.config.mtp_num_draft_tokens > 0 or self.config.dsa_long_context
+                or not self.config.graph_compile)
 
     def to(self, *args, **kwargs):
         """Honor device moves; refuse post-load dtype casts (per-param dtypes
@@ -230,9 +281,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
-        if self.config.dsa_long_context:
-            # the DSA resource selects per request on the host, so long context runs eager
-            return []
+        # under dsa_long_context the paged DSA resource captures: it plans a captured step into its slot's buffers, and
+        # the runner drops a config whose step one of its resources can't capture
         if self._moe_capture_blocked(tp_world_size):
             return []
         prefill_batch_sizes = (
@@ -336,7 +386,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # it and this only fires on a bug.
         long_context = self.config.dsa_long_context
         limit = self._context_limit()
-        topk = self.config.index_topk
         for rid, sl in zip(request_ids, seq_lens, strict=True):
             start = position(self.kv, rid, _MAIN)  # where the step's first token lands
             if start + sl > limit:
@@ -348,12 +397,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
                         else "the regime where dense MLA is exactly GLM-5.2's "
                         "DSA computation. Long context needs dsa_long_context=True."
                     )
-                )
-            if long_context and start + sl > topk and sl > 1:
-                raise RuntimeError(
-                    f"request {rid}: prefill context {start + sl} exceeds "
-                    f"index_topk={topk}; sparse attention beyond topk is "
-                    "decode-only."
                 )
         if self.mtp_k > 0 and graph_walk == "decode":
             self._open_mailbox(engine_inputs)

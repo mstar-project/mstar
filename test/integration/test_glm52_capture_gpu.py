@@ -293,3 +293,29 @@ def test_capture_with_fused_mla_prep_matches_eager_and_unfused(tmp_path, monkeyp
         assert len(stream) == MAX_TOKENS and len(set(stream)) > 2, (rid, stream)
         assert stream == streams["eager"][rid], (rid, stream, streams["eager"][rid])
         assert stream == streams[False][rid], (rid, stream, streams[False][rid])
+
+
+# the dense arm runs uncompiled: compiled, Inductor's arithmetic flips its last token at a
+# near tie (its eager forward, captured, matches token for token)
+@pytest.mark.parametrize("topk,compiled", [(8, True), (16, False)],
+                         ids=["bucket-selects", "bucket-dense"])
+def test_paged_dsa_capture_matches_eager(tmp_path, monkeypatch, topk, compiled):
+    """Captured DSA steps emit the eager tokens: a padded prefill bucket that selects (wider
+    than index_topk) or attends densely, and sparse decode on the slot's re-planned plan."""
+    monkeypatch.setattr(AcceleratorGraphRunner, "CAPTURE_BATCH_SIZES", [1, 2, 4])
+    overrides = dict(dsa_long_context=True, index_topk=topk, index_n_heads=16,
+                     index_head_dim=64, max_seq_len=64,  # the indexer ropes its first 64 dims
+                     graph_compile=compiled)
+    model, submodule = _load(tmp_path, monkeypatch, False, cfg_overrides=overrides)
+    walks = [c.capture_graph_walk for c in submodule.get_accelerator_graph_configs(DEVICE)]
+    assert walks == ["decode", "prefill"]
+    eager = _Node(model, submodule, capture=False, prompts=PROMPTS)
+    eager_streams = eager.generate()
+    eager.close()
+    node = _Node(model, submodule, capture=True, prompts=PROMPTS)
+    assert node.cg.any_graphs and node.cg.dropped_buckets == []
+    captured_streams = node.generate()
+    node.close()
+    for rid, stream in eager_streams.items():
+        assert len(stream) == MAX_TOKENS and len(set(stream)) > 2, (rid, stream)
+        assert captured_streams[rid] == stream, (rid, captured_streams[rid], stream)

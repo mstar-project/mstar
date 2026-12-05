@@ -1,6 +1,6 @@
 """The DSA resource on CPU: its build over an MLA cache with index planes, the rows its declared
-step plans from the KV plan (``plan``), and the plan the layers read (``current``, ``rows`` /
-``pick`` / ``dense``)."""
+step plans from the KV plan (``plan``), the plan the layers read (``current``), and a TP group's
+split of a prefill's selection."""
 import sys
 from types import SimpleNamespace
 
@@ -245,3 +245,48 @@ def test_a_node_with_dsa_double_buffers_its_captures_without_pre_plan(monkeypatc
         submodule=None, forward=None, forward_batched=None, joint_comm_group=None,
         resources={"dsa": _manager()}, head_shards=1)
     assert mgmt.num_slots == 2 and mgmt.needs_slot_fence
+
+
+class _FakeGroup:
+    """A TP group of ``world`` ranks run one after another: each select call is one rank's, and
+    all_gather returns every rank's block so far (a rank not yet run gives -7s)."""
+
+    def __init__(self, world):
+        self.world_size, self.rank, self.blocks = world, 0, {}
+
+    def all_gather(self, t, dim=0):
+        self.blocks[self.rank] = t
+        filler = torch.full_like(t, -7)
+        return torch.cat([self.blocks.get(r, filler) for r in range(self.world_size)], dim=dim)
+
+
+def test_sharded_prefill_selection_equals_unsharded():
+    """A key per token (kpool 1): each rank's block of a long span, gathered rank-major, is the unsharded selection;
+    a span below the shard threshold and a decode row are selected whole on every rank."""
+    from mstar.engine.resources.dsa import paged
+
+    torch.manual_seed(9)
+    nh, d, page, topk = 4, 8, 4, 16
+    spans_n = [61, 9, 1]  # rows per request: sharded, too short to shard, decode
+    ctx_lens = [61, 30, 40]  # each request's context after this step
+    pages = [-(-n // page) for n in ctx_lens]
+    index_layer = torch.randn(sum(pages), page, d)
+    starts = torch.tensor([0, *pages]).cumsum(0)[:-1].tolist()
+    row_req, positions, spans = [], [], []
+    for i, (n, c) in enumerate(zip(spans_n, ctx_lens, strict=True)):
+        spans.append((len(row_req), n, i))
+        row_req += [i] * n
+        positions += list(range(c - n, c))
+    ctx = paged.DSAContext(
+        pos=torch.tensor(positions, dtype=torch.int32),
+        row_req=torch.tensor(row_req, dtype=torch.int32),
+        pages=torch.arange(sum(pages), dtype=torch.int32),
+        page_start=torch.tensor(starts, dtype=torch.int32), host_pos=positions, spans=spans,
+        host_page_start=starts, max_pools=max(ctx_lens), page_size=page, topk=topk, kpool=1)
+    q, w = torch.randn(len(positions), nh, d), torch.randn(len(positions), nh)
+    want = paged.select(q, w, index_layer, ctx)
+    group = _FakeGroup(4)
+    for rank in range(4):  # the last rank's call sees every block
+        group.rank = rank
+        got = paged.select(q, w, index_layer, ctx, group, shard_min_rows=4)
+    assert torch.equal(got, want)
