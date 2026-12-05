@@ -34,6 +34,8 @@ mstar serve <model> [options]
 | `--python-frontend` | off | Serve HTTP from the deprecated uvicorn/FastAPI frontend instead of `mstar-server`. Cannot be combined with `--rust-frontend-bin`. |
 | `--rust-frontend-bin` | lookup | Path to the `mstar-server` binary. Without it the launcher tries `MSTAR_SERVER_BIN`, the environment's scripts directory, `$PATH`, then `rust/server/target/release` ([Frontends](/serving#frontends)). |
 
+The server creates the socket and upload directories with mode 0700 and refuses to start if one already exists as a symlink, as something other than a directory, or under another user; remove it or pass another path. One of its own that it finds there it sets to mode 0700, so a directory an earlier release left group-writable (0775 under Ubuntu's default umask 002) needs no cleanup, and the sockets and uploaded files inside stay out of reach of the group whatever the umask. The upload directory is checked again before each upload is written, so a request fails instead of writing into a directory someone else recreated after startup (say, after a `/tmp` cleaner removed it); the client gets a 500 with an error id and the reason goes to the server log. Uploaded files are written 0600. The same holds for `python -m mstar.api_server.entrypoint` and the Rust frontend. Only the last path component is checked, so to use a shared or group-writable volume (for example a Kubernetes volume with `fsGroup`), pass a subdirectory of its mount point; the server creates that subdirectory 0700 and leaves it at 0700 on a restart. Do not pass the mount point itself: the server would set that to 0700, and nothing else sharing the volume could reach it. Anyone who can write the mount point itself can still rename that subdirectory away, so only trusted accounts should have write access to it.
+
 Readiness begins with a successful `/health` response. [Startup sequence](/cold-start#startup-sequence)
 
 ## mstar-serve {#mstar-serve}
@@ -48,7 +50,7 @@ The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to
 |---|---|---|
 | `--config` | required | Path to the deployment YAML. |
 | `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA-capable network card. Pass `SHM` to run without them ([Tensor transport](/serving#tensor-transport)). |
-| `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media, shared by every user on the host. |
+| `--upload-dir` | `/tmp/mstar_uploads_<user>/` | Temporary directory for uploaded media; per user, because the server refuses an upload dir another user owns. |
 | `--mooncake-port` | `8080` | Accepted and ignored. Mooncake picks its own ports. |
 
 ```bash
@@ -90,7 +92,7 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, realtime and tensor endpoints register on the same name with `_videos`, `_realtime` or `_tensor` appended. |
 | `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. |
 | `--socket-path-prefix` | a new `/tmp/mstar_<user>_*` directory | ZMQ IPC socket prefix. The default directory is removed at exit. |
-| `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media. |
+| `--upload-dir` | `/tmp/mstar_uploads_<user>/` | Temporary directory for uploaded media; per user, because the server refuses an upload dir another user owns. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
