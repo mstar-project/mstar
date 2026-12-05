@@ -25,6 +25,18 @@ The pinned CLI is a documentation tool only; it is not a Python runtime dependen
 Mintlify's GitHub App publishes this directory to https://docs.m-star.org from the
 configured branch. The Sphinx workflow publishes the existing site independently.
 
+## Versions
+
+The pages at the top level describe `main`. At each release, on the release commit, run:
+
+```bash
+python scripts/freeze_docs.py <version>
+```
+
+`<version>` is the version in `pyproject.toml`, without the v. The script copies every page and
+snippet under `v/<version>/`, adds the version to the version menu in `docs.json`, and links it
+from the banner. A frozen copy is not edited afterwards, except to fix an error in it.
+
 ## Migration status
 
 - Installation, quickstart, architecture, serving, clients, models, speech

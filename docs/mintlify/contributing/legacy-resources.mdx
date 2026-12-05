@@ -20,7 +20,7 @@ Most legacy specs have a counterpart in the [state contract](/contributing/state
 | [Block-causal ragged attention](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/ragged/block_causal.py) | A query can attend throughout its block and preceding blocks. A key-prefix mask instead limits a row to the valid keys of its segment. Test partially padded final blocks. |
 | [Block-causal paged attention](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/block_causal.py) | The same block-level masking rule applies over persisted KV as new tokens arrive. Per-step cache writes and the read must agree on block boundaries. |
 
-A non-causal read between two spans pairs a request’s query span with its own key span. When batching requests, preserve both identities. A custom bounded read may need source, relative bias, or another field outside the declared window’s default behavior. [Resource specifications](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources)
+A non-causal read between two spans pairs a request’s query span with its own key span. When batching requests, preserve both identities. [Resource specifications](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources)
 
 ## Trace a step {#steps}
 
