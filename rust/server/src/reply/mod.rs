@@ -40,6 +40,10 @@ pub enum Delta {
         head: Option<CallHead>,
         arguments: String,
     },
+    /// The space that ends the answer, before a call or at the end of the
+    /// reply, which the parser drops: it never goes out ([`passed`] takes it),
+    /// but a stop string may end in it.
+    Dropped(String),
 }
 
 /// Splits a reply's text as it streams: an adapter's `output_parser`.
@@ -103,17 +107,34 @@ pub enum Event {
 /// Appends to `out` the deltas that may go out; returns the stop string that
 /// ended the reply, if one did. Stops match the answer only: reasoning and tool
 /// calls go out whole. Held answer text goes out before a delta of another
-/// kind, so a stop matches within one stretch of answer.
+/// kind, so a stop matches within one stretch of answer. The space a parser
+/// drops at the end of the answer ([`Delta::Dropped`]) never goes out, but a
+/// stop may end in it.
 fn passed(
     deltas: Vec<Delta>,
     matcher: Option<&mut StopMatcher>,
     out: &mut Vec<Event>,
 ) -> Option<String> {
     let Some(matcher) = matcher else {
-        out.extend(deltas.into_iter().map(Event::Delta));
+        out.extend(
+            deltas
+                .into_iter()
+                .filter(|d| !matches!(d, Delta::Dropped(_)))
+                .map(Event::Delta),
+        );
         return None;
     };
     for delta in deltas {
+        if let Delta::Dropped(space) = delta {
+            let (text, stop) = matcher.drop(&space);
+            if !text.is_empty() {
+                out.push(Event::Delta(Delta::Content(text)));
+            }
+            if stop.is_some() {
+                return stop;
+            }
+            continue;
+        }
         let Delta::Content(content) = delta else {
             let held = matcher.flush();
             if !held.is_empty() {
@@ -344,6 +365,7 @@ pub fn runs(events: &[Event]) -> Vec<Run> {
                 Some(Run::Content(prev)) => prev.push_str(text),
                 _ => out.push(Run::Content(text.clone())),
             },
+            Delta::Dropped(_) => {}
         }
     }
     out
@@ -541,6 +563,40 @@ mod tests {
         );
         assert_eq!(runs(&events), vec![Run::Content("done".into())]);
         assert!(served);
+    }
+
+    #[test]
+    fn a_stop_in_the_space_the_parser_drops_still_ends_the_reply() {
+        // before a call: the space is held, then dropped when the call starts
+        let tools = Tools::from([("get_time".to_string(), serde_json::Map::new())]);
+        for chunks in [
+            vec![text("Done.\n\n<tool_call>get_time</tool_call>", 3)],
+            vec![text("Done.\n", 1), text("\n<tool_call>get_time</tool_call>", 2)],
+        ] {
+            let parser = Box::new(ReplyParser::new(false, Some(tools.clone()), None, false));
+            let (events, served) = read(chunks, Some(parser), &["\n\n"]);
+            let f = finish(&events);
+            assert_eq!(
+                (f.reason, f.stop_string.as_deref()),
+                (FinishReason::Stop, Some("\n\n"))
+            );
+            assert_eq!(runs(&events), vec![Run::Content("Done.".into())]);
+            assert!(served);
+        }
+        // at the end of a reply the budget cut: the stop came first
+        let parser = Box::new(ReplyParser::new(false, None, None, false));
+        let chunks = vec![text("Done.", 1), text("\n\n", 1), usage(2, "length")];
+        let f = finish(&read(chunks, Some(parser), &["\n\n"]).0).clone();
+        assert_eq!(
+            (f.reason, f.stop_string.as_deref()),
+            (FinishReason::Stop, Some("\n\n"))
+        );
+        // and a space no stop ends in still drops
+        let parser = Box::new(ReplyParser::new(false, Some(tools), None, false));
+        let chunks = vec![text("Done. \n<tool_call>get_time</tool_call>", 3)];
+        let (events, _) = read(chunks, Some(parser), &["\n\n"]);
+        assert_eq!(runs(&events)[0], Run::Content("Done.".into()));
+        assert_eq!(finish(&events).reason, FinishReason::ToolCalls);
     }
 
     #[test]

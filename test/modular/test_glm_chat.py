@@ -580,6 +580,53 @@ def test_a_stop_string_holds_back_only_what_may_start_it():
     assert m.feed("wer") == ("", None) and m.feed(">!") == ("", "</answer>")
 
 
+def _reply_events(pieces, parser, stops, finish="stop"):
+    """Every event ``reply_events`` makes of a reply arriving as ``pieces``, a
+    token each, then the usage chunk that closes it."""
+    import asyncio
+
+    from mstar.api_server.openai import reply
+    from mstar.api_server.request_types import USAGE, ResultChunk
+
+    chunks = [ResultChunk(request_id="r", modality="text", data=p.encode(), metadata={}, num_tokens=1,
+                          prompt_tokens=3) for p in pieces]
+    chunks.append(ResultChunk(request_id="r", modality=USAGE, data=b"", metadata={
+        "prompt_tokens": 3, "completion_tokens": len(pieces), "finish_reason": finish}))
+
+    async def batches():
+        for c in chunks:
+            yield [c]
+
+    async def run():
+        return [e async for batch in reply._events(batches(), lambda: None, parser, stops, reply.Usage())
+                for e in batch]
+
+    return asyncio.run(run())
+
+
+@pytest.mark.parametrize("pieces", [["Done.\n\n<tool_call>get_time</tool_call>"],
+                                    ["Done.\n", "\n<tool_call>get_time</tool_call>"]])
+def test_a_stop_in_the_space_before_a_call_ends_the_reply_before_it(pieces):
+    """The parser drops the space that ends the answer when the call starts; a
+    stop that ends in it still ends the reply, so the call never goes out."""
+    from mstar.api_server.openai import reply
+
+    tools = glm_chat.tool_parameters([{"type": "function", "function": {"name": "get_time"}}])
+    events = _reply_events(pieces, _parser(thinking=False, tools=tools), ["\n\n"])
+    assert [(r.kind, r.text) for r in reply.runs(events)] == [("content", "Done.")]
+    assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
+    # a space no stop ends in drops as before, and the call goes out
+    events = _reply_events(["Done. \n<tool_call>get_time</tool_call>"], _parser(thinking=False, tools=tools),
+                           ["\n\n"])
+    assert [r.kind for r in reply.runs(events)] == ["content", "call"] and events[-1].reason == "tool_calls"
+    assert reply.runs(events)[0].text == "Done."
+
+
+def test_a_stop_at_the_end_of_a_reply_the_budget_cut_is_its_finish():
+    events = _reply_events(["Done.", "\n\n"], _parser(thinking=False), ["\n\n"], finish="length")
+    assert (events[-1].reason, events[-1].stop_string) == ("stop", "\n\n")
+
+
 def test_any_reply_parses_alike_in_any_chunking_and_whole_calls_are_json():
     """Seeded fuzz over tags, partial tags and text: chunking never changes the
     reply, and a reply whose calls all closed has JSON arguments."""

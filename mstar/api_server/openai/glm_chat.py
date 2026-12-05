@@ -165,6 +165,10 @@ class GlmReplyParser:
     any other goes whole at ``</arg_value>``. A key given twice is in the JSON
     twice. A reply cut off inside a call keeps the call as far as it got, with
     no ``tool_calls`` finish; cut off before the name ends, the call is text.
+
+    The space that ends the answer, before a call or at the end of the reply,
+    drops as ``{"dropped": text}``: it never goes out, but a stop string may
+    end in it (``reply._passed``).
     """
 
     def __init__(self, *, thinking: bool, tools: dict[str, dict] | None, forced_call: str | None = None,
@@ -210,8 +214,13 @@ class GlmReplyParser:
 
     def finish(self) -> list[dict]:
         out = self._drain(final=True)
-        self._held_space = ""
+        self._drop_held_space(out)
         return out
+
+    def _drop_held_space(self, out: list[dict]) -> None:
+        if self._held_space:
+            out.append({"dropped": self._held_space})
+            self._held_space = ""
 
     def _tags(self) -> tuple[str, ...]:
         calls = (CALL_START,) if self._tools else ()
@@ -316,7 +325,7 @@ class GlmReplyParser:
 
     def _start_call(self, out: list[dict], name: str) -> None:
         self._raw, self._props, self._nargs = [], self._tools[name] or {}, 0
-        self._held_space = ""
+        self._drop_held_space(out)
         index, self._calls = self._calls, self._calls + 1
         out.append({"tool_calls": [{
             "index": index,

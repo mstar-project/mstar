@@ -112,6 +112,17 @@ class StopMatcher:
         held, self._held = self._held, ""
         return held
 
+    def drop(self, text: str) -> tuple[str, str | None]:
+        """``text`` ends the answer and drops, unless a stop ends in it: returns
+        what goes out (the held text, or the text before the stop) and the stop
+        if one has appeared. Nothing stays held."""
+        held = self._held
+        out, stop = self.feed(text)
+        if stop is not None:
+            return out, stop
+        self._held = ""
+        return held, None
+
 
 def _started(text: str, stop: str) -> int:
     """Length of the longest end of ``text`` that begins ``stop``, short of all of it."""
@@ -125,11 +136,21 @@ def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> str |
     """Appends to ``out`` the deltas that may go out; returns the stop string
     that ended the reply, if one did. Stops match the answer (``content``)
     only: reasoning and tool calls go out whole. Held content goes out before
-    a delta of another kind, so a stop matches within one stretch of content."""
-    if matcher is None:
-        out.extend(deltas)
-        return None
+    a delta of another kind, so a stop matches within one stretch of content.
+    The space a parser drops at the end of the answer (``dropped``) never goes
+    out, but a stop may end in it."""
     for d in deltas:
+        if "dropped" in d:
+            if matcher is not None:
+                text, stop = matcher.drop(d["dropped"])
+                if text:
+                    out.append({"content": text})
+                if stop is not None:
+                    return stop
+            continue
+        if matcher is None:
+            out.append(d)
+            continue
         content = d.get("content")
         if content is None:
             if held := matcher.flush():
@@ -315,7 +336,7 @@ def runs(deltas) -> list[Run]:
     out: list[Run] = []
     calls: dict[int, Run] = {}
     for d in deltas:
-        if not isinstance(d, dict):
+        if not isinstance(d, dict) or "dropped" in d:
             continue
         if "tool_calls" in d:
             for c in d["tool_calls"]:

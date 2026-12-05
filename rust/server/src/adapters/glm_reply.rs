@@ -73,6 +73,9 @@ impl Phase {
 /// goes whole at `</arg_value>`. A key given twice is in the JSON twice. A reply
 /// cut off inside a call keeps the call as far as it got, with no `tool_calls`
 /// finish; cut off before the name ends, the call is text.
+///
+/// The space that ends the answer, before a call or at the end of the reply,
+/// drops as [`Delta::Dropped`]: it never goes out, but a stop string may end in it.
 pub struct ReplyParser {
     thinking: bool,
     /// End the reply at the end of its first call (`parallel_tool_calls: false`).
@@ -292,7 +295,7 @@ impl ReplyParser {
             .cloned()
             .unwrap_or_default();
         self.nargs = 0;
-        self.held_space.clear();
+        self.drop_held_space(out);
         let index = self.calls;
         self.calls += 1;
         let id = format!("call_{}", &uuid::Uuid::new_v4().simple().to_string()[..24]);
@@ -361,6 +364,12 @@ impl ReplyParser {
         self.state = State::Content;
     }
 
+    fn drop_held_space(&mut self, out: &mut Vec<Delta>) {
+        if !self.held_space.is_empty() {
+            out.push(Delta::Dropped(std::mem::take(&mut self.held_space)));
+        }
+    }
+
     fn as_text(&mut self, out: &mut Vec<Delta>, text: &str) {
         self.raw.clear();
         self.state = State::Content;
@@ -404,8 +413,8 @@ impl OutputParser for ReplyParser {
     }
 
     fn finish(&mut self) -> Vec<Delta> {
-        let out = self.drain(true);
-        self.held_space.clear();
+        let mut out = self.drain(true);
+        self.drop_held_space(&mut out);
         out
     }
 
@@ -684,6 +693,7 @@ mod tests {
                 Delta::Call {
                     index, arguments, ..
                 } => calls[*index].1.push_str(arguments),
+                Delta::Dropped(_) => {}
             }
         }
         (reasoning, content, calls)
