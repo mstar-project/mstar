@@ -2304,10 +2304,11 @@ writes of the drafter's layer set, the positions over the pool and the drafter's
 the one attention over the pool declared with ``AttentionConfig(layer_set=name)`` (FlashInfer only)
 (``drafter_step``), and checks at capture and on every verify step that they agree (``check_lag``).
 Each pass gets its own write addressing, positions and attention extent; the drafter picks the
-one it runs with ``select_pass(p)`` on those three resources, and a layer of the set writing
-outside a pass raises. The engine also keeps a per-request ``DRAFT_KEEP_FIRST`` flag (``accepted
-== k`` last step), which it adds to the verify step's loop-back writes, and sends the drafter's row 0, the token before the block, to the sink page in
-the graph unless it is set. FA3 plans every pass's extent on the device; FlashInfer plans them on
+one it runs with ``DraftInputs.select_pass(p)``, a selector the engine builds once per node over
+those three resources, and a layer of the set writing outside a pass raises. The engine also keeps
+a per-request ``DRAFT_KEEP_FIRST`` flag (``accepted == k`` last step), which it adds to the verify
+step's loop-back writes, and sends the drafter's row 0, the token before the block, to the sink
+page in the graph unless it is set. FA3 plans every pass's extent on the device; FlashInfer plans them on
 the host, so a lagged drafter on FlashInfer runs synchronously. A lagged drafter
 can't rotate through LongRoPE positions, whose table ids keep no lagged copy;
 startup refuses it.
