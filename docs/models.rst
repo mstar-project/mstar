@@ -683,20 +683,33 @@ verify step (Hopper) and synchronously elsewhere; the startup log names the mode
 and why. :doc:`serving` covers the ``draft`` block for operators.
 
 ``configs/qwen3_8b_eagle3.yaml`` drafts with EAGLE-3
-(``RedHatAI/Qwen3-8B-speculator.eagle3``, ``k = 3``, its trained depth): one decoder layer reading
-the streams entering target layers 2, 18 and 33 (a checkpoint may name its own), chaining its
+(``RedHatAI/Qwen3-8B-speculator.eagle3``, ``num_draft_tokens: 3``, the depth its checkpoint names
+in ``speculators_config``; a larger ``k`` starts with a warning): one decoder layer reading the
+streams entering target layers 2, 18 and 33 (a checkpoint may name its own), chaining its
 passes (``chain_drafts``), over a 32,000-token vocabulary that its ``d2t`` table maps back to
-the target's. Its K/V is one more layer of the pool (36 + 1).
+the target's. Its K/V is one more layer of the pool (36 + 1). Its K/V at a prompt row reads the
+next prompt token, so a chunk's last row reads the next chunk's first, and the prefix cache names
+each page by the next page's key: a prompt reuses no cached prefix below two full pages (64
+tokens at the config's 32-token pages).
 
-``configs/qwen3_8b_draft_model.yaml`` drafts with Qwen3-0.6B (``k = 3``, at most 4): a separate
-draft model with its own 28 layers and 16 query heads. Its KV is a layer set of the target's pool
-(36 + 28 layers; one of another KV geometry gets a storage of its own over the same pages). It
-runs a token behind the target: a verify step's block for it is the target's shifted back one
-row, run in one-row passes after a first pass of two (``[prev, bonus]``), each attending through
-its own extent; its row 0 rewrites the token before the block only when the target accepted every
-draft last step. A prompt step writes every prompt row for it, one-token prompts included. With
-FlashInfer verify its passes are planned on the host (synchronous mode only); FA3 plans them on
-the device.
+``configs/qwen3_8b_draft_model.yaml`` drafts with Qwen3-0.6B (``num_draft_tokens: 3``): a
+separate draft model with its own 28 layers and 16 query heads. It has Qwen3-8B's KV heads and
+head size, so its layers are a layer set of the target's pool (36 + 28 layers), and its attention
+plans its own query heads through a binding over that set. It runs a token behind the target: a
+verify step's block for it is the target's shifted back one row, run in one-row passes after a
+first pass of two (``[prev, bonus]``), each attending through its own extent; its row 0 rewrites
+the token before the block only when the target accepted every draft last step. A prompt step
+writes every prompt row for it, one-token prompts included. With FlashInfer verify its passes are
+planned on the host (synchronous mode only); FA3 plans them on the device. Past ``k = 4`` startup
+warns: its passes cost 0.60-0.85x of the target's verify step at ``k = 4`` and 1.04-1.41x at
+``k = 7`` (one H100, ``benchmark/draft_model_cost/step_cost.py``), and on one H100 ``k = 4``, 5
+and 6 ran 4-17% below ``k = 3`` at concurrency 16 and 8-23% below at 32.
+
+The draft model pays off at low concurrency, in asynchronous mode. On one H200 (256 output tokens,
+asynchronous), it ran 1.24x plain decoding's throughput at concurrency 1 and 1.17x at 8, and
+0.97x at 32 (4,131 against 4,275 tok/s); synchronous, it ran 0.83x at 32 (3,540 tok/s). Where
+the target has an EAGLE-3 head, EAGLE-3 was the faster drafter at every concurrency in that run.
+A draft model needs only a smaller checkpoint of the target's family and tokenizer.
 
 EAGLE-3 and the draft model, like DSpark, also draft on a tensor-parallel node: both verified at
 TP2 on 2xH100 in synchronous and asynchronous mode. No TP config ships for them; set

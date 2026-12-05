@@ -12,8 +12,9 @@ model_kwargs:
   draft:
     method: draft_model
     model: Qwen/Qwen3-0.6B
-    # one-row passes stay under the target's verify step to k = 4 (0.60-0.85x on one H100,
-    # benchmark/draft_model_cost/step_cost.py)
+    # the fastest k measured (one H100): its one-row passes stay under the target's verify step to
+    # k = 4 (0.60-0.85x, benchmark/draft_model_cost/step_cost.py), and k = 4 ran 4-8% slower than 3
+    # at concurrency 16 and 32; startup warns past 4
     num_draft_tokens: 3
     # asynchronous where every resource corrects itself on the device (FA3 on Hopper),
     # else synchronous; the startup log says which and why
