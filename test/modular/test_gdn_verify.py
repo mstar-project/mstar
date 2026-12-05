@@ -366,7 +366,7 @@ def test_the_pool_takes_back_its_count_and_keeps_no_decode_snapshot_of_a_verify_
 def test_unsupported_recurrent_setups_are_refused():
     from mstar.engine.resources.spec import VerifyCapabilities, VerifyCapabilitiesCtx
 
-    ctx = VerifyCapabilitiesCtx("LLM", {})
+    ctx = VerifyCapabilitiesCtx("LLM", {}, block=4)
     grants = VerifyCapabilities.granting_all()
     blocks = GEOMETRY.to_blocks()
     ok = RecurrentStateSpec(POOL, {"LLM"}, RecurrentStateConfig(1, blocks))
