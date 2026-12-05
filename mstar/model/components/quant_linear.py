@@ -151,7 +151,47 @@ def check_linear_dtype_steps(steps: int | Sequence[str] | None, linear_dtype: st
     return StepDtypes(steps)
 
 
-class QuantLinear(nn.Module, LoraCapable):
+class QuantWeight:
+    """A linear whose weight a `LinearFormat` holds: the format's buffers in place of a ``weight`` parameter, for a
+    plain linear (`QuantLinear`) or a tensor-parallel one's rank (its kind's ``quant_twin``)."""
+
+    fmt: LinearFormat
+    # this rank's widths
+    in_features: int
+    out_features: int
+
+    def _hold(self, fmt: LinearFormat, weight: torch.Tensor, input_amax: float | None) -> None:
+        """Quantize ``weight`` (``[N, K]``, this rank's) into ``fmt``'s buffers. Called where a constructor would be:
+        in `QuantLinear`'s, or right after a tensor-parallel linear's class swap, which runs none."""
+        self.fmt = fmt
+        self.out_features, self.in_features = weight.shape
+        fmt.check(self.out_features, self.in_features, weight.dtype)
+        tensors = fmt.quantize_weight(weight.detach(), input_amax)
+        if "weight" in self._parameters:
+            del self.weight
+        for name, tensor in tensors.items():
+            self.register_buffer(name, tensor)
+        self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
+
+    def _format_linear(self, x: torch.Tensor) -> torch.Tensor:
+        # the kernels index rows as ``row * K``
+        rows = x.reshape(-1, self.in_features).contiguous()
+        out = self.fmt.linear(rows, *(getattr(self, name) for name in self.fmt.buffers))
+        return out.reshape(*x.shape[:-1], self.out_features)
+
+    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
+        """Each of the format's buffers, with the dtype the format made it in."""
+        return self._quantized
+
+    def lora_local_shape(self) -> tuple[int, int]:
+        # the stored weight is packed; the delta is over the linear's own widths
+        return self.in_features, self.out_features
+
+    def quant_capability(self) -> QuantCapability:
+        return QuantCapability(False, f"already {self.fmt.name}")
+
+
+class QuantLinear(QuantWeight, nn.Module, LoraCapable):
     """``x @ W.T (+ b)`` with ``W`` held in a ``LinearFormat``; input of any rank, output in its dtype. Replaces the
     module that held the bf16 weight, so the weight's bytes go.
 
@@ -165,13 +205,7 @@ class QuantLinear(nn.Module, LoraCapable):
         input_amax: float | None = None, lora_target: LoraTarget | None = None,
     ):
         super().__init__()
-        self.fmt = fmt
-        self.out_features, self.in_features = weight.shape
-        fmt.check(self.out_features, self.in_features, weight.dtype)
-        tensors = fmt.quantize_weight(weight.detach(), input_amax)
-        for name, tensor in tensors.items():
-            self.register_buffer(name, tensor)
-        self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
+        self._hold(fmt, weight, input_amax)
         self.register_buffer("bias", None if bias is None else bias.detach().clone())
         self._lora_target = lora_target or LoraTarget(
             in_features=self.in_features, out_slices=(self.out_features,), parallel="none",
@@ -185,26 +219,13 @@ class QuantLinear(nn.Module, LoraCapable):
         return cls(linear.weight, linear.bias, fmt, input_amax=input_amax, lora_target=target)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # the kernels index rows as ``row * K``
-        rows = x.reshape(-1, self.in_features).contiguous()
-        out = self.fmt.linear(rows, *(getattr(self, name) for name in self.fmt.buffers))
+        out = self._format_linear(x)
         if self.bias is not None:
             out = out + self.bias
-        return out.reshape(*x.shape[:-1], self.out_features)
+        return out
 
     def lora_target(self) -> LoraTarget:
         return self._lora_target
-
-    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
-        """Each of the format's buffers, with the dtype the format made it in."""
-        return self._quantized
-
-    def lora_local_shape(self) -> tuple[int, int]:
-        # the stored weight is packed; the delta is over the linear's own widths
-        return self.in_features, self.out_features
-
-    def quant_capability(self) -> QuantCapability:
-        return QuantCapability(False, f"already {self.fmt.name}")
 
     def extra_repr(self) -> str:
         return f"in_features={self.in_features}, out_features={self.out_features}, format={self.fmt.name}"
