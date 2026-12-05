@@ -89,22 +89,18 @@ def check_flashinfer_head_dim(head_dim: int, device: torch.device | None = None)
         )
 
 
-# the KV dtypes `_plan_direct` was checked against FlashInfer's own plan on
-_DIRECT_PLAN_KV_DTYPES = (torch.bfloat16, torch.float16)
-
-
 def _prefill_plan_is_direct(w) -> bool:
     """Whether FlashInfer prefill wrapper ``w``'s plan resolved to the one
     path ``_plan_direct`` reproduces, on a checked FlashInfer version: fa2 or
     fa3 under a graph, no custom mask, prefix items, window, soft cap or
-    position encoding, a 16-bit KV."""
+    position encoding, a 16-bit or e4m3 KV."""
     return (
         _direct_plan_supported()
         and w._backend in ("fa2", "fa3") and w.is_cuda_graph_enabled and w._jit_module is None
         and w._cached_module is not None and w._custom_mask_buf is None
         and w._prefix_len_ptr is None and w._window_left == -1
         and w._logits_soft_cap == 0.0 and w._pos_encoding_mode == "NONE"
-        and w._cached_kv_data_type in _DIRECT_PLAN_KV_DTYPES
+        and w._cached_kv_data_type in (torch.bfloat16, torch.float16, torch.float8_e4m3fn)
         and w._max_total_num_rows is not None
     )
 
@@ -126,7 +122,6 @@ def _decode_direct_variant(w) -> str | None:
         _direct_plan_supported() and w.is_cuda_graph_enabled
         and not getattr(w, "_uses_cudnn", False) and w._jit_module is None
         and getattr(w, "_q_len_per_req", 1) in (None, 1) and w._window_left == -1
-        and w._cached_kv_data_type in _DIRECT_PLAN_KV_DTYPES
     ):
         return None
     if w.use_tensor_cores:

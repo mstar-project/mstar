@@ -7,9 +7,8 @@ kernel's own rounding is left, and FlashInfer's bf16 path shows how much that is
 same dequantized values, which the scales, powers of two, keep exact. Decode runs on both of FlashInfer's decode
 kernels, the tensor-core one and the CUDA-core one.
 
-The direct plan restates FlashInfer's planner and was compared with FlashInfer's `plan` on 16-bit KV only, so a
-captured fp8 decode plans through `plan` every step. The last test is what would lift that: captured fp8 decode with
-the direct planner forced on gives the same output as with it off.
+A captured decode's later plans restate FlashInfer's planner (the direct plan). On an fp8 pool the last test holds
+it to FlashInfer's own `plan`: captured fp8 decode gives the same output on both.
 """
 
 from __future__ import annotations
@@ -242,29 +241,17 @@ def _capture(wrapper, cache, batch):
 
 @requires_fp8_flashinfer
 @pytest.mark.parametrize("tensor_cores", [True, False], ids=["tensor_cores", "cuda_cores"])
-def test_captured_fp8_decode_attends_the_same_with_the_direct_plan_forced_on(
-    tensor_cores, monkeypatch, record_property,
-):
+def test_captured_fp8_decode_attends_the_same_on_the_direct_plan_as_on_flashinfers(tensor_cores, record_property):
     if not wrappers._direct_plan_supported():
         pytest.skip("the direct planner runs on a checked FlashInfer version only")
     rng = np.random.default_rng(0)
     batches = [_decode_batch(rng) for _ in range(12)]
-    # the planner a bf16 KV of this configuration takes, which an fp8 one is held off
-    probe = _decode_wrapper(tensor_cores, torch.bfloat16)
-    probe.plan(dtype=torch.bfloat16, **batches[0])
-    variant = wrappers._decode_direct_variant(probe.attn_wrapper)
-    assert variant is not None, "a bf16 KV of this configuration should take the direct path"
-    gated = _decode_wrapper(tensor_cores, torch.float8_e4m3fn)
-    gated.plan(dtype=torch.bfloat16, **batches[0])
-    assert gated._planner_args is None, "fp8 decode took the direct plan before a GPU run checked it"
-
-    monkeypatch.setattr(wrappers, "_decode_direct_variant", lambda w: variant)
     torch.manual_seed(0)
     cache = (torch.randn(DECODE_PAGES, 2, PAGE, KV, DIM, device="cuda") * 8).to(torch.float8_e4m3fn)
     full, direct = (_decode_wrapper(tensor_cores, torch.float8_e4m3fn) for _ in range(2))
     q_full, graph_full, out_full = _capture(full, cache, batches[0])
     q_direct, graph_direct, out_direct = _capture(direct, cache, batches[0])
-    assert direct._planner_args is not None, "the forced variant didn't give the direct planner's arguments"
+    assert direct._planner_args is not None, "captured fp8 decode didn't take the direct plan"
     worst = 0.0
     for batch in batches[1:]:
         full._planner_args = None  # forget the direct planner: a full FlashInfer plan
@@ -278,4 +265,4 @@ def test_captured_fp8_decode_attends_the_same_with_the_direct_plan_forced_on(
         worst = max(worst, (out_full.float() - out_direct.float()).abs().max().item())
     record_property("fp8_decode_direct_plan_max_abs_diff", worst)
     print(f"fp8 decode, {'tensor' if tensor_cores else 'CUDA'} cores: direct plan on vs off, max |diff| {worst:.3g}")
-    assert worst == 0.0, f"the direct planner changes captured fp8 decode by up to {worst}, so it stays off for fp8"
+    assert worst == 0.0, f"the direct planner changes captured fp8 decode by up to {worst}"
