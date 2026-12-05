@@ -56,7 +56,7 @@ resources:
     cpu_offload_pages: 1024
 ```
 
-A single-rank replica can reuse prefixes cached on that replica. To share prefix decisions across ranks in a TP group, set `prefix_cache_tp: true` and `cpu_offload_pages: 0`. All nodes and walks that use that pool must run in that one group. [Replica routing](#data-parallelism)
+A single-rank replica can reuse prefixes cached on that replica. To share prefix decisions across ranks in a TP group, set `prefix_cache_tp: true` and `cpu_offload_pages: 0`. All nodes and walks that use that pool must run in that one group. A recurrent model's state snapshots (`prefix_slots`) follow the KV cache there: rank 0 leases a request's snapshot with its pages, and the other ranks restore the same slot. [Replica routing](#data-parallelism)
 
 Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs`. Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](/contributing/state-contract)
 
