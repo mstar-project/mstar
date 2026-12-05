@@ -581,7 +581,9 @@ overrides** in :doc:`serving`.
    - ``walks``: only a write from one of these walks keeps the keys going. A write from
      another walk ends them, and the rest of the label is computed, never served.
    - ``growth``: the ids the label's growth walk samples extend the keys, so a later
-     request that re-sends the reply matches it too.
+     request that re-sends the reply matches it too. An array whose ``verify_span`` is above 1
+     refuses it, since a settle drops part of each reply step's adds; its keys stop at the
+     prompt, which no verify step writes, and a verify step on a keyed walk is refused.
 
    The keys cover the label's first ``keyed_spans`` spans. An ids span is keyed by its
    token ids, a digest span by its file. Each span is its own step unless it sets

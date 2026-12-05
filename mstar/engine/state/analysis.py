@@ -191,11 +191,13 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             f"kv_labels()[{key!r}][{label!r}]: it is not in Array {key!r}.labels, {sorted(by_name[key].labels)}"
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
+        # keys that stop at the prompt key no verify step's adds, which a growing label's replies would
         if by_name[key].verify_span > 1:
             problems += [
-                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys for "
-                "prefix reuse, which would key the entries a settle drops"
-                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None
+                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys "
+                "grow with the label's replies, which would key the entries a settle drops; keys with growth=False "
+                "stop at the prompt"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None and kv_label.keys.growth
             ]
     return problems
 

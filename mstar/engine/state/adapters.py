@@ -1345,6 +1345,17 @@ class _Counter:
         raise _no_layout(self._array, "rope(), and its positions declare no Rope")
 
 
+def _refuse_keyed_rows(handle: ArrayHandle, kv: Any, segments: Sequence[Segment], ctx) -> None:
+    """Refuse a verify step with a real row on a walk whose adds under its label the prefix cache keys, replays
+    included: the analysis lets a verifying array take keys that stop at the prompt, and a settle drops entries such
+    keys would name, after its commit has published their full pages."""
+    for segment in segments:
+        walk = ctx.walk_of(segment.request_id)
+        if ctx.is_real_row(segment.request_id) and walk in kv.keyed_walks(segment.label):
+            raise handle._refusal(f"a verify step on walk {walk!r}, whose adds under label {segment.label!r} the "
+                                  "prefix cache keys, and a settle drops some of them; keys stop at the prompt")
+
+
 class Rewind(OpBinding):
     """Verify steps on a paged pool. The pool keeps each verify block whole, and the KV and position resources each
     move their stream back by what its row didn't keep, before anything reads its length again."""
@@ -1444,6 +1455,7 @@ class RewindRun(VerifyRun):
                           "step's counts")
         if not ctx.replays:
             self._check(declared, segments)
+        _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
         lease = ctx.slot_lease
         captured = lease is not None and lease.bucket is not None
         key = (lease.slot, lease.bucket) if captured else ("eager", (self._number + 1) % 2)
@@ -1547,7 +1559,10 @@ class HolesRun(VerifyRun):
 
     def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
         self._block = self._marks = None
-        if not declared.verify or ctx.replays:
+        if not declared.verify:
+            return
+        _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
+        if ctx.replays:
             return
         spans, span = sorted({segment.span for segment in segments}), self.handle.array.verify_span
         if len(spans) != 1 or not 1 <= spans[0] <= span:

@@ -81,12 +81,16 @@ class _StubKV:
 
     tp_group = None
 
-    def __init__(self):
+    def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 2, HEADS, DIM)
         self.corrections = []
+        self.keyed = frozenset(keyed)
 
     def layer_view(self, i):
         return self.pages[i]
+
+    def keyed_walks(self, label):
+        return self.keyed
 
     def write_kv(self, k, v, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
@@ -273,11 +277,35 @@ def test_a_scratch_only_read_after_anything_but_a_scratch_add_is_refused(calls, 
     h.read(0, k)
 
 
-def test_a_verify_span_refuses_prefix_keys():
+def test_a_verify_span_takes_prefix_keys_that_stop_at_the_prompt():
     labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
+    assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [], "a prompt step never verifies"
+
+
+def test_a_verify_step_on_a_keyed_walk_is_refused():
+    """The keys would name the entries a settle drops: what lets a verifying array take keys holds at each step."""
+    _verify(_handle(kv=_StubKV(keyed={"prefill"})), [1, 2])
+    h = _handle(kv=_StubKV(keyed={"prefill", "decode"}))
+    _refused("a verify step on walk 'decode', whose adds under label 'main' the prefix cache keys, and a settle drops",
+             lambda: h.begin_step(_step(h)))
+    # a combined step verifies on each row's own walk, on a replay too, whose calls the host doesn't check
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
+    h = _handle(kv=_StubKV(keyed={"prefill"}))
+    _verify(h, [1, 1], _step(h, ctx=_ctx(lease=lease, capture=True)))
+    ctx = _ctx(lease=lease)
+    ctx.request_walks = {2: "prefill"}
+    _refused("a verify step on walk 'prefill'", lambda: h.begin_step(_step(h, ctx=ctx)))
+    # a holed array keeps the rejected entries as holes, under the same keys
+    h = _holed_handle(kv=_StubHoledKV(keyed={"decode"}))
+    _refused("a verify step on walk 'decode'", lambda: h.begin_step(_step(h, ctx=_ctx(lease=lease))))
+
+
+def test_a_verify_span_refuses_prefix_keys_that_grow_with_replies():
+    labels = {"kv": {"main": KVLabel(growth=(("decode", "decode_loop"),),
+                                     keys=PrefixKeys("text_inputs", ("prefill",), growth=True))}}
     assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [
-        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys for prefix reuse, which would key the entries "
-        "a settle drops"
+        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys grow with the label's replies, which would key "
+        "the entries a settle drops; keys with growth=False stop at the prompt"
     ]
 
 
@@ -306,6 +334,19 @@ def test_a_rewound_pool_with_kv_groups_has_no_verify_layout():
              "global": Read(mask=Causal(), op=ATTEND, layers={1})}
     _refused("beside Window reads \\['local'\\], whose pool keeps KV groups",
              lambda: build_specs([_array(reads=reads)]))
+
+
+@pytest.mark.parametrize("reads, cause", [
+    ({"attn": Read(mask=Causal(), op=ATTEND, layers={0}),
+      "window": Read(mask=Bidirectional(kept_window=True), op=ATTEND, layers={1}, scratch_only=True)},
+     "keeps a window, which only the rolling store holds"),
+    ({"window": Read(mask=Bidirectional(kept_window=True), op=ATTEND, scratch_only=True)},
+     "verify_span 4, which today's resources settle on no RollingStorage"),
+], ids=["beside_another_read", "alone"])
+def test_a_scratch_only_kept_window_read_has_no_verify_layout(reads, cause):
+    """A kept window frees the pages behind it as a step adds, so a settle that keeps part of the block couldn't move
+    the row back onto them. scratch_only lets the read past the analysis, and only the rolling store keeps windows."""
+    _refused(cause, lambda: build_specs([_array(reads=reads, positions=None)]))
 
 
 def test_a_verify_span_on_an_array_two_nodes_share_has_no_layout():
@@ -921,13 +962,17 @@ RANK, HOLE = 16, adapters.HOLE
 class _StubHoledKV:
     """MLA pages of one row each, written from the first, so a step's slots are its first rows; records counts."""
 
-    def __init__(self):
+    def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 1, RANK + adapters.HOLE_SLOT)
         self.written = 0
         self.deferred = []
+        self.keyed = frozenset(keyed)
 
     def layer_view(self, i):
         return self.pages[i]
+
+    def keyed_walks(self, label):
+        return self.keyed
 
     def write_kv(self, k, v=None, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
