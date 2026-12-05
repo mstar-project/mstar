@@ -164,12 +164,12 @@ def generate(text, modality, kwargs, file_fn=None, streaming=False) -> Callable[
     return build
 
 
-def lm_cases(smoke=False):
-    return (
+def lm_cases(smoke=False, vision=True):
+    cases = (
         Case("text_to_text", "chat", chat(lambda: TWO_PLUS_TWO), ANSWER_4, smoke=smoke),
         Case("text_to_text_stream", "chat", chat(lambda: TWO_PLUS_TWO, stream=True), ANSWER_4),
-        Case("image_to_text", "chat", chat(vision_prompt), ANSWER_RED),
     )
+    return (*cases, Case("image_to_text", "chat", chat(vision_prompt), ANSWER_RED)) if vision else cases
 
 
 def image_cases(steps_kwargs, edit=True, smoke=False):
@@ -253,6 +253,8 @@ QWEN_TTS = dict(language="English", temperature=0, code_predictor_temperature=0,
 CHATTERBOX = ("pyloudnorm", "perth")
 
 MODELS: dict[str, ModelSpec] = {m.name: m for m in [
+    # peak VRAM not yet measured on an H200
+    ModelSpec("qwen3_8b", "configs/qwen3_8b.yaml", lm_cases(vision=False), "llm"),
     ModelSpec("qwen3_5", "configs/qwen3_5_0.8b.yaml", lm_cases(smoke=True), "llm", peak_vram_gb=13.5),
     ModelSpec("qwen3_5_2b", "configs/qwen3_5_2b.yaml", lm_cases(), "llm", peak_vram_gb=16.4),
     ModelSpec("qwen3_5_4b", "configs/qwen3_5_4b.yaml", lm_cases(), "llm", peak_vram_gb=30.1),

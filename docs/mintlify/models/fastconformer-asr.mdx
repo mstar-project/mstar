@@ -1,0 +1,122 @@
+---
+title: "FastConformer ASR"
+description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/fastconformer-asr" />
+
+Choose `parakeet` to transcribe 25 European languages without naming the language, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` to name the locale you expect, such as `en-US`.
+
+<ModelGraphFigure
+  caption="Parakeet and Nemotron ASR"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "transcribe" }] },
+    { name: "transducer", role: "llm", keeps: ["LSTM state", "frame cursor"],
+      walks: [{ name: "transcribe", loop: "once per 64 steps", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "transducer" }]}
+/>
+
+<AccordionGroup>
+<Accordion title="Graph for Canary">
+<ModelGraphFigure
+  caption="Canary"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "decoder", role: "llm", keeps: ["KV pages", "fixed encoder context", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "decoder" }]}
+/>
+</Accordion>
+<Accordion title="Graph for Canary-Qwen">
+<ModelGraphFigure
+  caption="Canary-Qwen"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "llm", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "llm" }]}
+/>
+</Accordion>
+</AccordionGroup>
+
+## Deploy {#serve}
+
+<a id="run-canary"></a>
+<a id="run-canary-qwen"></a>
+<a id="run-parakeet"></a>
+<a id="run-nemotron-asr"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "canary", "label": "canary-1b-v2", "anchor": "run-canary", "weights": "https://huggingface.co/nvidia/canary-1b-v2",
+   "configs": [{"file": "canary.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The decoder's KV caches set the cap.", "tested": "H200, Nov 2026"}]},
+  {"key": "canary_qwen", "label": "canary-qwen-2.5b", "anchor": "run-canary-qwen", "weights": "https://huggingface.co/nvidia/canary-qwen-2.5b", "note": "Canary-Qwen also downloads the Qwen/Qwen3-1.7B tokenizer, so make it available before an offline launch.",
+   "configs": [{"file": "canary_qwen.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The KV cache, which takes about 15 GB, sets the cap."}]},
+  {"key": "parakeet", "label": "parakeet-tdt-0.6b-v3", "anchor": "run-parakeet", "weights": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+   "configs": [{"file": "parakeet.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]},
+  {"key": "nemotron_asr", "label": "nemotron-3.5-asr-streaming-0.6b", "anchor": "run-nemotron-asr", "weights": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+   "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
+]} />
+
+Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
+
+## Send a request {#request}
+
+### Transcribe a recording {#transcribe}
+
+Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, so a clip over the model's limit is refused ([Limits](#limits)). The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.transcribe("speech.wav", language="en"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/transcriptions \
+  -F file=@speech.wav -F language=en -F response_format=text
+```
+
+## Settings and defaults {#options}
+
+Request fields, the same on `/v1/audio/transcriptions` and in `/generate`'s `model_kwargs`:
+
+| Key | Field | Effect |
+|---|---|---|
+| `canary` | `language` | The speech's language, default `en`. One of the 25 codes listed under `parakeet` below. |
+| `canary` | `target_language` | Translation to or from English. The OpenAI route also takes `task=translate`, which means into English. |
+| `canary` | `punctuation` | Default `true`. |
+| `canary_qwen` | `instruction` | Replaces the trained instruction, "Transcribe the following:". |
+| `parakeet` | `language` | Optional. Must be one of bg, hr, cs, da, nl, en, et, fi, fr, de, el, hu, it, lv, lt, mt, pl, pt, ro, sk, sl, es, sv, ru, uk. The model detects the language either way. |
+| `nemotron_asr` | `language` | The prompt: a locale from the checkpoint such as `en-US`, a bare code, or `auto` (default). |
+| `canary`, `canary_qwen` | `temperature` | Greedy unless above 0, when `top_p` and `top_k` apply. |
+| `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen. A larger value is refused. |
+
+Deployment `model_kwargs`:
+
+| Knob | Default | Effect |
+|---|---|---|
+| `compile_step` | `true` | Parakeet and Nemotron ASR. `false` decodes with eager kernels: faster startup, slower decoding. |
+| `lookahead` | 13 | Nemotron ASR: right attention context in 80 ms frames, one of 0, 3, 6, 13. Wider is more accurate. |
+
+## Limits {#limits}
+
+- One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip, and the transcription route windows it.
+- No timestamps: `timestamp_granularities` gets a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
+- Canary-Qwen refuses any `language` other than English.
+- Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
+- One GPU per deployment: the encoder and the decoder share it, and there is no tensor parallelism.
+- Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec`, which needs FFmpeg.

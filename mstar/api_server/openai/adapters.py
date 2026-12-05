@@ -1821,7 +1821,8 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "cosmos3": Cosmos3Adapter(),
     "cosmos3_droid": Cosmos3Adapter(),
     "cosmos3_edge": Cosmos3EdgeAdapter(),
-    "cosmos3_edge_droid": Cosmos3EdgeAdapter(),
+    # no chat: the policy checkpoint ships no vision encoder, so its deployment has no reasoner
+    "cosmos3_edge_droid": Cosmos3Adapter(),
     "cosmos3_super": Cosmos3Adapter(),
     "cosmos3_super_i2v_4step": Cosmos3Adapter(),
     "cosmos3_super_t2i_4step": Cosmos3Adapter(),
@@ -1859,6 +1860,8 @@ ADAPTER_REGISTRY.update({
 })
 # Qwen3.8-27B is the Qwen3.5 architecture and chat template family.
 ADAPTER_REGISTRY["qwen3_8_27b"] = Qwen3_5Adapter()
+# dense Qwen3, text only: the model applies its own chat template
+ADAPTER_REGISTRY["qwen3_8b"] = TextChatAdapter()
 
 
 def get_adapter(model_name: str) -> OpenAIAdapter | None:

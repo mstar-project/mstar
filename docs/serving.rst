@@ -536,12 +536,13 @@ them by that name:
      kv_cache:
        max_num_pages: 1024      # also: page_size, max_seq_len, cpu_offload_pages,
                                 # prefix_cache, prefix_cache_salt, prefix_cache_tp,
-                                # context_parallel
+                                # context_parallel, dtype
      talker_attn:
-       flashinfer_backend: fa2  # also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha
+       flashinfer_backend: fa2  # also: backend (flashinfer / dense), decode_tensor_cores, decode_fmha,
+                                # dtype
      vit_attn:                  # a cacheless (ragged) attention resource
        max_segments_per_request: 2  # also: max_segments_per_step, max_tokens_per_request,
-                                    # flashinfer_backend
+                                    # flashinfer_backend, dtype
      seq_shard:                 # a node's sequence shard (SP ranks)
        min_tokens: 2048         # steps below this run copied on every SP rank; also: exchange
      linear_attn:               # a recurrent layer's resource (GDN, Mamba-2)
@@ -565,6 +566,35 @@ whose vocabulary is past 4096 has them by default (see ``SamplerSpec`` in
 :doc:`adding_models`), so a deployment that never samples greedily can save their capture
 memory and time this way.
 
+``dtype`` (for example ``dtype: bfloat16``) sets one resource's storage dtype: a float
+of 16 bits or more. fp8 and fp4 are refused, since a quantized cache needs scales, not a
+cast. A paged KV cache in float32 is a load error too: the attention backends that read
+paged caches take float16 and bfloat16 only. Paged and ring KV caches,
+attention, cross-attention and ragged attention accept it. Without it, a resource takes
+the dtype its model declared for it, and otherwise the dtype of the nodes that use it. An
+attention resource takes its KV cache's dtype before its nodes'. Without autocast, a node's
+dtype is its param dtype; under autocast, the autocast dtype. A resource whose nodes keep
+their build dtypes without autocast, or compute in different dtypes, and that declares no
+dtype fails at load. The full resolution order is in :doc:`adding_models`.
+
+**Node precision.** Each node runs under the precision policy its model declares: the
+dtype its params are cast to, the modules kept fp32, and whether its forward runs under
+autocast. A ``nodes:`` block tightens it for one deployment:
+
+.. code-block:: yaml
+
+   nodes:
+     LLM:
+       precision:
+         param_dtype: float32     # also: fp32_modules: [...], autocast: false
+
+YAML can turn autocast off but not on, add fp32 modules but not remove the model's, and
+cannot give a param dtype to a node pinned to its build dtype. A block that widens a
+tensor the model allocates narrower fails at load, since its weights would load already
+rounded. That includes ``param_dtype: float32``, or an added fp32 module, for a node
+whose model builds it in bfloat16 whatever the policy says.
+The old model-wide ``autocast_dtype:`` key raises an error at load. See :doc:`adding_models`.
+
 ``prefix_cache: false`` turns cross-request prefix reuse off for that cache, and
 ``prefix_cache_salt`` keeps two otherwise identical deployments off each other's
 cached pages. A single request opts out by sending ``prefix_cache=False``, which
@@ -578,9 +608,9 @@ a sliding window (``AttentionConfig.sliding_window``) has no prefix cache yet: i
 ``prefix_cache: true`` on it is refused.
 
 A node on ``sp_size`` above 1 shares each step over its SP ranks along two axes. A model that
-declares a sequence shard (a ``SeqShard``: Qwen3.5's LLM, Qwen3-Omni's Thinker and the DiTs of
-LTX-2.5, Wan2.2 and MiniMax-H3; a ``SeqShardSpec``: Cosmos3's DiT and MiniMax-H3's video
-decoder) splits a step's tokens over them; its ``min_tokens`` runs smaller steps copied on every
+declares a sequence shard (a ``SeqShard``: Qwen3.5's LLM, Qwen3-Omni's Thinker, the DiTs of
+Cosmos3, LTX-2.5, Wan2.2 and MiniMax-H3, and MiniMax-H3's video decoder) splits a step's
+tokens over them; its ``min_tokens`` runs smaller steps copied on every
 rank instead (default 0: every step that can split does). A captured step decides from its
 bucket's size, not its prompt's. A node with a resource whose split steps run eagerly only (a
 ring, ``kv_gather``, a recurrent layer such as Qwen3.5's) never splits a captured step: the

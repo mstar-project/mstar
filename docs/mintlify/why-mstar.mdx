@@ -1,0 +1,64 @@
+---
+title: "When to use M*"
+description: "What M* does differently for models built from several networks, which models it fits, and its limits."
+---
+
+import { WalksFigure } from "/snippets/fig-walks.jsx";
+import { PlacementFigure } from "/snippets/fig-placement.jsx";
+import { StreamingFigure } from "/snippets/fig-streaming.jsx";
+
+A multimodal model is several networks, and each task uses them differently. An image question to BAGEL runs its vision encoder, then decodes text with its language model. Image generation loops the same language model over 49 denoising steps by default and ends at a VAE decoder. LLM servers are built for one network in one loop.
+
+M\* serves a model as a graph of its networks, called nodes. Each node gets its own GPUs, batching and caches, and a request runs only the nodes its task needs.
+
+## One deployment serves every task {#graph}
+
+A model declares its nodes and its walks, the paths a request takes through those nodes. A request runs one walk after another, and the model picks the next walk from the request and the output of the last one. An image question and an image generation request run different walks on the same server, with the same weights.
+
+<WalksFigure caption="Two BAGEL requests on the same three nodes, each walk under the node it runs on. Both loop on the one LLM." />
+
+One BAGEL deployment serves image questions, text-to-image and editing, so no task needs a server of its own.
+
+## Each node gets its own GPUs {#placement}
+
+The deployment YAML maps nodes to GPUs. The same model runs on one GPU or several, with no change to its code.
+
+<PlacementFigure caption="Four BAGEL deployments from the configs directory. Only the YAML differs." />
+
+BAGEL steers image generation with classifier-free guidance. Each denoising step runs the LLM on up to three contexts: the full prompt, the prompt without its text, and the prompt without its input image. Each of these is a guidance branch, and the step combines their outputs. M\* keeps each branch's context in a paged KV cache, so every denoising step reads it in place, and a deployment can give each branch its own GPU.
+
+## Audio starts before generation ends {#streaming}
+
+A node can pass its output to the next node while it is still producing it. Orpheus's LLM sends audio tokens to its decoder in windows of frames.
+
+<StreamingFigure caption="An Orpheus request, frame by frame. The first audio leaves after 4 frames, while the LLM is still generating." />
+
+Qwen3-Omni streams through three nodes. The Thinker is its main language model and writes the text reply. The Talker is a smaller language model that turns the Thinker's hidden states into audio codes, and a decoder turns those codes into a waveform. M\* runs the Talker and the decoder in one worker process. It replays each Talker step, including the inner loop that predicts each frame's remaining codes, as one CUDA graph.
+
+## New models get the engine's optimizations {#engine}
+
+A model declares the state it keeps, such as a KV cache. The engine pages that state, offloads it to host memory, reuses shared prefixes, and batches the steps that use it and replays them as CUDA graphs.
+
+[V-JEPA 2-AC](/models/vjepa2) takes a video and robot actions and predicts the features of the frames that follow, step by step. That loop is a rollout. Its reference code reprocesses the whole sequence at every rollout step. In M\*, the rollout is a loop over a paged KV cache, so each step processes only its new tokens.
+
+Every model also samples inside the CUDA graph and plans the next step's attention while the current one runs. Models built on the shared layers in `mstar.model.components` get fused attention projections as well.
+
+## Which models it fits {#fits}
+
+M\* fits models made of more than one network or loop:
+
+- Omni models that take text, images and audio and answer in text and speech, such as [Qwen3-Omni](/models/qwen3-omni) and [MiniCPM-o](/models/minicpm-o)
+- Models that both understand and generate images, such as [BAGEL](/models/bagel)
+- Speech synthesis, voice chat and speech recognition, such as [Orpheus](/models/orpheus), [Qwen3-TTS](/models/qwen3-tts) and [Nemotron VoiceChat](/models/nemotron-voicechat)
+- Image and video generation, such as [FLUX.2 klein and Z-Image](/models/flux-z-image) and [Wan2.2](/models/wan22)
+- World and action models, such as [Cosmos3](/models/cosmos3), [V-JEPA 2](/models/vjepa2) and [pi0.5](/models/pi05)
+
+[Supported models](/models) lists every model and its configs.
+
+## Measured results {#results}
+
+The [M\* paper](https://arxiv.org/abs/2606.12688) (June 2026) measures M\* against vLLM-Omni, SGLang-Omni, VoxServe and the V-JEPA 2 reference code. To measure your own workload, the [evaluation tools](/evaluation) send the same requests to M\*, vLLM-Omni and SGLang-Omni.
+
+## Limits {#not-for}
+
+vLLM and SGLang support more text-only models and more of the OpenAI API, including tool calling. M\* runs on Linux with a GPU. AMD support is in progress, and Intel GPUs run BAGEL only. See [hardware](/hardware).

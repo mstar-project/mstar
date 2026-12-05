@@ -403,6 +403,20 @@ def test_admit_refusal_names_the_request():
     assert not outcome.ok and outcome.reason.request_ids == frozenset({2})
 
 
+def test_a_request_keeps_the_source_it_began_from():
+    """A row's retained keys are read from the source its position names, so a step that names another would attend
+    another prefix's keys as its own."""
+    mgr = _manager(WINDOW, True, torch.float32, "cpu", heads=1, head_dim=4)
+    first, ctx = _step([1], [0], [1])
+    assert mgr.admit(first, ctx).ok
+    mgr.plan(first, ctx)
+    mgr.commit(first, ctx)
+    moved, ctx = _step([1], [1], [1])
+    moved = type(moved)(segments=moved.segments, positions={1: moved.positions[1]._replace(source=1)})
+    outcome = mgr.admit(moved, ctx)
+    assert not outcome.ok and outcome.reason.request_ids == frozenset({1}), "the row would read another source's keys"
+
+
 def test_rollback_admit_frees_only_fresh_slots():
     """A refused step gives back the slots its admit took, not one a request
     already held."""
@@ -435,7 +449,7 @@ def test_attend_refuses_misuse():
     h, d, t = 1, 16, 2
     config = BoundedKVConfig(num_layers=1, num_heads=h, head_dim=d, rows_per_request=1, min_source_len=10,
                              max_source_len=10, retention=SinkWindow(4, 8), max_slots=2)
-    mgr = BoundedKVManager(config, torch.device("cpu"))
+    mgr = BoundedKVManager(config, torch.device("cpu"), torch.float32)
     # row 1 starts from a shared source, row 2 from its own row_source entry
     step = BoundedKVStep(segments=(Segment(1, "main", t), Segment(2, "main", t)),
                          positions={1: StreamPosition(10, 0, 0), 2: StreamPosition(10, 0, -1)})
@@ -526,7 +540,7 @@ def test_plan_resolves_retention_once_per_source_len():
 
     config = BoundedKVConfig(num_layers=1, num_heads=1, head_dim=4, rows_per_request=1, max_source_len=0,
                              retention=retention, max_slots=4)
-    mgr = BoundedKVManager(config, torch.device("cpu"))
+    mgr = BoundedKVManager(config, torch.device("cpu"), torch.float32)
     built = len(calls)
     for t in range(3):
         step, ctx = _step([1, 2], [t, t], [1, 1])
@@ -536,7 +550,7 @@ def test_plan_resolves_retention_once_per_source_len():
     assert len(calls) == built
 
 
-def test_dtype_none_is_the_engines_kv_dtype():
+def test_dtype_none_is_the_nodes_dtype():
     from mstar.engine.resources.base import EngineResourceInfo, Resource
     from mstar.engine.resources.kv.bounded.config import BoundedKVConfig, BoundedKVSpec
     from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
@@ -544,7 +558,7 @@ def test_dtype_none_is_the_engines_kv_dtype():
     config = BoundedKVConfig(num_layers=1, num_heads=1, head_dim=4, rows_per_request=1, max_source_len=0,
                              retention=SinkWindow(0, 8), dtype=None)
     spec = BoundedKVSpec(resource_key="kv", nodes={"node"}, config=config)
-    mgr = BoundedKVManager.build(spec, EngineResourceInfo(device=torch.device("cpu"), kv_dtype=torch.bfloat16))
+    mgr = BoundedKVManager.build(spec, EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16))
     assert mgr.layer(0).dtype == torch.bfloat16
     # left as declared, so the spec still equals one built from the same config
     assert config.dtype is None
@@ -587,3 +601,21 @@ def test_a_bounded_pool_holds_as_many_requests_as_its_slots():
         "5 concurrent requests (max_concurrent_requests) need 5 slots of resources.enc, which holds 4; raise "
         "max_slots or lower max_concurrent_requests"
     )
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the bounded kernels need a GPU")
+def test_attend_takes_its_configs_precision_when_given_none():
+    """A declared read sets ``ieee`` on its config, and its handle passes none. A config's None, a read declared in its
+    nodes' dtype, is IEEE on a float32 cache."""
+    q = torch.randn(1, 2, 4, 128, generator=torch.Generator().manual_seed(1)).cuda()
+    outs = []
+    for config_ieee, ieee in ((True, None), (False, True), (None, None), (False, None)):
+        kv = _manager(8, False, torch.float32, "cuda")
+        kv.config.ieee = config_ieee
+        step, ctx = _step(["a"], [0], [4])
+        assert kv.admit(step, ctx).ok
+        kv.plan(step, ctx)
+        outs.append(kv.attend(0, q, q, q, ieee=ieee))
+    assert torch.equal(outs[0], outs[1]), "ieee=None would run the kernel in TF32 although the config asks for IEEE"
+    assert torch.equal(outs[0], outs[2]), "a float32 cache declared in its nodes' dtype would attend in TF32"
+    assert not torch.equal(outs[0], outs[3]), "TF32 and IEEE agree on this input, so the test can't tell them apart"

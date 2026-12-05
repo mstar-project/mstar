@@ -1,4 +1,4 @@
-"""Backend-neutral RMSNorm operator."""
+"""Backend-neutral RMSNorm operators."""
 
 from mstar.engine.resources.rms_norm.rms_norm import gemma_rms_norm, run_rms_norm
 

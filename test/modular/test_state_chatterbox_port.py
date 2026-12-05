@@ -18,10 +18,9 @@ import torch
 import yaml
 from test_chatterbox_model import _bind_stream, _make_model, _s3_submodule, _s3gen_step, _t3_submodule, _tone
 from test_startup_graph_validation import _FACTORIES
-from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _published
+from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published
 
 from mstar.conductor.conductor import Conductor
-from mstar.engine.node_dtype import resolve_model_dtype
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep
 from mstar.engine.resources.kv.config import KVReqConfig, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.position.config import PositionConfig, PositionSpec, PositionStep
@@ -37,7 +36,7 @@ from mstar.engine.resources.step import Segment, SubmoduleStep
 from mstar.engine.state import Span, host
 from mstar.engine.state.adapters import StateSetup, kv_layouts
 from mstar.engine.state.analysis import declaration_digests, state_declaration_problems
-from mstar.model.base import LabelLayout, enabled_resources, parse_autocast_dtype, serving_resources
+from mstar.model.base import LabelLayout, enabled_resources, serving_resources
 from mstar.model.chatterbox.chatterbox_model import ChatterboxModel
 from mstar.model.chatterbox.components.audio_frontend import resample, trim_reference
 from mstar.model.chatterbox.components.s3_tokenizer import S3Tokenizer
@@ -97,7 +96,8 @@ def _reference_specs(model: ChatterboxModel) -> list:
         num_qo_heads=bb.num_attention_heads,
     )
     if bb.is_gpt2:
-        position = PositionConfig(kv_cache=T3_KV)
+        # learned positions, added at the input: nothing rotates
+        position = PositionConfig(kv_cache=T3_KV, rotates=False)
     else:
         position = PositionConfig(
             kv_cache=T3_KV,
@@ -170,7 +170,7 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path, tmp_p
     _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _reference_specs(model))
     expected = _reference_specs(model)
     apply_yaml_overrides(expected, deployment)
-    kv_dtype = parse_autocast_dtype(resolve_model_dtype(model, deployment))
+    kv_dtype = _compute_dtype(model, deployment, expected)
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 

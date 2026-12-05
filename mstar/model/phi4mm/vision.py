@@ -29,6 +29,7 @@ import torch.nn.functional as F
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.engine.accelerator_graph_config import PiecewiseAcceleratorGraphConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, ArrayStep, Attend, Block, KVEntry, Read, SubmoduleStep, kernel_setting
 from mstar.model.components.block_loop_encoder import PackedBlockLoopEncoder
 from mstar.model.keys import VISION_ATTN
@@ -308,9 +309,6 @@ class Phi4MMVisionEncoderSubmodule(PackedBlockLoopEncoder):
     MAX_BATCH_SIZE = 8
     # Shapes vary per step; the block loop's capture is to be the accelerator.
     disable_torch_compile = True
-    # The tower runs in its own dtype (bf16), as the reference does; its
-    # LayerNorms and softmax accumulate in fp32 regardless.
-    disable_autocast = True
     BLOCK_LOOP_DTYPE = torch.bfloat16
 
     def __init__(self, model: Phi4MMVisionModel, config: Phi4MMVisionConfig):
@@ -406,13 +404,13 @@ def vision_kernel_settings(config: Phi4MMVisionConfig) -> dict[str, Any]:
 
 
 def create_vision_submodule(
-    checkpoint_dir: str, device: str, dtype: torch.dtype, config: Phi4MMVisionConfig | None = None,
+    checkpoint_dir: str, device: str, precision: NodePrecision, config: Phi4MMVisionConfig | None = None,
 ) -> Phi4MMVisionEncoderSubmodule:
-    """The node with its weights loaded in ``dtype`` on ``device``."""
+    """The node with its weights loaded on ``device`` in ``precision``."""
     from mstar.model.multimodal_decoder import MultimodalDecoderModel
     from mstar.model.phi4mm.components.vision import load_vision_weights
 
     config = config or Phi4MMVisionConfig.from_dir(checkpoint_dir)
-    model = MultimodalDecoderModel._build(lambda: Phi4MMVisionModel(config), dtype, device)
+    model = MultimodalDecoderModel._build(lambda: Phi4MMVisionModel(config), precision, device, "model")
     load_vision_weights(model, checkpoint_dir, device=device)
     return Phi4MMVisionEncoderSubmodule(model.eval(), config)

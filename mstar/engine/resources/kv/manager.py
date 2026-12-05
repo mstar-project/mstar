@@ -5,12 +5,12 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple
+from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
 
 import numpy as np
 import torch
 
-from mstar.distributed.communication import JointGroups
+from mstar.distributed.communication import CommGroup, JointGroups
 from mstar.engine.resources.base import (
     AttentionResource,
     CachedLease,
@@ -240,8 +240,8 @@ class CacheStream:
     # the first `protected_prefix` committed tokens (a text prefix, say) are
     # never released; set once, after they commit (`protect_prefix`)
     protected_prefix: int = 0
-    # the policy the last committing step declared for this stream
-    # (`KVStep.retention`): the index caps at its prefix, `reset` clears it
+    # the policy the stream's layout keeps, from the commit that reaches
+    # its prefix: the index caps at its prefix, `reset` clears it
     retention: RetentionPolicy | None = None
     read_pending: bool = False
     read_future: Future | None = None
@@ -572,6 +572,17 @@ class _SlotBuffer:
         self.zero_prefix = buffer.numel()  # allocated zeroed
 
 
+class Correction(Protocol):
+    """A verify step's moves of the ``label`` stream of each request in ``rids``, known once the step has run on the
+    device."""
+
+    label: str
+    rids: Collection[str]
+
+    def delta(self, rid: str) -> int:
+        """The tokens the request's stream moves by, which waits for the step's counts to reach the host."""
+
+
 class KVManager(AttentionResource):
     prefix_skip_safe = True
     # written through an exchange (`sequence_shard`): the step's every token, or a ring's own ones
@@ -666,6 +677,11 @@ class KVManager(AttentionResource):
             )
         self._streams: dict[str, LabelToStream] = {}
         self._overrides: dict[str, KVReqConfig] = {}
+        # Each request whose layout holds a retention that can release, with each such label's policy, which its commit
+        # applies. One that can't release at the pool's length keeps every entry, as no retention does.
+        self._retentions: dict[str, dict[str, RetentionPolicy]] = {}
+        # rid -> label -> a verify step's correction of the stream, which waits for the next admit, offload or drop
+        self._deferred: dict[str, Correction] = {}
         # dropped request -> what it returns with, until its rebuild lands
         self._dropped: dict[str, Dropped] = {}
         # rebuilt request -> the tokens it had written when its rebuild landed
@@ -849,7 +865,7 @@ class KVManager(AttentionResource):
             device=info.device,
             joint_comm_group=info.joint_comm_group,
             transfer_engine_info=info.transfer_engine_info,
-            dtype=info.kv_dtype,
+            dtype=info.resolve_dtype(spec.config.dtype, spec.resource_key),
             needs_remote_transfer=info.needs_remote_transfer,
             leads=spec.leader is None or spec.leader in info.nodes,
             nodes=info.nodes,
@@ -1870,6 +1886,12 @@ class KVManager(AttentionResource):
             if rid not in self._streams:
                 self._streams[rid] = {"main": self._new_stream()}
             self._overrides.setdefault(rid, overrides)
+            kept = {
+                label: layout.retention for label, layout in (self._overrides[rid].kv_layout or {}).items()
+                if layout.retention is not None and layout.retention.can_release(self.config.max_seq_len)
+            }
+            if kept:
+                self._retentions[rid] = kept
             for label, stream in self._streams[rid].items():
                 if stream.span_cursor is None:
                     self._lay_out(rid, label, stream)
@@ -2120,6 +2142,8 @@ class KVManager(AttentionResource):
             self._looked_up.add(rid)
 
     def admit(self, step: KVStep, ctx: StepContext) -> AdmitOutcome:
+        if self._deferred:
+            self._apply_deferred()
         if self._preplanned and not ctx.is_preplan:
             if self._preplan_key == self._plan_key(step, ctx):
                 # pages were already reserved by the preplan pass — and the record
@@ -3110,6 +3134,33 @@ class KVManager(AttentionResource):
         self._preplan_states = {}
         self._cached_plan_output = None
 
+    @property
+    def tp_group(self) -> CommGroup | None:
+        """The TP group of the ranks this pool spans, which hold the same requests; None on one worker."""
+        return None if self._comm_group is None else self._comm_group.tp_group
+
+    def defer_correct_len(self, correction: Correction) -> None:
+        """Move each of the correction's streams through `correct_len` before anything next reads its length: at the
+        next `admit`, `offload` or `check_drop`. The pool holds the step's one correction under each of its requests."""
+        with self._lock:
+            for rid in correction.rids:
+                assert rid not in self._deferred, (
+                    f"KV {self.name}: a second correction of {rid} before the first applied"
+                )
+                self._deferred[rid] = correction
+
+    def _apply_deferred(self, rids: Collection[str] | None = None) -> None:
+        """Apply the held corrections of ``rids``, or every one. An admit applies every one, not only its step's
+        rows, so a request the next steps leave out can't find its verify step's count table reused. A correction
+        whose count read raises stays held, and the next admit raises again."""
+        with self._lock:
+            for rid in list(self._deferred) if rids is None else rids:
+                correction = self._deferred.get(rid)
+                if correction is not None:
+                    delta = correction.delta(rid)
+                    del self._deferred[rid]
+                    self.correct_len(rid, correction.label, delta)
+
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
         speculative verify step commits its whole block and its rejected tail
@@ -3164,7 +3215,7 @@ class KVManager(AttentionResource):
 
     def commit(self, step: KVStep, ctx: StepContext):
         streams = self._streams
-        retention = step.retention
+        kept = self._retentions
         if not step.commit:
             self._readonly_epoch += 1
         rows = self._readonly_rows
@@ -3190,7 +3241,10 @@ class KVManager(AttentionResource):
             if repeats != 1:
                 # a repeated step's stored spans are `repeats` of what it declared (see `_run_lag`)
                 self._run_lag = max(self._run_lag, 2 * (repeats - 1))
-            if rows and repeats == 1 and self._index is None and not retention and not windows and not _DEBUG_ASSERTS:
+            if (
+                rows and repeats == 1 and self._index is None and not windows and not _DEBUG_ASSERTS
+                and not (kept and any(segment.request_id in kept for segment in rows))
+            ):
                 # nothing to index, adopt, retain or check: the arena moves
                 # every row's counts in one call, and hands back the ones it can't
                 slow = self._arena.commit_rows(streams, rows, ctx.real_rows(), sink or None, step.commit)
@@ -3224,10 +3278,12 @@ class KVManager(AttentionResource):
                         self._index.touch(stream.page_indices[:stream.chain.cursor])
                     # committed, so there is no refused admit left for a re-probe to answer
                     stream.converted = False
-                    policy = (
-                        retention.get((segment.request_id, segment.label))
-                        if retention else None
-                    )
+                    policy = None
+                    if kept and segment.request_id in kept:
+                        policy = kept[segment.request_id].get(segment.label)
+                        # adopted at the first commit that reaches the prefix, before which nothing past it exists
+                        if policy is not None and stream.stored_len < policy.protected_prefix:
+                            policy = None
                     if policy is not None:
                         self._adopt_retention(stream, policy, segment)
                     touched = []
@@ -3235,7 +3291,7 @@ class KVManager(AttentionResource):
                         written = stream.stored_len + stream.released
                         touched = stream.span_cursor.advance(written - span, written)
                         if _DEBUG_ASSERTS:
-                            self._assert_layout(segment, stream, touched, ctx, policy)
+                            self._assert_layout(segment, stream, touched, ctx)
                     if index_on and stream.chain is not None:
                         self._index_filled_pages(segment, stream, ctx, touched, span)
                     # so a claim taken in a window the mark misses still fails
@@ -3251,7 +3307,7 @@ class KVManager(AttentionResource):
                         self._apply_retention(segment.request_id, stream, group.retention, g, touch=False)
                     if windows and segment.request_id in self._allotments:
                         self._settle_window_allotment(segment, stream)
-                    # The step's retention, if it declared one: drop what aged
+                    # The layout's retention, if it keeps one: drop what aged
                     # past the context budget now that this step's tokens
                     # count. Here, under the lock and before `commit_done`
                     # lets the next step pre-plan, so no admitted plan
@@ -3270,8 +3326,7 @@ class KVManager(AttentionResource):
                 self.assert_pages_conserved()
 
     def _assert_layout(
-        self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]],
-        ctx: StepContext, policy: RetentionPolicy | None,
+        self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,
     ) -> None:
         """Debug only, since it looks the layout up per segment."""
         overrides = self._overrides[segment.request_id]
@@ -3285,16 +3340,13 @@ class KVManager(AttentionResource):
             )
         written, bound = stream.stored_len + stream.released, layout.slots(overrides.loop_caps)
         assert written <= bound, f"{where}: committed {written} slots, past its layout's spans and growth ({bound})"
-        assert policy is None or policy == layout.retention, (
-            f"{where}: a step declares {policy}, where its layout declares {layout.retention}"
-        )
 
     # Partial release behind a protected prefix (windowed generation): a
     # request that generates in windows commits each window's K/V and, once
     # its context horizon fills, drops the oldest generated pages while the
     # prompt prefix stays. Two routes to the same page-floored front release:
-    # a `RetentionPolicy` the committing step declares (`KVStep.retention`),
-    # applied inside that commit — the served route, safe under pre-planning —
+    # a request layout's `RetentionPolicy`, applied inside the commit
+    # that reaches its prefix — the served route, safe under pre-planning —
     # and the explicit `protect_prefix` / `release_oldest` pair for a driver
     # that runs between steps. Ported from #198's PagedAllocationManager
     # (merceod) onto the pool's streams.
@@ -3330,10 +3382,9 @@ class KVManager(AttentionResource):
     def _adopt_retention(
         self, stream: CacheStream, policy: RetentionPolicy, segment: Segment,
     ) -> None:
-        """Take the policy a committing step declares for its stream: the
-        protected prefix must be committed and agree with any earlier one
-        (`protect_prefix`, or the previous window's). The budget may change
-        between windows. Under the lock."""
+        """Take the policy the stream's layout keeps: the protected prefix
+        must be committed and agree with any earlier one (`protect_prefix`).
+        Under the lock."""
         if policy.protected_prefix > stream.stored_len:
             raise ValueError(
                 f"retention for request {segment.request_id!r} label {segment.label!r} "
@@ -3353,7 +3404,7 @@ class KVManager(AttentionResource):
         self, rid: str, stream: CacheStream, policy: RetentionPolicy, group: int = 0, touch: bool = True,
     ) -> int:
         """Release what ``policy`` no longer keeps of the stream's pages in group ``group``: the
-        step's policy, or a group's. ``touch`` runs `_touch_plan_cache`. Under the lock."""
+        layout's policy, or a group's. ``touch`` runs `_touch_plan_cache`. Under the lock."""
         excess = stream.group(group).stored_len - policy.protected_prefix - policy.context_budget
         if excess <= 0:
             return 0
@@ -3500,6 +3551,8 @@ class KVManager(AttentionResource):
             return any(stream.step_in_flight or stream.read_pending for stream in self._streams[rid].values())
 
     def check_drop(self, rid: str, tokens: int) -> str | None:
+        if self._deferred:
+            self._apply_deferred((rid,))
         if self._world_size > 1 and not self._counts:
             return (
                 f"KV {self.name}: dropping {rid} on one of {self._world_size} ranks "
@@ -3648,6 +3701,8 @@ class KVManager(AttentionResource):
         A victim `preempt` chose that doesn't move comes off its earmark with
         nothing freed.
         """
+        if self._deferred:
+            self._apply_deferred((rid,))
         if self._cpu_pool is None or rid not in self._streams:
             return 0
         claimed, read_futures = self._claim_for_offload(rid)
@@ -4196,6 +4251,7 @@ class KVManager(AttentionResource):
             if stream.read_future is not None:
                 wait([stream.read_future])
         with self._lock:
+            self._deferred.pop(rid, None)
             for stream in self._streams.get(rid, {}).values():
                 assert not stream.offloaded and stream.host_copy is None, (
                     f"KV {self.name}: reset {rid}, whose pages are on their way to or from the host"
@@ -4257,6 +4313,8 @@ class KVManager(AttentionResource):
             self._streams.pop(rid, None)
             self._looked_up.discard(rid)
             self._overrides.pop(rid, None)
+            self._retentions.pop(rid, None)
+            self._deferred.pop(rid, None)
             self._classify(rid, guaranteed=False)
             self._footprints.pop(rid, None)
             self._dropped.pop(rid, None)
