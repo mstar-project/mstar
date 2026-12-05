@@ -315,7 +315,8 @@ frontend's (``--python-frontend``); ``mstar-server``'s rows are under
      - API key (read by :func:`mstar.api_server.auth.resolve_api_key`;
        ``--api-key`` overrides it). When set, every route except
        ``/health`` and ``/metrics`` needs ``Authorization: Bearer <key>``, WebSocket
-       handshakes included; unset or empty turns the check off. The
+       handshakes included (the Anthropic routes also take ``x-api-key: <key>``);
+       unset or empty turns the check off. The
        launcher passes it on to the Rust frontend only (the conductor and
        workers do not inherit it), and
        :class:`mstar.client.MStarClient` sends it when not given
@@ -430,8 +431,10 @@ and its bridge (see :doc:`installation`).
    * - ``MSTAR_CHAT_TEMPLATE``
      - unset
      - What the Rust frontend's GLM chat needs of the model's chat template, as
-       JSON: whether the model always reasons and the ``chat_template_kwargs`` keys
-       the template reads. Not for deployments to set:
+       JSON: whether the model always reasons, the ``chat_template_kwargs`` keys
+       the template reads, and its ``reasoning_effort`` levels, which
+       ``/v1/messages`` and ``/v1/responses`` map an effort onto. Not for
+       deployments to set:
        ``launch_rust_server`` sets it from ``chat_template_facts`` for
        ``glm52`` and ``glm5_next``.
    * - ``MSTAR_ALLOW_REMOTE``

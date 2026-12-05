@@ -97,6 +97,54 @@ print(text.decode())
 - `stop` takes up to 4 strings of up to 256 characters, matched on the answer.
 - `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, which drops any other key. GLM-5.3-Flash always reasons, so `enable_thinking: false` gets a 400 there.
 
+### Connect a coding agent {#coding-agents}
+
+Both GLMs serve the three APIs coding agents use: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` for Claude Code, and OpenAI's `POST /v1/responses` for Codex. All three run one chat path, on `mstar-server` and the Python frontend alike. The messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole.
+
+<Warning>
+Every GLM config takes a prompt of at most 2,048 tokens (`index_topk`), and an agent's system prompt and tools alone outgrow that. `glm52_tp8_longctx.yaml` lets GLM-5.2 decode on to `max_seq_len`, but it still prefills within `index_topk` ([Limits](#limits)). Claude Code also asks for 32,000 output tokens, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
+</Warning>
+
+**Claude Code** sends the key as `x-api-key`, which the Anthropic routes take ([API key](/serving#api-key)):
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8000
+export ANTHROPIC_API_KEY=<the server's --api-key, or anything without one>
+export ANTHROPIC_MODEL=glm-5.3   # any name: the server answers with the model it loaded
+claude                           # or headless: claude -p "fix the failing test"
+```
+
+**Codex** reads `~/.codex/config.toml`. Its web search runs on OpenAI's side, and its sub-agent tools come as a `namespace` tool. `/v1/responses` takes function tools only and refuses both, so turn them off:
+
+```toml
+model = "glm-5.3"                # any name, as for Claude Code
+model_provider = "mstar"
+model_context_window = 2048      # the served window
+web_search = "disabled"
+
+[features]
+multi_agent = false
+
+[model_providers.mstar]
+name = "M-star"
+base_url = "http://localhost:8000/v1"
+env_key = "MSTAR_API_KEY"        # read from the environment as the bearer token
+wire_api = "responses"
+```
+
+Then run `codex`, or `codex exec "fix the failing test"`.
+
+<Accordion title="What the agent routes accept and refuse">
+Any `model` name gets the loaded model. With LoRA adapters served, `model` picks one, as on chat completions. `count_tokens` counts the prompt as the same request would render it, and responses are stateless. Anthropic's routes answer every refusal in Anthropic's error shape, including a body over `MSTAR_MAX_BODY_MB` (`request_too_large`). On `mstar-server`, a stream that fails after it started ends with an error event in its API's shape and no `[DONE]` or `message_stop`.
+
+- **Stop strings.** `stop` (chat completions, at most 4) and `stop_sequences` (Messages, at most 16 of at most 256 characters) match the answer only, not the reasoning or a call's arguments. The first to appear ends the reply before it (`finish_reason: "stop"`, `stop_reason: "stop_sequence"`) and stops the request in the engine.
+- **Forced calls.** `tool_choice` `"required"` or a named function (Messages: `any` or `tool`) ends the prompt with the opening of the call, so the reply is that call, without reasoning. Asking for thinking as well gets a 400. With several tools, `"required"` leaves the name to the model. Nothing constrains the arguments, and a `strict` tool on `/v1/responses` gets a 400.
+- **One call.** `parallel_tool_calls: false` (Messages: `tool_choice` with `disable_parallel_tool_use`) ends the reply, and the request, at the end of its first call.
+- **Reasoning.** GLM-5.3 always reasons, so turning it off (`enable_thinking: false`, `thinking: {"type": "disabled"}`, `reasoning.effort: "none"`) gets a 400. A Messages request without `thinking` gets the model's default, and `thinking.budget_tokens` is checked as Anthropic checks it but not enforced. `output_config.effort` (Messages) and `reasoning.effort` (Responses) pick the template's level by name. `high`, Claude Code's default, and `medium` are GLM's `high`, and `max` and `xhigh` are its `max`. `context_management` is served for keeping every thinking block, and other edits get a 400. Claude Code's deferred tools (`defer_loading`) and its tool search's `tool_reference` results go to the template, which lists a deferred tool once a result references it. Thinking blocks carry an empty `signature`, and a Responses reply carries its reasoning as a `reasoning` item's text.
+- **Refused, not dropped.** On `/v1/messages` and `/v1/responses`, these get a 400: fields the route does not know, images and documents (the model reads text), server tools, a reply prefilled with a final assistant turn, and what needs stored state (`previous_response_id`, `store: true`, `background`). Hints (`metadata`, `cache_control`, `prompt_cache_key`, `client_metadata`) are dropped.
+- **MTP** (`mtp_num_draft_tokens` above 0) verifies greedily. A `temperature` above 0 gets a 400, and a request that sets none runs greedy.
+</Accordion>
+
 ## Settings and defaults {#options}
 
 Deployment knobs under `model_kwargs`:

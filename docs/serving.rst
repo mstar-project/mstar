@@ -223,7 +223,11 @@ environment, and so does a variable that expands to nothing (``--api-key "$UNSET
 
 Clients send the key as their API key: ``MStarClient(base_url, api_key=...)`` (it reads
 ``MSTAR_API_KEY`` when not given one) or ``OpenAI(base_url=..., api_key=...)``; see
-:doc:`clients`.
+:doc:`clients`. Anthropic's routes (``/v1/messages``, ``/v1/messages/count_tokens``) also
+take the key as ``x-api-key: <key>``, which the Anthropic SDKs and Claude Code send for an
+API key (``ANTHROPIC_API_KEY``; an auth token, ``ANTHROPIC_AUTH_TOKEN``, goes as the
+bearer), and refuse in Anthropic's error shape (``authentication_error``); see
+:ref:`coding-agents`.
 
 Under NVIDIA Dynamo, Dynamo's own frontend serves HTTP and does not forward
 ``Authorization`` to backends, so the M\* worker cannot check a key there: authenticate at
