@@ -718,7 +718,7 @@ def fused_draw_args(s: SamplerHandle) -> FusedDrawArgs | None:
 def verified(s: SamplerHandle) -> None:
     """Not frozen: count a verify step's verify of the drafts (`SamplerResource.verify`, which advances each row's
     sampling state as a draw does) as the step's draw. Called once a verify step by the node's scaffold
-    (`ARNodeSubmodule._count_verify`, after `draft_verify_step`), not by a model's own forward."""
+    (`ARNodeSubmodule.draft_verify_step`, after the engine's `draft_verify_step`), not by a model's own forward."""
     if not s._open:
         raise s._refusal("verified in a step that doesn't list the sampler")
     s._drawn += 1

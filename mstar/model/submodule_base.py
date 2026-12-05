@@ -1714,16 +1714,13 @@ class ARNodeSubmodule(NodeSubmodule):
             engine_inputs.resources[share.sampler_key], engine_inputs.request_ids, input_ids, target,
             self.drafter, engine_inputs.resources, engine_inputs.resident,
         )
-        self._count_verify(share)
-        return result
-
-    def _count_verify(self, share) -> None:
-        """On a node on the state contract, the verify is the step's draw on its sampler's handle."""
+        # on a node on the state contract, the verify is the step's draw on its sampler's handle
         handle = getattr(self, "state_handles", {}).get(share.sampler_key)
         if handle is not None:
             from mstar.engine.state.calls import verified
 
             verified(handle)
+        return result
 
     def verify_output(self, result: "VerifyResult", **row_outputs: torch.Tensor) -> "BatchedModelOutput":
         """What a verify step's forward returns: each row's block under the
