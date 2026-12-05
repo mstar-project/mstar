@@ -1400,17 +1400,21 @@ Qwen3-TTS notes
          enabled: true      # default false
          message: 0xBEEF    # 16-bit payload: int 0..65535 or a 16-character 0/1 string (default 0)
          alpha: 1.0         # strength, in (0, 4] (default 1.0)
-         generator: audioseal_wm_streaming   # AudioSeal card name or checkpoint path (default)
+         generator: audioseal_wm_streaming   # an AudioSeal card the package bundles (default)
 
   Unknown keys or out-of-range values fail startup, and so does ``enabled: true``
-  without the package. Each request's PCM is marked chunk by chunk with its own
-  streaming state, so a streamed utterance carries the same mark as a whole one.
+  without the package. The codec marks each request's chunk inside its own step, before
+  the step commits, with the stream's own generator state, so a streamed utterance
+  carries the same mark as a whole one. A stream's state takes about 63 KiB in the
+  ``watermark_state`` pool, which takes ``codec_state``'s ``max_slots``. The generator marks
+  whole 320-sample frames, so a codec whose frame isn't a multiple of 320 samples fails
+  startup with the watermark on. Qwen3-TTS's frame is 1,920 samples, six of them.
   At startup the engine captures the generator per chunk length of the codec
   schedule (by default 1, 3, 8, 16 and 25 frames) and batch bucket, so marking a step's
   chunks costs one graph replay per distinct length. The captures hold GPU memory: about
   2.5 GiB for the default 30 graphs (5 lengths, 6 batch buckets) on an H200, 5.7 GiB with
-  25 lengths. A chunk outside them (another length, more rows than the largest bucket,
-  a partial frame) runs eagerly, and the first one of each kind is logged.
+  25 lengths. A chunk outside them (another length, more rows than the largest bucket)
+  runs eagerly, and the first one of each kind is logged.
   Check files with ``python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav``
   (``--message``, the deployment's payload: without it the verdict is the
   score alone, and an unmarked file re-encoded as MP3 can score above 0.5;

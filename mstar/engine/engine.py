@@ -239,6 +239,11 @@ class SlotRotation:
             return slot
 
 
+def after_forward_of(submodule: NodeSubmodule) -> Callable | None:
+    """``submodule``'s `NodeSubmodule.after_forward`, None where it keeps the base's, which does nothing."""
+    return None if type(submodule).after_forward is NodeSubmodule.after_forward else submodule.after_forward
+
+
 @dataclass
 class SubmoduleManagement:
     submodule: NodeSubmodule
@@ -254,6 +259,8 @@ class SubmoduleManagement:
     capture_runner: AcceleratorGraphRunner | None = None
     # the submodule's declared float32 settings; None keeps the process default
     fp32_precision: Fp32Precision | None = None
+    # the submodule's `after_forward`, None where it keeps the base's, which does nothing
+    after_forward: Callable | None = None
     # see `EngineResourceInfo.head_shards`
     head_shards: int = field(kw_only=True)
     # the node's request slots and device tables, where it runs on them
@@ -931,6 +938,7 @@ class Engine:
                 submodule=submodule,
                 forward=submodule.forward,
                 forward_batched=submodule.forward_batched,
+                after_forward=after_forward_of(submodule),
                 joint_comm_group=parallel_groups.get_joint_group_for_node(node_name),
                 resources=resources,
                 precision=precisions[node_name],
@@ -2461,7 +2469,7 @@ class Engine:
         step: SubmoduleStep | None,
         set_launch: bool,
     ) -> tuple[dict | None, SubmoduleStep | None]:
-        """preprocess → forward → commit, with the step's handles open."""
+        """preprocess → forward → after_forward → commit, with the step's handles open."""
         nvtx = self._enable_nvtx
         cg_runner = submodule_mgmt.accelerator_graph_runner
         submodule = submodule_mgmt.submodule
@@ -2518,6 +2526,24 @@ class Engine:
             phase_end("engine.forward", t0)
             if nvtx:
                 range_pop()
+
+        if submodule_mgmt.after_forward is not None:
+            # Before the step's checks and commit, with its handles open, and before `commit_done`, which lets the
+            # plan thread pre-plan the next step and replace the addressing these state calls read.
+            if nvtx:
+                range_push("engine.after_forward")
+            t0 = phase_start()
+            try:
+                submodule_mgmt.after_forward(
+                    raw,
+                    {rid: req_info[rid] for rid in request_ids},
+                    list(inputs[:len(request_ids)]),
+                    piecewise_runners=submodule_mgmt.piecewise_runners,
+                )
+            finally:
+                phase_end("engine.after_forward", t0)
+                if nvtx:
+                    range_pop()
 
         if step is not None:
             step.check_calls()
@@ -2608,8 +2634,7 @@ class Engine:
     def _postprocess_batch(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput,
     ) -> None:
-        submodule_mgmt = self._submodules[batch.node_name]
-        submodule = submodule_mgmt.submodule
+        submodule = self._submodules[batch.node_name].submodule
         failed = batch.failed_requests
         for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True):
             if failed and rid in failed:
@@ -2625,29 +2650,6 @@ class Engine:
                 )
             except Exception as error:
                 batch.register_failure(rid, error)
-        if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-            live = [
-                (rid, node_inputs)
-                for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True)
-                if rid not in batch.failed_requests
-            ]
-            if not live:
-                return
-            rids = [rid for rid, _ in live]
-            try:
-                submodule.batch_postprocess(
-                    outputs,
-                    {rid: batch.per_request_info_wrapped[rid] for rid in rids},
-                    [node_inputs for _, node_inputs in live],
-                    piecewise_runners=submodule_mgmt.piecewise_runners,
-                )
-            except Exception as error:
-                logger.exception(
-                    "batch_postprocess failed for requests %s (node=%s, walk=%s)",
-                    rids, batch.node_name, batch.step_context.graph_walk,
-                )
-                for rid in rids:
-                    batch.register_failure(rid, error)
 
     def exec_and_postprocess(
         self, batch: ExecutingBatch
@@ -2662,18 +2664,10 @@ class Engine:
         laps = PhaseLaps("engine.")
         # A failed admit means no forward ran and every rid's outputs are empty,
         # so the tail has nothing to consume; the worker re-drives the step.
-        # A rows-only step has no per-request outputs; only a batch tail runs.
+        # A rows-only step has no per-request outputs to finish.
         if batch.admit_error is None:
             if not batch.rows_only:
                 self.postprocess_batch(batch, outputs)
-            else:
-                submodule_mgmt = self._submodules[batch.node_name]
-                submodule = submodule_mgmt.submodule
-                if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-                    submodule.batch_postprocess(
-                        outputs, batch.per_request_info_wrapped, batch.inputs,
-                        piecewise_runners=submodule_mgmt.piecewise_runners,
-                    )
             for rid in batch.cached_rids:
                 self._runner.complete_cached_walk(rid, batch.node_name, batch.step_context.walk_of(rid))
         laps.lap("tail")
