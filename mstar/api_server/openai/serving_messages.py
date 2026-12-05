@@ -74,6 +74,7 @@ def to_chat_request(body, *, counting: bool = False,
     unknown = sorted(set(body) - (_COUNT_FIELDS if counting else _FIELDS))
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
+    _check_counts(body)
     # the model names a LoRA adapter as on chat completions; with none served any name runs the model
     chat: dict = {"model": body.get("model"),
                   "messages": _system(body.get("system")) + _messages(body.get("messages"))}
@@ -107,6 +108,30 @@ def to_chat_request(body, *, counting: bool = False,
         raise ValueError(f"stop_sequences takes at most {_MAX_STOPS} strings of at most "
                          f"{_MAX_STOP_CHARS} characters")
     return ChatCompletionRequest(**chat), stops
+
+
+def _check_counts(body: dict) -> None:
+    """Refuses a request past ``reply``'s caps before it is translated."""
+    messages = body.get("messages") if isinstance(body.get("messages"), list) else []
+    if len(messages) > reply.MAX_ITEMS:
+        raise ValueError(f"messages takes at most {reply.MAX_ITEMS} messages; got {len(messages)}")
+    tools = body.get("tools")
+    if isinstance(tools, list) and len(tools) > reply.MAX_TOOLS:
+        raise ValueError(f"tools takes at most {reply.MAX_TOOLS} tools; got {len(tools)}")
+    blocks = refs = 0
+    for content in [body.get("system"), *(m.get("content") for m in messages if isinstance(m, dict))]:
+        if not isinstance(content, list):
+            continue
+        blocks += len(content)
+        for block in content:
+            inner = block.get("content") if isinstance(block, dict) and block.get("type") == "tool_result" else None
+            if isinstance(inner, list):
+                blocks += len(inner)
+                refs += sum(isinstance(b, dict) and b.get("type") == "tool_reference" for b in inner)
+    if blocks > reply.MAX_BLOCKS:
+        raise ValueError(f"a request takes at most {reply.MAX_BLOCKS} content blocks in all; got {blocks}")
+    if refs > reply.MAX_TOOLS:
+        raise ValueError(f"tool results take at most {reply.MAX_TOOLS} tool references in all; got {refs}")
 
 
 def _text(blocks, where: str) -> str:

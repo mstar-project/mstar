@@ -249,6 +249,15 @@ REQUEST_CASES = {
         "reasoning.effort takes none, minimal, low, medium, high or xhigh; got 'max'"),
     "prefix-cache-not-a-bool": (_codex(prefix_cache=1),
         "prefix_cache must be a boolean; got 1"),
+    # the caps, refused before the request is translated
+    "input-past-the-cap": (_codex(input=[{"type": "message", "role": "user", "content": "hi"}] * 10_001),
+        "input takes at most 10000 items; got 10001"),
+    "tools-past-the-cap": (_codex(tools=[TOOL] * 1_001),
+        "tools takes at most 1000 tools; got 1001"),
+    "parts-past-the-cap": (_codex(input=[
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}] * 50_000},
+        {"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "x"}] * 50_001}]),
+        "a request takes at most 100000 content parts in all; got 100001"),
     "lora-unknown": (_codex(model="no-such-adapter"),
         _chat("no-such-adapter")),
 }

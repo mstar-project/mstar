@@ -312,6 +312,18 @@ REQUEST_CASES = {
     "tool-reference-no-name": (_body(messages=[{"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference"}]}]}]),
         "a tool_reference block needs its tool_name; got {'type': 'tool_reference'}"),
+    # the caps, refused before the request is translated
+    "messages-past-the-cap": (_body(messages=[{"role": "user", "content": "hi"}] * 10_001),
+        "messages takes at most 10000 messages; got 10001"),
+    "tools-past-the-cap": (_body(tools=[TOOL] * 1_001),
+        "tools takes at most 1000 tools; got 1001"),
+    "blocks-past-the-cap": (_body(system=[{"type": "text", "text": "x"}] * 50_000, messages=[
+        {"role": "user", "content": [{"type": "text", "text": "x"}] * 50_001}]),
+        "a request takes at most 100000 content blocks in all; got 100001"),
+    "references-past-the-cap": (_body(messages=[{"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}
+        for _ in range(1_001)]}]),
+        "tool results take at most 1000 tool references in all; got 1001"),
     "lora-unknown": (_body(model="no-such-adapter"),
         _chat("no-such-adapter")),
 }

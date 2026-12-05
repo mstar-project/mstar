@@ -11,6 +11,19 @@ use serde_json::{Map, Value};
 use crate::adapters::{py_value_repr, OpenAIAdapter};
 use crate::reply::WireFormat;
 
+/// What one request may list, checked before it is translated, the same as
+/// the Python routes (`reply.MAX_*`): messages or input items, content blocks
+/// or parts in all, and tools (tool references in all too, each of which the
+/// template expands into a tool's definition).
+pub const MAX_ITEMS: usize = 10_000;
+pub const MAX_BLOCKS: usize = 100_000;
+pub const MAX_TOOLS: usize = 1_000;
+
+/// The length of `body[key]` when it is a list.
+pub fn listed(body: &Map<String, Value>, key: &str) -> Option<usize> {
+    body.get(key).and_then(Value::as_array).map(Vec::len)
+}
+
 /// The adapter and the body as JSON, or the error to answer with: a body over
 /// the limit is a 413 before the route is known, as the body limit answers it,
 /// then `resolve` refuses a model without the route, then the body must parse.

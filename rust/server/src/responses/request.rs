@@ -61,6 +61,7 @@ pub fn to_chat_request(
         return Err("the request body must be a JSON object".to_string());
     };
     translate::refuse_unknown(body, FIELDS)?;
+    check_counts(body)?;
     let null = Value::Null;
     let get = |key: &str| body.get(key).unwrap_or(&null);
     // set to anything but their off value, these need what a stateless server does not have
@@ -154,6 +155,38 @@ pub fn to_chat_request(
     }
     chat.extend(reasoning(get("reasoning"), adapter)?);
     serde_json::from_value(Value::Object(chat)).map_err(|e| e.to_string())
+}
+
+/// Refuses a request past the caps (`translate::MAX_*`) before it is translated.
+fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
+    let empty = Vec::new();
+    let items = body.get("input").and_then(Value::as_array).unwrap_or(&empty);
+    if items.len() > translate::MAX_ITEMS {
+        return Err(format!(
+            "input takes at most {} items; got {}",
+            translate::MAX_ITEMS,
+            items.len()
+        ));
+    }
+    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > translate::MAX_TOOLS) {
+        return Err(format!(
+            "tools takes at most {} tools; got {n}",
+            translate::MAX_TOOLS
+        ));
+    }
+    let parts: usize = items
+        .iter()
+        .filter_map(Value::as_object)
+        .flat_map(|item| ["content", "summary", "output"].map(|key| translate::listed(item, key)))
+        .flatten()
+        .sum();
+    if parts > translate::MAX_BLOCKS {
+        return Err(format!(
+            "a request takes at most {} content parts in all; got {parts}",
+            translate::MAX_BLOCKS
+        ));
+    }
+    Ok(())
 }
 
 /// The text of a string or a list of text parts.
