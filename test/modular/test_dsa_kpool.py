@@ -1,6 +1,6 @@
-"""The paged DSA resource for a k-pool indexer (dsa/manager.py ``KPoolDSA``, dsa/paged.py) on CPU: its selection and
-pool keys against the reference indexer (transformers' Glm5NextTextIndexer, ported below), its build refusals, and its
-step planned off the KV plan, eager, pre-planned and under a capture lease.
+"""The paged DSA resource over a k-pool indexer's keys (dsa/manager.py ``DSAManager``, dsa/paged.py) on CPU: its
+selection and pool keys against the reference indexer (transformers' Glm5NextTextIndexer, ported below), its shard
+group, and a captured prefill's reach. The resource's build refusals and plans are test_dsa_resource.py's.
 """
 from __future__ import annotations
 
@@ -13,8 +13,6 @@ import pytest
 import torch
 
 from mstar.engine.resources.dsa import paged as dsa
-from mstar.engine.resources.dsa import sparse_mla
-from mstar.engine.resources.dsa.manager import KPoolDSA
 from mstar.engine.resources.kv.config import AuxPlanes
 from mstar.engine.resources.step import StepContext
 
@@ -75,7 +73,7 @@ class _Planes:
 def _ctx(page_table, positions, page_size, topk, kpool, spans=None):
     """A one-request context over ``page_table`` for rows at ``positions``."""
     n = len(positions)
-    return dsa.KPoolContext(
+    return dsa.DSAContext(
         pos=torch.tensor(positions, dtype=torch.int32),
         row_req=torch.zeros(n, dtype=torch.int32),
         pages=torch.tensor(page_table, dtype=torch.int32),
@@ -109,7 +107,7 @@ def test_selection_matches_reference(seq, chunks):
         planes.slots = (torch.tensor([pages[p // page] for p in positions]),
                         torch.tensor([p % page for p in positions]))
         ctx = _ctx(pages, positions, page, topk, kpool)
-        dsa.write_index(planes, 0, "main", k[start:start + c], gate[start:start + c], ape, ctx)
+        dsa.write_index(planes, 0, "main", k[start:start + c], ctx, gate[start:start + c], ape)
         slots = dsa.select(q[start:start + c], w[start:start + c], planes.layer_view(0), ctx)
         for r, p in enumerate(positions):
             n = dsa.attn_lens([p], topk, kpool)[0]
@@ -146,7 +144,7 @@ def test_sharded_prefill_selection_equals_unsharded():
     planes.slots = (torch.tensor([p // page for p in range(seq)]),
                     torch.tensor([p % page for p in range(seq)]))
     ctx = _ctx(pages, list(range(seq)), page, topk, kpool)
-    dsa.write_index(planes, 0, "main", k, gate, ape, ctx)
+    dsa.write_index(planes, 0, "main", k, ctx, gate, ape)
     want = dsa.select(q, w, planes.layer_view(0), ctx)
     group = _FakeGroup(4)
     group.call = 0
@@ -169,7 +167,7 @@ def test_pool_keys_match_reference_bf16():
     planes.slots = (torch.tensor([pages[p // page] for p in positions]),
                     torch.tensor([p % page for p in positions]))
     ctx = _ctx(pages, positions, page, 64, kpool)
-    dsa.write_index(planes, 0, "main", k, gate, ape, ctx)
+    dsa.write_index(planes, 0, "main", k, ctx, gate, ape)
     ref, members = _ref_pools(k, gate, ape, kpool)
     flat = planes.cache[0].view(-1, 3 * d)
     for j, last in enumerate(members[:, -1].tolist()):
@@ -177,25 +175,8 @@ def test_pool_keys_match_reference_bf16():
         assert torch.equal(flat[slot, 2 * d:], ref[j])
 
 
-def test_a_node_with_dsa_double_buffers_its_captures_without_pre_plan(monkeypatch):
-    """A replay reads its slot's sparse plan, which ``plan`` re-plans through FlashInfer's
-    pinned staging: the node keeps two capture slots and fences their reuse even when no
-    pre-plan asks for them."""
-    from mstar.engine import engine as engine_mod
-    from mstar.engine.resources.dsa.config import DSAConfig
-
-    monkeypatch.setattr(engine_mod.knobs, "pre_plan_enabled", lambda: False)
-    kv_config = types.SimpleNamespace(tokens_per_page=8, max_seq_len=64, num_qo_heads=4,
-                                      kv_lora_rank=16, qk_rope_head_dim=0)
-    resource = KPoolDSA(DSAConfig(kv_cache="kv", topk=16, kpool=4, sm_scale=0.1),
-                        kv_config, torch.device("cpu"))
-    mgmt = engine_mod.SubmoduleManagement(
-        submodule=None, forward=None, forward_batched=None, joint_comm_group=None,
-        resources={"dsa": resource}, head_shards=1)
-    assert mgmt.num_slots == 2 and mgmt.needs_slot_fence
-
-
-# -- the resource: a declared step, planned off the KV plan ------------------------------------
+# -- the resource over a k-pool cache: its shard group and a captured prefill's reach ------------
+# (its build refusals, plans, pre-plans and capture buffers are test_dsa_resource.py's)
 
 _KV, _PAGE, _D = "kv", 4, 16
 
@@ -243,53 +224,6 @@ def _kv_step(walk, pages, lengths, to_compute, lease=None, is_preplan=False) -> 
     return ctx
 
 
-@pytest.mark.parametrize("planes, head_dim, match", [
-    ({}, _D, "aux_planes"),
-    (None, _D + 1, "3 x index_head_dim"),
-    (None, None, "3 x index_head_dim"),
-])
-def test_a_kpool_dsa_over_planes_it_cannot_hold_is_refused_at_build(planes, head_dim, match):
-    """A missing or mis-sized INDEX_PLANES booted, then failed on the first prefill."""
-    with pytest.raises(ValueError, match=match):
-        _resource(planes, head_dim)
-
-
-@pytest.mark.parametrize("page_size, match", [
-    (18, "multiple of index_kpool"),  # kpool is 4: pools would straddle pages
-    (12, "power of two"),  # 3 pools a page, which flashinfer's page-table transform cannot take
-])
-def test_a_page_size_the_pools_cannot_take_is_refused_at_build(page_size, match):
-    with pytest.raises(ValueError, match=match):
-        _resource(page_size=page_size)
-
-
-def test_a_non_bf16_cache_on_cuda_is_refused_at_build():
-    """The DSA kernels take a bf16 cache; on another the torch paths sync with the host and
-    nothing captures, so the resource refuses it at load rather than serving slow."""
-    with pytest.raises(ValueError, match="bf16"):
-        _resource(device="cuda", kv_dtype=torch.float16)
-    _resource(kv_dtype=torch.float16)  # CPU runs the torch paths on any dtype
-
-
-@pytest.mark.parametrize("version, refused", [("0.6.17", True), ("0.6.18", False)])
-def test_a_flashinfer_without_page_size_is_refused_at_build_on_cuda(monkeypatch, version, refused):
-    """FlashInfer's top-k transform takes ``page_size`` from 0.6.18. Only the CUDA paths call
-    it, so a CPU build never asks."""
-    from mstar.engine.resources.attn import flashinfer_mla
-
-    monkeypatch.setitem(sys.modules, "flashinfer", types.SimpleNamespace(__version__=version))
-    flashinfer_mla._flashinfer_at_least.cache_clear()  # it remembers the installed version
-    try:
-        _resource()
-        if refused:
-            with pytest.raises(ValueError, match="FlashInfer >= 0.6.18"):
-                _resource(device="cuda")
-        else:
-            _resource(device="cuda")
-    finally:
-        flashinfer_mla._flashinfer_at_least.cache_clear()
-
-
 def test_shard_prefill_splits_the_selection_over_the_node_s_tp_group():
     """The model's switch sets the resource's group, which a prefill's selection all-gathers over; off, or with no
     group, every rank selects every row."""
@@ -312,9 +246,9 @@ def test_the_resource_shards_the_pool_s_heads_as_the_kv_resource_does():
     info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16, joint_comm_group=groups,
                               dependencies={_KV: kv})
     kv.config.shard(info.head_shards)  # the KV resource's build, first
-    dsa = build_resource(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
+    dsa_resource = build_resource(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
         kv_cache=_KV, topk=8, kpool=4, sm_scale=0.1, index_head_dim=_D)), info)
-    assert dsa.num_heads == 16 // 2
+    assert dsa_resource.num_heads == 16 // 2
 
 
 def test_a_key_width_the_kernels_cannot_lay_out_is_refused_at_build_on_cuda():
@@ -322,57 +256,6 @@ def test_a_key_width_the_kernels_cannot_lay_out_is_refused_at_build_on_cuda():
     with pytest.raises(ValueError, match="power of two, not 24"):
         _resource(planes={dsa.INDEX_PLANES: AuxPlanes(num_layers=2, width=3 * 24)}, index_head_dim=24, device="cuda")
     _resource(planes={dsa.INDEX_PLANES: AuxPlanes(num_layers=2, width=3 * 24)}, index_head_dim=24)
-
-
-def test_a_declared_step_plans_its_rows_from_the_kv_plan():
-    """``plan`` takes each request's rows off the KV plan; the layers read them from the
-    resource, with nothing from preprocess."""
-    from mstar.engine.resources.dsa.config import DSAStep
-
-    res = _resource()
-    out = res.plan(DSAStep(), _kv_step("prefill", [[0], [5, 6, 7]], [3, 9], [3, 4]))
-    ctx = res.current()
-    assert out == {"main": ctx}
-    assert ctx.pos.tolist() == ctx.host_pos == [0, 1, 2, 5, 6, 7, 8]
-    assert ctx.row_req.tolist() == [0, 0, 0, 1, 1, 1, 1]
-    assert ctx.pages.tolist() == [0, 5, 6, 7] and ctx.page_start.tolist() == [0, 1]
-    assert ctx.spans == [(0, 3, 0), (3, 4, 1)] and ctx.max_pools == 2
-
-
-def test_a_pre_plan_is_promoted_not_redone():
-    from mstar.engine.resources.dsa.config import DSAStep
-
-    res = _resource()
-    assert res.supports_preplan
-    res.plan(DSAStep(), _kv_step("decode", [[1, 2]], [7], [1]))
-    ahead = res.plan(DSAStep(), _kv_step("decode", [[1, 2]], [8], [1], is_preplan=True))
-    assert res.current().host_pos == [6]  # the live plan stays until the step runs
-    promoted = res.plan(DSAStep(), _kv_step("decode", [[3]], [2], [1]))
-    assert promoted is ahead and res.current().host_pos == [7]
-
-
-def test_plans_under_one_capture_lease_fill_the_same_buffers():
-    """A captured graph reads a slot's rows where the capture saw them: every later plan under
-    that lease refills them, padding included, and a bucket past one sparse plan is refused
-    when the buffers are sized."""
-    from mstar.engine.resources.base import CGSlotSpec
-    from mstar.engine.resources.dsa.config import DSAStep
-    from mstar.engine.resources.step import BucketKey, SlotLease
-
-    res = _resource()
-    bucket = BucketKey("decode", bs=2, num_tokens=2)
-    res.build_accelerator_graph_buffers([CGSlotSpec(bucket=bucket, slot=1, config=None)], 2, 2)
-    lease = SlotLease(slot=1, bucket=bucket)
-    first = res.plan(DSAStep(), _kv_step("decode", [[1, 2], [4]], [7, 3], [1, 1], lease))["main"]
-    second = res.plan(DSAStep(), _kv_step("decode", [[3, 5], [6]], [8, 2], [1, 1], lease))["main"]
-    assert second.pos.data_ptr() == first.pos.data_ptr()
-    assert second.pages.data_ptr() == first.pages.data_ptr()
-    assert second.pos.tolist() == [7, 1] and second.pages[:3].tolist() == [3, 5, 6]
-    assert second.host_pos is None and second.max_pools == 64 // 4  # the serving window's
-    with pytest.raises(ValueError, match="sparse plan"):
-        res.build_accelerator_graph_buffers(
-            [CGSlotSpec(bucket=BucketKey("prefill", 1, 2 * sparse_mla.MAX_ROWS), slot=0,
-                        config=None)], 1, 2 * sparse_mla.MAX_ROWS)
 
 
 def test_a_captured_prefill_refuses_rows_past_its_bucket():

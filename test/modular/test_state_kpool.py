@@ -21,7 +21,7 @@ import torch
 from test_state_declaration_checks import _StubModel
 
 from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSAStep
-from mstar.engine.resources.dsa.manager import KPoolDSA
+from mstar.engine.resources.dsa.manager import DSAManager
 from mstar.engine.resources.kv.config import AuxPlanes
 from mstar.engine.resources.kv.plan import PagedIndptrs, SequenceView
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
@@ -123,16 +123,16 @@ class _StubMLA:
         raise AssertionError("a KPoolTopK step attends its picks, never the dense plan")
 
 
-def _dsa(pages: _Pages, scale: float = SCALE) -> KPoolDSA:
+def _dsa(pages: _Pages, scale: float = SCALE) -> DSAManager:
     kv = SimpleNamespace(tokens_per_page=PAGE, max_seq_len=SLOTS, num_qo_heads=HEADS, kv_lora_rank=RANK,
                          qk_rope_head_dim=0)
-    dsa = KPoolDSA(DSAConfig(kv_cache="kv", topk=COUNT, kpool=KPOOL, sm_scale=scale, index_head_dim=DIM), kv,
+    dsa = DSAManager(DSAConfig(kv_cache="kv", topk=COUNT, kpool=KPOOL, sm_scale=scale, index_head_dim=DIM), kv,
                    torch.device("cpu"))
     dsa.bind_dependencies({"kv": pages})
     return dsa
 
 
-def _plan(dsa: KPoolDSA, pages: _Pages, table: list[int], start: int, end: int) -> None:
+def _plan(dsa: DSAManager, pages: _Pages, table: list[int], start: int, end: int) -> None:
     """Plan one request's prefill of positions ``[start, end)`` over ``table``, and point the pages' writes there."""
     views = [SequenceView("r0", "main", table, length=end, to_compute=end - start)]
     plan = SimpleNamespace(views=views, cpu_indptrs=PagedIndptrs(
@@ -144,7 +144,7 @@ def _plan(dsa: KPoolDSA, pages: _Pages, table: list[int], start: int, end: int) 
                    torch.tensor([p % PAGE for p in range(start, end)]))
 
 
-def _handles(dsa: KPoolDSA, pages: _Pages, rows: int, arrays=None):
+def _handles(dsa: DSAManager, pages: _Pages, rows: int, arrays=None):
     arrays = arrays or [_latent(), _keys()]
     resources = {"kv": pages, "attn": _StubMLA(), "keys": dsa}
     resolved = _resolve(arrays, StateSetup())
@@ -206,7 +206,7 @@ def test_a_key_array_gives_its_latent_pool_aux_planes_and_builds_the_paged_dsa_r
     assert specs["keys"].config == DSAConfig(
         kv_cache="kv", topk=COUNT, kpool=KPOOL, sm_scale=SCALE, index_head_dim=DIM,
     ), "the DSA resource would plan another pool's rows or attend at another scale"
-    assert specs["keys"].resource_class is KPoolDSA
+    assert specs["keys"].resource_class is DSAManager
 
 
 def test_the_aux_planes_follow_the_key_array_s_layers():

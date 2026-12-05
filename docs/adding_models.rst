@@ -1193,30 +1193,24 @@ The spec types are:
        (replicas included) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
-     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step declares
-       ``DSAStep()``, and the resource takes each request's rows from the KV plan. The
-       model's indexer layers store their index keys (``store_keys``) and pick each query's
-       top ``topk`` positions by the indexer's score (``select``); a layer that reuses an
-       earlier layer's pick takes the last full pick, which the model carries. ``attend``
-       runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
-       outside the paged pool and the selection runs per request on the host, so the resource
-       can't capture: the runner drops each graph config whose step reaches it and logs the
-       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
-       row per step. Once one row of a batch passes ``topk``, every row of it attends its
-       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
-       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
-       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
-       table, so the allocator, eviction and prefix caching cover them, and selection gets
-       fixed-shape buffers so decode captures. ``kpool`` above 1 scores one pooled key per
-       ``kpool`` tokens (GLM-5.3), on the paged resource: its index rows sit on the aux
-       planes ``INDEX_PLANES`` of the cache (``3 * index_head_dim`` wide, checked at build),
-       and it scores, picks and attends on device, under CUDA graphs. Its ``plan`` builds the
-       step's rows from the KV plan, into buffers of the capture slot under a lease, and the
-       key array's handle calls ``write_index`` and ``select`` and the latent read ``attend``,
-       which read it. ``sm_scale`` is the absorbed MLA's softmax scale for its sparse-attention
-       plans, and ``shard_prefill`` splits a prefill's selection across the node's TP ranks.
-       On the state contract the engine builds it for a key ``Array`` with a ``KPoolTopK``
-       read.
+     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache: past ``topk``
+       keys, each query row attends only the ``topk`` tokens its indexer scores highest. The
+       index keys sit on the cache's pages, in the aux planes ``INDEX_PLANES`` the cache
+       declares on its ``PagedKVConfig``, so they share its page table; a row is
+       ``index_head_dim`` wide, three times that with ``kpool`` above 1 (the key, its gate and
+       the key of the pool ending there). A step declares ``DSAStep()``: ``plan`` builds its
+       rows from the KV plan, into buffers of the capture slot under a lease (the graph reads
+       them, every plan refills them), and the key array's handle writes the keys and picks
+       through the resource (``write_index``, ``select``) and the latent read attends the
+       picks (``attend``), on device and under CUDA graphs. ``kpool`` above 1 scores one
+       pooled key per ``kpool`` tokens (GLM-5.3); ``dense_below_topk`` attends densely while no
+       row sees more than ``topk`` keys (GLM-5.2); ``sm_scale`` is the absorbed MLA's softmax
+       scale, which every sparse attention runs at, and ``shard_prefill`` splits a prefill's
+       selection across the node's TP ranks. The build refuses a cache it cannot use: a page
+       size that is not a power-of-two multiple of ``kpool``, and on CUDA a cache that is not
+       bf16, an ``index_head_dim`` that is not a power of two or a FlashInfer before 0.6.18.
+       On the state contract the engine builds it for a key ``Array`` with a ``TopK`` or
+       ``KPoolTopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for

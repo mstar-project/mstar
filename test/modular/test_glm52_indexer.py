@@ -30,7 +30,6 @@ def _force_cpu_flashinfer(monkeypatch):
 
 from test_glm52_moe import BLOCK, _fabricate_checkpoint  # noqa: E402
 
-from mstar.engine.resources.dsa.manager import index_topk, select_topk_causal  # noqa: E402
 from mstar.model.glm52.components.attention import (  # noqa: E402
     Glm52MLAAttention,
     masked_reference_attention,
@@ -44,7 +43,12 @@ from mstar.model.glm52.config import (  # noqa: E402
     KV,
     Glm52ModelConfig,
 )
-from mstar.model.glm52.tests.testing import cpu_positions, install_cpu_rope  # noqa: E402
+from mstar.model.glm52.tests.testing import (  # noqa: E402
+    cpu_positions,
+    index_topk,
+    install_cpu_rope,
+    select_topk_causal,
+)
 from mstar.model.glm52.weight_loader import load_glm52_hf_weights  # noqa: E402
 
 # Observed in the GLM-5.2 checkpoint: 21 FULL main layers (indexer_types),
