@@ -71,10 +71,11 @@ class Glm52Indexer(nn.Module):
         hidden_states: torch.Tensor,
         positions: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Each row's index query ``(T, H, D)`` and head weights ``(T, H)``, fp32: what the DSA
-        resource scores the stored keys with."""
+        """Each row's index query ``(T, H, D)``, in the keys' dtype (the activations', which the
+        KV pages hold), and fp32 head weights ``(T, H)``: what the DSA resource scores the stored
+        keys with. The resource refuses a query of another dtype rather than round it."""
         num_tokens = q_c.shape[0]
         q = self.wq_b(q_c).view(num_tokens, self.n_heads, self.head_dim)
-        q = self._rope_first_dims(q, positions).float()
+        q = self._rope_first_dims(q, positions).to(q_c.dtype)
         w = self.weights_proj(hidden_states).float() * self.weight_scale  # (T, H)
         return q, w

@@ -217,15 +217,19 @@ def _slots(scores: torch.Tensor, ctx: DSAContext, rows=slice(None)) -> torch.Ten
 
 
 def _kernel_fits(q, view) -> bool:
-    # tl.dot takes 16+ rows and columns: a reduced config's 4 index heads take the torch math
-    return q.is_cuda and view.dtype == torch.bfloat16 and q.shape[1] >= 16 and q.shape[2] >= 16
+    """Whether the score kernels take ``q`` over ``view``: bf16 both (the torch math scores any other query as it is),
+    16+ heads and channels, which tl.dot takes (a reduced config's 4 index heads take the torch math), and a
+    power-of-two head count, which tl.arange spans."""
+    nh = q.shape[1]
+    return (q.is_cuda and q.dtype == view.dtype == torch.bfloat16 and nh >= 16 and not nh & (nh - 1)
+            and q.shape[2] >= 16)
 
 
 def _decode_scores(q, w, view, ctx, pos, row_req, pools):
     if _kernel_fits(q, view):
         from mstar.engine.resources.dsa.kernels import decode_scores
 
-        return decode_scores(q.to(torch.bfloat16).contiguous(), w.float().contiguous(), view,
+        return decode_scores(q.contiguous(), w.float().contiguous(), view,
                              ctx.pages, ctx.page_start, row_req, pos, pools, ctx.kpool)
     return _scores_torch(q, w, view, ctx, row_req.long(), pos, pools)
 
@@ -234,7 +238,7 @@ def _prefill_scores(q, w, view, ctx, req, c0, c1, pools):
     if _kernel_fits(q, view):
         from mstar.engine.resources.dsa.kernels import prefill_scores
 
-        return prefill_scores(q.to(torch.bfloat16).contiguous(), w.float().contiguous(), view,
+        return prefill_scores(q.contiguous(), w.float().contiguous(), view,
                               ctx.pages, ctx.host_page_start[req], ctx.pos[c0:c1], pools,
                               ctx.kpool)
     return _scores_torch(q, w, view, ctx, ctx.row_req[c0:c1].long(), ctx.pos[c0:c1], pools)
