@@ -125,6 +125,18 @@ GLM_CASES = {
     "arguments-a-list": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "[1]"}}]}]},
+    "arguments-nan": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"x": NaN}'}}]}]},
+    "arguments-past-64-bits": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
+    "arguments-u64-max": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]},
+        {"role": "tool", "content": "ok"}]},
+    "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
     "call-without-name": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}]},
     "call-without-function": {"model": "glm52", "messages": [

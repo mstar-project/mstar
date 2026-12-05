@@ -102,8 +102,11 @@ impl OpenAIAdapter for GlmChat {
                 "this model always reasons; enable_thinking cannot turn it off".to_string(),
             );
         }
-        mk.insert("messages".to_string(), template_messages(&req.messages)?);
+        let messages = template_messages(&req.messages)?;
+        check_numbers(&messages)?;
+        mk.insert("messages".to_string(), messages);
         if let Some(tools) = tools {
+            check_numbers(&tools)?;
             mk.insert("tools".to_string(), tools);
         }
         if let Some(name) = forced {
@@ -395,6 +398,29 @@ pub fn template_messages(messages: &[crate::protocol::ChatMessage]) -> Result<Va
         out.push(Value::Object(msg));
     }
     Ok(Value::Array(out))
+}
+
+/// `glm_chat.check_numbers`: refuses a number past 64-bit integers in what the
+/// template reads, which serde reads as a float and Python as the integer, so
+/// the two frontends would render it differently.
+fn check_numbers(value: &Value) -> Result<(), String> {
+    let mut stack = vec![value];
+    while let Some(v) = stack.pop() {
+        match v {
+            Value::Object(m) => stack.extend(m.values()),
+            Value::Array(items) => stack.extend(items),
+            Value::Number(n) if n.as_i64().is_none() && n.as_u64().is_none() => {
+                let f = n.as_f64().unwrap_or(f64::NAN);
+                if !(-9_223_372_036_854_775_808.0..18_446_744_073_709_551_616.0).contains(&f) {
+                    return Err(
+                        "numbers in messages and tools must be within 64-bit integers".to_string(),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 fn call_for_template(call: &Value) -> Result<Value, String> {

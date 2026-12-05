@@ -42,6 +42,21 @@ def template_messages(messages) -> list[dict]:
     return out
 
 
+def check_numbers(value) -> None:
+    """Refuses a number past 64-bit integers in what the template reads (the
+    messages, the tools): mstar-server reads one as a float, so the two
+    frontends would render it differently."""
+    stack = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, dict):
+            stack.extend(v.values())
+        elif isinstance(v, list):
+            stack.extend(v)
+        elif isinstance(v, int | float) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
+            raise ValueError("numbers in messages and tools must be within 64-bit integers")
+
+
 def _call_for_template(call) -> dict:
     if not isinstance(call, dict) or not isinstance(call.get("function"), dict):
         raise ValueError(f"tool_calls entries need a function object, got {call!r}")
@@ -50,10 +65,14 @@ def _call_for_template(call) -> dict:
         raise ValueError(f"tool_calls entries need a function name, got {call!r}")
     args = fn.get("arguments")
     if isinstance(args, str):
+        raw = args
         try:
-            args = json.loads(args) if args.strip() else {}
-        except json.JSONDecodeError:
-            raise ValueError(f"tool call arguments are not JSON: {args!r}") from None
+            # NaN, Infinity and 1e400 are not JSON, as mstar-server reads it
+            args = json.loads(raw, parse_constant=_no_constant) if raw.strip() else {}
+            if not _finite(args):
+                raise ValueError(raw)
+        except ValueError:
+            raise ValueError(f"tool call arguments are not JSON: {raw!r}") from None
     if not isinstance(args, dict):
         raise ValueError(f"tool call arguments must be a JSON object, got {args!r}")
     fn["arguments"] = args
@@ -108,24 +127,32 @@ def _finite(value) -> bool:
     return True
 
 
-def _arg_value(raw: str, schema):
-    """A string value arrives bare and any other as JSON; a value the schema
-    allows only as a string stays one ("94110" for a zip code)."""
+def _arg_json(raw: str, schema) -> str:
+    """A value's JSON in the arguments. A string value arrives bare and any other
+    as JSON, which goes in as the model wrote it, so a number keeps its digits;
+    a value the schema allows only as a string stays one ("94110" for a zip
+    code), and one that is not JSON or is off its schema goes in as a string."""
     types = _json_types(schema)
+    as_string = json.dumps(raw, ensure_ascii=False)
     if types and types <= {"string", "null"}:
-        return raw
+        return as_string
     try:
         # NaN and Infinity are not JSON: the arguments string must stay parseable
         value = json.loads(raw, parse_constant=_no_constant)
     except ValueError:
-        return raw
+        return as_string
     if not _finite(value):
-        return raw
-    if "integer" in types and isinstance(value, float) and value.is_integer():
-        value = int(value)  # an integer the model wrote as 3.0 is still one
-    if types and _json_type(value) not in types and not (_json_type(value) == "integer" and "number" in types):
-        return raw
-    return value
+        return as_string
+    kind = _json_type(value)
+    if "integer" in types and kind == "number" and value.is_integer():
+        return str(int(value))  # an integer the model wrote as 3.0 is still one
+    if types and kind not in types and not (kind == "integer" and "number" in types):
+        return as_string
+    return raw.strip(_JSON_SPACE)
+
+
+# the space json.loads takes around a value
+_JSON_SPACE = " \t\n\r"
 
 
 def _json_type(value) -> str:
@@ -160,9 +187,9 @@ class GlmReplyParser:
     turns true, and what follows drops.
 
     A call streams as it is written: its id and name once the name ends, then
-    its ``arguments`` in pieces that add up to their ``json.dumps`` in any
-    chunking. A value the schema allows only as a string streams as it comes;
-    any other goes whole at ``</arg_value>``. A key given twice is in the JSON
+    its ``arguments`` in pieces that add up to the same JSON in any chunking.
+    A value the schema allows only as a string streams as it comes; any other
+    goes whole at ``</arg_value>``, as the model wrote it. A key given twice is in the JSON
     twice. A reply cut off inside a call keeps the call as far as it got, with
     no ``tool_calls`` finish; cut off before the name ends, the call is text.
 
@@ -350,7 +377,7 @@ class GlmReplyParser:
             self._args(out, '"')
             return
         key = "".join(self._key).strip()
-        self._args(out, json.dumps(_arg_value("".join(self._value), self._props.get(key)), ensure_ascii=False))
+        self._args(out, _arg_json("".join(self._value), self._props.get(key)))
 
     def _args(self, out: list[dict], text: str) -> None:
         if text:
