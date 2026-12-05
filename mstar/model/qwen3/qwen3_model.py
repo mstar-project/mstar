@@ -1,11 +1,19 @@
 """Dense Qwen3 (Qwen3-8B and its siblings): text in, text out on one ``LLM``
 node of the shared decoder scaffold, on the shared Qwen3 decoder, its state
-declared on the state contract."""
+declared on the state contract.
+
+``model_kwargs.draft`` turns on speculative decoding with a DSpark drafter
+(`mstar.model.components.dspark`): the drafter's layers follow the target's in
+its KV array, and every decode step drafts ``num_draft_tokens`` tokens and
+verifies them in the same step (`DeclaredTokenDecoder`). Without the block the
+model is plain Qwen3.
+"""
 from __future__ import annotations
 
 import functools
 import json
 import logging
+from collections.abc import Mapping
 from pathlib import Path
 from typing import Any
 
@@ -13,15 +21,23 @@ import torch
 from jinja2 import TemplateError
 
 from mstar.engine.precision import NodePrecision, materialize
-from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler
-from mstar.model.keys import KV_CACHE, SAMPLER
-from mstar.model.multimodal import TEXT, PromptPart, chat_turns
+from mstar.engine.state import Array, Attend, Causal, DraftBlock, KVEntry, Positions, Read, Rope, Sampler
+from mstar.graph.base import GraphSection
+from mstar.model.base import KVLabel, PrefixKeys
+from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
+from mstar.model.multimodal import TEXT, PromptPart, chat_turns, media_walks
 from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
-from mstar.model.qwen3.config import ATTN, LLM_NODE, qwen3_lm_config
+from mstar.model.qwen3.config import ATTN, DRAFT, LLM_NODE, qwen3_lm_config
+from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
+from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
+
+# the draft block's keys, and its one method
+DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens"})
+DSPARK = "dspark"
 
 
 class Qwen3Model(DeclaredDecoderModel):
@@ -32,11 +48,65 @@ class Qwen3Model(DeclaredDecoderModel):
         "config.json", "tokenizer.json", "tokenizer_config.json", "vocab.json", "merges.txt", "chat_template.jinja",
     )
 
-    def __init__(self, model_path_hf: str, cache_dir: str | None = None):
+    def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
+        """``draft``: the deployment's ``model_kwargs.draft`` block, ``method: dspark``, the drafter checkpoint as
+        ``model`` (a hub id or a directory) and ``num_draft_tokens``; None decodes plainly."""
         super().__init__(model_path_hf, cache_dir)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
+        self.dspark = None if draft is None else self._dspark(draft)
+
+    def _dspark(self, draft: Mapping[str, Any]):
+        """The DSpark drafter the draft block names, from its checkpoint's config alone, refused where its layers
+        can't join the target's array or its taps aren't what it was trained on."""
+        from mstar.model.components.dspark import DSpark, DSparkConfig
+
+        if not isinstance(draft, Mapping) or set(draft) - DRAFT_KEYS:
+            raise ValueError(f"draft: a block of {sorted(DRAFT_KEYS)}, got {draft!r}")
+        if draft.get("method") != DSPARK:
+            raise ValueError(f"draft.method: Qwen3 drafts with {DSPARK!r}, not {draft.get('method')!r}")
+        k = draft.get("num_draft_tokens")
+        if type(k) is not int or k < 1:
+            raise ValueError(f"draft.num_draft_tokens must be an int >= 1, got {k!r}")
+        if not draft.get("model"):
+            raise ValueError("draft.model: name the drafter checkpoint, a hub id or a directory")
+        penalty = self.sampling_defaults.get("repetition_penalty", 1)
+        if penalty not in (None, 1, 1.0):
+            # every request's default, and a verify step draws without one
+            raise ValueError(f"the checkpoint defaults repetition_penalty to {penalty}, which a drafting node can't "
+                             "apply")
+        directory = resolve_snapshot_dir(draft["model"], cache_dir=self.cache_dir, allow_patterns=["*.json"])
+        dspark = DSparkConfig.from_hf(json.loads((directory / "config.json").read_text()))
+        cfg = self.config
+        if max(dspark.taps) >= cfg.num_hidden_layers:
+            # its checkpoint names the last layer's output, HF's hidden_states[L], which is after the final norm;
+            # a tap is the stream entering a layer, before it
+            raise ValueError(f"the DSpark drafter reads target layer {max(dspark.taps) - 1}'s output, the last "
+                             "layer's, which it was trained on after the final norm; taps read the stream before it")
+        # its layers join the target's array, which has one entry shape, one query width and one RoPE, and it drafts
+        # in the target's vocabulary from the target's streams
+        mismatched = {
+            name: (theirs, ours) for name, theirs, ours in (
+                ("num_key_value_heads", dspark.num_key_value_heads, cfg.num_key_value_heads),
+                ("head_dim", dspark.head_dim, cfg.head_dim),
+                ("num_attention_heads", dspark.num_attention_heads, cfg.num_attention_heads),
+                ("rope_theta", dspark.rope_theta, cfg.rope_theta),
+                ("vocab_size", dspark.vocab_size, cfg.vocab_size),
+                ("target_hidden_size", dspark.target_hidden_size, cfg.hidden_size),
+            ) if theirs != ours
+        }
+        if mismatched:
+            raise ValueError(f"the DSpark drafter's layers can't join the target's array: (drafter, target) "
+                             f"{mismatched}")
+        # `checkpoint_dir`, where the block's `model` resolved, is what the weights load from and what the prefix
+        # root names (`extra_checkpoints`)
+        return DSpark(dspark, k, checkpoint=draft["model"], checkpoint_dir=str(directory), cache_dir=self.cache_dir)
+
+    @property
+    def _k(self) -> int:
+        """The drafts a verify step checks; 0 without a drafter."""
+        return 0 if self.dspark is None else self.dspark.k
 
     @functools.cached_property
     def tokenizer(self):
@@ -65,22 +135,73 @@ class Qwen3Model(DeclaredDecoderModel):
         return super().request_kwargs() | {"chat_template_kwargs"}
 
     def declare_state(self) -> list[Array | Sampler]:
-        cfg, nodes = self.config, {LLM_NODE}
+        cfg, nodes, k = self.config, {LLM_NODE}, self._k
+        target = frozenset(range(cfg.num_hidden_layers))
+        attend = Attend(q_heads=cfg.num_attention_heads)
+        reads = {ATTN: Read(mask=Causal(), op=attend, layers=target)}
+        layers = target
+        if k:
+            # the drafter's layers follow the target's. Its propose pass reads its block of scratch entries both
+            # ways, but the last; the entries it keeps are the context, which depends on its position alone
+            drafter = frozenset(range(cfg.num_hidden_layers, cfg.num_hidden_layers + self.dspark.config.num_layers))
+            layers = target | drafter
+            reads[DRAFT] = Read(
+                mask=DraftBlock(hide_last=1), op=attend, layers=drafter, walks=frozenset({"decode"}),
+                scratch_only=True,
+            )
         return [
             Array(
-                KV_CACHE, nodes=nodes, layers=frozenset(range(cfg.num_hidden_layers)),
+                KV_CACHE, nodes=nodes, layers=layers,
                 entry=KVEntry(heads=cfg.num_key_value_heads, head_dim=cfg.head_dim),
                 max_len=cfg.max_position_embeddings, positions=Positions(rope=Rope(theta=cfg.rope_theta)),
-                reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=cfg.num_attention_heads))},
+                reads=reads, verify_span=k + 1,
             ),
+            # a verify step draws once per row and can't penalize each draft by the ones before it
             Sampler(
-                SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=True,
+                SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=not k, verify=k,
                 min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
             ),
         ]
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        return {ATTN: {"splits": (MIXED_SPLIT,)}}
+        # a drafting node runs no mixed step, whose decode rows would be verify rows
+        return {ATTN: {"splits": () if self._k else (MIXED_SPLIT,)}}
+
+    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
+        return {} if self._k else super().get_combined_graph_walks()
+
+    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
+        if not self._k:
+            return super().get_graph_walk_graphs()
+        # verifying synchronously: each step is planned once the last one's runs are cut and routed
+        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
+                           async_scheduling=False)
+
+    def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
+        if not self._k:
+            return super().kv_labels()
+        # a verify step's entries past what it keeps are gone only at the next admit, so only the prompt is keyed
+        return {KV_CACHE: {"main": KVLabel(
+            growth=(("decode", "decode_loop"),), keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=False),
+        )}}
+
+    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting node
+        # never drops a request, and moves it to the host or asks again instead
+        return {} if self._k else super().rebuild_policies()
+
+    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
+        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so the loop's room leaves
+        ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it. A
+        one-token reply ends at its prompt step and runs no verify step."""
+        caps = super().get_loop_caps(**model_kwargs)
+        if not self._k or self.get_max_output_tokens(**model_kwargs) <= 1:
+            return caps
+        return {loop: cap + self._k for loop, cap in caps.items()}
+
+    def extra_checkpoints(self) -> tuple[str, ...]:
+        # a cached prompt page holds the drafter's context too
+        return () if self.dspark is None else (self.dspark.checkpoint_dir,)
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
@@ -127,7 +248,6 @@ class Qwen3Model(DeclaredDecoderModel):
             logger.info("Qwen3: no weights in %s, dummy mode", weights)
             return None
         from mstar.model.loader.iterators import iter_safetensors_shards
-        from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 
         lm = self.build_lm(device, tp_group, precision)
         lm.load_weights(
@@ -135,7 +255,7 @@ class Qwen3Model(DeclaredDecoderModel):
             if key.startswith(("model.", "lm_head."))
         )
         lm.requires_grad_(False).eval()
-        return Qwen3LMSubmodule(lm, self.config)
+        return self.make_submodule(lm, device, tp_group, precision)
 
     def build_lm(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
         """The decoder on ``device`` in ``precision``'s dtypes, weights unset."""
@@ -145,3 +265,16 @@ class Qwen3Model(DeclaredDecoderModel):
             lm = Qwen3DenseLM(self.config, array=KV_CACHE, comm_group=tp_group)
         # the node holds it as `model`, the path the policy's globs name
         return materialize(lm, precision, device, at="model")
+
+    def make_submodule(
+        self, lm, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16),
+    ) -> NodeSubmodule:
+        """The node around a loaded target, with the drafter the draft block names, built in the node's precision,
+        its layers after the target's in the array."""
+        from mstar.model.qwen3.submodules import Qwen3LMSubmodule
+
+        drafter = None if self.dspark is None else self.dspark.build(
+            array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
+            precision=precision, comm_group=tp_group, target=lm,
+        )
+        return Qwen3LMSubmodule(lm, self.config, drafter=drafter)

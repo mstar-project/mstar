@@ -2726,6 +2726,28 @@ and interleaves, and the reference runs otherwise. GLM-5.2's ``mla_prep_attend``
 (``mstar/model/components/mla.py``) normalizes, rotates and writes its latents in one launch this
 way.
 
+A block drafter that runs inside the node it drafts for is model code on the same calls, as
+Qwen3's DSpark drafter is (``mstar/model/components/dspark``, ``DeclaredTokenDecoder``). Its
+layers are layers of the target's array, after the target's, so they share its pages, settles,
+offload and prefix pages, and the model declares the array's ``verify_span`` as ``k + 1`` and
+``Sampler(verify=k)``. A second read over the drafter's layers, ``DraftBlock(hide_last=1)`` on
+decode alone with ``scratch_only=True``, is what its propose pass attends through. A verify step,
+declared ``ArrayStep(verify=True)``, runs in the forward:
+
+.. code-block:: python
+
+   drafts = drafter.propose(anchor)                           # scratch adds on its layers, read both ways
+   hidden, taps = model(embed(block), taps=drafter.taps)     # the target over [anchor, d1 .. dk]
+   tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+   settle(self.kv, accepted + 1)                              # every layer keeps the row's accepted + 1
+   drafter.observe(taps)                                      # kept adds: the drafter's context of the block
+
+The taps are the residual streams entering a few target layers (``run_layers(..., taps=)``), local
+to the forward. The settle comes before ``observe``, whose adds the array keeps over the same
+slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and
+observes them, so a cached prompt page holds the drafter's context, and ``extra_checkpoints``
+names the drafter's weights in the prefix root.
+
 Between steps, a model may keep a memo of a pure function of request inputs, whose loss costs time
 and changes no output, and scratch buffers that it makes at load and that no step reads before
 writing. Anything else it keeps between steps is declared state or an edge. This rests on the

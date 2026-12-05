@@ -106,7 +106,8 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        one entry; the server refuses to start otherwise.
    * - ``qwen3_8b``
      - ``Qwen/Qwen3-8B``
-     - Dense Qwen3 text chat; see the notes below.
+     - Dense Qwen3 text chat, optionally with a DSpark drafter for speculative decoding
+       (``configs/qwen3_8b_dspark.yaml``); see the notes below.
    * - ``qwen3_5_{0.8,2,4,9,27}b``
      - ``Qwen/Qwen3.5-4B``
      - Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear
@@ -652,6 +653,23 @@ Rope scaling, sliding windows and attention biases are refused at startup rather
 ignored.
 
 Install with ``pip install -e '.[qwen3]'`` and serve with ``mstar serve qwen3_8b --gpus 0``.
+
+**Speculative decoding.** ``configs/qwen3_8b_dspark.yaml`` (and ``_tp2``) adds DeepSeek's
+DSpark drafter (``deepseek-ai/dspark_qwen3_8b_block7``) under ``model_kwargs.draft``
+(``method: dspark``, ``model``, ``num_draft_tokens``): each decode step drafts
+``num_draft_tokens`` (``k``) tokens and verifies them in the same step, and the next step
+is planned once this one's tokens are out (synchronously). A sampled reply is distributed
+as the plain model's; a greedy reply is the plain model's up to near ties, which a verify
+step's other row counts can round the other way. The drafter's five layers are layers of
+the target's KV pool (36 + 5), so ``resources.kv_cache.max_num_pages`` sizes both and a
+cached prompt page holds the drafter's context too. A request gets ``k`` fewer tokens of
+room under the context, which a verify step's drafts use. While drafting, a request's
+``repetition_penalty`` other than 1 is refused with a 400 (and so is a checkpoint that
+defaults one, at startup), the sampler can't enable log-probs, and the node runs no mixed
+prefill/decode step and drops no request: with no ``cpu_offload_pages`` every request
+reserves its whole footprint at admission. Startup refuses a drafter whose KV heads, head
+size, query heads, RoPE theta, vocabulary or tapped width differ from the target's, or that
+reads the last layer's output.
 
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------
