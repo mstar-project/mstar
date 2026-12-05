@@ -131,13 +131,13 @@ def _dsa(pages: _Pages, scale: float = SCALE) -> DSAManager:
     return dsa
 
 
-def _plan(dsa: DSAManager, pages: _Pages, table: list[int], start: int, end: int) -> None:
+def _plan(dsa: DSAManager, pages: _Pages, table: list[int], start: int, end: int, rid: str = "r0") -> None:
     """Plan one request's prefill of positions ``[start, end)`` over ``table``, and point the pages' writes there."""
-    views = [SequenceView("r0", "main", table, length=end, to_compute=end - start)]
+    views = [SequenceView(rid, "main", table, length=end, to_compute=end - start)]
     plan = SimpleNamespace(views=views, cpu_indptrs=PagedIndptrs(
         qo_indptr=None, paged_kv_indptr=torch.tensor([0, len(table)]),
         paged_kv_indices=torch.tensor(table, dtype=torch.int32), paged_kv_last_page_len=None))
-    dsa.plan(DSAStep(), StepContext(request_ids=("r0",), graph_walk="prefill", slot=0, capture=False,
+    dsa.plan(DSAStep(), StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False,
                                     plan_results={"kv": {"main": plan}}))
     pages.slots = (torch.tensor([table[p // PAGE] for p in range(start, end)]),
                    torch.tensor([p % PAGE for p in range(start, end)]))
@@ -422,6 +422,35 @@ def test_the_handles_pick_as_the_reference_indexer_with_the_layer_s_prior(chunks
         start = end
     assert got == _ref_picks(q, w, k, gate, prior, list(range(seq)))
     assert not pages.aux[0].any(), "an add at one layer would write another layer's plane"
+
+
+def test_a_request_past_a_prefix_hit_picks_over_the_keys_another_request_left_on_the_pages():
+    """A prefix hit hands a request the pages another request wrote, its index keys and pooled keys with them, and the
+    request's plan starts at the hit, where its KV plan's rows do: the resource keeps nothing per request, so it is
+    safe past a hit (``prefix_skip_safe``), and the request picks as the reference indexer does over its whole
+    sequence."""
+    assert DSAManager.prefix_skip_safe
+    torch.manual_seed(11)
+    hit, seq, layer = 4 * PAGE, 6 * PAGE + 5, 1
+    k, gate, prior = torch.randn(seq, DIM), torch.randn(seq, DIM), torch.randn(KPOOL, DIM)
+    q, w = torch.randn(seq, HEADS, DIM), torch.randn(seq, HEADS)
+    pages = _Pages(3 * DIM)
+    dsa = _dsa(pages)
+    # the first request: the shared pages, then a tail of its own on another page
+    first = list(range(hit // PAGE + 1))
+    tail_k, tail_gate = torch.randn(7, DIM), torch.randn(7, DIM)
+    _plan(dsa, pages, first, 0, hit + 7, rid="first")
+    _, keys = _handles(dsa, pages, hit + 7)
+    keys.add(layer, k=torch.cat([k[:hit], tail_k]), gate=torch.cat([gate[:hit], tail_gate]), prior=prior)
+    # the second: the first's pages up to the hit, its own past it, and only its rows past the hit run
+    second = first[:hit // PAGE] + list(range(20, 20 + -(-(seq - hit) // PAGE)))
+    _plan(dsa, pages, second, hit, seq, rid="second")
+    _, keys = _handles(dsa, pages, seq - hit)
+    keys.add(layer, k=k[hit:], gate=gate[hit:], prior=prior)
+    picks = keys.read(layer, q[hit:], weights=w[hit:])
+    got = [_positions(row, second) for row in picks]
+    assert got == _ref_picks(q[hit:], w[hit:], k, gate, prior, list(range(hit, seq)))
+    assert any(p < hit for row in got for p in row), "no pick reached the pages the hit handed over"
 
 
 def test_a_selected_read_attends_the_picks_through_the_resource_at_its_scale():
