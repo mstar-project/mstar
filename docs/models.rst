@@ -2618,8 +2618,10 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    with a Triton kernel and runs cuBLASLt's block-scaled GEMM. Modulation, timestep, patch and
    caption embedders and the final projection stay bf16. A GPU below compute capability 10.0
    is refused at load, and so is a linear whose K isn't a whole number of scale tiles (MXFP8
-   128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (a
-   tensor-parallel linear). A model refuses a format it wasn't measured in.
+   128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (one
+   with a forward of its own). A tensor-parallel linear holds its rank's shard in the format,
+   with each merged or QKV part checked on its own. A model refuses a format it wasn't
+   measured in.
 
    NVFP4 quantizes an activation's 16-value blocks with e4m3 scales in units of a per-linear
    tensor scale ``s``, so a block clips above ``2688 * s``. Over the 100 protocol prompts,

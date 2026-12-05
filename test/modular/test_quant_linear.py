@@ -15,6 +15,7 @@ import torch
 from torch import nn
 
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.distributed.communication import CommGroup
 from mstar.engine.precision import NodePrecision, apply_loaded_precision
 from mstar.model.components import quant_linear
 from mstar.model.components.block_scaled import MXFP8, NVFP4, Mxfp8Format, Nvfp4Format
@@ -261,10 +262,8 @@ def test_linear_kinds_declare_whether_they_take_a_format():
     replaced = nn.Linear(8, 8)
     replaced.forward = lambda x: x
     assert "replaced on the instance" in quant_capability(replaced).reason
-    # a TP linear says why not; the declaration reads no state
-    for kind in (ColumnParallelLinear, RowParallelLinear):
-        capability = quant_capability(kind.__new__(kind))
-        assert capability.capable is False and "tensor-parallel" in capability.reason
+    for tp_linear in (ColumnParallelLinear(CommGroup.trivial(), 8, 8), RowParallelLinear(CommGroup.trivial(), 8, 8)):
+        assert quant_capability(tp_linear) == QuantCapability(True)
     assert quant_capability(QuantLinear(torch.zeros(16, 128, dtype=torch.bfloat16), None, MXFP8)).reason == (
         "already mxfp8"
     )

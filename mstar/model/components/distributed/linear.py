@@ -5,7 +5,7 @@ from mstar.distributed.communication import CommGroup
 from mstar.distributed.utils import divide, kv_head_replicas, split_tensor_along_last_dim
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraBound, LoraCapable, apply_lora
-from mstar.model.components.quant_linear import QuantCapability
+from mstar.model.components.quant_linear import QuantCapability, QuantWeight
 
 
 class _ColumnLora(LoraBound):
@@ -27,6 +27,36 @@ class _RowLora(LoraBound):
         return self._reduce(apply_lora(self.lora_delta, input_parallel, output_parallel))
 
 
+class _QuantColumn(QuantWeight):
+    """A column-parallel linear whose rank runs its GEMM in a format, on the format's buffers."""
+
+    def _local(self, input_) -> torch.Tensor:
+        out = self._format_linear(input_)
+        if self.bias is not None and not self.skip_bias_add:
+            out = out + self.bias
+        return out
+
+
+class _QuantRow(QuantWeight):
+    """A row-parallel linear whose rank runs its partial GEMM in a format, on the format's buffers."""
+
+    def _local(self, input_) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.input_is_parallel:
+            input_parallel = input_
+        else:
+            input_parallel = split_tensor_along_last_dim(input_, num_partitions=self.tp_size)[self.tp_rank].contiguous()
+        out = self._format_linear(input_parallel)
+        if self.bias is not None and self.tp_rank == 0 and not self.skip_bias_add:
+            out = out + self.bias
+        return input_parallel, out
+
+
+def _own_gemm(kind: type, family: type) -> str | None:
+    """The first of ``forward`` and ``_local`` that ``kind`` defines over ``family``'s: the twin replaces ``_local``
+    alone, so either one of the kind's own would run outside the format."""
+    return next((name for name in ("forward", "_local") if getattr(kind, name) is not getattr(family, name)), None)
+
+
 class ColumnParallelLinear(nn.Module, LoraCapable):
     """Linear layer with column parallelism.
 
@@ -40,6 +70,7 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
     """
 
     lora_twin = _ColumnLora
+    quant_twin = _QuantColumn
 
     def __init__(
         self,
@@ -59,6 +90,7 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
         self.input_size_per_partition = input_size
         self.output_size_per_partition = divide(output_size, self.tp_size)
         self.output_partition_sizes = [self.output_size_per_partition]
+        self.output_start = output_start
         # the first of this rank's rows inside the window
         self._local_output_start = min(
             max(output_start - self.tp_rank * self.output_size_per_partition, 0),
@@ -152,10 +184,12 @@ class ColumnParallelLinear(nn.Module, LoraCapable):
         return output_parallel
 
     def quant_capability(self) -> QuantCapability:
-        return QuantCapability(False, (
-            "a tensor-parallel linear gathers or splits around its own GEMM; a format would apply per shard "
-            "([N / tp, K] here) inside that forward, which takes no format yet"
-        ))
+        own = _own_gemm(type(self), ColumnParallelLinear)
+        if own is not None:
+            return QuantCapability(False, f"{type(self).__name__} has a {own} of its own")
+        if self.output_start:
+            return QuantCapability(False, "its output window computes some of its rows, and a format's weight is whole")
+        return QuantCapability(True)
 
     def lora_target(self) -> LoraTarget:
         return LoraTarget(
@@ -197,6 +231,7 @@ class MergedColumnParallelLinear(ColumnParallelLinear):
             skip_bias_add=skip_bias_add,
             dtype=dtype,
         )
+        self.output_partition_sizes = [size // self.tp_size for size in output_sizes]
 
     def weight_loader(
         self,
@@ -304,6 +339,7 @@ class QKVParallelLinear(ColumnParallelLinear):
             skip_bias_add=skip_bias_add,
             dtype=dtype,
         )
+        self.output_partition_sizes = [size // tp_size for size in self.output_sizes]
 
     def weight_loader(
         self,
@@ -398,6 +434,7 @@ class RowParallelLinear(nn.Module, LoraCapable):
     """
 
     lora_twin = _RowLora
+    quant_twin = _QuantRow
 
     def __init__(
         self,
@@ -520,10 +557,10 @@ class RowParallelLinear(nn.Module, LoraCapable):
         return output
 
     def quant_capability(self) -> QuantCapability:
-        return QuantCapability(False, (
-            "a tensor-parallel linear all-reduces its partial GEMM; a format would apply per shard ([N, K / tp] "
-            "here, K / tp meeting the format's K alignment) inside that forward, which takes no format yet"
-        ))
+        own = _own_gemm(type(self), RowParallelLinear)
+        if own is not None:
+            return QuantCapability(False, f"{type(self).__name__} has a {own} of its own")
+        return QuantCapability(True)
 
     def lora_target(self) -> LoraTarget:
         return LoraTarget(

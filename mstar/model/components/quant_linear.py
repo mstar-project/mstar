@@ -6,14 +6,14 @@ Three pieces, each declared once:
   ``mstar::<format>_linear`` op with a fake implementation, so a compiled forward sees one opaque node per linear;
   ``block_scaled.py`` declares ``mxfp8`` and ``nvfp4``, and ``fp8_formats.py`` ``fp8_block``;
 - a linear kind says whether it takes a format (``quant_capability``), as ``lora_capability`` does for LoRA:
-  ``nn.Linear`` and ``FusedColumnLinear`` do, and a kind that can't says why, so a declared linear is never skipped
-  silently;
+  ``nn.Linear``, ``FusedColumnLinear`` and the tensor-parallel column and row kinds do, and a kind that can't says
+  why, so a declared linear is never skipped silently;
 - a model declares which of its linears may go low precision and which stay bf16 (``QuantizableLinears``), and a
   deployment can keep more of them bf16 (``linear_keep_bf16``).
 
-``quantize_at_load`` swaps the selected linears for ``QuantLinear``s once, at load, after any LoRA merge and
-before compile. The output moves from the bf16 model's by the format's rounding, so it is a per-model quality call
-and off by default.
+``quantize_at_load`` swaps the selected linears for ``QuantLinear``s, or a tensor-parallel linear's class for its
+kind's ``quant_twin``, once, at load, after any LoRA merge and before compile. The output moves from the bf16
+model's by the format's rounding, so it is a per-model quality call and off by default.
 """
 
 from __future__ import annotations
@@ -31,7 +31,7 @@ import torch
 from torch import nn
 
 from mstar.engine.resources.lora.config import LoraTarget
-from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd
+from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd, twin_class
 
 logger = logging.getLogger(__name__)
 
@@ -153,7 +153,8 @@ def check_linear_dtype_steps(steps: int | Sequence[str] | None, linear_dtype: st
 
 class QuantWeight:
     """A linear whose weight a `LinearFormat` holds: the format's buffers in place of a ``weight`` parameter, for a
-    plain linear (`QuantLinear`) or a tensor-parallel one's rank (its kind's ``quant_twin``)."""
+    plain linear (`QuantLinear`) or a tensor-parallel one's rank (its kind's ``quant_twin``). Mixed into an
+    ``nn.Module``, whose buffers it registers."""
 
     fmt: LinearFormat
     # this rank's widths
@@ -236,6 +237,14 @@ class QuantCapability(NamedTuple):
 
     capable: bool
     reason: str | None = None
+
+
+def quant_twin_class(module: nn.Module) -> type | None:
+    """The class ``module`` swaps to when it holds a format: its family's ``quant_twin`` over its own kind. None for
+    a kind that names no twin, which a ``QuantLinear`` replaces instead."""
+    kind = type(module)
+    family = next((c for c in kind.__mro__ if "quant_twin" in c.__dict__), None)
+    return None if family is None else twin_class(kind, family.quant_twin, "Quant")
 
 
 def quant_capability(module: nn.Module) -> QuantCapability | None:
@@ -366,20 +375,32 @@ def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelecti
         if not capability.capable:
             raise ValueError(f"{what}: {name!r} can't run {linear_dtype}: {capability.reason}")
         out_features, in_features = linears[name].weight.shape
+        # A merged or QKV linear's parts on this rank. With each part whole blocks, a block never spans two of them,
+        # so a rank quantizes the same blocks TP 1 does.
+        parts = getattr(linears[name], "output_partition_sizes", (out_features,))
         try:
-            fmt.check(out_features, in_features, linears[name].weight.dtype)
+            for part in parts:
+                fmt.check(part, in_features, linears[name].weight.dtype)
         except ValueError as error:
             raise ValueError(f"{what}: {name!r}: {error}") from None
     return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names), device)
 
 
 def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]:
-    """Replace ``selection``'s linears with ``QuantLinear``s, one at a time, so the bf16 weight of each goes before
-    the next is quantized. Returns the names replaced."""
+    """Put ``selection``'s linears in its format, one at a time, so the bf16 weight of each goes before the next is
+    quantized: a ``QuantLinear`` replaces a plain linear, and a tensor-parallel linear swaps to its twin and
+    quantizes its own rank's weight. Returns the names replaced."""
     for name, amax in zip(selection.names, selection.input_amax, strict=True):
         parent_name, _, leaf = name.rpartition(".")
         parent = module.get_submodule(parent_name)
-        setattr(parent, leaf, QuantLinear.from_linear(getattr(parent, leaf), selection.fmt, amax))
+        linear = getattr(parent, leaf)
+        twin = quant_twin_class(linear)
+        if twin is None:
+            setattr(parent, leaf, QuantLinear.from_linear(linear, selection.fmt, amax))
+        else:
+            weight = linear.weight
+            linear.__class__ = twin
+            linear._hold(selection.fmt, weight, amax)
     if selection.names:
         logger.info("linear_dtype %s: %d linears", selection.fmt.name, len(selection.names))
     return list(selection.names)
