@@ -1,6 +1,7 @@
 """Check the published launcher and HTTP tables without importing the serving stack."""
 import argparse
 import ast
+import re
 import sys
 import unittest
 from contextlib import redirect_stderr
@@ -48,6 +49,20 @@ def default_text(action, value):
 def flag_defaults(parser, values):
     return {flag: default_text(action, values.get(action.dest))
             for action in parser._actions for flag in action.option_strings or [action.dest]}
+
+
+# Public methods of the submodule bases that a submodule calls rather than overrides.
+HOOK_HELPERS = {"loopback_inputs"}
+
+
+def class_methods(path, names):
+    """``{class: {public method: is abstract}}`` for the named classes, read from source."""
+    tree = ast.parse((ROOT / path).read_text())
+    return {
+        cls.name: {fn.name: any("abstractmethod" in ast.unparse(d) for d in fn.decorator_list)
+                   for fn in cls.body if isinstance(fn, ast.FunctionDef) and not fn.name.startswith("_")}
+        for cls in tree.body if isinstance(cls, ast.ClassDef) and cls.name in names
+    }
 
 
 def dynamo_flags():
@@ -110,6 +125,25 @@ class ReferenceTests(unittest.TestCase):
                          documented["--socket-path-prefix"].replace("<user>", "docuser").replace("<port>", "8123"))
         self.assertEqual({k: v for k, v in documented.items() if v != "—"}, flag_defaults(direct, defaults),
                          "mstar-serve")
+
+    def test_model_hooks(self):
+        # Both ways: every documented hook is a method of the base class, and every public method is documented.
+        page = (REFERENCE / "model-hooks.mdx").read_text()
+        model_part, node_part = page.split("{#node-hooks}")
+        model = class_methods("mstar/model/base.py", {"Model"})["Model"]
+        nodes = class_methods("mstar/model/submodule_base.py", {"NodeSubmodule", "ARNodeSubmodule"})
+        node, ar = nodes["NodeSubmodule"], nodes["ARNodeSubmodule"]
+        listed = re.compile(r"^- `(\w+)", re.M)
+        self.assertEqual(set(listed.findall(model_part)), set(model), "Model hooks")
+        self.assertEqual(set(listed.findall(node_part)), {*node, *ar} - HOOK_HELPERS, "NodeSubmodule hooks")
+        # The note names the hooks each base leaves abstract.
+        note = page.split("<Note>", 1)[1].split("</Note>", 1)[0]
+        must = {cls: set(re.findall(r"`(\w+)`", text)) for cls, text in
+                re.findall(r"\b[Aa]n? `(\w+)`(?: must implement| also) (.+?)(?:, and (?=an? )|\.)", note)}
+        self.assertEqual(must["Model"], {name for name, abstract in model.items() if abstract})
+        self.assertEqual(must["NodeSubmodule"], {name for name, abstract in node.items() if abstract})
+        self.assertEqual(must["ARNodeSubmodule"],
+                         {name for name, abstract in ar.items() if abstract} - must["NodeSubmodule"])
 
     def test_dynamo_flags(self):
         documented = {}
