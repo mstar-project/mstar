@@ -18,12 +18,14 @@ from mstar.engine.state import (
     Causal,
     Entry,
     KimiDelta,
+    KPoolTopK,
     LatentAttend,
     LatentEntry,
     Layout,
     Read,
     Sampler,
     SampleSettings,
+    Selected,
     Span,
     TensorType,
     Value,
@@ -39,16 +41,18 @@ from mstar.model.components.request_kwargs import (
 from mstar.model.glm5_next.config import (
     ATTN,
     COUNT,
+    INDEX_KEYS,
     KDA,
     KDA_STATE,
     KV_CACHE,
     MTP_SEED,
     PROMPT_LEN,
     SAMPLER,
+    TOPK,
     Glm5NextModelConfig,
 )
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
     capture_ladder,
@@ -96,14 +100,10 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             self.config = Glm5NextModelConfig.reduced()
         elif self._config_variant == "reduced_fp8":
             self.config = Glm5NextModelConfig.reduced_fp8()
+        elif self._config_variant == "reduced_long_context":
+            self.config = Glm5NextModelConfig.reduced_long_context()
         else:
             self.config = Glm5NextModelConfig()
-        if kwargs.get("dsa_long_context", False):
-            # rather than serve a long context densely
-            raise NotImplementedError(
-                "dsa_long_context needs the k-pool DSA path, which this build does not serve; "
-                "serve within index_topk (2048), where dense MLA is exact DSA"
-            )
         if "moe_quant_kernel" in kwargs:
             self.config.moe_quant_kernel = str(kwargs["moe_quant_kernel"])
         if "mtp_num_draft_tokens" in kwargs:
@@ -124,6 +124,25 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if kwargs.get("prefill_capture_batch_sizes") is not None:
             self.config.prefill_capture_batch_sizes = capture_ladder(
                 "prefill_capture_batch_sizes", kwargs["prefill_capture_batch_sizes"])
+        long_only = sorted(k for k in ("max_seq_len", "dsa_shard_prefill") if k in kwargs)
+        if long_only and not kwargs.get("dsa_long_context", False):
+            # they size and split the long-context path only; without it they would be dropped
+            raise ValueError(f"{long_only} apply only with dsa_long_context")
+        for key in ("dsa_long_context", "dsa_shard_prefill"):
+            # bool("false") is True
+            if key in kwargs and not isinstance(kwargs[key], bool):
+                raise ValueError(f"{key} must be true or false, got {kwargs[key]!r}")
+        if "max_seq_len" in kwargs and (isinstance(kwargs["max_seq_len"], bool)
+                                        or not isinstance(kwargs["max_seq_len"], int)):
+            # int() would take True as 1 and 2.5 as 2
+            raise ValueError(f"max_seq_len must be an integer, got {kwargs['max_seq_len']!r}")
+        if kwargs.get("dsa_long_context", False):
+            # Contexts past index_topk through the k-pool indexer and sparse MLA, a long prompt prefilled in chunks
+            # (get_chunking_policies). Captured prefill buckets take a prompt's first chunk; the rest runs eager.
+            self.config.dsa_long_context = True
+            self.config.max_seq_len = int(kwargs.get("max_seq_len", self.config.max_seq_len))
+            self.config.dsa_shard_prefill = bool(kwargs.get("dsa_shard_prefill", False))
+        self.config.check_long_context()
         # Requests that may hold KDA state at once (the decode batch cap). The
         # pool holds one more slot, its sink; a serve YAML sets the pool's
         # size, sink included, under ``resources: kda_state: {max_slots: N}``.
@@ -153,13 +172,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         cfg, k = self.config, self.config.mtp_num_draft_tokens
         nodes = frozenset({"LLM"})
         h, d = cfg.linear_num_heads, cfg.linear_head_dim
+        # dsa_long_context: past index_topk each row attends the pools its layer's indexer picks
+        mask = Selected(of=INDEX_KEYS) if cfg.dsa_long_context else Causal()
         state = [
             Array(
                 KV_CACHE, nodes=nodes, layers={*cfg.full_attn_layer_indices, *([cfg.num_hidden_layers] if k else [])},
                 # the LLM runs outside autocast, so its latents name the trunk's dtype
                 entry=LatentEntry(rank=cfg.kv_lora_rank, rope_dim=0, dtype=self.kda_conv_dtype),
                 max_len=cfg.context_limit, verify_span=k + 1,
-                reads={ATTN: Read(mask=Causal(), op=LatentAttend(cfg.num_attention_heads, scale=cfg.softmax_scale))},
+                reads={ATTN: Read(mask=mask, op=LatentAttend(cfg.num_attention_heads, scale=cfg.softmax_scale))},
             ),
             Value(
                 KDA_STATE, nodes=nodes, layers=cfg.kda_layer_indices, verify_span=k + 1,
@@ -187,6 +208,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     "draft": TensorType((), dtype=torch.long),
                 }),
             ))
+        if cfg.dsa_long_context:
+            # each full-attention layer's k-pool index keys and gates, on KV_CACHE's pages
+            key = TensorType((cfg.index_head_dim,), dtype=self.kda_conv_dtype)
+            state.append(Array(
+                INDEX_KEYS, nodes=nodes, layers=set(cfg.full_attn_layer_indices), max_len=cfg.context_limit,
+                entry=Entry({"k": key, "gate": key}),
+                reads={TOPK: Read(mask=Causal(), op=KPoolTopK(cfg.index_topk, heads=cfg.index_n_heads,
+                                                              pool=cfg.index_kpool))},
+            ))
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
@@ -195,7 +225,19 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if self.config.mtp_num_draft_tokens:
             # each request's draft seed sits beside its KDA state, so a YAML that sizes the KDA pool sizes both
             settings[MTP_SEED] = {"max_slots_of": KDA_STATE}
+        if self.config.dsa_shard_prefill:
+            settings[INDEX_KEYS] = {"shard_prefill": True}
         return settings
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        if not self.config.dsa_long_context:
+            # within index_topk a prompt is one step
+            return {}
+        from mstar.model.glm5_next.submodules import LONG_PREFILL_CHUNK_TOKENS
+
+        # a longer prompt prefills in chunks, its latents, index keys and KDA state landing before the next
+        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=LONG_PREFILL_CHUNK_TOKENS)
+        return {"LLM": (policy,)}
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
         check_kv_pools_fit(self, config, config_path, logger)
