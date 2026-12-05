@@ -580,27 +580,16 @@ def test_the_verify_conv_outputs_do_not_depend_on_updating_the_window(dim):
     assert not torch.equal(states[0][3], conv[3]) and torch.equal(states[0][0], conv[0])
 
 
-def _old_settle_conv(conv, window, x, addr, starts, kept):
-    """The settle before the window stayed in its slot: from a pre-step copy of each row's window."""
-    rows, dim, width = window.shape
-    src = kept[:, None] + torch.arange(width, device=kept.device)[None, :]
-    from_window = src < width
-    old = window.gather(2, src.clamp(max=width - 1)[:, None, :].expand(rows, dim, width))
-    at = (starts[:, None] + src - width).clamp(min=0, max=x.shape[0] - 1)
-    new = x[at.reshape(-1)].view(rows, width, dim).transpose(1, 2).to(conv.dtype)
-    conv.index_copy_(0, addr, torch.where(from_window[:, None, :], old, new))
-
-
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float32])
 @pytest.mark.parametrize("accepted", range(K + 2))
-def test_the_settle_kernel_is_the_old_settle_bit_for_bit(dtype, accepted):
-    """`settle_conv` on CUDA against the old torch settle, for every accepted count
+def test_the_settle_kernel_is_its_torch_reference_bit_for_bit(dtype, accepted):
+    """`settle_conv` on CUDA against `settle_conv_reference`, for every accepted count
     (and one past k, clamped), with a padding row on the sink and ``x`` and
     ``accepted`` strided views: the real rows' windows are equal bit for bit and
     the sink is untouched."""
     if (reason := _cuda_reason()) is not None:
         pytest.skip(reason)
-    from mstar.engine.resources.linear_attn.settle_conv import settle_conv
+    from mstar.engine.resources.linear_attn.settle_conv import settle_conv, settle_conv_reference
 
     gen = torch.Generator(device="cuda").manual_seed(accepted)
     rows, block, dim, width, slots = 5, K + 1, 8192 + 64, 3, 8
@@ -614,9 +603,7 @@ def test_the_settle_kernel_is_the_old_settle_bit_for_bit(dtype, accepted):
     packed[:, block] = torch.tensor([accepted, (accepted + 1) % (K + 1), 0, K, accepted], device="cuda")
     per_row = packed[:, block]
     want = conv.clone()
-    addr = slot_ids.long()
-    kept = per_row.clamp(max=block - 1) + 1
-    _old_settle_conv(want, conv.index_select(0, addr), x, addr, torch.arange(rows, device="cuda") * block, kept)
+    settle_conv_reference(want, slot_ids, per_row, x, block, null_slot_id=0)
     got = conv.clone()
     settle_conv(got, slot_ids, per_row, x, block, null_slot_id=0)
     real = torch.tensor([s for s in range(slots) if s != 0], device="cuda")
