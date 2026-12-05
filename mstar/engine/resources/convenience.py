@@ -72,12 +72,8 @@ class AttentionCallable:
     @torch.compiler.disable
     def write_alone(self, k: torch.Tensor, v: torch.Tensor) -> None:
         """Write K/V that no attention run follows (a drafter's context, `norm_rope_write`): `write`, except
-        that a backend that writes K/V only inside its own run is refused, since nothing would write them, and
-        with no attention resource bound they go straight to the pool, as there is no exchange to go through."""
+        that a backend that writes K/V only inside its own run is refused, since nothing would write them."""
         self._refuse_unwritten()
-        if self.attn is None:
-            self.kv.write_kv(k, v)
-            return
         self._exchanged(None, k, v)
 
     @torch.compiler.disable
@@ -93,7 +89,7 @@ class AttentionCallable:
             self.write_alone(k, v)
 
     def _refuse_unwritten(self) -> None:
-        if self.attn is not None and not self.attn.requires_kv_write:
+        if not self.attn.requires_kv_write:
             raise ValueError(
                 f"{type(self.attn).__name__} writes K/V only inside its own attention run, so K/V written without "
                 "attending (a drafter's context) would never reach the pool; run the layer on a paged backend"

@@ -17,6 +17,7 @@ from __future__ import annotations
 from dataclasses import dataclass, fields
 
 import torch
+import torch.nn.functional as F
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
@@ -26,6 +27,7 @@ from mstar.model.components.distributed import (
     ColumnParallelLinear,
     ParallelAttention,
     ParallelGatedMLP,
+    QKVParallelLinear,
     VocabParallelEmbedding,
 )
 from mstar.model.components.norm import RMSNorm
@@ -110,14 +112,40 @@ class Qwen3Attention(ParallelAttention):
                 self._theta, float(self.q_norm.variance_epsilon), float(self.k_norm.variance_epsilon),
             )
             return self.o_proj(out.reshape(num_tokens, self.num_heads * self.head_dim))
-        pos_ids = self.pos.pos_ids(self.attend.label) if self._fuse_qk else None
-        if pos_ids is None or not hidden_states.is_cuda:
+        pos_ids = self._fused_pos_ids(hidden_states)
+        if pos_ids is None:
             return super().forward(hidden_states)
         num_tokens = hidden_states.shape[0]
         q, k, v = self._project_qkv(hidden_states)
         attn_output = self.attend.norm_rope_attend(q, k, v, self.q_norm, self.k_norm, pos_ids, self._rope_theta)
         attn_output = attn_output.reshape(num_tokens, self.num_heads * self.head_dim)
         return self.o_proj(attn_output)
+
+    def write_kv(self, hidden_states: torch.Tensor) -> None:
+        """`ParallelAttention.write_kv`, fused where `forward` fuses: only the projection's K/V rows run, and k's
+        norm, RoPE and the write are one launch (`AttentionCallable.norm_rope_write`). A LoRA or quantized
+        projection keeps the unfused path, since the K/V rows are read off the fused weight."""
+        pos_ids = self._fused_pos_ids(hidden_states)
+        if pos_ids is None or type(self.qkv_proj) is not QKVParallelLinear:
+            super().write_kv(hidden_states)
+            return
+        k, v = self._project_kv(hidden_states)
+        self.attend.norm_rope_write(k, v, self.k_norm, pos_ids, self._rope_theta)
+
+    def _fused_pos_ids(self, hidden_states: torch.Tensor) -> torch.Tensor | None:
+        """On resources, the positions the fused kernel rotates by, or None where this layer runs unfused."""
+        if not self._fuse_qk or not hidden_states.is_cuda:
+            return None
+        return self.pos.pos_ids(self.attend.label)
+
+    def _project_kv(self, hidden_states: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """``_project_qkv``'s k and v alone, from the fused weight's K/V rows."""
+        q_size, kv_size = self.num_heads * self.head_dim, self.num_kv_heads * self.head_dim
+        bias = self.qkv_proj.bias
+        kv = F.linear(hidden_states, self.qkv_proj.weight[q_size:], None if bias is None else bias[q_size:])
+        k, v = kv.split([kv_size, kv_size], dim=-1)
+        shape = (hidden_states.shape[0], self.num_kv_heads, self.head_dim)
+        return k.view(shape), v.view(shape)
 
 
 @dataclass
@@ -253,7 +281,8 @@ class Qwen3DenseLM(nn.Module):
 
     def write_kv(self, hidden_states: torch.Tensor, *, label: str) -> None:
         """Every layer's K/V of the same ``hidden_states``, under ``label``, without
-        running the stack (`ParallelAttention.write_kv`, the unfused path)."""
+        running the stack (`Qwen3Attention.write_kv`): context a stack writes but
+        doesn't run (DSpark's)."""
         self.layers[0].self_attn.attend.bind_step(label)
         for i, layer in enumerate(self.layers):
             layer.self_attn.attend.set_layer_idx(i)

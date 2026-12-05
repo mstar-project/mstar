@@ -8,7 +8,6 @@ import torch
 
 from mstar.model.components.attention import Attention
 from mstar.model.components.distributed.attention import ParallelAttention
-from mstar.model.components.dspark.context_write import project_kv, write_context, write_layer_kv
 
 
 class _KV:
@@ -53,9 +52,7 @@ class _Pos:
         return q * scale, k * scale
 
 
-@pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
-def test_write_kv_writes_what_forward_writes(cls):
-    torch.manual_seed(0)
+def _layer(cls):
     kwargs = dict(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8, qk_norm=True,
                   attn_key="attn", kv_key="kv", pos_key="rope")
     layer = cls(**kwargs) if cls is Attention else cls(comm_group=None, **kwargs)
@@ -63,6 +60,13 @@ def test_write_kv_writes_what_forward_writes(cls):
     with torch.no_grad():
         for p in layer.parameters():
             torch.nn.init.normal_(p, std=0.02)
+    return layer
+
+
+@pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
+def test_write_kv_writes_what_forward_writes(cls):
+    torch.manual_seed(0)
+    layer = _layer(cls)
     kv = _KV()
     layer.bind_resources({"attn": _Attn(), "kv": kv, "rope": _Pos()})
     x = torch.randn(5, 32)
@@ -89,12 +93,7 @@ def test_write_kv_goes_through_the_exchange_on_a_split_step(cls, monkeypatch):
             return fn(q, k + 1000, v + 1000)
 
     monkeypatch.setattr(AttentionCallable, "_exchanges", lambda self: True)
-    kwargs = dict(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8, qk_norm=True,
-                  attn_key="attn", kv_key="kv", pos_key="rope")
-    layer = cls(**kwargs) if cls is Attention else cls(comm_group=None, **kwargs)
-    with torch.no_grad():
-        for p in layer.parameters():
-            torch.nn.init.normal_(p, std=0.02)
+    layer = _layer(cls)
     kv = _KV()
     layer.bind_resources({"attn": _Exchanging(), "kv": kv, "rope": _Pos()})
     with torch.no_grad():
@@ -102,16 +101,6 @@ def test_write_kv_goes_through_the_exchange_on_a_split_step(cls, monkeypatch):
     assert calls == [True], "the write didn't go through the exchange"
     ((k, v),) = kv.written
     assert (k > 500).all() and (v > 500).all(), "the pool got the K/V the exchange didn't hand over"
-
-
-def _layer(cls):
-    kwargs = dict(hidden_size=32, num_heads=4, num_kv_heads=2, head_dim=8, qk_norm=True,
-                  attn_key="attn", kv_key="kv", pos_key="rope")
-    layer = cls(**kwargs) if cls is Attention else cls(comm_group=None, **kwargs)
-    with torch.no_grad():
-        for p in layer.parameters():
-            torch.nn.init.normal_(p, std=0.02)
-    return layer
 
 
 @pytest.mark.parametrize("cls", [Attention, ParallelAttention], ids=lambda c: c.__name__)
@@ -131,20 +120,7 @@ def test_write_kv_refuses_a_backend_that_writes_kv_only_inside_its_run(cls):
     assert kv.written == []
 
 
-def test_with_no_attention_bound_a_write_alone_goes_to_the_pool():
-    """No attention resource means no exchange to go through and none to skip the write."""
-    from mstar.engine.resources.convenience import AttentionCallable
-
-    kv = _KV()
-    attend = AttentionCallable(kv)
-    k, v = torch.randn(3, 2, 8), torch.randn(3, 2, 8)
-    attend.write_alone(k, v)
-    ((got_k, got_v),) = kv.written
-    assert torch.equal(got_k, k) and torch.equal(got_v, v)
-
-
-@pytest.mark.parametrize("write", ["stack", "dspark"])
-def test_a_stacks_write_kv_moves_each_layers_cursor_to_its_own_index_under_its_label(write):
+def test_a_stacks_write_kv_moves_each_layers_cursor_to_its_own_index_under_its_label():
     from mstar.model.components.qwen3_lm import Qwen3DenseLM, Qwen3LMConfig
 
     config = Qwen3LMConfig(vocab_size=16, hidden_size=32, intermediate_size=48, num_hidden_layers=3,
@@ -158,15 +134,12 @@ def test_a_stacks_write_kv_moves_each_layers_cursor_to_its_own_index_under_its_l
         layer.self_attn.bind_resources({"attn": _Attn(), "kv": kv, "rope": SimpleNamespace(
             apply_qk=_Pos().apply_qk, fusable_rope_theta=lambda head_dim: None)})
     with torch.no_grad():
-        if write == "stack":
-            lm.write_kv(torch.randn(4, 32), label="other")
-        else:
-            write_context(lm, torch.randn(4, 32), label="other")
+        lm.write_kv(torch.randn(4, 32), label="other")
     # the label is bound before the first layer writes, though another was bound last
     assert seen == ["other", 0, 1, 2] and len(kv.written) == 3
 
 
-# ── DSpark's fused context write on Qwen3 layers ──
+# ── Qwen3's fused write (DSpark's context) ──
 
 
 class _PagedKV(_KV):
@@ -228,12 +201,12 @@ def test_qwen3s_kv_projection_is_the_fused_projections_kv_rows():
     x = torch.randn(7, 128, dtype=torch.float64)
     with torch.no_grad():
         _, k, v = layer._project_qkv(x)
-        k_alone, v_alone = project_kv(layer, x)
+        k_alone, v_alone = layer._project_kv(x)
     torch.testing.assert_close(k_alone, k, rtol=1e-12, atol=1e-12)
     torch.testing.assert_close(v_alone, v, rtol=1e-12, atol=1e-12)
 
 
-def test_off_cuda_the_context_write_takes_the_unfused_path():
+def test_off_cuda_qwen3s_write_kv_takes_the_unfused_path():
     torch.manual_seed(0)
     layer = _qwen3_attention("cpu", torch.float64)
     kv = _KV()
@@ -241,7 +214,7 @@ def test_off_cuda_the_context_write_takes_the_unfused_path():
     x = torch.randn(5, 128, dtype=torch.float64)
     with torch.no_grad():
         layer(x)
-        write_layer_kv(layer, x)
+        layer.write_kv(x)
     (k_fwd, v_fwd), (k_w, v_w) = kv.written
     assert torch.equal(k_fwd, k_w) and torch.equal(v_fwd, v_w)
 
@@ -257,7 +230,7 @@ _TOY, _QWEN3_8B = (256, 4, 2, 128), (4096, 32, 8, 128)
     ids=["toy-8", "toy-64", "toy-512", "qwen3_8b-8", "qwen3_8b-64", "qwen3_8b-512"],
 )
 def test_the_fused_context_write_is_what_qwen3s_fused_forward_writes(shape, tokens, exact):
-    """On CUDA in bf16: the context write's K/V-only projection and its one kernel over no query heads write the
+    """On CUDA in bf16: Qwen3's write_kv, a K/V-only projection and one kernel over no query heads, writes the
     pages the fused ``forward`` writes, and the unfused write differs from both only by its extra roundings.
 
     Bit for bit where cuBLAS runs the same GEMM kernel for the K/V rows as for the whole fused projection. At
@@ -278,7 +251,7 @@ def test_the_fused_context_write_is_what_qwen3s_fused_forward_writes(shape, toke
             if how == "forward":
                 layer(x)
             elif how == "write_kv":
-                write_layer_kv(layer, x)
+                layer.write_kv(x)
             else:
                 ParallelAttention.write_kv(layer, x)
                 (k, v), = kv.written
