@@ -24,7 +24,8 @@ logger = logging.getLogger(__name__)
 
 
 class VerifyBackend(Enum):
-    """The kernel a causal verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`)."""
+    """The kernel a verify step (``AttentionStep.verify``) runs on (`AttentionConfig.verify_backend`): a causal
+    one, or a draft block's (``hide_last``) over the keys FlashInfer's host plan cut."""
     # FA3's wherever it can run the pool's verify steps (on an H200, 1.1 to 9 times as fast per layer as FlashInfer's
     # default prefill kernel at spans 2 to 8), FlashInfer's elsewhere
     AUTO = "auto"

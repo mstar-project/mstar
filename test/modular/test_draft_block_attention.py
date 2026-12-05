@@ -31,7 +31,9 @@ from mstar.engine.resources.attn.config import (
     AttentionStep,
     AttnBackend,
     BlockCausalAttentionSpec,
+    VerifyBackend,
 )
+from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper, fa3_paged_unavailable_reason
 from mstar.engine.resources.attn.flashinfer import FlashInferManager
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.plan import KVPlanOutput, KVPlanOutputs, SequenceView, build_paged_indptrs
@@ -251,10 +253,16 @@ def _dense(q, k_rows, v_rows, stored, span, hidden):
     (32, 8, 128, [37, 300, 5, 1021], 8, 128, 1),
     (16, 4, 16, [37, 300, 5, 1021], 4, 256, 2),
 ], ids=["toy", "qwen3_8b_dspark", "head_dim_256_two_hidden"])
-def test_the_manager_s_plan_attends_as_the_mask_says(monkeypatch, heads, kv_heads, page, stored, span, dim, hidden):
+# a step that doesn't verify, and a verify step on each `verify_backend` (FA3 reads the lengths the host plan cut)
+@pytest.mark.parametrize("verify", [None, "flashinfer", "fa3"])
+def test_the_manager_s_plan_attends_as_the_mask_says(
+    monkeypatch, heads, kv_heads, page, stored, span, dim, hidden, verify,
+):
     monkeypatch.setattr(platforms, "resolve_platform", platforms.CudaPlatform)
     pytest.importorskip("flashinfer")
     device = torch.device("cuda", torch.cuda.current_device())
+    if verify == "fa3" and (reason := fa3_paged_unavailable_reason(device, dim, torch.bfloat16)) is not None:
+        pytest.skip(reason)
     torch.manual_seed(0)
     pages_per = [-(-(n + span) // page) for n in stored]
     total = sum(pages_per) + 1
@@ -269,11 +277,13 @@ def test_the_manager_s_plan_attends_as_the_mask_says(monkeypatch, heads, kv_head
     config = PagedKVConfig(num_layers=1, num_kv_heads=kv_heads, head_dim=dim, num_qo_heads=heads,
                            max_seq_len=2048, max_num_pages=total, page_size=page)
     info = dataclasses.replace(kv_info(config), device=device)
-    manager = AttentionManager.build(attention_spec(hide_last=hidden), info)
+    verifying = {} if verify is None else dict(verify_span=span, verify_backend=VerifyBackend.parse(verify))
+    manager = AttentionManager.build(attention_spec(hide_last=hidden, **verifying), info)
     manager.bind_dependencies({"kv": SimpleNamespace(placement=None)})
     views = [SequenceView(i, "main", pages_of[i], length=n + span, to_compute=span) for i, n in enumerate(stored)]
     ctx = StepContext(request_ids=tuple(range(len(stored))), graph_walk="decode", slot=0, capture=False)
     ctx.plan_results["kv"] = KVPlanOutputs({"main": KVPlanOutput(build_paged_indptrs(views, page), views)})
-    manager.plan(AttentionStep(causal=False), ctx)
+    manager.plan(AttentionStep(causal=False, verify=verify is not None), ctx)
+    assert isinstance(manager._current_plan_states["main"], FA3PagedWrapper) is (verify == "fa3")
     out = manager.run(q, label="main", kv_cache_layer=cache)
     torch.testing.assert_close(out.float(), _dense(q, k_rows, v_rows, stored, span, hidden), rtol=2e-2, atol=2e-2)

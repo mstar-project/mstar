@@ -125,14 +125,14 @@ class FlashInferManager(PlacedAttention):
         # walk -> whether its captured decode kernels see a row's length per replay
         self._repeat_walks: dict[str, bool] = {}
 
-        # whether causal verify steps run on FA3's paged kernel, its rows' most queries, and its eager wrappers by
-        # (label, slot)
+        # whether verify steps (causal, or a draft block's) run on FA3's paged kernel, its rows' most queries, and its
+        # eager wrappers by (label, slot)
         self._verify_fa3 = verify_span > 1 and self._verify_on_fa3(verify_backend, verify_span, sliding_window)
         self._verify_span = verify_span
         self._verify_wrappers: dict[tuple[str, int], "FA3PagedWrapper"] = {}
 
     def _verify_on_fa3(self, backend: VerifyBackend, span: int, sliding_window: int | None) -> bool:
-        """Whether causal verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
+        """Whether verify steps run on FA3's paged kernel. ``auto`` takes it wherever it can run
         this pool's verify steps and FlashInfer elsewhere; ``fa3`` is refused here, at load, where it can't."""
         if backend is VerifyBackend.FLASHINFER:
             return False
@@ -288,7 +288,7 @@ class FlashInferManager(PlacedAttention):
         return fingerprint(type(self).__name__, self._window_left, self._sm_scale, *hidden)
 
     def _verify_wrapper(self, label: str, num_rows: int, lease: SlotLease | None, slot: int) -> "FA3PagedWrapper":
-        """FA3's paged wrapper for a causal verify step, of rows of up to the pool's verify span: per (bucket,
+        """FA3's paged wrapper for a verify step, of rows of up to the pool's verify span: per (bucket,
         slot, label) among the captured wrappers under a lease, and per (label, slot) eager."""
         # imported here, so a node that never verifies on FA3 never loads flash_attn_3
         from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
@@ -298,9 +298,12 @@ class FlashInferManager(PlacedAttention):
         wrapper = (self._cg_plan_states if captured else self._verify_wrappers).get(key)
         if wrapper is None:
             page_size = self._group.page_size
+            # every verify step this attention routes here is one kind: causal, or a draft block's (`hide_last`,
+            # which refuses a causal step) over the keys the host plan already cut
             wrapper = FA3PagedWrapper(
                 page_size=page_size, table_width=self._kv_config.block_table_width(page_size), device=self._device,
-                span=self._verify_span, batch_size=num_rows, accelerator_graph=captured, dtype=self._dtype,
+                span=self._verify_span, causal=not self._hide_last, batch_size=num_rows, accelerator_graph=captured,
+                dtype=self._dtype,
             )
             (self._cg_plan_states if captured else self._verify_wrappers)[key] = wrapper
         if not isinstance(wrapper, FA3PagedWrapper):
@@ -549,7 +552,7 @@ class FlashInferManager(PlacedAttention):
                 wrapper.plan(kv_out, r.counts, causal=step.causal)
                 plan_states[label] = wrapper
                 continue
-            if self._verify_fa3 and step.verify and step.causal:
+            if self._verify_fa3 and step.verify and (step.causal or self._hide_last):
                 fa3 = self._verify_wrapper(label, indptrs.qo_indptr.shape[0] - 1, lease, ctx.slot)
                 # A resident step's FA3 took its tables and lengths in the graph (`resident_gather`), and where
                 # another attention reads the pool lengths-only the plan has no pages to stage
@@ -559,7 +562,7 @@ class FlashInferManager(PlacedAttention):
                 continue
             if self._verify_fa3 and lease is not None and self._captured_on_fa3(lease, label):
                 raise ValueError(f"attention over KV {self._kv_cache_name!r}: captured bucket {lease.bucket} "
-                                 f"verified on FA3 at {label!r}, and now plans a step that isn't a causal verify")
+                                 f"verified on FA3 at {label!r}, and now plans a step that isn't a verify step")
             if lease is not None:
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)

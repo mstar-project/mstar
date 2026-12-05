@@ -211,8 +211,20 @@ def test_fa3_named_runs_the_causal_verify_steps_and_nothing_else(monkeypatch, le
     assert manager.qo_indptr_buf("main").tolist() == [0, 4, 8]
     assert _plan(manager, AttentionStep(verify=True), lease=lease) is wrapper, "one wrapper per slot"
     assert isinstance(_plan(manager, AttentionStep(), lease=None), _Planned), "a step that doesn't verify"
-    # a non-causal verify step (a drafter's block) keeps to FlashInfer, whose host plan applies its mask
+    # a non-causal verify step that hides no keys keeps to FlashInfer
     assert isinstance(_plan(manager, AttentionStep(verify=True, causal=False), lease=None), _Planned)
+
+
+@pytest.mark.parametrize("lease", [None, LEASE], ids=["eager", "captured"])
+def test_fa3_runs_a_draft_blocks_verify_steps_over_the_keys_the_plan_cut(monkeypatch, lease):
+    """A `DraftBlock` read's verify step, non-causal with each row's last ``hide_last`` keys hidden, runs FA3's
+    non-causal kernel over the lengths FlashInfer's host plan cut."""
+    manager = _manager(monkeypatch, hide_last=1)
+    wrapper = _plan(manager, AttentionStep(verify=True, causal=False), lease=lease)
+    assert isinstance(wrapper, FA3PagedWrapper) and not wrapper.causal
+    # rows of 5 and 9 keys add 4 each, the last of them hidden
+    assert wrapper._seqused.tolist() == [8, 12]
+    assert isinstance(_plan(manager, AttentionStep(causal=False), lease=None), _Planned), "a step that doesn't verify"
 
 
 @pytest.mark.parametrize("lease", [None, LEASE], ids=["eager", "captured"])

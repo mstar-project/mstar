@@ -1148,8 +1148,8 @@ The spec types are:
        with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
        the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
        kernels. Qwen3.5 declares ``True``. ``verify_backend`` (FlashInfer only) picks
-       the kernel of the causal verify steps over a pool whose array declares a
-       ``verify_span`` above 1: ``fa3`` runs them on FlashAttention-3's paged kernel
+       the kernel of the verify steps (causal, or a ``DraftBlock`` read's) over a pool
+       whose array declares a ``verify_span`` above 1: ``fa3`` runs them on FlashAttention-3's paged kernel
        (``FA3PagedWrapper``), which reads each row's KV length on the device, and is
        refused at startup where it can't run (see :ref:`flash-attn-3`); ``flashinfer``
        plans them on FlashInfer as any other step; ``auto`` (default) takes FA3 where it

@@ -491,8 +491,8 @@ but slower — about 1.8x per attention call at 720p. Set
 flash_attn_3 (verify steps, sm90)
 ---------------------------------
 
-A causal verify step (an array's ``ArrayStep(verify=True)``, which checks drafted tokens) over a
-FlashInfer attention runs on FlashAttention-3's paged kernel wherever it can, since on an H200 it
+A verify step (an array's ``ArrayStep(verify=True)``, which checks drafted tokens), causal or a
+``DraftBlock`` read's, over a FlashInfer attention runs on FlashAttention-3's paged kernel wherever it can, since on an H200 it
 measured 1.1 to 9 times as fast per layer as FlashInfer's default prefill kernel at verify spans 2
 to 8. That needs an NVIDIA SM90 GPU and this wheel; a verify span of at most 8 (7 draft tokens);
 a verify span times GQA group (query heads per KV head on a rank) of at most 128; and no
