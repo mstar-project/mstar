@@ -1,5 +1,6 @@
 """Dense Qwen3-8B is registered, takes the OpenAI chat route, and the CLI serves
-it from a shipped config: the RFC's accuracy and acceptance gates go through
+it from a shipped config: the parity gate against transformers and the drafting
+gates (greedy parity, acceptance length) send their requests through
 /v1/chat/completions."""
 from __future__ import annotations
 

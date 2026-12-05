@@ -328,8 +328,9 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
-        """Decode, text prefill, mixed and vision prefill all capture, unless
-        the node's ``accelerator_graph`` is off."""
+        """Decode, text prefill, vision prefill and, on a node that doesn't
+        draft, the mixed step capture, unless the node's ``accelerator_graph``
+        is off."""
         if not self.accelerator_graph:
             return []
         def ids(n: int) -> ARNodeInputs:
@@ -376,7 +377,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
                 compile_mode=self.capture_compile_mode(self.PREFILL_WALK),
             )]
         if self._text_prompts and self.CAPTURE_PREFILL and not self._drafting:
-            # a verifying node runs no mixed steps: they aren't supported yet
+            # not supported on a verifying node: a verify walk in a combined walk would commit blocks no
+            # take-back follows
             configs += [PackedAcceleratorGraphConfig(
                 capture_graph_walk=MIXED,
                 capture_token_lengths=(
