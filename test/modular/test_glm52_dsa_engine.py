@@ -114,13 +114,15 @@ def test_guard_flag_on_lifts_cap_to_max_seq_len():
         _preprocess(sub, {"r0": 4096}, seq_len=1)
 
 
-def test_guard_flag_on_prefill_beyond_topk_is_refused_decode_first():
+def test_guard_flag_on_lets_a_prefill_past_topk_through():
+    """The paged DSA path selects for prefill rows too: a prefill past index_topk runs, held to max_seq_len alone."""
     cfg = Glm52ModelConfig()
     cfg.dsa_long_context = True
-    cfg.max_seq_len = 4096  # inside the lifted cap: the topk rule must fire
+    cfg.max_seq_len = 4096
     sub = _make_submodule(cfg)
-    with pytest.raises(RuntimeError, match="decode-only"):
-        _preprocess(sub, {"r0": cfg.index_topk}, seq_len=16)
+    _preprocess(sub, {"r0": cfg.index_topk}, seq_len=16)
+    with pytest.raises(RuntimeError, match="max_seq_len"):
+        _preprocess(sub, {"r0": cfg.max_seq_len - 8}, seq_len=16)
 
 
 # ---------------------------------------------------------------------------
@@ -164,14 +166,17 @@ def test_reduced_variant_grows_trunk_for_mtp():
         Glm52MTPModule(m.config)  # the SHARED-slot guard no longer fires
 
 
-def test_long_context_offers_no_capture_though_the_dsa_resource_can_capture():
-    """Long context offers no capture config, which the model decides. The DSA resource itself can capture: it keeps
-    the index keys on the latents' pages and plans a captured step into its slot's buffers."""
+def test_long_context_offers_its_captures_which_the_dsa_resource_can_take():
+    """Long context offers the decode and prefill captures the short context does: the DSA resource keeps the index
+    keys on the latents' pages and plans a captured step into its slot's buffers, so it answers that it can capture.
+    A prefill step past its prompt's first chunk takes a key no capture has (`_cg_key`)."""
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
-    assert sub.get_accelerator_graph_configs(torch.device("cpu")) == []
+    walks = {config.capture_graph_walk for config in sub.get_accelerator_graph_configs(torch.device("cpu"))}
+    assert walks == {"decode", "prefill"}
     resources, _ = build_cpu_resources(cfg)
     assert resources[INDEX_KEYS].can_capture()
+    assert sub.disable_torch_compile, "an uncaptured long-context step would key the compiled frame on its length"
 
 
 # ---------------------------------------------------------------------------
@@ -363,3 +368,52 @@ def test_decode_across_topk_prefix_property_and_divergence():
     for i in range(4, 7):  # decode steps 3..5: beyond topk
         assert not torch.equal(sparse_logits[i], dense_logits[i]), f"step {i}"
         assert torch.isfinite(sparse_logits[i]).all()
+
+
+# ---------------------------------------------------------------------------
+# A prefill past topk: whole, in chunks, or topk tokens and a decode of the rest
+# ---------------------------------------------------------------------------
+
+def test_a_prefill_past_topk_equals_its_chunks_and_a_decode_of_its_tail():
+    """Every prefill row selects over its own causal prefix, so a prompt past index_topk prefilled whole, in chunks
+    (each writing its latents and keys before the next selects over them), or as topk tokens and a decode of the rest
+    reaches the same last logits. The whole prefill attends every row sparse, the others some rows dense, so they
+    agree to rounding."""
+    topk = 4
+    cfg = _longctx_reduced_cfg(topk)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=5), config=cfg)
+    torch.manual_seed(11)
+    prompt = torch.randint(0, cfg.vocab_size, (13,))
+
+    def last_logits(prefills, decodes):
+        driver = _Driver(sub, cfg, page_size=4)
+        for ids in prefills:
+            logits = driver.step("prefill", ids)
+        for token in decodes:
+            logits = driver.step("decode", token.view(1))
+        driver.runner.remove_request("r0")
+        return logits
+
+    whole = last_logits([prompt], [])
+    chunked = last_logits([prompt[:5], prompt[5:10], prompt[10:]], [])
+    stepwise = last_logits([prompt[:topk]], prompt[topk:])
+    assert torch.allclose(whole, chunked, atol=1e-5), (whole - chunked).abs().max()
+    assert torch.allclose(whole, stepwise, atol=1e-5), (whole - stepwise).abs().max()
+
+
+def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
+    """A long prompt prefills in chunks. A captured prefill selects within its bucket's rows, so a step with a row
+    past its prompt's first chunk takes a capture key no capture has, read from where the chunk starts."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    (policy,) = Glm52Model(model_path_hf="", dsa_long_context=True).get_chunking_policies()["LLM"]
+    assert policy.chunkable and policy.walks == ("prefill",)
+    assert Glm52Model(model_path_hf="").get_chunking_policies() == {}
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    whole = ARNodeInputs(input_ids=torch.arange(20), input_seq_len=20)
+    sub.split_inputs("prefill", SimpleNamespace(rid_handle=7), whole, 0, 8)
+    assert sub.cg_key_info("prefill", {7: None}) is None
+    sub.split_inputs("prefill", SimpleNamespace(rid_handle=7), whole, 8, 20)
+    assert sub.cg_key_info("prefill", {7: None, 8: None}) == "eager"
+    assert sub.cg_key_info("decode", {7: None}) is None
+    sub.cleanup_request(7)
+    assert sub.cg_key_info("prefill", {7: None}) is None
