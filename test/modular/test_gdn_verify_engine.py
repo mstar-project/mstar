@@ -76,7 +76,7 @@ def test_the_verify_step_settles_the_values_that_declare_a_verify_span(monkeypat
     # the spoiled second draft caps every row at its anchor and one draft
     assert all(set(kept) <= {1, 2} for _, kept in settled), settled
     plain = spec_engine(3, oracle)
-    assert plain._submodules[SPEC_NODE].submodule._settle_values() is None
+    assert plain._submodules[SPEC_NODE].submodule._settle_values is None
 
 
 def test_a_verifying_node_with_a_pool_nothing_settles_is_refused_before_and_at_load(monkeypatch):

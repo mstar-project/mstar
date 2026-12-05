@@ -1618,7 +1618,8 @@ class HolesRun(VerifyRun):
 
 
 class UpdateSettle(OpBinding):
-    """Verify steps on a Value, which the update that keeps verify blocks settles in the graph."""
+    """Verify steps on a Value, which its settling update (`OpBinding.settles`) settles in the graph: one that keeps
+    verify blocks the next step replays from (KDA's), or one that reruns the kept tokens in the step (GDN's)."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
         _settling_update(array)
@@ -1628,8 +1629,9 @@ class UpdateSettle(OpBinding):
 
 
 class UpdateSettleRun(VerifyRun):
-    """The verify steps of a Value. Between them part of the entry lives in the settling update's verify blocks, so
-    the Value is never read whole."""
+    """The verify steps of a Value. An update that keeps verify blocks holds part of the entry in them between
+    steps, so that Value is never read whole; one that reruns the step holds the whole entry once the step has
+    settled, and before that, in its verify step, the entry is the step's starting one."""
 
     def __init__(self, handle: "ValueHandle"):
         super().__init__(handle)
@@ -1641,8 +1643,12 @@ class UpdateSettleRun(VerifyRun):
         self._verifying, self._settled = declared.verify, False
 
     def check_read(self) -> None:
-        raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its update's "
-                                     "verify blocks between verify steps")
+        if self._binding.verify_blocks(self.handle.array):
+            raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its "
+                                         "update's verify blocks between verify steps")
+        if self._verifying and not self._settled:
+            raise self.handle._refusal("a read in a verify step before its settle, while the entry is still the "
+                                       "step's starting one")
 
     def check_update(self) -> None:
         if self._settled:
@@ -4299,8 +4305,7 @@ def _settling_update(array: Array) -> BoundOp:
         if BINDINGS[(storage, type(op))].settles(array)
     ]
     if len(settling) != 1:
-        # GDN's update settles with no blocks (`GDN.settles`); the message keeps naming the blocks KDA's keeps
-        raise _no_layout(array, f"a Value verifies through one update that keeps verify blocks, and the array has "
+        raise _no_layout(array, f"a Value verifies through one update that settles it, and the array has "
                                 f"{[each.key for each in settling]}")
     return settling[0]
 

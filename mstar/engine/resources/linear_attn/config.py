@@ -144,7 +144,13 @@ class LinearAttnSpec(NodeResourceSpec):
         # (`GDNManager.settle`, the state contract's `settle` on its Value)
         verify = None
         if self.config.variant is not LinearAttnVariant.GDN:
-            verify = f"undoing a verify step's rejected tokens is implemented for GDN, not {self.config.variant.value}"
+            # KDA's settle replays at the request's next verify step, which KDA plans from
+            # LinearAttnStep.speculative; the drafter path marks the Value's step as verifying after that resource
+            # step is built (`drafter_step`), and Mamba-2 binds no settle
+            verify = (
+                "the engine's drafter path undoes a verify step for GDN's recurrent state only, not "
+                f"{self.config.variant.value}'s"
+            )
         elif self.config.splits:
             verify = (
                 "splits are not supported on a verifying node: a verify walk in a combined walk would commit "

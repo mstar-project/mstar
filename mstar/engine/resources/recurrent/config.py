@@ -365,8 +365,9 @@ class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
     # The most entries a verify step adds a row on the pool's Value (`Array.verify_span`), which the state contract
     # sets from the declaration; 1, no verify step. A verifying node needs it at least its verify block, since that
-    # is what the Value's `settle` takes back (`unsettled_problems`). Not compared: a spec written by hand for the
-    # same pool, which no settle reaches, is the same resource.
+    # is what the Value's `settle` takes back (`unsettled_problems`). Left out of equality: it describes the
+    # declaration, not the resource the spec builds, and the state-contract ports compare their declared specs
+    # with the specs a model wrote by hand before (GLM5-Next's, test_glm5next_state), which never set it.
     verify_span: int = field(default=1, compare=False)
 
     def verify_capabilities(self, ctx) -> VerifyCapabilities:

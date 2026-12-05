@@ -51,7 +51,7 @@ def _handle(pool, manager):
     return build_handle(array, {T.POOL: pool, T.LIN: manager}, resolved)
 
 
-def _hstep(h, pool, manager, rows, walk, inputs, kept=None, verify=None):
+def _hstep(h, pool, manager, rows, walk, inputs, kept=None, verify=None, before_settle=None):
     rids = list(rows)
     ctx = StepContext(request_ids=rids, graph_walk=walk, slot=0, capture=False)
     segments = tuple(Segment(rid, "main", span) for rid, span in rows.items())
@@ -68,6 +68,8 @@ def _hstep(h, pool, manager, rows, walk, inputs, kept=None, verify=None):
         qkv = causal_conv(h, MODEL_LAYERS[i], x, weight=w.conv_w, bias=w.conv_b)
         q, k, v = T._split(qkv)
         gated_delta_net(h, MODEL_LAYERS[i], q, k, v, a, b, w.a_log, w.dt_bias)
+    if before_settle is not None:
+        before_settle()
     if kept is not None:
         settle(h, kept)
     h.check_step(step)
@@ -109,3 +111,19 @@ def test_a_settle_the_gdn_plan_didnt_prepare_raises_and_leaves_the_step_unsettle
     with pytest.raises(RuntimeError, match="settle on a step that doesn't verify"):
         _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1), kept=torch.tensor([5]))
     assert not h.verify._settled
+
+
+def test_a_read_in_a_verify_step_waits_for_its_settle():
+    """GDN keeps no verify blocks, so its Value reads whole between steps; inside a verify step its updates leave
+    the entry as it was until the settle, so a read there is refused."""
+    pool, manager = T._build()
+    h = _handle(pool, manager)
+    T._add(pool, 1)
+    _hstep(h, pool, manager, {1: 5}, T.PREFILL, T._inputs(5, seed=1))
+
+    def read():
+        with pytest.raises(ValueError, match="before its settle"):
+            h.read(MODEL_LAYERS[0])
+
+    _hstep(h, pool, manager, {1: T.K + 1}, T.VERIFY, T._inputs(T.K + 1, seed=2), kept=torch.tensor([2]),
+           before_settle=read)

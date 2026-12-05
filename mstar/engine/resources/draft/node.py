@@ -44,6 +44,9 @@ class DrafterShare(NamedTuple):
     # the drafter's own resources' steps (`VerifyNode.prefill_steps`, `VerifyNode.verify_steps`)
     prompt_steps: Mapping[str, ResourceStep]
     verify_steps: Mapping[str, ResourceStep]
+    # the node's Values that declare a verify span: their steps on the verify walk verify, and each verify step
+    # settles them (`ARNodeSubmodule.draft_verify_step`)
+    settling_values: frozenset[str] = frozenset()
 
     @property
     def block(self) -> int:
@@ -88,13 +91,10 @@ def drafter_step(step, graph_walk: str, share: DrafterShare | None):
     # fresh each step, as a declaration's are: a resource may stamp its own step (KV's commit count)
     steps.update((key, replace(resource_step)) for key, resource_step in own.items())
     state = step.state
-    if graph_walk == share.verify_walk and step.state_handles:
-        spans = {
-            getattr(handle, "name", None): getattr(getattr(handle, "array", None), "verify_span", 1)
-            for handle in step.state_handles
-        }
+    if graph_walk == share.verify_walk and share.settling_values:
         state = {
-            name: replace(declared, verify=True) if spans.get(name, 1) > 1 and not declared.verify else declared
+            name: replace(declared, verify=True) if name in share.settling_values and not declared.verify
+            else declared
             for name, declared in state.items()
         }
     out = replace(step, steps=steps, state=state)

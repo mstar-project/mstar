@@ -341,6 +341,17 @@ def unsettled_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) 
     ]
 
 
+def settling_values(handles: Mapping[str, Any]) -> frozenset[str]:
+    """The names of the Values among a node's state ``handles`` that declare a verify span, which a verify step
+    settles (`DrafterShare.settling_values`)."""
+    from mstar.engine.state.contract import is_value
+
+    return frozenset(
+        name for name, handle in handles.items()
+        if hasattr(handle, "array") and is_value(handle.array) and handle.array.verify_span > 1
+    )
+
+
 def verify_span_problems(node: str, arrays: Iterable[Any]) -> list[str]:
     """Each array of ``node`` that keeps entries (not a Value) and declares a verify span: on a verifying node the
     engine's take-back gives its tokens back, and the state contract's settle would move its lengths a second time
@@ -454,6 +465,7 @@ def set_up_draft(
     submodule.bind_draft(DrafterShare(
         decl.walk, stop.sampler, decl.config.num_draft_tokens, stop.prefill_walks,
         carry_writes(decl.needs), decl.prefill_steps, decl.verify_steps,
+        settling_values(getattr(submodule, "state_handles", {})),
     ))
     return draft
 
