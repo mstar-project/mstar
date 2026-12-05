@@ -60,7 +60,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``zai-org/GLM-5.3-Flash``
      - GLM-5.3-Flash (320B/18B): hybrid KDA linear-attention + MLA MoE causal
        LM, text in / text out, fp8 checkpoint, on 8x or 4x H200, plain or with greedy MTP k=3. See
-       :ref:`glm-models` for the configs and the long-context override.
+       :ref:`glm-models` for the configs and the long-context override. Prompts are keyed for
+       prefix reuse (the MLA and index pages, and KDA snapshots at page boundaries), replies too
+       at one rank; with MTP on, nothing is keyed yet.
    * - ``kokoro``
      - ``hexgrad/Kokoro-82M``
      - TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet
@@ -683,10 +685,11 @@ GLM-5.3-Flash serves its native 1M tokens:
        # others, ~22.6 GB/rank (24.7 with MTP).
        max_num_pages: 8960
    # A prompt's first chunk replays a captured bucket; a later chunk runs eager and compiles its
-   # kernels on first use: two- and three-chunk prompts take those compiles before the server binds.
+   # kernels on first use: two- and three-chunk prompts take those compiles before the server binds,
+   # each its own text, since one that hit the other's cached prefix would skip the chunks it is for.
    warmup_requests:
      - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
-     - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+     - {text: "Pack my box with five dozen liquor jugs now. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
 
 GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs hold beside
 ~96 GB/rank of weights):
@@ -730,8 +733,20 @@ pools from free memory yet):
   the sink (``kda_state.max_slots: 65``), so a prefill never waits in the worker for a slot.
 - KV pages = requests x the rows a request books / 128 + the sink page: 64 x 2048 / 128 + 1
   = 1025, ~1.5 GB/rank for GLM-5.3 and ~11.8 GB/rank for GLM-5.2 (the MTP override's
-  arithmetic is above). More pages hold nothing at 2048 tokens: under TP the prefix cache is
-  off. At TP4 GLM-5.3 leaves ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
+  arithmetic is above). GLM-5.3's configs open the prefix cache under TP (``prefix_cache_tp``):
+  finished prompts' pages stay cached in what live requests leave free, and the KDA pool keeps
+  64 snapshots (``kda_state.prefix_slots``, one request slot's memory each). GLM-5.2's stays
+  off under TP, so more pages would hold nothing at 2048 tokens. At TP4 GLM-5.3 leaves
+  ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
+
+**Prefix reuse.** GLM-5.3's prompts key the MLA pages, the DSA index keys on them and the KDA
+snapshots at page boundaries. Its replies key their pages too, but only at one rank (the stop
+check's rows carry their ids), and every shipped config runs on four or eight. With MTP on
+nothing is keyed yet: a hit would reuse the MTP layer's row for a cached page's last token,
+which holds the token after the page as the first request had it, and one of six 482k-token
+multikey cases was answered wrong with the prefix cache and MTP both on. With
+``dsa_long_context`` a prefill past a cached prefix runs eager, since DSA scores a captured
+prefill's rows within its bucket; a dense one stays on its captures.
 
 **Prefill graphs.** A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch),
 so its ladder runs to 4 x 2048 = 8192 tokens and no step runs eager; with long context a

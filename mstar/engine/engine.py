@@ -1943,10 +1943,19 @@ class Engine:
         if matched >= inputs.input_seq_len:
             batch.cached_rids.add(rid)
             return None
-        return self._submodules[batch.node_name].submodule.split_inputs(
+        part = self._submodules[batch.node_name].submodule.split_inputs(
             walk, batch.per_request_info_wrapped[rid], inputs,
             matched, inputs.input_seq_len,
         )
+        # The row starts past 0, as a chunk past a cached prefix does: the input says so to `declare_step`, and the
+        # metadata to `cg_key_info`, which the lease reads after this. The dict is copied, since the scheduled batch
+        # may share it.
+        part.chunk_start, part.chunk_total = matched, inputs.input_seq_len
+        metadata = batch.per_request_input_metadata
+        batch.per_request_input_metadata = {
+            **metadata, rid: metadata.get(rid, EMPTY_INPUT_METADATA)._replace(chunk_start=matched),
+        }
+        return part
 
     def _prefix_cuttable(self, inputs: NodeInputs, node_name: str, walk: str) -> bool:
         assert isinstance(inputs, ARNodeInputs), (

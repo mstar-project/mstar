@@ -173,8 +173,8 @@ class InputMetadata(NamedTuple):
     # input_name -> where that streamed input's chunk sits in its stream
     stream_chunks: Mapping[str, StreamChunkInfo] = MappingProxyType({})
     dynamic_loop_iter_counts: Mapping[str, int] = MappingProxyType({})
-    # A row the engine cuts from a longer input (`ChunkRange`): where its chunk starts, past a cached prefix included,
-    # and whether it ends the input. A row that runs whole starts at 0 and ends it.
+    # A row the engine cuts from a longer input, a chunk (`ChunkRange`) or a prompt past its cached prefix: where it
+    # starts, the cached prefix included, and whether it ends the input. A row that runs whole starts at 0 and ends it.
     chunk_start: int = 0
     is_final_chunk: bool = True
 
@@ -465,8 +465,9 @@ class NodeInputs:
     # The request's real walk, stamped by the engine; None on capture templates
     graph_walk: str | None = None
 
-    # Set by the engine on a chunk of a split input: where it starts, and the
-    # whole input's length. None means not chunked.
+    # Set by the engine on a row it cuts from a longer input, a chunk or a prompt
+    # past its cached prefix: where it starts, and the whole input's length.
+    # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
 

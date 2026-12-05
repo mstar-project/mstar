@@ -93,6 +93,7 @@ def _batch(node_name: str = NODE):
         ),
         per_request_info={RID: None},
         per_request_info_wrapped={RID: None},
+        per_request_input_metadata={},
     )
 
 
@@ -121,6 +122,22 @@ def test_a_match_shortens_the_span_a_step_would_declare():
     assert cut.input_ids.tolist() == list(range(96, PROMPT)), (
         "the ids left to run are not the ones past the match"
     )
+
+
+def test_a_cut_row_says_where_it_starts_to_the_step_and_the_lease():
+    """A row cut past its cached prefix starts at the match, as a chunk past one does, and still ends the input: its
+    inputs say so to ``declare_step`` and its metadata to ``cg_key_info``, so a capture that only holds rows starting
+    in the step (DSA's prefill) is keyed apart."""
+    engine = _engine({"kv": _Answering(96)}, {NODE: ["kv"]})
+    batch = _batch()
+    scheduled = batch.per_request_input_metadata
+
+    cut = engine._skip_cached_prefix(batch, RID, _inputs())
+
+    assert (cut.chunk_start, cut.is_final_chunk) == (96, True)
+    stamped = batch.per_request_input_metadata[RID]
+    assert (stamped.chunk_start, stamped.is_final_chunk) == (96, True)
+    assert scheduled == {}, "the stamp wrote through to the scheduled batch's metadata"
 
 
 def test_the_smallest_answer_wins():

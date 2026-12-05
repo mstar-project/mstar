@@ -171,6 +171,30 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(name, overr
     _assert_equal_per_key(serving_resources(model, deployment), expected, kv_dtype)
 
 
+@pytest.mark.parametrize(
+    "name, overrides", [d for d in GLM_DEPLOYMENTS if d.values[0].startswith("glm5_next")],
+)
+def test_the_published_configs_open_the_prefix_cache_unless_mtp_is_on(name, overrides):
+    """The shipped configs key the prompts above one rank (``prefix_cache_tp``) and keep KDA snapshots
+    (``prefix_slots``), so their KV cache and KDA pool open. Under MTP the prompts key nothing yet, and the draft seed,
+    which a hit can't restore, keeps the node's caches shut, so the KDA pool allocates no snapshots."""
+    from mstar.engine.resources.kv.config import opening_prefix_caches
+    from mstar.model.base import keyed_labels
+    from mstar.validation.resources import _unskippable_resources
+
+    deployment = glm_config(name, overrides)
+    model = Glm5NextModel("x", **deployment["model_kwargs"])
+    specs = serving_resources(model, deployment)
+    by_key = {spec.resource_key: spec for spec in specs}
+    mtp = model.config.mtp_num_draft_tokens > 0
+    assert by_key[KV_CACHE].config.prefix_cache_tp
+    assert by_key[KDA_STATE].config.prefix_slots == 64
+    assert bool(keyed_labels(model)) is not mtp
+    opened = opening_prefix_caches(specs, {"LLM": deployment["node_groups"][0]["tp_size"]}, checkpoint_named=True)
+    assert opened == (set() if mtp else {KV_CACHE, KDA_STATE})
+    assert list(_unskippable_resources(specs, model)) == []
+
+
 @_MODELS
 def test_declarations_have_no_problems(variant, k):
     model = _model(variant, k)
