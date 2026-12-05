@@ -98,6 +98,8 @@ class ArrayHandle(StepHandle):
     rope_dtype: torch.dtype | None = None
     # the cause `write` is refused with on an append-only array's handle; None leaves it "no layout yet"
     _write_refused: str | None = None
+    # whether a step may set `eager_add`: this storage can run the array's calls outside the captured graph
+    takes_eager_add = False
     # what a region run eagerly inside the open step sets aside while its own calls answer to its step
     # (`begin_region`); None where they count as the open step's
     _step_calls: tuple[str, ...] | None = None
@@ -161,7 +163,7 @@ class ArrayHandle(StepHandle):
         self._segments = segments_of(declared, step) or ()
         if self._segments:
             self.label = self._segments[0].label
-        # on a replay too, whose `eager_add` adds still run
+        # on a replay too, whose `eager_add` calls still run
         self._keep = declared.keep
         self._capturing = step.ctx.capture
         for calls in (self._kept, self._scratch, self._read, self._read_unwritten, self._updated):
@@ -175,7 +177,11 @@ class ArrayHandle(StepHandle):
         self._check_step(declared, self._segments, step.ctx)
 
     def check_step(self, step) -> None:
+        declared = step.state[self.name]
         if step.ctx.replays:
+            # a replay's calls ran in its graph, unseen here, but an eager_add step's ran here
+            if self._keep and declared.eager_add:
+                self._check_covered(declared, step.ctx)
             return
         self.verify.end(step.ctx)
         if not self._keep:
@@ -190,8 +196,13 @@ class ArrayHandle(StepHandle):
         if self._unwritten():
             raise self._refusal(f"the step ends with layer {self._held_layer}'s add unread, on a kernel that takes k "
                                 "and v at the read, so nothing keeps it")
-        declared = step.state[self.name]
-        if not self._calls_cover(declared, step.ctx):
+        # a capture runs the forward alone, and an eager_add step's calls run outside it
+        if declared.eager_add and step.ctx.capture:
+            return
+        self._check_covered(declared, step.ctx)
+
+    def _check_covered(self, declared: ArrayStep, ctx) -> None:
+        if not self._calls_cover(declared, ctx):
             rows = [
                 segment.request_id for segment in self._segments if segment.span
                 and (segment.request_id, segment.label) not in declared.placeholders
@@ -270,6 +281,8 @@ class ArrayHandle(StepHandle):
                                 f"{sorted(declared_labels)}")
         if declared.advance is not None or declared.position_ids is not None:
             _positions(self, "a step sets advance or position_ids, and the array declares no positions")
+        if declared.eager_add and not self.takes_eager_add:
+            raise self._refusal("a step sets eager_add, and this array's calls run only in the forward")
         if declared.starts and self.array.start_lengths is None:
             raise self._refusal("a step names starts, and the array declares no start_lengths")
         self._check_storage(declared, segments, ctx)
@@ -281,8 +294,8 @@ class ArrayHandle(StepHandle):
     @abstractmethod
     def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
         """Refuse what ``declared`` asks of this array's storage that it can't do."""
-        if declared.placeholders or declared.eager_add:
-            raise self._refusal("a step sets placeholders or eager_add, and the array has no paged entries to add to")
+        if declared.placeholders:
+            raise self._refusal("a step sets placeholders, and the array has no paged entries to hold a place in")
 
     def _check_open(self, call: str) -> None:
         if not self._open:

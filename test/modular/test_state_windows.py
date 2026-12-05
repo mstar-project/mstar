@@ -356,7 +356,7 @@ def test_a_ring_takes_no_kernel_settings():
 class _Submodule:
     """What the engine's build asks of a node's submodule."""
 
-    forward = forward_batched = None
+    forward = forward_batched = after_forward = None
 
     def requires_grad_(self, flag):
         return self
@@ -427,7 +427,7 @@ def test_flex_refuses_partial_blocks_and_packed_queries(read, message):
     ([Segment("a", "main", TPF - 1)], {}, "row a adds 127 entries, and a ring step adds one frame of 128 per row"),
     (None, {"forks": (Fork(src="main", dst="main", at="end"),)}, "a step forks a ring"),
     (None, {"keep": False}, "keep=False on a ring"),
-    (None, {"eager_add": True}, "a step sets placeholders or eager_add"),
+    (None, {"eager_add": True}, "a step sets eager_add, and this array's calls run only in the forward"),
 ], ids=["span", "forks", "scratch", "eager_add"])
 def test_a_ring_step_adds_one_frame_per_row(segments, declared, message):
     handle, _, _ = _ring()

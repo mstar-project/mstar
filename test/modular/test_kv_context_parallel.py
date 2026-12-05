@@ -260,7 +260,7 @@ class _DependentSpec(NodeResourceSpec):
 
 
 class _Submodule:
-    forward = forward_batched = None
+    forward = forward_batched = after_forward = None
 
     def requires_grad_(self, flag):
         return self

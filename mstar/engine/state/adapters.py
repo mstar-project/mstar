@@ -2021,6 +2021,7 @@ class PagedArrayHandle(ArrayHandle):
     `Resolved` gives it."""
 
     _write_refused = "write on an append-only array"
+    takes_eager_add = True
     # the one class of formats a state op's kernel addresses these pages in, and the pool layout it takes
     page_format: ClassVar[type[PagedFormat]] = PagedNHD
     page_layout: ClassVar[KVLayout] = KVLayout.NHD
@@ -2051,10 +2052,6 @@ class PagedArrayHandle(ArrayHandle):
         self._ops = [(resolved.resource_of[bound.key], bound) for bound in bindings]
         # whether the add in `_held` is kept
         self._held_kept = False
-
-    def _calls_cover(self, declared: ArrayStep, ctx) -> bool:
-        # a capture opens the handles once around `preprocess`, where `eager_add` adds run, and again around the forward
-        return bool(self._kept) or (declared.eager_add and ctx.capture)
 
     def _uncovered(self, rows: list[int]) -> ValueError:
         if self._region_rows:
@@ -2690,6 +2687,7 @@ class ValueHandle(ArrayHandle):
     """The calls on a Value: its updates, which run in place on one layer's block, and reads and writes of whole
     fields."""
 
+    takes_eager_add = True
     _step_calls = (*STEP_CALLS, "_written")
 
     def __init__(
@@ -2732,6 +2730,9 @@ class ValueHandle(ArrayHandle):
         if not declared.keep:
             raise self._refusal("keep=False on a Value with tensor fields, whose entry has no saved copy to return to, "
                                 "until saved copies exist")
+        if declared.eager_add and not self._step_written:
+            raise self._refusal("a step sets eager_add on a Value whose update ops write every field, and those run in "
+                                "the forward")
         super()._check_storage(declared, segments, ctx)
 
     def block(self, field: str, layer: int) -> torch.Tensor:
