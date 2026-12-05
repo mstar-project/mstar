@@ -1011,14 +1011,10 @@ Resource specs
 ~~~~~~~~~~~~~~
 
 The engine builds these specs from ``declare_state``, and a deployment tunes them under the
-declared names. A model that hasn't moved to declarations still writes them by hand in
-``get_node_resources``, which returns a flat list of ``NodeResourceSpec`` objects and is
-``[]`` by default. A new model package declares its state through the contract and is listed
-in ``PORTED`` in ``test/modular/test_state_lint.py``, which fails a package that is on
-neither ``PORTED`` nor its frozen ``UNPORTED`` list. ``get_node_resources`` remains for the
-packages on ``UNPORTED``, and the lint refuses it in a ported file. When the contract can't
-declare a model's state yet, the mask or op and its binding in ``adapters.py`` land first, in their own PR. Every spec
-has these common members:
+declared names. A new model package declares its state through the contract and is listed
+in ``PORTED`` in ``test/modular/test_state_lint.py``, which fails a package that isn't. When
+the contract can't declare a model's state yet, the mask or op and its binding in
+``adapters.py`` land first, in their own PR. Every spec has these common members:
 
 - ``resource_key`` is the name of this resource. Three places use this name, and all three
   must agree: the layers bind to it, ``declare_step`` uses it as the key of its
@@ -1801,10 +1797,9 @@ only when the serving YAML has a ``resources: lora:`` block. Orpheus is the refe
 ``root_path`` is the root's attribute path in the node submodule (``"model"`` by
 default), and ``adapters`` names the adapters a checkpoint ships for the root
 (Phi-4-multimodal's ``vision`` and ``speech``). No model builds a ``LoraSpec`` itself.
-The state lint (``test/modular/test_state_lint.py``) refuses ``get_node_resources`` in a
-ported model, and any import in a ported model from ``mstar.model.components.lora`` or
-below but ``LoraRoot``, ``AdapterRoot`` and ``PER_SEGMENT``. It also refuses, in any model
-file outside the bridge (``mstar/model/base.py`` and
+The state lint (``test/modular/test_state_lint.py``) refuses any import in a ported model
+from ``mstar.model.components.lora`` or below but ``LoraRoot``, ``AdapterRoot`` and
+``PER_SEGMENT``. It also refuses, in any model file outside the bridge (``mstar/model/base.py`` and
 ``mstar/model/components/lora/modules.py``, with ``tests`` folders skipped), a call to
 ``declared_lora_spec``, ``module_lora_spec`` or ``join_lora_specs`` and a built
 ``LoraSpec``.
@@ -2690,12 +2685,12 @@ engine running a node's forwards one at a time, in stream order. The diffusion l
 prefetched seeds are memos, its latents and solver state are loop-back edges, and a code
 predictor's frame-local KV is scratch.
 
-A model on the contract reads no ``node_resources``, ``engine_inputs.resources``,
-``request_state`` or ``per_request_states``, imports the engine only through
+A model on the contract reads no ``node_resources`` or ``engine_inputs.resources``, imports
+the engine only through
 ``mstar.engine.state`` and defines no ``bind_resources``; ``test/modular/test_state_lint.py``
 holds each ported package to that.
 
-``ModelInputsFromEngine`` carries six other useful fields:
+``ModelInputsFromEngine`` carries five other useful fields:
 
 - ``step`` is this step's ``SubmoduleStep``. A forward that must match its own declaration
   reads it here instead of computing the same information again.
@@ -2708,7 +2703,6 @@ holds each ported package to that.
   rows after them are padding that a replay adds to reach the bucket shape. It is
   ``None`` when nothing was padded, so every row is real. Read it instead of assuming
   anything about the padding rows' own inputs.
-- ``per_request_states`` is a ``Mapping`` that is resolved on first read.
 - ``piecewise_runners`` holds the piecewise CUDA-graph runners, keyed by region name.
 
 The shared layers take their layer id in the constructor. ``ParallelGatedDeltaNet`` and

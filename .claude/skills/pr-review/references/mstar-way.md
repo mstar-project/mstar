@@ -58,7 +58,7 @@ step's own data, not as a side field every consumer must remember to apply.
 | Data arrives over time, from any producer, at a rate the consumer doesn't control | a streaming edge into the consuming node: a `Connection` with a chunk policy, buffered in a `StreamBuffer`. A node whose stream hasn't delivered is not ready yet: readiness, not a new state. |
 | Two parts of a request advance at their own rates | async partitions joined by streaming edges. |
 | Different phases or inputs need different computations | separate graph walks, the conductor moving the request between them; walks that should share a batch are combined walks. |
-| Engine-owned state at any scope: across one request's runs (KV, recurrent state), across requests (cached prefixes, an adapter pool), or the whole deployment's | a declared resource (`get_node_resources`, each step's effect in `declare_step`). The engine admits, plans, commits, evicts, offloads, prefix-caches and applies backpressure; `fingerprint()` keys every cache derived from it. Never a tensor, dict or cache owned by the model, worker or engine, and never a new state machine beside it. |
+| Engine-owned state at any scope: across one request's runs (KV, recurrent state), across requests (cached prefixes, an adapter pool), or the whole deployment's | a declared resource (`declare_state`, each step's effect in `declare_step`). The engine admits, plans, commits, evicts, offloads, prefix-caches and applies backpressure; `fingerprint()` keys every cache derived from it. Never a tensor, dict or cache owned by the model, worker or engine, and never a new state machine beside it. |
 | A resource needs a different access pattern (a window, a sparse selection, a layout, another tier) | a new resource kind or a variant of one in `mstar/engine/resources/`. Variants of one role are one resource with the difference as config or a backend, not sibling copies of a lifecycle. |
 | Which requests run this step, and how big each step is | the micro-scheduler (`can_batch`, `input_seq_len`, budgets). It never decides that a node runs again for a request; that is the graph's job. |
 | Something is done | `check_stop` returning loop names, or the walk ending. Aborts, failures and disconnects use the existing teardown paths. |
@@ -74,7 +74,7 @@ fails. Judge a primitive by its cheapest use, not one expensive variant.
 ## 3–4. Declaration and primitive extensions
 
 Write what a model would declare (walks with nodes, `Loop`s and edges; partitions and `Connection`s;
-`get_node_resources` and `declare_step`; `check_stop`) and the per-model adoption cost as a list. The
+`declare_state` and `declare_step`; `check_stop`) and the per-model adoption cost as a list. The
 target is declarations only; if the feature fits in declarations, the shared-layer diff should be
 close to empty.
 
@@ -204,7 +204,7 @@ Paths are on `main`; grep the symbol if a file has moved.
 - Examples: Qwen3-Omni (thinker → talker), `nemotron_duplex`, Orpheus, fish_s2_pro.
 
 **State** (`mstar/engine/resources/`)
-- `Resource` (`base.py`): engine-owned state a node declares in `Model.get_node_resources`
+- `Resource` (`base.py`): engine-owned state a node declares in `Model.declare_state`
   (`NodeResourceSpec`, `spec.py`); each step's effect in `NodeSubmodule.declare_step`. The engine
   runs admit → plan → forward → commit (`step.py`); admission failure is backpressure the scheduler
   resolves by eviction or offload. Cross-request hooks: `fingerprint()`, the prefix-cache contract,

@@ -7,7 +7,7 @@ Start with one prompt, one output, and a single GPU. For Orpheus, a speech model
 
 ## What you will create {#what-you-will-create}
 
-Create a package under `mstar/model/<name>/`. Keep checkpoint configuration and weights, the model class, and the node submodules together. A [legacy package](/contributing/legacy-resources) can help you understand a checkpoint. Use the [state contract](/contributing/state-contract) for a new port.
+Create a package under `mstar/model/<name>/`. Keep checkpoint configuration and weights, the model class, and the node submodules together. Use the [state contract](/contributing/state-contract) for a new port.
 
 ### Overview {#overview}
 
@@ -65,7 +65,7 @@ A host-only `Value` stays on the host. A paged array uses its name for the KV po
 
 A label names a logical cache stream. A span counts positions written or read in one step. At intake, describe each label’s prompt spans, decode growth and bounds in the request state layout. The engine uses that layout to size admission and index reusable prefixes.
 
-For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv). For a port with block-causal masking, key padding, or a compaction step, see the [legacy layout comparisons](/contributing/legacy-resources#hand-written-specs).
+For attention, decide whether the context [persists across steps](/contributing/state-contract#attention), [exists only within the forward](/contributing/state-contract#ragged-attention), or [has a bounded lifetime](/contributing/state-contract#bounded-kv).
 
 <a id="cross-request-prefix-reuse"></a>
 <a id="two-samplers-on-one-node"></a>
@@ -93,7 +93,7 @@ For attention, decide whether the context [persists across steps](/contributing/
 | Padded keys in a packed segment | A key-prefix read with each segment’s valid key count. Padded keys stay invisible even if queries extend to the end of the packed segment. | [Pick an attention read](/contributing/state-contract#attention) |
 | Block-causal attention over a KV cache | The position of each block boundary with the KV span. Query rows attend to the current block and earlier committed blocks. | [Pick an attention read](/contributing/state-contract#attention) |
 | A long stream read through a fixed window | A bounded cache, which keeps the trailing context for the next chunk. An unbounded stream with a fixed `Window` read holds a slot for its lifetime. | [Bound a stream’s history](/contributing/state-contract#bounded-kv) |
-| A fixed sink plus the trailing window in contiguous storage | A `Bidirectional(kept_window=True)` read with the layout's `kept_windows`, as LingBot-World's DiT declares. The engine holds it in the rolling store, which compacts both. | [Pick an attention read](/contributing/state-contract#attention) · [Legacy layout reference](/contributing/legacy-resources) |
+| A fixed sink plus the trailing window in contiguous storage | A `Bidirectional(kept_window=True)` read with the layout's `kept_windows`, as LingBot-World's DiT declares. The engine holds it in the rolling store, which compacts both. | [Pick an attention read](/contributing/state-contract#attention) |
 | Frames of a stream read through a window of frames | `FrameWindow` reads, held in a ring of frames per session and read through FlexAttention, as Waypoint's DiT declares. | [Pick an attention read](/contributing/state-contract#attention) |
 | Per-request tensors whose shapes follow the request, such as VAE caches | A sized Value (`largest=`), admitted by each request's bytes. | [Recurrent state](/contributing/state-contract#recurrent-state) |
 | Per-request LoRA adapters | The supported node weight roots, returned from `lora_roots`. The deployment allocates slots and names the adapters under `resources.lora`. | [LoRA weights](/contributing/state-contract#lora-pool) · [Adapter configuration](/models/lora#configure) |
@@ -284,8 +284,6 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
 
-- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it; the state lint refuses it in a ported file.
-
 - `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
 
 - `kernel_settings() → dict[str, dict[str, Any]]`. Return default kernel and capacity overrides keyed by declaration, read or update name.
@@ -359,8 +357,6 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 - `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to the layers that use them. Return no value.
 
 - `bind_node_state(handles: Mapping[str, Any]) → None`. Bind the declared handles by name to the submodule and its layers. Return no value.
-
-- `request_state(request_id: str) → PerRequestState`. Return the per-request record, creating it on first access.
 
 - `get_device()`. Return the device of the node’s parameters.
 

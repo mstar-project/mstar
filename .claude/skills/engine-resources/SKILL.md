@@ -9,7 +9,7 @@ A resource's `plan` writes device buffers that a captured graph later reads, whi
 
 ## Declared state and the table below
 
-A model declares the state it keeps between steps in `declare_state` and any other resource in `get_node_resources` (AGENTS.md invariant 1). For declared state, the engine builds the resources in `mstar/engine/state/adapters.py`, whose `BINDINGS` lists the reads and updates it can build today, so a model on the contract doesn't name the specs below for its state. Read this skill to write or change a resource, or to add a binding to that layer.
+A model declares the state it keeps between steps in `declare_state` (AGENTS.md invariant 1). For declared state, the engine builds the resources in `mstar/engine/state/adapters.py`, whose `BINDINGS` lists the reads and updates it can build today, so a model on the contract doesn't name the specs below for its state. Read this skill to write or change a resource, or to add a binding to that layer.
 
 ## Which resource for which state
 
@@ -28,7 +28,7 @@ Entries marked *open PR* are not on `main` yet. Check the checkout; if your port
 | per-request adapter weights (LoRA) | `LoraSpec` / `LoraAdapterPool` | a slot per resident adapter, held for a request's lifetime; the step's tokens grouped by slot for the kernels |
 | frame rings (Waypoint) | `RingKVManager` | to be merged into bounded KV |
 
-A resource a deployment turns on (LoRA) sets `NodeResourceSpec.opt_in` and is declared in `get_node_resources` like any other; it is built only when the serving YAML's `resources:` names it. A resource whose nodes share no state, and may sit in different lockstep instances (a vision tower beside a TP LLM), sets `NodeResourceSpec.per_node`: `serving_resources` splits it into an instance per node (`for_node`), keyed `<key>@<node>` in every process, so the conductor opens a request with a config under each instance's key; the YAML block names the declared key. A resource whose step on a node is just the node's segments sets `Resource.steps_from_segments`, and the node declares nothing for it: the engine adds the step from the node's segments (`with_segment_steps`), and a piecewise region's runner does the same from the region's own segments.
+A resource a deployment turns on (LoRA, which the bridge builds from `lora_roots`) sets `NodeResourceSpec.opt_in`, and it is built only when the serving YAML's `resources:` names it. A resource whose nodes share no state, and may sit in different lockstep instances (a vision tower beside a TP LLM), sets `NodeResourceSpec.per_node`: `serving_resources` splits it into an instance per node (`for_node`), keyed `<key>@<node>` in every process, so the conductor opens a request with a config under each instance's key; the YAML block names the declared key. A resource whose step on a node is just the node's segments sets `Resource.steps_from_segments`, and the node declares nothing for it: the engine adds the step from the node's segments (`with_segment_steps`), and a piecewise region's runner does the same from the region's own segments.
 
 A resource that holds per-request state gives models operations driven by the step (`gather` / `scatter_`, `attend` over the current plan). It never asks a model to index its storage or to hold and select rows of its plans.
 
