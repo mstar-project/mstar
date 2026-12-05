@@ -53,6 +53,7 @@ from mstar.model.glm52.tests.testing import (  # noqa: E402
     bind_cpu_state,
     build_cpu_resources,
     close_step,
+    index_topk,
     install_cpu_rope,
     open_step,
 )
@@ -368,6 +369,86 @@ def test_decode_across_topk_prefix_property_and_divergence():
     for i in range(4, 7):  # decode steps 3..5: beyond topk
         assert not torch.equal(sparse_logits[i], dense_logits[i]), f"step {i}"
         assert torch.isfinite(sparse_logits[i]).all()
+
+
+def _slot_positions(slots, pages, page_size):
+    """Request positions of latent-cache slots, by the request's pages."""
+    where = {int(p): j for j, p in enumerate(pages.tolist())}
+    return [where[int(s) // page_size] * page_size + int(s) % page_size for s in slots]
+
+
+def _masked_reference(cache, pages, page_size, n_keys, picked, query, scale, rank):
+    """Dense MQA over a request's first ``n_keys`` cached latents with every position outside
+    ``picked`` masked; shares no code with dsa/paged.py or sparse_mla."""
+    pos = torch.arange(n_keys)
+    flat = cache[pages[pos // page_size].long(), pos % page_size].float()
+    mask = torch.full((n_keys,), float("-inf"))
+    mask[picked] = 0.0
+    weights = ((query.float() @ flat.T) * scale + mask).softmax(-1)
+    return weights @ flat[:, :rank]
+
+
+def test_decode_past_topk_matches_an_independent_reference(monkeypatch):
+    """Past index_topk the FULL layer picks the reference indexer's top index_topk positions over the keys on the
+    latents' pages, and every layer attends a dense softmax masked to them."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
+    index_pass, attend = Glm52MLAAttention._index_pass, DSAManager.attend
+    selected, attended = [], []
+
+    def checked_index_pass(self, hidden, q_c, position_ids):
+        picks = index_pass(self, hidden, q_c, position_ids)
+        if self.indexer is not None and picks is not None:
+            dsa = self.index._dsa
+            ctx = dsa.current(self.index.label)
+            n, page = ctx.host_pos[0] + 1, ctx.page_size
+            pos = torch.arange(n)
+            plane_idx = self.index._pool_layer[self.index._layer_id(self.layer)]
+            plane = dsa._need_kv().aux_view(INDEX_PLANES, plane_idx)
+            keys = plane[ctx.pages[pos // page].long(), pos % page]
+            q, w = self.indexer.compute_query(q_c, hidden, position_ids)
+            want = index_topk(q, w, keys, position_ids, ctx.topk)[0]
+            assert sorted(_slot_positions(picks[0, :ctx.topk], ctx.pages, page)) == sorted(want.tolist()), n
+            selected.append(n)
+        return picks
+
+    def checked_attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label=None):
+        out = attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label)
+        ctx = self.current(label)
+        n, page = ctx.host_pos[0] + 1, ctx.page_size
+        picked = _slot_positions(slots[0, :ctx.topk], ctx.pages, page)
+        assert len(picked) == ctx.topk < n  # a strict subset of the keys the row sees
+        query = torch.cat([q_nope, q_pe], dim=-1)[0]
+        args = (latent_layer, ctx.pages, page, n)
+        ref = _masked_reference(*args, picked, query, sm_scale, q_nope.shape[-1])
+        torch.testing.assert_close(out[0].float(), ref, rtol=1e-5, atol=1e-5)
+        # discrimination: attending every key the row sees must not match
+        dense = _masked_reference(*args, list(range(n)), query, sm_scale, q_nope.shape[-1])
+        assert not torch.allclose(out[0].float(), dense, rtol=1e-3, atol=1e-3)
+        attended.append(n)
+        return out
+
+    monkeypatch.setattr(Glm52MLAAttention, "_index_pass", checked_index_pass)
+    monkeypatch.setattr(DSAManager, "attend", checked_attend)
+    driver = _Driver(sub, cfg, page_size=4)
+    _serve_steps(driver, torch.tensor([5, 9, 2]), torch.tensor([7, 1, 8, 3, 6, 4]))
+    # contexts 5..9 select: the FULL layer picks, the FULL and the SHARED layer attend
+    assert selected == [5, 6, 7, 8, 9]
+    assert attended == [n for n in range(5, 10) for _ in (0, 1)]
+
+
+def test_prefill_score_chunks_join_at_their_boundaries():
+    """Prefill rows score in chunks under ``prefill_score_bytes``: the boundaries move no logit."""
+    cfg = _longctx_reduced_cfg(topk=4)
+    sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=2), config=cfg)
+    tokens = torch.tensor([5, 9, 2, 7, 1, 8, 3, 6, 4, 11, 13])
+    whole = _Driver(sub, cfg, page_size=4)
+    logits_whole = whole.step("prefill", tokens)
+    whole.runner.remove_request("r0")
+    # 3 rows of 11 keys' scores a chunk: 11 rows in 3, 3, 3, 2
+    driver = _Driver(sub, cfg, page_size=4)
+    driver.resources[INDEX_KEYS].config.prefill_score_bytes = 4 * 11 * 3
+    torch.testing.assert_close(driver.step("prefill", tokens), logits_whole, rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
