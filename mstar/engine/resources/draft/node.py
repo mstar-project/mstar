@@ -92,11 +92,13 @@ def drafter_step(step, graph_walk: str, share: DrafterShare | None):
     steps.update((key, replace(resource_step)) for key, resource_step in own.items())
     state = step.state
     if graph_walk == share.verify_walk and share.settling_values:
-        state = {
-            name: replace(declared, verify=True) if name in share.settling_values and not declared.verify
-            else declared
-            for name, declared in state.items()
-        }
+        # the set is found at load; the declarations are the step's own (they may carry its segments or host
+        # fields), so each verify step marks them afresh
+        state = dict(state)
+        for name in share.settling_values:
+            declared = state.get(name)
+            if declared is not None and not declared.verify:
+                state[name] = replace(declared, verify=True)
     out = replace(step, steps=steps, state=state)
     # the handles of the state an expanded step declares, which `replace` leaves behind
     out.set_state_handles(step.state_handles)
