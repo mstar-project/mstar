@@ -63,7 +63,7 @@ def state_declaration_problems(model: "Model") -> list[str]:
     problems += _value_problems(arrays, model.kv_labels())
     for declared in declarations:
         if isinstance(declared, Sampler):
-            problems += _sampler_problems(declared)
+            problems += _sampler_problems(declared, arrays)
         elif isinstance(declared, SeqShard):
             problems += _shard_problems(declared, arrays, walks, combined)
     return problems
@@ -346,13 +346,22 @@ def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str
     return problems
 
 
-def _sampler_problems(sampler: Sampler) -> list[str]:
+def _sampler_problems(sampler: Sampler, arrays: Sequence[Array]) -> list[str]:
+    """A sampler that verifies ``k`` drafts sits on nodes each with an array whose verify steps hold ``k + 1``
+    entries: the array a verify step settles by the count `verify` returns."""
     where = f"Sampler {sampler.name!r}"
     problems = []
     if sampler.vocab_size < 1:
         problems.append(f"{where}.vocab_size must be at least 1, got {sampler.vocab_size}")
     if sampler.draws < 1:
         problems.append(f"{where}.draws must be at least 1, got {sampler.draws}")
+    if sampler.verify:
+        problems += [
+            f"{where}.verify: {sampler.verify}, and no array on {node!r} has a verify_span of "
+            f"{sampler.verify + 1} or more"
+            for node in sorted(sampler.nodes)
+            if not any(node in array.nodes and array.verify_span > sampler.verify for array in arrays)
+        ]
     return problems
 
 

@@ -493,6 +493,7 @@ class SamplerHandle(StepHandle):
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
         return ValueError(f"Sampler {self.name!r}: {cause}")
@@ -504,6 +505,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._step = step
 
     def check_step(self, step) -> None:
         # a step that keeps no row's sample may skip the kernel: an eager prefill short of its last chunk
@@ -520,6 +522,7 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._step = None
 
 
 class ShardHandle(StepHandle):
@@ -725,6 +728,26 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"sample number {s._drawn} in one step, and draws is {s.sampler.draws}")
     return s.resource.sample(list(s.rows), logits=logits)
+
+
+@torch.compiler.disable
+def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
+    V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
+    ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
+    ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
+    each kept row's sampling state."""
+    if not s._open:
+        raise s._refusal("verify in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("verify on a sampler that declares no drafts to verify")
+    if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
+        # the rows' entries past what they keep would stay
+        raise s._refusal("verify in a step that runs no array's verify step")
+    s._drawn += 1
+    if s._drawn > s.sampler.draws:
+        raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
+    return s.resource.verify(list(s.rows), logits, drafts)
 
 
 @torch.compiler.disable

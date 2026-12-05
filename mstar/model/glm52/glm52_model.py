@@ -230,8 +230,10 @@ class Glm52Model(ByteLevelTextOutput, Model):
         state = [
             Array(KV, nodes=nodes, layers=layers, entry=entry, max_len=self.context_limit(), verify_span=k + 1,
                   reads={ATTN: Read(mask=mask, op=op)}, positions=Positions(rope=rope)),
-            # min-p only where the checkpoint defaults it; elsewhere a request's min_p > 0 is refused at admission
-            Sampler(SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, min_p=bool(self.sampling_defaults.get("min_p"))),
+            # min-p only where the checkpoint defaults it; elsewhere a request's min_p > 0 is refused at admission.
+            # Under MTP a decode step verifies its k drafts on the sampler, which then takes no repetition penalty.
+            Sampler(SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, min_p=bool(self.sampling_defaults.get("min_p")),
+                    penalty=not k, verify=k),
         ]
         if cfg.dsa_long_context:
             full = frozenset(i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i))
@@ -344,14 +346,7 @@ class Glm52Model(ByteLevelTextOutput, Model):
         if prompt is None:
             return {}
         # read here, in the data worker: a bad knob is the client's 400 before any work
-        sampling = self.get_request_resource_configs([], [], kwargs)[SAMPLER]
-        if self.config.mtp_num_draft_tokens > 0:
-            # refused here as a 400; prepare_inputs would refuse it as a 500
-            if sampling.temperature != 0 or sampling.repetition_penalty != 1:
-                raise ValueError(
-                    f"MTP drafting is greedy only (temperature={sampling.temperature}, "
-                    f"repetition_penalty={sampling.repetition_penalty}); serve with mtp_num_draft_tokens: 0"
-                )
+        self.get_request_resource_configs([], [], kwargs)
         if self._tokenizer_mode == "byte":
             # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO.
             vocab = self.config.vocab_size
@@ -410,10 +405,6 @@ class Glm52Model(ByteLevelTextOutput, Model):
             **self.sampling_defaults,
             **{k: model_kwargs[k] for k in SAMPLING_KEYS if k in model_kwargs},
         }
-        if self.config.mtp_num_draft_tokens > 0 and "temperature" not in model_kwargs:
-            # greedy by default under MTP, so a request that names no temperature serves
-            # rather than being refused; an explicit temperature > 0 still is
-            params["temperature"] = 0.0
         return {SAMPLER: SampleSettings(**params)}
 
     def request_kwargs(self) -> frozenset[str]:

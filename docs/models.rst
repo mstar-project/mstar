@@ -88,7 +88,7 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``zai-org/GLM-5.2-FP8``
      - GLM-5.2 (753B/40B): MLA + DSA MoE causal LM, fp8 block-scale weights, TP8.
        ``model_kwargs.kernels`` is ``auto`` (the tuned kernels) or ``reference``, the numerics
-       anchor, served eager. ``configs/glm52_tp8_mtp.yaml`` drafts with MTP k=3 (greedy only).
+       anchor, served eager. ``configs/glm52_tp8_mtp.yaml`` drafts with MTP k=3.
    * - ``orpheus``
      - ``canopylabs/orpheus-3b-0.1-ft``
      - TTS: Llama 3.2 3B LLM emitting audio tokens + SNAC 24 kHz decoder.
@@ -599,7 +599,8 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   the conductor never fetches it, and without it the same values apply. A request may set
   ``temperature``, ``top_p``, ``top_k``, ``min_p``, ``repetition_penalty``,
   ``penalize_prompt`` and ``ignore_eos``. ``min_p`` above 0 is refused, since neither
-  checkpoint defaults one. With MTP drafting, only greedy, unpenalized sampling is served.
+  checkpoint defaults one. With MTP drafting a repetition penalty is refused; GLM-5.2 verifies its drafts at the
+  request's own sampling settings, and GLM-5.3-Flash serves only greedy requests.
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or
   ``max_seq_len`` with ``dsa_long_context``). GLM-5.3-Flash holds contexts to
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,

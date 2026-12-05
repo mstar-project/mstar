@@ -40,6 +40,7 @@ from mstar.engine.state import (
     Value,
     Window,
 )
+from mstar.engine.state.analysis import _sampler_problems
 from mstar.engine.state.contract import Mask, Op
 
 _ENTRY = KVEntry(heads=4, head_dim=8)
@@ -360,6 +361,30 @@ def test_a_scalar_field_has_no_kv_layout():
 def test_a_sampler_refuses_a_repetition_window_that_is_not_an_int_of_at_least_zero(window):
     with pytest.raises(ValueError, match="repetition_window must be an int >= 0"):
         Sampler("s", nodes={"n"}, vocab_size=8, repetition_window=window)
+
+
+@pytest.mark.parametrize("fields", [{"penalty": True}, {"eos_ids": (2,)}, {"repetition_window": 4}])
+def test_a_verifying_sampler_refuses_what_reads_its_tokens_one_draw_at_a_time(fields):
+    with pytest.raises(ValueError, match="a sampler that verifies drafts takes no penalty, eos_ids or"):
+        Sampler("s", nodes={"n"}, vocab_size=8, verify=2, **{"penalty": False, **fields})
+    assert Sampler("s", nodes={"n"}, vocab_size=8, verify=2, penalty=False).verify == 2
+
+
+@pytest.mark.parametrize("verify", [-1, 2.0, None])
+def test_a_sampler_refuses_a_draft_count_that_is_not_an_int_of_at_least_zero(verify):
+    with pytest.raises(ValueError, match="verify must be an int >= 0"):
+        Sampler("s", nodes={"n"}, vocab_size=8, penalty=False, verify=verify)
+
+
+def test_a_verifying_sampler_sits_on_nodes_whose_array_verifies_its_block():
+    """A verify step settles its array by the count `verify` returns, out of a block of ``verify + 1``."""
+    sampler = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=2)
+    assert _sampler_problems(sampler, [_array(verify_span=3)]) == _sampler_problems(sampler, [_array(verify_span=4)])
+    assert _sampler_problems(sampler, [_array(verify_span=4)]) == []
+    for arrays in ([_array()], [_array(verify_span=2)], [_array(verify_span=3, nodes={"other"})]):
+        assert _sampler_problems(sampler, arrays) == [
+            "Sampler 's'.verify: 2, and no array on 'LLM' has a verify_span of 3 or more",
+        ]
 
 
 _SSM = Entry({

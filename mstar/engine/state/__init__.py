@@ -33,6 +33,7 @@ from mstar.engine.state.calls import (
     selects,
     settle,
     split_range,
+    verify,
 )
 from mstar.engine.state.contract import (
     Array,
@@ -150,6 +151,7 @@ __all__ = [
     "settle",
     "split_range",
     "state_op",
+    "verify",
 ]
 
 

@@ -701,6 +701,7 @@ class Sampler:
     draws: int = 1                   # draws in each step that lists it
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
+    verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -710,6 +711,13 @@ class Sampler:
         if not (type(self.repetition_window) is int and self.repetition_window >= 0):
             raise ValueError(f"Sampler {self.name!r}.repetition_window must be an int >= 0, got "
                              f"{self.repetition_window!r}")
+        if not (type(self.verify) is int and self.verify >= 0):
+            raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
+        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
+                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+                             f"repetition_window={self.repetition_window}")
 
 
 @dataclass(frozen=True)

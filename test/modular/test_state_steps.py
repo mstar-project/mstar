@@ -606,6 +606,8 @@ def test_a_sampler_becomes_a_sampler_spec():
         resource_key="s", nodes={"LLM"}, vocab_size=8, enable_repetition_penalty=False, enable_min_p=True,
         min_tokens_stop_ids=(1, 2),
     )]
+    verifying = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=3)
+    assert build_specs([verifying])[0].verify_draft_tokens == 3
 
 
 def test_a_block_read_becomes_a_ragged_spec_with_the_default_compile_op():

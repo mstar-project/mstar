@@ -19,14 +19,17 @@ from mstar.engine.resources.sampler.resident import SamplerCells
 from mstar.engine.resources.sampler.utils import (
     FUSED_SAMPLE_MAX_VOCAB,
     AcceleratorGraphableSampler,
+    FilterOrder,
     FusedDrawArgs,
     GenerationHistory,
     Sampler,
     SamplerBuffers,
     SamplingConfig,
+    SamplingRows,
     _rng_offset_stride,
     samples_greedy,
 )
+from mstar.engine.resources.sampler.verify import chain_verify, filtered_probs, greedy_verify
 from mstar.engine.resources.step import ASKS, AdmitOutcome, SlotLease, StepContext
 from mstar.utils.device import DeviceCapability
 from mstar.utils.h2d import PinnedStager
@@ -62,7 +65,9 @@ class SamplerResource(Resource):
         enable_logprobs: bool = False,
         enable_processed_logprobs: bool = False,
         greedy_capture: bool | None = None,
+        verify_draft_tokens: int = 0,
     ):
+        self.verify_draft_tokens = verify_draft_tokens
         self._track_seen_tokens = enable_repetition_penalty
         self._loopback_state = dict(loopback_state or {})
         self._enable_min_p = enable_min_p
@@ -206,6 +211,7 @@ class SamplerResource(Resource):
             enable_logprobs=spec.enable_logprobs,
             enable_processed_logprobs=spec.enable_processed_logprobs,
             greedy_capture=spec.greedy_capture,
+            verify_draft_tokens=spec.verify_draft_tokens,
         )
 
     def build_accelerator_graph_buffers(
@@ -786,16 +792,105 @@ class SamplerResource(Resource):
             rand_offset=offsets, greedy=self._greedy_this_step,
         )
         if by_slot:
-            kept = self._kept_rids
-            bufs.advance_eager_offsets(
-                slots, offsets, _rng_offset_stride(logits.device.type, logits.shape[-1]),
-                keep=None if kept is None else bufs.keep_mask([rid in kept for rid in request_ids]),
-            )
-        # An eager step has no per-step row to scatter from: write the masters
-        # by request, so the next step can still read its token on the device.
-        if self._keep_last_token and by_slot:
-            bufs.write_last_tokens(request_ids, tokens, kept_rids=self._kept_rids)
+            self._advance_eager(request_ids, slots, offsets, _rng_offset_stride(logits.device.type, logits.shape[-1]),
+                                tokens)
         return tokens
+
+    def _advance_eager(self, request_ids, slots, offsets, stride: int, tokens: torch.Tensor) -> None:
+        """After an eager draw at the slots' counters: the step's kept rows move their offsets by ``stride``, and with
+        no per-step row to scatter from, the masters take ``tokens`` by request, so the next step can still read its
+        token on the device."""
+        bufs, kept = self._cg_buffers, self._kept_rids
+        bufs.advance_eager_offsets(
+            slots, offsets, stride, keep=None if kept is None else bufs.keep_mask([rid in kept for rid in request_ids]),
+        )
+        if self._keep_last_token:
+            bufs.write_last_tokens(request_ids, tokens, kept_rids=kept)
+
+    def verify(
+        self, request_ids: list[str], logits: torch.Tensor, drafts: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        """Verify ``drafts`` ``[n, k]`` against the target's ``logits`` ``[n * (k + 1), V]`` (row ``i``'s block from
+        ``i * (k + 1)``) with each request's own settings, as `sample` would draw from them (`sampler.verify`).
+        Returns the tokens ``[n, k + 1]`` and the drafts accepted per row ``[n]``, rank 0's on every rank. The token
+        after each row's accepted drafts goes where `sample` puts its token, and each kept row's offset moves by
+        ``k + 1``, the numbers a verify row draws. Called from the forward with its padded rows, as `sample` is."""
+        n, k = drafts.shape
+        if k != self.verify_draft_tokens or len(request_ids) != n or logits.shape[0] != n * (k + 1):
+            raise ValueError(f"sampler {self.resource_key!r} verifies {self.verify_draft_tokens} drafts a row of the "
+                             f"step's {len(request_ids)}, and got {k} drafts over {n} rows for {logits.shape[0]} rows "
+                             "of logits")
+        offset, slots = self._verify_offsets(request_ids, n, logits.device, sampled=not self._greedy_this_step)
+        if self._greedy_this_step:
+            tokens, accepted = greedy_verify(logits, drafts)
+        else:
+            settings = self._verify_settings(request_ids, n, logits.device)
+
+            def rows(t: torch.Tensor) -> torch.Tensor:
+                # each request's setting on each of its k + 1 rows of logits, stored: the kernels index it by row
+                return t[:, None].expand(-1, k + 1).contiguous().view(-1)
+
+            order = settings.order
+            probs = filtered_probs(
+                logits, rows(settings.temperature), rows(settings.top_k), rows(settings.top_p),
+                None if settings.min_p is None else rows(settings.min_p),
+                None if order is None else FilterOrder(rows(order.top_p_first), rows(order.min_keep)),
+            )
+            tokens, accepted = chain_verify(probs, drafts, settings.seed, offset)
+        # one broadcast for the whole verdict, as `sample` broadcasts its token
+        verdict = self._sampler._broadcast_tokens(torch.cat([tokens, accepted[:, None]], 1))
+        tokens, accepted = verdict[:, : k + 1], verdict[:, k + 1]
+        self._land(request_ids, tokens.gather(1, accepted[:, None]).squeeze(1), k + 1, offset, slots)
+        return tokens, accepted
+
+    def _verify_offsets(
+        self, request_ids: list[str], n: int, device: torch.device, sampled: bool,
+    ) -> tuple[torch.Tensor | None, torch.Tensor | None]:
+        """Each row's offset, and on an eager step over slots the slots, as `sample` reads them: the graph sampler's
+        under capture, the slots' counters on an eager step over slots (so mixing the two never redraws an offset),
+        else the eager sampler's, which only a ``sampled`` draw reads."""
+        cg, bufs = self._cg_sampler, self._cg_buffers
+        if cg is not None:
+            if cg.ingraph_scatter:
+                cg.gather_in_graph()
+            return cg.offset_buf[:n], None
+        if bufs is not None and all(bufs.has_slot(rid) for rid in request_ids):
+            slots, offset = bufs.eager_offsets(request_ids)
+            return offset, slots
+        return (self._sampler.step_offsets(request_ids, device) if sampled else None), None
+
+    def _verify_settings(self, request_ids: list[str], n: int, device: torch.device) -> SamplingRows:
+        """A sampled verify's per-row settings: the graph sampler's under capture, else the eager sampler's rows."""
+        cg = self._cg_sampler
+        if cg is None:
+            settings = self._sampler.row_settings(request_ids, device)
+        else:
+            settings = SamplingRows(
+                cg.temperature_buf[:n], cg.top_k_buf[:n], cg.top_p_buf[:n],
+                None if cg.min_p_buf is None else cg.min_p_buf[:n], cg.seed_buf[:n], cg.order,
+            )
+        if not self._apply_filters_this_step:
+            settings = settings._replace(top_k=torch.zeros_like(settings.top_k), top_p=torch.ones_like(settings.top_p))
+        return settings
+
+    def _land(
+        self, request_ids: list[str], token: torch.Tensor, stride: int, offset: torch.Tensor | None,
+        slots: torch.Tensor | None,
+    ) -> None:
+        """After a verify draw, agreed across the instance: each row's ``token`` goes where `sample` puts its token,
+        and its offset moves by ``stride``, on each of `sample`'s paths. The stride is the node's constant, so every
+        rank advances alike, and a draw never meets the next step's."""
+        cg = self._cg_sampler
+        if cg is not None:
+            cg.offset_buf.add_(stride)
+            if cg.last_token_buf is not None:
+                cg.last_token_buf[: token.shape[0]].copy_(token)
+            if cg.ingraph_scatter:
+                cg.scatter_in_graph(token)
+        elif slots is not None:
+            self._advance_eager(request_ids, slots, offset, stride, token)
+        else:
+            self._sampler.advance_offsets(request_ids, self._kept_rids, stride)
 
     def step_host_rows(self) -> dict[str, torch.Tensor]:
         """The step's log-prob rows. They assume one ``sample`` per step whose
