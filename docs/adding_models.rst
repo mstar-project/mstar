@@ -2300,7 +2300,7 @@ recurrent multi-token kernel (``gated_delta_rule_mtp``) for their outputs, and t
 multi-token short conv (``causal_conv1d_update(..., update_state=False)``), both leaving the
 row's state and conv window as they were. The model declares its GDN ``Value`` with
 ``verify_span=k + 1``, and the engine marks the Value's step on the verify walk as verifying
-(``ArrayStep.verify``, `drafter_step`). Right after the sampler's verify the engine calls the state
+(``ArrayStep.verify``, ``drafter_step``). Right after the sampler's verify the engine calls the state
 contract's ``settle(h, kept)`` on each such Value (``ARNodeSubmodule.draft_verify_step``), with
 each row's kept count on the device, and the GDN update's ``settle`` reruns the delta rule from the
 slot with the rejected tokens' gates closed, the state's one write, and rebuilds each conv window
@@ -2314,10 +2314,10 @@ of a verify step; prompt snapshots (prefill, the chunked kernel) are unaffected.
 The kernel reads a float32 pool only, so a verifying node with another state dtype is refused. The
 engine's drafter path settles GDN's state only (KDA's settle replays at the next verify step from a
 step flag that path doesn't set, and Mamba-2 binds none), so KDA and Mamba-2 are refused there, as
-are mixed splits, more than one label and a pool without a sink. So are a
+are declared splits, more than one label and a pool without a sink. So are a
 worker off CUDA or whose FlashInfer lacks the kernel, and, until the rerun has a TP test, a node
-on more than one rank. It compiles per tile path, which the batch size picks: the resource compiles every one a verify step can reach
-when the walk binds, at startup. Either mode works: a resident verify step gathers each row's slot
+on more than one rank. It compiles per tile path, which the batch size picks: the resource
+compiles every one a verify step can reach when the walk binds, at startup. Either mode works: a resident verify step gathers each row's slot
 off the pool's table in the graph, and replays the rerun its capture recorded.
 
 Every resource on the node states what it can't do, in one ``VerifyCapabilities``: a
