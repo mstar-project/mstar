@@ -2099,7 +2099,7 @@ Speculative decoding (drafting and verifying)
 A node whose decode loop samples one token id per position through ``SamplerResource`` and
 stops through a ``TokenStop`` can draft ``k`` tokens and verify them in one target pass. The
 deployment turns it on with a ``model_kwargs.draft`` block, without which nothing changes.
-The model parses it once in ``__init__`` (``DraftConfig.from_model_kwargs``; unknown keys are
+The model parses it once in ``__init__`` (``DraftConfig.parse``; unknown keys are
 refused), and ``validate_deployment`` parses it again from the serving config and refuses a
 model whose copy differs:
 
@@ -2135,7 +2135,7 @@ What the model writes, and nothing more:
   verify walk, the input kinds, and the target's ``num_layers`` and ``hidden_size``. What the
   deployment chooses (the drafter's ``method``, its ``model`` checkpoint, ``num_draft_tokens``
   and ``mode``) stays in the draft block: the model parses it once in ``__init__``
-  (``DraftConfig.from_model_kwargs``) and returns it from ``Model.draft_config()``, and builds
+  (``DraftConfig.parse``) and returns it from ``Model.draft_config()``, and builds
   the drafter it names with its family's code in ``Model.drafter()``. Under a draft block the
   adapter passes the declared specs through ``drafter_resources`` and declares the
   ``VerifyNode``; without one a declared ``Draft`` does nothing. ``Model.declared_verify_nodes``

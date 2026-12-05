@@ -1034,7 +1034,7 @@ class Model(ABC):
 
     def verify_nodes(self) -> "list[VerifyNode]":
         """The nodes that draft and verify tokens (speculative decoding), from
-        the deployment's ``model_kwargs.draft`` (`DraftConfig.from_model_kwargs`).
+        the deployment's ``model_kwargs.draft`` (`DraftConfig.parse`).
         Raises ``ValueError`` on a block the model can't serve. The default is
         `declared_verify_nodes`: none without a draft block (`draft_config`),
         which a model that doesn't draft never returns, so its declarations are
@@ -1062,7 +1062,7 @@ class Model(ABC):
 
     def draft_config(self) -> "DraftConfig | None":
         """The deployment's ``model_kwargs.draft`` block, which a model that drafts parses once in ``__init__``
-        (`DraftConfig.from_model_kwargs`). The drafter, its checkpoint, ``k`` and the mode are read from it, never
+        (`DraftConfig.parse`). The drafter, its checkpoint, ``k`` and the mode are read from it, never
         from a declaration. None, the default, leaves speculative decoding off."""
         return None
 

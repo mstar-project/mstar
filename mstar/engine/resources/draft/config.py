@@ -66,8 +66,10 @@ class DraftConfig:
 
     @classmethod
     def parse(cls, block: Any, methods: Mapping[str, DraftMethod] = DRAFT_METHODS) -> DraftConfig:
-        """``model_kwargs.draft`` as written in the serving config. Raises
-        ``ValueError`` naming every problem with it."""
+        """``model_kwargs.draft`` as written in the serving config. The one parse of
+        it: in a drafting model's ``__init__``, which gets ``model_kwargs`` as
+        keywords and so holds the block itself, and in `validate_deployment`.
+        Raises ``ValueError`` naming every problem with it."""
         if not isinstance(block, Mapping):
             raise ValueError(f"model_kwargs.draft must be a mapping, got {type(block).__name__}")
         problems = [f"unknown key {key!r} (known: {', '.join(_KEYS)})" for key in block if key not in _KEYS]
@@ -94,12 +96,3 @@ class DraftConfig:
         if problems:
             raise ValueError("model_kwargs.draft: " + "; ".join(problems))
         return cls(method=method, num_draft_tokens=k, model=model, mode=mode)
-
-    @classmethod
-    def from_model_kwargs(
-        cls, model_kwargs: Mapping[str, Any] | None, methods: Mapping[str, DraftMethod] = DRAFT_METHODS,
-    ) -> DraftConfig | None:
-        """The parsed block, or None when the config has none: without it
-        speculative decoding is off, whatever the checkpoint ships."""
-        block = (model_kwargs or {}).get("draft")
-        return None if block is None else cls.parse(block, methods)

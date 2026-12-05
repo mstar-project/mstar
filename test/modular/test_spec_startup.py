@@ -71,11 +71,6 @@ def test_several_problems_come_back_together():
     assert "unknown key 'extra'" in message and "set model" in message and "positive integer" in message
 
 
-def test_no_block_leaves_speculative_decoding_off():
-    assert DraftConfig.from_model_kwargs({"prefill_token_buckets": [8]}) is None
-    assert DraftConfig.from_model_kwargs(None) is None
-
-
 def test_a_model_may_serve_a_method_of_its_own():
     assert DraftConfig.parse({"method": "scripted", "num_draft_tokens": 2}, _SCRIPTED).method == "scripted"
     with pytest.raises(ValueError, match="method must be one of"):
