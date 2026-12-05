@@ -482,6 +482,55 @@ def test_a_keyed_node_loads_with_a_recurrent_pool_and_the_resource_over_it():
     )
 
 
+def _seed(prefill_rewrites: bool) -> RecurrentStateSpec:
+    """The pool the contract builds for a Value beside `_specs`'s, which nothing updates (MTP's draft seed): with
+    ``prefill_rewrites`` each prompt's last step writes it whole, so a hit restores nothing of it."""
+    from mstar.engine.state import Entry, TensorType, Value
+    from mstar.engine.state.adapters import build_specs
+
+    seed = Value("seed", nodes={"LLM"}, layers=frozenset({0}), prefill_rewrites=prefill_rewrites,
+                 entry=Entry(tensors={"token": TensorType((), dtype=torch.long)}))
+    (spec,) = build_specs([seed])
+    assert isinstance(spec, RecurrentStateSpec) and spec.config.prefill_rewrites == prefill_rewrites
+    return spec
+
+
+@pytest.mark.parametrize("prefill_rewrites", [True, False])
+def test_a_value_each_prompt_rewrites_keeps_no_cache_shut(prefill_rewrites):
+    """A pool without snapshots keeps every cache on its node shut and refuses a keyed node at load: a hit would skip
+    tokens its state saw. A Value that declares ``prefill_rewrites`` needs nothing restored, so the node's caches
+    open beside it and the node loads."""
+    specs = {**_specs(prefix_slots=2), "seed": _seed(prefill_rewrites)}
+    assert specs["seed"].restores_prefix is not prefill_rewrites
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=False)
+    problems = list(_unskippable_resources(list(specs.values()), _Keyed()))
+    if prefill_rewrites:
+        assert opened == {"kv", "state"}
+        assert not problems
+    else:
+        assert opened == set(), "a hit would skip the steps that wrote the seed"
+        assert len(problems) == 1 and "'seed' cannot serve a request" in problems[0], problems
+
+
+@pytest.mark.parametrize("fields, cause", [
+    ({"max_len": 4, "rewritable": False}, "only a Value"),
+    ({"updates": "conv"}, "an update reads the version before it"),
+    ({"largest": {"n": 2}}, "a sized Value"),
+])
+def test_prefill_rewrites_is_refused_where_a_hit_would_need_the_skipped_steps(fields, cause):
+    from mstar.engine.state import Array, CausalConv, Entry, Size, TensorType
+
+    tensors = {"conv": TensorType((4, 3), dtype=torch.float32)}
+    if "largest" in fields:
+        tensors = {"conv": TensorType((Size("n"), 3), dtype=torch.float32)}
+    if "updates" in fields:
+        fields = {**fields, "updates": {"conv": CausalConv()}}
+    declared = {"max_len": 1, "rewritable": True, **fields}
+    with pytest.raises(ValueError, match=cause):
+        Array("seed", nodes={"LLM"}, layers=frozenset({0}), entry=Entry(tensors=tensors), prefill_rewrites=True,
+              **declared)
+
+
 @pytest.mark.parametrize("variant", [LinearAttnVariant.KDA, LinearAttnVariant.MAMBA2])
 def test_a_keyed_node_refuses_a_pool_whose_backend_writes_no_snapshots(variant):
     specs = _specs(prefix_slots=2)
