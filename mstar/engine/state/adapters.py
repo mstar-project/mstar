@@ -31,7 +31,7 @@ from mstar.engine.resources.attn.ragged.config import (
     RaggedCrossAttentionStep,
     cross_label,
 )
-from mstar.engine.resources.dsa.config import DSAConfig, DSASpec, DSAStep
+from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, DSASpec, DSAStep
 from mstar.engine.resources.kv.bounded.config import (
     BoundedKVConfig,
     BoundedKVSpec,
@@ -41,6 +41,7 @@ from mstar.engine.resources.kv.bounded.config import (
 )
 from mstar.engine.resources.kv.bounded.layout import tiles_head_dim
 from mstar.engine.resources.kv.config import (
+    AuxPlanes,
     KVLayout,
     KVSpec,
     KVStep,
@@ -112,6 +113,7 @@ from mstar.engine.state.contract import (
     KeptWindow,
     KimiDelta,
     KimiDeltaWeights,
+    KPoolTopK,
     LatentAttend,
     LatentEntry,
     Layout,
@@ -1258,7 +1260,8 @@ class _SelectedRead(_LatentRead):
     ) -> torch.Tensor:
         if selected is None:
             return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
-        if _DEBUG_ASSERTS:
+        # the check reads the picks on the host, which a capture can't
+        if _DEBUG_ASSERTS and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
             self._check_distinct(selected)
         return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label)
 
@@ -1271,7 +1274,8 @@ class _SelectedRead(_LatentRead):
 
 
 class DsaTopK(OpBinding):
-    """`TopK` on a key array: today's DSA resource, whose spec and step the key storage builds."""
+    """`TopK` or `KPoolTopK` on a key array on its latent array's pages: the paged DSA resource, whose spec and step
+    the paged key storage builds."""
 
     def check(self, array: Array, key: str, read: Read) -> None:
         if not isinstance(read.mask, Causal):
@@ -1574,6 +1578,35 @@ class HolesRun(VerifyRun):
     def end(self, ctx) -> None:
         if self._block is not None and self._marks is None:
             raise self.handle._refusal("a verify step ends with no settle, and its rejected entries stay unmarked")
+
+
+class RideRewind(OpBinding):
+    """Verify steps on a key array, whose entries sit on its latent array's rows: the latent's settle takes a block's
+    rejected rows back, and the next step writes its keys over them with its latents, so the keys settle with it."""
+
+    def resource(self, array: Array, key: str) -> str:
+        return array.name
+
+    def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
+        handle.verify = RideRewindRun(handle)
+
+
+class RideRewindRun(VerifyRun):
+    """The verify steps of a key array on a rewound latent array. It takes a verify step of 1 to ``verify_span`` entries
+    a row and no settle of its own."""
+
+    def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
+        if not declared.verify or ctx.replays:
+            return
+        span = self.handle.array.verify_span
+        for segment in segments:
+            if not 1 <= segment.span <= span:
+                raise self.handle._refusal(f"a verify step adds {segment.span} entries for row "
+                                           f"{segment.request_id}, and a verify block holds 1 to verify_span {span}")
+
+    def settle(self, kept: torch.Tensor) -> None:
+        raise self.handle._refusal("settle, and its entries sit on its latent array's rows, which that array's settle "
+                                   "takes back")
 
 
 class UpdateSettle(OpBinding):
@@ -2488,42 +2521,71 @@ class HoledHandle(LatentHandle):
         return self._attn[layer].run(q, label=self.label, kv_cache_layer=self._views[layer], q_pe=ones)
 
 
-class DsaKeyHandle(ArrayHandle):
-    """Adds and reads DSA index keys through today's DSA resource, which keeps each request's keys in its own store
-    and picks each row's top positions over them."""
+class PagedKeyHandle(ArrayHandle):
+    """Adds and reads index keys through the paged DSA resource, which writes them into the aux planes of its latent
+    array's pages, at each token's latent slot, and picks over them. A `KPoolTopK` layer's add pools with the prior its
+    layer handed over (`pool_prior`)."""
 
     def __init__(
         self, array: Array, resources: Mapping[str, Any], bindings: tuple[BoundOp, ...], resolved: "Resolved",
     ):
         super().__init__(array, resources)
         self._bindings = bindings
-        (bound,) = bindings
+        # its pick read; under a verifying latent its verify steps too (`RideRewind`)
+        (bound,) = [each for each in bindings if isinstance(each.declared, Read)]
+        for verify in (each for each in bindings if isinstance(each.declared, Verify)):
+            verify.binding.attach(self, verify.key, None)
         self._dsa = bound.binding.bind(array, resolved.resource_of[bound.key], resources)
+        self._op = bound.declared.op
+        # layer -> the (pool, head_dim) prior its adds pool with, held as given, so a later load into it is the one read
+        self._priors: dict[int, torch.Tensor] = {}
 
     def _check_storage(self, declared: ArrayStep, segments, ctx) -> None:
         if not declared.keep or declared.forks:
-            raise self._refusal("a step sets keep=False or forks, and the key store appends every add to its request")
+            raise self._refusal("a step sets keep=False or forks, and the keys follow the latents their pages hold")
         super()._check_storage(declared, segments, ctx)
+
+    def _pool_prior(self, layer: int, prior: torch.Tensor) -> None:
+        if not isinstance(self._op, KPoolTopK):
+            raise self._refusal(f"a prior, and its {type(self._op).__name__} read pools nothing")
+        if layer not in self._pool_layer:
+            raise self._refusal(f"a prior for layer {layer}, which isn't one of its layers {sorted(self._pool_layer)}")
+        pool, width = self._op.pool, self.array.entry.tensors["k"].shape[0]
+        if tuple(prior.shape) != (pool, width):
+            raise self._refusal(f"a prior of shape {tuple(prior.shape)} for layer {layer}, and its KPoolTopK read "
+                                f"pools {pool} entries of {width} channels")
+        self._priors[layer] = prior
 
     @torch.compiler.disable
     def add(self, layer: int | torch.Tensor, *, keep: bool | None = None, **fields: torch.Tensor) -> None:
         layer = self._layer_id(layer)
-        if fields.keys() != {"k"}:
-            raise self._refusal(f"an add of fields {sorted(fields)}, and the key entry holds ['k']")
+        if fields.keys() != self.array.entry.tensors.keys():
+            raise self._refusal(f"an add of fields {sorted(fields)}, and the key entry holds "
+                                f"{sorted(self.array.entry.tensors)}")
+        plane = self._pool_layer[layer]
+        if not isinstance(self._op, KPoolTopK):
+            self._record_add(layer, keep)
+            self._dsa.write_index(plane, fields["k"], label=self.label)
+            return
+        prior = self._priors.get(layer)
+        if prior is None:
+            raise self._refusal(f"an add at layer {layer}, whose layer handed over no prior (`pool_prior`)")
         self._record_add(layer, keep)
-        self._dsa.store_keys(self._pool_layer[layer], fields["k"], label=self.label)
+        self._dsa.write_index(plane, fields["k"], fields["gate"], prior, label=self.label)
 
     @torch.compiler.disable
     def read(self, layer: int | torch.Tensor, q: torch.Tensor | None = None, **mask_args: Any) -> torch.Tensor:
-        """Each row's `TopK` picks for ``q``, with the head ``weights``."""
+        """Each row's picks for ``q``, with the head ``weights``: slots in the latent array's pages."""
         layer = self._layer_id(layer)
         if q is None or mask_args.keys() != {"weights"}:
             raise self._refusal(f"a read with q {'None' if q is None else 'given'} and arguments {sorted(mask_args)}, "
-                                "and TopK takes q and weights")
+                                f"and {type(self._op).__name__} takes q and weights")
         self._record_read(layer)
         return self._dsa.select(self._pool_layer[layer], q, mask_args["weights"], label=self.label)
 
     def _selects(self) -> bool:
+        if isinstance(self._op, KPoolTopK):
+            raise self._unsupported("selects, since a KPoolTopK read runs in captured steps, whose plan can't skip it")
         return self._dsa.needs_selection(self.label)
 
 
@@ -3705,6 +3767,42 @@ class LatentStorage(PagedStorage):
             dtype=dtype,
         )
 
+    def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
+        resolved = super().resolve(arrays, declared, setup)
+        for array in arrays:
+            keys = _paged_keys(array, declared)
+            if keys is not None:
+                # the key array's entries sit on these pages at each token's slot, a plane per layer of the key array
+                pool = resolved.specs[array.name][0]
+                pool.config.aux_planes = {INDEX_PLANES: AuxPlanes(
+                    num_layers=len(keys.layers), width=PagedKeyStorage.row_width(keys),
+                )}
+        return resolved
+
+    def steps(
+        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
+    ) -> None:
+        if declared.keep:
+            # a kept row with no key would leave its aux row as the page last held it, which a later read scores
+            pickers = {read.mask.of for read in handle.array.reads.values() if isinstance(read.mask, Selected)}
+            for keys in sorted(pickers):
+                if not isinstance(step.state.get(keys), ArrayStep):
+                    raise handle._refusal(f"a step keeps its adds without {keys!r}, whose entries sit beside each of "
+                                          "its rows")
+        super().steps(handle, declared, step, segments, steps)
+
+
+def _paged_keys(latent: Array, declared: Sequence[Array]) -> Array | None:
+    """The key array whose entries sit on ``latent``'s pages: the one a `Selected` read of ``latent`` names, where its
+    storage is `PagedKeyStorage`."""
+    names = {read.mask.of for read in latent.reads.values() if isinstance(read.mask, Selected)}
+    keys = [array for array in declared if array.name in names and storage_of(array) is PAGED_KEYS]
+    if len(keys) > 1:
+        # each would take the pool's one INDEX_PLANES, plane 0 up, so their planes would alias
+        raise _no_layout(latent, f"its reads pick through key arrays {sorted(array.name for array in keys)}, and its "
+                                 "pages hold one key array's entries")
+    return keys[0] if keys else None
+
 
 class HoledStorage(LatentStorage):
     """A latent array with no ``kpe`` that verifies. Each verify step keeps its whole block in the pages, and the
@@ -3722,39 +3820,99 @@ class HoledStorage(LatentStorage):
         )
 
 
-class DsaKeyStorage(Storage):
-    """An append-only array of DSA index keys, which today's DSA resource keeps per request in its own store, outside
-    any pages, for the one latent array whose `Selected` read names it."""
+class PagedKeyStorage(Storage):
+    """An append-only array of index keys, kept on the pages of the one latent array whose `Selected` read names it, in
+    that pool's aux planes (``INDEX_PLANES``), a plane per layer of the key array, so they page, admit and free with the
+    latents. Its pick read runs on the paged DSA resource, which also attends the latent read's picks, at that read's
+    scale. A `TopK` row is the token's ``k``; a `KPoolTopK` row is ``[k | gate | key of the pool ending there]``. A
+    `TopK` step whose rows reach no more than its count attends densely (``dense_below_topk``)."""
 
-    handle_class = DsaKeyHandle
+    handle_class = PagedKeyHandle
+    # the DSA resource's memory and the rows from which its prefill selection splits across ranks, which the box decides
+    kernel_settings = frozenset({"workspace_mb", "prefill_score_bytes", "shard_min_rows", "shard_prefill"})
+    # each pick read's entry fields, which a row of the aux planes holds
+    FIELDS: ClassVar[dict[type[Op], frozenset[str]]] = {
+        TopK: frozenset({"k"}), KPoolTopK: frozenset({"k", "gate"}),
+    }
+
+    @staticmethod
+    def row_width(array: Array) -> int:
+        """A row of the aux planes: one key wide for `TopK`, three for `KPoolTopK` (the key, its gate, the key of the
+        pool ending there)."""
+        (read,) = array.reads.values()
+        d = array.entry.tensors["k"].shape[0]
+        return 3 * d if isinstance(read.op, KPoolTopK) else d
+
+    def steps(
+        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
+    ) -> None:
+        # the resource plans the keys' rows from the latent pool's plan, so the keys address the latents' rows
+        latent = handle._dsa.config.kv_cache
+        paired = step.state.get(latent)
+        if not isinstance(paired, ArrayStep):
+            raise handle._refusal(f"a step lists it without {latent!r}, whose pages and plan its entries take")
+        if not paired.keep:
+            raise handle._refusal(f"a step lists it beside a step of {latent!r} that keeps no adds, so its entries "
+                                  "would sit at rows no latent holds")
+        if list(segments) != list(segments_of(paired, step)):
+            raise handle._refusal(f"a step lays it out over other rows than {latent!r}, whose slots its entries take")
+        steps[handle.name] = DSAStep()
 
     def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
         resolved = Resolved({}, {}, {}, {})
         for array in arrays:
             resolved.bound[array.name] = _bindings(self, array)
             if len(array.reads) > 1:
-                raise _no_layout(array, f"reads {sorted(array.reads)}, and a DSA resource runs one TopK read")
-            if array.entry.tensors.keys() != {"k"} or array.entry.host:
-                raise _no_layout(array, "an entry other than k alone, which is all a DSA key store holds")
+                raise _no_layout(array, f"reads {sorted(array.reads)}, and a DSA resource runs one pick read")
+            ((key, read),) = array.reads.items()
+            fields = self.FIELDS[type(read.op)]
+            if array.entry.tensors.keys() != fields or array.entry.host:
+                raise _no_layout(array, f"an entry other than {sorted(fields)}, which is all a row of the aux planes "
+                                        "holds")
             if len(array.labels) > 1:
                 raise _no_layout(array, f"labels {sorted(array.labels)}, and a DSA plan holds one label")
             latents = [
-                other.name for other in declared
-                if any(isinstance(read.mask, Selected) and read.mask.of == array.name for read in other.reads.values())
+                (other, each) for other in declared for each in other.reads.values()
+                if isinstance(each.mask, Selected) and each.mask.of == array.name
             ]
-            if len(latents) != 1:
-                raise _no_layout(array, f"latent arrays {latents} pick through it, and a DSA resource serves one pool")
-            ((key, read),) = array.reads.items()
+            names = sorted({other.name for other, _ in latents})
+            if len(names) != 1:
+                raise _no_layout(array, f"latent arrays {names} pick through it, and its entries sit on one latent "
+                                        "array's pages")
+            latent, picked = latents[0]
+            scales = sorted({each.op.scale for _, each in latents})
+            if len(scales) > 1:
+                raise _no_layout(array, f"{latent.name!r}'s reads pick through it at scales {scales}, and the paged "
+                                        "DSA resource plans its sparse attention at one scale")
+            if storage_of(latent) is not LATENT:
+                # a holed array's rejected entries sit among its kept ones, which the pools would take as tokens
+                raise _no_layout(array, f"its latent array {latent.name!r} is held as "
+                                        f"{type(storage_of(latent)).__name__}, and its entries sit on the pages of a "
+                                        "latent array that keeps one entry a position")
+            if array.verify_span != latent.verify_span:
+                raise _no_layout(array, f"verify_span {array.verify_span}, and its entries sit on {latent.name!r}'s "
+                                        f"rows, whose settle takes a block of {latent.verify_span} back")
+            if not array.layers <= latent.layers:
+                raise _no_layout(array, f"layers {sorted(array.layers - latent.layers)}, which {latent.name!r} doesn't "
+                                        "hold, and its entries sit beside that array's")
+            dtype, latent_dtype = array.entry.tensors["k"].dtype, latent.entry.tensors["ckv"].dtype
+            # the keys sit in the latent pool's pages, in its dtype: an unset one follows it, and a declared one that
+            # may differ (from a declared latent dtype, or from the node's, which an unset latent dtype takes) would be
+            # stored rounded to it
+            if dtype is not None and dtype != latent_dtype:
+                pool_dtype = "the node's" if latent_dtype is None else str(latent_dtype)
+                raise _no_layout(array, f"dtype {dtype}, and its entries sit in the pages of {latent.name!r}, whose "
+                                        f"dtype is {pool_dtype}: leave it unset")
+            pooled = isinstance(read.op, KPoolTopK)
             resolved.specs[array.name] = [DSASpec(
-                resource_key=array.name, nodes=array.nodes, config=DSAConfig(kv_cache=latents[0], topk=read.op.count),
+                resource_key=array.name, nodes=array.nodes, config=DSAConfig(
+                    kv_cache=latent.name, topk=read.op.count, kpool=read.op.pool if pooled else 1,
+                    sm_scale=picked.op.scale, dense_below_topk=not pooled,
+                    index_head_dim=array.entry.tensors["k"].shape[0],
+                ),
             )]
             resolved.resource_of[key] = array.name
         return resolved
-
-    def steps(
-        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
-    ) -> None:
-        steps[handle.name] = DSAStep()
 
 
 class RingStorage(Storage):
@@ -4086,7 +4244,7 @@ PAGED_BY_WALK = PagedByWalkStorage()
 PAGED_CROSS = PagedCrossStorage()
 LATENT = LatentStorage()
 HOLED = HoledStorage()
-DSA_KEYS = DsaKeyStorage()
+PAGED_KEYS = PagedKeyStorage()
 RING = RingStorage()
 ROLLING = RollingStorage()
 VALUE = ValueStorage()
@@ -4121,10 +4279,15 @@ def storage_of(array: Array) -> Storage:
         return WITHIN_STEP if array.reads else QUERIES_ONLY
     if array.reads and all(isinstance(read.mask, FrameWindow) for read in array.reads.values()):
         return RING
-    if array.reads and all(isinstance(read.op, TopK) for read in array.reads.values()):
-        return DSA_KEYS
+    if array.reads and all(isinstance(read.op, TopK | KPoolTopK) for read in array.reads.values()):
+        return PAGED_KEYS
     if array.reads and all(isinstance(read.op, LatentAttend) for read in array.reads.values()):
-        return HOLED if array.verify_span > 1 and "kpe" not in array.entry.tensors else LATENT
+        # A latent that verifies with no kpe keeps each verify block whole, its rejected entries marked as holes, and
+        # no count reaches the host. One a read picks through `Selected` is rewound instead: DSA plans each row by its
+        # position on the host, and the keys pool and pick positions, so the rejected entries go back before the next
+        # step plans, at one host wait for the count each verify step.
+        picked = any(isinstance(read.mask, Selected) for read in array.reads.values())
+        return HOLED if array.verify_span > 1 and "kpe" not in array.entry.tensors and not picked else LATENT
     if keeps_one_window(array):
         return ROLLING
     if any(read.queries is not None for read in array.reads.values()):
@@ -4155,7 +4318,9 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (LATENT, Verify): Rewind(),
     (HOLED, LatentAttend): HoledLatentAttend(),
     (HOLED, Verify): Holes(),
-    (DSA_KEYS, TopK): DsaTopK(),
+    (PAGED_KEYS, TopK): DsaTopK(),
+    (PAGED_KEYS, KPoolTopK): DsaTopK(),
+    (PAGED_KEYS, Verify): RideRewind(),
     (RING, Attend): FlexAttend(),
     (RING, Positions): CounterPositions(),
     (ROLLING, Attend): RollingAttend(),

@@ -827,11 +827,21 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
   value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
   which the absorbed width doesn't give. ``TopK(count=, heads=)`` is DSA's indexer over an
-  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and returns
-  each query's ``count`` best positions. ``Selected(of=)`` sees only the positions passed as
-  ``selected``, which the ``TopK`` read of array ``of`` picked, and with ``selected=None`` what
-  ``Causal()`` sees. The two arrays hold an entry at the same positions, so analysis refuses
-  them with different ``verify_span``.
+  entry of one unsharded ``k``: the read takes the indexer's ``q`` and ``weights`` and picks
+  each query's ``count`` best entries. ``Selected(of=)`` sees only the positions passed as
+  ``selected``, which the read of array ``of`` picked, and with ``selected=None`` what
+  ``Causal()`` sees. The picks are opaque: the model passes them to the latent read unchanged,
+  and only that read interprets them. The two arrays hold an entry at the same positions, so analysis refuses
+  them with different ``verify_span``. ``KPoolTopK(count=, heads=, pool=)`` is a k-pool
+  indexer (GLM-5.3's) over an entry of an unsharded ``k`` and a ``gate`` of its shape: entries
+  pool ``pool`` at a time from position 0, a complete pool's key is its members' ``k`` weighted
+  per channel by the softmax over the members of ``gate`` plus the layer's learned prior, and a
+  row picks its ``count // pool`` best complete pools and the incomplete pool it ends in. A
+  layer hands its handle that ``(pool, head_dim)`` prior once as it binds,
+  ``pool_prior(handle, layer, prior)``, so ``add`` takes the entry's fields alone. Every step
+  picks, so ``selects`` is refused. The keys sit on the latent array's pages
+  (``PagedKVConfig.aux_planes``), so they admit, page and free with the latents; those pages
+  hold one key array, laid out over the latents' rows.
 - ``Value(name, nodes=, layers=, entry=, updates=, verify_span=1)``: a rewritable array of one
   entry, such as a recurrent state. ``updates`` names the kernels that read and write one of its
   fields in place: ``CausalConv()`` needs a field ``conv`` of shape ``(channels, kernel - 1)``,
@@ -1065,6 +1075,12 @@ The spec types are:
        ``kv_lora_rank`` and ``qk_rope_head_dim``, and sets ``num_kv_heads`` to 1 and
        ``head_dim`` to their sum. Every rank holds the whole latent; only
        ``num_qo_heads`` shards, and MLA attention needs it set to the model's query heads.
+       ``aux_planes`` names per-token state of its own width on the same pages
+       (``AuxPlanes(num_layers, width)``, DSA's index keys for one): it shares the page
+       table, is copied and freed with the pages, and is read and written through
+       ``KVManager.aux_view`` and ``write_aux``. CPU offload and a cross-instance KV
+       retrieve refuse a cache with aux planes for now. On the state contract a latent
+       array's pool takes them for the ``KPoolTopK`` key array its ``Selected`` read names.
        A pool keeps only a window of the layers a windowed attention over it runs
        (``AttentionConfig.sliding_window``, below); its ``page_size``, ``max_num_pages``
        and ``cpu_offload_pages`` then work as described there.
@@ -1177,21 +1193,27 @@ The spec types are:
        (replicas included) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
-     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache. A step declares
-       ``DSAStep()``, and the resource takes each request's rows from the KV plan. The
-       model's indexer layers store their index keys (``store_keys``) and pick each query's
-       top ``topk`` positions by the indexer's score (``select``); a layer that reuses an
-       earlier layer's pick takes the last full pick, which the model carries. ``attend``
-       runs absorbed MLA over just the picked latents. The keys sit in per-request buffers
-       outside the paged pool and the selection runs per request on the host, so the resource
-       can't capture: the runner drops each graph config whose step reaches it and logs the
-       drop at error. A prompt must fit in ``topk`` and past ``topk`` a request decodes one
-       row per step. Once one row of a batch passes ``topk``, every row of it attends its
-       pick. On the state contract the engine builds it for a key ``Array`` with a ``TopK``
-       read that a latent ``Array``'s ``Selected(of=)`` mask names, as GLM-5.2 declares under
-       ``dsa_long_context``. Planned: the keys move onto the MLA cache's pages under its page
-       table, so the allocator, eviction and prefix caching cover them, and selection gets
-       fixed-shape buffers so decode captures.
+     - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache: past ``topk``
+       keys, each query row attends only the ``topk`` tokens its indexer scores highest. The
+       index keys sit on the cache's pages, in the aux planes ``INDEX_PLANES`` the cache
+       declares on its ``PagedKVConfig``, so they share its page table; a row is
+       ``index_head_dim`` wide, three times that with ``kpool`` above 1 (the key, its gate and
+       the key of the pool ending there). A step declares ``DSAStep()``: ``plan`` builds its
+       rows from the KV plan, into buffers of the capture slot under a lease (the graph reads
+       them, every plan refills them), and the key array's handle writes the keys and picks
+       through the resource (``write_index``, ``select``) and the latent read attends the
+       picks (``attend``), on device and under CUDA graphs. ``kpool`` above 1 scores one
+       pooled key per ``kpool`` tokens (GLM-5.3); ``dense_below_topk`` attends densely while no
+       row sees more than ``topk`` keys (GLM-5.2); ``sm_scale`` is the absorbed MLA's softmax
+       scale, which every sparse attention runs at, and ``shard_prefill`` splits a prefill's
+       selection across the node's TP ranks. The build refuses a cache it cannot use: a page
+       size that is not a power-of-two multiple of ``kpool``, and on CUDA a cache that is not
+       bf16, an ``index_head_dim`` that is not a power of two or a FlashInfer before 0.6.18.
+       On the state contract the engine builds it for a key ``Array`` with a ``TopK`` or
+       ``KPoolTopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names. Under MTP
+       the key array declares its latent's ``verify_span``: the latent is rewound (never held
+       with holes, which would pool as tokens), and its settle takes the rejected rows'
+       keys back with their latents, at one host wait per verify step for the count.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for
@@ -3396,6 +3418,13 @@ that a misspelled setting is never silently ignored:
        ``max_segments_per_step``, ``max_tokens_per_request``, ``dtype``. The ceilings size CUDA-graph
        buckets, which is a memory-against-coverage trade the deployment makes, not the model.
        A resource sized per step refuses ``max_segments_per_request``, which it would ignore.
+   * - ``DSASpec``
+     - ``workspace_mb`` (MiB each FlashInfer workspace of its sparse plans starts at; one per
+       walk and capture slot, one for eager steps), ``prefill_score_bytes`` (bytes of fp32
+       scores an eager prefill's selection holds per launch), ``shard_min_rows`` (the rows
+       per rank from which a prefill's selection splits across TP ranks); each a positive
+       integer. ``shard_prefill`` (``true`` / ``false``) turns that split on. The defaults are
+       128 MiB, 256 MiB, 64 and off.
    * - ``SeqShardSpec``
      - ``min_tokens``, ``exchange`` (``auto`` / ``none`` / ``ulysses`` / ``all_gather`` /
        ``ring``; see **Sequence and context parallelism** below)

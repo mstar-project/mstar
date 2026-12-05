@@ -469,6 +469,9 @@ class ArrayHandle(StepHandle):
     def _selects(self) -> bool:
         raise self._unsupported("selects")
 
+    def _pool_prior(self, layer: int, prior: torch.Tensor) -> None:
+        raise self._unsupported("pool_prior")
+
 
 class SamplerHandle(StepHandle):
     """The calls on one declared sampler. Its rows are the step's, padding included."""
@@ -687,10 +690,19 @@ def rope(
 
 
 def selects(h: ArrayHandle) -> bool:
-    """Whether some row of this step reaches more entries than ``h``'s `TopK` read picks, on the host. When none does,
-    each row's pick is its `Causal` reach, and the read can be skipped."""
+    """Whether this step picks through ``h``'s `TopK` read, on the host. An eager step does where some row reaches more
+    entries than the read picks; where none does, each row's pick is its `Causal` reach, and the read can be skipped. A
+    captured decode always picks, and a captured prefill does where its bucket holds more tokens than the read picks,
+    since a replay can't skip a read its capture ran."""
     h._check_open("selects")
     return h._selects()
+
+
+def pool_prior(h: ArrayHandle, layer: int | torch.Tensor, prior: torch.Tensor) -> None:
+    """Hand ``h`` the learned prior its `KPoolTopK` read adds to the gates of each pool's members at ``layer``, (pool,
+    head_dim), once, outside any step: a layer calls it as it binds. The handle keeps ``prior`` itself, so a weight
+    loaded into it later is the one every add pools with."""
+    h._pool_prior(h._layer_id(layer), prior)
 
 
 @torch.compiler.disable
