@@ -69,6 +69,16 @@ def test_anthropic_routes_over_limit_are_413_in_anthropic_shape(server, monkeypa
     assert r.json()["error"]["code"] == 413 and r.json()["error"]["type"] == "invalid_request_error"
 
 
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens", "/v1/responses"])
+def test_an_agent_routes_chunked_body_over_the_limit_is_413_whatever_the_model_serves(server, path):
+    """The route reads the body before it asks the model whether it serves the
+    route, so a chunked body past the limit is its 413 here (bagel serves none),
+    as on mstar-server (test_rust_messages.py), not a 404 with the body unread."""
+    r = server.post(path, content=_chunks(2 * MIB), headers={"content-type": "application/json"})
+    assert "content-length" not in r.request.headers
+    assert r.status_code == 413 and "MSTAR_MAX_BODY_MB" in r.text
+
+
 def test_chunked_body_over_limit_is_413(server):
     # no Content-Length: refused while the app reads it, and the 413 replaces
     # whatever the route made of its failed read

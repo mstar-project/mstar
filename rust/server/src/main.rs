@@ -215,9 +215,16 @@ async fn main() {
         .route("/v1/images/edits", post(images_edits))
         .route("/v1/videos/generations", post(videos_generations))
         .route("/generate", post(generate))
-        // coding agents' APIs, on the chat path
-        .route("/v1/messages", post(anthropic::messages))
-        .route("/v1/responses", post(responses::responses))
+        // coding agents' APIs, on the chat path; another method is a 405 in the
+        // protocol's shape, outside the admission cap (a route layer skips a fallback)
+        .route(
+            "/v1/messages",
+            post(anthropic::messages).fallback(anthropic::method_not_allowed),
+        )
+        .route(
+            "/v1/responses",
+            post(responses::responses).fallback(responses::method_not_allowed),
+        )
         .route_layer(axum::middleware::from_fn_with_state(permits, admission));
 
     let api_key = auth::ApiKey::from_env();
@@ -237,7 +244,10 @@ async fn main() {
         .route("/v1/unload_lora_adapter", post(lora_admin::unload_lora_adapter))
         .route("/v1/audio/voices", get(audio_voices))
         // renders a prompt and generates nothing: outside the admission cap
-        .route("/v1/messages/count_tokens", post(anthropic::count_tokens))
+        .route(
+            "/v1/messages/count_tokens",
+            post(anthropic::count_tokens).fallback(anthropic::method_not_allowed),
+        )
         // long-lived sockets: outside the admission cap, as on the Python frontend
         .route("/", any(ws::openpi::openpi_ws))
         .route("/healthz", get(ws::openpi::healthz))
@@ -347,14 +357,18 @@ async fn admission(
     let permit = match permits.clone().try_acquire_owned() {
         Ok(p) => p,
         Err(_) => {
-            let mut resp = (
-                StatusCode::SERVICE_UNAVAILABLE,
-                Json(json!({"error": {
-                    "message": "server saturated: too many concurrent requests",
-                    "type": "overloaded_error"
-                }})),
-            )
-                .into_response();
+            let message = "server saturated: too many concurrent requests";
+            // the agent routes refuse in their protocol's shape, as they answer
+            // every other refusal
+            let mut resp = match req.uri().path() {
+                "/v1/messages" => anthropic::error(503, message),
+                "/v1/responses" => error(503, message, error_type(503)),
+                _ => (
+                    StatusCode::SERVICE_UNAVAILABLE,
+                    Json(json!({"error": {"message": message, "type": "overloaded_error"}})),
+                )
+                    .into_response(),
+            };
             resp.extensions_mut().insert(refusals::CapRefusal);
             return resp;
         }
