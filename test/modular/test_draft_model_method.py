@@ -257,7 +257,7 @@ def test_the_draft_model_selects_each_pass_through_the_engines_selector_before_i
     tiny = Qwen3LMConfig(hidden_size=32, num_hidden_layers=1, num_attention_heads=2, num_key_value_heads=1,
                          head_dim=16, intermediate_size=64, vocab_size=16, tie_word_embeddings=True)
     k, n = 3, 2
-    drafter = DraftModelDrafter(DraftModel(tiny, k, dtype="float32", kv_key="kv_cache", pos_key="rope"))
+    drafter = DraftModelDrafter(DraftModel(tiny, k, kv_key="kv_cache", pos_key="rope"))
     events = []
     drafter._run = lambda ids: events.append(("run", ids.numel())) or torch.zeros(ids.numel(), 32)
     drafter.lm.logits = lambda hidden: torch.zeros(*hidden.shape[:-1], 16)

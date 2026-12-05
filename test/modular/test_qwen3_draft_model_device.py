@@ -1,5 +1,5 @@
 """Qwen3 with a separate draft model one token behind it (``method: draft_model``) on the device: a toy target and a
-toy draft model of another KV geometry (its own storage in the pool), drafting in one-row passes.
+toy draft model of the target's KV geometry with query heads of its own, drafting in one-row passes.
 
 - Greedy tokens are plain greedy decoding's, synchronous on FlashInfer (eager and captured) and asynchronous on FA3.
 - Each verify step's drafts are the draft model's own greedy chain over the true history, recomputed densely in
@@ -42,9 +42,10 @@ from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 VOCAB = 512
 TARGET = dict(hidden_size=256, num_attention_heads=2, num_key_value_heads=1, head_dim=128, intermediate_size=512,
               vocab_size=VOCAB, torch_dtype="bfloat16")
-# another KV geometry (2 heads of 64 against the target's 1 of 128): a storage of its own over the pool's pages
+# the target's KV geometry (1 head of 128) with query heads of its own (4 against the target's 2), as Qwen3-0.6B
+# has Qwen3-8B's 8 KV heads of 128 and 16 query heads against its 32
 DRAFT = dict(architectures=["Qwen3ForCausalLM"], model_type="qwen3", hidden_size=128, num_hidden_layers=2,
-             num_attention_heads=4, num_key_value_heads=2, head_dim=64, intermediate_size=256, vocab_size=VOCAB,
+             num_attention_heads=4, num_key_value_heads=1, head_dim=128, intermediate_size=256, vocab_size=VOCAB,
              rms_norm_eps=1e-6, rope_theta=10_000.0, max_position_embeddings=512, tie_word_embeddings=True,
              torch_dtype="bfloat16", use_sliding_window=False)
 # the target toy itself as a draft model: its config here, its weights by `_same_weights`

@@ -154,7 +154,7 @@ def _tiny_drafter():
     layer = {**SPECULATORS["transformer_layer_config"], "hidden_size": 64, "intermediate_size": 128,
              "num_attention_heads": 4, "num_key_value_heads": 2, "head_dim": 16, "vocab_size": 96}
     config = Eagle3Config.from_hf({**SPECULATORS, "draft_vocab_size": 32, "transformer_layer_config": layer})
-    decl = Eagle3(config, 3, "float32", taps=(0, 1, 2), kv_key="kv_cache", pos_key="rope", attn_key="attn")
+    decl = Eagle3(config, 3, taps=(0, 1, 2), kv_key="kv_cache", pos_key="rope", attn_key="attn")
     return Eagle3Drafter(decl)
 
 

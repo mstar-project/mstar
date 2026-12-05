@@ -120,7 +120,7 @@ def _engine(tmp_path):
             spec.config.cpu_offload_pages = 64
     eng = engine(model, prefix_cache=True, specs=specs)
     kv = eng._resources["kv_cache"]
-    assert kv.config.names_ahead == 1 and len(kv.kv_cache.storages) == 1
+    assert kv.config.names_ahead == 1
     return eng, kv, Driver(eng, model), [drafter_first_layer(model)]
 
 

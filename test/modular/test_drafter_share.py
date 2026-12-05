@@ -97,10 +97,10 @@ def test_the_engine_binds_a_lagged_drafter_one_pass_selector_over_its_nodes_reso
     the node (`DrafterShare.select_pass`), over the KV, positions and attention the lag names among the node's
     resources; every verify step hands the drafter that one (`test_draft_lag`). It is the function `pass_selector`
     built at load, not a callable that builds one per call. A drafter with no lag gets none."""
-    from mstar.engine.resources.draft import drafter as drafter_mod
+    from mstar.engine.resources.draft import startup
 
-    built, build = [], drafter_mod.pass_selector
-    monkeypatch.setattr(drafter_mod, "pass_selector", lambda *args: built.append(build(*args)) or built[-1])
+    built, build = [], startup.pass_selector
+    monkeypatch.setattr(startup, "pass_selector", lambda *args: built.append(build(*args)) or built[-1])
     eng = _qwen3_engine(tmp_path, monkeypatch, method)
     (node, draft), = eng._drafts.items()
     share = eng._submodules[node].submodule.drafter_share
