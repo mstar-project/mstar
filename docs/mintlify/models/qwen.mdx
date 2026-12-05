@@ -1,13 +1,24 @@
 ---
-title: "Qwen3.5 and Qwen3.8"
-description: "Choose a dense Qwen3.5 or Qwen3.8 checkpoint and send an image question."
+title: "Qwen3, Qwen3.5 and Qwen3.8"
+description: "Choose a dense Qwen3, Qwen3.5 or Qwen3.8 checkpoint and send a request."
 ---
 
-The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video. For a first chat request on one GPU, use `qwen3_5_0.8b`. For a larger model, the 27B defaults shard over four GPUs.
+The dense Qwen3.5 and Qwen3.8 checkpoints return text from text, images or video, and Qwen3-8B returns text from text. For a first chat request on one GPU, use `qwen3_5_0.8b`. For a larger model, the 27B defaults shard over four GPUs.
 
 ## Install and start {#serve}
 
 The default configs warm the vision path before accepting requests. If you send video, install FFmpeg’s shared libraries so TorchCodec can decode it.
+
+### `qwen3_8b` {#run-qwen3-8b}
+
+Text → text. The default `qwen3_8b.yaml` uses 1 GPU. The [weights](https://huggingface.co/Qwen/Qwen3-8B) use Apache-2.0.
+
+```bash
+uv pip install --torch-backend=auto "mstar-ai[qwen3]"
+mstar serve qwen3_8b
+```
+
+[Send the request](#reply).
 
 ### `qwen3_5_0.8b` {#run-qwen3-5-0-8b}
 
@@ -118,6 +129,38 @@ print(text.decode())
 '
 ```
 
+### Generate text {#reply}
+
+Qwen3-8B takes text only. Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
 ## Deployment configs {#configs}
 
 | File | GPUs | Parallelism | When to use |
@@ -163,7 +206,8 @@ Deployment keys in the YAML:
 
 ## Limits {#limits}
 
-- Qwen3.5 MoE checkpoints are not supported.
+- Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
+- Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
 - A video request without torchcodec and FFmpeg's shared libraries is a 400; there is no fallback decoder.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.

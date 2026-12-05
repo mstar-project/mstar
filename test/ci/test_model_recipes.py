@@ -54,7 +54,7 @@ MODEL_OPTIONS = {
 # Native wire modalities for the deployments with /generate examples. V-JEPA
 # encodes features on the video output, while Waypoint and LingBot stream frames.
 NATIVE_OUTPUTS = {
-    "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_5",
+    "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_8b", "qwen3_5",
              "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
               "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
