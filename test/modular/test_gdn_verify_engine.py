@@ -105,6 +105,25 @@ def test_a_verifying_node_with_a_pool_nothing_settles_is_refused_before_and_at_l
         toy.engine(3, toy.ForcedDrafter(_references()))
 
 
+def test_a_verifying_node_whose_kv_declares_a_verify_span_is_refused_at_load(monkeypatch):
+    """Off a `Draft` too (the toy's `VerifyNode` is written by hand), at load: KV on a verifying node gives its
+    tokens back through the engine's take-back, so a verify span on it, which the state contract's settle would
+    rewind as well, is refused. The GDN Value's own span is not."""
+    import dataclasses
+
+    import hybrid_toy as toy
+
+    real = toy.HybridModel.declare_state
+
+    def kv_spans(self):
+        return [dataclasses.replace(a, verify_span=4) if a.name == toy.KV else a for a in real(self)]
+
+    monkeypatch.setattr(toy.HybridModel, "declare_state", kv_spans)
+    with pytest.raises(RuntimeError, match="array 'kv' declares verify_span 4") as refused:
+        toy.engine(3, toy.ForcedDrafter(_references()))
+    assert "'gdn_state'" not in str(refused.value)
+
+
 @pytest.mark.parametrize("batched", [True, False])
 @pytest.mark.parametrize("k, first_wrong", [
     (k, wrong) for k in (1, 3) for wrong in (None, 0, 1, 2) if wrong is None or wrong < k

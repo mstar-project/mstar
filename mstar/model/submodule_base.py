@@ -1696,18 +1696,20 @@ class ARNodeSubmodule(NodeSubmodule):
                              f"is {sampler.sampler.draws}")
 
     def _settle_values(self):
-        """What settles this node's arrays that declare a verify span (the state contract's `settle`, GDN's rerun
-        among them), or None: KV gives a verify step back through the engine's take-back instead. Found once, from
-        the handles the engine bound."""
+        """What settles this node's Values that declare a verify span (the state contract's `settle`, GDN's rerun
+        among them), or None. Only Values: KV gives a verify step back through the engine's take-back, and a paged
+        array that declared a verify span is refused at load (`verify_span_problems`). Found once, from the
+        handles the engine bound."""
         handles = getattr(self, "state_handles", {})
         cached = getattr(self, "_settling", None)
         if cached is not None and cached[0] is handles:
             return cached[1]
         from mstar.engine.state.calls import ArrayHandle, settle
+        from mstar.engine.state.contract import is_value
 
         values = [
             handle for handle in handles.values()
-            if isinstance(handle, ArrayHandle) and handle.array.verify_span > 1
+            if isinstance(handle, ArrayHandle) and is_value(handle.array) and handle.array.verify_span > 1
         ]
 
         def settle_all(kept: torch.Tensor) -> None:

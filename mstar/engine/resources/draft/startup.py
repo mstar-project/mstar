@@ -15,7 +15,7 @@ import dataclasses
 import logging
 from collections.abc import Callable, Collection, Iterable, Mapping
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 from mstar.engine.resources.draft.config import DraftMode
 from mstar.engine.resources.draft.drafter import ChunkBoundary, VerifyNode, carry_writes
@@ -341,6 +341,21 @@ def unsettled_problems(decl: VerifyNode, specs: Mapping[str, NodeResourceSpec]) 
     ]
 
 
+def verify_span_problems(node: str, arrays: Iterable[Any]) -> list[str]:
+    """Each array of ``node`` that keeps entries (not a Value) and declares a verify span: on a verifying node the
+    engine's take-back gives its tokens back, and the state contract's settle would move its lengths a second time
+    (`RewindRun`'s deferred correction beside the ledger's)."""
+    from mstar.engine.state.contract import is_value
+
+    return [
+        f"node {node!r}: array {array.name!r} declares verify_span {array.verify_span}, and on a verifying node the "
+        "engine's take-back gives its tokens back; a settle would move its lengths a second time, so leave its "
+        "verify_span at 1 (only a Value the block writes in place declares one)"
+        for array in arrays
+        if node in array.nodes and not is_value(array) and array.verify_span > 1
+    ]
+
+
 def node_problems(
     decl: VerifyNode, token_stop, specs: Mapping[str, NodeResourceSpec], chunks_prompts: bool,
     combined_walk_of: Mapping[tuple[str, str], str] | None = None, max_seq_len: int | None = None,
@@ -415,6 +430,9 @@ def set_up_draft(
     # the submodule's own, which is what runs
     decl = decl._replace(device_loopback=getattr(submodule, "device_loopback", None))
     problems = node_problems(decl, stop, specs_by_key, chunks, combined)
+    problems += verify_span_problems(decl.node, (
+        handle.array for handle in getattr(submodule, "state_handles", {}).values() if hasattr(handle, "array")
+    ))
     if problems:
         raise RuntimeError("speculative decoding: " + "; ".join(problems))
     mode, reason = agreed_mode(decl, mgmt, specs_by_key, async_scheduling, resource_nodes)
