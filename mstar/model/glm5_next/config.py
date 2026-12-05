@@ -25,7 +25,8 @@ MTP_SEED = "mtp_seed"
 LABEL = "main"
 # the prompt's length, which `process_prompt` hands to the walk's step metadata
 PROMPT_LEN = "prompt_len"
-# With MTP, the tokens a request has emitted, which its walks carry from step to step
+# With MTP, the decode loop's loop-back edge: the reply's budget after each step (the tokens it may still send, and
+# whether a stop token ends it), which the stop check reads
 COUNT = "count"
 
 # Full attention at idx % 4 == 3, KDA elsewhere; _validate holds every config,

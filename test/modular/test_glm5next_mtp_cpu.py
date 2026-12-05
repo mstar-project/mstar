@@ -7,7 +7,6 @@ from __future__ import annotations
 import dataclasses
 import logging
 import sys
-import threading
 import types
 
 import pytest
@@ -43,7 +42,7 @@ from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs, InputMetadata
 from mstar.testing_utils.resource import StubResource
 from mstar.utils.device import DeviceCapability
-from mstar.worker.host_copies import HostCopies
+from mstar.worker.host_copies import HostCopies, crop_to_spans
 
 
 def _batch(**kwargs) -> ExecutingBatch:
@@ -189,10 +188,13 @@ def _step(engine, walk, inputs, max_tokens, decode_iter=0, cached=None, ignore_e
     for rid, (_, end) in chunks.items():
         if end == inputs[rid]["text_inputs"][0].shape[0]:
             engine.release_chunk_inputs(rid, "LLM")
-    # as the worker hands the stop check a step's outputs: its stop buffers where the forward set them
+    # as the worker hands the stop check a step's outputs: its stop buffers where the forward set them, a spanned
+    # output's cut to its spans, as the outputs are once the step has run
     cpu = torch.device("cpu")
     copies = HostCopies(device=cpu, device_capability=DeviceCapability.of(cpu))
     host, rows = copies.prematerialize_for_check_stop(outputs, None, request_ids=batch.request_ids)
+    if outputs.output_spans:
+        crop_to_spans(outputs)
     stops = engine.check_stop_for_batch(batch, host, host_rows=rows)
     assert not batch.failed_requests, batch.failed_requests
     return outputs.per_rid_outputs, stops
@@ -218,7 +220,8 @@ def _generate(engine, prompts: dict[str, torch.Tensor], max_tokens: int, chunk: 
                 done[rid] = end
                 if end == lens[rid]:  # a chunk short of its prompt's end emits nothing the request keeps
                     out[rid], stops[rid] = got[rid], stopped.get(rid)
-    seqs = {rid: out[rid]["new_token"][0].tolist() for rid in prompts}
+    # a verify step's row of tokens is [1, sent], which the client's detokenizer reads flat
+    seqs = {rid: out[rid]["new_token"][0].reshape(-1).tolist() for rid in prompts}
     nxt = {rid: _carry(out[rid]) for rid in prompts}
     live = [rid for rid in prompts if not stops.get(rid)]
     sub = engine._submodules["LLM"].submodule
@@ -233,7 +236,7 @@ def _generate(engine, prompts: dict[str, torch.Tensor], max_tokens: int, chunk: 
         if on_decode is not None:
             on_decode(out)
         for rid in live:
-            seqs[rid] += out[rid]["new_token"][0].tolist()
+            seqs[rid] += out[rid]["new_token"][0].reshape(-1).tolist()
             nxt[rid] = _carry(out[rid])
         live = [rid for rid in live if not stops.get(rid)]
     for rid in prompts:
@@ -342,7 +345,7 @@ def test_oracle_drafts_are_all_accepted():
     for step in range(2):
         out, _ = _step(engine, "decode", {"a": _carry(out["a"])}, MAX_TOKENS, step,
                        prompt_lens={"a": len(PROMPTS["a"])})
-        emitted = out["a"]["new_token"][0].tolist()
+        emitted = out["a"]["new_token"][0].reshape(-1).tolist()
         assert len(emitted) == k + 1
         assert first + emitted == reference["a"][:len(first) + len(emitted)]
         first += emitted
@@ -364,7 +367,8 @@ def test_decode_stops_while_the_next_block_fits():
         out, stops = _step(engine, "decode", {"r": _carry(out["r"])}, 10 * limit,
                            step, ignore_eos=True, prompt_lens=lens)
         step += 1
-    real = len(prompt) + int(out["r"][COUNT][0][0])
+    # the count is the reply's budget: max_tokens less the tokens sent
+    real = len(prompt) + 10 * limit - int(out["r"][COUNT][0].reshape(-1)[0])
     assert real + block <= limit < real + 2 * block
     _step(engine, "decode", {"r": _carry(out["r"])}, 10 * limit, step, ignore_eos=True, prompt_lens=lens)
     assert _stored(engine, "r") == len(prompt) + block * (step + 1), "the step scheduled before the stop didn't run"
@@ -519,110 +523,75 @@ def test_short_budgets_are_exact_and_name_no_missing_loop(k, max_tokens, caplog)
     assert _errors(caplog) == []
 
 
-# -- a verdict that never lands -------------------------------------------------
+# -- a verify step's tokens, cut on the device ----------------------------------
 
 
-def _verdict_reader(monkeypatch, verdicts=((0, 0, 0, 0, 0),), ready=0):
-    """A submodule whose verify step in flight staged ``verdicts`` and the flag ``ready``: 0 is
-    a step that never staged its verdict, as after a failed replay."""
-    from mstar.model.glm5_next import submodules
+def test_the_cut_takes_the_accepted_tokens_up_to_a_stop_token_and_the_budget():
+    """The device's cut per row: the accepted drafts and the token after them, cut after the first stop token (not
+    under ignore_eos) and at the budget, which it takes them from. A row whose budget is spent still sends one (the
+    worker drops that step), and a padding row reads zeros."""
+    eos = 1
+    budget = torch.tensor([[9, 1], [9, 0], [2, 1], [9, 1], [0, 1], [9, 1], [0, 0]])
+    target = torch.tensor([[5, eos, 7, 8], [5, eos, 7, 8], [5, 6, 7, 8], [9, 6, 7, 8],
+                           [5, 6, 7, 8], [5, 6, eos, 8], [0, 0, 0, 0]])
+    accepted = torch.tensor([3, 3, 3, 0, 3, 1, 0])
+    sub = types.SimpleNamespace(config=types.SimpleNamespace(eos_token_ids=(eos, 3)))
+    sent, after = Glm5NextLLMSubmodule._mtp_sent(sub, budget, target, accepted)
+    #                       stop  ignored  budget  none  spent  stop past the accepted  padding
+    assert sent.tolist() == [2,   4,       2,      1,    1,     2,                      1]
+    assert after[:, 0].tolist() == [7, 5, 0, 8, -1, 7, -1] and after[:, 1].tolist() == budget[:, 1].tolist()
 
-    monkeypatch.setattr(submodules, "_VERDICT_DEADLINE_S", 0.2, raising=False)
+
+@pytest.mark.parametrize("left, sent, stops", [
+    (8, [5, 6, 7, 8], set()),             # 1 + 4 of 13 sent
+    (0, [5, 6], {"decode_loop"}),         # the budget cut the step at max_tokens
+    (6, [5, 1], {"decode_loop"}),         # a stop token
+    (6, [5, 6, 7], set()),                # a draft rejected, nothing cut
+])
+def test_a_verify_step_stops_off_its_cut_tokens_and_the_budget_they_leave(left, sent, stops):
+    """The stop check reads the tokens the step sends, cut to its span, and the budget after them off the step's host
+    copy: the tokens sent are max_tokens less the budget, and a stop token among them ends the loop. Nothing it reads
+    waits on the device past the step's own copy."""
     sub = Glm5NextLLMSubmodule.__new__(Glm5NextLLMSubmodule)
-    staged = submodules._Mailbox(torch.tensor(verdicts, dtype=torch.long), torch.tensor([ready]))
-    config = types.SimpleNamespace(eos_token_ids=(), context_limit=2048)
-    sub.__dict__.update(mtp_k=3, _staged=staged, config=config, _log_acceptance=lambda accepted: None)
-    return sub
+    logged = []
+    sub.__dict__.update(mtp_k=3, config=types.SimpleNamespace(eos_token_ids=(1,), context_limit=2048),
+                        _log_acceptance=logged.append)
+    info = types.SimpleNamespace(graph_walk="decode", max_tokens=13, step_metadata={PROMPT_LEN: 16})
+    # each a row of the step's host copy, as the worker hands the stop check a row
+    out = {"new_token": [torch.tensor([sent])], COUNT: [torch.tensor([[left, 1]])]}
+    assert sub.check_stop("r", info, out) == stops
+    assert logged == ([] if stops else [len(sent) - 1])
 
 
-def _raised(fn, seconds: float = 20.0):
-    """What ``fn`` raised, on a thread bounded at ``seconds``: a wait with no deadline fails here."""
-    out = {}
+def test_every_rank_cuts_a_verify_step_by_rank_0s_verdict(reference):
+    """Under TP the ranks must send the same tokens and keep the same budget. A follower whose own argmax disagrees
+    with rank 0's cuts by the verdict rank 0 broadcasts: here three tokens, the budget's, where its own verdict accepts
+    no draft and would send one."""
+    budget = 4  # the prefill's token, then three of the verify step's four
+    broadcasts: list[torch.Tensor] = []
 
-    def run():
-        try:
-            fn()
-        except BaseException as exc:  # noqa: BLE001 - SystemExit is the point
-            out["exc"] = exc
+    def verify_step(engine, sub):
+        """(the tokens sent, the budget after, the next input) of a request's first verify step."""
+        engine.add_request("a", {SAMPLER: SamplingReqConfig(temperature=0.0)})
+        out, _ = _step(engine, "prefill", {"a": {"text_inputs": [PROMPTS["a"]]}}, budget)
+        out, _ = _step(engine, "decode", {"a": _carry(out["a"])}, budget, prompt_lens={"a": len(PROMPTS["a"])})
+        seed = engine._resources[MTP_SEED]
+        slot = seed._slots["a"]["main"].index
+        return (out["a"]["new_token"][0].reshape(-1).tolist(), seed.block("budget", 0)[slot].tolist(),
+                int(seed.block("token", 0)[slot]))
 
-    thread = threading.Thread(target=run, daemon=True)
-    thread.start()
-    thread.join(seconds)
-    assert not thread.is_alive(), "the verdict read is still waiting"
-    return out.get("exc")
+    engine, leader, _ = _build_engine(3)
+    _oracle(leader, reference, wrong_every=None)  # every draft accepted
+    lead = leader._broadcast
+    leader._broadcast = lambda t: broadcasts.append(lead(t)) or broadcasts[-1]
+    rank0 = verify_step(engine, leader)
+    assert rank0[:2] == (reference["a"][1:budget], [0, 1])
 
-
-def test_a_verdict_that_never_lands_exits_the_process(monkeypatch):
-    """A step that failed before its verdict landed: the read exits the process at its deadline
-    instead of holding the worker forever."""
-    sub = _verdict_reader(monkeypatch)
-    exc = _raised(lambda: sub._read_verdict(1))
-    assert isinstance(exc, SystemExit) and "never staged" in str(exc)
-
-
-def test_a_verify_step_carries_its_count_to_the_stop(monkeypatch):
-    """The prefill emits a count of 1, and a verify step the count it came in with plus the
-    tokens it emits, cut at max_tokens, which its stop reads: 1 + 4 + 4 tokens reach
-    max_tokens=9 at the second verify step, and a step that comes in at 7 emits 2."""
-    sub = _verdict_reader(monkeypatch, verdicts=((5, 6, 7, 8, 3),), ready=1)
-    sampler = {SAMPLER: types.SimpleNamespace(ignore_eos=True)}
-    prefill = types.SimpleNamespace(graph_walk="prefill", max_tokens=9, resource_configs=sampler, step_metadata={})
-    decode = types.SimpleNamespace(graph_walk="decode", max_tokens=9, resource_configs=sampler,
-                                   step_metadata={PROMPT_LEN: 16})
-    (out,) = sub.unpack_packed_outputs({}, ["r"], [5], [ARNodeInputs(input_seq_len=5)], {"r": prefill}).values()
-    assert out[COUNT][0].tolist() == [1, -1, 9, True, -1]
-    for count, emitted, stops in ((1, 4, set()), (5, 4, {"decode_loop"}), (7, 2, {"decode_loop"})):
-        kwargs = {"emitted": count, "max_tokens": 9, "ignore_eos": True, "prompt_len": 16}
-        inputs = [ARNodeInputs(input_seq_len=4, kwargs=kwargs)]
-        (out,) = sub.unpack_packed_outputs({}, ["r"], [4], inputs, {"r": decode}).values()
-        assert out["new_token"][0].tolist() == [5, 6, 7, 8][:emitted]
-        assert out[COUNT][0].tolist() == [count + emitted, bool(stops), 9, True, 16]
-        assert sub.check_stop("r", decode, out) == stops, f"a step that came in at {count}"
-
-
-class _Reads(dict):
-    """A request's outputs that note each name read, where the worker's host row copies each name read."""
-
-    def __init__(self, outputs):
-        super().__init__(outputs)
-        self.read = []
-
-    def __getitem__(self, name):
-        self.read.append(name)
-        return super().__getitem__(name)
-
-
-def _verify_step(monkeypatch, rows: int) -> tuple[Glm5NextLLMSubmodule, dict]:
-    """A k=3 verify step's unpacked outputs for ``rows`` requests, where row i accepted ``i % 4`` drafts. Each
-    request's info holds its walk and nothing else."""
-    sub = _verdict_reader(monkeypatch, verdicts=tuple((5, 6, 7, 8, i % 4) for i in range(rows)), ready=1)
-    kwargs = {"emitted": 5, "max_tokens": 64, "ignore_eos": True, "prompt_len": 16}
-    rids = [f"r{i}" for i in range(rows)]
-    infos = {rid: types.SimpleNamespace(graph_walk="decode") for rid in rids}
-    return sub, sub.unpack_packed_outputs({}, rids, [4] * rows, [ARNodeInputs(input_seq_len=4, kwargs=kwargs)] * rows,
-                                          infos)
-
-
-def test_a_32_row_verify_step_builds_one_tensor_of_tokens_and_one_of_counts(monkeypatch):
-    """A tensor per row for each output is 64 host tensors built on the GPU thread every step, beside a read of the
-    request's max_tokens and ignore_eos through its info for every row."""
-    _, out = _verify_step(monkeypatch, 32)
-    for i, row in enumerate(out.values()):
-        want = [5, 6, 7, 8][:i % 4 + 1]
-        assert (row["new_token"][0].tolist(), row[COUNT][0].tolist()) == (want, [5 + len(want), 0, 64, 1, 16])
-    for name in ("new_token", COUNT):
-        assert len({row[name][0].untyped_storage().data_ptr() for row in out.values()}) == 1, (
-            f"each row's {name} is a tensor of its own"
-        )
-
-
-def test_a_verify_step_s_stop_check_reads_one_output(monkeypatch):
-    """The worker hands `check_stop` a row that copies an output to the host when its name is first read. A second
-    name is a second copy a step and a second lookup a row, on the worker's main thread."""
-    sub, out = _verify_step(monkeypatch, 1)
-    row = _Reads(out["r0"])
-    assert sub.check_stop("r0", types.SimpleNamespace(), row) == set()
-    assert row.read == [COUNT], "the stop check reads a second output, or the request's info, for every row"
+    engine, follower, cfg = _build_engine(3)
+    own = follower._argmax
+    follower._argmax = lambda hidden: (own(hidden) + 1) % cfg.vocab_size
+    follower._broadcast = lambda t: broadcasts.pop(0).clone()
+    assert verify_step(engine, follower) == rank0
 
 
 # MTP past index_topk, on the k-pool DSA
@@ -657,9 +626,9 @@ def test_a_chunked_mtp_prefill_seeds_as_a_whole_one(long_reference):
         engine, sub, _ = _build_engine(3, long_context=True)
         seeds, write_seed = [], sub._mtp_seed
 
-        def record(hidden, token):
+        def record(hidden, token, budget=None):
             seeds.append(hidden.clone())
-            write_seed(hidden, token)
+            write_seed(hidden, token, budget)
 
         sub._mtp_seed = record
         return _generate(engine, dict(LONG_PROMPTS), MAX_TOKENS, chunk=chunk), seeds
