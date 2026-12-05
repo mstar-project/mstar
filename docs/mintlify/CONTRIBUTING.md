@@ -120,7 +120,9 @@ npx --yes mint@4.2.1184 broken-links --check-anchors
 
 From the repository root, also run `python -m pip install -r scripts/ci/lint-requirements.txt`
 once, then `python -m unittest discover -s test/ci`. It checks the CLI, environment variable,
-HTTP and SDK reference pages and the model recipes against the code. It also checks the
+HTTP, SDK and hook reference pages, the model recipes and their graph figures against the code. A
+figure's `keeps` needs an entry for its node's arrays, one for its samplers and one per other
+value the node declares. It also checks the
 links into the site, from its pages, the code and the old site's redirects. The redirect
 tests need Node.js. The CPU Core test `test/modular/test_http_route_docs.py` checks the HTTP
 reference against the Python frontend's routes. Read each page you changed in the preview,

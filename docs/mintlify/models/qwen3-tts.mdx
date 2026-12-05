@@ -19,7 +19,7 @@ Every checkpoint has a Talker, an LLM that writes the first codebook of each 12 
   nodes={[
     { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
       walks: [{ name: "talker_prefill" }, { name: "talker_decode", loop: "once per frame" }] },
-    { name: "Codec", role: "dec", keeps: ["decoder state"],
+    { name: "Codec", role: "dec", keeps: ["decoder state", "watermark state, when on"],
       walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
   ]}
   edges={[{ from: "Talker", to: "Codec", kind: "stream" }]}
@@ -31,7 +31,7 @@ Every checkpoint has a Talker, an LLM that writes the first codebook of each 12 
     { name: "RefEncoder", role: "enc", walks: [{ name: "talker_prefill_clone" }] },
     { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
       walks: [{ name: "talker_prefill" }, { name: "talker_prefill_clone" }, { name: "talker_decode", loop: "once per frame" }] },
-    { name: "Codec", role: "dec", keeps: ["decoder state"],
+    { name: "Codec", role: "dec", keeps: ["decoder state", "watermark state, when on"],
       walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
   ]}
   edges={[
