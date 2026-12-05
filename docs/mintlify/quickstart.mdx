@@ -18,9 +18,15 @@ For AMD and Intel GPUs, see [hardware support](/hardware).
 
 ## Start the server {#start-a-server}
 
-In one terminal, install M\* with the `bagel` extra and start the server. The `bagel` extra adds the libraries BAGEL needs, such as `transformers`, which the base package leaves out.
+Run these in one terminal. The `bagel` extra adds the libraries BAGEL needs that the base package leaves out, such as `transformers`.
 
-<InstallCommand extras="bagel" setup then={["mstar serve bagel --host 127.0.0.1 --gpus 0"]} />
+<InstallCommand extras="bagel" setup />
+
+Then start the server:
+
+```bash
+mstar serve bagel --host 127.0.0.1 --gpus 0
+```
 
 `--host 127.0.0.1` makes the server reachable only from this machine. Leave this terminal running.
 
