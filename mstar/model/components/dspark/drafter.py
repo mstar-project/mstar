@@ -24,6 +24,7 @@ wrote, so a cached prompt prefix carries the drafter's context too.
 from __future__ import annotations
 
 from dataclasses import dataclass
+from pathlib import Path
 
 import torch
 from torch import nn
@@ -66,10 +67,12 @@ class DSpark(HostedDrafterDecl):
     # its own: an attention resource with the block's mask, and the taps
     attn_key: str = "dspark_attn"
     tap_key: str = "dspark_taps"
-    # the checkpoint (a Hugging Face id or a path) and its cache, for ``build``
+    # the checkpoint as the draft block names it (a Hugging Face id or a path), None for deterministic random
+    # weights (tests), and the cache ``build`` fetches its weights through
     checkpoint: str | None = None
     cache_dir: str | None = None
-    # the local directory ``checkpoint`` resolved to, which the prefix-cache root reads (`DrafterDecl`)
+    # the local directory ``checkpoint`` resolved to when the model read its config: ``build`` loads the weights
+    # from it, and the prefix-cache root reads it (`DrafterDecl`)
     checkpoint_dir: str | None = None
 
     def __post_init__(self):
@@ -135,13 +138,24 @@ class DSpark(HostedDrafterDecl):
             module.reset_parameters()
         else:
             from mstar.model.loader.iterators import iter_safetensors_shards
-            from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
-            directory = resolve_snapshot_dir(
-                self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
-            )
-            module.load_weights(iter_safetensors_shards(directory, device=device), target=target)
+            module.load_weights(iter_safetensors_shards(self._weights_dir(), device=device), target=target)
         return module.requires_grad_(False).eval()
+
+
+    def _weights_dir(self) -> Path:
+        """``checkpoint_dir`` with its weights in it. A hub id's are fetched at the commit its config was read
+        at (the snapshot directory's name), so the weights and the prefix-cache root read one snapshot even if
+        the hub's branch moved since."""
+        from mstar.utils.hf_snapshot import resolve_snapshot_dir
+
+        directory = Path(self.checkpoint_dir or self.checkpoint)
+        if Path(self.checkpoint).is_dir():
+            return directory
+        return resolve_snapshot_dir(
+            self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
+            revision=directory.name if self.checkpoint_dir else None,
+        )
 
 
 class DSparkDrafter(nn.Module, HostedDrafter):
