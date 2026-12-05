@@ -1,0 +1,93 @@
+---
+title: "HTTP and WebSocket routes"
+description: "Find the route a model serves, its request limits and its readiness response."
+---
+
+Start with `GET /v1/models` to identify the deployed base model and any LoRA adapters. The [model matrix](/models#matrix) lists each model key’s OpenAI capabilities. Every model can receive a native request at `/generate` or `/generate/ws`.
+
+## Routes {#routes}
+
+| Route | Serves | Guide |
+|---|---|---|
+| `POST /generate` | A native request from form fields, with a JSON or NDJSON reply. Every model. | [Native requests](#generate) |
+| `WS /generate/ws` | `/generate` requests over one socket, JSON or msgpack frames. Every model. Live input on models that take it. | [WebSocket](/reference/websocket#websocket-generatews) |
+| `WS /` | openpi's policy protocol, on a deployment whose config has an `openpi:` block. | [openpi](/reference/websocket#openpi-websocket) |
+| `GET /healthz` | openpi's health probe, plain `OK`, or 404 without an `openpi:` block. | [Health](#health) |
+| `GET /health` | Health check. | [Health](#health) |
+| `GET /metrics` | Prometheus metrics with `--enable-metrics`, or 404 without it. | [Metrics](/metrics) |
+| `GET /v1/models` | The served model and its LoRA adapters. Every model. | [LoRA adapters](/models/lora) |
+| `POST /v1/load_lora_adapter` | Load a LoRA adapter while serving, when the config allows it. | [LoRA adapters](/models/lora#runtime-updates) |
+| `POST /v1/unload_lora_adapter` | Unload a LoRA adapter. | [LoRA adapters](/models/lora#runtime-updates) |
+| `POST /v1/chat/completions` | OpenAI chat. | [Chat](/clients#chat) |
+| `POST /v1/audio/speech` | OpenAI text-to-speech. | [Speech](/clients#speech) |
+| `GET /v1/audio/voices` | The `voice` ids a speech model accepts, and its default. | [Speech](/clients#speech) |
+| `POST /v1/audio/transcriptions` | OpenAI speech-to-text, multipart upload. | [Transcription](/clients#transcription) |
+| `WS /v1/realtime` | OpenAI Realtime: a conversation, or `?intent=transcription`. | [Realtime](/clients#realtime) |
+| `POST /v1/images/generations` | Text-to-image. | [Images](/clients#images) |
+| `POST /v1/images/edits` | Image editing, multipart upload. | [Images](/clients#images) |
+| `POST /v1/videos/generations` | Text-, image- and video-to-video. | [Videos](/clients#videos) |
+
+With bearer authentication enabled, `/health`, `/metrics` and openpi’s `/healthz` remain public. The openpi policy socket also accepts an `Api-Key` credential. `MSTAR_ROOT_PATH` adds a reverse-proxy prefix to the routes. [Authentication](/serving#api-key)
+
+### Limits {#limits}
+
+| Limit | Result |
+| --- | --- |
+| Request body above `MSTAR_MAX_BODY_MB` (default 128 MiB) | HTTP 413. Transcription supports files up to 512 MiB. |
+| Rust frontend at `MSTAR_MAX_CONCURRENT_REQUESTS` (default 512) | HTTP 503 on a generation POST. Health, metrics and model discovery bypass the cap. |
+| WebSocket message above `ws_max_message_mb` | Close code `1009`. |
+| Duplicate active native `request_id` | HTTP 409, or an in-band WebSocket error. |
+
+## Native requests {#generate}
+
+`POST /generate` takes form fields, as `multipart/form-data` (needed for file uploads) or `application/x-www-form-urlencoded`. Any other content type gets a 400. It returns one JSON document or an NDJSON stream.
+
+| Field | Default | Meaning |
+|----|----|----|
+| `text` | none | Text prompt (optional if media is provided). |
+| `files` | none | One or more media uploads. Each file's modality is inferred from its extension. |
+| `input_modalities` | auto | Comma-separated input modalities, one entry per prompt element in order. Auto-detected from the uploads and text when omitted, which keeps the ordering and the count of same-modality attachments. An explicit list replaces it. |
+| `output_modalities` | `text` | Comma-separated desired outputs (`text`, `image`, `audio`, `video`, `video_frame`, `action`). A model that makes no text, such as Kokoro or FLUX.2 klein, refuses the default, so send the modality it makes. `video_frame` is streaming-only raw RGB24. |
+| `streaming` | `true` | `true` returns an NDJSON stream of chunks, and `false` returns one JSON document. |
+| `model_kwargs` | none | JSON object of model-specific parameters (`{"voice": "tara"}`). |
+| `request_id` | generated | Optional client id. An id whose request is still in flight is refused with `409`. It is free again once that request finished, failed or was aborted. |
+
+A client `request_id` is at most 128 characters from `[A-Za-z0-9._:-]`, and any other is refused with `400` (on [`/generate/ws`](/reference/websocket#websocket-generatews), with an error frame). An empty `request_id` counts as none: the server mints a fresh one.
+
+A non-streaming response groups outputs by modality, each payload base64-encoded:
+
+```json
+{
+  "request_id": "…",
+  "outputs": {
+    "text":  [{"data": "<base64>",     "metadata": {}}],
+    "image": [{"data": "<base64-png>", "metadata": {}}]
+  }
+}
+```
+
+A streaming response is `application/x-ndjson`: one `{"modality", "data", "metadata"}` object per line as chunks arrive, `data` base64-encoded. A request that fails after its stream has started ends it with one chunk of modality `error` (the HTTP status in `metadata.status`), and nothing follows it.
+
+<Accordion title="Binary frames for large video payloads">
+A client that sends `Accept: application/vnd.mstar.frames` receives length-framed binary chunks instead, which skips the base64 pass on multi-megabyte `video_frame` payloads. A server without the framing keeps answering NDJSON, so a client parses by the response `Content-Type`.
+</Accordion>
+
+Streamed `text` chunks (`/generate` and `/generate/ws`) are the raw UTF-8 bytes of each token, so one character can be split across two chunks. Decode the stream incrementally (`codecs.getincrementaldecoder("utf-8")`, as the Python SDK does) or join the chunks before decoding.
+
+## OpenAI compatibility {#openai-coverage}
+
+The base model determines the available endpoints. Each model's adapter serves only the OpenAI routes that fit its modalities. For example, Orpheus exposes speech and voices, Whisper exposes transcription, and BAGEL exposes chat and image generation/editing. `nemotron_duplex` exposes realtime conversation as well as native live input. `pi05` uses native generation and, with an `openpi:` config, the policy socket at `/`.
+
+Use the [model matrix](/models#matrix) to find a key’s supported routes, then follow its model guide for accepted modalities and settings. An unsupported route returns 404. Unsupported realtime sessions close with `1008`. A supported route can still return 400 for an input the model cannot use. [Adapter registry](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/openai/adapters.py)
+
+## Health {#health}
+
+`GET /health` checks the serving backend. Use it for readiness after worker setup and configured warmups. Before the frontend binds, clients receive a connection error. Under `--python-frontend`, `/health` reports only a recorded fatal error. [Startup sequence](/cold-start#startup-sequence)
+
+| Response | Interpretation |
+| --- | --- |
+| 200 `{"status":"healthy"}` | The serving path answered the probe. |
+| 503 `{"status":"unhealthy","reason":"backend bridge unreachable"}` | The Rust frontend could not obtain a backend reply. |
+| 503 `{"detail":"…"}` | The Python frontend recorded a fatal error. |
+
+On an openpi deployment, `/healthz` returns plain `OK` for a healthy policy. Other deployments return 404 on that route.

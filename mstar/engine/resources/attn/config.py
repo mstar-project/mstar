@@ -10,8 +10,10 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import torch
+
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -31,6 +33,8 @@ class AttnBackend(Enum):
     # Multi-head Latent Attention over a ``KVLayout.MLA`` cache (FlashInfer's
     # ``BatchMLAPagedAttentionWrapper``); queries are the absorbed latent form
     FLASHINFER_MLA = "flashinfer_mla"
+    # ROCm: AITER's Triton unified attention over the paged cache
+    AITER = "aiter"
 
 
 @dataclass
@@ -45,7 +49,8 @@ class AttentionConfig:
     # FlashInfer only: combined walks whose captured steps run their leading
     # one-token rows on a decode half and their prompt rows on a prefill
     # wrapper sized to them (`FlashInferMixedWrapper`); the engine orders
-    # every step of those walks decode first
+    # every step of those walks decode first. AITER runs such a step in one
+    # launch and ignores them.
     splits: tuple[CombinedSplit, ...] = ()
     # FlashInfer only: run one-token decode rows on the tensor-core kernel.
     # False picks the CUDA-core decode kernel, which can win for MHA and
@@ -64,6 +69,8 @@ class AttentionConfig:
     # The KV layers a ``sliding_window`` attention runs, which a window shorter than the pool's
     # ``max_seq_len`` needs; the pool's other layers keep every token.
     layers: tuple[int, ...] | None = None
+    # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
+    dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
@@ -154,6 +161,7 @@ class AttentionSpec(NodeResourceSpec):
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
         decode_fmha: bool | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -169,6 +177,8 @@ class AttentionSpec(NodeResourceSpec):
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
         if decode_fmha is not None:
             self.config.decode_fmha = _yaml_bool("decode_fmha", decode_fmha)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
@@ -259,6 +269,8 @@ class CrossAttentionConfig:
     # kernel; this picks its tensor-core or CUDA-core variant (see
     # ``AttentionConfig``)
     decode_tensor_cores: bool = True
+    # dtype the kernel is planned in; None takes the context cache's, then the nodes'
+    dtype: torch.dtype | None = None
 
 
 @dataclass
@@ -278,11 +290,18 @@ class CrossAttentionSpec(NodeResourceSpec):
 
         return CrossAttentionManager
 
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        return [f"cross attention {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run "
+                "it on TP ranks alone"]
+
     def apply_yaml_overrides(
         self,
         backend: str | AttnBackend | None = None,
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run against the context cache; see ``AttentionSpec``."""
         if backend is not None:
@@ -291,6 +310,8 @@ class CrossAttentionSpec(NodeResourceSpec):
             self.config.flashinfer_backend = flashinfer_backend
         if decode_tensor_cores is not None:
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 def _yaml_bool(name: str, value) -> bool:
@@ -346,6 +367,16 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # FlashInferBlockCausalManager sets no supports_split_steps, which the engine refuses at build; this says so
+        # from the spec, at validation
+        return [
+            f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
+            f"shard, so node {node!r} can't split them: run it on TP ranks alone"
+        ]
 
     @property
     def resource_class(self) -> "type[Resource]":

@@ -1,7 +1,7 @@
 """A layer reaches declared state through a handle.
 
-The order of a step's calls is the contract: a read sees this layer's add, and an add after a read would change what an
-earlier layer read. Nothing in a kernel would notice a broken order, so each rule raises here, naming the array and the
+The order of a step's calls is the contract: a read sees this layer's latest add, and nothing adds to a layer after
+its kept add. Nothing in a kernel would notice a broken order, so each rule raises here, naming the array and the
 cause, in eager steps and at capture. A replay runs no Python, so it skips all of them.
 """
 
@@ -23,7 +23,11 @@ from torch._dynamo.utils import counters
 
 from mstar.engine import state
 from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv.bounded.config import StreamPosition
 from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
+from mstar.engine.resources.position.config import PositionConfig
+from mstar.engine.resources.position.manager import RopeManager
 from mstar.engine.resources.recurrent.config import RecurrentStep
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
 from mstar.engine.resources.resident import build_planner
@@ -35,13 +39,16 @@ from mstar.engine.state import (
     Array,
     ArrayStep,
     Attend,
+    Bidirectional,
     Block,
     Causal,
     CausalConv,
     Entry,
     Fork,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
+    Layout,
     Mamba2,
     Positions,
     Read,
@@ -72,6 +79,7 @@ from mstar.engine.state.adapters import (
     _resolve,
     build_handle,
     build_specs,
+    kv_layouts,
     state_steps,
 )
 from mstar.engine.state.calls import ArrayHandle, SamplerHandle
@@ -325,7 +333,7 @@ def test_a_kernel_that_takes_no_writes_gets_k_and_v_at_the_read():
     q, k, v = _tensors()
     h.add(1, k=k, v=v)
     h.read(1, q)
-    assert kv.writes == [], "a dense read writes its own KV"
+    assert kv.writes == [(1, "main")], "a kept add reaches the pages whatever kernel reads it"
     assert attn.runs == [(1, "main", True)]
 
 
@@ -455,6 +463,22 @@ def test_rope_with_no_declared_dtype_rotates_in_qs():
     q, k, _ = _tensors()
     rope(h, q.double(), k)
     assert pos.seen == [("main", torch.float64)]
+
+
+def test_rope_at_explicit_positions_rotates_there_and_without_k_rotates_q_alone(monkeypatch):
+    seen = []
+    monkeypatch.setattr(torch.ops.mstar, "rope_apply_qk_inplace",
+                        lambda q, k, pos_ids, *args, **kwargs: seen.append((tuple(k.shape), pos_ids.tolist())))
+    array = _array(positions=Positions(rope=Rope()))
+    rotary = RopeManager(PositionConfig(kv_cache="kv"), torch.device("cpu"))
+    h = build_handle(array, {"kv": _StubKV(), "attn": _StubAttn(), "rope": rotary}, _resolve([array], StateSetup()))
+    _begin(h)
+    q, _, _ = _tensors()
+    at = torch.arange(TOKENS) + 1
+    assert rope(h, q, None, at=at)[1] is None, "a rotation of q alone hands back no key"
+    assert seen == [((TOKENS, 1, DIM), at.tolist())], (
+        "the kernel would rotate at the step's planned positions, or a key the caller never passed"
+    )
 
 
 def test_at_last_token_reads_the_reads_resource_and_a_paged_read_reports_no_setting_back():
@@ -609,13 +633,77 @@ def test_an_add_after_a_kept_add_raises():
     _refused(r"Array 'kv': an add on layer 0 after its kept add", lambda: h.add(0, k=k, v=v))
 
 
-def test_a_kept_add_after_a_read_in_the_same_layer_raises():
+def test_the_kept_add_may_follow_a_read():
+    """A world model's chunk step runs scratch passes, each an add and a read, then one kept pass in the same layers."""
+    h = _kv_handle()
+    step = _begin(h)
+    q, k, v = _tensors()
+    for layer in range(LAYERS):
+        h.add(layer, keep=False, k=k, v=v)
+        h.read(layer, q)
+        h.add(layer, k=k, v=v)
+        h.read(layer, q)
+    h.check_step(step)
+
+
+def test_the_kept_add_still_ends_a_layer():
     h = _kv_handle()
     _begin(h)
     q, k, v = _tensors()
     h.add(0, keep=False, k=k, v=v)
     h.read(0, q)
-    _refused(r"Array 'kv': a kept add on layer 0 after a read in the same layer", lambda: h.add(0, k=k, v=v))
+    h.add(0, k=k, v=v)
+    h.read(0, q)
+    _refused(r"Array 'kv': an add on layer 0 after its kept add", lambda: h.add(0, keep=False, k=k, v=v))
+
+
+def test_a_kept_add_after_a_read_with_no_add_before_it_raises():
+    """A read before any add of its layer attends the step's slots before anything wrote them, which no later add
+    can repair; only a read that a scratch add came before may precede the kept add."""
+    h = _kv_handle()
+    _begin(h)
+    q, k, v = _tensors()
+    h.read(0, q)
+    _refused(r"Array 'kv': a kept add on layer 0 after a read that no add of the layer came before",
+             lambda: h.add(0, k=k, v=v))
+    h.add(1, keep=False, k=k, v=v)
+    h.read(1, q)
+    h.add(1, k=k, v=v)
+
+
+def test_a_kept_add_after_a_read_leaves_its_own_entries_on_the_pages():
+    """On a kernel that reads the pages, the scratch pass writes the step's slots and the kept add writes them again."""
+    kv = _StubKV()
+    h = _kv_handle(kv=kv)
+    _begin(h)
+    q, scratch_k, scratch_v = _tensors()
+    _, k, v = _tensors()
+    h.add(0, keep=False, k=scratch_k, v=scratch_v)
+    h.read(0, q)
+    h.add(0, k=k, v=v)
+    assert torch.equal(h.read(0, q), q + k), "the read after the kept add should see the kept add's keys"
+    assert torch.equal(kv.pages[0, :TOKENS, 0], k) and torch.equal(kv.pages[0, :TOKENS, 1], v), (
+        "the pages the step commits should hold the kept add, not the scratch pass"
+    )
+
+
+def test_a_kernel_that_takes_k_and_v_at_the_read_gets_the_kept_add_after_a_read():
+    """The dense kernel takes each add at its read, so its read after the kept add takes the kept add, and only the kept
+    add reaches the pages."""
+    kv, attn, taken = _StubKV(), _StubDense(), []
+    attn.run = lambda q, label=None, kv_cache_layer=None, k=None, v=None, layer_idx=None: taken.append((k, v)) or q
+    h = _kv_handle(kv=kv, attn=attn)
+    _begin(h)
+    q, scratch_k, scratch_v = _tensors()
+    _, k, v = _tensors()
+    h.add(0, keep=False, k=scratch_k, v=scratch_v)
+    h.read(0, q)
+    h.add(0, k=k, v=v)
+    h.read(0, q)
+    assert [(a is k, b is v) for a, b in taken] == [(False, False), (True, True)], (
+        "each read should take the add just before it"
+    )
+    assert kv.writes == [(0, "main")] and h._held is None, "the pages should hold the kept add, not the scratch pass"
 
 
 def test_a_scratch_add_after_a_read_starts_another_pass():
@@ -771,8 +859,8 @@ def test_an_add_outside_the_graph_is_refused_where_its_read_needs_the_steps_kv(a
 @pytest.mark.parametrize("make, declared, cause", [
     (_kv_handle, ArrayStep(advance=(1,)), "advance or position_ids"),
     (_kv_handle, ArrayStep(position_ids=torch.zeros(1)), "advance or position_ids"),
-    (_value_handle, ArrayStep(placeholders=frozenset({(1, "main")})), "placeholders or eager_add"),
-    (_value_handle, ArrayStep(eager_add=True), "placeholders or eager_add"),
+    (_value_handle, ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders, and the array has no"),
+    (_value_handle, ArrayStep(eager_add=True), "eager_add on a Value whose update ops write every field"),
     (_within_handle, ArrayStep(forks=(Fork(src="main", dst="main", at="start"),)), "forks an array with max_len 0"),
 ], ids=["advance", "position_ids", "placeholders", "eager_add", "forks"])
 def test_a_step_field_the_array_cannot_use_is_refused(make, declared, cause):
@@ -900,17 +988,11 @@ def _added(h, q, k, v):
     h.add(0, k=k, v=v)
 
 
-def _added_and_read(h, q, k, v):
-    h.add(0, keep=False, k=k, v=v)
-    h.read(0, q)
-
-
 @pytest.mark.parametrize(("setup", "layer", "keep", "with_q", "mask_args", "cause"), [
     (None, LAYERS + 1, None, True, {}, f"add on layer {LAYERS + 1}, which the array doesn't declare"),
     (_added, 0, None, True, {}, "an add on layer 0 after its kept add"),
     # both calls would refuse, and the add's check runs first
     (_added, 0, None, False, {}, "an add on layer 0 after its kept add"),
-    (_added_and_read, 0, None, True, {}, "a kept add on layer 0 after a read in the same layer"),
     (None, 0, None, False, {}, "no layout yet: a read with no op"),
     (None, 0, None, True, {"top_k": 3}, r"no layout yet: mask arguments \['top_k'\]"),
 ])
@@ -1024,6 +1106,32 @@ def test_a_placeholder_row_needs_no_add():
 def test_a_captured_step_with_eager_adds_needs_no_add_in_its_forward():
     h = _kv_handle()
     h.check_step(_begin(h, ctx=_ctx(capture=True, leased=True), kv=ArrayStep(eager_add=True)))
+
+
+def _plain_value_handle() -> ArrayHandle:
+    """A Value of one field no update op writes, as the Qwen3-TTS codec's watermark caches are."""
+    array = Value("wm", nodes={"LLM"}, layers={0}, entry=Entry({"caches": TensorType((4,), dtype=torch.float32)}))
+    return build_handle(array, {"wm": _StubPool({"caches": torch.zeros(1, SLOTS, 4)})}, _resolve([array], StateSetup()))
+
+
+def test_a_captured_value_step_with_eager_calls_needs_no_write_in_its_forward():
+    h = _plain_value_handle()
+    h.check_step(_begin(h, ctx=_ctx(capture=True, leased=True), wm=ArrayStep(eager_add=True)))
+
+
+@pytest.mark.parametrize("leased", [False, True], ids=["eager", "replay"])
+def test_a_value_step_with_eager_calls_still_needs_its_write(leased):
+    """Its write runs in Python after the forward, on a replay too, so every step but a capture checks it."""
+    h = _plain_value_handle()
+    step = _begin(h, ctx=_ctx(leased=leased), wm=ArrayStep(eager_add=True))
+    _refused(r"Array 'wm': layer 0's fields \['caches'\] are unwritten in a kept step", lambda: h.check_step(step))
+    h.write(0, caches=torch.ones(1, 4))
+    h.check_step(step)
+
+
+def test_a_replay_checks_no_value_write_its_graph_made():
+    h = _plain_value_handle()
+    h.check_step(_begin(h, ctx=_ctx(leased=True)))
 
 
 def test_an_eager_step_with_eager_adds_still_needs_its_adds():
@@ -1326,7 +1434,8 @@ def test_a_write_is_visible_to_the_next_steps_read():
 
 def _gdn_over_a_pool(array: Array) -> tuple[RecurrentStatePool, ArrayHandle]:
     specs = {spec.resource_key: spec for spec in build_specs([_array(), array])}
-    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, kv_dtype=torch.float32)
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.float32)
+    pool = RecurrentStatePool(torch.device("cpu"), specs["gdn"].config, info=info)
     pool.ingest_request(1)
     return pool, build_handle(array, {"gdn": pool, "d": _StubLinear()}, _resolve([_array(), array], StateSetup()))
 
@@ -1837,8 +1946,8 @@ def test_a_bounded_step_sets_no_advance_or_position_ids():
 @pytest.mark.parametrize("declared, refusal", [
     (ArrayStep(keep=False), "no layout yet: keep=False on an unbounded array"),
     (ArrayStep(forks=(Fork(src="main", dst="main", at="start"),)), "no layout yet: a fork of an unbounded array"),
-    (ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders or eager_add"),
-    (ArrayStep(eager_add=True), "a step sets placeholders or eager_add"),
+    (ArrayStep(placeholders=frozenset({(1, "main")})), "a step sets placeholders, and the array has no paged entries"),
+    (ArrayStep(eager_add=True), "a step sets eager_add, and this array's calls run only in the forward"),
 ], ids=["keep=False", "fork", "placeholders", "eager_add"])
 def test_a_bounded_step_keeps_its_adds_and_forks_nothing(declared, refusal):
     h, _ = _bounded()
@@ -1969,3 +2078,253 @@ def test_a_region_s_rows_reach_a_value_with_host_fields():
     _region(h, [1])
     h.check_step(step)
     h.end_step(step)
+
+
+# An unbounded array whose rows begin from shared starts, read through a kept window.
+
+
+def _started(**overrides) -> Array:
+    return _unbounded(**{
+        "reads": {"enc": Read(mask=Bidirectional(kept_window=True), op=Attend(q_heads=HEADS), packed=False)},
+        "start_lengths": range(2, 5), "kept_windows": {"enc": KeptWindow(1, window=2, grows="sink")}, **overrides,
+    })
+
+
+def _start(n: int, dtype=torch.float32) -> dict[str, torch.Tensor]:
+    return {field: torch.randn(2, n, HEADS, BOUNDED_DIM, dtype=dtype) for field in ("k", "v")}
+
+
+def _with_starts(*lengths) -> tuple[ArrayHandle, BoundedKVManager, list[dict[str, torch.Tensor]]]:
+    h, kv = _bounded(_started())
+    starts = [_start(n) for n in lengths]
+    h.set_starts(starts)
+    return h, kv, starts
+
+
+def test_each_row_reads_the_start_its_step_names():
+    """Row 1 begins from the 3-entry start and row 2 from the 2-entry one. The read hands the manager both, laid out as
+    the layer's source, and each row's position names its own."""
+    h, kv, starts = _with_starts(2, 3)
+    step = _bounded_step(h, kv, spans=(2, 2), enc_kv=ArrayStep(starts={1: 1, 2: 0}))
+    assert step.steps[h.name].positions == {
+        1: StreamPosition(source_len=3, written=0, source=1), 2: StreamPosition(source_len=2, written=0, source=0),
+    }
+    q, k, v, _ = _frames(rows=2)
+    bias = torch.randn(2, HEADS, 2, 16)
+    h.add(6, k=k, v=v)
+    out = h.read(6, q, distance_bias=bias)
+    direct = BoundedKVManager(kv.config, torch.device("cpu"), torch.float32)
+    assert direct.admit(step.steps[h.name], step.ctx).ok
+    direct.plan(step.steps[h.name], step.ctx)
+    source = torch.zeros(2, 1, HEADS, 3, 2 * BOUNDED_DIM)
+    for i, start in enumerate(starts):
+        source[i, 0, :, :start["k"].shape[1]] = torch.cat([start["k"][1], start["v"][1]], dim=-1).transpose(0, 1)
+    expected = direct.attend(1, q.transpose(1, 2), k.transpose(1, 2), v.transpose(1, 2), source, rel_bias=bias)
+    assert torch.equal(out, expected), "each row attends its own start, then its step's entries"
+
+
+def test_a_region_takes_a_rows_start_from_the_open_step():
+    """The node's step names each row's start once, and a region's step inside it names none."""
+    h, kv, _ = _with_starts(2, 3)
+    _bounded_step(h, kv, spans=(2,), enc_kv=ArrayStep(starts={1: 1}))
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)]), {h.name: h})
+    assert region.steps[h.name].positions[1] == StreamPosition(source_len=3, written=0, source=1), (
+        "the region would plan row 1 as padding, with no start"
+    )
+
+
+def test_set_starts_after_the_first_step_is_refused():
+    h, kv, starts = _with_starts(2)
+    _bounded_step(h, kv, enc_kv=ArrayStep(starts={1: 0}))
+    _refused(r"Array 'enc_kv': set_starts after the handle's first step", lambda: h.set_starts(starts))
+
+
+def test_a_start_of_a_length_outside_start_lengths_is_refused():
+    h, _ = _bounded(_started())
+    _refused(rf"Array 'enc_kv': start 0's k is \(2, 5, {HEADS}, {BOUNDED_DIM}\), and a start is \(layers 2, n, heads "
+             rf"{HEADS}, head_dim {BOUNDED_DIM}\) with n in range\(2, 5\)", lambda: h.set_starts([_start(5)]))
+
+
+def test_a_start_in_another_dtype_than_the_cache_is_refused():
+    h, _ = _bounded(_started())
+    _refused(r"Array 'enc_kv': start 0's k is torch.float16, and the bounded KV holds torch.float32",
+             lambda: h.set_starts([_start(3, dtype=torch.float16)]))
+
+
+def test_a_real_row_with_no_start_is_refused():
+    """The bounded KV would plan it as padding, and it would attend none of its start."""
+    h, _, _ = _with_starts(2)
+    _refused(r"Array 'enc_kv': rows \[1\] begin from no start", lambda: _begin(h, segments=[Segment(1, "main", 2)]))
+
+
+def test_a_capture_s_rows_begin_from_no_start():
+    h, _, _ = _with_starts(2)
+    step = state_steps(_step(h, segments=[Segment("dummy", "main", 2)], ctx=_ctx(capture=True, rows=("dummy",))),
+                       {h.name: h})
+    h.begin_step(step)
+    assert step.steps[h.name].positions == {}, "a capture's rows are padding, which the bounded KV plans as such"
+
+
+def test_a_start_past_those_set_is_refused():
+    h, _, _ = _with_starts(2)
+    _refused(r"Array 'enc_kv': row 1 begins from start 1, and set_starts gave 1", lambda: state_steps(
+        _step(h, segments=[Segment(1, "main", 2)], enc_kv=ArrayStep(starts={1: 1})), {h.name: h},
+    ))
+
+
+def test_starts_on_an_array_with_no_start_lengths_are_refused():
+    h, _ = _bounded()
+    _refused(r"Array 'enc_kv': a step names starts, and the array declares no start_lengths",
+             lambda: _begin(h, enc_kv=ArrayStep(starts={1: 0})))
+
+
+def test_a_layout_that_sizes_an_unbounded_kept_window_is_refused():
+    with pytest.raises(RuntimeError, match=r"state_layout\['enc_kv'\]\['main'\]\.kept_windows: an unbounded array"):
+        kv_layouts([_started()], {"enc_kv": {"main": Layout(kept_windows={"enc": KeptWindow(1, window=2)})}}, {})
+
+
+def test_a_row_at_span_0_reads_its_adds_and_stores_none():
+    """A stream's last window attends its own entries and adds none to what the window keeps: it lists its row at
+    span 0, whose adds the bounded KV reads whole and stores none of."""
+    q, k, v, bias = _frames(t=3)
+    reads = []
+    for span in (3, 0):
+        h, kv = _bounded()
+        step = _bounded_step(h, kv, spans=(span,))
+        for layer in sorted(h.array.layers):
+            h.add(layer, k=k, v=v)
+            reads.append(h.read(layer, q, distance_bias=bias))
+        h.check_step(step)
+        kv.commit(step.steps[h.name], step.ctx)
+    assert all(map(torch.equal, reads[:2], reads[2:])), "a row at span 0 would read fewer of its adds"
+    assert kv.written(1) == 0 and not kv.layer(0).any() and not kv.layer(1).any(), "a row at span 0 kept its adds"
+
+
+# A region run eagerly inside the open step: its calls answer for its own step, as a replay's would.
+
+
+def _eager_value_region(h, pool, rows) -> SubmoduleStep:
+    """A region's step over ``rows`` at span 1, planned and opened on ``h`` inside its open step, as an eager run of
+    the region opens it."""
+    segments = [Segment(rid, "main", 1) for rid in rows]
+    _, ctx = _plan(pool, segments)
+    region = _step(h, segments=segments, ctx=ctx)
+    h.begin_region(region)
+    return region
+
+
+def test_two_regions_run_eagerly_in_one_step_each_answer_for_their_own_calls():
+    """Two windows' regions each read and write the Value; counted as the open step's, the second read would come
+    after the first write, and the second write would write its fields twice."""
+    h, pool = _plain_value()
+    step, _, _ = _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
+    for rid in (1, 2):
+        region = _eager_value_region(h, pool, [rid])
+        h.read(0)
+        h.write(0, x=torch.full((1, 2, 3), float(rid)), n=torch.tensor([rid]))
+        h.end_region(region, ran=True)
+    h.check_step(step)
+    assert h._step is step, "the handle would answer for the last region rather than the open step"
+
+
+def test_an_eager_region_that_leaves_a_field_unwritten_is_refused_at_its_end():
+    h, pool = _plain_value()
+    step, _, _ = _value_step(h, pool, [Segment(1, "main", 1)])
+    region = _eager_value_region(h, pool, [1])
+    h.write(0, x=torch.ones(1, 2, 3))
+    _refused(r"Array 'state': layer 0's fields \['n'\] are unwritten in a kept step for rows \[1\]",
+             lambda: h.end_region(region, ran=True))
+    assert h._step is step and h._open, "a refused region would leave the handle answering for it"
+
+
+def test_two_bounded_regions_run_eagerly_in_one_step_each_add_once_per_layer():
+    """A step's full windows and its last ones run in two regions, each adding to every layer once."""
+    h, kv = _bounded()
+    step = _bounded_step(h, kv, spans=(2, 2))
+    for rid in (1, 2):
+        region = state_steps(_step(h, segments=[Segment(rid, "main", 2)], ctx=_ctx(rows=(rid,))), {h.name: h})
+        kv.plan(region.steps[h.name], region.ctx)
+        h.begin_region(region)
+        q, k, v, bias = _frames()
+        for layer in (3, 6):
+            h.add(layer, k=k, v=v)
+            h.read(layer, q, distance_bias=bias)
+        h.end_region(region, ran=True)
+    h.check_step(step)
+
+
+def test_an_eager_region_takes_its_rows_starts_from_the_step_it_runs_in():
+    """The node's step names each row's start, and a region run eagerly inside it answers for its own step, whose rows
+    still begin from those starts."""
+    h, kv, _ = _with_starts(2, 3)
+    _bounded_step(h, kv, spans=(2,), enc_kv=ArrayStep(starts={1: 1}))
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)]), {h.name: h})
+    kv.plan(region.steps[h.name], region.ctx)
+    h.begin_region(region)
+    q, k, v, _ = _frames()
+    for layer in (3, 6):
+        h.add(layer, k=k, v=v)
+        h.read(layer, q, distance_bias=torch.randn(1, HEADS, 2, 16))
+    h.end_region(region, ran=True)
+
+
+def test_an_add_the_open_step_holds_for_its_read_is_not_the_region_s():
+    """A region run eagerly between the open step's add and its read starts with nothing held, and the open step gets
+    its add back after."""
+    h, kv = _bounded()
+    _bounded_step(h, kv, spans=(2,))
+    q, k, v, bias = _frames()
+    h.add(3, k=k, v=v)
+    region = state_steps(_step(h, segments=[Segment(1, "main", 2)], ctx=_ctx(rows=(1,))), {h.name: h})
+    kv.plan(region.steps[h.name], region.ctx)
+    h.begin_region(region)
+    for layer in (6, 3):
+        h.add(layer, k=k, v=v)
+        h.read(layer, q, distance_bias=bias)
+    h.end_region(region, ran=True)
+    assert h._held_layer == 3, "the open step would lose the add its layer 3 read takes"
+
+
+def test_a_region_one_handle_refuses_hands_every_handle_the_open_step_back():
+    """The first handle refuses the region's calls at its end; the next still answers for the open step again, rather
+    than for a region step that has ended."""
+    value, pool = _plain_value()
+    bounded, kv = _bounded()
+    segments = [Segment(1, "main", 1)]
+    _, ctx = _plan(pool, segments)
+
+    def opened() -> SubmoduleStep:
+        step = state_steps(_step(value, bounded, segments=segments, ctx=ctx), {h.name: h for h in (value, bounded)})
+        assert kv.admit(step.steps[bounded.name], ctx).ok
+        kv.plan(step.steps[bounded.name], ctx)
+        step.set_state_handles((value, bounded))
+        return step
+
+    step = opened()
+    step.begin_calls()
+    region = opened()
+    region.begin_region_calls()
+    _refused(r"Array 'state': layer 0's fields", lambda: region.end_region_calls(ran=True))
+    assert all(h._step is step and h._open and h._outer is None for h in (value, bounded)), (
+        "a handle after the refusing one would still answer for the region's step"
+    )
+
+
+def test_a_region_run_eagerly_leaves_the_open_step_s_calls_as_they_were():
+    """Every field the open step's calls set is back after a region that made calls of its own, so a field `begin_step`
+    sets that the handle doesn't set aside would show here. The open step reads and the region only writes, so each
+    call set differs between them. Only the rows the region gave entries are new."""
+    h, pool = _plain_value()
+    _value_step(h, pool, [Segment(1, "main", 1), Segment(2, "main", 1)])
+    h.read(0)
+    before = {name: value.copy() if isinstance(value, set | dict) else value for name, value in vars(h).items()}
+    region = _eager_value_region(h, pool, [2])
+    h.write(0, x=torch.full((1, 2, 3), 2.0), n=torch.tensor([2]))
+    h.end_region(region, ran=True)
+    after = vars(h)
+    moved = sorted(
+        name for name, value in before.items() if name != "_region_rows"
+        and not (after[name] is value or not isinstance(value, torch.Tensor) and after[name] == value)
+    )
+    assert moved == [], f"the open step's {moved} would carry the region's calls"
+    assert h._region_rows == {(2, "main")}, "the region's row would not count as given its entries"

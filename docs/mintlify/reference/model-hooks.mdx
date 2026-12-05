@@ -1,0 +1,217 @@
+---
+title: "Model and submodule hooks"
+sidebarTitle: "Model hooks"
+description: "Every hook a Model and a NodeSubmodule can implement, when the engine calls it, and what it must return."
+---
+
+This page groups the hooks by stage, from building the graph to finishing a request. [Port a model](/adding_models) walks through implementing them for a new model.
+
+<Note>
+A `Model` must implement `get_graph_walk_graphs`, `walk_plan`, `process_prompt` and `get_submodule`. A `NodeSubmodule` must implement `prepare_inputs` and `forward`, and an `ARNodeSubmodule` also `preprocess`. Every other hook has a default. A node that batches also needs `forward_batched` and `preprocess`, and a node whose prompts are cut into chunks needs `split_inputs`.
+</Note>
+
+## Model hooks {#model-hooks}
+
+Signatures omit the bound instance. The worker loads weights only for nodes assigned to it.
+
+### Placement and graph construction {#placement-and-graph-construction}
+
+- `validate_config_yaml(config: dict, config_path: str) → None`. Check a proposed deployment at load time. Return normally on success or raise ValueError with the incompatible setting.
+
+- `get_worker_graphs(config_path: str) → list[WorkerGraph]`. Validate the placement, then split each [walk](/adding_models#overview) by its applicable `node_groups`. A worker can participate in several returned graphs.
+
+- `get_sharding_config(config_path: str) → ShardingConfig`. Merge the deployment’s groups and shard dimensions with the model defaults. Return the resulting ShardingConfig.
+
+- `get_default_sharding_config() → ShardingConfig`. Return the default tensor-parallel groups, eligible nodes and shard dimensions. The base configuration leaves weights unsharded.
+
+- `nodes → list[str]`. Property listing the distinct node names in the model’s walks, sorted.
+
+- `get_graph_walk_graphs() → dict[str, GraphSection]`. Return a mapping from each walk name to its GraphSection. Reuse a node name across walks to share the submodule.
+
+- `get_partition_topology()`. Return the partitions and streaming connections the conductor needs to route this model.
+
+- `get_partitions() → list[PartitionDefinition]`. Return the partition definitions for the model’s walks.
+
+- `get_walk_priorities() → list[WalkPriority]`. Return WalkPriority entries for walks, nodes or node/walk pairs. Higher priorities run first. Unlisted entries have priority zero.
+
+- `get_combined_graph_walks() → dict[str, dict[str, set[str]]]`. Return the constituent walk names grouped by node and combined walk. Each group can share a batch.
+
+- `combined_walk_of() → dict[tuple[str, str], str]`. Return the validated mapping from each node and real walk (one that is not a combined walk) to its combined walk.
+
+- `get_chunking_policies() → dict[str, tuple[ChunkingPolicy, ...]]`. Return policies by node. Each policy names the walks, inputs and outputs to split or carry.
+
+- `chunking_policy_of() → dict[tuple[str, str], ChunkingPolicy]`. Return the validated policy index keyed by node and walk.
+
+- `apply_chunking(walk_graphs: dict[str, GraphSection]) → dict[str, GraphSection]`. Return walk graphs with chunkable nodes wrapped in loops. The base class applies this when building the graphs.
+
+- `get_submodule(node_name: str, device='cpu', tp_group=None, precision: NodePrecision=NodePrecision(None), moe_parallel: 'MoeParallelConfig | None'=None, cfg_group=None) → torch.nn.Module | None`. On a worker, construct and load only the named node, using its device, precision policy and parallel groups. Return its module, or None in dummy mode. See [Loading weights](/adding_models#loading-weights).
+
+- `get_node_precision(node_name: str) → NodePrecision`. Return the node’s precision policy: parameter dtype, fp32 modules and autocast. The default is bf16 parameters without autocast. See [Node precision](/adding_models#node-precision).
+
+### Resource declarations and admission {#resource-declarations-and-admission}
+
+- `declare_state() → list[Array | Sampler | SeqShard]`. Return the model’s declared arrays, recurrent values, samplers and sequence shards. Each declaration names the nodes that share it.
+
+- `get_node_resources() → list[NodeResourceSpec]`. Return the additional NodeResourceSpec objects the engine must build, including the nodes that use each one. Only the [legacy packages](/contributing/legacy-resources) on `UNPORTED` define it, and the state lint refuses it in a ported file.
+
+- `lora_roots() → tuple[LoraRoot, ...]`. Return the weight roots per node eligible for adapter injection. An empty tuple disables model-specific targets.
+
+- `kernel_settings() → dict[str, dict[str, Any]]`. Return default kernel and capacity overrides keyed by declaration, read or update name.
+
+- `checkpoint_path() → str | None`. Return the on-disk checkpoint identity or None. Prefix reuse needs a stable identity.
+
+- `preprocess_fingerprint() → str`. Return the preprocessing identity mixed into a cached prefix root. Change it when identical bytes would produce different inputs.
+
+- `kv_labels() → dict[str, dict[str, KVLabel]]`. Return the writable KV labels per paged resource, including each label’s reads and keying policy.
+
+- `rebuild_policies() → dict[str, RebuildPolicy]`. Return eviction recovery policies by node. Omitting a node forbids dropping its request state for later rebuild.
+
+- `get_request_resource_configs(input_modalities: list[str], output_modalities: list[str], model_kwargs: dict) → dict[str, ResourceReqConfig | SampleSettings]`. At intake, return configuration by resource name for this request, including sampling settings and cache layout.
+
+- `get_sampling_config(node_name: str, model_kwargs: dict | None=None) → SamplingConfig | None`. Resolve the node’s sampling settings for this request and return its SamplingConfig.
+
+### Request preparation, planning and output {#request-preparation-planning-and-output}
+
+- `request_kwargs() → frozenset[str] | None`. Return the model-specific keys accepted at intake, or None to leave the set unspecified. Unknown keys are logged and ignored.
+
+- `load_image(filepath: str, device: str) → TensorAndMetadata`. Decode an uploaded image into TensorAndMetadata for process_prompt.
+
+- `load_decoded_image(image: torch.Tensor, device: str) → TensorAndMetadata`. Accept an already decoded RGB uint8 CHW tensor. Return the same model input representation as load_image.
+
+- `load_audio(filepath: str, device: str) → TensorAndMetadata`. Decode an upload and return the waveform and metadata including sample rate and channel count.
+
+- `load_video(filepath: str, device: str)`. Decode the video and return its frame tensor and timing metadata.
+
+- `max_input_files() → dict[str, int]`. Return a per-modality attachment cap. Unlisted modalities use the deployment-wide media cap.
+
+- `robot_io() → RobotIO | None`. Return the robot observation and action shapes for the openpi bridge, or None.
+
+- `process_prompt(prompt: str | None, input_modalities: list[str], output_modalities: list[str], tensors: NameToTensorList | None=None, prompt_parts: list[PromptPart] | None=None, open_streams: frozenset[str]=frozenset(), **kwargs) → NameToTensorList | ProcessPromptOutput`. After media decoding, return named tensor lists or ProcessPromptOutput with tensors, metadata, optional state layout and adapter selection. Raise ValueError to refuse the request.
+
+- `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
+
+- `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
+
+- `walk_plan(partition_name: str, input_modalities: list[str], output_modalities: list[str], input_signals: dict[str, list[TensorPointerInfo]], model_kwargs: dict) → list[WalkStep]`. At ingest, return ordered WalkStep objects for the named partition. An empty list skips this partition. ValueError refuses the request.
+
+- `get_max_output_tokens(**model_kwargs)`. Resolve the output-token budget from the request and model default.
+
+- `get_loop_caps(**model_kwargs) → dict[str, int]`. Return the maximum iteration count for each bounded loop. A listed cap must be at least one.
+
+- `process_stream_chunk(chunk: ClientChunk) → NameToTensorList`. On a client append, return named lists of tensors, one item per list entry for each declared client edge. All-ClientAudio models can use the built-in decoder.
+
+- `text_output() → TextOutput | None`. Return the token-to-bytes policy, or None for a model that implements text encoding itself.
+
+- `postprocess(output: torch.Tensor, modality: str, request_kwargs: dict | None=None) → bytes`. Encode a modality’s output tensor as bytes for the client. A model emitting another modality supplies the encoder for it.
+
+- `postprocess_inline(values: list[int], modality: str, request_kwargs: list[dict | None]) → list[bytes]`. Encode a batch of scalar outputs and return one byte string per request in the same order.
+
+- `get_output_sample_rate(modality: str='audio') → int`. Return the sample rate in Hz for an emitted audio modality.
+
+- `get_output_audio_channels(modality: str='audio') → int`. Return the channel count for interleaved PCM. The default is mono.
+
+- `get_output_frame_rate(modality: str='video_frame', request_kwargs: dict | None=None) → float`. Return the frame rate for raw video frames. A model that emits frames overrides this method.
+
+- `get_voices() → list[str] | None`. Return available voice IDs or None for a model without a fixed voice list.
+
+- `get_default_voice() → str | None`. Return the voice ID to use when the caller omits it, or None.
+
+- `warmup_preprocess() → None`. Initialize host preprocessing once in the data worker before it accepts requests. Return no value.
+
+## NodeSubmodule hooks {#node-hooks}
+
+A row is one request’s contribution to a step. The worker selects the rows before the engine plans their reads and writes. A `request_id` these hooks receive is the worker's integer handle for the request, even where a signature says `str`.
+
+### Input preparation and batch selection {#input-preparation-and-batch-selection}
+
+- `bind_node_resources(resources: dict[str, Any]) → None`. Receive this node’s resources at load time and forward them to each layer’s `bind_resources`. Return no value. Only the [legacy packages](/contributing/legacy-resources) override it or define `bind_resources`, and the state lint refuses both in a ported file.
+
+- `bind_node_state(handles: Mapping[str, Any]) → None`. Bind the declared handles by name to the submodule and its layers. Return no value. It calls `bind_state` on every module that defines one, so a port implements `bind_state` instead.
+
+- `request_state(request_id: str) → PerRequestState`. Return the per-request record, creating it on first access. Only legacy packages call it, and the state lint refuses `request_state` and `request_states` in a ported file.
+
+- `get_device()`. Return the device of the node’s parameters.
+
+- `on_request_added(request_id: int, request_info: CurrentForwardPassInfo) → None`. Initialize worker-local state before the request runs its first step. Return no value.
+
+- `prepare_inputs(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → NodeInputs | None`. Prepare NodeInputs for one ready row. None declines the row. Declining a final stream chunk completes the node.
+
+- `get_input_sequence_len(graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs) → InputSeqLenInfo | None`. Return the row’s length from its input shapes, or None. For a chunkable walk this must match the full prepared input length.
+
+- `split_inputs(graph_walk: str, fwd_info: 'CurrentForwardPassInfo', inputs: NodeInputs, start: int, end: int) → NodeInputs`. Return the prepared inputs restricted to the half-open token interval. Keep the original row’s other settings.
+
+- `can_batch(batch: ExecutingBatch, model_inputs: list[NodeInputs])`. Return True if these rows can run together. The base implementation returns False.
+
+- `max_batch_size(graph_walk: str)`. Return a cap for this walk or None for no model cap.
+
+- `batch_cap_varies(graph_walk: str) → bool`. Return True when the cap must be reread during serving. The scheduler caches a fixed cap.
+
+- `max_rows_in_combined(graph_walk: str) → int | None`. Return this walk’s row limit in a mixed step, or None.
+
+- `step_order(graph_walk: str) → StepOrder`. Return the ordering for ready rows when the cap leaves a backlog.
+
+- `split_batches_by_capture_key(graph_walk: str) → bool`. Return whether the scheduler should separate rows with different capture keys.
+
+- `cg_key_info(graph_walk: str, per_request_info: dict[str, CurrentForwardPassInfo], per_request_input_metadata: Mapping[str, InputMetadata] | None=None, **kwargs: Any) → Any`. Return capture-key information (`cg` is short for CUDA graph) for the proposed batch so the scheduler can select a bucket.
+
+- `uniform_row_inputs(graph_walk: str, has_loopback: bool=False) → NodeInputs | None`. Return common inputs only when every row can use the same prepared values, otherwise None.
+
+- `speculative_input_seq_len(graph_walk: str, fwd_info: CurrentForwardPassInfo, prev_seq_len: int) → int | None`. Estimate the next row’s token span before the in-flight step finishes.
+
+- `step_is_input_free(graph_walk: str) → bool`. Return True when this walk's `declare_step` reads only each row's token span and every row has the template row's span. The engine then reuses the step it pre-planned instead of declaring it again.
+
+### Step execution and capture {#step-execution-and-capture}
+
+- `preprocess(graph_walk: str, engine_inputs: ModelInputsFromEngine, inputs: list[NodeInputs]) → dict[str, torch.Tensor | Any]`. Collate the selected inputs into the keyword arguments consumed by the forward.
+
+- `declare_step(graph_walk: str, request_ids: list[str], inputs: list[NodeInputs], slot_lease: SlotLease | None=None, piecewise_leases: Mapping[str, SlotLease] | None=None, per_request_info: Mapping[int, CurrentForwardPassInfo] | None=None, **kwargs) → SubmoduleStep | None`. Before execution, return the step’s reads, writes, spans and sampler work. Return None when the outer forward has no resource work.
+
+- `forward(graph_walk: str, engine_inputs: ModelInputsFromEngine, **kwargs) → NameToTensorList | BatchedModelOutput`. Run one row and return its named output tensors or BatchedModelOutput.
+
+- `forward_batched(graph_walk: str, engine_inputs: ModelInputsFromEngine, **kwargs) → dict[str, NameToTensorList] | BatchedModelOutput`. Run compatible rows and return their outputs by request or in a BatchedModelOutput.
+
+- `compile_regions() → Mapping[str, Sequence[tuple]]`. Return the submodules to compile by name with example argument tuples for warmup. Disable whole-node compilation when declaring regions.
+
+- `get_accelerator_graph_configs(device: torch.device, tp_world_size: int=1) → list[AcceleratorGraphConfig]`. Return the capture configurations for whole forwards on this device and TP size. An empty list requests none.
+
+- `get_piecewise_accelerator_graph_configs(device: torch.device, autocast_dtype: torch.dtype, tp_world_size: int=1) → dict[str, PiecewiseAcceleratorGraphConfig]`. Return named configurations for independently captured inner calls. An empty mapping leaves all calls eager. `autocast_dtype` is the dtype the node computes in, or float32 for a node that keeps its build dtypes without autocast. Allocate each static input buffer in the dtype the eager path passes the region.
+
+- `can_use_accelerator_graphs(batch: ExecutingBatch, model_inputs: list[NodeInputs]) → bool`. Return True only when a captured forward supports this batch.
+
+- `warmup_compiles() → None`. Compile remaining eager regions once after graph capture. Resources are bound, but the engine has admitted and planned nothing. The hook must neither read nor modify resource state.
+
+- `resident_walks() → frozenset[str]`. Return walks eligible to plan a captured step from resident row tables. Other walks use ordinary planning.
+
+- `repeat_carry(graph_walk: str, signals: Collection[str]) → dict[str, str] | None`. Return the mapping from loop-back output buffers to static inputs across replays, or None when repeats are unavailable.
+
+- `enable_repeats(walks: Collection[str]) → None`. Record the walks the deployment requests to repeat, before capture. Return no value.
+
+- `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
+
+- `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
+
+- `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
+
+- `unpack_packed_outputs(static_output: dict, request_ids: list[str], real_seq_lens: list[int], inputs: list[NodeInputs], per_request_info: dict[str, CurrentForwardPassInfo]) → dict[str, NameToTensorList]`. Return the per-request slices of captured, packed outputs.
+
+### Completion and teardown {#completion-and-teardown}
+
+The first three hooks run on the GPU thread right after the forward. The worker then launches the next step, and the stop checks read host copies of this step’s outputs after that.
+
+- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
+
+- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
+
+- `batch_postprocess(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. On a rows-only step, modify the batched rows in place. There are no per-request outputs. On other steps, the hook receives only requests whose `postprocess` succeeded, in input order. Raising here fails all those requests.
+
+- `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record a finished step's host tokens, for a node that keeps its token history on the host. Return no value.
+
+- `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
+
+  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`.
+
+- `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
+
+- `check_stop_batched(request_ids: list[str], request_infos: dict[str, CurrentForwardPassInfo], host_rows: HostRows) → dict[str, set[str]] | BatchedStopCheck | None`. Evaluate the host outputs for the whole batch and return the per-request stop decisions.
+
+- `cleanup_request(request_id: str)`. Release the request’s node-local state. Overrides call the base cleanup before the handle can be reused.

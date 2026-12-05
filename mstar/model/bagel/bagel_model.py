@@ -54,6 +54,7 @@ from torch import nn
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import KVReqConfig
 from mstar.engine.state import (
     Array,
@@ -327,7 +328,7 @@ def _stacked_source_keys(
 def _load_into(
     module: nn.Module, source_path: Path, device: str,
     stacked_params: list[StackedParamRule] | None = None,
-    autocast_dtype: torch.dtype | None = None,
+    dtype: torch.dtype | None = None,
 ) -> None:
     """Materialise ``module`` on ``device`` and load every parameter from
     ``source_path``. Raises ``KeyError`` if any parameter is missing from
@@ -336,12 +337,12 @@ def _load_into(
     ``stacked_params`` routes per-shard checkpoint tensors into fused
     parameters (e.g. ``q/k/v_proj`` → ``qkv_proj``); pass it for modules
     that use ``FusedColumnLinear`` projections.
-    ``autocast_dtype`` (when not None) casts ``module`` on the meta device
+    ``dtype`` (when not None) casts ``module`` on the meta device
     before ``to_empty`` so storage is allocated directly in that dtype
     instead of fp32-then-downcast (halves the load-time VRAM peak).
     """
-    if autocast_dtype is not None:
-        module = module.to(autocast_dtype)
+    if dtype is not None:
+        module = module.to(dtype)
     module.to_empty(device=device)
     expected = set(dict(module.named_parameters()).keys())
     read_keys = _stacked_source_keys(expected, stacked_params)
@@ -481,7 +482,7 @@ class BagelModel(Model):
         self.repo = Path(local_dir)
 
     def _init_language_model_components(
-        self, device, autocast_dtype=None, tp_group=None,
+        self, device, dtype=None, tp_group=None,
     ):
         if self.llm_initialized:
             return
@@ -499,7 +500,7 @@ class BagelModel(Model):
             _BagelLLMEMA(self.language_model, self.llm2vae),
             ema_path, device,
             stacked_params=LLAMA_STACKED_PARAMS,
-            autocast_dtype=autocast_dtype,
+            dtype=dtype,
         )
 
         if not self.vae_initialized:
@@ -515,10 +516,10 @@ class BagelModel(Model):
                     self.vae2llm, self.time_embedder, self.latent_pos_embed,
                 ),
                 ema_path, device,
-                autocast_dtype=autocast_dtype,
+                dtype=dtype,
             )
 
-    def _init_vae_components(self, device, autocast_dtype=None):
+    def _init_vae_components(self, device, dtype=None):
         self._download_hf()
         if self.vae_initialized:
             return
@@ -529,7 +530,7 @@ class BagelModel(Model):
 
         # Load in weights: VAE
         vae_path = self.repo / "ae.safetensors"
-        _load_into(self.vae_model, vae_path, device, autocast_dtype=autocast_dtype)
+        _load_into(self.vae_model, vae_path, device, dtype=dtype)
 
         if not self.llm_initialized:
             # LLM components also need these for image gen, so these
@@ -546,11 +547,11 @@ class BagelModel(Model):
                     self.vae2llm, self.time_embedder, self.latent_pos_embed,
                 ),
                 ema_path, device,
-                autocast_dtype=autocast_dtype,
+                dtype=dtype,
             )
 
 
-    def _init_vit_components(self, device, autocast_dtype=None):
+    def _init_vit_components(self, device, dtype=None):
         self._download_hf()
         with torch.device("meta"):
             self.vit_model = BagelVisionModel(self.config.vit_config)
@@ -571,7 +572,7 @@ class BagelModel(Model):
         _load_into(
             _BagelViTEMA(self.vit_model, self.connector, self.vit_pos_embed),
             ema_path, device,
-            autocast_dtype=autocast_dtype,
+            dtype=dtype,
         )
 
 
@@ -581,14 +582,14 @@ class BagelModel(Model):
 
     def _create_submodule(
         self, node_name: str, device: str,
-        autocast_dtype: torch.dtype | None = None,
+        dtype: torch.dtype | None = None,
         tp_group=None,
     ) -> NodeSubmodule | None:
         """Create a submodule wrapper on first access."""
         logger.debug("Creating submodule for BAGEL model node %s", node_name)
         if node_name in ("LLM", "LLM_cfg_text", "LLM_cfg_img"):
             self._init_language_model_components(
-                device, autocast_dtype=autocast_dtype, tp_group=tp_group,
+                device, dtype=dtype, tp_group=tp_group,
             )
             return LLMSubmodule(
                 language_model=self.language_model,
@@ -606,7 +607,7 @@ class BagelModel(Model):
         elif node_name == "combine_cfg":
             return CombineCFGSubmodule(config=self.config)
         elif node_name == "vit_encoder":
-            self._init_vit_components(device, autocast_dtype=autocast_dtype)
+            self._init_vit_components(device, dtype=dtype)
             return ViTEncoderSubmodule(
                 vit_model=self.vit_model,
                 connector=self.connector,
@@ -616,7 +617,7 @@ class BagelModel(Model):
                 accelerator_graph=self.config.accelerator_graph,
             )
         elif node_name == "vae_encoder":
-            self._init_vae_components(device, autocast_dtype=autocast_dtype)
+            self._init_vae_components(device, dtype=dtype)
             return VAEEncoderSubmodule(
                 vae_model=self.vae_model,
                 vae2llm=self.vae2llm,
@@ -628,7 +629,7 @@ class BagelModel(Model):
                 max_latent_size=self.config.max_latent_size,
             )
         elif node_name == "vae_decoder":
-            self._init_vae_components(device, autocast_dtype=autocast_dtype)
+            self._init_vae_components(device, dtype=dtype)
             return VAEDecoderSubmodule(
                 vae_model=self.vae_model,
                 latent_patch_size=self.config.latent_patch_size,
@@ -1161,14 +1162,24 @@ class BagelModel(Model):
             SAMPLER: self._sample_settings(model_kwargs),
         }
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params, no autocast; the AE and the CFG renorm keep the
+        reference's fp32 steps themselves. The timestep sinusoid table is fp32,
+        on every node that holds the shared time embedder."""
+        if node_name in ("LLM", "LLM_cfg_text", "LLM_cfg_img", "vae_encoder"):
+            return NodePrecision(
+                torch.bfloat16, fp32_modules=("time_embedder.timestep_freqs",), autocast=False,
+            )
+        return NodePrecision(torch.bfloat16, autocast=False)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> torch.nn.Module | None:
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(
-            node_name, device, autocast_dtype=autocast_dtype, tp_group=tp_group,
+            node_name, device, dtype=precision.param_dtype, tp_group=tp_group,
         )
         logger.info(f"Successfully loaded in BAGEL submodule for {node_name}")
         self._submodule_cache[node_name] = submodule
