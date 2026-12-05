@@ -38,9 +38,10 @@ class VerifyBackend(Enum):
             raise ValueError(f"verify_backend must be auto, fa3 or flashinfer, not {value!r}") from None
 
 
-# The widest verify span (k + 1) at which FA3's paged kernel is tested to read nothing past a row's length
-# (`test_spec_page_sizes.py`, NaN past every row's length at spans 4 and 8). A wider span verifies on FlashInfer,
-# planned on the host, until a probe at wider spans lifts the cap.
+# The widest verify span (k + 1) FA3's paged kernel runs. `test_spec_page_sizes.py` puts NaN past every row's
+# length at spans 4 and 8 (its 128-token-page cases have not run on a GPU yet). A one-off probe of one FA3 wheel
+# read nothing past the length at 128-token pages at spans 16 and 25 and did at 64, so 8 is a conservative bound,
+# kept until a CUDA test covers wider spans. A wider span verifies on FlashInfer, planned on the host.
 FA3_VERIFY_MAX_SPAN = 8
 
 
