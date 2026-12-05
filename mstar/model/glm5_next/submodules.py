@@ -30,7 +30,6 @@ from mstar.engine.state import (
     sample,
     settle,
 )
-from mstar.model.components.sampled_token_decoder import MEDIA_EMBEDS, MEDIA_MASK
 from mstar.model.glm5_next.config import (
     COUNT,
     KDA_STATE,
@@ -44,8 +43,9 @@ from mstar.model.glm5_next.config import (
 from mstar.model.multimodal import (
     MEDIA_LAYOUT,
     MediaEncoder,
-    media_rows,
     media_walk_name,
+    pack_media,
+    prompt_media,
     splice_media,
 )
 from mstar.model.submodule_base import (
@@ -57,7 +57,7 @@ from mstar.model.submodule_base import (
     ModelInputsFromEngine,
     NodeInputs,
 )
-from mstar.utils.h2d import PinnedStager, to_device_nonblocking
+from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
 
@@ -325,27 +325,14 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 f"request {fwd_info.request_id}: context {context} exceeds {self.config.context_limit}; "
                 "up to index_topk, dense MLA is exactly GLM-5.3-Flash's DSA computation"
             )
-        media = self._media_rows(fwd_info, inputs, seq_len) if graph_walk == self._media_walk else {}
+        media = {}
+        if graph_walk == self._media_walk:
+            # A media prompt's tower rows and the mask of its pads, its row count checked before the step is
+            # declared (`prompt_media`). This node is not a `SampledTokenDecoder`: its KDA state, MTP verify blocks
+            # and prefill graphs have their own seam, so it takes the scaffold's media functions, not its node.
+            layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
+            media = prompt_media(layout, seq_len, inputs, [self._media.output])
         return ARNodeInputs(input_ids=text_inputs, input_seq_len=seq_len, kwargs=carried, tensor_inputs=media)
-
-    def _media_rows(
-        self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, seq_len: int,
-    ) -> dict[str, torch.Tensor]:
-        """A media prompt's tower rows (``MEDIA_EMBEDS``), in prompt order, and the host mask of the tokens they
-        replace (``MEDIA_MASK``), from the walk's ``MEDIA_LAYOUT``. The row count is checked against the pads on
-        host values, so a mismatch fails this request rather than splicing the wrong rows.
-
-        This node is not a `SampledTokenDecoder`, whose ``_media_inputs`` and ``_pack_media`` do this for the VLM
-        scaffold's models: its KDA state, MTP verify blocks and prefill graphs have their own engine seam. It keeps
-        their one-encoder, uncaptured case, on the same `media_rows` and `splice_media`."""
-        mask, runs = media_rows(fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}, seq_len)
-        pads = sum(r.tokens for r in runs if r.output == self._media.output)
-        rows = inputs[self._media.output][0] if inputs.get(self._media.output) else None
-        found = 0 if rows is None else rows.shape[0]
-        if found != pads or pads != int(mask.sum()):
-            raise RuntimeError(
-                f"request {fwd_info.request_id}: {self._media.output} has {found} rows for the prompt's {pads} pads")
-        return {MEDIA_EMBEDS: rows, MEDIA_MASK: mask} if pads else {}
 
     def _check_mtp_sampling(self, fwd_info: CurrentForwardPassInfo) -> None:
         """MTP verifies by argmax: refuse what it would silently ignore."""
@@ -413,7 +400,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if graph_walk == "prefill" and engine_inputs.captured:
             out["last_rows"] = self._last_rows(inputs)
         if graph_walk == self._media_walk:
-            out.update(self._pack_media(inputs, out["input_ids"].device))
+            out.update(pack_media(inputs, out["input_ids"].device))
         if self.mtp_k > 0 and _is_prefill(graph_walk):
             out["mtp_keep"] = self._mtp_keep(inputs, out["input_ids"].shape[0])
         return out
@@ -457,20 +444,6 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             end += inp.input_seq_len
             last.append(max(end - 1, 0))  # a padding row repeats the one before
         return _upload(self._int_stager, last, self.lm_head.weight.device)
-
-    def _pack_media(self, inputs: list[ARNodeInputs], device: torch.device) -> dict[str, torch.Tensor]:
-        """A media step's tower rows in row order, as the forward's cumulative mask count reads them, and the
-        mask over the step's tokens (a row without media masks none of its own)."""
-        rows = [inp.tensor_inputs[MEDIA_EMBEDS] for inp in inputs if MEDIA_EMBEDS in inp.tensor_inputs]
-        if not rows:
-            return {}
-        masks = [
-            inp.tensor_inputs.get(MEDIA_MASK, torch.zeros(inp.input_seq_len, dtype=torch.bool)) for inp in inputs
-        ]
-        return {
-            MEDIA_EMBEDS: rows[0] if len(rows) == 1 else torch.cat(rows),
-            MEDIA_MASK: to_device_nonblocking(masks[0] if len(masks) == 1 else torch.cat(masks), device),
-        }
 
     def _embed(
         self, input_ids: torch.Tensor, media_embeds: torch.Tensor | None, media_mask: torch.Tensor | None,

@@ -28,6 +28,7 @@ from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.keys import MIXED, PREFILL_TEXT
+from mstar.utils.h2d import to_device_nonblocking
 
 if TYPE_CHECKING:
     from mstar.communication.tensors import NameToTensorList
@@ -467,6 +468,10 @@ def expand_media_pads(
 
 # the step metadata key of a media walk's layout (`media_layout`)
 MEDIA_LAYOUT = "media_layout"
+# A media row's encoder rows in prompt order, and its tokens' mask of where they go (`prompt_media`), as its
+# ``tensor_inputs`` and its step's packed inputs (`pack_media`) carry them to the splice (`splice_media`)
+MEDIA_EMBEDS = "media_embeds"
+MEDIA_MASK = "media_mask"
 
 
 @dataclass(frozen=True)
@@ -511,6 +516,78 @@ def media_rows(layout: Mapping, length: int) -> tuple[torch.Tensor, list[MediaRu
         mask[offset:offset + tokens] = True
         runs.append(MediaRun(tokens, output, grid))
     return mask, runs
+
+
+def prompt_media(
+    layout: Mapping, length: int, inputs: Mapping[str, Sequence[torch.Tensor]], outputs: Sequence[str],
+) -> dict[str, torch.Tensor]:
+    """A whole media prompt as one row: ``MEDIA_EMBEDS``, the rows of its encoders' ``outputs`` (each the first tensor
+    of ``inputs`` under its name) in prompt order, and ``MEDIA_MASK``, the host mask of its ``length`` tokens they
+    replace, both laid out from its ``MEDIA_LAYOUT`` (`media_rows`): slices at host offsets, so no device sync. Empty
+    when no run takes a row.
+
+    Each output's row count, none when it is missing, is checked against the tokens its runs take, and the runs
+    against the tokens they mark, on host values only. A mismatch raises ``ValueError``, which fails this request
+    alone: a captured replay would otherwise splice in the previous step's rows, and any step the wrong ones."""
+    mask, runs = media_rows(layout, length)
+    unknown = {r.output for r in runs} - set(outputs)
+    if unknown:
+        raise ValueError(f"the prompt's media layout names {sorted(unknown)}, which no encoder of this node sends")
+    rows: dict[str, torch.Tensor] = {}
+    for output in outputs:
+        pads = sum(r.tokens for r in runs if r.output == output)
+        found = inputs[output][0].shape[0] if inputs.get(output) else 0
+        if found != pads:
+            raise ValueError(f"{output} has {found} rows for the prompt's {pads} pads")
+        if found:
+            rows[output] = inputs[output][0]
+    pads, marked = sum(r.tokens for r in runs), int(mask.sum())
+    if marked != pads:
+        # runs that overlap or end past the prompt: the splice would give some pads another run's rows
+        raise ValueError(f"the prompt's media layout places {pads} pads on {marked} of its {length} tokens")
+    if not rows:
+        return {}
+    if len(rows) == 1:
+        # one encoder's runs read its output whole, in order
+        (embeds,) = rows.values()
+    else:
+        # each run takes the next rows of its encoder's output, in prompt order; a run of no tokens takes none
+        # (its encoder may send none)
+        cursor = dict.fromkeys(rows, 0)
+        pieces = []
+        for r in runs:
+            if r.tokens:
+                at = cursor[r.output]
+                pieces.append(rows[r.output][at:at + r.tokens])
+                cursor[r.output] += r.tokens
+        embeds = torch.cat(pieces)
+    return {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
+
+
+def pack_media(rows: Sequence, device: torch.device) -> dict[str, torch.Tensor]:
+    """A step's ``MEDIA_EMBEDS``, its rows' in row order as `splice_media`'s cumulative mask count reads them, and its
+    ``MEDIA_MASK`` over the step's tokens on ``device``: one host mask and one copy. ``rows`` are the step's
+    `ARNodeInputs`, each with a whole prompt's `prompt_media` in its ``tensor_inputs`` or none: a row without media
+    (a decode or text row) masks none of its ``input_seq_len`` tokens. The mask comes back even when no row has
+    media, all False, so a captured replay never splices in the rows a previous step left in its static buffer."""
+    embeds: list[torch.Tensor] = []
+    masks: list[torch.Tensor] = []
+    plain = 0
+    for row in rows:
+        mask = row.tensor_inputs.get(MEDIA_MASK)
+        if mask is None:
+            plain += row.input_seq_len
+            continue
+        if plain:
+            masks.append(torch.zeros(plain, dtype=torch.bool))
+            plain = 0
+        masks.append(mask)
+        embeds.append(row.tensor_inputs[MEDIA_EMBEDS])
+    if plain or not masks:
+        masks.append(torch.zeros(plain, dtype=torch.bool))
+    out = {MEDIA_EMBEDS: embeds[0] if len(embeds) == 1 else torch.cat(embeds)} if embeds else {}
+    out[MEDIA_MASK] = to_device_nonblocking(masks[0] if len(masks) == 1 else torch.cat(masks), device)
+    return out
 
 
 def vision_encoder() -> MediaEncoder:

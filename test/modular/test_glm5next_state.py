@@ -53,7 +53,7 @@ from mstar.model.glm5_next.glm5_next_model import VISION, VISION_WALK, Glm5NextM
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule
 from mstar.model.keys import VISION_ATTN
-from mstar.model.multimodal import BytePatchNormalizer
+from mstar.model.multimodal import MEDIA_LAYOUT, MEDIA_MASK, BytePatchNormalizer
 from mstar.model.submodule_base import ARNodeInputs, engine_step
 
 _MODELS = pytest.mark.parametrize("variant, k", [(None, 0), (None, 3), ("reduced", 0), ("reduced", 3)])
@@ -316,6 +316,21 @@ def test_a_media_prefill_step_equals_the_text_prefill_s(k):
     rows = [ARNodeInputs(input_ids=torch.arange(span), input_seq_len=span) for span in (7, 3)]
     text, media = (engine_step(node, walk, [1, 2], rows) for walk in ("prefill", VISION_WALK))
     _assert_steps_equal(media, text)
+
+
+def test_a_media_row_is_checked_as_the_scaffold_s_node_checks_it():
+    """The media walk takes its rows through the scaffold's `prompt_media`, so a row count that misses the pads fails
+    the request with the scaffold node's ValueError."""
+    node = _node(_model("reduced", kda_conv_dtype=torch.float32, vision=True))
+    layout = {"offset": [1], "tokens": [2], "output": [VISION.output], "grid": [[1, 2, 4]]}
+    info = SimpleNamespace(
+        request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={MEDIA_LAYOUT: layout},
+    )
+    ids = torch.tensor([0, 240, 240, 3])
+    row = node.prepare_inputs(VISION_WALK, info, {"text_inputs": [ids], VISION.output: [torch.zeros(2, 8)]})
+    assert row.tensor_inputs[MEDIA_MASK].tolist() == [False, True, True, False]
+    with pytest.raises(ValueError, match="vision_embeds has 3 rows for the prompt's 2 pads"):
+        node.prepare_inputs(VISION_WALK, info, {"text_inputs": [ids], VISION.output: [torch.zeros(3, 8)]})
 
 
 def _vision_node() -> Glm5NextVisionEncoderSubmodule:
