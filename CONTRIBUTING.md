@@ -139,12 +139,15 @@ The **CPU Core** job runs every test module under the directories in
 `CPU_TEST_PATHS` ([scripts/ci/select_cpu_tests.py](scripts/ci/select_cpu_tests.py)):
 `test/modular/`, `test/distributed/`, the model-local `mstar/model/*/tests/`
 and a few more, on a GitHub-hosted Ubuntu runner whenever a PR targeting `main`
-is opened, updated or reopened. It runs as two shards on two runners, "CPU Core 1/2"
-and "CPU Core 2/2", each split over the runner's 4 cores with pytest-xdist; a test
-file goes whole to one shard, by a stable hash of its path
-([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). `test_tp_async_lockstep_sim.py`
-runs in a third job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
-passes only when all three did. It needs no GPU or model weights. New updates cancel
+is opened, updated or reopened. It runs as four shards on four runners, "CPU Core 1/4"
+to "CPU Core 4/4", each split over the runner's 4 cores with pytest-xdist; a test
+file goes whole to one shard, where its seconds in CI even the shards out, or by a
+stable hash of its path while it has none
+([scripts/ci/shard_plugin.py](scripts/ci/shard_plugin.py), `MSTAR_CI_SHARD=i/n`). When
+the shards drift apart, refresh the seconds from a green run's reports with
+[scripts/ci/shard_durations.py](scripts/ci/shard_durations.py). `test_tp_async_lockstep_sim.py`
+runs in a job beside them, "CPU Core (TP lockstep sim)", and a "CPU Core" job
+passes only when all five did. It needs no GPU or model weights. New updates cancel
 an older CPU Core run for the same PR. The installation and invocation commands are in
 [the CI workflow](.github/workflows/ci.yml).
 
@@ -188,7 +191,7 @@ and recent operations to a failure; rerun one with the node id pytest prints.
 
 ## Adding a model
 
-Start with the [Adding a New Model](https://mstar-project.github.io/mstar/adding_models.html)
+Start with the [Adding a New Model](https://docs.m-star.org/adding_models)
 guide — it walks through the component graph, Walks, and the submodule pattern.
 
 By contributing, you agree that your contributions are licensed under the repository's

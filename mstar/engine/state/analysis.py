@@ -10,7 +10,20 @@ from typing import TYPE_CHECKING, get_origin
 import torch
 
 from mstar.engine.resources.recurrent.config import STATE_BLOCKS
-from mstar.engine.state.contract import EMPTY, Array, Block, Read, Sampler, SeqShard, is_value, read_layers
+from mstar.engine.state.contract import (
+    EMPTY,
+    Array,
+    Bidirectional,
+    Block,
+    BlockCausal,
+    Read,
+    Sampler,
+    Selected,
+    SeqShard,
+    TopK,
+    is_value,
+    read_layers,
+)
 
 if TYPE_CHECKING:
     from mstar.model.base import Model
@@ -43,6 +56,7 @@ def state_declaration_problems(model: "Model") -> list[str]:
         problems += _array_problems(array)
     problems += _kv_label_problems(model.kv_labels(), arrays)
     problems += _cross_read_problems(arrays)
+    problems += _selected_problems(arrays)
     problems += _regrouping_problems(model, arrays, graphs)
     problems += _value_problems(arrays, model.kv_labels())
     for declared in declarations:
@@ -121,9 +135,12 @@ def _array_problems(array: Array) -> list[str]:
     for key, read in array.reads.items():
         if isinstance(read.mask, Block) and array.max_len != 0:
             problems.append(f"{where}.reads[{key!r}].mask: Block needs max_len 0, and max_len is {array.max_len}")
-        elif not isinstance(read.mask, Block) and array.max_len == 0:
-            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block read, "
-                            f"and this one is {type(read.mask).__name__}")
+        elif not isinstance(read.mask, Block | BlockCausal) and array.max_len == 0:
+            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block or "
+                            f"BlockCausal read, and this one is {type(read.mask).__name__}")
+        if array.verify_span > 1 and read.mask.sees_step_whole:
+            problems.append(f"{where}.verify_span: {array.verify_span} beside reads[{key!r}]. "
+                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds")
     if array.positions is not None:
         if array.rewritable or array.max_len == 0:
             problems.append(f"{where}.positions: positions sit only on an append-only array that keeps entries")
@@ -152,13 +169,23 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             f"kv_labels()[{key!r}][{label!r}]: it is not in Array {key!r}.labels, {sorted(by_name[key].labels)}"
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
+        if by_name[key].verify_span > 1:
+            problems += [
+                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys for "
+                "prefix reuse, which would key the entries a settle drops"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None
+            ]
     return problems
 
 
 def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
     by_name = {array.name: array for array in arrays}
+    named = {read.queries for array in arrays for read in array.reads.values()}
     problems: list[str] = []
     for array in arrays:
+        if array.max_len == 0 and not array.reads and array.name not in named:
+            problems.append(f"Array {array.name!r}.reads: with max_len 0 and no reads, the array only lays out another "
+                            f"read's queries, and no read's queries names {array.name!r}")
         for key, read in array.reads.items():
             if read.queries is None:
                 continue
@@ -169,6 +196,30 @@ def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
             elif not array.nodes <= queried.nodes:
                 problems.append(f"{where}: {read.queries!r} isn't on nodes {sorted(array.nodes - queried.nodes)}, so a "
                                 "step there has no segments to lay the queries out by")
+    return problems
+
+
+def _selected_problems(arrays: Sequence[Array]) -> list[str]:
+    """A `Selected` read's picks index its own array's log, so the array ``of`` names holds an entry at each of its
+    positions, and only a `TopK` read picks them."""
+    by_name = {array.name: array for array in arrays}
+    problems: list[str] = []
+    for array in arrays:
+        for key, read in array.reads.items():
+            if not isinstance(read.mask, Selected):
+                continue
+            where = f"Array {array.name!r}.reads[{key!r}].mask.of"
+            keys = by_name.get(read.mask.of)
+            if keys is None:
+                problems.append(f"{where}: {read.mask.of!r} names no declared array, of {sorted(by_name)}")
+                continue
+            differ = [name for name in ("nodes", "labels", "max_len", "verify_span")
+                      if getattr(keys, name) != getattr(array, name)]
+            if differ:
+                problems.append(f"{where}: Array {keys.name!r} has other {', '.join(differ)}, and it holds an entry at "
+                                "each position the picks name")
+            if not keys.reads or any(not isinstance(other.op, TopK) for other in keys.reads.values()):
+                problems.append(f"{where}: Array {keys.name!r} has a read other than TopK, the read that picks")
     return problems
 
 
@@ -198,12 +249,25 @@ def _regrouping_problems(model: "Model", arrays: Sequence[Array], graphs: Mappin
           for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in whole)
           for walk in policy.ids_walks(node, graphs)),
     ]
+    # A rebuild replaces the steps its loop runs with prefill rows, where a kept window cuts other entries than each
+    # step saw.
+    kept = [(array, key, read) for array, key, read in whole if isinstance(read.mask, Bidirectional)
+            and read.mask.kept_window]
+    replaced = [
+        (node, walk, f"{node}'s rebuild policy replaces with its prefill rows", "drop the rebuild policy")
+        for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in kept)
+        for walk in policy.loop_walks(node, graphs)
+    ]
     # once per array, which several of its nodes may report
     return list(dict.fromkeys(
         f"Array {array.name!r}.reads[{key!r}]: {type(read.mask).__name__} on walk {walk!r}, which {cause}. "
-        f"{type(read.mask).__name__} sees each step's adds as a whole, so {fix}"
-        for node, walk, cause, fix in regrouped
-        for array, key, read in whole if node in array.nodes and runs_on_walk(read, walk)
+        + (why or read.mask.split_step_change()) + f", so {fix}"
+        for sources, reads, why in (
+            (regrouped, whole, None),
+            (replaced, kept, "A kept window cuts other entries from a prefill row than from the steps it replaces"),
+        )
+        for node, walk, cause, fix in sources
+        for array, key, read in reads if node in array.nodes and runs_on_walk(read, walk)
     ))
 
 
@@ -255,7 +319,8 @@ def _shard_problems(
     shard: SeqShard, arrays: Sequence[Array], walks: Mapping[str, set[str]], combined: set[str],
 ) -> list[str]:
     """``walks`` are rows' walks, as a read's are, and ``labels`` those an array on the shard's nodes opens: a label
-    nothing opens would never split, and nothing would say so. The shard's handle brackets one label."""
+    nothing opens would never split, and nothing would say so. An independent shard's label is one no array opens,
+    since every array's read or update mixes the units of a label it opens. The shard's handle brackets one label."""
     where = f"SeqShard {shard.name!r}"
     problems: list[str] = []
     if len(shard.labels) > 1:
@@ -269,9 +334,13 @@ def _shard_problems(
         elif not walks[walk] & shard.nodes:
             problems.append(f"{where}.walks: {walk!r} runs none of the shard's nodes {sorted(shard.nodes)}")
     opened = {label for array in arrays if array.nodes & shard.nodes for label in array.labels}
-    if shard.labels - opened:
+    if shard.independent and shard.labels & opened:
+        problems.append(f"{where}.labels: {sorted(shard.labels & opened)} are opened by an array on nodes "
+                        f"{sorted(shard.nodes)}, whose ops mix their units, and the shard is independent")
+    elif shard.labels - opened and not shard.independent:
         problems.append(f"{where}.labels: {sorted(shard.labels - opened)} are opened by no array on nodes "
-                        f"{sorted(shard.nodes)}, which open {sorted(opened)}")
+                        f"{sorted(shard.nodes)}, which open {sorted(opened)}; only an independent shard, whose "
+                        "label's units no op mixes, needs no array")
     if len(_query_rows(shard, arrays)) > 1:
         problems.append(f"{where}.labels: reads on nodes {sorted(shard.nodes)} take queries on {sorted(shard.labels)} "
                         "both as rows of one span (packed=False) and as packed tokens or a segmented row, and the "
@@ -280,10 +349,11 @@ def _shard_problems(
 
 
 def shard_axis(shard: SeqShard, arrays: Sequence[Array]) -> int:
-    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 1
-    where they take rows of one span (`Read.packed` False, not `segmented`), every row cut alike; 0 where they take
-    packed tokens or a request's segments in one row, cut contiguously. `_shard_problems` refuses a mix."""
-    return 1 if _query_rows(shard, arrays) == {True} else 0
+    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 0
+    where they take packed tokens or a request's segments in one row, cut contiguously; 1 where they take rows of one
+    span (`Read.packed` False, not `segmented`), every row cut alike, as an independent shard's label, which no read
+    takes, is cut (each request's clips one row). `_shard_problems` refuses a mix."""
+    return 1 if shard.independent or _query_rows(shard, arrays) == {True} else 0
 
 
 def _query_rows(shard: SeqShard, arrays: Sequence[Array]) -> set[bool]:
@@ -444,7 +514,7 @@ def _canonical(value):
         return sorted(value)
     if isinstance(value, list | tuple):
         return [_canonical(item) for item in value]
-    if isinstance(value, torch.dtype) or get_origin(value) is tuple:
+    if isinstance(value, torch.dtype | range) or get_origin(value) is tuple:
         return str(value)
     if isinstance(value, type):
         return value.__name__

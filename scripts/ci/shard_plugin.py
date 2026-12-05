@@ -1,23 +1,38 @@
 """A pytest plugin for CI's shards: with MSTAR_CI_SHARD=i/n set, pytest collects only shard i's test files.
 
-CPU Core runs as two shards on two runners and loads this with `-p shard_plugin` (.github/workflows/ci.yml,
-PYTHONPATH=scripts/ci). Each test file goes whole to one shard, so its module fixtures run once, and which
-shard is a stable hash of its path: no list of files to keep. The salt makes the shards' test seconds match
-within 0.2% on four CPU Core runs of 2026-11-10 (from their junit reports); a new file lands on either side at
-random. Without the variable, every file is collected. Plain Python, so test/ci checks the split
-without pytest.
+CPU Core runs as four shards on four runners and loads this with `-p shard_plugin` (.github/workflows/ci.yml,
+PYTHONPATH=scripts/ci). Each test file goes whole to one shard, so its module fixtures run once. A file in
+shard_durations.json (its seconds in CI, from scripts/ci/shard_durations.py) goes where it evens the shards' seconds
+out, longest first; a file not in it yet goes by a stable hash of its path. Without the variable, every file is
+collected. Plain Python, so test/ci checks the split without pytest.
 """
 
+import functools
+import json
 import os
 import zlib
+from pathlib import Path
 
 SALT = "522:"
 TEST_FILES = ("test_*.py", "*_test.py")  # pytest's default python_files
+DURATIONS = Path(__file__).with_name("shard_durations.json")
+
+
+@functools.cache
+def balanced(shards):
+    """Each timed file's shard, from 0: longest first, onto the shard with the fewest seconds so far."""
+    seconds = json.loads(DURATIONS.read_text()) if DURATIONS.is_file() else {}
+    loads, shard = [0.0] * shards, {}
+    for path, s in sorted(seconds.items(), key=lambda item: (-item[1], item[0])):
+        shard[path] = loads.index(min(loads))
+        loads[shard[path]] += s
+    return shard
 
 
 def shard_of(path, shards):
     """The shard, from 0, of the test file at `path` (relative to the repository root, with "/")."""
-    return zlib.crc32((SALT + path).encode()) % shards
+    timed = balanced(shards)
+    return timed[path] if path in timed else zlib.crc32((SALT + path).encode()) % shards
 
 
 def parse_shard(spec):

@@ -5,6 +5,7 @@ without pulling FlashInfer in behind it.
 """
 
 import copy
+import logging
 import math
 from abc import ABC, abstractmethod
 from collections.abc import Collection, Iterable, Mapping, Sequence
@@ -29,6 +30,8 @@ if TYPE_CHECKING:
     from mstar.engine.resources.context_parallel import ContextParallel
     from mstar.engine.resources.sequence_shard import SeqShardSpec
     from mstar.engine.resources.spec import Storage
+
+logger = logging.getLogger(__name__)
 
 
 class KVLayout(Enum):
@@ -437,6 +440,8 @@ class RingKVConfig(KVConfig):
     layers: tuple[RingKVLayerConfig, ...]
     # How many sessions are resident at once. NOT a batch.
     num_sessions: int = 1
+    # the most frames a request commits, which admit holds it to; None for no cap
+    max_frames: int | None = None
 
     @property
     def total_sessions(self) -> int:
@@ -466,6 +471,27 @@ class RingKVConfig(KVConfig):
                 f"num_sessions must be a positive int; got {self.num_sessions!r}. A node serving "
                 "zero sessions refuses every request at admit."
             )
+        if self.max_frames is not None and not (type(self.max_frames) is int and self.max_frames >= 1):
+            raise ValueError(f"max_frames must be None or a positive int; got {self.max_frames!r}")
+
+    def capacity_problem(
+        self, spec: "KVSpec", requests: int, request: "KVReqConfig | None",
+        axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request holds a session from its first step until it is torn down. Sessions past the cap are allocated
+        and never filled, which is only a warning."""
+        if requests > self.num_sessions:
+            return (
+                f"{requests} concurrent requests (max_concurrent_requests) need {requests} sessions of "
+                f"resources.{spec.resource_key}, which has {self.num_sessions}; raise num_sessions or lower "
+                "max_concurrent_requests"
+            )
+        if requests < self.num_sessions:
+            logger.warning(
+                "resources.%s holds %d sessions and max_concurrent_requests is %d, so %d of them are allocated and "
+                "never filled", spec.resource_key, self.num_sessions, requests, self.num_sessions - requests,
+            )
+        return None
 
     def apply_yaml_overrides(
         self, num_sessions: int | None = None, dtype: str | torch.dtype | None = None, **kwargs,
@@ -754,6 +780,9 @@ def refuse_undeclared_labels(
 ) -> None:
     """The model is at fault and not the client, so this raises RuntimeError, which fails the request with a 500."""
     for key in declared.keys() | kv_layout.keys():
+        if key in configs and not isinstance(configs[key], KVReqConfig):
+            # a pool of no pages, which reads its own row (`RollingKVSpec.request_config`)
+            continue
         laid_out = set(kv_layout.get(key, ()))
         if extra := sorted(laid_out - set(declared.get(key, ()))):
             raise RuntimeError(f"{model} returned a kv_layout for {key!r}/{extra[0]!r}, which it does not declare")
@@ -1091,6 +1120,4 @@ class KVStep(ResourceStep):
 
 @dataclass(frozen=True, kw_only=True)
 class RingKVStep(ResourceStep):
-    """One ring clock per request in the step's batch."""
-
-    frames: tuple[tuple[str, int], ...]
+    """A step of a ring: one frame per row, which its commit counts."""

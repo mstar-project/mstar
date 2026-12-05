@@ -25,10 +25,12 @@ from mstar.engine.state import (
     Attend,
     Bidirectional,
     Block,
+    BlockCausal,
     Causal,
     CausalConv,
     Entry,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
     LongRoPE,
     Positions,
@@ -40,6 +42,7 @@ from mstar.engine.state import (
     Value,
     Window,
 )
+from mstar.engine.state.adapters import build_specs
 from mstar.engine.state.analysis import (
     declaration_digests,
     digest_mismatch,
@@ -222,11 +225,27 @@ def test_a_sampler_may_not_reuse_a_declared_name():
     (dict(walks={"mixed"}), "SeqShard 'shard'.walks: 'mixed' is a combined walk"),
     (dict(walks={"encode"}), "SeqShard 'shard'.walks: 'encode' runs none of the shard's nodes"),
     (dict(labels={"cfg"}), "SeqShard 'shard'.labels: ['cfg'] are opened by no array on nodes ['LLM']"),
-], ids=["combined walk", "walk off its nodes", "label no array opens"])
+    (dict(independent=True), "SeqShard 'shard'.labels: ['main'] are opened by an array on nodes ['LLM'], whose ops"),
+], ids=["combined walk", "walk off its nodes", "label no array opens", "independent label an array opens"])
 def test_a_sequence_shard_lists_rows_walks_and_labels_its_arrays_open(shard, problem):
     # a label or walk that never comes would leave the shard copying every step, and nothing would say so
     declared = SeqShard("shard", nodes={"LLM"}, **shard)
     assert _one_problem(_array(), declared, combined={"LLM": {"mixed": {"prefill", "decode"}}}).startswith(problem)
+
+
+def test_an_independent_sequence_shard_needs_no_array_and_cuts_a_requests_units_as_one_row():
+    # a video decoder's clips: no op mixes them, so nothing exchanges them, and the node has no array to open them
+    declared = SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True)
+    assert state_declaration_problems(_StubModel(declared)) == []
+    (spec,) = build_specs([declared])
+    assert (spec.axis, spec.exchanges) == (1, False), "the decoder's batch would split across requests, or exchange"
+
+
+def test_an_independent_sequence_shard_takes_auto_or_none_since_it_exchanges_nothing():
+    for exchange in ("auto", "none"):
+        SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True, exchange=exchange)
+    with pytest.raises(ValueError, match="an independent shard exchanges nothing, so it takes auto or none"):
+        SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True, exchange="ulysses")
 
 
 def test_a_sequence_shard_lists_one_label_since_its_handle_brackets_one():
@@ -257,9 +276,15 @@ def test_a_block_read_on_max_len_zero_has_no_problem():
     assert state_declaration_problems(_StubModel(_array(max_len=0, reads={"r": _read(mask=Block())}))) == []
 
 
+def test_a_block_causal_read_on_max_len_zero_has_no_problem():
+    array = _array(max_len=0, reads={"r": _read(mask=BlockCausal(4))})
+    assert state_declaration_problems(_StubModel(array)) == []
+
+
 @pytest.mark.parametrize("array", [
     Value("kv", nodes={"LLM"}, layers={0}, entry=_gdn_entry()),
-    Array("kv", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0),
+    Array("kv", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
+          reads={"r": _read(mask=Block())}),
 ])
 def test_positions_sit_only_on_an_append_only_array_that_keeps_entries(array):
     with_positions = replace(array, positions=Positions())
@@ -364,7 +389,9 @@ def test_a_kept_cross_read_over_an_array_that_keeps_entries_has_no_problems():
 
 def test_a_bidirectional_read_needs_an_array_that_keeps_entries():
     problem = _one_problem(_within("vision", reads={"r": _read(mask=Bidirectional())}))
-    assert "every read of an array with max_len 0 is a Block read, and this one is Bidirectional" in problem
+    assert "every read of an array with max_len 0 is a Block or BlockCausal read, and this one is Bidirectional" in (
+        problem
+    )
 
 
 def _chunked(*arrays, chunkable=True) -> _StubModel:
@@ -508,6 +535,21 @@ def test_a_combined_walk_whose_walks_read_different_layers_is_refused():
 def test_a_cross_read_is_refused_naming_its_array_and_the_cause(arrays, where, cause):
     problem = _one_problem(*arrays)
     assert problem.startswith("Array 'text'.") and where in problem and cause in problem
+
+
+def _queries() -> Array:
+    return Array("video", nodes={"LLM"}, layers={0}, entry=Entry({}), max_len=0)
+
+
+def test_an_array_with_no_reads_that_lays_out_a_cross_reads_queries_has_no_problems():
+    assert state_declaration_problems(_StubModel(_cross(), _queries())) == []
+
+
+def test_an_array_with_no_reads_must_lay_out_a_reads_queries():
+    assert _one_problem(_queries()) == (
+        "Array 'video'.reads: with max_len 0 and no reads, the array only lays out another read's queries, and no "
+        "read's queries names 'video'"
+    )
 
 
 def _flag() -> Array:
@@ -799,3 +841,17 @@ def test_an_unbounded_array_digests_alike_in_two_processes():
 
 def _unbounded_digests() -> dict[str, str]:
     return declaration_digests([_array(max_len=None, reads={"r": _read(mask=Window(4), packed=False)})])
+
+
+def test_the_digest_takes_an_unbounded_array_s_start_lengths():
+    """Two processes that take their voices' lengths apart would size their bounded KVs apart."""
+    def started(lengths: range) -> Array:
+        return Array(
+            "enc_kv", nodes={"LLM"}, layers={0}, max_len=None, entry=KVEntry(heads=2, head_dim=4),
+            reads={"enc": Read(mask=Bidirectional(kept_window=True), op=Attend(q_heads=2), packed=False)},
+            start_lengths=lengths, kept_windows={"enc": KeptWindow(1, window=2, grows="sink")},
+        )
+
+    assert declaration_digests([started(range(2, 5))]) != declaration_digests([started(range(2, 6))]), (
+        "the conductor would take a worker with other start lengths for its own"
+    )
