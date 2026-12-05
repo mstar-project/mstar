@@ -77,8 +77,6 @@ mstar serve glm5_next --config configs/glm5_next_tp2_vision.yaml
 
 Send `image_url` and `video_url` parts to `/v1/chat/completions`, or upload the files to `POST /generate` ([clients](/clients)).
 
-For images on eight GPUs, copy `glm5_next_tp8.yaml` and add the vision config's `vision`, `max_image_tokens` and `max_video_tokens` keys, a `vision_encoder` group on rank 0 with `graph_walks: [prefill_vision]`, and `prefill_vision` in the LLM's walks. That layout has not run on eight H200s.
-
 If NCCL's NVLS setup fails at startup on a slice of a host's GPUs (CUDA error 401, as on two GPUs of a B300 host), set `NCCL_NVLS_ENABLE=0`.
 
 ## Deployment configs {#configs}

@@ -609,13 +609,10 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   sets ``model_kwargs.vision: true`` and places a ``vision_encoder`` node, as
   ``configs/glm5_next_tp2_vision.yaml`` does (TP2 on GPUs of 288 GB, tested on 2x B300;
   the tower takes about 1.1 GB of bf16 on rank 0). Without it the model serves text only,
-  as the TP8 configs do. For images on 8 GPUs, add to ``glm5_next_tp8.yaml`` the same
-  ``vision``, ``max_image_tokens`` and ``max_video_tokens`` keys, a ``vision_encoder``
-  group on rank 0 with ``graph_walks: [prefill_vision]``, and ``prefill_vision`` in the
-  LLM's walks; that setup is untested on H200 TP8. Images are resized
-  and padded as the checkpoint's processor does them, within a token budget. Videos are
-  sampled at 2 frames a second, and each pair of frames is one group of tokens, stamped
-  with its time. The 2048-token window holds the whole prompt, attachments included, so
+  as the TP8 configs do. Images are resized and padded as the checkpoint's processor does
+  them, within a token budget. Videos are sampled at 2 frames a second, and each pair of
+  frames is one group of tokens, stamped with its time. The 2048-token window holds the
+  whole prompt, attachments included, so
   the config caps one image at ``max_image_tokens`` and one whole video at
   ``max_video_tokens`` (1024 each; the checkpoint's own budgets are 8000 and 240000),
   and a prompt past the window is a 400. A video under half a second, from which the
