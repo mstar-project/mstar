@@ -341,7 +341,8 @@ REQUEST_CASES = {
         {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}
         for _ in range(1_001)]}]),
         "tool results take at most 1000 tool references in all; got 1001"),
-    "lora-unknown": (_body(model="no-such-adapter"),
+    # with no LoRA served, any model name runs the model (with LoRA: test_..._lora_served)
+    "any-model-without-lora": (_body(model="no-such-adapter"),
         _chat("no-such-adapter")),
 }
 
@@ -364,7 +365,9 @@ def _model(body):
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
-def test_a_message_request_is_translated_or_refused_as_python_did(case, servers, tmp_path):
+def test_a_message_request_is_translated_or_refused_as_python_does(case, servers, tmp_path):
+    """The same Messages request through both routes' translators: refused alike, or
+    submitted alike and answered alike."""
     pytest.importorskip("pydantic")
     body, want = REQUEST_CASES[case]
     port, stub = servers[_model(body)]
@@ -372,7 +375,27 @@ def test_a_message_request_is_translated_or_refused_as_python_did(case, servers,
     answer, _, submitted = _rust_answer(port, stub, "/v1/messages", body)
     if answer[0] != 200:
         assert (answer[1]["type"], answer[1]["error"]["type"]) == ("error", "invalid_request_error")
-    _translated_alike(answer, submitted, want, _model(body), tmp_path)
+    _translated_alike("/v1/messages", body, answer, submitted, want, _model(body), tmp_path)
+
+
+def test_an_unknown_adapter_is_refused_alike_with_lora_served():
+    """With LoRA served, a model naming an adapter the deployment serves runs under
+    it on both frontends, and any other name is generation's 400 on both."""
+    from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
+    from mstar.api_server.served_models import ServedModels
+
+    served = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32}, lora=True)
+    stub = _GlmStub()
+    with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
+        for name in ("sql", "no-such-adapter"):
+            answer, _, submitted = _rust_answer(port, stub, "/v1/messages", _body(model=name))
+            py = _python_answer("/v1/messages", _body(model=name), [b"ok"], "stop", served=served)
+            assert answer == _answer(py.status, py.data, False), name
+            if name == "sql":
+                assert answer[1]["model"] == "sql"
+                assert submitted["mk"]["lora_adapter"] == py.submitted[-1]["model_kwargs"]["lora_adapter"] == "sql"
+            else:
+                assert answer[0] == 400 and submitted is None and not py.submitted
 
 
 # name: (count_tokens body, the chat it asks for or its refusal)
@@ -421,10 +444,10 @@ COUNT_CASES = {
 }
 
 @pytest.mark.parametrize("case", sorted(COUNT_CASES))
-def test_count_tokens_counts_the_prompt_python_rendered(case, servers, tmp_path):
+def test_count_tokens_counts_the_prompt_python_renders(case, servers, tmp_path):
     """Asks the model's ``count_prompt_tokens`` (here one that counts its
     arguments) for the prompt the chat renders, so the count matches only for
-    the same rendered request."""
+    the same rendered request: both routes, through their own translators."""
     pytest.importorskip("pydantic")
     from test_rust_openai_adapters import _python_request
 
@@ -432,6 +455,8 @@ def test_count_tokens_counts_the_prompt_python_rendered(case, servers, tmp_path)
     model = _model(body)
     port, stub = servers[model]
     (status, answer), _, _ = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
+    py = _python_answer("/v1/messages/count_tokens", body, [], "stop", model=_CountingModel())
+    assert (status, answer) == (py.status, json.loads(py.data))
     if isinstance(want, dict):
         try:
             args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path)
