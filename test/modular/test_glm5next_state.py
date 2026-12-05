@@ -1,9 +1,11 @@
-"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from two named differences.
+"""GLM-5.3-Flash builds the specs, steps and layouts it wrote by hand, apart from three named differences.
 
 The hand-written specs and steps below are the reference, copied from the model as it stood before the port, so the
 adapter can't pass by agreeing with itself. The differences: MTP's draft seed is its own Value's pool, where the KDA
-pool held it as two blocks; and on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
-kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
+pool held it as two blocks; on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
+kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``; and with vision,
+the tower's ragged attention names the label its plans run under, which only a sequence shard reads, and the tower's
+node has none.
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ from request_walks import walk_runtime
 from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published, _StubResource
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
+from mstar.engine.resources.attn.ragged.config import RaggedAttentionConfig, RaggedAttentionSpec
 from mstar.engine.resources.kv.config import KVLayout, KVSpec, KVStep, PagedKVConfig
 from mstar.engine.resources.linear_attn.config import (
     LinearAttnBackend,
@@ -43,10 +46,14 @@ from mstar.engine.state import Span
 from mstar.engine.state.adapters import StateSetup, kv_layouts, node_handles, node_resources
 from mstar.engine.state.analysis import state_declaration_problems
 from mstar.model.base import LabelLayout, enabled_resources, serving_resources
+from mstar.model.components.block_loop_encoder import VISION_BLOCK_LOOP
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
 from mstar.model.glm5_next.config import ATTN, COUNT, KDA, KDA_STATE, KV_CACHE, MTP_SEED, PROMPT_LEN, SAMPLER
-from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
+from mstar.model.glm5_next.glm5_next_model import VISION, VISION_WALK, Glm5NextModel
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
+from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule
+from mstar.model.keys import VISION_ATTN
+from mstar.model.multimodal import MEDIA_LAYOUT, MEDIA_MASK, BytePatchNormalizer
 from mstar.model.submodule_base import ARNodeInputs, engine_step
 
 _MODELS = pytest.mark.parametrize("variant, k", [(None, 0), (None, 3), ("reduced", 0), ("reduced", 3)])
@@ -89,14 +96,33 @@ def _hand_written(model: Glm5NextModel) -> list:
         LinearAttnSpec(resource_key=KDA, nodes={"LLM"}, config=LinearAttnConfig(
             recurrent_state=KDA_STATE, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
         )),
+        *_hand_written_vision(model),
     ]
 
 
+def _hand_written_vision(model: Glm5NextModel) -> list:
+    """The tower's ragged attention, as the vision PR wrote it by hand before the port, when vision is on."""
+    v = model.vision_config
+    if v is None:
+        return []
+    return [RaggedAttentionSpec(
+        resource_key=VISION_ATTN, nodes={"vision_encoder"},
+        config=RaggedAttentionConfig(
+            num_qo_heads=v.num_heads, num_kv_heads=v.num_heads, head_dim=v.head_dim,
+            max_segments_per_step=Glm5NextVisionEncoderSubmodule.max_segments(v),
+            # the tower is built bf16 and runs outside autocast
+            dtype=torch.bfloat16,
+        ),
+    )]
+
+
 def _reference(model: Glm5NextModel) -> list:
-    """The hand-written specs with the two named differences."""
+    """The hand-written specs with the three named differences."""
     cfg, k = model.config, model.config.mtp_num_draft_tokens
     specs = _hand_written(model)
     by_key = {spec.resource_key: spec for spec in specs}
+    if VISION_ATTN in by_key:
+        by_key[VISION_ATTN].labels = frozenset({"main"})
     by_key[KV_CACHE].config.max_seq_len = cfg.context_limit * (k + 1)
     kda = by_key[KDA_STATE].config
     if k:
@@ -117,10 +143,10 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
     _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _reference(model))
 
 
-def test_the_published_configs_are_the_two_shipped_ones():
-    assert {path.stem for path in _published("Glm5NextModel")} == {"glm5_next_tp8", "glm5_next_tp8_mtp"}, (
-        "a config here that the port never compares would change with no test noticing"
-    )
+def test_the_published_configs_are_the_three_shipped_ones():
+    assert {path.stem for path in _published("Glm5NextModel")} == {
+        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp2_vision",
+    }, "a config here that the port never compares would change with no test noticing"
 
 
 @pytest.mark.parametrize("path", _published("Glm5NextModel"), ids=lambda path: path.stem)
@@ -137,6 +163,23 @@ def test_specs_equal_the_hand_written_ones_on_every_published_config(path):
 def test_declarations_have_no_problems(variant, k):
     model = _model(variant, k)
     assert state_declaration_problems(model) == []
+
+
+@_MODELS
+def test_vision_specs_equal_the_hand_written_ones_and_declare_no_problem(variant, k):
+    model = _model(variant, k, vision=True)
+    _assert_equal_per_key(enabled_resources(model, {}, StateSetup()), _reference(model))
+    assert state_declaration_problems(model) == []
+
+
+def test_a_yaml_override_of_the_vision_ceiling_still_holds():
+    model = _model("reduced", vision=True)
+    overrides = {"resources": {VISION_ATTN: {"max_segments_per_step": 3}}}
+    reference = _reference(model)
+    apply_yaml_overrides(reference, overrides)
+    specs = serving_resources(model, overrides)
+    _assert_equal_per_key(specs, reference)
+    assert {spec.resource_key: spec for spec in specs}[VISION_ATTN].config.max_segments_per_step == 3
 
 
 @pytest.mark.parametrize("k", [0, 3])
@@ -172,7 +215,8 @@ def test_the_prompt_length_rides_the_decode_step_s_metadata(k):
 
 
 def _node(model: Glm5NextModel) -> Glm5NextLLMSubmodule:
-    node = Glm5NextLLMSubmodule(Glm5NextForCausalLM(model.config), model.config)
+    media = VISION if model.vision_config is not None else None
+    node = Glm5NextLLMSubmodule(Glm5NextForCausalLM(model.config), model.config, media=media)
     resources = {spec.resource_key: _Stub() for spec in node_resources(model)}
     node.bind_node_state(node_handles(model, "LLM", resources))
     return node
@@ -262,3 +306,70 @@ def test_an_mtp_decode_row_loops_back_its_count_alone():
     node, row = _node(model), {"new_token": [torch.tensor([11, 12])], COUNT: [torch.tensor([3, 0, 16, 1, 5])]}
     node.postprocess("r", SimpleNamespace(), row)
     assert set(row) == {"new_token", COUNT}, f"a verify step's row outputs {sorted(row)}"
+
+
+@pytest.mark.parametrize("k", [0, 3])
+def test_a_media_prefill_step_equals_the_text_prefill_s(k):
+    """The media walk prefills a whole prompt as the text walk does: the same state, and its pads and sentinels
+    among the tokens the penalty counts."""
+    node = _node(_model("reduced", k, kda_conv_dtype=torch.float32, vision=True))
+    rows = [ARNodeInputs(input_ids=torch.arange(span), input_seq_len=span) for span in (7, 3)]
+    text, media = (engine_step(node, walk, [1, 2], rows) for walk in ("prefill", VISION_WALK))
+    _assert_steps_equal(media, text)
+
+
+def test_a_media_row_is_checked_as_the_scaffold_s_node_checks_it():
+    """The media walk takes its rows through the scaffold's `prompt_media`, so a row count that misses the pads fails
+    the request with the scaffold node's ValueError."""
+    node = _node(_model("reduced", kda_conv_dtype=torch.float32, vision=True))
+    layout = {"offset": [1], "tokens": [2], "output": [VISION.output], "grid": [[1, 2, 4]]}
+    info = SimpleNamespace(
+        request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={MEDIA_LAYOUT: layout},
+    )
+    ids = torch.tensor([0, 240, 240, 3])
+    row = node.prepare_inputs(VISION_WALK, info, {"text_inputs": [ids], VISION.output: [torch.zeros(2, 8)]})
+    assert row.tensor_inputs[MEDIA_MASK].tolist() == [False, True, True, False]
+    with pytest.raises(ValueError, match="vision_embeds has 3 rows for the prompt's 2 pads"):
+        node.prepare_inputs(VISION_WALK, info, {"text_inputs": [ids], VISION.output: [torch.zeros(3, 8)]})
+
+
+def _vision_node() -> Glm5NextVisionEncoderSubmodule:
+    """The tower's node, bound to its declared state on stub resources."""
+    model = _model("reduced", vision=True)
+    normalizer = BytePatchNormalizer(torch.zeros(1), torch.ones(1))
+    node = Glm5NextVisionEncoderSubmodule(torch.nn.Linear(1, 1), model.vision_config, "vision_embeds", normalizer)
+    resources = {spec.resource_key: _StubResource() for spec in node_resources(model)}
+    node.bind_node_state(node_handles(model, VISION.node, resources))
+    return node
+
+
+def test_the_vision_step_equals_the_hand_written_one():
+    """Each image and frame group is its own segment of the tower's one non-causal attention, as it was by hand."""
+    inputs = [SimpleNamespace(resource_step_info={"main": lengths}) for lengths in ((4, 4), (8,))]
+    step = engine_step(_vision_node(), graph_walk=VISION_WALK, request_ids=[1, 2], inputs=inputs)
+    reference = SubmoduleStep(
+        segments=[Segment(1, "main", 4), Segment(1, "main", 4), Segment(2, "main", 8)],
+        steps={VISION_ATTN: AttentionStep(causal=False)},
+    )
+    _assert_steps_equal(step, reference)
+
+
+def test_a_leased_vision_step_declares_none_as_it_did():
+    leases = {VISION_BLOCK_LOOP: object()}
+    step = engine_step(_vision_node(), graph_walk=VISION_WALK, request_ids=[1], inputs=[], piecewise_leases=leases)
+    assert step is None, "a leased step's attention is its region's, which would plan it twice"
+
+
+def test_the_vision_capture_check_reads_the_ceiling_in_effect():
+    node = _vision_node()
+    node.vision.reads[VISION_ATTN].max_segments_per_step = 2
+    assert node._fits_replay(16, 2) and not node._fits_replay(16, 3), "a YAML override should hold"
+
+
+def test_the_vision_block_loop_captures_in_the_towers_dtype():
+    """The tower runs without autocast, where the engine hands a region float32 (`_build_piecewise_runners`). Its
+    bf16 hidden states in a float32 buffer would fail the capture, and the block loop would run eager."""
+    node = _vision_node()
+    config = node.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)[VISION_BLOCK_LOOP]
+    buffers = config.make_static_inputs(SimpleNamespace(total_tokens=16))
+    assert {name: t.dtype for name, t in buffers.items()} == dict.fromkeys(("hidden", "cos", "sin"), torch.bfloat16)

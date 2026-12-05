@@ -37,7 +37,7 @@ from mstar.model.components.qwen3_vit import (
 )
 from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder, SampledTokenDecoder
 from mstar.model.keys import MIXED
-from mstar.model.multimodal import MediaEncoder
+from mstar.model.multimodal import BytePatchNormalizer, MediaEncoder, normalize_byte_patches
 from mstar.model.qwen3_5.components.language_model import Qwen3_5ForCausalLM
 from mstar.model.qwen3_5.config import (
     GDN_STATE,
@@ -275,7 +275,7 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
 
     def __init__(
         self, model: torch.nn.Module, config: Qwen3_5VisionConfig, output: str,
-        pixel_normalizer: tuple[torch.Tensor, torch.Tensor],
+        pixel_normalizer: BytePatchNormalizer,
     ):
         super().__init__(model, config, output)
         # per-column (mean, std) for byte patches; see `Qwen3_5DenseModel.pixel_normalizer`
@@ -378,14 +378,8 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         return out
 
     def _normalize(self, pixel_values: torch.Tensor) -> torch.Tensor:
-        """Byte patches to the processors' float pixels. Eager, not in the
-        compiled embed, so the arithmetic (a subtract, a true divide) is the
-        processors' exactly."""
-        if pixel_values.dtype != torch.uint8:
-            # the intake ships bytes; anything else would skip normalization
-            raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")
+        """Byte patches to the processors' float pixels (`normalize_byte_patches`)."""
         mean, std = self._pixel_normalizer
         if mean.device != pixel_values.device:
-            mean, std = mean.to(pixel_values.device), std.to(pixel_values.device)
-            self._pixel_normalizer = (mean, std)
-        return (pixel_values.to(torch.float32) - mean) / std
+            self._pixel_normalizer = BytePatchNormalizer(mean.to(pixel_values.device), std.to(pixel_values.device))
+        return normalize_byte_patches(pixel_values, self._pixel_normalizer)

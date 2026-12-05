@@ -443,8 +443,13 @@ glm = [
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "ninja",  # speeds up the first-use JIT build of the vendored MoE align kernel
+    # GLM-5.3-Flash decodes uploaded images with it; the floor the other image extras carry
+    "Pillow>=12.3.0",
     "safetensors",
-    "transformers",
+    # GLM-5.3-Flash's image and video processors, which the API process runs
+    "transformers>=5.17",
+    # the video loader samples frames with it, as transformers does
+    "torchcodec",
 ]
 
 all = [

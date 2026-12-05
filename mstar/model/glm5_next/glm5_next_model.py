@@ -1,5 +1,6 @@
 """Glm5NextModel: Model implementation for GLM-5.3-Flash (text generation)."""
 
+import dataclasses
 import json
 import logging
 from collections.abc import Mapping
@@ -15,9 +16,12 @@ from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
     Array,
+    Attend,
+    Block,
     Causal,
     Entry,
     KimiDelta,
+    KVEntry,
     LatentAttend,
     LatentEntry,
     Layout,
@@ -28,9 +32,9 @@ from mstar.engine.state import (
     TensorType,
     Value,
 )
-from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
+from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import KVLabel, Model, ProcessPromptOutput, WalkStep
+from mstar.model.base import KVLabel, Model, ProcessPromptOutput, TensorAndMetadata, WalkStep
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
@@ -45,9 +49,26 @@ from mstar.model.glm5_next.config import (
     MTP_SEED,
     PROMPT_LEN,
     SAMPLER,
+    VISION_TOKENS,
     Glm5NextModelConfig,
+    Glm5NextVisionConfig,
 )
-from mstar.model.multimodal import TEXT, PromptPart, chat_turns
+from mstar.model.keys import VISION_ATTN
+from mstar.model.media_limits import read_image
+from mstar.model.multimodal import (
+    MEDIA_LAYOUT,
+    TEXT,
+    VIDEO,
+    BytePatchNormalizer,
+    PromptPart,
+    as_uint8_chw,
+    chat_turns,
+    media_layout,
+    media_walk_name,
+    messages_from_parts,
+    vision_encoder,
+)
+from mstar.model.multimodal_decoder import MediaIntake, MediaPrompt, PreparedMedia, media_intake
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -59,6 +80,7 @@ from mstar.model.utils import (
     read_fp8_block_quant_config,
     resolve_checkpoint,
 )
+from mstar.utils.fast_tokenize import encode_ids
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 
 logger = logging.getLogger(__name__)
@@ -69,18 +91,33 @@ DEFAULT_SAMPLING = MappingProxyType({"temperature": 1.0, "top_p": 0.95})
 # The quantized checkpoint format this loader reads itself: fp8 block-scale (dense
 # weights dequantized on load, routed experts fp8-resident).
 QUANT_METHODS = ("fp8",)
+# What the image and video processors read, besides the tokenizer's files
+PROCESSOR_FILES = ["config.json", "processor_config.json", "preprocessor_config.json", "video_preprocessor_config.json"]
+# the vision tower's node, and the walk a prompt with images or videos prefills on
+VISION = vision_encoder()
+VISION_WALK = media_walk_name([VISION])
+NAME = "GLM-5.3-Flash"
 
 
 class Glm5NextModel(ByteLevelTextOutput, Model):
-    """GLM-5.3-Flash: 320B hybrid KDA/MLA MoE causal LM, text in / text out."""
+    """GLM-5.3-Flash: 320B hybrid KDA/MLA MoE causal LM, text, image and video in / text out.
+
+    A text prompt prefills on ``prefill``. A prompt with images or videos runs ``prefill_vision``: the
+    ``vision_encoder`` node encodes every attachment, and the LLM prefills the whole prompt as one row with the
+    tower's rows in place of its ``<|image|>`` pads (the VLM scaffold's media walk, `mstar.model.multimodal`).
+    """
 
     DECODE_LOOP = "decode_loop"
     # the conductor builds the fused-MoE align op before spawning the workers
     prebuild_fused_moe = True
-    INTERNAL_KWARGS = (PROMPT_LEN,)
+    # the prompt's length and the media walk's layout, which process_prompt sets
+    INTERNAL_KWARGS = (PROMPT_LEN, MEDIA_LAYOUT)
     # the checkpoint's sampling defaults, under whatever a request sets (set by
     # `__init__`; a model built without it takes the published recipe)
     sampling_defaults: Mapping[str, object] = DEFAULT_SAMPLING
+    # the ViT, and the image and video intakes that feed it; None and () serve text only
+    vision_config: Glm5NextVisionConfig | None = None
+    media: tuple[MediaIntake, ...] = ()
 
     def __init__(
         self,
@@ -98,6 +135,9 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             self.config = Glm5NextModelConfig.reduced_fp8()
         else:
             self.config = Glm5NextModelConfig()
+        if "num_hidden_layers" in kwargs:
+            # serve the checkpoint's first N text layers, as glm52 can: a whole-path run on fewer GPUs
+            self.config = self._first_layers(kwargs["num_hidden_layers"], kwargs.get("mtp_num_draft_tokens", 0))
         if kwargs.get("dsa_long_context", False):
             # rather than serve a long context densely
             raise NotImplementedError(
@@ -137,6 +177,48 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self._submodule_cache: dict[str, NodeSubmodule | None] = {}
         self.sampling_defaults = sampling_defaults(
             generation_config_dir(self.model_path_hf, cache_dir), DEFAULT_SAMPLING)
+        # Image and video input, which a deployment turns on with `vision: true` and a vision_encoder node; off,
+        # the model serves text only, as a config written before it did keeps doing.
+        vision = kwargs.get("vision", False)
+        if not isinstance(vision, bool):
+            raise ValueError(f"vision must be true or false, got {vision!r}")
+        if vision:
+            # pinned to the checkpoint like the text config; the vision node checks its config.json
+            self.vision_config = (
+                Glm5NextVisionConfig() if self._config_variant == "full"
+                else Glm5NextVisionConfig.reduced(self.config.hidden_size)
+            )
+            # images and videos share the pad: a video fills one run per frame group
+            pad = self.vision_config.image_token_id
+            self.media = (
+                MediaIntake("image", VISION, pad, self._image_intake),
+                MediaIntake(VIDEO, VISION, pad, self._video_intake, runs=self._video_runs),
+            )
+        # The most tokens one image, and one whole video, is resized to: the processors' own budgets (8000 and
+        # 240000) unless the deployment sets less, as one whose context window is shorter than those does.
+        self._media_budgets: dict[str, int] = {}
+        for modality, key in (("image", "max_image_tokens"), (VIDEO, "max_video_tokens")):
+            budget = kwargs.get(key)
+            if budget is None:
+                continue
+            if isinstance(budget, bool) or not isinstance(budget, int) or budget < 16:
+                raise ValueError(f"{key} must be an integer of at least 16 (the processors' floor), got {budget!r}")
+            self._media_budgets[modality] = budget
+        self._image_processor = None
+        self._video_processor = None
+
+    def _first_layers(self, n: int, mtp_num_draft_tokens: int) -> Glm5NextModelConfig:
+        """This config cut to its first ``n`` text layers (the checkpoint's schedule up to there). The MTP layer
+        follows the last of all 45, so a cut model drafts nothing."""
+        cfg = self.config
+        if isinstance(n, bool) or not isinstance(n, int) or not 0 < n <= cfg.num_hidden_layers:
+            raise ValueError(f"num_hidden_layers must be an integer from 1 to {cfg.num_hidden_layers}, got {n!r}")
+        if n < cfg.num_hidden_layers and mtp_num_draft_tokens:
+            raise ValueError("MTP drafts from the layer after the last of the checkpoint's; serve all its layers")
+        return dataclasses.replace(
+            cfg, num_hidden_layers=n, layer_types=cfg.layer_types[:n], mlp_layer_types=cfg.mlp_layer_types[:n],
+            indexer_types=cfg.indexer_types[:n],
+        )
 
     @property
     def tokenizer(self):
@@ -187,6 +269,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     "draft": TensorType((), dtype=torch.long),
                 }),
             ))
+        v = self.vision_config
+        if v is not None:
+            # The tower's keys and values within one step, each image and frame group a segment that sees itself
+            # alone. Built bf16 (`_create_vision_submodule`) and run without autocast, so its entries name bf16.
+            state.append(Array(
+                VISION_TOKENS, nodes={VISION.node}, layers=frozenset(range(v.depth)),
+                entry=KVEntry(heads=v.num_heads, head_dim=v.head_dim, dtype=torch.bfloat16), max_len=0,
+                reads={VISION_ATTN: Read(mask=Block(), op=Attend(q_heads=v.num_heads))},
+            ))
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
@@ -195,6 +286,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if self.config.mtp_num_draft_tokens:
             # each request's draft seed sits beside its KDA state, so a YAML that sizes the KDA pool sizes both
             settings[MTP_SEED] = {"max_slots_of": KDA_STATE}
+        if self.vision_config is not None:
+            from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule
+
+            settings[VISION_ATTN] = {
+                "max_segments_per_step": Glm5NextVisionEncoderSubmodule.max_segments(self.vision_config),
+            }
         return settings
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
@@ -224,15 +321,22 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         # a verify step's tokens leave on new_token like a decode step's
-        prefill_outputs = [
-            GraphEdge(
-                next_node=EMIT_TO_CLIENT,
-                name="new_token",
-                output_modality="text",
-                conductor_new_token=True,
-                persist=True,
-            ),
-        ]
+        def prefill_outputs() -> list[GraphEdge]:
+            """What the text and the media prefill each send: the first token, and under MTP the count."""
+            outputs = [
+                GraphEdge(
+                    next_node=EMIT_TO_CLIENT,
+                    name="new_token",
+                    output_modality="text",
+                    conductor_new_token=True,
+                    persist=True,
+                ),
+            ]
+            if self.config.mtp_num_draft_tokens > 0:
+                # the step's input token stays in the seed, so the count is the loop's one loop-back edge
+                outputs.append(GraphEdge(next_node=EMPTY_DESTINATION, name=COUNT, persist=True))
+            return outputs
+
         decode_inputs = ["text_inputs"]
         decode_outputs = [
             GraphEdge(
@@ -246,21 +350,29 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             ),
         ]
         if self.config.mtp_num_draft_tokens > 0:
-            # the step's input token stays in the seed, so the count is the loop's one loop-back edge
-            prefill_outputs.append(GraphEdge(next_node=EMPTY_DESTINATION, name=COUNT, persist=True))
             decode_inputs = [COUNT]
             decode_outputs[0] = GraphEdge(next_node="LLM", name=COUNT)
-        prefill = GraphNode(name="LLM", input_names=["text_inputs"], outputs=prefill_outputs)
 
-        decode = Loop(
+        prefill = GraphNode(name="LLM", input_names=["text_inputs"], outputs=prefill_outputs())
+        walks: dict[str, GraphSection] = {"prefill": prefill}
+        if self.vision_config is not None:
+            # the tower, then the LLM over the whole prompt with its rows at the pads
+            walks[VISION_WALK] = Sequential([
+                GraphNode(
+                    name=VISION.node, input_names=list(VISION.inputs),
+                    outputs=[GraphEdge(next_node="LLM", name=VISION.output)],
+                ),
+                GraphNode(name="LLM", input_names=["text_inputs", VISION.output], outputs=prefill_outputs()),
+            ])
+
+        walks["decode"] = Loop(
             name="decode_loop",
             section=GraphNode(name="LLM", input_names=decode_inputs, outputs=decode_outputs),
             # Runaway guard; the per-request budget lives in check_stop.
             max_iters=self.max_decode_steps(),
             outputs=[],
         )
-
-        return dict(prefill=prefill, decode=decode)
+        return walks
 
     # -------------------------------------------------------------------
     # Model ABC: walk plan
@@ -275,11 +387,16 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
     ) -> list[WalkStep]:
         # one prefill over the prompt, then decode until the stop check ends it. Under MTP the first decode step reads
         # its input token from the seed the prefill wrote.
+        layout = model_kwargs.get(MEDIA_LAYOUT) or {}
+        if layout.get("output"):
+            prefill = WalkStep(VISION_WALK, step_metadata={MEDIA_LAYOUT: layout, FINAL_PREFILL: True})
+        elif any(input_signals.get(name) for name in VISION.inputs):
+            # a text prefill would drop them; process_prompt always sets the layout, so a 500
+            raise RuntimeError(f"{NAME} got {list(VISION.inputs)} with no media layout to place them by")
+        else:
+            prefill = WalkStep("prefill", step_metadata={FINAL_PREFILL: True})
         bind = {} if self.config.mtp_num_draft_tokens > 0 else {"text_inputs": "new_token"}
-        return [
-            WalkStep("prefill", step_metadata={FINAL_PREFILL: True}),
-            WalkStep("decode", bind=bind, step_metadata={PROMPT_LEN: model_kwargs[PROMPT_LEN]}),
-        ]
+        return [prefill, WalkStep("decode", bind=bind, step_metadata={PROMPT_LEN: model_kwargs[PROMPT_LEN]})]
 
     # -------------------------------------------------------------------
     # Model ABC: prompt processing
@@ -293,8 +410,10 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         tensors: NameToTensorList | None = None,
         **kwargs,
     ) -> NameToTensorList | ProcessPromptOutput:
-        if prompt is None:
-            return {}
+        has_media = any(m != TEXT for m in input_modalities)
+        if prompt is None and not has_media:
+            # here, where it reaches the client as a 400, not in the conductor, where the request would hang
+            raise ValueError(f"{NAME} got a request with no text and no attachments; send a prompt")
         # the conductor reads these kwargs; read here first, a bad one is the
         # client's 400 before the request reaches any rank
         kwargs = normalize_generation_kwargs(kwargs)
@@ -313,7 +432,17 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     f"repetition_penalty={sampling.repetition_penalty}); serve with mtp_num_draft_tokens: 0"
                 )
 
-        if self._tokenizer_mode == "byte":
+        prompt_in = None
+        if has_media:
+            if not self.media:
+                # the data worker refuses attachments first (`max_input_files`)
+                raise ValueError(f"{NAME} is served text only here (vision: false); send text")
+            prompt_in = media_intake(
+                NAME, self.media, lambda parts, raw: self._media_prompt_ids(parts, raw, kwargs),
+                prompt, input_modalities, tensors, kwargs.get("prompt_parts"), kwargs.get("input_metadata"),
+            )
+            input_ids = prompt_in.pads.ids
+        elif self._tokenizer_mode == "byte":
             # Reduced serve maps UTF-8 bytes directly to token ids, avoiding HF IO.
             vocab = self.config.vocab_size
             byte_ids = [min(b, vocab - 1) for b in prompt.encode("utf-8")] or [0]
@@ -329,9 +458,15 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         # as a 400.
         limit = self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
         if input_ids.numel() > limit:
+            media = ""
+            if prompt_in is not None:
+                media = (
+                    f", {sum(prompt_in.pads.tokens)} of them image and video pads; send fewer or smaller images or "
+                    "a shorter video, or serve with a lower max_image_tokens or max_video_tokens"
+                )
             raise ValueError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.3-Flash is served "
-                f"with at most {limit}"
+                f"with at most {limit}{media}"
             )
         n = input_ids.numel()
         block = self.config.mtp_num_draft_tokens + 1
@@ -345,16 +480,180 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                     f"max_tokens={budget} after a {n}-token prompt: GLM-5.3-Flash with MTP "
                     f"emits at most {room} tokens after it"
                 )
-        prompt = Span("ids", "prefill", n, n, "text_inputs")
+        if prompt_in is not None:
+            return self._media_prompt_output(prompt_in, tensors)
+        layouts = self._state_layout((Span("ids", "prefill", n, n, "text_inputs"),))
+        return ProcessPromptOutput(
+            {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
+        )
+
+    def _state_layout(self, spans: tuple[Span, ...]) -> dict[str, dict[str, Layout]]:
+        """What a prompt of ``spans`` writes: the KV cache's spans, then a decode step's row, or under MTP its whole
+        verify block (the rejected drafts stay as holes), so the KV pool sizes a request at its worst case; and a slot
+        of the KDA state, and under MTP of the seed."""
+        block = self.config.mtp_num_draft_tokens + 1
         layouts = {
-            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", block),))},
+            KV_CACHE: {"main": Layout(spans=spans, growth=(("decode_loop", block),))},
             KDA_STATE: {"main": Layout()},
         }
         if self.config.mtp_num_draft_tokens:
             layouts[MTP_SEED] = {"main": Layout()}
+        return layouts
+
+    def _media_prompt_output(self, prompt_in: MediaPrompt, tensors: NameToTensorList | None) -> ProcessPromptOutput:
+        """A media prompt's ids, the tower's inputs and the ``MEDIA_LAYOUT`` that places its rows. The whole prompt
+        is the one step of the vision walk: an ``ids`` span for the text around each run of pads and a ``rows``
+        span for the run, none of them keyed (the label keeps no prefix keys)."""
+        layout = media_layout(prompt_in.pads)
+        n = int(prompt_in.pads.ids.numel())
+        spans, end = [], 0
+        for offset, tokens in zip(layout["offset"], layout["tokens"], strict=True):
+            if offset > end:
+                spans.append(Span("ids", VISION_WALK, offset - end, offset - end, "text_inputs"))
+            spans.append(Span("rows", VISION_WALK, tokens, tokens, "text_inputs"))
+            end = offset + tokens
+        if n > end:
+            spans.append(Span("ids", VISION_WALK, n - end, n - end, "text_inputs"))
+        # one row writes the whole prompt
+        spans[1:] = [span._replace(opens_step=False) for span in spans[1:]]
+        # the raw attachments are spent once prepared: don't hold them for the request's life
+        spent = {f"{m.modality}_inputs": [] for m in self.media if (tensors or {}).get(f"{m.modality}_inputs")}
         return ProcessPromptOutput(
-            {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
+            {"text_inputs": [prompt_in.pads.ids.to(torch.long)], **spent, **prompt_in.inputs},
+            {MEDIA_LAYOUT: layout, "state_layout": self._state_layout(tuple(spans)), PROMPT_LEN: n},
         )
+
+    def _media_prompt_ids(
+        self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], kwargs: dict,
+    ) -> torch.Tensor:
+        """The chat through the checkpoint's template, each attachment as its content item (an image's
+        ``<|begin_of_image|><|image|><|end_of_image|>``), and each video's ``<|video|>`` written out as its frame
+        groups, as ``Glm5NextProcessor`` writes them: an ``<|image|>`` per group, which intake expands."""
+        from mstar.model.glm5_next.vision import frame_group_timestamps, video_frames_text
+
+        metadata = (kwargs.get("input_metadata") or {}).get("video_inputs") or []
+        videos = raw.get(VIDEO, [])
+        if len(metadata) != len(videos):
+            raise ValueError(
+                f"{NAME} got {len(videos)} videos but sampling metadata for {len(metadata)}; videos must come "
+                "through `load_video`"
+            )
+        try:
+            text = self.tokenizer.apply_chat_template(
+                messages_from_parts(parts), tokenize=False, add_generation_prompt=True,
+            )
+        except TemplateError as exc:
+            # a chat the template refuses is the client's to fix: a 400, not a 500
+            raise ValueError(f"GLM-5.3's chat template refused the chat: {exc}") from exc
+        if videos:
+            pieces = text.split("<|video|>")
+            if len(pieces) != len(videos) + 1:
+                raise ValueError(
+                    f"the rendered prompt has {len(pieces) - 1} video placeholders for {len(videos)} videos")
+            text = pieces[0]
+            for video, meta, after in zip(videos, metadata, pieces[1:], strict=True):
+                times = frame_group_timestamps(meta["frames_indices"], meta.get("fps"), self._video_runs(video, meta))
+                text += video_frames_text(times, "<|image|>") + after
+        return torch.tensor(encode_ids(self.tokenizer, text), dtype=torch.long)
+
+    # -------------------------------------------------------------------
+    # Media intake
+    # -------------------------------------------------------------------
+
+    def _snapshot_dir(self) -> str:
+        from mstar.utils.hf_snapshot import resolve_snapshot_dir
+
+        return str(resolve_snapshot_dir(self.model_path_hf, self.cache_dir, allow_patterns=PROCESSOR_FILES))
+
+    @property
+    def image_processor(self):
+        """The checkpoint's ``Glm5NextImageProcessor``, loaded on the first image."""
+        if self._image_processor is None:
+            from transformers import AutoImageProcessor
+
+            self._image_processor = AutoImageProcessor.from_pretrained(self._snapshot_dir())
+        return self._image_processor
+
+    @property
+    def video_processor(self):
+        """The checkpoint's ``Glm5NextVideoProcessor``, loaded on the first video. The tower normalizes video
+        patches with the image processor's settings, so the two must agree."""
+        if self._video_processor is None:
+            from transformers import AutoVideoProcessor
+
+            video = AutoVideoProcessor.from_pretrained(self._snapshot_dir())
+            image = self.image_processor
+            for name in ("rescale_factor", "image_mean", "image_std", "temporal_patch_size", "patch_size"):
+                if getattr(video, name) != getattr(image, name):
+                    raise ValueError(f"{NAME}'s image and video processors disagree on {name}")
+            self._video_processor = video
+        return self._video_processor
+
+    def max_input_files(self) -> dict[str, int]:
+        # an attachment no intake takes, refused before any file is decoded
+        taken = {m.modality for m in self.media}
+        return {m: 0 for m in ("image", "audio", VIDEO) if m not in taken}
+
+    def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
+        """The decoded RGB image, left uint8 ``(C, H, W)`` for the processor (the base class's floats would only
+        be turned back into bytes)."""
+        return TensorAndMetadata(read_image(filepath, rgb=True).to(device))
+
+    def load_video(self, filepath: str, device: str) -> TensorAndMetadata:
+        """Only the frames the checkpoint's video processor samples (2 per second), on the host."""
+        from mstar.model.qwen3_5.video import sample_video
+
+        video = sample_video(filepath, self.video_processor, name=NAME)
+        return TensorAndMetadata(data=video.frames, metadata=video.metadata)
+
+    def _image_intake(self, image: torch.Tensor, metadata: dict) -> PreparedMedia:
+        """Resized, padded and patchified by the checkpoint's processor, left as bytes: the vision node rescales
+        and normalizes them on the device."""
+        out = self.image_processor(
+            images=[as_uint8_chw(image, truncate=True).permute(1, 2, 0).numpy()], return_tensors="pt",
+            do_rescale=False, do_normalize=False,
+            # inferred, a 1, 3 or 4 px tall image would be read as channels first
+            input_data_format="channels_last",
+            **self._budget("image"),
+        )
+        grid = out["image_grid_thw"][0]
+        merge = self.vision_config.spatial_merge_size
+        return PreparedMedia({"pixel_values": out["pixel_values"]}, [int(grid.prod()) // merge ** 2], [grid])
+
+    def _budget(self, modality: str) -> dict[str, int]:
+        """The processor kwarg that caps an attachment's tokens, when the deployment sets one; the video processor
+        names its whole-video budget as the image processor does."""
+        budget = self._media_budgets.get(modality)
+        return {} if budget is None else {"max_image_tokens": budget}
+
+    def _video_runs(self, video: torch.Tensor, metadata: dict) -> int:
+        """A video's runs of pads: one per frame group of ``temporal_patch_size`` sampled frames."""
+        frames = len(metadata["frames_indices"])
+        if frames == 0:
+            # `load_video` refuses such a video first (`sample_video`)
+            raise ValueError(
+                f"{NAME} got a video with no sampled frame; one under {1 / self.video_processor.fps:g} s has none")
+        t = self.vision_config.temporal_patch_size
+        return (frames + t - 1) // t
+
+    def _video_intake(self, frames: torch.Tensor, metadata: dict) -> PreparedMedia:
+        """Each frame group is placed like a one-frame image."""
+        from transformers.video_utils import VideoMetadata
+
+        out = self.video_processor(
+            videos=[frames.cpu()], video_metadata=[VideoMetadata(**metadata)],
+            # sampled already, by `load_video`
+            do_sample_frames=False,
+            # bytes, normalized on the device as images are
+            do_rescale=False, do_normalize=False, return_tensors="pt",
+            **self._budget(VIDEO),
+        )
+        t, h, w = (int(n) for n in out["video_grid_thw"][0])
+        if t != self._video_runs(frames, metadata):
+            raise ValueError(f"the video grid has {t} frame groups for {len(metadata['frames_indices'])} frames")
+        merge = self.vision_config.spatial_merge_size
+        group = torch.tensor([1, h, w])
+        return PreparedMedia({"pixel_values": out["pixel_values_videos"]}, [h * w // merge ** 2] * t, [group] * t)
 
     def _render_chat(self, prompt: str, prompt_parts: list[PromptPart] | None) -> torch.Tensor:
         """The chat's turns, each in its own role, through the checkpoint's template, which
@@ -453,7 +752,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         tp_group=None,
         dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
-        if node_name != "LLM":
+        if node_name not in ("LLM", VISION.node):
             return None
 
         source = self._resolve_checkpoint()
@@ -463,6 +762,9 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 "mode (None).", node_name,
             )
             return None
+
+        if node_name == VISION.node:
+            return self._create_vision_submodule(source, device, dtype)
 
         self._maybe_apply_checkpoint_quant_config(source)
 
@@ -482,7 +784,42 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
         logger.info("Successfully loaded GLM-5.3-Flash submodule for %s", node_name)
         return Glm5NextLLMSubmodule(
-            language_model=language_model, config=self.config)
+            language_model=language_model, config=self.config,
+            media=VISION if self.vision_config is not None else None)
+
+    def _create_vision_submodule(
+        self, source: str, device: str, dtype: torch.dtype | None,
+    ) -> NodeSubmodule:
+        """The ViT and projector, bf16 in the checkpoint (never fp8), on this node's one GPU."""
+        from mstar.model.glm5_next.components.vision import Glm5NextVisionModel
+        from mstar.model.glm5_next.vision import Glm5NextVisionEncoderSubmodule
+        from mstar.model.glm5_next.weight_loader import VISION_PREFIX
+        from mstar.model.loader.iterators import iter_safetensors_shards
+
+        if self.vision_config is None:
+            raise ValueError(
+                f"{NAME} is served text only (vision: false), but the deployment places a {VISION.node} node; "
+                "drop it from `node_groups`"
+            )
+        config_file = Path(source) / "config.json"
+        if config_file.is_file() and self._config_variant == "full":
+            on_disk = Glm5NextVisionConfig.from_hf_config(json.loads(config_file.read_text()))
+            if on_disk != self.vision_config:
+                raise ValueError(f"{config_file} does not hold GLM-5.3-Flash's vision tower: {on_disk}")
+        dtype = dtype or torch.bfloat16
+        with torch.device("meta"):
+            tower = Glm5NextVisionModel(self.vision_config)
+        # the rope's frequencies are recomputed in fp32 on the device (`VisionRotaryEmbedding(keep_fp32=True)`)
+        tower = tower.to(dtype).to_empty(device=device)
+        weights = iter_safetensors_shards(source, device=device, prefix=VISION_PREFIX, quant_methods=QUANT_METHODS)
+        loaded = tower.load_weights(weights, VISION_PREFIX)
+        missing = sorted({name for name, _ in tower.named_parameters()} - loaded)
+        if missing:
+            raise RuntimeError(f"{source} has no weights for {len(missing)} vision parameters, e.g. {missing[:3]}")
+        tower.requires_grad_(False).eval()
+        logger.info("Loaded GLM-5.3-Flash's vision tower onto %s", device)
+        normalizer = BytePatchNormalizer.from_processor(self.image_processor).to(device)
+        return Glm5NextVisionEncoderSubmodule(tower, self.vision_config, VISION.output, normalizer)
 
     def _load_checkpoint(self, language_model, source: str, device, tp_group) -> None:
         """Load weights, taking the sliced TP fast read path when possible."""
