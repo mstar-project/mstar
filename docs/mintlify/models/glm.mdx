@@ -3,7 +3,7 @@ title: "GLM-5.2 and GLM-5.3-Flash"
 description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
 ---
 
-Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines MLA with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
+Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines MLA with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. Its prompts are keyed for prefix reuse (the MLA and index pages, and KDA snapshots at page boundaries), and its replies too at one rank; with MTP on, nothing is keyed yet. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
 
 ## Install and start {#serve}
 
@@ -95,6 +95,9 @@ resources:
   kv_cache:
     # 64 x 2048 x 4 / 128 + 1; 12 latent planes (the MTP layer's too) of 576: ~7.2 GB/rank
     max_num_pages: 4097
+  kda_state:
+    # under MTP the prompts key nothing yet, so no KDA snapshots
+    prefix_slots: 0
 ```
 
 ```yaml
@@ -130,10 +133,11 @@ resources:
     # others, ~22.6 GB/rank (24.7 with MTP).
     max_num_pages: 8960
 # A prompt's first chunk replays a captured bucket; a later chunk runs eager and compiles its
-# kernels on first use: two- and three-chunk prompts take those compiles before the server binds.
+# kernels on first use: two- and three-chunk prompts take those compiles before the server binds,
+# each its own text, since one that hit the other's cached prefix would skip the chunks it is for.
 warmup_requests:
   - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
-  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+  - {text: "Pack my box with five dozen liquor jugs now. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
 ```
 
 GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs hold beside ~96 GB/rank of weights):
@@ -170,7 +174,7 @@ With long context the pool holds about one full window and cannot evict or preem
 Pool sizes follow from the context, not from free memory (the engine does not size pools from free memory yet):
 
 - `max_concurrent_requests` is 64, the largest captured decode batch; past it the scheduler splits decode into two steps. GLM-5.3's KDA pool holds one slot per request plus the sink (`kda_state.max_slots: 65`), so a prefill never waits in the worker for a slot.
-- KV pages = requests x the rows a request books / 128 + the sink page: 64 x 2048 / 128 + 1 = 1025, ~1.5 GB/rank for GLM-5.3 and ~11.8 GB/rank for GLM-5.2 (the MTP override's arithmetic is above). More pages hold nothing at 2048 tokens: under TP the prefix cache is off. At TP4 GLM-5.3 leaves ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
+- KV pages = requests x the rows a request books / 128 + the sink page: 64 x 2048 / 128 + 1 = 1025, ~1.5 GB/rank for GLM-5.3 and ~11.8 GB/rank for GLM-5.2 (the MTP override's arithmetic is above). GLM-5.3's configs open the prefix cache under TP (`prefix_cache_tp`): finished prompts' pages stay cached in what live requests leave free, and the KDA pool keeps 64 snapshots (`kda_state.prefix_slots`, one request slot's memory each). GLM-5.2's stays off under TP, so more pages would hold nothing at 2048 tokens. At TP4 GLM-5.3 leaves ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
 
 A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch), so its ladder runs to 4 x 2048 = 8192 tokens and no step runs eager; with long context a prompt's first chunk of up to 8192 tokens replays a capture, and 8192 is also the most a captured DSA prefill plans. GLM-5.2 captures one prompt's prefill every 64 tokens to 2048 and a batch's (up to 16 prompts) to 4096; a longer step runs the compiled eager forward.
 
@@ -188,7 +192,7 @@ Deployment keys under `model_kwargs`:
 | `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
-With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk replays a captured bucket where one fits, and every later chunk runs eager.
+With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk replays a captured bucket where one fits, and every later chunk runs eager, as does a GLM-5.3 prefill past a cached prefix: DSA scores a captured prefill's rows within its bucket. A dense prefill past a cached prefix stays on its captures.
 
 Deployment keys under `resources.index_keys`, with `dsa_long_context`:
 
@@ -205,5 +209,6 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window is a 400, and under MTP so is one past the room the prompt leaves.
 - With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens on GLM-5.2 and 1M on GLM-5.3-Flash in the [long-context override](#long-context), where a request is admitted only once its whole footprint fits. With MTP there too, the draft passes attend densely and the MTP layer's seed pass selects.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- With MTP drafting, GLM-5.3 keys no prompt for prefix reuse, until the 482k-token multikey case that once answered wrong with both on is rerun on 8 GPUs. Above one rank only the prompt is keyed, not the reply. GLM-5.2 keys nothing.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.

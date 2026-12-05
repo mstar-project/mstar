@@ -32,7 +32,7 @@ from mstar.engine.state import (
 )
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import KVLabel, Model, ProcessPromptOutput, WalkStep
+from mstar.model.base import KVLabel, Model, PrefixKeys, ProcessPromptOutput, WalkStep
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
@@ -96,6 +96,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self.cache_dir = cache_dir
         checkpoint_path = kwargs.get("checkpoint_path")
         self.model_path_hf = checkpoint_path or model_path_hf
+        # the checkpoint the LLM's weights loaded from, which the prefix cache's root names
+        self._checkpoint_dir: str | None = None
         self._config_variant = kwargs.get("config_variant", "full")
         if self._config_variant == "reduced":
             self.config = Glm5NextModelConfig.reduced()
@@ -191,9 +193,10 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             ),
         ]
         if k:
-            # the token the next verify step verifies first, the state it drafts from, and its first draft
+            # the token the next verify step verifies first, the state it drafts from, and its first draft;
+            # the prefill writes all three, so a prefix hit needs none of it restored
             state.append(Value(
-                MTP_SEED, nodes=nodes, layers={0},
+                MTP_SEED, nodes=nodes, layers={0}, prefill_rewrites=True,
                 entry=Entry({
                     "token": TensorType((), dtype=torch.long),
                     "hidden": TensorType((cfg.hidden_size,), dtype=self.kda_conv_dtype),
@@ -236,7 +239,20 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         check_kv_pools_fit(self, config, config_path, logger)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
-        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        # The prompt's ids key its pages for prefix reuse, the DSA index keys on them and the KDA state's snapshots
+        # beside them, and so do the reply's: the stop check's rows carry its ids. Not under MTP, until a rerun of
+        # #406's six 482k-token multikey cases with the cache on and off: with both on, one was answered wrong
+        # every run there, for a cause not yet found.
+        if self.config.mtp_num_draft_tokens:
+            return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        return {KV_CACHE: {"main": KVLabel(
+            growth=(("decode", "decode_loop"),), keys=PrefixKeys("text_inputs", ("prefill",), growth=True),
+        )}}
+
+    def checkpoint_path(self) -> str | None:
+        # the prefix cache's root names the weights this worker loaded (`_create_submodule`); with none loaded (dummy
+        # mode, a test's random weights) a deployment's salt roots it, or it stays shut
+        return self._checkpoint_dir
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
@@ -498,6 +514,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 "mode (None).", node_name,
             )
             return None
+        self._checkpoint_dir = source
 
         self._maybe_apply_checkpoint_quant_config(source)
 

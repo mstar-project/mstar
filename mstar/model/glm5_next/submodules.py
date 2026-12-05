@@ -151,7 +151,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         self._staged: _Mailbox | None = None
         # requests the KDA Value holds at once, read at bind, before any request holds a slot
         self._kda_slots: int | None = None
-        # dsa_long_context: requests whose prefill has run a chunk past its first, and those between their chunks
+        # requests whose prefill has run rows past their prompt's first, a later chunk's or those past a cached prefix;
+        # dsa_long_context: those between their chunks
         self._past_first_chunk: set[int] = set()
         self._mid_prefill: set[int] = set()
 
@@ -327,12 +328,13 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
 
     def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        rid = fwd_info.rid_handle
+        if graph_walk == "prefill" and start > 0:
+            # rows past the prompt's first, a later chunk's or those past a cached prefix, which the step's capture key
+            # (`_cg_key`) and the MTP pass's kept embeddings (`_mtp_keep`) read. Read from where the cut starts: the
+            # engine cuts before it leases the step's slot, and a speculated chunk's loop counter lags its start
+            self._past_first_chunk.add(rid)
         if self.config.dsa_long_context and graph_walk == "prefill":
-            # where the chunk starts, which the step's capture key reads (`_cg_key`): the engine cuts a chunk before it
-            # leases the step's slot, and a speculated chunk's loop counter lags its start
-            rid = fwd_info.rid_handle
-            if start > 0:
-                self._past_first_chunk.add(rid)
             # a request holding its KDA slot between its chunks, which the prefill cap counts (`max_batch_size`)
             if end < inputs.input_seq_len:
                 self._mid_prefill.add(rid)
@@ -443,7 +445,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if graph_walk == "prefill" and engine_inputs.captured:
             out["last_rows"] = self._last_rows(inputs)
         if self.mtp_k > 0 and graph_walk == "prefill":
-            out["mtp_keep"] = self._mtp_keep(inputs, out["input_ids"].shape[0])
+            out["mtp_keep"] = self._mtp_keep(engine_inputs.request_ids, inputs, out["input_ids"].shape[0])
             if any(MTP_NEXT in inp.kwargs for inp in inputs):
                 # each row's next chunk's first token, -1 where its chunk ends the prompt and pairs its sampled token
                 device = out["input_ids"].device
@@ -453,12 +455,13 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
                 ]).long()
         return out
 
-    def _mtp_keep(self, inputs: list[ARNodeInputs], num_tokens: int) -> torch.Tensor:
+    def _mtp_keep(self, request_ids, inputs: list[ARNodeInputs], num_tokens: int) -> torch.Tensor:
         """1 per prefill token, 0 at each prompt's position 0, where the MTP pass zeroes its embedding, as vLLM
-        does: a row's first token, unless the row is a chunk past its prompt's first."""
+        does: a row's first token, unless the row starts past its prompt's first (a later chunk, or past a cached
+        prefix)."""
         keep, start = [1.0] * num_tokens, 0
-        for inp in inputs:
-            if inp.input_seq_len > 0 and start < num_tokens and inp.chunk_start == 0:
+        for rid, inp in zip(request_ids, inputs, strict=True):
+            if inp.input_seq_len > 0 and start < num_tokens and rid not in self._past_first_chunk:
                 keep[start] = 0.0
             start += inp.input_seq_len
         # staged in fp32 (no bf16 host view), cast on the device
@@ -642,7 +645,8 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         # row i is request i: one clone out of the graph and one host copy a step
         return BatchedModelOutput(
             row_outputs={"new_token": new_tokens},
-            check_stop_buffers={"new_token": new_tokens},
+            # "text_inputs": the ids the KV cache keys the reply's pages by (`kv_labels`)
+            check_stop_buffers={"new_token": new_tokens, "text_inputs": new_tokens},
         )
 
     # -- MTP host side: the verdict mailbox ---------------------------------
