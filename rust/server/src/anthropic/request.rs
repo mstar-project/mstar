@@ -326,9 +326,9 @@ fn user(blocks: &[Value]) -> Result<Vec<Value>, String> {
                 let Some(id) = block.get("tool_use_id").and_then(Value::as_str) else {
                     return Err("a tool_result block needs its tool_use_id".to_string());
                 };
-                out.push(
-                    json!({"role": "tool", "tool_call_id": id, "content": tool_result(block)?}),
-                );
+                for content in tool_result(block)? {
+                    out.push(json!({"role": "tool", "tool_call_id": id, "content": content}));
+                }
             }
             _ => {
                 let kind_repr = py_value_repr(kind.unwrap_or(&Value::Null));
@@ -345,47 +345,44 @@ fn user(blocks: &[Value]) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// A tool result's content for the template: its text, or, when it is only tool
-/// references (a tool search's answer), the references by name, which the
-/// template expands into the tools' definitions.
-fn tool_result(block: &Value) -> Result<Value, String> {
-    let mut content = block
+/// A tool result's contents for the template, a tool turn each: its text, and
+/// the tool references a tool search answers with, by name, which the template
+/// expands into the tools' definitions. A result that mixes the two is a turn
+/// per run of each, in order, so its references still expand.
+fn tool_result(block: &Value) -> Result<Vec<Value>, String> {
+    let content = block
         .get("content")
         .filter(|c| truthy(c))
         .cloned()
         .unwrap_or(Value::from(""));
-    if let Value::Array(items) = &content {
-        let is_ref = |b: &Value| b.get("type") == Some(&Value::from("tool_reference"));
-        let refs: Vec<&Value> = items.iter().filter(|b| is_ref(b)).collect();
-        for r in &refs {
-            if !r.get("tool_name").is_some_and(Value::is_string) {
-                return Err(format!(
-                    "a tool_reference block needs its tool_name; got {}",
-                    py_value_repr(r)
-                ));
-            }
-        }
-        if !refs.is_empty() && refs.len() == items.len() {
-            return Ok(Value::Array(
-                refs.iter()
-                    .map(|r| json!({"type": "tool_reference", "name": r["tool_name"]}))
-                    .collect(),
+    let Value::Array(items) = &content else {
+        return Ok(vec![result_text(block, &content)?]);
+    };
+    let is_ref = |b: &Value| b.get("type") == Some(&Value::from("tool_reference"));
+    for r in items.iter().filter(|b| is_ref(b)) {
+        if !r.get("tool_name").is_some_and(Value::is_string) {
+            return Err(format!(
+                "a tool_reference block needs its tool_name; got {}",
+                py_value_repr(r)
             ));
         }
-        content = Value::Array(
-            items
-                .iter()
-                .map(|b| {
-                    if is_ref(b) {
-                        json!({"type": "text", "text": format!("Tool loaded: {}", b["tool_name"].as_str().unwrap_or_default())})
-                    } else {
-                        b.clone()
-                    }
-                })
-                .collect(),
-        );
     }
-    let result = text(&content, "a tool_result's content")?;
+    let mut out = Vec::new();
+    for run in items.chunk_by(|a, b| is_ref(a) == is_ref(b)) {
+        if is_ref(&run[0]) {
+            let refs = run
+                .iter()
+                .map(|r| json!({"type": "tool_reference", "name": r["tool_name"]}));
+            out.push(Value::Array(refs.collect()));
+        } else {
+            out.push(result_text(block, &Value::Array(run.to_vec()))?);
+        }
+    }
+    Ok(out)
+}
+
+fn result_text(block: &Value, content: &Value) -> Result<Value, String> {
+    let result = text(content, "a tool_result's content")?;
     // the template has no flag for it
     Ok(Value::from(if block.get("is_error").is_some_and(truthy) {
         format!("Error: {result}")

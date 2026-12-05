@@ -180,8 +180,9 @@ REQUEST_CASES = {
     "tool-result-mixing-references": (_body(messages=[
         {"role": "user", "content": "go"},
         {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "ToolSearch", "input": {}}]},
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
-            {"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "text", "text": "and more"}]}]}],
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "is_error": True, "content": [
+            {"type": "tool_reference", "tool_name": "WebFetch"}, {"type": "tool_reference", "tool_name": "Grep"},
+            {"type": "text", "text": "and more"}, {"type": "text", "text": "and less"}]}]}],
         tools=[SEARCH, FETCH]),
         _chat(
             messages=[
@@ -197,7 +198,10 @@ REQUEST_CASES = {
                         },
                     ],
                 },
-                {"role": "tool", "tool_call_id": "t1", "content": "Tool loaded: WebFetch\nand more"},
+                # a tool turn per run, so the template still expands the references
+                {"role": "tool", "tool_call_id": "t1", "content": [
+                    {"type": "tool_reference", "name": "WebFetch"}, {"type": "tool_reference", "name": "Grep"}]},
+                {"role": "tool", "tool_call_id": "t1", "content": "Error: and more\nand less"},
             ],
             tools=[CHAT_SEARCH, CHAT_FETCH],
         )),

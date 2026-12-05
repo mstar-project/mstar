@@ -226,13 +226,35 @@ def test_a_tool_search_result_lists_the_tool_it_loads():
     assert response.startswith("<tools>WebFetch:") and '"url"' in response
 
 
-def test_a_tool_result_with_text_names_the_tools_it_references():
-    from mstar.api_server.openai import serving_messages
+def test_a_tool_result_with_text_keeps_its_references_for_the_template():
+    """A tool turn per run of text and of references, in order, so the template
+    still lists the tool a mixed result loads, and its text still reads."""
+    import jinja2
+    import torch
 
-    req, _ = serving_messages.to_chat_request(_body(messages=[
-        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
-            {"type": "text", "text": "Found one."}, {"type": "tool_reference", "tool_name": "WebFetch"}]}]}]))
-    assert req.messages[-1].content == "Found one.\nTool loaded: WebFetch"
+    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.model.multimodal import render_chat_template
+
+    class _Tokenizer:
+        chat_template = _REFERENCE_TEMPLATE + "{% for m in messages %}{% if m.content is string %}" \
+            "[{{ m.content }}]{% endif %}{% endfor %}"
+
+        def apply_chat_template(self, messages, tools=None, **kw):
+            text = jinja2.Environment().from_string(self.chat_template).render(messages=messages, tools=tools)
+            return torch.tensor([list(text.encode())])
+
+    adapter = adapters.get_adapter("glm5_next")
+    result = [{"type": "text", "text": "Found one."}, {"type": "tool_reference", "tool_name": "WebFetch"},
+              {"type": "text", "text": "Use it."}]
+    req, _ = serving_messages.to_chat_request(_body(messages=[*_LOADED[:2], {"role": "user", "content": [
+        {"type": "tool_result", "tool_use_id": "call_6a3f", "content": result}]}], tools=[_SEARCH, _FETCH]),
+        efforts=adapter.reasoning_efforts)
+    assert [(m.role, m.content) for m in req.messages[2:]] == [
+        ("tool", "Found one."), ("tool", [{"type": "tool_reference", "name": "WebFetch"}]), ("tool", "Use it.")]
+    assert {m.model_extra["tool_call_id"] for m in req.messages[2:]} == {"call_6a3f"}
+    mk = adapter.chat_to_request(req, "/nonexistent").model_kwargs
+    text = bytes(render_chat_template(_Tokenizer(), "", None, mk).tolist()).decode()
+    assert "<tools>WebFetch:" in text and "[Found one.]" in text and "[Use it.]" in text
 
 
 def test_a_request_can_turn_its_prefix_cache_off():
