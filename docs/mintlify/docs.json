@@ -61,6 +61,7 @@
               "models/muse-glimmer",
               "models/ripple",
               "models/phi4mm",
+              "models/deepseek-ocr",
               "models/qwen3-omni",
               "models/minicpm-o",
               "models/bagel"
