@@ -2235,6 +2235,14 @@ methods are:
    if the node's largest eager step does not fit in it beside what the worker
    already holds.
 
+``after_forward(outputs, request_infos, inputs, piecewise_runners=None)`` (optional)
+   Once per step, after the forward and before the step's state is checked and
+   committed, for work that batches across the step's requests: Qwen3-TTS's codec
+   watermarks every row's audio here. ``outputs`` is the forward's own output, to
+   change in place, and ``request_infos`` and ``inputs`` hold the real rows, in step
+   order. The step's state handles are open, and a ``Value`` written here is declared
+   ``ArrayStep(eager_add=True)``. A raise fails the step.
+
 ``postprocess(...)`` (optional)
    Metadata-only fixups that run on the GPU thread. This method must not read tensor
    values. Do not call ``.item()``, ``.cpu()`` or ``.tolist()`` here. This is a
