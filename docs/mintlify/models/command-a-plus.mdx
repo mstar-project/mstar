@@ -6,6 +6,7 @@ description: "Prepare local BF16 weights and send an image question to a four- o
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
 import { modelCards } from "/snippets/model-cards-data.jsx";
 import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+import { InstallCommand } from "/snippets/install-command.jsx";
 
 <RecipeSummary models={modelCards} page="/models/command-a-plus" />
 
@@ -28,8 +29,9 @@ Point `CUDA_HOME` at a toolkit matching PyTorch. Download the checkpoint before 
 
 The default `command_a_plus_tp4.yaml` splits the model over four GPUs. Support is experimental: greedy decoding has been run on four GB200s at TP4 ([#379](https://github.com/mstar-project/mstar/pull/379)).
 
+<InstallCommand extras="command_a_plus" />
+
 ```bash
-uv pip install --torch-backend=auto -e '.[command_a_plus]'
 hf download CohereLabs/command-a-plus-05-2026-bf16 \
   --revision 5fb6fde5fd12ff89356aae552e11883bc49f069b --local-dir ./command-a-plus-bf16
 ```

@@ -13,9 +13,12 @@
 // because test/ci/test_model_recipes.py reads it to check the keys, configs and GPU
 // counts.
 // A page lists an <a id> for each anchor so links to a checkpoint resolve, and this
-// component selects the checkpoint the URL names. Styles are in style.css.
+// component selects the checkpoint the URL names. release is null on main, where the
+// commands install the source checkout. scripts/freeze_docs.py sets it in a frozen copy, which
+// then installs that release's wheel. Styles are in style.css.
 
 export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
+  const release = null;
   const [key, setKey] = useState(checkpoints[0] ? checkpoints[0].key : null);
   const [file, setFile] = useState(null);
   const [copied, setCopied] = useState(false);
@@ -41,8 +44,11 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
   const hf = "https://huggingface.co/";
   const gpus = (n) => (n === 1 ? "1 GPU" : n + " GPUs");
   const counts = [...new Set(checkpoint.configs.map((c) => c.gpus))].sort((a, b) => a - b);
+  const extras = (checkpoint.extras || [extra]).join(",");
   const lines = [
-    `uv pip install --torch-backend=auto -e '.[${(checkpoint.extras || [extra]).join(",")}]'`,
+    release
+      ? `uv pip install --torch-backend=auto 'mstar-ai[${extras}]==${release}'`
+      : `uv pip install --torch-backend=auto -e '.[${extras}]'`,
     ...(checkpoint.setup || []),
     isDefault ? `mstar serve ${checkpoint.key}` : `mstar serve ${checkpoint.key} \\\n  --config configs/${config.file}`,
   ];
@@ -125,11 +131,18 @@ export const DeployCommand = ({ extra, request, checkpoints = [] }) => {
         {config.tested && <span>Ran on {config.tested}</span>}
         <a href={"#" + (checkpoint.request || request)}>Send a request</a>
       </p>
-      <p className="mstar-deploy-own">
-        Run these in your M* checkout, set up as in <a href="/installation#install-from-source">Build from
-        source</a>. The configs are in its configs folder, and <a href="/serving#custom-configs">Use your own
-        config</a> shows how to write one.
-      </p>
+      {release ? (
+        <p className="mstar-deploy-own">
+          The configs ship in the wheel. To copy one out or write your own, see{" "}
+          <a href="/serving#custom-configs">Use your own config</a>.
+        </p>
+      ) : (
+        <p className="mstar-deploy-own">
+          Run these in your M* checkout, set up as in <a href="/installation#install-from-source">Build from
+          source</a>. The configs are in its configs folder, and <a href="/serving#custom-configs">Use your own
+          config</a> shows how to write one.
+        </p>
+      )}
     </div>
   );
 };

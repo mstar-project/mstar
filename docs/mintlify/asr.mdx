@@ -4,6 +4,8 @@ description: "Transcribe a recording, request word times or display live caption
 sidebarTitle: "Transcribe speech"
 ---
 
+import { InstallCommand } from "/snippets/install-command.jsx";
+
 Use the file upload endpoint for a complete recording. Use Qwen3-ASR over a WebSocket when an application needs partial transcripts while someone is speaking.
 
 <a id="whisper"></a>
@@ -26,10 +28,7 @@ The [Whisper recipe](/models/whisper-qwen-asr#options) lists the settings for fi
 
 ## Transcribe a file with word times {#transcribe-a-file}
 
-```bash
-uv pip install --torch-backend=auto -e '.[asr]'
-mstar serve whisper_large_v3_turbo
-```
+<InstallCommand extras="asr" then={["mstar serve whisper_large_v3_turbo"]} />
 
 Once `/health` returns 200, upload a local recording from a second terminal:
 

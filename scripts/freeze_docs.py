@@ -4,10 +4,11 @@ Run from the repo root on the release commit, before tagging:
 
     python scripts/freeze_docs.py <version>
 
-Copies every page and snippet under docs/mintlify/v/<version>/, points the copies' snippet
-imports and links to each other, points their clone commands and GitHub links at the tag
-v<version>, and adds the version to the version menu in docs.json. The pages at the top level
-keep describing main and stay the default, as vLLM's docs do.
+Copies every page and snippet under docs/mintlify/v/<version>/ and points the copies' snippet
+imports and links to each other. It sets `release` in the install snippets, so the copies install
+that release's wheel, and points clone commands and GitHub links at the tag v<version>. Then it
+adds the version to the version menu in docs.json. The pages at the top level keep describing
+main and stay the default, as vLLM's docs do.
 """
 
 import argparse
@@ -20,6 +21,8 @@ NAV_KEYS = ("pages", "groups", "tabs", "anchors", "root")
 # A link to a page, in Markdown, an href or a string in a snippet.
 LINK = re.compile(r'(\]\(|")/([^)"\s#]*)')
 REPO_URL = "https://github.com/mstar-project/mstar.git"
+# On main, each install snippet has this line and installs the source checkout.
+RELEASE = "const release = null;"
 # A link to a file on main, which a frozen copy points at the release's tag instead.
 MAIN_REF = re.compile(
     r"(github\.com/mstar-project/mstar/(?:blob|tree)/|raw\.githubusercontent\.com/mstar-project/mstar/)main/"
@@ -58,6 +61,7 @@ def freeze(docs, version):
     sources = [docs / f"{page}.mdx" for page in pages] + sorted((docs / "snippets").iterdir())
     for src in sources:
         text = src.read_text().replace('from "/snippets/', f'from "{base}snippets/')
+        text = text.replace(RELEASE, f'const release = "{version}";')
         text = text.replace(f"git clone {REPO_URL}", f"git clone --branch {tag} {REPO_URL}")
         text = MAIN_REF.sub(rf"\g<1>{tag}/", text)
         dst = frozen / src.relative_to(docs)

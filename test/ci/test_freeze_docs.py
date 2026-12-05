@@ -71,7 +71,14 @@ class FreezeDocsTests(unittest.TestCase):
                 if f"git clone {freeze_docs.REPO_URL}" in text:
                     main_refs.append(path.name)
         self.assertEqual(main_refs, [], "a frozen page would install or link main instead of its release")
-        self.assertIn("git clone --branch v9.9.9 ", (self.frozen / "quickstart.mdx").read_text())
+        self.assertIn("git clone --branch v9.9.9 ", (self.frozen / "installation.mdx").read_text())
+
+    def test_frozen_install_commands_name_the_release(self):
+        for name in ("install-command.jsx", "deploy-command.jsx"):
+            main = (self.docs / "snippets" / name).read_text()
+            self.assertIn(freeze_docs.RELEASE, main, "main must install the checkout")
+            self.assertIn('const release = "9.9.9";', (self.frozen / "snippets" / name).read_text(),
+                          "a frozen copy would install main instead of its release's wheel")
 
     def test_a_frozen_version_is_never_rewritten(self):
         with self.assertRaises(AssertionError):

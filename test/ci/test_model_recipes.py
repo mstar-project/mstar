@@ -11,7 +11,6 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 import yaml
-from packaging.requirements import Requirement
 
 from mstar.cli.main import DEFAULT_CONFIGS, build_parser
 from mstar.model.command_a_plus.assets import CHECKPOINT_REVISION, MODEL_ID
@@ -22,6 +21,7 @@ LOCAL_LINK = re.compile(r'(?:\]\(|href=")/([^)"\s]+)')
 SECTION = re.compile(r"^### ([^\n]+) \{#([\w-]+)\}\n(.*?)(?=^#{1,3} |\Z)", re.M | re.S)
 # The checkpoint picker on a recipe page. Its list is JSON, so it reads as a JSX literal too.
 DEPLOY = re.compile(r'<DeployCommand extra="([\w-]+)" request="([\w-]+)" checkpoints=\{(\[.*?\])\} />', re.S)
+INSTALL = re.compile(r'<InstallCommand extras="([\w,-]+)"')
 
 # Families without a dedicated extra use one of the shared dependency sets.
 SHARED_EXTRAS = {
@@ -355,15 +355,11 @@ class ModelRecipeTests(unittest.TestCase):
                              if n.isdecimal() or n.lower() in GPU_NUMBERS], f"{name}: recipe GPU count")
 
         args = list(commands(section))
-        installs = []
         for cmd in args:
             if cmd[:2] == ["pip", "install"] or cmd[:3] == ["uv", "pip", "install"]:
-                for arg in cmd:
-                    if arg.startswith(".["):
-                        self.assertEqual(cmd[:3], ["uv", "pip", "install"], f"{name}: CUDA-aware install")
-                        self.assertIn("--torch-backend=auto", cmd, f"{name}: CUDA-aware install")
-                        self.assertIn("-e", cmd, f"{name}: the docs describe main, so recipes install the checkout")
-                        installs.append(Requirement("mstar-ai" + arg[1:]).extras)
+                self.assertFalse([arg for arg in cmd if arg.startswith(("mstar-ai[", ".["))],
+                                 f"{name}: install M* with <InstallCommand>, which follows the docs version")
+        installs = [set(extras.split(",")) for extras in INSTALL.findall(section)]
         self.assertEqual(installs, [expected], f"{name}: install extras")
         launches = [self.cli.parse_args(cmd[1:]) for cmd in args if cmd[:2] == ["mstar", "serve"]]
         self.assertEqual([launch.model for launch in launches], [name], f"{name}: launch command")
