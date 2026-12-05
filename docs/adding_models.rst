@@ -1210,7 +1210,10 @@ The spec types are:
        size that is not a power-of-two multiple of ``kpool``, and on CUDA a cache that is not
        bf16, an ``index_head_dim`` that is not a power of two or a FlashInfer before 0.6.18.
        On the state contract the engine builds it for a key ``Array`` with a ``TopK`` or
-       ``KPoolTopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names.
+       ``KPoolTopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names. Under MTP
+       the key array declares its latent's ``verify_span``: the latent is rewound (never held
+       with holes, which would pool as tokens), and its settle takes the rejected rows'
+       keys back with their latents, at one host wait per verify step for the count.
    * - ``CrossAttentionSpec(config=CrossAttentionConfig(...))``
      - Attention over a paged context that is written once and never extended.
        ``backend`` defaults to ``AttnBackend.AUTO``, resolved as for

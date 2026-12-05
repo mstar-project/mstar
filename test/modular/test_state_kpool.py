@@ -227,9 +227,9 @@ def test_a_latent_array_without_paged_keys_keeps_no_aux_planes():
                        entry=LatentEntry(rank=RANK, rope_dim=0, dtype=torch.float32), max_len=SLOTS,
                        reads={"attn2": Read(mask=Selected("keys"), op=LatentAttend(HEADS, scale=SCALE))}), _keys()],
      r"latent arrays \['kv', 'kv2'\] pick through it"),
-    # a holed latent's rejected entries sit among its kept ones, which the pools would take as tokens
-    ([_keys(verify_span=2), _latent(verify_span=2)], "verify_span 2, which today's resources settle on no "
-                                                     "PagedKeyStorage"),
+    # the latent's settle takes back the rows the keys sit on, a block of its own verify span
+    ([_keys(verify_span=2), _latent()], "verify_span 2, and its entries sit on 'kv''s rows, whose settle takes a "
+                                        "block of 1 back"),
     ([_latent(layers=frozenset({0})), _keys()], r"layers \[1\], which 'kv' doesn't hold"),
     ([_latent(entry=LatentEntry(rank=RANK, rope_dim=0, dtype=torch.bfloat16)), _keys()],
      "whose dtype is torch.bfloat16"),
@@ -239,6 +239,91 @@ def test_a_latent_array_without_paged_keys_keeps_no_aux_planes():
 ])
 def test_a_key_array_sits_on_one_latent_array_s_pages(arrays, cause):
     _no_layout(cause, arrays)
+
+
+def test_a_verifying_latent_is_holed_unless_a_read_picks_through_it():
+    """GLM-5.3's MTP keeps each verify block whole, its rejected entries holes, so no verify step waits on the host for
+    its count. A latent a read picks through is rewound instead: DSA plans each row by its position on the host, and its
+    keys pool and pick positions. Its keys ride that rewind and settle nothing of their own."""
+    from mstar.engine.state.adapters import HOLED, Holes, Rewind, RideRewind, Verify
+
+    causal = {"attn": Read(mask=Causal(), op=LatentAttend(HEADS, scale=SCALE))}
+    assert storage_of(_latent(verify_span=3, reads=causal)) is HOLED
+    assert storage_of(_latent(verify_span=3)) is LATENT
+    holed = _resolve([_latent(verify_span=3, reads=causal)], StateSetup())
+    rewound = _resolve([_latent(verify_span=3), _keys(verify_span=3)], StateSetup())
+
+    def verify_binding(resolved, name):
+        (bound,) = [each.binding for each in resolved.bound[name] if isinstance(each.declared, Verify)]
+        return type(bound)
+
+    assert verify_binding(holed, "kv") is Holes
+    assert (verify_binding(rewound, "kv"), verify_binding(rewound, "keys")) == (Rewind, RideRewind)
+
+
+def test_a_key_array_takes_its_latent_s_verify_blocks_and_no_settle():
+    from mstar.engine.state import settle
+
+    pages = _Pages(3 * DIM)
+    dsa = _dsa(pages)
+    arrays = [_latent(verify_span=3), _keys(verify_span=3)]
+    _plan(dsa, pages, [0], 0, 3)
+    resources = {"kv": pages, "attn": _StubMLA(), "keys": dsa}
+    resolved = _resolve(arrays, StateSetup())
+
+    def begin(span):
+        """A fresh key handle, which begins a verify step of ``span`` entries a row."""
+        keys = build_handle(arrays[1], resources, resolved)
+        step = SubmoduleStep(segments=[Segment(1, "main", span)],
+                             state={"kv": ArrayStep(verify=True), "keys": ArrayStep(verify=True)})
+        step.set_ctx(StepContext(request_ids=(1,), graph_walk="decode", slot=0, capture=False))
+        keys.begin_step(step)
+        return keys
+
+    keys = begin(3)
+    with pytest.raises(ValueError, match="which that array's settle takes back"):
+        settle(keys, torch.tensor([1]))
+    with pytest.raises(ValueError, match="a verify block holds 1 to verify_span 3"):
+        begin(4)
+
+
+def test_a_rejected_block_s_keys_never_reach_the_next_step_s_picks():
+    """A verify step writes a block's keys, then keeps the first: the rewind plans the next step at the first rejected
+    position, whose key it writes over, and the rest sit past every row's reach. A rejected key that scores highest,
+    and completes a pool, so moves no pick: the next step picks as the reference indexer over the kept keys and its
+    own."""
+    torch.manual_seed(7)
+    layer, prompt = 1, 70  # 17 pools and a 2-token tail; the block's second row completes pool 17
+    seq = prompt + 3
+    k, gate, prior = torch.randn(seq, DIM), torch.randn(seq, DIM), torch.randn(KPOOL, DIM)
+    q, w = torch.randn(seq, HEADS, DIM), torch.randn(seq, HEADS).abs()
+    # the rejected rows: along the next row's query, the best keys by far if a read reached them; its own key against
+    aligned = q[prompt + 1].mean(0)
+    k[prompt + 1:] = 50 * aligned
+    table = torch.randperm(PAGES)[: -(-seq // PAGE)].tolist()
+    pages = _Pages(3 * DIM)
+    dsa = _dsa(pages)
+    _plan(dsa, pages, table, 0, prompt)
+    _, keys = _handles(dsa, pages, prompt)
+    pool_prior(keys, layer, prior)
+    keys.add(layer, k=k[:prompt], gate=gate[:prompt])
+    _plan(dsa, pages, table, prompt, seq)  # the verify block, rows prompt .. prompt + 2
+    _, keys = _handles(dsa, pages, 3)
+    pool_prior(keys, layer, prior)
+    keys.add(layer, k=k[prompt:], gate=gate[prompt:])
+    # the latent's settle keeps 1 of 3, so the next step starts at prompt + 1 with its own key there
+    fresh = -50 * aligned[None]
+    _plan(dsa, pages, table, prompt + 1, prompt + 2)
+    _, keys = _handles(dsa, pages, 1)
+    pool_prior(keys, layer, prior)
+    keys.add(layer, k=fresh, gate=gate[prompt + 1:prompt + 2])
+    picks = keys.read(layer, q[prompt + 1:prompt + 2], weights=w[prompt + 1:prompt + 2])
+    kept = torch.cat([k[:prompt + 1], fresh])
+    want = _ref_picks(q[prompt + 1:prompt + 2], w[prompt + 1:prompt + 2], kept, gate[:prompt + 2], prior, [prompt + 1])
+    assert [_positions(picks[0], table)] == want
+    stale = _ref_picks(q[prompt + 1:prompt + 2], w[prompt + 1:prompt + 2], k[:prompt + 2], gate[:prompt + 2], prior,
+                       [prompt + 1])
+    assert stale != want, "the rejected key would have moved the picks, so the test would show nothing"
 
 
 def test_a_latent_array_s_pages_hold_one_key_array():

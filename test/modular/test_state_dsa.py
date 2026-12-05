@@ -198,7 +198,8 @@ def test_a_key_array_sits_on_its_latent_pool_s_pages_and_builds_the_dsa_resource
                                             "x": TensorType((DIM,), dtype=torch.float32)}))],
      r"an entry other than \['k'\]"),
     ([_latent(), _keys(positions=Positions())], "positions, which today's resources don't keep on PagedKeyStorage"),
-    ([_latent(), _keys(verify_span=2)], "verify_span 2, which today's resources settle on no PagedKeyStorage"),
+    ([_latent(), _keys(verify_span=2)], "verify_span 2, and its entries sit on 'kv''s rows, whose settle takes a "
+                                        "block of 1 back"),
     ([_latent(), _keys(reads={"index": Read(mask=Window(8), op=TopK(COUNT, heads=HEADS))})],
      r"reads\['index'\].mask must be Causal"),
     ([Array("q", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=HEADS, head_dim=DIM), max_len=SLOTS,
