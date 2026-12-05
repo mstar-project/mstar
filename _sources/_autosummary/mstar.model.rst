@@ -59,6 +59,7 @@
    parakeet
    phi4mm
    pi05
+   qwen3
    qwen3_5
    qwen3_asr
    qwen3_omni
