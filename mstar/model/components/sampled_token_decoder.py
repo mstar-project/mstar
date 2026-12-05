@@ -198,8 +198,8 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
 
     @property
     def cuts_tensor_inputs(self) -> bool:
-        # a text prompt's tensor inputs, its drafter's prompt inputs, are cut with its ids (`split_inputs`), so
-        # the engine still probes the prefix cache for it
+        # a text prompt's only tensor inputs are its drafter's prompt inputs, which are cut with its ids
+        # (`split_inputs`), so the engine still probes the prefix cache for the prompt
         return bool(self._prompt_inputs)
 
     @property
@@ -633,6 +633,7 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         for name in self._prompt_inputs:
             rows = [inp.tensor_inputs[name] for inp in inputs]
             out[name] = to_device_nonblocking(rows[0] if len(rows) == 1 else torch.cat(rows), out["input_ids"].device)
+
     def _pack_media(self, out: dict, graph_walk: str, inputs: list[ARNodeInputs]) -> None:
         """A media step's ``MEDIA_EMBEDS``, its rows' in row order as the
         forward's cumulative mask count reads them, and its ``MEDIA_MASK``: one
