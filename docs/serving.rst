@@ -1038,7 +1038,8 @@ checkpoint names (its ``speculators_config``), where acceptance falls. Variants 
 checkpoint uses are refused at startup: more than one decoder layer, ``norm_before_fc``,
 ``fc_norm``, ``norm_output``, parallel drafting, biases. ``method: draft_model`` (Qwen3; e.g.
 ``Qwen/Qwen3-0.6B`` for Qwen3-8B) drafts with a smaller model of the target's family; startup warns
-past ``k = 4``, the largest value measured to pay (see :doc:`models`). Startup refuses a draft
+past ``k = 4``, the largest ``k`` whose passes were measured to cost less than the target's verify
+step (``k = 3`` ran fastest; see :doc:`models`). Startup refuses a draft
 model outside the Qwen3 dense family, a mixture-of-experts or sliding-window one, and one with
 another vocabulary or tokenizer. Its
 attention's ``verify_backend`` defaults to ``auto``, which takes FA3 where it runs (Hopper), so

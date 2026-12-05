@@ -705,14 +705,17 @@ warns: its passes cost 0.60-0.85x of the target's verify step at ``k = 4`` and 1
 ``k = 7`` (one H100, ``benchmark/draft_model_cost/step_cost.py``), and on one H100 ``k = 4``, 5
 and 6 ran 4-17% below ``k = 3`` at concurrency 16 and 8-23% below at 32.
 
-The draft model pays off at low concurrency, in asynchronous mode. On one H200 (256 output tokens,
-asynchronous), it ran 1.24x plain decoding's throughput at concurrency 1 and 1.17x at 8, and
-0.97x at 32 (4,131 against 4,275 tok/s); synchronous, it ran 0.83x at 32 (3,540 tok/s). Where
-the target has an EAGLE-3 head, EAGLE-3 was the faster drafter at every concurrency in that run.
+The draft model pays off at low concurrency, in asynchronous mode. In a review's run on one H200
+at an earlier revision (256 output tokens), it ran 1.24x plain decoding's throughput at
+concurrency 1 and 1.17x at 8, and 0.97x at 32 (4,131 against 4,275 tok/s), asynchronous;
+synchronous, it ran 0.83x at 32 (3,540 tok/s). Where the target has an EAGLE-3 head, EAGLE-3 was
+the faster drafter at every concurrency in that run, which still put its prompts in mixed
+prompt-and-verify steps (since removed).
 A draft model needs only a smaller checkpoint of the target's family and tokenizer.
 
-EAGLE-3 and the draft model, like DSpark, also draft on a tensor-parallel node: both verified at
-TP2 on 2xH100 in synchronous and asynchronous mode. No TP config ships for them; set
+EAGLE-3 and the draft model, like DSpark, also draft on a tensor-parallel node: both ran at TP2
+on 2xH100 in synchronous and asynchronous mode at an earlier revision, with EAGLE-3's prompts in
+mixed steps (since removed), and have not been rerun at TP2 since. No TP config ships for them; set
 ``node_groups`` as ``configs/qwen3_8b_dspark_tp2.yaml`` does.
 
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)

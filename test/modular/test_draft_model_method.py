@@ -43,7 +43,7 @@ def test_a_draft_model_past_the_measured_k_warns_and_drafts(caplog):
     assert not caplog.records
     with caplog.at_level(logging.WARNING):
         decl = DraftModel(DRAFT, 7, kv_key="kv_cache", pos_key="rope")
-    assert "past the 4 measured to pay" in caplog.text and decl.needs.lag == Lag(1, (2,) + (1,) * 6)
+    assert "past 4, the largest k measured" in caplog.text and decl.needs.lag == Lag(1, (2,) + (1,) * 6)
 
 
 def test_a_binding_names_its_set_and_an_unknown_set_is_refused():
