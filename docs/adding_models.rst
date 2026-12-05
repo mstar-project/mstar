@@ -306,7 +306,8 @@ change to the API server.
    Declare how text output (token ids) becomes bytes: a detokenizer, and the ids that
    end a reply, which are dropped unless the request sets ``ignore_eos``. The chat APIs
    report a reply that used its whole token budget without sampling one of them as cut
-   (``finish_reason: "length"``), so a model that names none is ``length`` whenever it
+   (``finish_reason: "length"``; one whose tool calls all closed is still
+   ``tool_calls``), so a model that names none is ``length`` whenever it
    fills its budget. ``postprocess`` and ``postprocess_inline`` derive their text paths from
    it. A text chunk may end inside a character, since the API server joins a
    request's text chunks before decoding them, so declare a detokenizer from
