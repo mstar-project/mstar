@@ -23,7 +23,6 @@ _NO_INDICES = torch.empty(0, dtype=torch.int32)
 def _gather_write_slots_kernel(
     slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr,
     STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, SPAN: tl.constexpr, OFFSET: tl.constexpr = 0,
-    SKIP_TRASH: tl.constexpr = 0,
 ):
     t = tl.program_id(0)
     i = t // SPAN
