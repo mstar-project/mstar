@@ -296,10 +296,12 @@ impl ResponseReply {
                 .cloned()
                 .unwrap_or(default)
         };
+        // no prefix-cache hit count reaches the reply, so none is claimed
         let usage = self.finish.as_ref().map(|f| {
             let u = &f.usage;
-            json!({"input_tokens": u.prompt, "output_tokens": u.completion,
-                   "output_tokens_details": {"reasoning_tokens": u.reasoning}, "total_tokens": u.prompt + u.completion})
+            json!({"input_tokens": u.prompt, "input_tokens_details": {"cached_tokens": 0},
+                   "output_tokens": u.completion, "output_tokens_details": {"reasoning_tokens": u.reasoning},
+                   "total_tokens": u.prompt + u.completion})
         });
         json!({
             "id": self.id, "object": "response", "created_at": self.created, "status": status,
@@ -491,5 +493,9 @@ mod tests {
             (json!("completed"), json!([]))
         );
         assert_eq!(body["usage"]["total_tokens"], 14);
+        assert_eq!(
+            body["usage"]["input_tokens_details"],
+            json!({"cached_tokens": 0})
+        );
     }
 }

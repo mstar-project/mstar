@@ -19,6 +19,8 @@ Where the APIs differ:
   it cut, its ``arguments`` as far as they got. A reply the model ended inside
   a call's arguments is ``incomplete`` too, call and response, with no
   ``incomplete_details``: OpenAI names no reason for it.
+* ``usage.input_tokens_details.cached_tokens`` is 0: no prefix-cache hit count
+  reaches the reply.
 """
 
 from __future__ import annotations
@@ -365,8 +367,9 @@ class _Response:
         }
         if finish is not None:
             u = finish.usage
-            body["usage"] = {"input_tokens": u.prompt, "output_tokens": u.completion,
-                             "output_tokens_details": {"reasoning_tokens": u.reasoning},
+            # no prefix-cache hit count reaches the reply, so none is claimed
+            body["usage"] = {"input_tokens": u.prompt, "input_tokens_details": {"cached_tokens": 0},
+                             "output_tokens": u.completion, "output_tokens_details": {"reasoning_tokens": u.reasoning},
                              "total_tokens": u.prompt + u.completion}
         return body
 

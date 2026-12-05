@@ -159,8 +159,8 @@ def test_a_reply_is_a_response_with_reasoning_message_and_call(client_and_stub):
     assert call["type"] == "function_call" and call["name"] == "shell" and call["status"] == "completed"
     assert call["call_id"].startswith("call_") and call["id"].startswith("fc")
     assert json.loads(call["arguments"]) == {"command": ["ls", "-a"], "workdir": "/repo"}
-    assert resp["usage"] == {"input_tokens": 11, "output_tokens": 26, "output_tokens_details": {"reasoning_tokens": 4},
-                             "total_tokens": 37}
+    assert resp["usage"] == {"input_tokens": 11, "input_tokens_details": {"cached_tokens": 0}, "output_tokens": 26,
+                             "output_tokens_details": {"reasoning_tokens": 4}, "total_tokens": 37}
     # one call (parallel_tool_calls false) and the effort reach the request
     mk = stub.last_submit["model_kwargs"]
     assert mk["chat_template_kwargs"] == {"reasoning_effort": "high"} and "parallel_tool_calls" not in mk
@@ -226,6 +226,8 @@ def test_the_stream_is_the_responses_event_sequence(client_and_stub):
     final = events[-1]["response"]
     assert final["status"] == "completed" and [i["status"] for i in final["output"]] == ["completed"] * 3
     assert final["output"] == [e["item"] for e in done] and final["usage"]["output_tokens"] == 26
+    # the terminal event's usage is whole, as a strict Responses schema reads it
+    assert final["usage"]["input_tokens_details"] == {"cached_tokens": 0}
 
 
 def test_a_stream_reports_a_failure_as_response_failed(client_and_stub):
