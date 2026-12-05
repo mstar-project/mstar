@@ -240,6 +240,22 @@ class PagedKVConfig(KVConfig):
         self.keep_window(None, ())
         return slot
 
+    def geometry_of(self, name: str, num_qo_heads: int | None = None) -> "PagedKVConfig":
+        """A config of layer set ``name`` over this pool's pages, for an attention binding that plans with it:
+        the set's layers, the pool's KV heads and head size (the checkpoint's, which every set shares, `join`),
+        ``num_qo_heads`` query heads (the pool's when None), and the pool's pages and page size. A view for
+        planning, not a pool: it has no layer sets of its own and keeps no prefix cache."""
+        if name not in self.layer_sets:
+            raise ValueError(f"no layer set {name!r} in this pool; it has {sorted(self.layer_sets)}")
+        if len(self.groups) > 1:
+            raise ValueError(f"layer set {name!r}: a pool that keeps a sliding window has no view of one layer set")
+        return PagedKVConfig(
+            num_layers=self.layer_sets[name].num_layers, num_kv_heads=self.total_kv_heads, head_dim=self.head_dim,
+            num_qo_heads=self.total_qo_heads if num_qo_heads is None else num_qo_heads,
+            max_seq_len=self.max_seq_len, max_num_pages=self.max_num_pages, page_size=self.tokens_per_page,
+            layout=self.layout, prefix_cache=False,
+        )
+
     def keep_window(self, window: int | None, layers: tuple[int, ...]) -> None:
         """Keep about ``window`` tokens per request of ``layers``, some of the pool's, and every
         token of the rest; ``layers`` empty keeps every token of every layer.

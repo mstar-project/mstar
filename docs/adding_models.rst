@@ -2191,7 +2191,8 @@ What the model writes, and nothing more:
 - A drafter that reads the target declares its shapes in ``DrafterNeeds.geometry`` and the
   model the target's in ``VerifyNode.target`` (both ``ModelGeometry``); startup refuses a
   drafter whose taps, layer set, residual width or vocabulary don't fit, whose attention has
-  other query heads than the pool's attention plans (``num_qo_heads``), or whose
+  other query heads than its attention plans (its binding's ``num_qo_heads``, else the
+  pool's), or whose
   RoPE base isn't the node's positions' (``rope_theta``).
 
 - A drafter whose state crosses steps declares ``DrafterNeeds.carry`` (``CarrySpec(width,
@@ -2260,7 +2261,11 @@ after the pool's, so they share its pages, lengths, reservations, verify take-ba
 and prefix pages, and the pool records each set's slot (``layer_sets``; the declaring stack's
 is ``"target"``). Only a set of the pool's storage geometry (KV heads and head size) joins; a
 set with its own storage geometry is not supported yet and is refused, as is a name joined twice. Query heads are
-not storage: they belong to the attention over the pool, and startup compares them. Layer
+not storage: they belong to the attention over the pool, and startup compares them. A drafter
+with query heads of its own (a draft model) attends through a binding over its set,
+``AttentionConfig(kv_cache=..., layer_set=name, num_qo_heads=...)`` (FlashInfer only), which
+plans with a view of the set (``PagedKVConfig.geometry_of``): its layers, the pool's KV heads and
+head size, and its own query heads. Layer
 indices are global across a pool's sets, but a stack never sees that: each of its attention
 layers names the set (``Attention(kv_layer_set=name)``, likewise ``ParallelAttention``), and
 addresses its own layers ``0..n-1``. ``bind_resources`` resolves where the set sits

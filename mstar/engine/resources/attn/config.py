@@ -102,11 +102,15 @@ class AttentionConfig:
     verify_backend: VerifyBackend = VerifyBackend.AUTO
     # An attention over layer set ``layer_set`` of the pool alone: a lagged drafter's (a draft model's
     # over its own layers of the target's pool), whose verify steps plan each pass's extent
-    # (`AttentionStep.lag`). None attends over the pool as its layers write it.
+    # (`AttentionStep.lag`). None attends over the pool as its layers write it. ``num_qo_heads``: the
+    # set's query heads, when they aren't the pool's (`PagedKVConfig.geometry_of`)
     layer_set: str | None = None
+    num_qo_heads: int | None = None
 
     def __post_init__(self) -> None:
         self.verify_backend = VerifyBackend.parse(self.verify_backend)
+        if self.num_qo_heads is not None and self.layer_set is None:
+            raise ValueError("num_qo_heads names a layer set's query heads, and needs layer_set")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
