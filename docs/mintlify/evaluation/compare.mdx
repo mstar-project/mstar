@@ -116,4 +116,9 @@ Each run has `--stress-clients` clients (32), each holding one pinned `request_i
 
 Every 5 runs get a fresh server, arms alternated. Head is flagged when it crashes or shows cross-talk and base never does, or when its failed-run count beats base's at one-sided Fisher exact p \< 0.05. The report states N and the smallest gap N can detect. When base fails every run, no head count can beat it, so read the per-pattern request outcomes in the report's toggle instead. `--stress-patterns` picks a subset (`barge_in,drop,retry,reuse,overlap`). The code is `benchmark/eval/e2e/stress.py`.
 </Accordion>
+
+<a id="e2e-matrix"></a>
+<Accordion title="Run the e2e matrix workflow on a pull request">
+The optional `e2e matrix` workflow starts only when a maintainer adds `e2e-matrix` or `e2e-matrix-full` to a PR and `E2E_MATRIX_ENABLED=true` is set as a repository variable. It stays disabled until maintainers provide a fresh, disposable GPU runner with the `e2e-ephemeral` and `gpu` labels, an installed M\* evaluation environment and approved spending limits. The small label selects `tag:small`, and the full label selects `all` (the manifest's non-optional models). The GPU job gets a read-only token and no secrets, checks the pinned PR head, and uploads the report and chart. A separate trusted job posts a bounded table and an `e2e-matrix` check, and a missing report is neutral rather than a pass. Re-adding the label runs it again and updates the same comment. This is an advisory check because PR code runs on the GPU host and can change files that become the report artifact. The trusted reporter checks the artifact's shape and internal verdict consistency, but cannot prove that a malicious PR did not alter its measurements. Do not make this check a required security gate for untrusted PRs.
+</Accordion>
 </AccordionGroup>
