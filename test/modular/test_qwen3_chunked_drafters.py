@@ -240,6 +240,9 @@ def test_a_page_is_filed_and_offloaded_under_the_next_pages_key(tmp_path):
     stream = kv._streams[1]["main"]
     # three whole pages keyed, the third page's successor not yet: two filed
     assert stream.chain.keyed_pages == 3 and stream.chain.cursor == 2
-    names = [fingerprint(kv._prefix_root, key) for key in kv._offload_keys(stream)]
+    pages = list(stream.page_indices)
+    # what an offload claims to file to the host with the stream: its filed pages' names
+    (claimed,), _ = kv._claim_for_offload(1)
+    names = [fingerprint(kv._prefix_root, key) for key in claimed.keys]
     assert names == [fingerprint(kv._prefix_root, key) for key in stream.chain.keys[1:3]]
-    assert kv._filed(names, stream.page_indices) == 2
+    assert kv._filed(names, pages) == 2

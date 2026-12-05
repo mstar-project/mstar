@@ -3,13 +3,14 @@ that reuses its prefix from the host.
 
 An EAGLE-3 drafter's K/V at a page's last slot reads the next page's first token, so its pool names page ``i`` by
 the key of page ``i + 1`` (`PagedKVConfig.names_ahead`). An offload files the pages it carries to the host under
-those names (`KVManager._offload_keys`), and a later request's host lookup reads them under the same names
-(`KVManager._fetch_from_host`). A verifying node keys no verify walk, so a request's prefix chain goes at its first
-verify step: only an offload between its prompt step and that step files keys, and A is offloaded there. A cached
+those names (the keys `KVManager._claim_for_offload` files with a stream), and a later request's host lookup
+reads them under the same names (`KVManager._fetch_from_host`). A verifying node keys no verify walk, so a
+request's prefix chain goes at its first verify step: only an offload between its prompt step and that step
+files keys, and A is offloaded there. A cached
 page also reaches the host with no offload, through its write-back (`HostWrites`), under the device index's name.
 
-The host pool is `CPUPagePool` on unpinned memory, copying synchronously. The EAGLE-3 pool has one storage (the
-drafter's layers share the target's page geometry), so on a device its copies are main's whole-page copier, and what
+The host pool is `CPUPagePool` on unpinned memory, copying synchronously. The drafter's layers share the target's
+page geometry, so on a device its copies are main's whole-page copier, and what
 names_ahead changes is host-side.
 """
 from __future__ import annotations
