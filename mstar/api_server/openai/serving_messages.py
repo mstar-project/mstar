@@ -17,7 +17,7 @@ Where the APIs differ:
 * Deferred tools (``defer_loading``) and the ``tool_reference`` blocks a tool
   search returns go to the template, which lists a deferred tool once a result
   references it (both GLM templates do). A result that mixes references with
-  text names each referenced tool in the text.
+  text is a tool turn per run of each, so its references still expand.
 * A reply's ``thinking`` block carries an empty ``signature`` (a stream's ends
   in a ``signature_delta`` of one): the reasoning is not signed, and a past
   turn's thinking is read whatever its signature. ``thinking.display``
@@ -198,7 +198,7 @@ def _user(blocks: list) -> list[dict]:
                 texts = []
             if not isinstance(block.get("tool_use_id"), str):
                 raise ValueError("a tool_result block needs its tool_use_id")
-            out.append({"role": "tool", "tool_call_id": block["tool_use_id"], "content": _tool_result(block)})
+            out += [{"role": "tool", "tool_call_id": block["tool_use_id"], "content": c} for c in _tool_result(block)]
         else:
             raise ValueError(f"a user message takes text and tool_result blocks; got {kind!r}"
                              + (" (the model reads text)" if kind in ("image", "document") else ""))
@@ -207,20 +207,31 @@ def _user(blocks: list) -> list[dict]:
     return out
 
 
-def _tool_result(block: dict):
-    """A tool result's content for the template: its text, or, when it is only tool
-    references (a tool search's answer), the references by name, which the template
-    expands into the tools' definitions."""
+def _tool_result(block: dict) -> list:
+    """A tool result's contents for the template, a tool turn each: its text, and
+    the tool references a tool search answers with, by name, which the template
+    expands into the tools' definitions. A result that mixes the two is a turn
+    per run of each, in order, so its references still expand."""
     content = block.get("content") or ""
-    if isinstance(content, list) and content:
-        refs = [b for b in content if isinstance(b, dict) and b.get("type") == "tool_reference"]
-        for ref in refs:
-            if not isinstance(ref.get("tool_name"), str):
-                raise ValueError(f"a tool_reference block needs its tool_name; got {ref!r}")
-        if refs and len(refs) == len(content):
-            return [{"type": "tool_reference", "name": ref["tool_name"]} for ref in refs]
-        content = [{"type": "text", "text": f"Tool loaded: {b['tool_name']}"}
-                   if isinstance(b, dict) and b.get("type") == "tool_reference" else b for b in content]
+    if not isinstance(content, list) or not content:
+        return [_result_text(block, content)]
+    is_ref = [isinstance(b, dict) and b.get("type") == "tool_reference" for b in content]
+    for ref, b in zip(is_ref, content, strict=True):
+        if ref and not isinstance(b.get("tool_name"), str):
+            raise ValueError(f"a tool_reference block needs its tool_name; got {b!r}")
+    out = []
+    start = 0
+    for i in range(1, len(content) + 1):
+        if i < len(content) and is_ref[i] == is_ref[start]:
+            continue
+        run = content[start:i]
+        out.append([{"type": "tool_reference", "name": b["tool_name"]} for b in run] if is_ref[start]
+                   else _result_text(block, run))
+        start = i
+    return out
+
+
+def _result_text(block: dict, content) -> str:
     result = _text(content, "a tool_result's content")
     return "Error: " + result if block.get("is_error") else result  # the template has no flag for it
 
