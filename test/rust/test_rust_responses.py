@@ -299,6 +299,7 @@ REPLY_CASES = {
     "text-then-calls": ("glm5_next", {"tools": [TOOL]}, "Plan</think>Checking." + CALL + CALL, "stop", False),
     "incomplete-call": ("glm52", {"tools": [TOOL], "max_output_tokens": 10}, "x</think>" + CALL[:60], "length",
                         False),
+    "eos-inside-arguments": ("glm52", {"tools": [TOOL]}, "x</think>" + CALL[:60], "stop", False),
     "single-call": ("glm52", {"tools": [TOOL], "parallel_tool_calls": False}, "go</think>" + CALL + CALL, "stop",
                     True),
     "incomplete-reasoning": ("glm5_next", {"max_output_tokens": 4}, "still reasoning", "length", False),

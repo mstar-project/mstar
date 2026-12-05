@@ -429,6 +429,10 @@ impl OutputParser for ReplyParser {
     fn made_calls(&self) -> bool {
         self.calls > 0 && !self.cut
     }
+
+    fn cut_call(&self) -> bool {
+        self.cut
+    }
 }
 
 /// The earliest of `tags` in `text`, by its byte offset.
@@ -677,6 +681,7 @@ mod tests {
             reason,
             usage: Usage::default(),
             stop_string: None,
+            cut_call: p.cut_call(),
         }));
         let mut chat = ChatReply::new("chatcmpl-0".into(), "glm52".into(), false);
         chat.body(&events)["choices"][0]["message"].clone()

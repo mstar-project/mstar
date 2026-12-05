@@ -255,6 +255,11 @@ class GlmReplyParser:
     def finish_reason(self) -> str:
         return "tool_calls" if self._calls and not self._cut else "stop"
 
+    @property
+    def cut_call(self) -> bool:
+        """The reply ended inside a call, whose arguments are not whole."""
+        return self._cut
+
     def feed(self, text: str) -> list[dict]:
         if self.done:
             return []

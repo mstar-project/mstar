@@ -175,6 +175,28 @@ def test_a_reply_cut_off_by_max_output_tokens_is_incomplete(client_and_stub):
     assert call["status"] == "incomplete" and call["arguments"] == '{"command": ["ls", "-a"]'[:len(call["arguments"])]
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_reply_the_model_ended_inside_a_calls_arguments_is_incomplete(client_and_stub, stream):
+    """EOS inside the arguments: the call is not whole, so neither it nor the
+    response is completed, though the budget did not cut it."""
+    client, stub = client_and_stub
+    stub.next_chunks = _usage_chunks((b"Hm.</think>", 2), (CALL[:70], 7), finish="stop")
+    r = client.post("/v1/responses", json=_codex(stream=stream))
+    if stream:
+        events = _events(r.text)
+        assert events[-1]["type"] == "response.incomplete"
+        (done,) = [e for e in events if e["type"] == "response.output_item.done" and e["item"]["type"] ==
+                   "function_call"]
+        assert done["item"]["status"] == "incomplete"
+        resp = events[-1]["response"]
+    else:
+        resp = r.json()
+    assert (resp["status"], resp["incomplete_details"], resp["output"][-1]["status"]) == (
+        "incomplete", None, "incomplete")
+    arguments = resp["output"][-1]["arguments"]
+    assert arguments and arguments == '{"command": ["ls", "-a"]'[:len(arguments)]
+
+
 def test_the_stream_is_the_responses_event_sequence(client_and_stub):
     client, stub = client_and_stub
     stub.next_chunks = _usage_chunks((b"List ", 2), (b"it.</think>", 2), (b"Listing.", 2), (CALL[:50], 8),

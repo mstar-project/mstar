@@ -11,8 +11,14 @@ use crate::serving::{now, rid};
 enum Status {
     InProgress,
     Completed,
-    /// Cut off by the token budget or a failure: a call's arguments are not whole.
+    /// Cut off by the token budget, the model or a failure: a call's arguments
+    /// are not whole.
     Incomplete,
+}
+
+/// The token budget cut the reply, or it ended inside a call.
+fn incomplete(finish: &Finish) -> bool {
+    finish.reason == FinishReason::Length || finish.cut_call
 }
 
 impl Status {
@@ -145,16 +151,16 @@ impl ResponseReply {
             }
             Event::Finish(f) => {
                 self.finish = Some(f.clone());
-                let length = f.reason == FinishReason::Length;
+                let cut = incomplete(f);
                 self.close(
-                    if length {
+                    if cut {
                         Status::Incomplete
                     } else {
                         Status::Completed
                     },
                     &mut out,
                 );
-                let kind = if length {
+                let kind = if cut {
                     "response.incomplete"
                 } else {
                     "response.completed"
@@ -274,9 +280,14 @@ impl ResponseReply {
             (Some(status), _, _) => status.as_str(),
             (None, Some(_), _) => "failed",
             (None, None, None) => "in_progress",
-            (None, None, Some(f)) if f.reason == FinishReason::Length => "incomplete",
+            (None, None, Some(f)) if incomplete(f) => "incomplete",
             _ => "completed",
         };
+        let budget = status == "incomplete"
+            && self
+                .finish
+                .as_ref()
+                .is_some_and(|f| f.reason == FinishReason::Length);
         let echo = |key: &str| self.request.get(key).cloned().unwrap_or(Value::Null);
         let given = |key: &str, default: Value| {
             self.request
@@ -294,7 +305,7 @@ impl ResponseReply {
             "id": self.id, "object": "response", "created_at": self.created, "status": status,
             "background": false,
             "error": self.failure.as_ref().map(|m| json!({"code": "server_error", "message": m})),
-            "incomplete_details": if status == "incomplete" { json!({"reason": "max_output_tokens"}) } else { Value::Null },
+            "incomplete_details": if budget { json!({"reason": "max_output_tokens"}) } else { Value::Null },
             "instructions": echo("instructions"), "max_output_tokens": echo("max_output_tokens"),
             "metadata": given("metadata", json!({})), "model": self.model,
             "output": self.output.iter().map(|i| i.json(false)).collect::<Vec<_>>(),
@@ -367,6 +378,7 @@ mod tests {
             reason,
             usage,
             stop_string: None,
+            cut_call: false,
         })
     }
 
@@ -380,6 +392,33 @@ mod tests {
 
     fn names(events: &[SseEvent]) -> Vec<&str> {
         events.iter().map(|e| e.name.unwrap_or_default()).collect()
+    }
+
+    #[test]
+    fn a_call_the_model_ended_inside_its_arguments_is_incomplete() {
+        let head = CallHead {
+            id: "call_1".into(),
+            name: "f".into(),
+        };
+        let call = Event::Delta(Delta::Call {
+            index: 0,
+            head: Some(head),
+            arguments: r#"{"a": "#.into(),
+        });
+        let mut end = finish(FinishReason::Stop);
+        if let Event::Finish(f) = &mut end {
+            f.cut_call = true;
+        }
+        let events = [Event::Start { prompt_tokens: 11 }, call, end];
+        let body = reply().body(&events);
+        assert_eq!(
+            (&body["status"], &body["incomplete_details"], &body["output"][0]["status"]),
+            (&json!("incomplete"), &Value::Null, &json!("incomplete"))
+        );
+        let stream = reply().stream(&events);
+        assert_eq!(names(&stream).last(), Some(&"response.incomplete"));
+        let done = stream.iter().find(|e| e.name == Some("response.output_item.done")).unwrap();
+        assert!(done.data.contains(r#""status":"incomplete""#));
     }
 
     #[test]
