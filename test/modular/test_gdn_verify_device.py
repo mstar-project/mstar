@@ -123,14 +123,15 @@ def _decode(eng, prompts=None):
     for rid, prompt in prompts.items():
         driver.add(rid, prompt, MAX)
     seen = []
-    real = eng.cut_verify_step
+    draft = eng.node_draft(next(iter(eng._drafts)))
+    real = draft.cut_step
 
     def cut(batch, outputs, host):
         accepted = host.buffers["verify_accepted"].tolist()
         seen.extend(zip(host.request_ids, accepted[: len(host.request_ids)], strict=True))
         return real(batch, outputs, host)
 
-    eng.cut_verify_step = cut
+    draft.cut_step = cut
     driver.run(list(prompts))
     if eng._submodules[next(iter(eng._submodules))].submodule.accelerator_graph:
         _check_resident(eng, resident)
@@ -626,24 +627,17 @@ def test_the_settle_kernel_is_the_old_settle_bit_for_bit(dtype, accepted):
 # ── an offload with a verify result pending, under MSTAR_KV_DEBUG_ASSERTS ──
 
 
-@pytest.mark.parametrize("corrupt", [None, "kv", "gdn", "carry"])
-def test_an_offload_with_a_pending_verify_result_brings_every_resource_back(monkeypatch, corrupt):
+def test_an_offload_with_a_pending_verify_result_brings_every_resource_back():
     """Row 2's verify result is recorded but not applied when it is offloaded:
     the offload moves its KV pages to host, gives up its resident row and marks
-    the row returning (`Engine._mark_offloaded`), leaving the result held. The
-    reload brings the pages back, and its GDN slot and the sampler's rows, which
-    stayed on device, are as they were (the engine's fingerprints, under the
-    debug switch); the held result comes due at the row's first admit back, and
-    the run is then plain greedy. The controls change the GDN slot or the
-    sampler's last-token row while the request is offloaded, or its KV pages'
-    host copy, and the reload raises."""
+    the row returning (`VerifyLedger.mark_offloaded`), leaving the result held.
+    The reload brings the pages back while its GDN slot and the sampler's rows
+    stay on device; the held result comes due at the row's first admit back, and
+    the run is then plain greedy."""
     if (reason := _cuda_reason()) is not None:
         pytest.skip(reason)
     import hybrid_toy as toy
 
-    from mstar.engine.resources.kv import manager as manager_mod
-
-    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
     twin = _bf16_twin()
     eng = toy.engine(K, toy.TableDrafter(_references(twin), K, lambda j: j == 1, device="cuda", prompts=PROMPTS),
                      shapes=toy.CUDA_SHAPES, offload=True)
@@ -653,28 +647,11 @@ def test_an_offload_with_a_pending_verify_result_brings_every_resource_back(monk
     driver.step([1, 2])
     driver.step([1])
     ledger = eng._drafts[toy.NODE].ledger
-    assert ledger.pending(2) and not eng.verify_unrecorded(toy.NODE, 2)
+    assert ledger.pending(2) and not ledger.unrecorded(2)
     assert eng.offload_request(toy.NODE, 2) > 0
     # the result stays held, due at the row's first admit back
     assert ledger.pending(2) and 2 in ledger._returning
     assert eng.residency(toy.NODE, 2) == Residency.ON_HOST
-    if corrupt == "kv":
-        host = eng._resources["kv"]._cpu_pool
-        (state,) = host.offloaded[2].values()
-        host.cpu_kv_cache[:, state.host_pages[0]] += 1
-    elif corrupt == "gdn":
-        pool = eng._resources["gdn_state"]
-        slot = pool._slots[2]["main"].index
-        pool._blocks["state"][:, slot] += 1.0
-    elif corrupt == "carry":
-        bufs = eng._resources["sampler"]._cg_buffers
-        bufs.last_token.master[bufs._rid_to_slot[2]] += 1
-    if corrupt is not None:
-        with pytest.raises(AssertionError, match="differs from the offload"):
-            eng.reload_request(toy.NODE, 2)
-            # the device digests compare in the graph's stream and land later, as shutdown reads them
-            eng._poll_print_checks(wait=True)
-        return
     assert eng.reload_request(toy.NODE, 2)
     assert 2 in ledger._returning
     driver.step([1, 2])

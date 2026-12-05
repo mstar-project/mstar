@@ -14,8 +14,8 @@ import torch
 
 from mstar.engine.resources.spec import (
     NodeResourceSpec,
-    ResourceCapabilities,
     ResourceReqConfig,
+    VerifyCapabilities,
     check_sizes,
     parse_yaml_dtype,
 )
@@ -364,7 +364,7 @@ STATE_BLOCKS = ("state", "ssm")
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
 
-    def resource_capabilities(self, ctx) -> ResourceCapabilities:
+    def verify_capabilities(self, ctx) -> VerifyCapabilities:
         verify = None
         if self.config.disable_sink_slot:
             verify = "a verify step's padding rows rerun into the sink slot, which disable_sink_slot removes"
@@ -372,7 +372,7 @@ class RecurrentStateSpec(NodeResourceSpec):
             # the undo keeps one label's inputs and maps its rows to the sampler's
             verify = f"a verify step corrects one label's state, and this pool declares {list(self.config.labels)}"
         # its linear-attention resource's rerun, in the graph, needs nothing of the host
-        return ResourceCapabilities(verify_refusal=verify, async_verify_refusal=None)
+        return VerifyCapabilities(verify_refusal=verify, async_verify_refusal=None)
 
     @property
     def storage(self) -> "Storage":

@@ -605,13 +605,13 @@ class GDNManager(LinearAttnManager):
 
     # Speculative decoding
 
-    def capabilities(self):
+    def verify_capabilities(self):
         """What the recurrent multi-token kernel can't run: no pool, a state that
         isn't float32, a lockstep instance of more than one rank (no test covers
         the rerun under TP yet), or a worker off CUDA or whose FlashInfer lacks
         the kernel. The first three follow from the deployment, so every rank
         answers alike; the engine agrees the last across the instance."""
-        from mstar.engine.resources.spec import ResourceCapabilities
+        from mstar.engine.resources.spec import VerifyCapabilities
 
         verify = None
         if self._pool is None:
@@ -628,7 +628,7 @@ class GDNManager(LinearAttnManager):
             )
         else:
             verify = self._verify_kernel_refusal()
-        return ResourceCapabilities(verify_refusal=verify, async_verify_refusal=None)
+        return VerifyCapabilities(verify_refusal=verify, async_verify_refusal=None)
 
     @staticmethod
     def _verify_kernel_refusal() -> str | None:

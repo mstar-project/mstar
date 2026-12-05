@@ -877,7 +877,7 @@ def test_a_verify_target_that_returns_bare_logits_is_refused():
 def test_a_recurrent_pool_past_the_samplers_carry_rows_is_logged(monkeypatch, caplog):
     import logging
 
-    from mstar.engine.engine import Engine
+    from mstar.engine.resources.draft.startup import check_carry_rows
     from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig
     from mstar.engine.resources.recurrent.pool import RecurrentStatePool
     from mstar.utils import knobs
@@ -890,7 +890,7 @@ def test_a_recurrent_pool_past_the_samplers_carry_rows_is_logged(monkeypatch, ca
     mgmt = SimpleNamespace(resources={"gdn_state": pool})
     decl, sampler = SimpleNamespace(node=NODE), SimpleNamespace(fixed_loopback_masters=True)
     with caplog.at_level(logging.WARNING):
-        Engine._check_carry_rows(Engine.__new__(Engine), decl, sampler, mgmt)
+        check_carry_rows(decl, sampler, mgmt)
     assert any("'gdn_state' holds" in r.getMessage() and "carry rows 4" in r.getMessage() for r in caplog.records)
 
 

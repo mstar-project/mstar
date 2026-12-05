@@ -126,13 +126,14 @@ def test_every_accepted_count_runs():
         for rid, prompt in PROMPTS.items():
             driver.add(rid, prompt, MAX)
         seen = []
-        real = eng.cut_verify_step
+        draft = eng.node_draft(toy.NODE)
+        real = draft.cut_step
 
         def cut(batch, outputs, host, real=real, seen=seen):
             seen += host.buffers["verify_accepted"].tolist()
             return real(batch, outputs, host)
 
-        eng.cut_verify_step = cut
+        draft.cut_step = cut
         driver.run(list(PROMPTS))
         counts.update(seen)
     assert {0, 1, 2, 3} <= set(counts), counts

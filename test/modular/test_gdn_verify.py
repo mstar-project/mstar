@@ -399,22 +399,22 @@ def test_the_pool_takes_back_its_count_and_keeps_no_decode_snapshot_of_a_verify_
 
 
 def test_unsupported_recurrent_setups_are_refused():
-    from mstar.engine.resources.spec import ResourceCapabilities, ResourceCapabilitiesCtx
+    from mstar.engine.resources.spec import VerifyCapabilities, VerifyCapabilitiesCtx
 
-    ctx = ResourceCapabilitiesCtx("LLM", {})
-    grants = ResourceCapabilities.granting_all()
+    ctx = VerifyCapabilitiesCtx("LLM", {})
+    grants = VerifyCapabilities.granting_all()
     blocks = GEOMETRY.to_blocks()
     ok = RecurrentStateSpec(POOL, {"LLM"}, RecurrentStateConfig(1, blocks))
-    assert ok.resource_capabilities(ctx) == grants
+    assert ok.verify_capabilities(ctx) == grants
     sinkless = RecurrentStateConfig(1, blocks, disable_sink_slot=True)
-    assert "sink" in RecurrentStateSpec(POOL, {"LLM"}, sinkless).resource_capabilities(ctx).verify_refusal
+    assert "sink" in RecurrentStateSpec(POOL, {"LLM"}, sinkless).verify_capabilities(ctx).verify_refusal
     two = RecurrentStateConfig(2, blocks, labels=("main", "aux"))
-    assert "one label" in RecurrentStateSpec(POOL, {"LLM"}, two).resource_capabilities(ctx).verify_refusal
+    assert "one label" in RecurrentStateSpec(POOL, {"LLM"}, two).verify_capabilities(ctx).verify_refusal
     for variant in (LinearAttnVariant.KDA, LinearAttnVariant.MAMBA2):
         spec = LinearAttnSpec(LIN, {"LLM"}, LinearAttnConfig(recurrent_state=POOL, variant=variant))
-        assert variant.value in spec.resource_capabilities(ctx).verify_refusal
+        assert variant.value in spec.verify_capabilities(ctx).verify_refusal
     gdn = LinearAttnSpec(LIN, {"LLM"}, LinearAttnConfig(recurrent_state=POOL, variant=LinearAttnVariant.GDN))
-    assert gdn.resource_capabilities(ctx) == grants
+    assert gdn.verify_capabilities(ctx) == grants
 
 
 def test_a_verifying_node_needs_a_float32_state():
@@ -431,12 +431,12 @@ def test_a_verifying_node_needs_a_float32_state():
     manager = GDNManager.__new__(GDNManager)
     manager._pool, manager.state_dtype, manager._device = pool, torch.bfloat16, CPU
     manager._world_size = 1
-    caps = manager.capabilities()
+    caps = manager.verify_capabilities()
     assert "float32" in caps.verify_refusal and caps.async_verify_refusal is None
     manager.state_dtype = torch.float32
-    assert manager.capabilities().verify_refusal is None
+    assert manager.verify_capabilities().verify_refusal is None
     manager._pool = None
-    assert "needs its recurrent state pool" in manager.capabilities().verify_refusal
+    assert "needs its recurrent state pool" in manager.verify_capabilities().verify_refusal
 
 
 def test_a_verifying_node_off_cuda_or_without_the_kernel_is_refused(monkeypatch):
@@ -447,16 +447,16 @@ def test_a_verifying_node_off_cuda_or_without_the_kernel_is_refused(monkeypatch)
     import types
 
     from mstar.engine.resources.linear_attn import gdn
-    from mstar.engine.resources.spec import ResourceCapabilities
+    from mstar.engine.resources.spec import VerifyCapabilities
 
     _, manager = _build(verifying=False)
-    assert manager.capabilities() == ResourceCapabilities.granting_all()
+    assert manager.verify_capabilities() == VerifyCapabilities.granting_all()
     with monkeypatch.context() as patch:
         patch.setattr(gdn, "current_platform", SimpleNamespace(is_cuda=lambda: False, name="rocm"))
-        caps = manager.capabilities()
+        caps = manager.verify_capabilities()
         assert "runs on CUDA, not rocm" in caps.verify_refusal and caps.async_verify_refusal is None
     monkeypatch.setitem(sys.modules, "flashinfer.gdn_decode", types.ModuleType("flashinfer.gdn_decode"))
-    assert "doesn't import" in manager.capabilities().verify_refusal
+    assert "doesn't import" in manager.verify_capabilities().verify_refusal
 
 
 def test_a_verifying_node_on_more_than_one_rank_is_refused():
@@ -474,7 +474,7 @@ def test_a_verifying_node_on_more_than_one_rank_is_refused():
         spec, EngineResourceInfo(device=CPU, dependencies={POOL: pool_spec}, joint_comm_group=two),
     )
     manager.bind_dependencies({POOL: pool})
-    assert "lockstep instance of 2" in manager.capabilities().verify_refusal
+    assert "lockstep instance of 2" in manager.verify_capabilities().verify_refusal
 
 
 def test_binding_a_verify_walk_off_cuda_warms_no_kernel(monkeypatch):
