@@ -78,6 +78,7 @@ from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
 from mstar.engine.state.contract import Array
 from mstar.engine.state.state_op import bind_state_ops
+from mstar.engine.verify_cut import VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
@@ -87,6 +88,7 @@ from mstar.model.submodule_base import (
     BatchedModelOutput,
     BatchedStopCheck,
     ChunkingPolicy,
+    DeviceLoopback,
     HostRows,
     InputMetadata,
     InputSeqLenInfo,
@@ -685,6 +687,8 @@ class Engine:
     # node -> its precision policy, every placed node; set by load_model, read
     # into each prefix-cache root
     _node_precisions: Mapping[str, NodePrecision] = MappingProxyType({})
+    # an engine a test builds by hand cuts no verify step
+    _verify_cuts: Mapping[str, VerifyCut] = MappingProxyType({})
 
     @property
     def device_capability(self) -> DeviceCapability:
@@ -909,6 +913,8 @@ class Engine:
         # rid -> (node, walk) of its last step here when that step was rows-only,
         # i.e. the sampler's slot master holds the token its next step reads
         self._loopback_steps: dict[int, tuple[str, str]] = {}
+        # node -> the token cut of its verify walk, for each node whose TokenStop names one
+        self._verify_cuts: dict[str, VerifyCut] = {}
         self._runner = StepRunner(
             self._resources,
             # every node, including one that owns nothing (Code2Wav) — an
@@ -956,7 +962,10 @@ class Engine:
             if handles:
                 bind_state_ops(handles)
                 submodule.bind_node_state(handles)
+            stop = submodule.token_stop if isinstance(submodule, ARNodeSubmodule) else None
             loopback = submodule.device_loopback if isinstance(submodule, ARNodeSubmodule) else None
+            if stop is not None and stop.verify_walk is not None:
+                self._verify_cuts[node_name] = self._verify_cut(model, node_name, stop, handles, loopback)
             if loopback is not None:
                 # the sampler keeps its slot masters only for a node that
                 # reads them back on the device (see DeviceLoopback)
@@ -965,6 +974,44 @@ class Engine:
         if model is not None:
             self._check_rebuild_policies(model)
             self._check_host_fields(model)
+
+    @staticmethod
+    def _verify_cut(
+        model: "Model | None", node: str, stop, handles: Mapping[str, Any], loopback: DeviceLoopback | None = None,
+    ) -> VerifyCut:
+        """The token cut of ``node``'s ``stop.verify_walk``, refused where its rows could emit anything but a run per
+        row: a sampler off the state contract, a row of a combined walk, a token looped back on the device."""
+        sampler = handles.get(stop.sampler)
+        if sampler is None:
+            raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} needs the sampler "
+                               f"{stop.sampler!r} declared on the state contract (Sampler(verify=k))")
+        if loopback is not None and loopback.covers(stop.verify_walk):
+            # a rows-only step routes one token a row and emits no output for the cut to cut
+            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} loops its token back on the device; a "
+                               "verify row emits a run, which it reads routed (device_loopback None)")
+        combined = (model.get_combined_graph_walks() if model is not None else {}).get(node, {})
+        mixed = sorted(name for name, walks in combined.items() if stop.verify_walk in walks)
+        if mixed:
+            raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} is in combined walks {mixed}, whose "
+                               "steps the token cut doesn't read")
+        return VerifyCut(node, stop, sampler.sampler.verify)
+
+    def verify_cuts(self) -> Mapping[str, VerifyCut]:
+        """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
+        return MappingProxyType(self._verify_cuts)
+
+    def cut_verify_step(
+        self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,
+    ) -> None:
+        """The token cut (`VerifyCut.cut_step`) of a step that handed over `VERIFY_TOKENS`, on the worker's main thread
+        once its stop-check rows are on the host."""
+        cut = self._verify_cuts.get(batch.node_name)
+        walk = batch.step_context.graph_walk
+        if cut is None or walk != cut.walk:
+            # its whole blocks would reach the client uncut
+            raise RuntimeError(f"{batch.node_name}: a {walk!r} step handed over verify tokens, and the node's "
+                               "TokenStop names no such verify_walk")
+        cut.cut_step(outputs, host_rows, batch.per_request_info)
 
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
@@ -4019,6 +4066,8 @@ class Engine:
         a KV cache whose pages reach the free list or are left to the prefix
         index alone. An offloaded request, or one that never ran, frees none."""
         self._loopback_steps.pop(request_id, None)
+        for cut in self._verify_cuts.values():
+            cut.remove_request(request_id)
         freed = {
             key for key, resource in self._resources.items()
             if resource.reclaimable(request_id)

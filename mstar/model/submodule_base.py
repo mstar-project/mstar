@@ -13,6 +13,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.resources import Resource, ResourceStep, SlotLease, SubmoduleStep
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
 from mstar.utils.knobs import device_loopback_enabled  # noqa: F401  (re-export)
 
 # What ``check_stop`` returns, besides loop names, for a stop no loop can carry:
@@ -51,7 +52,8 @@ class TokenStop:
     """When an AR submodule's sampled token ends its decode loop: on a stop
     id, unless the request's sampler config sets ``ignore_eos``. The token
     budget is the loop's cap (``Model.get_loop_caps``), which the runtime
-    enforces.
+    enforces, except on a ``verify_walk``, whose rows emit several tokens a
+    step and whose budget the token cut enforces.
 
     Declared as ``ARNodeSubmodule.token_stop``; ``check_stop`` and
     ``check_stop_batched`` follow from it.
@@ -81,11 +83,20 @@ class TokenStop:
     # check_stop (``ARNodeSubmodule.get_stop_policies``); the prompt walks keep
     # check_stop, which can end the partition
     runtime_check: bool = False
+    # the walk whose rows verify drafts: each emits a run of tokens, which the
+    # engine's token cut (`mstar.engine.verify_cut`) ends at a stop id and at the
+    # budget, in tokens. Its forward hands over each row's block under
+    # ``buffer`` and as the stop check's ``VERIFY_TOKENS``, with
+    # ``VERIFY_ACCEPTED``; the stop check reads the cut's ``VERIFY_STOPPED``
+    verify_walk: str | None = None
 
     def __post_init__(self):
         if self.withhold and self.runtime_check:
             # the runtime's check never calls check_stop, which is what withholds
             raise ValueError("a TokenStop that withholds outputs needs check_stop: drop runtime_check")
+        if self.verify_walk is not None and (self.runtime_check or self.withhold):
+            # the runtime's check and a withheld frame read one token a row
+            raise ValueError("a TokenStop with a verify_walk stops on the token cut: drop runtime_check and withhold")
 
     def stops_on(self, graph_walk: str) -> bool:
         """Whether a row of ``graph_walk`` can stop the loop."""
@@ -1754,6 +1765,9 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop(request_id, request_info, outputs)
+        if request_info.graph_walk == stop.verify_walk:
+            raise RuntimeError(f"{type(self).__name__}: a verify row's stop is the token cut's, which "
+                               "check_stop_batched reads; its step must hand over check_stop_buffers")
         if stop.buffer not in outputs:
             return set()
         # a row's first element, as ``HostRows.first_values`` reads it
@@ -1771,6 +1785,13 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop_batched(request_ids, request_infos, host_rows)
+        if stop.verify_walk is not None and any(info.graph_walk == stop.verify_walk for info in request_infos.values()):
+            # a verify step's runs, which the token cut ended at a stop id or the budget
+            if VERIFY_STOPPED not in host_rows.buffers:
+                raise RuntimeError(f"{type(self).__name__}: a {stop.verify_walk!r} step reached its stop check uncut; "
+                                   f"its forward hands over {VERIFY_TOKENS} and {VERIFY_ACCEPTED}")
+            pairs = host_rows.first_values(VERIFY_STOPPED, request_ids)
+            return {rid: {stop.loop} for rid, stopped in pairs if stopped}
         pairs = host_rows.first_values(stop.buffer, request_ids)
         if pairs is None:
             return None

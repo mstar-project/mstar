@@ -210,7 +210,7 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 
-  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`.
+  On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`, except on the walk that `TokenStop.verify_walk` names. A row of that walk emits a run of tokens, and the engine's token cut (`mstar/engine/verify_cut.py`) ends the run at its first stop ID and at the budget the request has left.
 
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 

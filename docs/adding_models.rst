@@ -2299,6 +2299,16 @@ methods are:
    this worker speculates into reads, nor the loop-back signal. Startup refuses a
    ``TokenStop.withhold`` that breaks this; a ``StopCheck`` from ``check_stop`` is not
    checked.
+   A decode walk whose steps verify drafts emits a run of tokens a row, which a
+   ``TokenStop`` names as its ``verify_walk`` (with ``runtime_check=False`` and no
+   ``withhold``). The forward returns each row's whole block and its accepted count as the
+   ``verify_tokens`` and ``verify_accepted`` stop buffers, and the block as its ``new_token``
+   row output. The engine's token cut (``mstar/engine/verify_cut.py``) trims each row's output
+   to ``accepted + 1`` tokens, then to its first stop id and the budget its request has left,
+   before anything reads it, and ``check_stop_batched`` reads the cut's verdict. The cut needs
+   the node's sampler on the contract (``Sampler(verify=k)``) and refuses a verify walk inside
+   a combined walk. It counts drafts, accepted drafts and verify rows as the ``mstar_spec_*``
+   metrics (:doc:`metrics`).
 
 ``on_request_added(self, request_id, request_info)`` (optional)
    Called on the worker's main thread when the request reaches the worker, before any of
