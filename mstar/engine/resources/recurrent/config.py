@@ -384,8 +384,15 @@ class RecurrentStateSpec(NodeResourceSpec):
             # a request holds at least one of its pages
             state.max_slots = other.config.max_num_pages * len(state.labels) + (0 if state.disable_sink_slot else 1)
         elif isinstance(other, RecurrentStateSpec):
-            if other.config.max_slots_of is not None:
-                return [f"max_slots_of names {key!r}, which takes its own size from {other.config.max_slots_of!r}"]
+            follows, seen = other.config.max_slots_of, {self.resource_key, key}
+            while isinstance(specs.get(follows), RecurrentStateSpec):
+                if follows in seen:
+                    return [f"max_slots_of names {key!r}, whose size comes back to {follows!r}"]
+                seen.add(follows)
+                follows = specs[follows].config.max_slots_of
+            # the pool it follows takes its size first, whatever order the specs derive in
+            if other.derive(specs):
+                return [f"max_slots_of names {key!r}, which can't take its own size"]
             state.max_slots = other.config.max_slots
         else:
             return [f"max_slots_of names {key!r}, which is neither a paged KV pool nor a recurrent state pool"]
