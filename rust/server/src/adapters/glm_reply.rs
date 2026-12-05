@@ -68,9 +68,9 @@ impl Phase {
 /// tag; `finish` flushes the rest.
 ///
 /// A call streams as it is written: its id and name once the name ends, then
-/// its `arguments` in pieces that add up to their `json.dumps` in any chunking.
-/// A value the schema allows only as a string streams as it comes; any other
-/// goes whole at `</arg_value>`. A key given twice is in the JSON twice. A reply
+/// its `arguments` in pieces that add up to the same JSON in any chunking. A
+/// value the schema allows only as a string streams as it comes; any other goes
+/// whole at `</arg_value>`, as the model wrote it. A key given twice is in the JSON twice. A reply
 /// cut off inside a call keeps the call as far as it got, with no `tool_calls`
 /// finish; cut off before the name ends, the call is text.
 ///
@@ -333,8 +333,8 @@ impl ReplyParser {
             return;
         }
         let key = py_strip(&self.key).to_string();
-        let value = arg_value(&self.value, self.props.get(&key));
-        self.args(out, &dumps(&value));
+        let value = arg_json(&self.value, self.props.get(&key));
+        self.args(out, &value);
     }
 
     fn args(&mut self, out: &mut Vec<Delta>, text: &str) {
@@ -498,37 +498,42 @@ fn string_only(types: &BTreeSet<String>) -> bool {
     !types.is_empty() && types.iter().all(|t| t == "string" || t == "null")
 }
 
-/// A string value arrives bare and any other as JSON; a value the schema allows
-/// only as a string stays one ("94110" for a zip code), and one off its schema
-/// stays as the model wrote it.
-pub fn arg_value(raw: &str, schema: Option<&Value>) -> Value {
+/// A value's JSON in the arguments (`glm_chat._arg_json`). A string value
+/// arrives bare and any other as JSON, which goes in as the model wrote it, so a
+/// number keeps its digits; a value the schema allows only as a string stays one
+/// ("94110" for a zip code), and one that is not JSON or is off its schema goes
+/// in as a string.
+pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
     let types = json_types(schema);
-    let text = || Value::from(raw);
+    let as_string = || dumps(&Value::from(raw));
     if string_only(&types) {
-        return text();
+        return as_string();
     }
     // NaN, Infinity and 1e400 are not JSON, which the arguments must stay
-    let Ok(mut value) = serde_json::from_str::<Value>(raw) else {
-        return text();
+    let Ok(value) = serde_json::from_str::<Value>(raw) else {
+        return as_string();
     };
-    let mut kind = json_type(&value);
-    if let Some(f) = value
-        .as_f64()
-        .filter(|f| kind == "number" && types.contains("integer") && f.fract() == 0.0)
-    {
-        // an integer the model wrote as 3.0 is still one
-        kind = "integer";
-        if (i64::MIN as f64..i64::MAX as f64).contains(&f) {
-            value = Value::from(f as i64);
+    let text = raw.trim_matches([' ', '\t', '\n', '\r']);
+    // the literal's own kind, as Python reads it: serde reads an integer past
+    // 64 bits as a float
+    let kind = match &value {
+        Value::Number(_) if !text.contains(['.', 'e', 'E']) => "integer",
+        v => json_type(v),
+    };
+    if kind == "number" && types.contains("integer") {
+        // an integer the model wrote as 3.0 is still one; written out exactly,
+        // as Python's int() of the float, -0.0 as 0
+        if let Some(f) = text.parse::<f64>().ok().filter(|f| f.fract() == 0.0) {
+            return format!("{:.0}", f + 0.0);
         }
     }
     if !types.is_empty()
         && !types.contains(kind)
         && !(kind == "integer" && types.contains("number"))
     {
-        return text();
+        return as_string();
     }
-    value
+    text.to_string()
 }
 
 fn json_type(value: &Value) -> &'static str {
@@ -923,6 +928,31 @@ mod tests {
             )
             .unwrap();
             assert_eq!(args, json!({"a": want}), "{raw}");
+        }
+    }
+
+    #[test]
+    fn a_value_goes_into_the_arguments_as_the_model_wrote_it() {
+        // the same cases as test_glm_chat.py's: a number keeps its digits
+        for (schema, raw, want) in [
+            (json!({}), "18446744073709551617", "18446744073709551617"),
+            (json!({"type": "integer"}), " 12345678901234567891 ", "12345678901234567891"),
+            (json!({}), "[1,2.50]", "[1,2.50]"),
+            (json!({"type": "number"}), "1e5", "1e5"),
+            (json!({"type": "integer"}), "1e20", "100000000000000000000"),
+            (json!({"type": "integer"}), "-0.0", "0"),
+            (json!({"type": "integer"}), "7.5e-1", r#""7.5e-1""#),
+            (json!({"type": "object"}), r#"{"k":"é"}"#, r#"{"k":"é"}"#),
+        ] {
+            let t = tools(
+                json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}]),
+            );
+            let msg = message(parser(true, Some(t)), &format!("x</think><tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"));
+            assert_eq!(
+                msg["tool_calls"][0]["function"]["arguments"],
+                format!(r#"{{"a": {want}}}"#),
+                "{raw}"
+            );
         }
     }
 

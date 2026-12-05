@@ -88,7 +88,9 @@ def _whole_call_arguments(body, tools):
 
     props = tools[body.partition("<arg_key>")[0].strip()]
     pairs = re.findall(r"<arg_key>(.*?)</arg_key>\s*<arg_value>(.*?)</arg_value>", body, re.DOTALL)
-    return json.dumps({k.strip(): glm_chat._arg_value(v, props.get(k.strip())) for k, v in pairs}, ensure_ascii=False)
+    values = [f"{json.dumps(k.strip(), ensure_ascii=False)}: {glm_chat._arg_json(v, props.get(k.strip()))}"
+              for k, v in pairs]
+    return "{" + ", ".join(values) + "}"
 
 
 EDIT = glm_chat.tool_parameters([{"type": "function", "function": {"name": "edit", "parameters": {
@@ -220,6 +222,26 @@ def test_arguments_take_the_schema_type(schema, raw, want):
     assert args == {"a": want} and type(args["a"]) is type(want)
 
 
+@pytest.mark.parametrize("schema, raw, want", [
+    # glm_reply.rs's a_value_goes_into_the_arguments_as_the_model_wrote_it has the same cases
+    ({}, "18446744073709551617", "18446744073709551617"),
+    ({"type": "integer"}, " 12345678901234567891 ", "12345678901234567891"),
+    ({}, "[1,2.50]", "[1,2.50]"),
+    ({"type": "number"}, "1e5", "1e5"),
+    ({"type": "integer"}, "1e20", "100000000000000000000"),
+    ({"type": "integer"}, "-0.0", "0"),
+    ({"type": "integer"}, "7.5e-1", '"7.5e-1"'),
+    ({"type": "object"}, '{"k":"\\u00e9"}', '{"k":"\\u00e9"}'),
+])
+def test_a_value_goes_into_the_arguments_as_the_model_wrote_it(schema, raw, want):
+    """So a number keeps its digits, where mstar-server would round one past 64 bits."""
+    tools = glm_chat.tool_parameters([{"type": "function", "function": {
+        "name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}])
+    call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
+    assert _message(_parser(tools=tools), "x</think>" + call)["tool_calls"][0]["function"]["arguments"] == \
+        f'{{"a": {want}}}'
+
+
 def test_a_partial_tag_is_held_until_it_resolves():
     p = _parser()
     assert p.feed("Plan</thi") == [{"reasoning_content": "Plan"}]
@@ -245,6 +267,33 @@ def test_messages_reach_the_template_in_its_shape():
             {"function": {"name": "f", "arguments": "{oops"}}]}])
     with pytest.raises(ValueError, match="function name"):
         glm_chat.template_messages([{"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}])
+
+
+@pytest.mark.parametrize("arguments", ['{"x": NaN}', '{"x": -Infinity}', '{"x": [1e400]}'])
+def test_arguments_json_does_not_have_are_refused(arguments):
+    """As mstar-server's JSON reader refuses them, rather than reaching the template as floats."""
+    with pytest.raises(ValueError, match="not JSON"):
+        glm_chat.template_messages([{"role": "assistant", "tool_calls": [
+            {"function": {"name": "f", "arguments": arguments}}]}])
+
+
+@pytest.mark.parametrize("body", [
+    {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+        {"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
+    {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+        {"function": {"name": "f", "arguments": {"id": -9223372036854775809}}}]}]},
+    {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "n": {"type": "integer", "maximum": 2e19}}}}}]},
+])
+def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
+    """mstar-server reads one as a float, so the template would render it otherwise there."""
+    with pytest.raises(ValueError, match="64-bit integers"):
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+    # the largest that is not passes as it is
+    body = {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+        {"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]}]}
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path).model_kwargs
+    assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"id": 18446744073709551615}
 
 
 @pytest.mark.parametrize("role", ["function", "observation", None])
@@ -538,10 +587,10 @@ def test_the_chat_stays_in_the_data_worker(make, tmp_path):
     from mstar.utils.ipc_format import ConductorMessage, ConductorMessageType, NewRequestConductor
 
     tool = {"type": "function", "function": {"name": "f", "parameters": {
-        "type": "object", "properties": {"n": {"type": "integer", "maximum": 2**64}}}}}
+        "type": "object", "properties": {"n": {"type": "integer", "maximum": 2**64 - 1}}}}}
     mk = adapters.get_adapter("glm52").chat_to_request(_chat(tools=[tool]), tmp_path).model_kwargs
     mk["reply_prefix"] = "<tool_call>f"
-    # what the data worker sends the conductor: the wire carries no int past 64 bits
+    # what the data worker sends the conductor: the chat stays behind, and what goes encodes
     sent = {k: v for k, v in mk.items() if k not in make().PREPROCESS_ONLY_KWARGS}
     assert {"messages", "tools", "chat_template_kwargs"} <= set(mk)
     assert not {"messages", "tools", "reply_prefix"} & set(sent)
