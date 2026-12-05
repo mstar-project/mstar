@@ -270,7 +270,8 @@ REQUEST_CASES = {
         {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}] * 50_000},
         {"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "x"}] * 50_001}]),
         "a request takes at most 100000 content parts in all; got 100001"),
-    "lora-unknown": (_codex(model="no-such-adapter"),
+    # with no LoRA served, any model name runs the model (with LoRA: test_..._lora_served)
+    "any-model-without-lora": (_codex(model="no-such-adapter"),
         _chat("no-such-adapter")),
 }
 
@@ -292,7 +293,9 @@ def _model(body):
 
 
 @pytest.mark.parametrize("case", sorted(REQUEST_CASES))
-def test_a_response_request_is_translated_or_refused_as_python_did(case, servers, tmp_path):
+def test_a_response_request_is_translated_or_refused_as_python_does(case, servers, tmp_path):
+    """The same Responses request through both routes' translators: refused alike,
+    or submitted alike and answered alike."""
     pytest.importorskip("pydantic")
     body, want = REQUEST_CASES[case]
     port, stub = servers[_model(body)]
@@ -300,7 +303,27 @@ def test_a_response_request_is_translated_or_refused_as_python_did(case, servers
     answer, _, submitted = _rust_answer(port, stub, "/v1/responses", body)
     if answer[0] != 200:
         assert (answer[1]["error"]["type"], answer[1]["error"]["code"]) == ("invalid_request_error", 400)
-    _translated_alike(answer, submitted, want, _model(body), tmp_path)
+    _translated_alike("/v1/responses", body, answer, submitted, want, _model(body), tmp_path)
+
+
+def test_an_unknown_adapter_is_refused_alike_with_lora_served():
+    """With LoRA served, a model naming an adapter the deployment serves runs under
+    it on both frontends, and any other name is generation's 400 on both."""
+    from mstar.api_server.rust_frontend import SERVED_MODELS_ENV, served_models_json
+    from mstar.api_server.served_models import ServedModels
+
+    served = ServedModels(base=["glm52"], digests={"sql": b"\x01" * 32}, lora=True)
+    stub = _GlmStub()
+    with _glm_stack("glm52", stub, **{SERVED_MODELS_ENV: served_models_json(served)}) as (port, _upload):
+        for name in ("sql", "no-such-adapter"):
+            answer, _, submitted = _rust_answer(port, stub, "/v1/responses", _codex(model=name))
+            py = _python_answer("/v1/responses", _codex(model=name), [b"ok"], "stop", served=served)
+            assert answer == _answer(py.status, py.data, False), name
+            if name == "sql":
+                assert answer[1]["model"] == "sql"
+                assert submitted["mk"]["lora_adapter"] == py.submitted[-1]["model_kwargs"]["lora_adapter"] == "sql"
+            else:
+                assert answer[0] == 400 and submitted is None and not py.submitted
 
 
 TIME_CALL = "<tool_call>get_time</tool_call>"

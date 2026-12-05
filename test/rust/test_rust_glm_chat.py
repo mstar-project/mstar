@@ -278,22 +278,41 @@ class _CountingModel:
         return len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
 
 
-# what differs per request, per frontend: ids, timestamps, a call's id
-BLANKED = {"id", "created", "created_at", "item_id", "call_id"}
+# what differs per request, per frontend: timestamps, and ids, which are held to
+# the same relations (an item_id names the item whose id it is, a call_id the call)
+TIMES = {"created", "created_at"}
+IDS = {"id", "item_id", "call_id"}
 
 
-def _blank(obj):
+def _canonical(obj, names: dict):
+    """``obj`` with timestamps blanked and each distinct id named by its kind (the
+    prefix it starts with) and the order it first appears in, keys in sorted order,
+    so two answers compare equal only if their ids relate alike."""
+    import re
+
     if isinstance(obj, dict):
-        return {k: ("*" if k in BLANKED else _blank(v)) for k, v in obj.items()}
+        out = {}
+        for k, v in sorted(obj.items()):
+            if k in TIMES:
+                out[k] = "*"
+            elif k in IDS and isinstance(v, str):
+                if v not in names:
+                    names[v] = f"{re.match(r'[A-Za-z]*[_-]?', v).group()}#{len(names)}"
+                out[k] = names[v]
+            else:
+                out[k] = _canonical(v, names)
+        return out
     if isinstance(obj, list):
-        return [_blank(v) for v in obj]
+        return [_canonical(v, names) for v in obj]
     return obj
 
 
 def _answer(status, data: bytes, stream: bool):
-    """The body with ids blanked; a stream as its (event, data) pairs."""
+    """The body with timestamps blanked and ids named alike (``_canonical``); a
+    stream as its (event, data) pairs, its ids named across the stream."""
+    names: dict = {}
     if not stream or status != 200:
-        return status, _blank(json.loads(data))
+        return status, _canonical(json.loads(data), names)
     events = []
     for block in data.decode().split("\n\n"):
         fields = {}
@@ -302,7 +321,7 @@ def _answer(status, data: bytes, stream: bool):
                 name, _, value = line.partition(":")
                 fields[name] = value[1:] if value.startswith(" ") else value
         if "data" in fields:
-            events.append([fields.get("event"), _blank(json.loads(fields["data"]))])
+            events.append([fields.get("event"), _canonical(json.loads(fields["data"]), names)])
     return status, events
 
 
@@ -332,11 +351,16 @@ def _rust_answer(port, stub, path, body, stream=False, headers=None):
     return _answer(status, raw, stream), sorted(stub.outcomes.values()), submitted
 
 
-def _translated_alike(answer, submitted, want, model, tmp_path):
-    """mstar-server's answer to a request another API translates onto chat,
-    held to ``want``: the chat Python translated it into, as written out from
-    the Python routes, submitted as the live ``GlmChatAdapter`` builds it or
-    refused as it refuses; or the refusal's text."""
+def _translated_alike(path, request, answer, submitted, want, model, tmp_path):
+    """mstar-server's answer to ``request``, which another API translates onto
+    chat, held to the Python route's answer to the same request, each through
+    its own translator: refused alike (status and body), or submitted alike.
+    ``want`` is what both should make of it: the chat the live
+    ``GlmChatAdapter`` builds the same submission from (or refuses as it
+    refuses), or the refusal's text."""
+    py = _python_answer(path, request, [b"ok"], "stop")
+    assert (answer, submitted) == (
+        _answer(py.status, py.data, False), _python_submission(py.submitted[-1]) if py.submitted else None)
     status, body = answer
     if isinstance(want, dict):
         try:
