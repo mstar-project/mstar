@@ -359,4 +359,4 @@ def test_past_fa3s_tested_span_a_lagged_drafter_is_synchronous_for_the_span():
                       DrafterNeeds(kv=DRAFT, lag=Lag(1, (2,) + (1,) * (k - 1))))
     mode, reason = resolve_mode(decl, _specs(), True)
     assert mode == DraftMode.SYNCHRONOUS
-    assert "untested above num_draft_tokens 7" in reason and "lagged drafter's passes" not in reason
+    assert "capped at num_draft_tokens 7" in reason and "lagged drafter's passes" not in reason
