@@ -696,9 +696,8 @@ class GDNManager(LinearAttnManager):
         rerun reads the slots the forward left as they were; fixed shapes and no
         host reads, so it captures.
 
-        The Value's step says it verifies, and this resource plans a verify step from its bound verify walks
-        (the same walk, `bind_verify_walk` and `drafter_step`): a settle the plan didn't prepare for, or after
-        no layer ran, would leave the rejected tokens in the state, so it raises."""
+        It raises on a step this resource didn't plan as a verify step (from its bound verify walks) or on
+        which no layer ran, since either would leave the rejected tokens in the state."""
         if self._verify_block is None:
             raise RuntimeError(
                 "gdn: settle on a step that doesn't verify: the Value's step says it does, and this resource "
