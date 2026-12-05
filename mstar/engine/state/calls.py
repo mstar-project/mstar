@@ -172,6 +172,10 @@ class ArrayHandle(StepHandle):
         if declared.host:
             self._check_host_writes(declared, step.ctx)
         self.verify.begin(declared, self._segments, step.ctx)
+        if declared.eager_add and step.ctx.resident is not None:
+            # a replay skips the step's checks, and the capture's declaration may not have set it
+            raise self._refusal("a resident step sets eager_add, and its calls outside the graph would address the "
+                                "host's last plan, another step's")
         if step.ctx.replays:
             return
         self._check_step(declared, self._segments, step.ctx)

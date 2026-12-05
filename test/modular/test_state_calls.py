@@ -1141,6 +1141,15 @@ def test_a_region_s_step_sets_no_eager_add():
     _refused(r"Array 'wm': a region's step sets eager_add", lambda: _begin(h, ctx=region, wm=ArrayStep(eager_add=True)))
 
 
+def test_a_resident_replay_whose_step_sets_eager_add_is_refused():
+    """A replay skips the step's checks, and its capture's declaration may not have set eager_add: a resident step's
+    calls outside the graph would address the host's last plan, another step's."""
+    h = _plain_value_handle()
+    ctx = _ctx(leased=True)
+    ctx.resident = object()
+    _refused(r"Array 'wm': a resident step sets eager_add", lambda: _begin(h, ctx=ctx, wm=ArrayStep(eager_add=True)))
+
+
 def test_an_eager_step_with_eager_adds_still_needs_its_adds():
     h = _kv_handle()
     step = _begin(h, kv=ArrayStep(eager_add=True))
