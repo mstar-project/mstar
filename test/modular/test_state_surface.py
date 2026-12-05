@@ -32,7 +32,7 @@ _POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "Sl
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
     "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "kimi_delta", "last_sampled",
-    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "split_range",
+    "mamba2", "openable", "pool_prior", "position", "positions", "rope", "sample", "scatter", "settle", "split_range",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
 SNAPSHOT = {
@@ -100,6 +100,11 @@ SNAPSHOT = {
     "GatedDeltaNet": [
         ["qk_l2norm", "KEYWORD_ONLY", 'True'],
         ["scale", "KEYWORD_ONLY", 'None'],
+    ],
+    "KPoolTopK": [
+        ["count", "POSITIONAL_OR_KEYWORD", None],
+        ["heads", "KEYWORD_ONLY", None],
+        ["pool", "KEYWORD_ONLY", None],
     ],
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
@@ -360,6 +365,11 @@ SNAPSHOT = {
     ],
     "openable": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "pool_prior": [
+        ["h", "POSITIONAL_OR_KEYWORD", None],
+        ["layer", "POSITIONAL_OR_KEYWORD", None],
+        ["prior", "POSITIONAL_OR_KEYWORD", None],
     ],
     "position": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
