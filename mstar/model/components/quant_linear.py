@@ -25,13 +25,16 @@ import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
 from torch import nn
 
 from mstar.engine.resources.lora.config import LoraTarget
 from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd, twin_class
+
+if TYPE_CHECKING:
+    from mstar.distributed.communication import CommGroup
 
 logger = logging.getLogger(__name__)
 
@@ -415,12 +418,16 @@ class AppliedLinears(NamedTuple):
     bf16_twin: nn.Module | None
 
 
-def quantize_at_load(module: nn.Module, settings: LinearSettings) -> AppliedLinears:
-    """Replace ``module``'s selected linears with ``QuantLinear``s, once its weights have loaded and any LoRA merged.
-    Under a step schedule, the bf16 steps get a copy of ``module`` taken before quantizing."""
+def quantize_at_load(
+    module: nn.Module, settings: LinearSettings, groups: Sequence[CommGroup | None] = (),
+) -> AppliedLinears:
+    """Put ``module``'s selected linears in the format, once its weights have loaded and any LoRA merged. Under a
+    step schedule, the bf16 steps get a copy of ``module`` taken before quantizing, which shares ``groups``, the
+    node's comm groups its layers hold, with ``module``."""
     selection = select_linears(module, settings)
     if not selection.names:
         return AppliedLinears((), None, None)
     selection.fmt.prepare_device(selection.device)
-    twin = copy.deepcopy(module) if settings.steps is not None else None
+    # The memo inline: it keeps every object it copied alive, and each bf16 weight has to go as its linear is quantized.
+    twin = copy.deepcopy(module, {id(g): g for g in groups if g is not None}) if settings.steps is not None else None
     return AppliedLinears(tuple(quantize_linears(module, selection)), settings.steps, twin)

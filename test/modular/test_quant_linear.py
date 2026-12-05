@@ -629,8 +629,8 @@ def _tiny_klein(monkeypatch, available: bool, **kwargs):
     real_deepcopy = __import__("copy").deepcopy
 
     def spy(x, memo=None):
-        # a tensor attribute's own deepcopy comes through here too, with a memo
-        if memo is None:
+        # a tensor attribute's own deepcopy comes through here too, with the memo the copy fills
+        if not memo:
             copies.append(x)
         return real_deepcopy(x, memo)
 
