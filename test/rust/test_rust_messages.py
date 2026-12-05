@@ -501,10 +501,33 @@ def test_the_api_key_is_taken_as_x_api_key_on_anthropics_routes_only(case):
         assert answer["error"]["message"] == "missing or invalid API key; send 'Authorization: Bearer <key>'"
 
 
+def _python_413(path, size):
+    """What the Python frontend's body limit answers a ``size``-byte body at ``path`` with, at 1 MiB."""
+    import asyncio
+
+    from mstar.api_server.body_limit import BodyLimitMiddleware
+
+    sent = []
+
+    async def app(scope, receive, send):
+        raise AssertionError("a body over the limit reached the route")
+
+    async def receive():
+        return {"type": "http.request", "body": b"", "more_body": False}
+
+    async def send(message):
+        sent.append(message)
+
+    scope = {"type": "http", "path": path, "headers": [(b"content-length", str(size).encode())]}
+    asyncio.run(BodyLimitMiddleware(app, max_bytes=1 << 20)(scope, receive, send))
+    assert sent[0]["status"] == 413
+    return json.loads(sent[1]["body"])
+
+
 def test_a_body_over_the_limit_is_an_anthropic_413():
-    """The body limit answers Anthropic's routes in Anthropic's shape (the
-    Python route answered this one in OpenAI's), and comes before the model is
-    asked whether it serves the route."""
+    """The body limit answers Anthropic's routes in Anthropic's shape, as the
+    Python frontend's does, and comes before the model is asked whether it
+    serves the route."""
     stub = _GlmStub()
     big = json.dumps(_body(system="x" * (2 << 20))).encode()
     with _glm_stack("glm52", stub, MSTAR_MAX_BODY_MB="1") as (port, _upload):
@@ -513,6 +536,7 @@ def test_a_body_over_the_limit_is_an_anthropic_413():
             assert (status, body["type"], body["error"]["type"], submitted) == (
                 413, "error", "request_too_large", None)
             assert "MSTAR_MAX_BODY_MB" in body["error"]["message"]
+            assert body == _python_413(path, len(big))
 
 
 def test_a_body_that_is_not_json_is_an_anthropic_400(servers):
