@@ -91,7 +91,9 @@ packages carry the same version in `packaging/aliases/*/pyproject.toml`. To
 release:
 
 1. Bump the version in all three pyproject files, and the aliases' `mstar-ai==` pin with it
-   (test/ci/test_alias_packages.py checks both), and land it on `main`.
+   (test/ci/test_alias_packages.py checks both). Freeze the docs for the release with
+   `python scripts/freeze_docs.py <version>` (docs/mintlify/CONTRIBUTING.md, Versions), and land
+   both on `main`.
 2. Publish a GitHub Release with a matching tag (e.g. `v0.3.0`). The workflow
    refuses a tag that does not match the version.
 3. The `Publish to PyPI` workflow builds the engine and the alias packages
