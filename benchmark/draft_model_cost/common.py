@@ -1,6 +1,6 @@
-"""Shared pieces of the draft-model and EAGLE-3 measurements (RFC #1186, "Phases"): a Qwen3 node on its
-checkpoint's real weights on the real Engine, captured, bf16; a stand-in drafter that makes a verifying node's
-step the target's verify alone; and per-step device timing.
+"""What `step_cost.py` measures with (RFC #1186, "Phases"): a Qwen3 node on its checkpoint's real weights on the
+real Engine, captured, bf16; a stand-in drafter that makes a verifying node's step the target's verify alone; and
+per-step device timing.
 
 The stand-in drafter proposes each row's anchor ``k`` times and keeps nothing: the verify step then runs the
 target's ``k + 1`` rows a request through the verify attention and sampler, and nothing of a drafter. Any Qwen3
@@ -70,14 +70,10 @@ class NullDrafterDecl(HostedDrafterDecl):
         return _NullDrafter(self.needs).to(device)
 
 
-def qwen3_model(path: str, k: int | None, prefill_buckets: list[int] | None = None, mode: str = "synchronous"):
-    """``Qwen3Model`` on ``path``; with ``k``, verifying ``k`` drafts a step through the stand-in drafter.
-    ``prefill_buckets``: the captured prompt ladder, in place of the node's."""
+def qwen3_model(path: str, k: int | None):
+    """``Qwen3Model`` on ``path``; with ``k``, verifying ``k`` drafts a step, synchronously, through the stand-in
+    drafter."""
     from mstar.model.qwen3.qwen3_model import Qwen3Model
-    from mstar.model.qwen3.submodules import Qwen3LMSubmodule
-
-    if prefill_buckets is not None:
-        Qwen3LMSubmodule.PREFILL_TOKEN_BUCKETS = sorted(prefill_buckets)
 
     draft = None
     if k is not None:
@@ -85,13 +81,13 @@ def qwen3_model(path: str, k: int | None, prefill_buckets: list[int] | None = No
             return NullDrafterDecl(cfg.num_draft_tokens, checkpoint_dir=str(self.local_dir))
 
         Qwen3Model._drafter = _drafter
-        draft = {"method": "dspark", "model": "stand-in", "num_draft_tokens": k, "mode": mode}
+        draft = {"method": "dspark", "model": "stand-in", "num_draft_tokens": k, "mode": "synchronous"}
     return Qwen3Model(model_path_hf=path, draft=draft)
 
 
-def engine(model, rows: list[int], max_num_pages: int = 1024, captured: bool = True):
+def engine(model, rows: list[int], max_num_pages: int = 1024):
     """The LLM node on the real Engine, its decode captures at ``rows``. 1024 pages of 128 tokens hold 64 rows of
-    about 1.1k tokens or one 32k prompt (Qwen3-8B: about 19 GB of KV)."""
+    about 1.1k tokens (Qwen3-8B: about 19 GB of KV)."""
     from mstar.distributed.communication import WorkerParallelGroups
     from mstar.engine.engine import Engine
     from mstar.engine.resources.kv import manager as manager_mod
@@ -104,8 +100,6 @@ def engine(model, rows: list[int], max_num_pages: int = 1024, captured: bool = T
     # an engine outside a worker has no transfer engine for its KV pool
     manager_mod.KVTransferManager = _StubTransfer
     Qwen3LMSubmodule.DECODE_CAPTURE_BATCH_SIZES = sorted(set(rows))
-    if not captured:
-        model.accelerator_graph = False
     precision = model.get_node_precision("LLM")
     sub = model.get_submodule("LLM", device="cuda", precision=precision)
     from mstar.model.base import serving_resources
@@ -120,8 +114,7 @@ def engine(model, rows: list[int], max_num_pages: int = 1024, captured: bool = T
         torch.device("cuda", torch.cuda.current_device()),
         transfer_engine_info=None, model=model, node_precisions={"LLM": precision},
     )
-    if captured:
-        eng.warmup()
+    eng.warmup()
     return eng
 
 

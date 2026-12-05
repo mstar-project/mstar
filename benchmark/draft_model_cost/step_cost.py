@@ -8,7 +8,7 @@ Per cell (rows, k):
 - drafter (a): ``k`` chained Qwen3-0.6B passes over the full ``k + 1``-row block each, under one plan (PR 1133's
   shape): ``k`` times one 0.6B verify-shaped step, measured the same way as the target's;
 - drafter (b): ``k`` chained passes of one query row each: ``k`` times one 0.6B decode step. Its ``k - 1`` plans past
-  (a)'s one are counted here, and priced by `plan_cost.py`.
+  (a)'s one are counted here, not timed.
 
 Device time per step is given two ways (`common.step_times`): summed kernel time, and CUDA-event wall time over
 the steps. A pass's ratio is the drafter's total over the target's step. Bytes are per step: weights read once a
