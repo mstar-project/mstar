@@ -106,8 +106,8 @@ turn re-reads everything read so far.
   "factoring pattern AN", "style pattern BN", "pattern CN"; "mstar philosophy §N"; "minimality";
   "mstar way" with the check (disguise, altitude or seam). Cite a rule by its label only: don't name
   people or say where a rule came from. Don't write a checklist of invariants, patterns or
-  principles; each miss becomes a finding or a question citing the rule. AGENTS.md's
-  "Design patterns that have worked" and "Performance ideas from past work" are not citable, and a
+  principles; each miss becomes a finding or a question citing the rule. The design
+  patterns in references/patterns.md and add-mstar-model's "Performance ideas from past work" are not citable, and a
   split request ("Splitting work across PRs") is a note, at most P3 and never blocking.
 
 ## 2. The bar
@@ -617,15 +617,13 @@ judgement, as the summary's status line counts them) and no skipped file. Otherw
 and asks for `/review` again; an open question and the design risk don't hold it back, though both
 still stop approval.
 
-The bot overrides the review's call in two cases: when the PR's last live test failed, was partial
-or left no valid verdict, the live test runs in full, with both kinds of check, whatever the review
-asked for, so a failure is never hidden behind a narrower run; and so does any call when the last
-pass didn't run on every GPU vendor this run needs (NVIDIA only, on a PR that names AMD hardware). An
-earlier live test that was unavailable (no GPUs, or a box that couldn't start the session) leaves
-your call as it is unless the last conclusive one before it failed, was partial or left no valid
-verdict; so does none at all. A re-review with `untestable` set (beyond what an AMD box covers) is
-exempt from both:
-that PR can't be approved, so a full run would rent GPUs for nothing. After a pass on an ancestor,
+The bot overrides the review's call in two cases, so a failure is never hidden behind a narrower
+run: the live test runs in full, with both kinds of check, when the PR's last live test failed, was
+partial or left no valid verdict, and when the last pass didn't run on every GPU vendor this run
+needs (NVIDIA only, on a PR that names AMD hardware). An unavailable earlier test (no GPUs, or a box
+that couldn't start the session) doesn't count: the last conclusive one before it decides, and with
+none your call stands. A re-review with `untestable` set (beyond what an AMD box covers) is exempt
+from both: that PR can't be approved, so a full run would rent GPUs for nothing. After a pass on an ancestor,
 a `targeted` run is told that commit and given its report. A `none` that stands starts no box; the PR's comment says "No GPU
 run" with your reason, and a person approves.
 
