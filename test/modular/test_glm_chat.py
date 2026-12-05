@@ -571,6 +571,68 @@ def test_process_prompt_renders_the_chat(make, tmp_path):
         m.process_prompt("hello", ["text"], ["text"])
 
 
+# What a GLM template reads of a chat, in a few branches: each turn in its role, a call's
+# arguments as an object, the tools, the thinking switch, and a refusal of its own.
+_GLM_LIKE_TEMPLATE = (
+    "{%- if messages[0].role == 'tool' -%}{{ raise_exception('a tool turn follows a call') }}{%- endif -%}"
+    "{%- for m in messages -%}<|{{ m.role }}|>{{ m.content or '' }}"
+    "{%- for c in m.tool_calls or [] -%}<tool_call>{{ c.function.name }}"
+    "{%- for k, v in c.function.arguments.items() -%}<arg_key>{{ k }}</arg_key><arg_value>{{ v }}</arg_value>"
+    "{%- endfor -%}</tool_call>{%- endfor -%}{%- endfor -%}"
+    "{%- for t in tools or [] -%}[{{ t.function.name }}]{%- endfor -%}"
+    "{%- if add_generation_prompt -%}<|assistant|>"
+    "{%- if enable_thinking is defined and not enable_thinking -%}<think></think>{%- else -%}<think>{%- endif -%}"
+    "{%- endif -%}")
+
+
+def _real_tokenizer():
+    """A transformers fast tokenizer built in memory (no download), a character a
+    token and each GLM tag one special token, under ``_GLM_LIKE_TEMPLATE``."""
+    tokenizers = pytest.importorskip("tokenizers")
+    transformers = pytest.importorskip("transformers")
+    # dense ids, so the special tokens added after them take ids of their own
+    vocab = {"[UNK]": 0, **{chr(i): i - 31 for i in range(32, 127)}}
+    tok = tokenizers.Tokenizer(tokenizers.models.WordLevel(vocab=vocab, unk_token="[UNK]"))
+    tok.pre_tokenizer = tokenizers.pre_tokenizers.Split(tokenizers.Regex("."), "isolated")
+    tok.decoder = tokenizers.decoders.Fuse()
+    t = transformers.PreTrainedTokenizerFast(tokenizer_object=tok, unk_token="[UNK]")
+    t.add_special_tokens({"additional_special_tokens": [
+        "<|system|>", "<|user|>", "<|assistant|>", "<|tool|>", "<think>", "</think>", "<tool_call>", "</tool_call>",
+        "<arg_key>", "</arg_key>", "<arg_value>", "</arg_value>"]})
+    t.chat_template = _GLM_LIKE_TEMPLATE
+    return t
+
+
+def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
+    """render_chat_template with transformers' own apply_chat_template, not a stand-in:
+    the ids are the rendered chat's, the switches pass, a forced call's prefix follows as
+    tokens, and the template's own refusal is a 400."""
+    pytest.importorskip("torch")
+    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, render_chat_template
+
+    tok = _real_tokenizer()
+    body = {"messages": [
+        {"role": "system", "content": "Be brief."}, {"role": "user", "content": "weather?"},
+        {"role": "assistant", "content": None, "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "sunny"}, {"role": "user", "content": "and Rome?"}]}
+    adapter = adapters.get_adapter("glm52")
+    mk = adapter.chat_to_request(_chat(**body, tools=[WEATHER], enable_thinking=False), tmp_path).model_kwargs
+    ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS)
+    assert tok.decode(ids.tolist()) == (
+        "<|system|>Be brief.<|user|>weather?<|assistant|><tool_call>get_weather<arg_key>city</arg_key>"
+        "<arg_value>Paris</arg_value></tool_call><|tool|>sunny<|user|>and Rome?[get_weather]"
+        "<|assistant|><think></think>")
+    assert ids.tolist() == tok.apply_chat_template(
+        mk["messages"], tools=mk["tools"], add_generation_prompt=True, return_dict=False, enable_thinking=False)
+    mk = adapter.chat_to_request(_chat(tools=[WEATHER], tool_choice="required"), tmp_path).model_kwargs
+    ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS).tolist()
+    assert tok.decode(ids).endswith("<|assistant|><think></think><tool_call>get_weather")
+    assert ids[-len("get_weather") - 1] == tok.convert_tokens_to_ids("<tool_call>")
+    with pytest.raises(ValueError, match="the chat template refused the chat: a tool turn follows a call"):
+        render_chat_template(tok, "", None, {"messages": [{"role": "tool", "content": "x"}]}, GLM_TEMPLATE_KWARGS)
+
+
 class _NoTemplateTokenizer(_RecordingTokenizer):
     chat_template = None
 
