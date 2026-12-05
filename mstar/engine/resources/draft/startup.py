@@ -275,12 +275,15 @@ def resolve_mode(
         blockers.append(why_not_async or "async scheduling is off for the node")
     if not resident_planning:
         blockers.append("resident planning is off (MSTAR_RESIDENT_PLANNING)")
+    from mstar.engine.resources.attn.config import FA3_VERIFY_MAX_SPAN
+
     lag, _ = draft_lag(decl, specs)
+    pass_refusal = lag is not None and decl.config.block <= FA3_VERIFY_MAX_SPAN
     for key, caps in node_capabilities(decl, specs).items():
         refusal = caps.async_verify_refusal
-        if refusal is not None and lag is not None and key == lag.attn_key:
-            # config's refusal (the flashinfer pin) only: every pass of a lagged drafter has an extent
-            # of its own, which only FA3 reads on the device
+        if refusal is not None and pass_refusal and key == lag.attn_key:
+            # within FA3's tested span, config's refusal is the flashinfer pin: every pass of a lagged drafter has
+            # an extent of its own, which only FA3 reads on the device. Past the span the spec's own reason stands
             refusal = ("a lagged drafter's passes are planned on the host on FlashInfer, and asynchronous "
                        "verify reads each pass's length on the device: verify_backend fa3")
         if refusal is not None:

@@ -346,3 +346,17 @@ def test_every_verify_step_hands_the_drafter_the_one_selector_the_engine_bound()
         ARNodeSubmodule.draft_verify_step(node, inputs, torch.zeros(2, dtype=torch.long),
                                           lambda block: TargetOutput(torch.zeros(block.shape[0], 5)))
     assert len(seen) == 3 and all(selector is share.select_pass for selector in seen)
+
+
+def test_past_fa3s_tested_span_a_lagged_drafter_is_synchronous_for_the_span():
+    """Past FA3's tested span (`FA3_VERIFY_MAX_SPAN`, k = 7) the node verifies on FlashInfer because of the span,
+    not because of where its passes are planned, so the reason it gives is the span's."""
+    from mstar.engine.resources.draft.config import DraftMode
+    from mstar.engine.resources.draft.startup import resolve_mode
+
+    k = 8
+    decl = VerifyNode(NODE, WALK, SimpleNamespace(num_draft_tokens=k, block=k + 1, mode=DraftMode.AUTO),
+                      DrafterNeeds(kv=DRAFT, lag=Lag(1, (2,) + (1,) * (k - 1))))
+    mode, reason = resolve_mode(decl, _specs(), True)
+    assert mode == DraftMode.SYNCHRONOUS
+    assert "untested above num_draft_tokens 7" in reason and "lagged drafter's passes" not in reason
