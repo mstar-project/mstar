@@ -22,6 +22,7 @@ Where the APIs differ:
 * A call cut off by ``max_tokens`` has no ``input``: the message leaves it
   out, and the stream ends inside its ``input_json_delta`` pieces.
 * Stop sequences match the answer's text, not the thinking or a call's input.
+  One that ends the reply is its ``stop_reason``, after a whole call too.
 """
 
 from __future__ import annotations
@@ -379,8 +380,12 @@ def prompt_tokens(model, text, input_modalities, output_modalities, prompt_parts
 
 
 def _stop(finish: reply.Finish) -> dict:
-    reason = _STOP_REASONS.get(finish.reason, "stop_sequence" if finish.stop_string is not None else "end_turn")
-    return {"stop_reason": reason, "stop_sequence": finish.stop_string}
+    """``stop_reason`` and ``stop_sequence``: a stop sequence that ended the reply
+    is the reason, after a whole call too, as Anthropic gives a ``stop_sequence``
+    with that reason only."""
+    if finish.stop_string is not None:
+        return {"stop_reason": "stop_sequence", "stop_sequence": finish.stop_string}
+    return {"stop_reason": _STOP_REASONS.get(finish.reason, "end_turn"), "stop_sequence": None}
 
 
 def _message(model_name, request_id, events) -> dict:

@@ -16,6 +16,7 @@
 //! * A call cut off by `max_tokens` has no `input`: the message leaves it out,
 //!   and the stream ends inside its `input_json_delta` pieces.
 //! * Stop sequences match the answer's text, not the thinking or a call's input.
+//!   One that ends the reply is its `stop_reason`, after a whole call too.
 
 mod reply;
 mod request;

@@ -389,6 +389,19 @@ def test_a_stop_sequence_ends_the_reply_and_is_named(client_and_stub):
     assert stub.ended == {stub.last_submit["request_id"]: "success"}  # a whole reply, served
 
 
+@pytest.mark.parametrize("stream", [False, True])
+def test_a_stop_sequence_after_a_whole_call_is_the_stop_reason(client_and_stub, stream):
+    """Anthropic gives a stop_sequence with that stop_reason only, so the stop that
+    ended the reply wins over the call before it."""
+    client, stub = client_and_stub
+    stub.next_chunks = _usage_chunks((b"Hm.</think>", 2), (CALL, 9), (b"Done. END and more", 4))
+    r = client.post("/v1/messages", json=_body(tools=[WEATHER], stop_sequences=["END"], stream=stream))
+    stop = _events(r.text)[-2]["delta"] if stream else r.json()
+    assert (stop["stop_reason"], stop["stop_sequence"]) == ("stop_sequence", "END")
+    if not stream:
+        assert [b["type"] for b in r.json()["content"]] == ["thinking", "tool_use", "text"]
+
+
 def test_a_call_cut_off_by_max_tokens_has_no_tool_use(client_and_stub):
     client, stub = client_and_stub
     stub.next_chunks = _usage_chunks((b"Hm.</think>", 2), (CALL[:60], 6), finish="length")
