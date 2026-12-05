@@ -1,0 +1,178 @@
+---
+title: "V-JEPA 2"
+description: "Encode a video into embeddings, or predict future video features from actions."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/vjepa2" />
+
+V-JEPA 2 turns a video into embeddings for a downstream model. V-JEPA 2-AC also takes actions and predicts the features of the frames that follow.
+
+<ModelGraphFigure
+  caption="V-JEPA 2"
+  nodes={[
+    { name: "video_encoder", role: "enc",
+      walks: [{ name: "prefill_video" }, { name: "prefill_video_encoder_only", out: "features" },
+        { name: "prefill_video_rollout" }, { text: "1 more that streams" }] },
+    { name: "predictor", role: "dec", walks: [{ name: "prefill_video", out: "features" }] },
+    { name: "rollout_predictor", role: "dec",
+      walks: [{ name: "prefill_video_rollout", loop: "once per step", out: "features" },
+        { text: "1 more that streams" }] },
+  ]}
+  edges={[
+    { from: "video_encoder", to: "predictor" },
+    { from: "video_encoder", to: "rollout_predictor" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="V-JEPA 2-AC"
+  nodes={[
+    { name: "video_encoder", role: "enc",
+      walks: [{ name: "prefill_video" }, { name: "prefill_video_encoder_only", out: "features" },
+        { name: "prefill_video_rollout" }, { name: "prefill_video_mpc" }, { text: "1 more that streams" }] },
+    { name: "predictor", role: "dec", walks: [{ name: "prefill_video", out: "features" }] },
+    { name: "rollout_predictor", role: "dec", keeps: ["KV pages"],
+      walks: [{ name: "prefill_video_rollout", loop: "once per step", out: "features" },
+        { text: "1 more that streams" }] },
+    { name: "ac_predictor_mpc", role: "dec", walks: [{ name: "prefill_video_mpc" }] },
+    { name: "mpc_scorer", role: "ctl", walks: [{ name: "prefill_video_mpc", out: "costs" }] },
+  ]}
+  edges={[
+    { from: "video_encoder", to: "predictor" },
+    { from: "video_encoder", to: "rollout_predictor" },
+    { from: "video_encoder", to: "ac_predictor_mpc" },
+    { from: "ac_predictor_mpc", to: "mpc_scorer" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-vjepa2"></a>
+<a id="run-vjepa2-ac"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="vjepa2" request="video-embeddings" checkpoints={[
+  {"key": "vjepa2", "label": "vjepa2-vitl-fpc64-256", "anchor": "run-vjepa2", "weights": "https://huggingface.co/facebook/vjepa2-vitl-fpc64-256",
+   "configs": [{"file": "vjepa2.yaml", "gpus": 1, "name": "Default"}]},
+  {"key": "vjepa2_ac", "label": "vjepa2-ac-vitg", "anchor": "run-vjepa2-ac", "weights": "https://github.com/facebookresearch/vjepa2", "extras": ["vjepa2_ac"], "request": "action-embeddings", "note": "No license is stated for the AC checkpoint, and the repository's code is MIT.",
+   "configs": [{"file": "vjepa2_ac.yaml", "gpus": 1, "name": "Default"}]}
+]} />
+
+## Send a request {#request}
+
+### Encode a video {#video-embeddings}
+
+Supply `input.mp4`. The reply holds raw float32 features under the `video` output modality. With `skip_predictor`, as here, they are the encoder's features, shaped `[tokens, 1024]` for this checkpoint: 256 tokens per pair of frames, so 8,192 for the default 64 sampled frames. Without `skip_predictor`, the predictor also runs and returns its prediction of every token's features, in the same shape.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.generate(
+    video='input.mp4',
+    input_modalities=('video',),
+    output_modalities=('video',),
+    skip_predictor=True,
+)
+Path("features.f32").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "video"))
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  -F files=@input.mp4 \
+  --form-string input_modalities=video \
+  --form-string output_modalities=video \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"skip_predictor":true}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("features.f32", "wb") as file:
+    for chunk in outputs["video"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+### Predict future video features {#action-embeddings}
+
+Supply eight video frames in `input.mp4` and a trajectory with four rows of seven values. The zero-action example runs a four-step rollout. Both calls write the predicted float32 latents.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+trajectory = [[0.0] * 7 for _ in range(4)]
+reply = client.generate(
+    video='input.mp4',
+    input_modalities=('video',),
+    output_modalities=('video',),
+    rollout_horizon=4,
+    actions=trajectory,
+    states=trajectory,
+)
+Path("features.f32").write_bytes(next(part["bytes"] for part in reply.raw if part["modality"] == "video"))
+```
+
+**curl**
+
+```bash
+python3 - <<'PY'
+import json
+trajectory = [[0.0] * 7 for _ in range(4)]
+with open("settings.json", "w") as file:
+    json.dump({'rollout_horizon': 4, 'actions': trajectory, 'states': trajectory}, file)
+PY
+curl -fsS http://localhost:8000/generate \
+  -F files=@input.mp4 \
+  --form-string input_modalities=video \
+  --form-string output_modalities=video \
+  --form-string streaming=false \
+  -F 'model_kwargs=<settings.json' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("features.f32", "wb") as file:
+    for chunk in outputs["video"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+### Score candidate actions {#score-actions}
+
+Model predictive control (MPC) plans a robot's next move by predicting where each of several candidate action sequences leads, then picking the one that ends closest to a goal. With `mpc: true`, V-JEPA 2-AC predicts the features for K candidates in one pass and scores each against the goal's features. Send the context clip as in the example above, with these `model_kwargs`:
+
+| Field | Shape | Contents |
+|---|---|---|
+| `mpc` | | `true` |
+| `actions`, `states` | `[K, T, 7]` | K candidate trajectories. T is half the frames the encoder reads, and it reads at most 64. An eight-frame clip gives 4. |
+| `goal_hidden` | `[N, 1408]` or `[1, N, 1408]` | The goal's features. N is the context clip's token count, 256 per pair of frames, so 1024 for eight frames. |
+
+Get `goal_hidden` from an encoder-only call (`skip_predictor: true`) on a clip of the goal with as many frames as the context clip. The AC model asks for `actions` and `states` on that call too, and doesn't use them. The goal travels as JSON in `model_kwargs`, so keep clips short: a 64-frame goal is about 11.5 million numbers, which can exceed the 128 MB default of `MSTAR_MAX_BODY_MB`. For a smoke test, `goal_hidden_fill` takes one number and fills a goal the size of a 64-frame clip with it.
+
+Ask for `output_modalities` `scalar,tensor,video`. Each output comes back as raw bytes:
+
+| Modality | Output |
+|---|---|
+| `scalar` | `best_index`, the candidate with the lowest cost, as one int64. |
+| `tensor` | `costs`, one float32 per candidate: the mean absolute difference between its predicted features and the goal's. |
+| `video` | `predicted_hidden`, every candidate's predicted features, `[K, N, 1408]` float32. |
+
+## Limits {#limits}
+
+- V-JEPA 2 returns embeddings for sampled video frames, not a playable video. So does V-JEPA 2-AC, which also needs action and state trajectories at least as long as its rollout horizon.
+- No OpenAI routes. See [Native-only models](/models#no-openai-adapter).

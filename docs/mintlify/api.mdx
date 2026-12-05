@@ -1,6 +1,7 @@
 ---
 title: "Python SDK reference"
 description: "Look up client methods, stream events and the binary format of returned media."
+sidebarTitle: "Python SDK"
 ---
 
 `MStarClient` wraps `POST /generate` and ships with `mstar-ai`. Create one client per server address and reuse its session. For a first request, see [Send requests](/clients#python-sdk).
@@ -20,13 +21,13 @@ client = MStarClient("http://localhost:8000", timeout=600)
 | `session` | new `requests.Session` | Supply your own session for pooling or proxies. |
 | `api_key` | `MSTAR_API_KEY` | Bearer credential for authenticated routes. |
 | `prefer_binary` | `False` | Request binary frames when streaming. Video-frame output already requests them. |
-| `enable_nvtx` | `False` | Record NVTX ranges around CUDA-client reads and decodes. |
+| `enable_nvtx` | `False` | Record NVTX ranges around the client's stream reads and chunk decodes, for profiling with Nsight. |
 
 ## Choose a method {#methods}
 
 | Method | Result |
 | --- | --- |
-| `generate(...)` | `GenerateResult`. Set `stream=True` for an iterator of events. Accepts `text`, `images`, `audio`, `video` and the desired `output_modalities`. |
+| `generate(...)` | `GenerateResult`. Set `stream=True` for an iterator of events. Accepts `text`, `images`, `audio`, `video`, `input_modalities`, the desired `output_modalities` and a `request_id`. |
 | `stream(**kwargs)` | Iterator over the same request as `generate(..., stream=True)`. |
 | `chat(prompt, ...)` | `GenerateResult` or stream. Accepts images, audio and output modalities. |
 | `generate_image(prompt, **kwargs)` | First generated image as bytes. |
@@ -36,7 +37,7 @@ client = MStarClient("http://localhost:8000", timeout=600)
 | `voices()` | Preset voice IDs from `/v1/audio/voices`, when available. |
 | `health()` | Boolean readiness result. |
 
-Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/clients#generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
+Supply media as a path, raw bytes or `(filename, bytes)`. Give an explicit filename for formats whose extension matters. Additional keywords become [model generation parameters](/reference/generation-parameters). A refused request raises `requests.HTTPError`. For streams this happens when iteration begins. A server-side failure after streaming starts raises `RuntimeError` during iteration.
 
 ## Read results {#result-types}
 
@@ -49,7 +50,7 @@ A completed `GenerateResult` exposes `.request_id`, `.text`, `.images` and `.aud
 | `AudioChunk` | `.pcm` contains PCM16 samples. Read `.sample_rate` and `.metadata`. |
 | `VideoFrameChunk` | `.to_numpy()` returns a read-only uint8 array shaped `[frame_count, height, width, 3]`. Read `.fps` for playback. |
 
-All four events carry `.metadata`. For completed audio, `AudioBuffer.to_wav(path)` preserves the stream’s sample rate and channels. `to_numpy()` returns int16 samples. For completed images, use `GenerateResult.save_image(path, index=0)`.
+All four events carry `.metadata`. For completed audio, `AudioBuffer.to_wav(path)` preserves the stream’s sample rate and channels, and `GenerateResult.save_audio(path)` writes the same file. `AudioBuffer.to_numpy()` returns int16 samples. For completed images, use `GenerateResult.save_image(path, index=0)`.
 
 ## Source {#source}
 
