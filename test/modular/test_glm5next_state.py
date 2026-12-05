@@ -22,8 +22,9 @@ sys.path.insert(0, "test/modular")
 
 import pytest
 import torch
-import yaml
 from request_walks import walk_runtime
+from test_glm_configs import DEPLOYMENTS as GLM_DEPLOYMENTS
+from test_glm_configs import _config as glm_config
 from test_state_ports import _assert_equal_per_key, _assert_steps_equal, _compute_dtype, _published, _StubResource
 
 from mstar.engine.resources.attn.config import AttentionConfig, AttentionSpec, AttentionStep, AttnBackend
@@ -153,16 +154,17 @@ def test_specs_equal_the_hand_written_ones_apart_from_the_named_differences(vari
 
 
 def test_the_published_configs_are_the_two_shipped_ones():
-    assert {path.stem for path in _published("Glm5NextModel")} == {
-        "glm5_next_tp8", "glm5_next_tp8_mtp", "glm5_next_tp8_longctx", "glm5_next_tp8_longctx_mtp",
-    }, (
+    assert {path.stem for path in _published("Glm5NextModel")} == {"glm5_next_tp8", "glm5_next_tp4"}, (
         "a config here that the port never compares would change with no test noticing"
     )
 
 
-@pytest.mark.parametrize("path", _published("Glm5NextModel"), ids=lambda path: path.stem)
-def test_specs_equal_the_hand_written_ones_on_every_published_config(path):
-    deployment = yaml.safe_load(path.read_text())
+@pytest.mark.parametrize(
+    "name, overrides", [d for d in GLM_DEPLOYMENTS if d.values[0].startswith("glm5_next")],
+)
+def test_specs_equal_the_hand_written_ones_on_every_published_config(name, overrides):
+    """Each shipped config, plain and with each override docs/mintlify/models/glm.mdx gives for it."""
+    deployment = glm_config(name, overrides)
     model = Glm5NextModel("x", **deployment["model_kwargs"])
     expected = _reference(model)
     apply_yaml_overrides(expected, deployment)
