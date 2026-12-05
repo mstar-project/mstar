@@ -2,9 +2,9 @@
 
 The hand-written specs and steps below are the reference, copied from the model as it stood before the port, so the
 adapter can't pass by agreeing with itself. The differences: MTP's draft seed is its own Value's pool, where the KDA
-pool held it as two blocks, and the prefill rewrites it, so a prefix hit restores nothing of it; and on ``reduced`` the
-latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
-kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
+pool held it as two blocks (and #1117 its reply's budget as a third, ``mtp_budget``), and the prefill rewrites it, so a
+prefix hit restores nothing of it; and on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written
+one kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
 
 Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with two more: the DSA
 resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``; and ``dsa_shard_prefill`` is the
@@ -144,6 +144,7 @@ def _reference(model: Glm5NextModel) -> list:
                 "token": RecurrentBlockConfig(shape=(), dtype=torch.long),
                 "hidden": RecurrentBlockConfig(shape=(cfg.hidden_size,), dtype=model.kda_conv_dtype),
                 "draft": RecurrentBlockConfig(shape=(), dtype=torch.long),
+                "budget": RecurrentBlockConfig(shape=(2,), dtype=torch.long),
             },
         )))
     return specs
@@ -297,7 +298,7 @@ def test_a_decode_row_from_prepare_inputs_has_the_template_row_s_span(k):
         request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={PROMPT_LEN: 5},
     )
     # under MTP the row's input token is in the seed, and the loop carries the count alone
-    signals = {COUNT: [torch.tensor([5, 0, 16, 1, 5])]} if k else {"text_inputs": [torch.tensor([7])]}
+    signals = {COUNT: [torch.tensor([[12, 1]])]} if k else {"text_inputs": [torch.tensor([7])]}
     row = node.prepare_inputs("decode", info, signals)
     declared, real = (node.declare_step("decode", ["a"], [one]) for one in (template, row))
     assert (declared.segments, declared.state) == (real.segments, real.state), (
@@ -308,19 +309,33 @@ def test_a_decode_row_from_prepare_inputs_has_the_template_row_s_span(k):
             node.prepare_inputs("decode", info, {"text_inputs": [torch.tensor([7, 8])]})
 
 
-def test_only_the_first_decode_step_reads_the_prompt_length():
-    """The walk plan puts the prompt's length in the decode steps' metadata, and a verify step's stop and its context
-    check both read it. The first decode step puts it on the count edge, where the steps after it read it."""
+class _OnTheDevice:
+    """A count edge's row as the step before left it, on the device: reading it on the host waits for that step."""
+
+    def tolist(self):
+        raise AssertionError("prepare_inputs read the count edge, which waits for the step before it to run")
+
+    def __getattr__(self, name):
+        raise AssertionError(f"prepare_inputs read the count edge's {name}")
+
+
+def test_a_verify_step_checks_its_context_without_reading_the_count_edge():
+    """The count edge is the step before's budget, on the device until that step has run, so preparing the next step
+    reads none of it: the context check counts one token a step (the fewest a step sends) past the prompt's length,
+    which the walk plan puts in the decode steps' metadata."""
     node = _node(_model("reduced", 3, kda_conv_dtype=torch.float32))
+    limit, block = node.config.context_limit, node.mtp_block
     info = SimpleNamespace(
-        request_id="r", resource_configs={}, dynamic_loop_iter_counts={}, step_metadata={PROMPT_LEN: 5},
+        request_id="r", resource_configs={}, dynamic_loop_iter_counts={"decode_loop": 2}, step_metadata={PROMPT_LEN: 5},
     )
-    signals = {COUNT: [torch.tensor([1, -1, 16, 1, -1])]}
-    first = node.prepare_inputs("decode", info, signals)
-    assert first.kwargs == {"emitted": 1, "max_tokens": 16, "ignore_eos": 1, "prompt_len": 5}
-    info.step_metadata = {}
-    later = node.prepare_inputs("decode", info, {**signals, COUNT: [torch.tensor([4, 0, 16, 1, 5])]})
-    assert later.kwargs["prompt_len"] == 5, "a later step would read the prompt's length through its info again"
+    signals = {COUNT: [_OnTheDevice()]}
+    assert node.prepare_inputs("decode", info, signals).input_seq_len == block
+    # two steps in: three tokens sent at least, so the context is the prompt, two of them and the block
+    info.step_metadata = {PROMPT_LEN: limit - 2 - block}
+    node.prepare_inputs("decode", info, signals)
+    info.step_metadata = {PROMPT_LEN: limit - 1 - block}
+    with pytest.raises(RuntimeError, match="exceeds"):
+        node.prepare_inputs("decode", info, signals)
 
 
 def test_an_mtp_decode_row_loops_back_its_count_alone():
@@ -329,6 +344,6 @@ def test_an_mtp_decode_row_loops_back_its_count_alone():
     model = _model("reduced", 3, kda_conv_dtype=torch.float32)
     consumed = walk_runtime(model.get_graph_walk_graphs()).get_consumed_edges("LLM", "LLM", "decode")
     assert {name for name, _ in consumed} == {COUNT}, "the decode loop carries a second edge a row"
-    node, row = _node(model), {"new_token": [torch.tensor([11, 12])], COUNT: [torch.tensor([3, 0, 16, 1, 5])]}
+    node, row = _node(model), {"new_token": [torch.tensor([11, 12])], COUNT: [torch.tensor([[12, 1]])]}
     node.postprocess("r", SimpleNamespace(), row)
     assert set(row) == {"new_token", COUNT}, f"a verify step's row outputs {sorted(row)}"

@@ -35,7 +35,7 @@ from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights
 from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import ARNodeInputs
 from mstar.utils.device import DeviceCapability
-from mstar.worker.host_copies import HostCopies
+from mstar.worker.host_copies import HostCopies, crop_to_spans
 
 MAX_TOKENS = 64
 _PATHS = pytest.mark.parametrize("long_context", [False, True], ids=["dense", "dsa"])
@@ -151,6 +151,9 @@ def _step(engine: Engine, walk: str, inputs: dict[str, dict], decode_iter: int =
     cpu = torch.device("cpu")
     host, rows = HostCopies(cpu, DeviceCapability.of(cpu)).prematerialize_for_check_stop(
         outputs, None, request_ids=batch.request_ids)
+    if outputs.output_spans:
+        # a verify step's tokens, cut as the worker cuts them once the step has run
+        crop_to_spans(outputs)
     engine.step_finished(batch, host, host_rows=rows)
     engine.check_stop_for_batch(batch, host, host_rows=rows)
     return outputs.per_rid_outputs
