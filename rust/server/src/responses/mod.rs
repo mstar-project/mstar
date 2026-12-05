@@ -4,9 +4,10 @@
 //! server-sent events ([`reply`]). What needs state or a server this does not
 //! have (`previous_response_id`, `conversation`, `store: true`, built-in and
 //! custom tools), constrained decoding (a `strict` schema, structured output),
-//! images and files are a 400, as are unknown fields. `metadata`,
-//! `client_metadata`, `user`, `prompt_cache_key`, `safety_identifier` and
-//! `stream_options` are hints and drop.
+//! images and files are a 400, as are unknown fields. `metadata` comes back in
+//! the response object and reaches nothing else; `client_metadata`, `user`,
+//! `prompt_cache_key`, `safety_identifier` and `stream_options` are hints and
+//! drop.
 //!
 //! Where the APIs differ:
 //! * Reasoning comes back as a `reasoning` item's `reasoning_text` content,
