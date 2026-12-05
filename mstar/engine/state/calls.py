@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
-from mstar.engine.resources.step import Segment, StepHandle
+from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
@@ -283,6 +283,9 @@ class ArrayHandle(StepHandle):
             _positions(self, "a step sets advance or position_ids, and the array declares no positions")
         if declared.eager_add and not self.takes_eager_add:
             raise self._refusal("a step sets eager_add, and this array's calls run only in the forward")
+        if declared.eager_add and ctx.graph_walk == PIECEWISE_WALK:
+            # its replay counts its rows as given entries (`commit_step`), so nothing would check those calls ran
+            raise self._refusal("a region's step sets eager_add, and a region's calls run in its graph")
         if declared.starts and self.array.start_lengths is None:
             raise self._refusal("a step names starts, and the array declares no start_lengths")
         self._check_storage(declared, segments, ctx)
