@@ -282,10 +282,11 @@ def test_a_padding_rows_unwritten_conv_output_stays_out_of_the_real_rows(monkeyp
     _check(out, twin)
 
 
-def _state_pair(stage: bool, monkeypatch, device: str = "cuda", rows: int = 1):
+def _state_pair(stage: bool, monkeypatch, device: str = "cuda", rows: int = 1, geometry=None):
     """Two pools and GDN resources on the device, FlashInfer's kernels, the
     staged input path or the eager one: one verifies, one runs plainly. Each
-    holds requests ``0 .. rows - 1``."""
+    holds requests ``0 .. rows - 1``. ``geometry`` defaults to one key head and
+    two value heads."""
     from mstar.engine.resources.base import EngineResourceInfo
     from mstar.engine.resources.linear_attn import gdn as gdn_mod
     from mstar.engine.resources.linear_attn.base import LinearAttnManager
@@ -296,7 +297,9 @@ def _state_pair(stage: bool, monkeypatch, device: str = "cuda", rows: int = 1):
     # the staged path is gated to SM100 by measurement, not by what it computes
     monkeypatch.setattr(gdn_mod, "gdn_stage_applies", lambda device, geometry: stage)
     device = torch.device(device)
-    geometry = DeltaNetGeometry(num_k_heads=1, num_v_heads=2, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
+    geometry = geometry or DeltaNetGeometry(
+        num_k_heads=1, num_v_heads=2, head_k_dim=128, head_v_dim=128, conv_kernel_size=4,
+    )
     pairs = []
     for verifies in (True, False):
         pool_spec = RecurrentStateSpec("gdn_state", {"LLM"}, RecurrentStateConfig(
@@ -441,14 +444,22 @@ def test_the_rerun_leaves_the_state_of_the_kept_tokens_alone(monkeypatch, device
     assert _rel(vpool.block("state", 0)[slot], wrong) > 20 * STATE_REL
 
 
+# Qwen3.5-9B's GDN layer: 16 key heads and 32 value heads of 128
+QWEN3_5_9B_GDN = dict(num_k_heads=16, num_v_heads=32, head_k_dim=128, head_v_dim=128, conv_kernel_size=4)
+
+
 @pytest.mark.parametrize("device", ["cpu", "cuda"])
 @pytest.mark.parametrize("rows", [16, 32, 64])
 def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows):
     """The rerun at 16 rows and more, where the multi-token kernel runs its
     wider-batch path, each row accepting a different count: every row's state
-    is finite and that of its prompt and kept tokens, to `STATE_REL`. Guards
-    `CLOSED_GATE`'s finite value, since -inf gave NaN on that path (why is a
-    hypothesis). The CPU case runs `gdn_cpu`'s stand-ins, which checks the test itself."""
+    is finite and that of its prompt and kept tokens, to `STATE_REL`. On CUDA it
+    runs at Qwen3.5-9B's geometry: `CLOSED_GATE = -inf` gave NaN there once rows
+    times value heads pass 128, and passed at two value heads (why is a
+    hypothesis). The CPU case runs `gdn_cpu`'s stand-ins at the small geometry,
+    which checks the test itself."""
+    from mstar.engine.resources.recurrent.config import DeltaNetGeometry
+
     if device == "cpu":
         import gdn_cpu
 
@@ -457,7 +468,8 @@ def test_the_rerun_keeps_finite_states_at_wide_batches(monkeypatch, device, rows
         pytest.skip(reason)
     from types import SimpleNamespace
 
-    geometry, ((vpool, verifier), _) = _state_pair(False, monkeypatch, device, rows=rows)
+    wide = DeltaNetGeometry(**QWEN3_5_9B_GDN) if device == "cuda" else None
+    geometry, ((vpool, verifier), _) = _state_pair(False, monkeypatch, device, rows=rows, geometry=wide)
     gen = torch.Generator(device=device).manual_seed(rows)
     activations = torch.float32 if device == "cpu" else torch.bfloat16
 
