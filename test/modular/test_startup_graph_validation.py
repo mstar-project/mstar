@@ -956,7 +956,12 @@ def _qwen3(name, model_kwargs, tmp_path, monkeypatch):
         return str(path)
 
     monkeypatch.setattr(huggingface_hub, "snapshot_download", snapshot)
-    return _constructed(name, model_kwargs)
+    model = _constructed(name, model_kwargs)
+    draft = model_kwargs.get("draft")
+    if draft is not None:
+        # the hub id's local snapshot is what build loads and the prefix-cache root reads
+        assert model.drafter_decl.checkpoint_dir == snapshot(draft["model"])
+    return model
 
 
 def _default(name, model_kwargs, tmp_path, monkeypatch):

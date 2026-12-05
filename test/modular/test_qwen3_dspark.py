@@ -409,6 +409,7 @@ _CHECKPOINT = {
 def test_the_checkpoints_config_parses():
     config = DSparkConfig.from_hf(_CHECKPOINT)
     assert config.taps == (2, 10, 18, 26, 34) and config.block_size == 7 and config.rope_theta == 1e6
+    assert config.mask_token_id == 151669
 
 
 @pytest.mark.parametrize("change, message", [
@@ -708,22 +709,54 @@ def test_the_taps_are_kept_in_the_dtype_the_node_runs_in(ckpt):
         TapResource.build(spec, EngineResourceInfo(device=cpu))
 
 
-def test_the_prefix_cache_is_rooted_in_the_drafters_weights(tmp_path):
-    """Prompt pages hold the drafter's KV layers: another drafter checkpoint (same shapes) must not hit them. The
-    model hands the engine the local directory its draft block resolved to (`DrafterDecl.checkpoint_dir`), and the
-    root reads it as it reads the target's: another drafter, or the same one with a shard resized, roots apart."""
-    def root(target, dspark):
-        model = make_model(target, draft_block(dspark, 3))
-        assert model.verify_nodes()[0].checkpoint_dir == str(dspark)
+def test_the_prefix_cache_is_rooted_in_the_drafters_weights(tmp_path, monkeypatch):
+    """Prompt pages hold the drafter's KV layers, so another drafter checkpoint must not hit them. The model hands
+    the engine the local directory its draft block resolved to (`DrafterDecl.checkpoint_dir`), and the root reads it
+    as it reads the target's: another drafter roots apart, and so does one draft block whose directory's weights
+    changed, which only ``checkpoint_dir`` tells apart."""
+    import huggingface_hub
+
+    def root(target, block):
+        model = make_model(target, block)
         return engine(model, prefix_cache=True)._resources["kv_cache"]._prefix_root
 
-    target, a = write_checkpoints(tmp_path / "a", dspark={"markov_rank": 8})
-    _, c = write_checkpoints(tmp_path / "c", dspark={"markov_rank": 16})
-    first = root(target, a)
-    assert root(target, a) == first
-    assert root(target, c) != first
-    (a / "model.safetensors").write_bytes(b"x" * 10)  # the same path, a shard of another size
-    assert root(target, a) != first
+    target, a = write_checkpoints(tmp_path / "a")
+    _, c = write_checkpoints(tmp_path / "c", dspark={"markov_rank": 16})  # another drafter: a wider Markov head
+    first = root(target, draft_block(a, 3))
+    assert root(target, draft_block(a, 3)) == first
+    assert root(target, draft_block(c, 3)) != first
+
+    # one hub id, its snapshot's shard changed: the same method and the same block, a different checkpoint_dir
+    _, snapshot = write_checkpoints(tmp_path / "hub")
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda repo_id, **kwargs: str(snapshot))
+    hub = {"method": "dspark", "model": "org/drafter", "num_draft_tokens": 3, "mode": "synchronous"}
+    (snapshot / "model.safetensors").write_bytes(b"x" * 10)
+    before = root(target, hub)
+    (snapshot / "model.safetensors").write_bytes(b"x" * 20)
+    assert root(target, hub) != before
+
+
+def test_build_loads_the_snapshot_whose_config_the_model_read(tmp_path, monkeypatch):
+    """A local checkpoint is loaded where it is; a hub id's weights are fetched at the commit its config was read at
+    (the snapshot directory's name), so the weights and the prefix-cache root read one snapshot."""
+    import huggingface_hub
+
+    target, dspark = write_checkpoints(tmp_path)
+    assert make_model(target, draft_block(dspark, 3)).drafter_decl._weights_dir() == dspark
+    calls = []
+    snapshot = tmp_path / "snapshots" / "0123abcd"
+
+    def download(repo_id, **kwargs):
+        calls.append(kwargs.get("revision"))
+        snapshot.mkdir(parents=True, exist_ok=True)
+        (snapshot / "config.json").write_text((dspark / "config.json").read_text())
+        return str(snapshot)
+
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", download)
+    hub = {"method": "dspark", "model": "org/drafter", "num_draft_tokens": 3, "mode": "synchronous"}
+    decl = make_model(target, hub).drafter_decl
+    assert decl.checkpoint_dir == str(snapshot) and calls == [None]
+    assert decl._weights_dir() == snapshot and calls == [None, "0123abcd"]
 
 
 # min_tokens and repetition_window: the scaffold forwards neither (`SAMPLING_KEYS`)

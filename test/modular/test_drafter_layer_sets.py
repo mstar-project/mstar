@@ -51,6 +51,8 @@ def test_a_dspark_drafters_pool_layout(tmp_path):
     assert _facts(eng, drafter.backbone.layers[0].self_attn.attend._layer_offset) == EXPECTED
     root = eng._resources["kv_cache"]._prefix_root
     assert root is not None and engine(model, prefix_cache=True)._resources["kv_cache"]._prefix_root == root
+    # the drafter is in it: the same target without a draft block roots elsewhere
+    assert engine(make_model(target), prefix_cache=True)._resources["kv_cache"]._prefix_root != root
 
 
 @pytest.mark.parametrize("page_size", [32, 128])

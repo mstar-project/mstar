@@ -18,7 +18,6 @@ pytest.importorskip("triton")
 from qwen3_cpu import draft_block, make_model, write_checkpoints  # noqa: E402
 
 from mstar.engine.resources.kv.config import LayerSetSlot  # noqa: E402
-from mstar.engine.state import Draft  # noqa: E402
 from mstar.engine.state.adapters import node_handles  # noqa: E402
 from mstar.engine.state.analysis import declaration_digests  # noqa: E402
 from mstar.model.base import serving_resources  # noqa: E402
@@ -43,14 +42,6 @@ class _Stub:
 
     def run(self, q, k=None, v=None, label=None):
         return q
-
-
-def test_the_declared_draft_names_the_models_drafter_and_block(model):
-    """The Draft holds what the model knows; the block it parsed and the drafter it built come from the hooks."""
-    (draft,) = [declared for declared in model.declare_state() if isinstance(declared, Draft)]
-    assert model.draft_config() is model.draft and model.drafter() is model.drafter_decl
-    assert draft.num_layers == model.config.num_hidden_layers
-    assert model.drafter_decl.checkpoint_dir is not None
 
 
 def test_a_drafting_deployment_builds_its_specs_handles_and_digests(model):

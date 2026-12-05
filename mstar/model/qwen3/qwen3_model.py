@@ -70,8 +70,8 @@ class Qwen3Model(DeclaredDecoderModel):
                 "which it was trained on after the final norm; the target's taps read the stream before it"
             )
         # its query heads and RoPE base are checked at startup (`geometry_problems`)
-        # `checkpoint` is what `build` downloads; `checkpoint_dir`, the local directory the hub id resolved to,
-        # is what the prefix-cache root reads (`drafter_identity`)
+        # `checkpoint_dir`, the local directory the block's `model` resolved to, is where `build` loads the
+        # weights from and what the prefix-cache root reads (`drafter_identity`)
         return DSpark(
             dspark, draft.num_draft_tokens, kv_key=KV_CACHE, pos_key=ROPE, checkpoint=draft.model,
             cache_dir=self.cache_dir, checkpoint_dir=str(directory),
