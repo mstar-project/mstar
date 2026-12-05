@@ -2871,7 +2871,10 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># Imported here because the adapters load the resources' Triton kernels, which importing mstar.model must not need.</span>
     <span class="kn">from</span><span class="w"> </span><span class="nn">mstar.engine.state.adapters</span><span class="w"> </span><span class="kn">import</span> <span class="n">state_steps</span>
 
-    <span class="k">return</span> <span class="n">state_steps</span><span class="p">(</span><span class="n">step</span><span class="p">,</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">submodule</span><span class="p">,</span> <span class="s2">"state_handles"</span><span class="p">,</span> <span class="p">{}),</span> <span class="n">graph_walk</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"graph_walk"</span><span class="p">))</span></div>
+    <span class="k">return</span> <span class="n">state_steps</span><span class="p">(</span>
+        <span class="n">step</span><span class="p">,</span> <span class="nb">getattr</span><span class="p">(</span><span class="n">submodule</span><span class="p">,</span> <span class="s2">"state_handles"</span><span class="p">,</span> <span class="p">{}),</span> <span class="n">graph_walk</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"graph_walk"</span><span class="p">),</span>
+        <span class="n">leased</span><span class="o">=</span><span class="n">kwargs</span><span class="o">.</span><span class="n">get</span><span class="p">(</span><span class="s2">"slot_lease"</span><span class="p">)</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">,</span>
+    <span class="p">)</span></div>
 
 
 

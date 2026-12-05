@@ -1795,7 +1795,7 @@ window.runMermaid = runMermaid;</script>
             <span class="k">return</span> <span class="p">{}</span>
         <span class="n">caps</span><span class="p">,</span> <span class="n">room</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">loop_caps</span> <span class="ow">or</span> <span class="p">{},</span> <span class="p">{}</span>
         <span class="k">for</span> <span class="n">layout</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv_layout</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">values</span><span class="p">():</span>
-            <span class="k">if</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span><span class="p">:</span>
+            <span class="k">if</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span><span class="o">.</span><span class="n">can_release</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span><span class="p">):</span>
                 <span class="k">continue</span>
             <span class="k">for</span> <span class="n">loop</span><span class="p">,</span> <span class="n">slots</span> <span class="ow">in</span> <span class="n">layout</span><span class="o">.</span><span class="n">growth</span><span class="p">:</span>
                 <span class="n">n</span> <span class="o">=</span> <span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span> <span class="o">-</span> <span class="n">layout</span><span class="o">.</span><span class="n">positions</span><span class="p">(</span><span class="n">caps</span><span class="p">)</span> <span class="o">+</span> <span class="n">slots</span> <span class="o">*</span> <span class="n">caps</span><span class="p">[</span><span class="n">loop</span><span class="p">])</span> <span class="o">//</span> <span class="n">slots</span>
@@ -1819,17 +1819,26 @@ window.runMermaid = runMermaid;</script>
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.kv.config.html#mstar.engine.resources.KVReqConfig.validate">[docs]</a>
     <span class="k">def</span><span class="w"> </span><span class="nf">validate</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">spec</span><span class="p">:</span> <span class="s2">"KVSpec | None"</span> <span class="o">=</span> <span class="kc">None</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""``ValueError`` (a 400) when a label would hold more positions at the request's caps</span>
-<span class="sd">        than its pool's ``max_seq_len``. A label under retention is left out, since Cosmos3,</span>
-<span class="sd">        the one model that declares one, computes its positions in each forward.</span>
+<span class="sd">        than its pool's ``max_seq_len``. A label whose retention can release entries is left out,</span>
+<span class="sd">        since its positions outrun what it keeps.</span>
 
 <span class="sd">        Also when the labels ``spec.nodes`` open would hold more pages at the caps than the pool</span>
 <span class="sd">        has for requests. The pool admits a preemptible request on its prompt alone, so a request this</span>
-<span class="sd">        large would be admitted and then could not finish even alone in an empty pool."""</span>
+<span class="sd">        large would be admitted and then could not finish even alone in an empty pool.</span>
+
+<span class="sd">        ``RuntimeError`` (the model's fault, a 500) when ``spec`` keeps a window and a label's layout has no</span>
+<span class="sd">        retention."""</span>
         <span class="k">if</span> <span class="n">spec</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="p">,</span> <span class="n">PagedKVConfig</span><span class="p">):</span>
             <span class="k">return</span>
         <span class="k">for</span> <span class="n">label</span><span class="p">,</span> <span class="n">layout</span> <span class="ow">in</span> <span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">kv_layout</span> <span class="ow">or</span> <span class="p">{})</span><span class="o">.</span><span class="n">items</span><span class="p">():</span>
+            <span class="k">if</span> <span class="n">spec</span><span class="o">.</span><span class="n">kept_window</span> <span class="ow">and</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span> <span class="ow">is</span> <span class="kc">None</span><span class="p">:</span>
+                <span class="k">raise</span> <span class="ne">RuntimeError</span><span class="p">(</span>
+                    <span class="sa">f</span><span class="s2">"</span><span class="si">{</span><span class="n">spec</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2">: label </span><span class="si">{</span><span class="n">label</span><span class="si">!r}</span><span class="s2"> is read through a kept window and its layout sizes none, "</span>
+                    <span class="s2">"so the read would reach every entry; lay the array out through `state_layout`"</span>
+                <span class="p">)</span>
             <span class="n">positions</span> <span class="o">=</span> <span class="n">layout</span><span class="o">.</span><span class="n">positions</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">loop_caps</span> <span class="ow">or</span> <span class="p">{})</span>
-            <span class="k">if</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span> <span class="ow">is</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">positions</span> <span class="o">&gt;</span> <span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span><span class="p">:</span>
+            <span class="n">releases</span> <span class="o">=</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span> <span class="ow">is</span> <span class="ow">not</span> <span class="kc">None</span> <span class="ow">and</span> <span class="n">layout</span><span class="o">.</span><span class="n">retention</span><span class="o">.</span><span class="n">can_release</span><span class="p">(</span><span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span><span class="p">)</span>
+            <span class="k">if</span> <span class="ow">not</span> <span class="n">releases</span> <span class="ow">and</span> <span class="n">positions</span> <span class="o">&gt;</span> <span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span>
                     <span class="sa">f</span><span class="s2">"this request needs </span><span class="si">{</span><span class="n">positions</span><span class="si">}</span><span class="s2"> positions of </span><span class="si">{</span><span class="n">label</span><span class="si">!r}</span><span class="s2">, "</span>
                     <span class="sa">f</span><span class="s2">"past the model's context of </span><span class="si">{</span><span class="n">spec</span><span class="o">.</span><span class="n">config</span><span class="o">.</span><span class="n">max_seq_len</span><span class="si">}</span><span class="s2">"</span>
@@ -2066,6 +2075,8 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># Under CFG parallel, the node whose pool admits each request. The other nodes' pools hold no</span>
     <span class="c1"># more pages per request than the leader's, as long as the leader offloads nothing.</span>
     <span class="n">leader</span><span class="p">:</span> <span class="nb">str</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
+    <span class="c1"># A read attends through a window the pool keeps, which only a retention on each label's layout sizes.</span>
+    <span class="n">kept_window</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">False</span>
 
     <span class="nd">@property</span>
     <span class="k">def</span><span class="w"> </span><span class="nf">resource_class</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="s2">"type[Resource]"</span><span class="p">:</span>
@@ -2094,6 +2105,9 @@ window.runMermaid = runMermaid;</script>
         <span class="c1"># stored by position, a split step's packed tokens are gathered or passed round; stored by</span>
         <span class="c1"># head, they trade for heads over every TP and SP rank (Ulysses)</span>
         <span class="n">cfg</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">config</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">cfg</span><span class="p">,</span> <span class="n">RingKVConfig</span><span class="p">):</span>
+            <span class="k">return</span> <span class="p">[</span><span class="sa">f</span><span class="s2">"KV </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">resource_key</span><span class="si">!r}</span><span class="s2"> is a ring, which takes no split steps, so node </span><span class="si">{</span><span class="n">node</span><span class="si">!r}</span><span class="s2"> can't split "</span>
+                    <span class="s2">"them: run it on TP ranks alone"</span><span class="p">]</span>
         <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">cfg</span><span class="p">,</span> <span class="n">PagedKVConfig</span><span class="p">):</span>
             <span class="k">return</span> <span class="p">[]</span>
         <span class="k">if</span> <span class="n">cfg</span><span class="o">.</span><span class="n">context_parallel</span><span class="p">:</span>
@@ -2167,9 +2181,10 @@ window.runMermaid = runMermaid;</script>
 <span class="sd">    generation): once the committed tokens behind ``protected_prefix`` exceed</span>
 <span class="sd">    ``context_budget``, the oldest unprotected pages are released.</span>
 
-<span class="sd">    A committing step declares it for its stream on ``KVStep.retention`` and</span>
-<span class="sd">    ``KVManager.commit`` applies it, so the release happens between steps as</span>
-<span class="sd">    far as every planner is concerned: a pre-plan of the next step gates on</span>
+<span class="sd">    ``KVManager.commit`` applies it, a request layout's to its</span>
+<span class="sd">    stream (``LabelLayout.retention``) and a window group's to the group's</span>
+<span class="sd">    layers, so the release happens between steps as far as every planner is</span>
+<span class="sd">    concerned: a pre-plan of the next step gates on</span>
 <span class="sd">    this commit and sees the compacted stream. Whole pages only (the page</span>
 <span class="sd">    straddling the prefix boundary and a partial tail page stay), so the</span>
 <span class="sd">    realized context can run over the budget by up to a page; the excess is</span>
@@ -2185,6 +2200,13 @@ window.runMermaid = runMermaid;</script>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"context_budget must be &gt; 0, got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">context_budget</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">protected_prefix</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
             <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"protected_prefix must be &gt;= 0, got </span><span class="si">{</span><span class="bp">self</span><span class="o">.</span><span class="n">protected_prefix</span><span class="si">}</span><span class="s2">"</span><span class="p">)</span>
+
+<div class="viewcode-block" id="RetentionPolicy.can_release">
+<a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.kv.config.html#mstar.engine.resources.RetentionPolicy.can_release">[docs]</a>
+    <span class="k">def</span><span class="w"> </span><span class="nf">can_release</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">length</span><span class="p">:</span> <span class="nb">int</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="nb">bool</span><span class="p">:</span>
+<span class="w">        </span><span class="sd">"""Whether a stream of ``length`` entries holds some the window no longer reaches, which a release frees."""</span>
+        <span class="k">return</span> <span class="bp">self</span><span class="o">.</span><span class="n">protected_prefix</span> <span class="o">+</span> <span class="bp">self</span><span class="o">.</span><span class="n">context_budget</span> <span class="o">&lt;</span> <span class="n">length</span></div>
+
 
 <div class="viewcode-block" id="RetentionPolicy.max_pages">
 <a class="viewcode-back" href="../../../../../_autosummary/mstar.engine.resources.kv.config.html#mstar.engine.resources.RetentionPolicy.max_pages">[docs]</a>
@@ -2315,10 +2337,6 @@ window.runMermaid = runMermaid;</script>
     <span class="n">fork_rids</span><span class="p">:</span> <span class="nb">frozenset</span> <span class="o">|</span> <span class="kc">None</span> <span class="o">=</span> <span class="kc">None</span>
     <span class="c1"># (request_id, label) pairs that run against SINK_PAGE and hold no pages</span>
     <span class="n">sink</span><span class="p">:</span> <span class="nb">frozenset</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">]]</span> <span class="o">=</span> <span class="nb">frozenset</span><span class="p">()</span>
-    <span class="c1"># (request_id, label) -&gt; the retention a committing stream declares for</span>
-    <span class="c1"># itself this step, applied at commit. It rides with the step rather than</span>
-    <span class="c1"># living on the stream, so an offload has nothing to lose.</span>
-    <span class="n">retention</span><span class="p">:</span> <span class="n">Mapping</span><span class="p">[</span><span class="nb">tuple</span><span class="p">[</span><span class="nb">str</span><span class="p">,</span> <span class="nb">str</span><span class="p">],</span> <span class="n">RetentionPolicy</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="nb">dict</span><span class="p">)</span>
     <span class="c1"># Set by the manager when the step commits, while copies to the host are on: its count of commits so far.</span>
     <span class="c1"># The submodule doesn't declare it, as it doesn't declare `SubmoduleStep`'s context.</span>
     <span class="n">commits</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default</span><span class="o">=</span><span class="mi">0</span><span class="p">,</span> <span class="n">init</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="n">compare</span><span class="o">=</span><span class="kc">False</span><span class="p">,</span> <span class="nb">repr</span><span class="o">=</span><span class="kc">False</span><span class="p">)</span></div>

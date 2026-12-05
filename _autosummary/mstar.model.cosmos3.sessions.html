@@ -760,8 +760,8 @@
 <span id="mstar-model-cosmos3-sessions"></span><h1>mstar.model.cosmos3.sessions<a class="headerlink" href="#module-mstar.model.cosmos3.sessions" title="Link to this heading">#</a></h1>
 <p>Per-session world state for windowed rollouts.</p>
 <p>A <code class="docutils literal notranslate"><span class="pre">session_id</span></code> on a windowed request names a world the client may come back
-to (<code class="docutils literal notranslate"><span class="pre">resume_session</span></code>). The DiT node keeps the rollout’s last window under
-it and the streaming decoder its decode context, each in a <code class="docutils literal notranslate"><span class="pre">SessionStore</span></code>.
+to (<code class="docutils literal notranslate"><span class="pre">resume_session</span></code>). The DiT node keeps the rollout’s last window and the
+stream’s decode context under it, in a <code class="docutils literal notranslate"><span class="pre">SessionStore</span></code>.
 The store is bounded and LRU-ordered, and it knows which sessions have a
 request in flight: those are never evicted and refuse a second request, so
 two rollouts cannot write the same world at once. Idle sessions expire after
@@ -783,12 +783,12 @@ behind forever.</p>
 <p>Bounded, LRU-ordered session state with in-flight pins and a TTL.</p>
 <p>A request that names a session <code class="docutils literal notranslate"><span class="pre">begin``s</span> <span class="pre">it,</span> <span class="pre">which</span> <span class="pre">pins</span> <span class="pre">it</span> <span class="pre">for</span> <span class="pre">the</span>
 <span class="pre">request's</span> <span class="pre">duration</span> <span class="pre">(a</span> <span class="pre">second</span> <span class="pre">request</span> <span class="pre">on</span> <span class="pre">a</span> <span class="pre">live</span> <span class="pre">session</span> <span class="pre">is</span> <span class="pre">refused),</span>
-<span class="pre">reads</span> <span class="pre">the</span> <span class="pre">stored</span> <span class="pre">state</span> <span class="pre">with</span> <span class="pre">``get</span></code> (which promotes it, so every node’s
-store ages the same way), and either <code class="docutils literal notranslate"><span class="pre">put``s</span> <span class="pre">the</span> <span class="pre">new</span> <span class="pre">state</span> <span class="pre">when</span> <span class="pre">it</span> <span class="pre">is</span>
-<span class="pre">done</span> <span class="pre">or</span> <span class="pre">``end``s</span> <span class="pre">the</span> <span class="pre">session.</span> <span class="pre">``release</span></code> unpins whatever a removed
-request held. Only idle sessions count against <code class="docutils literal notranslate"><span class="pre">capacity</span></code> and can be
-evicted (expired ones first, then the oldest); live ones never are, so
-the store holds at most <code class="docutils literal notranslate"><span class="pre">capacity</span></code> idle plus the in-flight sessions.</p>
+<span class="pre">reads</span> <span class="pre">the</span> <span class="pre">stored</span> <span class="pre">state</span> <span class="pre">with</span> <span class="pre">``get</span></code> (which promotes it), and either
+<code class="docutils literal notranslate"><span class="pre">put``s</span> <span class="pre">the</span> <span class="pre">new</span> <span class="pre">state</span> <span class="pre">when</span> <span class="pre">it</span> <span class="pre">is</span> <span class="pre">done</span> <span class="pre">or</span> <span class="pre">``end``s</span> <span class="pre">the</span> <span class="pre">session.</span>
+<span class="pre">``release</span></code> unpins whatever a removed request held. Only idle sessions
+count against <code class="docutils literal notranslate"><span class="pre">capacity</span></code> and can be evicted (expired ones first, then
+the oldest); live ones never are, so the store holds at most
+<code class="docutils literal notranslate"><span class="pre">capacity</span></code> idle plus the in-flight sessions.</p>
 <dl class="field-list simple">
 <dt class="field-odd">Parameters<span class="colon">:</span></dt>
 <dd class="field-odd"><ul class="simple">

@@ -1086,6 +1086,12 @@ window.runMermaid = runMermaid;</script>
     <span class="n">z_dim</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">48</span>
     <span class="n">scale_factor_spatial</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">16</span>
     <span class="n">scale_factor_temporal</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">4</span>
+    <span class="c1"># The decoder's shape, which sizes each causal conv's cache (``wan_vae.stream_cache_fields``).</span>
+    <span class="n">decoder_base_dim</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">256</span>
+    <span class="n">dim_mult</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">int</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="p">[</span><span class="mi">1</span><span class="p">,</span> <span class="mi">2</span><span class="p">,</span> <span class="mi">4</span><span class="p">,</span> <span class="mi">4</span><span class="p">])</span>
+    <span class="n">num_res_blocks</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span>
+    <span class="n">temperal_downsample</span><span class="p">:</span> <span class="nb">list</span><span class="p">[</span><span class="nb">bool</span><span class="p">]</span> <span class="o">=</span> <span class="n">field</span><span class="p">(</span><span class="n">default_factory</span><span class="o">=</span><span class="k">lambda</span><span class="p">:</span> <span class="p">[</span><span class="kc">False</span><span class="p">,</span> <span class="kc">True</span><span class="p">,</span> <span class="kc">True</span><span class="p">])</span>
+    <span class="n">is_residual</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
     <span class="c1"># Per-channel latent normalization (length == z_dim). The pipeline maps</span>
     <span class="c1"># raw VAE latents x -&gt; (x - mean) / std before denoising and inverts it</span>
     <span class="c1"># before decode.</span>
@@ -1420,7 +1426,9 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># mid-stream latent is not a clip start.</span>
     <span class="n">chained_head_context_latents</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">2</span>
     <span class="c1"># Keep each live stream's VAE decoder cache (the last frames every causal</span>
-    <span class="c1"># conv saw) in its request state, so a window decodes only its new latents.</span>
+    <span class="c1"># conv saw) from one window to the next, so a window decodes only its new</span>
+    <span class="c1"># latents. The cache is a sized Value (``DECODE_CACHE``): the engine admits</span>
+    <span class="c1"># a stream's decode by the cache's bytes at its latent size.</span>
     <span class="c1"># Without compile, at windowed_decode_latents_per_call=1 and the contiguous</span>
     <span class="c1"># layout, the frames are bit-identical to one decode of the whole stream</span>
     <span class="c1"># (the CPU tests assert it); under compile, channels-last or =0 they match</span>
@@ -1431,13 +1439,11 @@ window.runMermaid = runMermaid;</script>
     <span class="c1"># Sessions still store only latents. False re-decodes the context ahead</span>
     <span class="c1"># of every window.</span>
     <span class="n">windowed_decode_warm_cache</span><span class="p">:</span> <span class="nb">bool</span> <span class="o">=</span> <span class="kc">True</span>
-    <span class="c1"># At most this many streams per decoder copy hold a warm cache (0: no cap).</span>
-    <span class="c1"># A stream that starts while the cap is reached takes the stateless</span>
-    <span class="c1"># re-decode for its whole life. The cap counts streams, not bytes: size it</span>
-    <span class="c1"># from the per-stream cache at the served resolution and decode dtype. The caches sit outside any engine resource</span>
-    <span class="c1"># pool, and the shipped configs set no max_concurrent_requests, so with no</span>
-    <span class="c1"># cap their total is bounded only by how many streams are admitted.</span>
-    <span class="n">windowed_decode_max_warm_streams</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">0</span>
+    <span class="c1"># The largest latent area (height x width in latent pixels) a windowed</span>
+    <span class="c1"># request may decode with the warm cache, 1280x720's by default. The</span>
+    <span class="c1"># caches' budget holds one stream at this size unless the deployment sets</span>
+    <span class="c1"># ``resources: decode_cache: max_bytes``; smaller streams share it.</span>
+    <span class="n">windowed_decode_max_latent_area</span><span class="p">:</span> <span class="nb">int</span> <span class="o">=</span> <span class="mi">3600</span>
     <span class="c1"># Latent frames per VAE decoder call in the streaming decode. 1 issues the</span>
     <span class="c1"># same decoder calls as ``vae.decode`` (bit-exact against it in fp32 and</span>
     <span class="c1"># eagerly in the default layout). N &gt; 1 groups N latents per call and 0</span>
@@ -1652,18 +1658,20 @@ window.runMermaid = runMermaid;</script>
     <span class="k">def</span><span class="w"> </span><span class="nf">check_streaming_decode</span><span class="p">(</span><span class="bp">self</span><span class="p">)</span> <span class="o">-&gt;</span> <span class="kc">None</span><span class="p">:</span>
 <span class="w">        </span><span class="sd">"""Reject streaming-decoder settings the decoder would otherwise</span>
 <span class="sd">        reinterpret silently: a non-boolean switch (a yaml ``"false"`` is</span>
-<span class="sd">        truthy), a negative warm-stream cap (read as no cap), or more latents</span>
-<span class="sd">        per call than the default window holds (read as one call per window)."""</span>
+<span class="sd">        truthy), a negative count, or more latents per call than the default</span>
+<span class="sd">        window holds (read as one call per window)."""</span>
         <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"windowed_decode_warm_cache"</span><span class="p">,</span> <span class="s2">"vae_decode_channels_last"</span><span class="p">,</span> <span class="s2">"vae_decode_cudnn_benchmark"</span><span class="p">,</span>
                      <span class="s2">"vae_decode_fast"</span><span class="p">):</span>
             <span class="n">value</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
             <span class="k">if</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">):</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Cosmos3 </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be true or false, got </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
-        <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"windowed_decode_max_warm_streams"</span><span class="p">,</span> <span class="s2">"windowed_decode_latents_per_call"</span><span class="p">,</span>
-                     <span class="s2">"chained_head_context_latents"</span><span class="p">):</span>
+        <span class="k">for</span> <span class="n">name</span> <span class="ow">in</span> <span class="p">(</span><span class="s2">"windowed_decode_latents_per_call"</span><span class="p">,</span> <span class="s2">"chained_head_context_latents"</span><span class="p">):</span>
             <span class="n">value</span> <span class="o">=</span> <span class="nb">getattr</span><span class="p">(</span><span class="bp">self</span><span class="p">,</span> <span class="n">name</span><span class="p">)</span>
             <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">value</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="ow">or</span> <span class="n">value</span> <span class="o">&lt;</span> <span class="mi">0</span><span class="p">:</span>
                 <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Cosmos3 </span><span class="si">{</span><span class="n">name</span><span class="si">}</span><span class="s2"> must be an integer &gt;= 0, got </span><span class="si">{</span><span class="n">value</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
+        <span class="n">area</span> <span class="o">=</span> <span class="bp">self</span><span class="o">.</span><span class="n">windowed_decode_max_latent_area</span>
+        <span class="k">if</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">area</span><span class="p">,</span> <span class="nb">bool</span><span class="p">)</span> <span class="ow">or</span> <span class="ow">not</span> <span class="nb">isinstance</span><span class="p">(</span><span class="n">area</span><span class="p">,</span> <span class="nb">int</span><span class="p">)</span> <span class="ow">or</span> <span class="n">area</span> <span class="o">&lt;</span> <span class="mi">1</span><span class="p">:</span>
+            <span class="k">raise</span> <span class="ne">ValueError</span><span class="p">(</span><span class="sa">f</span><span class="s2">"Cosmos3 windowed_decode_max_latent_area must be an integer &gt;= 1, got </span><span class="si">{</span><span class="n">area</span><span class="si">!r}</span><span class="s2">."</span><span class="p">)</span>
         <span class="n">default_frames</span> <span class="o">=</span> <span class="nb">min</span><span class="p">(</span><span class="bp">self</span><span class="o">.</span><span class="n">window_frames_default</span><span class="p">,</span> <span class="bp">self</span><span class="o">.</span><span class="n">kv_window_frames_default</span><span class="p">)</span>
         <span class="n">window</span> <span class="o">=</span> <span class="mi">1</span> <span class="o">+</span> <span class="p">(</span><span class="n">default_frames</span> <span class="o">-</span> <span class="mi">1</span><span class="p">)</span> <span class="o">//</span> <span class="bp">self</span><span class="o">.</span><span class="n">vae</span><span class="o">.</span><span class="n">scale_factor_temporal</span>
         <span class="k">if</span> <span class="bp">self</span><span class="o">.</span><span class="n">windowed_decode_latents_per_call</span> <span class="o">&gt;</span> <span class="n">window</span><span class="p">:</span>

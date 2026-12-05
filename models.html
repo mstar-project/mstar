@@ -2957,7 +2957,7 @@ NDJSON body (<code class="docutils literal notranslate"><span class="pre">video<
 <tr class="row-odd"><td><p><code class="docutils literal notranslate"><span class="pre">session_id</span></code></p></td>
 <td><p>—</p></td>
 <td><p>Names a world-state session: the DiT node keeps the rollout’s last window
-and the decoder its context. The most recent <code class="docutils literal notranslate"><span class="pre">session_store_size</span></code> idle
+and the stream’s decode context. The most recent <code class="docutils literal notranslate"><span class="pre">session_store_size</span></code> idle
 sessions are kept; a session with a request in flight is never evicted, and
 a second request on it is refused until the first finishes.</p></td>
 </tr>
@@ -2987,6 +2987,15 @@ like an unknown one: the request is rejected.</p></td>
 <span class="w">  </span>-F<span class="w"> </span><span class="s1">'model_kwargs={"num_frames":241,"window_mode":"chained","stream_video":true}'</span>
 </pre></div>
 </div>
+<p>The streaming decoder keeps each stream’s VAE decoder cache between windows, 1.33 GiB at
+832x480 in bf16, and the engine admits a stream’s decode by those bytes. Its budget holds
+one stream at 1280x720 (3.06 GiB) by default, so two 832x480 streams decode at once and a
+third waits for one to end; <code class="docutils literal notranslate"><span class="pre">resources:</span> <span class="pre">decode_cache:</span> <span class="pre">max_bytes</span></code> raises it. The windowed
+configs (<code class="docutils literal notranslate"><span class="pre">cosmos3_edge</span></code>, its <code class="docutils literal notranslate"><span class="pre">sp2</span></code> and <code class="docutils literal notranslate"><span class="pre">dp2</span></code> variants, and <code class="docutils literal notranslate"><span class="pre">cosmos3_nano_ar</span></code>) set it to
+eight 832x480 streams (three at 1280x720). A windowed request past
+<code class="docutils literal notranslate"><span class="pre">windowed_decode_max_latent_area</span></code> (3600 latent pixels, 1280x720) is a 400.
+<code class="docutils literal notranslate"><span class="pre">windowed_decode_warm_cache:</span> <span class="pre">false</span></code> keeps no cache and decodes every window behind
+re-decoded context.</p>
 <div class="admonition warning">
 <p class="admonition-title">Warning</p>
 <p><code class="docutils literal notranslate"><span class="pre">window_mode:</span> <span class="pre">kv</span></code> is experimental, and the server logs a warning at

@@ -1234,7 +1234,8 @@ request: lay out every paged array. A layout may be empty where an opened label 
 written. A Value’s layout is <code class="docutils literal notranslate"><span class="pre">Layout()</span></code>, because a Value takes one slot per label. A sized
 Value is the exception: <code class="docutils literal notranslate"><span class="pre">Value(...,</span> <span class="pre">largest={...})</span></code> declares fields whose shapes name sizes
 (<code class="docutils literal notranslate"><span class="pre">Size(&quot;lat_h&quot;,</span> <span class="pre">scale=8)</span></code>), its layout gives the request’s own (<code class="docutils literal notranslate"><span class="pre">Layout(sizes={...})</span></code>), and the
-engine admits the request by its fields’ bytes at those sizes. Its <code class="docutils literal notranslate"><span class="pre">read</span></code> hands the row’s
+engine admits the request by its fields’ bytes at those sizes. A request that lays out no label of
+it holds none of it. Its <code class="docutils literal notranslate"><span class="pre">read</span></code> hands the row’s
 tensors over and <code class="docutils literal notranslate"><span class="pre">write</span></code> keeps the ones it is given, with no copy either way, so a step
 writes or clears every field it read. A paged layout has five fields:</p>
 <ul class="simple">
@@ -1548,6 +1549,11 @@ its array’s only read, on an array of one label with no positions, with no <co
 <code class="docutils literal notranslate"><span class="pre">queries</span></code>; loading refuses it anywhere else. It takes packed queries, a step that reads it
 is never captured, and a step lists one row, adds one iteration of its loop’s growth (the
 step the store holds beside the window) and keeps its adds.
+<code class="docutils literal notranslate"><span class="pre">Bidirectional(kept_window=True,</span> <span class="pre">whole_pages=True)</span></code> cuts the window on a paged pool’s
+pages instead: the pool releases whole pages past the sink’s last and the read sees every
+entry the row still holds, so it runs on the paged kernel, and on a captured step, beside
+reads on other walks, as Cosmos3’s generation steps read their windowed context beside its
+prefill read.
 <code class="docutils literal notranslate"><span class="pre">FrameWindow(tokens,</span> <span class="pre">frames=,</span> <span class="pre">stride=1)</span></code> sees frames of <code class="docutils literal notranslate"><span class="pre">tokens</span></code> entries: every
 <code class="docutils literal notranslate"><span class="pre">stride</span></code>-th of the latest <code class="docutils literal notranslate"><span class="pre">frames</span></code>, and the step’s own frame. An array whose reads are
 all frame windows is held in a ring of frames per session, which a compiled region adds to
@@ -3195,8 +3201,8 @@ example above already does this.</p>
 It is <code class="docutils literal notranslate"><span class="pre">None</span></code> for an eager step. If a submodule’s declaration differs between the
 captured case and the eager case, it must check the lease, not its own capture key. The
 capture key only says that the batch could be captured. The lease says that the batch was
-captured. For example, Cosmos3 packs both guidance branches into a single plan for the
-captured shape, and uses the dense backend otherwise.</p>
+captured. For example, Cosmos3’s captured denoise step declares both guidance branches,
+inside a request’s guidance interval or not, and its eager step only the branches it runs.</p>
 <p><code class="docutils literal notranslate"><span class="pre">piecewise_leases</span></code> names the inner regions of this node that hold their own slot for
 this step. Such a region declares, plans and commits its own work. Any resource that the
 region owns must therefore be excluded from the outer declaration. See

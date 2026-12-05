@@ -1058,8 +1058,9 @@ window.runMermaid = runMermaid;</script>
 <span class="c1"># Resource keys (LM node)</span>
 <span class="n">LM_KV</span> <span class="o">=</span> <span class="s2">"lm_kv"</span>
 <span class="n">LM_ATTN</span> <span class="o">=</span> <span class="s2">"lm_attn"</span>
-<span class="n">LM_POS</span> <span class="o">=</span> <span class="s2">"lm_pos"</span>
 <span class="n">LM_LABEL</span> <span class="o">=</span> <span class="s2">"main"</span>
+<span class="c1"># the tokens repetition-aware sampling looks back on</span>
+<span class="n">RAS_HISTORY</span> <span class="o">=</span> <span class="s2">"ras_history"</span>
 
 <span class="c1"># Resource keys (vocoder node)</span>
 <span class="n">HIFT_STATE</span> <span class="o">=</span> <span class="s2">"hift_state"</span>
@@ -1070,7 +1071,6 @@ window.runMermaid = runMermaid;</script>
 <span class="n">FLOW_TAILS</span> <span class="o">=</span> <span class="s2">"flow_tails"</span>
 <span class="n">FLOW_COND_LABEL</span> <span class="o">=</span> <span class="s2">"cond"</span>
 <span class="n">FLOW_UNCOND_LABEL</span> <span class="o">=</span> <span class="s2">"uncond"</span>
-<span class="n">FLOW_CFG_LABEL</span> <span class="o">=</span> <span class="s2">"cfg"</span>
 <span class="n">FLOW_TAILS_LABEL</span> <span class="o">=</span> <span class="s2">"main"</span>
 <span class="n">FLOW_KV_PAGE_FRAMES</span> <span class="o">=</span> <span class="mi">64</span>
 

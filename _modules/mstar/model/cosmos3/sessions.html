@@ -1028,8 +1028,8 @@ window.runMermaid = runMermaid;</script>
 <span></span><span class="sd">"""Per-session world state for windowed rollouts.</span>
 
 <span class="sd">A ``session_id`` on a windowed request names a world the client may come back</span>
-<span class="sd">to (``resume_session``). The DiT node keeps the rollout's last window under</span>
-<span class="sd">it and the streaming decoder its decode context, each in a ``SessionStore``.</span>
+<span class="sd">to (``resume_session``). The DiT node keeps the rollout's last window and the</span>
+<span class="sd">stream's decode context under it, in a ``SessionStore``.</span>
 <span class="sd">The store is bounded and LRU-ordered, and it knows which sessions have a</span>
 <span class="sd">request in flight: those are never evicted and refuse a second request, so</span>
 <span class="sd">two rollouts cannot write the same world at once. Idle sessions expire after</span>
@@ -1060,12 +1060,12 @@ window.runMermaid = runMermaid;</script>
 
 <span class="sd">    A request that names a session ``begin``s it, which pins it for the</span>
 <span class="sd">    request's duration (a second request on a live session is refused),</span>
-<span class="sd">    reads the stored state with ``get`` (which promotes it, so every node's</span>
-<span class="sd">    store ages the same way), and either ``put``s the new state when it is</span>
-<span class="sd">    done or ``end``s the session. ``release`` unpins whatever a removed</span>
-<span class="sd">    request held. Only idle sessions count against ``capacity`` and can be</span>
-<span class="sd">    evicted (expired ones first, then the oldest); live ones never are, so</span>
-<span class="sd">    the store holds at most ``capacity`` idle plus the in-flight sessions.</span>
+<span class="sd">    reads the stored state with ``get`` (which promotes it), and either</span>
+<span class="sd">    ``put``s the new state when it is done or ``end``s the session.</span>
+<span class="sd">    ``release`` unpins whatever a removed request held. Only idle sessions</span>
+<span class="sd">    count against ``capacity`` and can be evicted (expired ones first, then</span>
+<span class="sd">    the oldest); live ones never are, so the store holds at most</span>
+<span class="sd">    ``capacity`` idle plus the in-flight sessions.</span>
 <span class="sd">    """</span>
 
     <span class="k">def</span><span class="w"> </span><span class="fm">__init__</span><span class="p">(</span>
