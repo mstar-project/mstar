@@ -253,13 +253,18 @@ def test_a_latent_array_s_pages_hold_one_key_array():
     _no_layout(r"key arrays \['keys', 'keys2'\]", arrays)
 
 
-def test_an_unset_latent_dtype_takes_keys_of_any_declared_dtype():
-    """An unset dtype is the node's, which the keys' declared one may well be: only two declared dtypes can differ."""
-    latent = _latent(entry=LatentEntry(rank=RANK, rope_dim=0))
-    keys = _keys(entry=Entry(tensors={"k": TensorType((DIM,), dtype=torch.bfloat16),
-                                      "gate": TensorType((DIM,), dtype=torch.bfloat16)}))
-    specs = {spec.resource_key: spec for spec in build_specs([latent, keys])}
-    assert specs["kv"].config.aux_planes
+def test_the_keys_take_their_latent_pool_s_dtype():
+    """The keys sit in the latent pool's pages, in its dtype: unset keys follow it, and a declared key dtype beside an
+    unset latent one, the node's, would be stored rounded to the node's on a bf16 node."""
+    unset_latent = _latent(entry=LatentEntry(rank=RANK, rope_dim=0))
+    unset_keys = _keys(entry=Entry(tensors={"k": TensorType((DIM,), dtype=None),
+                                            "gate": TensorType((DIM,), dtype=None)}))
+    fp32_keys = _keys(entry=Entry(tensors={"k": TensorType((DIM,), dtype=torch.float32),
+                                           "gate": TensorType((DIM,), dtype=torch.float32)}))
+    for arrays in ([unset_latent, unset_keys], [_latent(), unset_keys], [_latent(), fp32_keys]):
+        specs = {spec.resource_key: spec for spec in build_specs(arrays)}
+        assert specs["kv"].config.aux_planes
+    _no_layout("whose dtype is the node's: leave it unset", [unset_latent, fp32_keys])
 
 
 def test_a_step_lays_the_keys_out_over_the_latents_rows():
@@ -280,6 +285,26 @@ def test_a_step_lays_the_keys_out_over_the_latents_rows():
                     handles)
     with pytest.raises(ValueError, match="without 'kv'"):
         state_steps(SubmoduleStep(segments=segments, state={"keys": ArrayStep()}), handles)
+
+
+def test_every_kept_latent_row_gets_its_key_in_the_same_step():
+    """A step that keeps latents without writing their keys would leave those rows' aux rows as the pages last held
+    them, which a later paired step scores; keys beside latents the step doesn't keep would sit at rows no latent
+    holds. A step whose latent adds are scratch writes no keys."""
+    from mstar.engine.state.adapters import state_steps
+
+    pages = _Pages(3 * DIM)
+    arrays = [_latent(), _keys()]
+    resolved = _resolve(arrays, StateSetup())
+    handles = {array.name: build_handle(array, {"kv": pages, "attn": _StubMLA(), "keys": _dsa(pages)}, resolved)
+               for array in arrays}
+    segments = [Segment(1, "main", 3)]
+    with pytest.raises(ValueError, match="keeps its adds without 'keys'"):
+        state_steps(SubmoduleStep(segments=segments, state={"kv": ArrayStep()}), handles)
+    with pytest.raises(ValueError, match="that keeps no adds"):
+        state_steps(SubmoduleStep(segments=segments, state={"kv": ArrayStep(keep=False), "keys": ArrayStep()}),
+                    handles)
+    state_steps(SubmoduleStep(segments=segments, state={"kv": ArrayStep(keep=False)}), handles)
 
 
 def test_the_box_tunes_the_dsa_resource_through_the_key_array():

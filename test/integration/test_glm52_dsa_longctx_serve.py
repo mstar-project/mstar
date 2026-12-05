@@ -17,6 +17,7 @@ from mstar.engine.resources import (
     resolve_spec_dependencies,
 )
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.engine.resources.dsa.config import INDEX_PLANES
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state import sample
 from mstar.engine.state.adapters import node_handles, node_resources
@@ -217,11 +218,20 @@ class _Serve:
             resource.cleanup()
 
 
+def _keyed_rows(kv, rid: str, n: int) -> int:
+    """How many of the request's first ``n`` positions hold index keys: the first index plane's
+    rows at their latent slots, on the latents' pages."""
+    page = kv.config.tokens_per_page
+    pages = torch.tensor(kv._streams[rid]["main"].page_indices.tolist())
+    pos = torch.arange(n)
+    keys = kv.aux_view(INDEX_PLANES, 0)[pages[pos // page].to(DEVICE), (pos % page).to(DEVICE)]
+    return int((keys != 0).any(-1).sum())
+
+
 def _generate_greedy(model, submodule, prompt_ids, max_tokens):
     """The real serve loop (prefill -> decode to the request's loop cap or a
-    stop) on the sparse path; returns (generated tokens, the DSA resource's
-    stored key counts of layers 0 and 1 before retirement, the requests it
-    still tracks after)."""
+    stop) on the sparse path; returns (generated tokens, how many of the
+    context's positions hold index keys before retirement)."""
     serve = _Serve(model, submodule)
     dsa = serve.resources[INDEX_KEYS]
     info = serve.info(max_tokens)
@@ -243,10 +253,12 @@ def _generate_greedy(model, submodule, prompt_ids, max_tokens):
                 next_token = out["text_inputs"][0]
                 if submodule.check_stop(serve.rid, info, out):
                     break
-        stored = (dsa.keys.tokens(serve.rid, 0), dsa.keys.tokens(serve.rid, 1))
+        assert dsa.current() is not None  # the engine planned the declared DSA step
+        # 6 prompt rows + one per decode forward (the last token is never fed back)
+        keyed = _keyed_rows(serve.resources[KV], serve.rid, PROMPT_LEN + len(generated) - 1)
     finally:
         serve.close()
-    return generated, stored, dsa.keys.tracked_requests()
+    return generated, keyed
 
 
 def _teacher_forced_logits(model, submodule, prompt_ids, forced_tokens):
@@ -294,16 +306,14 @@ def test_dsa_longctx_decode_past_topk(tmp_path):
     prompt_ids = torch.arange(10, 10 + PROMPT_LEN, device=DEVICE)
 
     # ---- (1) the sparse path serves to the loop cap ------------------
-    generated, stored, tracked = _generate_greedy(
+    generated, keyed = _generate_greedy(
         model, submodule, prompt_ids, MAX_TOKENS)
     assert len(generated) == MAX_TOKENS, generated  # max_tokens counts the prefill-emitted token (vLLM semantics)
     assert all(0 <= t < cfg.vocab_size for t in generated), generated
 
-    # key store lifecycle on the real path: one row per token per FULL layer
-    # (prefill 6 + one per decode forward), gone after retirement.
-    assert stored[0] == PROMPT_LEN + MAX_TOKENS - 1  # 6 prompt rows + 13 decode forwards
-    assert stored[1] == 0  # SHARED layer: none
-    assert tracked == set()
+    # the index keys on the real path: one per token on the FULL layer's plane, on the latents'
+    # pages (the SHARED layer has no plane), freed with them
+    assert keyed == PROMPT_LEN + MAX_TOKENS - 1  # 6 prompt rows + 13 decode forwards
 
     # ---- teacher-forced replays of the generated sequence --------------
     forced = generated[:-1]  # the last token is never fed back

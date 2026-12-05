@@ -281,9 +281,14 @@ class DSAManager(Resource):
     def select(self, plane: int, q: torch.Tensor, w: torch.Tensor,
                label: str | None = None) -> torch.Tensor:
         """``[rows, width]`` cache slots each row attends, scored over ``plane``'s keys. Under
-        ``config.shard_prefill`` a long prefill's rows split across the TP ranks."""
-        return paged.select(q, w, self._need_kv().aux_view(INDEX_PLANES, plane),
-                            self.current(label), self._shard_group,
+        ``config.shard_prefill`` a long prefill's rows split across the TP ranks. ``q`` comes in
+        the keys' dtype, which every path scores it in: a query of another dtype is refused,
+        not rounded, which could move a pick."""
+        view = self._need_kv().aux_view(INDEX_PLANES, plane)
+        if q.dtype != view.dtype:
+            raise ValueError(f"dsa: a {q.dtype} query, and the keys it scores are {view.dtype}: hand "
+                             f"the query in the keys' dtype")
+        return paged.select(q, w, view, self.current(label), self._shard_group,
                             score_bytes=self.config.prefill_score_bytes,
                             shard_min_rows=self.config.shard_min_rows)
 

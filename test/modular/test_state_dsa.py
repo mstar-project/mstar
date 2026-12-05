@@ -281,3 +281,50 @@ def test_a_topk_array_takes_no_prior():
 
 def test_the_dsa_resource_can_capture():
     assert _dsa(_Pages()).can_capture(), "its plan fills a capture slot's buffers, which the graph reads"
+
+
+def test_a_query_of_another_dtype_than_the_keys_is_refused_not_rounded():
+    """Rounding an fp32 query to the keys' bf16 can turn a near-tie into a tie and move a pick, so every path scores the
+    query in the keys' dtype and refuses another."""
+    pages = _Pages()
+    dsa = _dsa(pages)
+    _plan(dsa, pages, [0, 1], 0, 6)
+    _, keys = _handles(dsa, pages, 6)
+    keys.add(0, k=torch.randn(6, DIM))
+    with pytest.raises(ValueError, match="a torch.bfloat16 query, and the keys it scores are torch.float32"):
+        keys.read(0, torch.randn(6, HEADS, DIM).bfloat16(), weights=torch.randn(6, HEADS))
+
+
+@pytest.mark.parametrize("dtype, heads, fits", [
+    (torch.bfloat16, 32, True), (torch.bfloat16, 16, True),
+    (torch.float32, 32, False),  # the kernels score bf16: an fp32 query keeps the torch math
+    (torch.bfloat16, 24, False),  # tl.arange spans the heads, a power of two
+    (torch.bfloat16, 8, False),  # tl.dot takes 16+ rows
+])
+def test_the_score_kernels_take_bf16_queries_of_a_power_of_two_heads(dtype, heads, fits):
+    from mstar.engine.resources.dsa import paged
+
+    q = SimpleNamespace(is_cuda=True, dtype=dtype, shape=(4, heads, 128))
+    assert paged._kernel_fits(q, SimpleNamespace(dtype=torch.bfloat16)) is fits
+
+
+def test_the_debug_check_of_the_picks_reads_no_host_value_in_a_capture(monkeypatch):
+    """Under MSTAR_KV_DEBUG_ASSERTS a read checks its picks are distinct on the host, which a capture can't sync for."""
+    from mstar.engine.state import adapters
+
+    pages = _Pages()
+    dsa = _dsa(pages)
+    _plan(dsa, pages, [0, 1, 2], 0, 9)
+    latent, keys = _handles(dsa, pages, 9)
+    keys.add(0, k=torch.randn(9, DIM))
+    picks = keys.read(0, torch.randn(9, HEADS, DIM), weights=torch.randn(9, HEADS))
+    checked = []
+    monkeypatch.setattr(adapters, "_DEBUG_ASSERTS", True)
+    monkeypatch.setattr(adapters._SelectedRead, "_check_distinct", lambda self, selected: checked.append(selected))
+    q, q_pe = torch.randn(9, HEADS, RANK), torch.randn(9, HEADS, ROPE)
+    latent.read(0, q, q_pe=q_pe, selected=picks)
+    assert len(checked) == 1, "outside a capture the check runs"
+    monkeypatch.setattr(torch.cuda, "is_available", lambda: True)
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: True)
+    latent.read(1, q, q_pe=q_pe, selected=picks)
+    assert len(checked) == 1, "a capture would sync on the check's host read"

@@ -233,10 +233,10 @@ A latent array's state op takes `PagedLatent` and writes at a `PagedLatentTarget
 <Accordion title="DeepSeek sparse attention (DSA)">
 DSA takes two arrays:
 
-- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and picks each query's `count` best entries. `selects(handle)` says whether some row reaches more than `count` picks.
+- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and picks each query's `count` best entries, scoring `q` in the keys' dtype (a query of another dtype is refused, not rounded). `selects(handle)` says whether the step picks: an eager step does where some row reaches more than `count` entries, a captured decode always does, and a captured prefill does where its bucket holds more than `count` tokens, since a replay can't skip the read its capture ran.
 - `Selected(of=)` on the latent read sees only the positions passed as `selected`, which the read of array `of` picked, and with `selected=None` what `Causal()` sees. The picks are opaque: the model passes them from the key array's read to the latent read unchanged, and only that read interprets them. The two arrays hold an entry at the same positions, so analysis refuses them with different `verify_span`.
 
-The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`, with the keys on the latent array's pages (below). While no row of a step reaches more than `count` entries, each row's pick is its `Causal` reach: `selects` says so, and the model skips the read and passes `selected=None`, which attends densely. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
+The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`, with the keys on the latent array's pages (below). While no row of an eager step reaches more than `count` entries, each row's pick is its `Causal` reach: `selects` says so, and the model skips the read and passes `selected=None`, which attends densely. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
 
 A k-pool indexer, GLM-5.3's, scores pools of tokens instead:
 

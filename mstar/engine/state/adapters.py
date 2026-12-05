@@ -1260,7 +1260,8 @@ class _SelectedRead(_LatentRead):
     ) -> torch.Tensor:
         if selected is None:
             return self._attn.run(q, label=label, kv_cache_layer=kv_cache_layer, q_pe=q_pe)
-        if _DEBUG_ASSERTS:
+        # the check reads the picks on the host, which a capture can't
+        if _DEBUG_ASSERTS and not (torch.cuda.is_available() and torch.cuda.is_current_stream_capturing()):
             self._check_distinct(selected)
         return self._dsa.attend(selected, q, q_pe, kv_cache_layer, self._scale, label=label)
 
@@ -3746,6 +3747,18 @@ class LatentStorage(PagedStorage):
                 )}
         return resolved
 
+    def steps(
+        self, handle: ArrayHandle, declared: ArrayStep, step: SubmoduleStep, segments, steps: dict[str, Any],
+    ) -> None:
+        if declared.keep:
+            # a kept row with no key would leave its aux row as the page last held it, which a later read scores
+            pickers = {read.mask.of for read in handle.array.reads.values() if isinstance(read.mask, Selected)}
+            for keys in sorted(pickers):
+                if not isinstance(step.state.get(keys), ArrayStep):
+                    raise handle._refusal(f"a step keeps its adds without {keys!r}, whose entries sit beside each of "
+                                          "its rows")
+        super().steps(handle, declared, step, segments, steps)
+
 
 def _paged_keys(latent: Array, declared: Sequence[Array]) -> Array | None:
     """The key array whose entries sit on ``latent``'s pages: the one a `Selected` read of ``latent`` names, where its
@@ -3806,6 +3819,9 @@ class PagedKeyStorage(Storage):
         paired = step.state.get(latent)
         if not isinstance(paired, ArrayStep):
             raise handle._refusal(f"a step lists it without {latent!r}, whose pages and plan its entries take")
+        if not paired.keep:
+            raise handle._refusal(f"a step lists it beside a step of {latent!r} that keeps no adds, so its entries "
+                                  "would sit at rows no latent holds")
         if list(segments) != list(segments_of(paired, step)):
             raise handle._refusal(f"a step lays it out over other rows than {latent!r}, whose slots its entries take")
         steps[handle.name] = DSAStep()
@@ -3845,10 +3861,13 @@ class PagedKeyStorage(Storage):
                 raise _no_layout(array, f"layers {sorted(array.layers - latent.layers)}, which {latent.name!r} doesn't "
                                         "hold, and its entries sit beside that array's")
             dtype, latent_dtype = array.entry.tensors["k"].dtype, latent.entry.tensors["ckv"].dtype
-            # an unset dtype is the node's, which both resolve to alike
-            if dtype is not None and latent_dtype is not None and dtype != latent_dtype:
+            # the keys sit in the latent pool's pages, in its dtype: an unset one follows it, and a declared one that
+            # may differ (from a declared latent dtype, or from the node's, which an unset latent dtype takes) would be
+            # stored rounded to it
+            if dtype is not None and dtype != latent_dtype:
+                pool_dtype = "the node's" if latent_dtype is None else str(latent_dtype)
                 raise _no_layout(array, f"dtype {dtype}, and its entries sit in the pages of {latent.name!r}, whose "
-                                        f"dtype is {latent_dtype}")
+                                        f"dtype is {pool_dtype}: leave it unset")
             pooled = isinstance(read.op, KPoolTopK)
             resolved.specs[array.name] = [DSASpec(
                 resource_key=array.name, nodes=array.nodes, config=DSAConfig(
