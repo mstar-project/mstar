@@ -14,12 +14,12 @@ resources (the LLM's sampler from `_sampler_spec`), ``_prompt_ids`` (render
 and tokenize) and ``_create_submodule``. A model on the state contract
 subclasses `DeclaredDecoderModel` instead.
 
-A subclass that drafts (speculative decoding) sets ``draft`` and
-``drafter_decl`` in its ``__init__`` from its ``draft`` block, and supplies
-`verify_node_fields`; the base then declares the verify node and turns off
-what a verifying node doesn't run yet (mixed steps; the engine turns rebuild
-off, `Engine.rebuild_policies`). Without a draft
-block none of it applies.
+A subclass on the state contract that drafts (speculative decoding) parses
+its ``draft`` block in ``__init__`` (`parse_draft`), builds ``drafter_decl``
+and declares a `Draft`; the base hands both over (`draft_config`,
+`drafter`) and turns off what a verifying node doesn't run (combined walks
+and the mixed split: a verify walk in a combined walk would commit blocks no
+take-back follows). Without a draft block none of it applies.
 
 Not in ``multimodal.py``: ``mstar.model.base`` imports that module, so a
 `Model` subclass there would be a circular import.
@@ -214,7 +214,7 @@ class MultimodalDecoderModel(Model):
 
     def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
         if self.draft is not None:
-            # the engine refuses a verifying node in a combined walk for now
+            # not supported: a verify walk in a combined walk would commit blocks no take-back follows
             return {}
         return text_combined_walks() if self.TEXT_PROMPTS else {}
 
@@ -469,23 +469,12 @@ class MultimodalDecoderModel(Model):
 
     @staticmethod
     def parse_draft(block: Mapping[str, Any] | None) -> DraftConfig | None:
-        """The ``model_kwargs.draft`` block a model's ``__init__`` takes, parsed once
-        (`DraftConfig.from_model_kwargs`); None without one."""
-        return DraftConfig.from_model_kwargs({"draft": block})
+        """The ``model_kwargs.draft`` block a model's ``__init__`` takes, parsed once; None without one."""
+        return None if block is None else DraftConfig.parse(block)
 
     def draft_config(self) -> DraftConfig | None:
         """The draft block ``__init__`` parsed (`Model.draft_config`)."""
         return self.draft
-
-    def verify_nodes(self) -> list[VerifyNode]:
-        if self.draft is None:
-            return []
-        self._refuse_draft_defaults()
-        node = self.llm_node_class()
-        return [VerifyNode(
-            "LLM", node.DECODE_WALK, self.draft, self.drafter_decl.needs,
-            **self.draft_node_fields(None), **self.verify_node_fields(),
-        )]
 
     def _refuse_draft_defaults(self) -> None:
         penalty = self.sampling_defaults.get("repetition_penalty", 1)
@@ -512,12 +501,6 @@ class MultimodalDecoderModel(Model):
         loop-back the verify node declares before any submodule exists. A
         drafting model sets it."""
         raise NotImplementedError(f"{self.NAME} drafts but names no LLM node class")
-
-    def verify_node_fields(self) -> dict:
-        """The model's own `VerifyNode` fields (its ``input_kinds``, the
-        target's geometry, the drafter's ``checkpoint_dir`` and steps). A
-        drafting model sets them."""
-        raise NotImplementedError(f"{self.NAME} drafts but declares no verify node fields")
 
     # -----------------------------------------------------------------------
     # Walk plan
