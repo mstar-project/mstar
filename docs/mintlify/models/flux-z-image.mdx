@@ -99,7 +99,7 @@ Set these under `model_kwargs` in the config.
 | `max_image_area` | `4194304` (2048x2048) | Larger requests are a 400. |
 | `vae_compile` | `false` | Compiled VAE decode. The shipped configs turn it on; set `false` for bit-exact, repeatable output. |
 | `async_scheduling` | `true` | Build the next denoise step while the current one runs. `false` is lockstep. |
-| `linear_dtype` | `bf16` | `mxfp8` or `nvfp4` runs the block linears through cuBLASLt's block-scaled GEMM. Needs compute capability 10.0 or higher; other GPUs stay on bf16 with a warning. Images change against bf16, so it is off by default. |
+| `linear_dtype` | `bf16` | `mxfp8` or `nvfp4` runs the block linears through cuBLASLt's block-scaled GEMM. Needs compute capability 10.0 or higher; other GPUs are refused at load. Images change against bf16, so it is off by default. |
 | `linear_keep_bf16` | none | Module-name patterns kept in bf16 under a low-precision `linear_dtype`, for example `single_blocks.0-3.*`. |
 | `linear_dtype_steps` | none | Run some denoise steps in bf16: a count of leading steps, or a dtype per step. Holds a second copy of the weights. |
 | `lora` | none | klein only: adapters merged into the weights at load, `[{path: ..., scale: ...}]` (diffusers, PEFT or BFL-layout safetensors). |

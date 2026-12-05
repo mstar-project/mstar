@@ -2289,6 +2289,12 @@ first use. The first DiT call after startup is traced twice (a guard on the
 rotary table), so a server compiles at most two graphs per listed shape plus
 one.
 
+**Block FP8 DiT.** ``linear_dtype: fp8_block`` keeps the DiT blocks' attention and
+feed-forward weights in e4m3 with one fp32 scale per 128 x 128 block, quantized at
+load, and runs GLM-5.2's block-FP8 kernels on them. It needs compute capability
+9.x, where those kernels' block-scaled GEMMs run. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a
+bf16 step holds a second copy of the DiT's weights.
+
 **UniPC runs inline, inside the DiT node.** The scheduler is the DiT scaffold's
 (``components/diffusion/unipc.py``, which cosmos3 runs too), not a separate
 stage: the solver state (the order-2 history buffer and the corrector's
@@ -2412,6 +2418,13 @@ request of a new shape pays its compile. ``vae_compile`` (on in these configs) c
 video VAE's decoder at load for ``vae_compile_shapes``, by default the same shapes (~55 dB
 from the eager decode; other shapes decode eager). The SP2 config doesn't capture 1088x1920
 but lists it there, so its two-stage decode runs compiled too.
+
+**Block FP8 DiT.** ``linear_dtype: fp8_block`` keeps the DiT blocks' attention and
+feed-forward weights in e4m3 with one fp32 scale per 128 x 128 block, quantized at load,
+as for Wan2.2, on compute capability 9.x. Under ``ltx2_5_tp2`` each rank quantizes its own
+shard. Every merged and QKV part on a rank is whole blocks, so each rank quantizes the
+same blocks a single GPU does. ``linear_keep_bf16`` and ``linear_dtype_steps`` work as for klein, and a bf16
+step holds a second copy of the DiT's weights.
 
 MiniMax-H3 (``minimax_h3``)
 ---------------------------
@@ -2620,15 +2633,18 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    36 to 44 GiB compiled.
 
 ``linear_dtype``
-   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image. Runs the block linears
+   ``bf16`` (default), ``mxfp8`` or ``nvfp4``; klein 4B, 9B and Z-Image (Wan2.2 and LTX-2.5 take
+   ``fp8_block``, see their sections). Runs the block linears
    the model declares (``QUANTIZABLE_LINEARS`` beside each transformer) in that format: a
    ``QuantLinear`` holding the weight quantized once at load, after any ``lora``, whose forward
    is one op (``mstar::mxfp8_linear`` / ``mstar::nvfp4_linear``) that quantizes the activation
    with a Triton kernel and runs cuBLASLt's block-scaled GEMM. Modulation, timestep, patch and
    caption embedders and the final projection stay bf16. A GPU below compute capability 10.0
-   stays on bf16 with a warning, and a linear whose K isn't a whole number of scale tiles (MXFP8
-   128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (a
-   tensor-parallel linear) is refused at load.
+   is refused at load, and so is a linear whose K isn't a whole number of scale tiles (MXFP8
+   128, NVFP4 64), whose N isn't a multiple of 16, or whose kind can't take a format (one
+   with a forward of its own). A tensor-parallel linear holds its rank's shard in the format,
+   with each merged or QKV part checked on its own. A model refuses a format it wasn't
+   measured in.
 
    NVFP4 quantizes an activation's 16-value blocks with e4m3 scales in units of a per-linear
    tensor scale ``s``, so a block clips above ``2688 * s``. Over the 100 protocol prompts,
@@ -2662,7 +2678,7 @@ Deployment knobs live under ``model_kwargs`` in ``configs/flux2_klein.yaml``:
    One leading bf16 step takes klein 4B MXFP8 from a median 22.3 dB to 27.0 dB, lowest 16.0 dB,
    at a 26.0 ms step (24.4 ms MXFP8, 31.4 ms bf16); at 8 concurrent requests it serves 17% more
    images per second than bf16, against MXFP8's 25%. Ignored when nothing is quantized (``bf16``,
-   or no block-scaled GEMM).
+   or a ``linear_keep_bf16`` that keeps every candidate).
 
 ``max_image_area``
    Pixels, default 2048². Bounds the output size a request may ask for; larger requests

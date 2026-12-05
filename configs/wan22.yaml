@@ -16,12 +16,13 @@ max_seq_len: 512
 # (height x width x num_frames, default 268435456) get a 400.
 #
 # Uncomment the lines you need to list DiT shapes, restore stock vae.decode
-# everywhere, or raise the ceiling:
+# everywhere, raise the ceiling, or run the DiT blocks in block FP8 (docs/models.rst):
 model_kwargs:
   vae_decode_fast_sizes: ["1280x704", "832x480"]
 #   vae_decode_fast: false
 #   compile_dit_sizes: ["1280x704x81", "1280x704x121", "832x480x81"]
 #   max_video_pixels: 536870912
+#   linear_dtype: fp8_block
 
 # Wan2.2-TI2V-5B single-GPU colocated: all four nodes on rank 0.
 node_groups:

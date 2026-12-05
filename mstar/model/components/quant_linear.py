@@ -4,39 +4,44 @@ Three pieces, each declared once:
 
 - a format (``LinearFormat``) owns its weight quantization, its activation quantization and its GEMM, as one
   ``mstar::<format>_linear`` op with a fake implementation, so a compiled forward sees one opaque node per linear;
-  ``block_scaled.py`` declares ``mxfp8`` and ``nvfp4``;
+  ``block_scaled.py`` declares ``mxfp8`` and ``nvfp4``, and ``fp8_formats.py`` ``fp8_block``;
 - a linear kind says whether it takes a format (``quant_capability``), as ``lora_capability`` does for LoRA:
-  ``nn.Linear`` and ``FusedColumnLinear`` do, and a kind that can't says why, so a declared linear is never skipped
-  silently;
+  ``nn.Linear``, ``FusedColumnLinear`` and the tensor-parallel column and row kinds do, and a kind that can't says
+  why, so a declared linear is never skipped silently;
 - a model declares which of its linears may go low precision and which stay bf16 (``QuantizableLinears``), and a
   deployment can keep more of them bf16 (``linear_keep_bf16``).
 
-``apply_linear_dtype`` swaps the selected linears for ``QuantLinear``s once, at load, after any LoRA merge and
-before compile. The output moves from the bf16 model's by the format's rounding, so it is a per-model quality call
-and off by default.
+``quantize_at_load`` swaps the selected linears for ``QuantLinear``s, or a tensor-parallel linear's class for its
+kind's ``quant_twin``, once, at load, after any LoRA merge and before compile. The output moves from the bf16
+model's by the format's rounding, so it is a per-model quality call and off by default.
 """
 
 from __future__ import annotations
 
+import copy
 import fnmatch
 import importlib
 import logging
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
-from typing import ClassVar, NamedTuple
+from typing import TYPE_CHECKING, ClassVar, NamedTuple
 
 import torch
 from torch import nn
 
 from mstar.engine.resources.lora.config import LoraTarget
-from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd
+from mstar.model.components.lora.capable import LoraCapable, LoraOutputAdd, twin_class
+
+if TYPE_CHECKING:
+    from mstar.distributed.communication import CommGroup
 
 logger = logging.getLogger(__name__)
 
 BF16 = "bf16"
 # a format's name -> the module that declares it, imported on first use (it registers its ops)
 _FORMAT_MODULES = {
+    "fp8_block": "mstar.model.components.fp8_formats",
     "mxfp8": "mstar.model.components.block_scaled",
     "nvfp4": "mstar.model.components.block_scaled",
 }
@@ -71,6 +76,10 @@ class LinearFormat:
     def linear(self, x: torch.Tensor, *buffers: torch.Tensor | None) -> torch.Tensor:
         """``x [M, K]`` (contiguous) times the stored weight, ``[M, N]`` in ``x``'s dtype."""
         raise NotImplementedError
+
+    def prepare_device(self, device: torch.device) -> None:
+        """Set up what the kernels need on ``device`` (workspaces, probes) before any graph is captured. Nothing by
+        default."""
 
     def __repr__(self) -> str:
         return self.name
@@ -145,7 +154,48 @@ def check_linear_dtype_steps(steps: int | Sequence[str] | None, linear_dtype: st
     return StepDtypes(steps)
 
 
-class QuantLinear(nn.Module, LoraCapable):
+class QuantWeight:
+    """A linear whose weight a `LinearFormat` holds: the format's buffers in place of a ``weight`` parameter, for a
+    plain linear (`QuantLinear`) or a tensor-parallel one's rank (its kind's ``quant_twin``). Mixed into an
+    ``nn.Module``, whose buffers it registers."""
+
+    fmt: LinearFormat
+    # this rank's widths
+    in_features: int
+    out_features: int
+
+    def _hold(self, fmt: LinearFormat, weight: torch.Tensor, input_amax: float | None) -> None:
+        """Quantize ``weight`` (``[N, K]``, this rank's) into ``fmt``'s buffers. Called where a constructor would be:
+        in `QuantLinear`'s, or right after a tensor-parallel linear's class swap, which runs none."""
+        self.fmt = fmt
+        self.out_features, self.in_features = weight.shape
+        fmt.check(self.out_features, self.in_features, weight.dtype)
+        tensors = fmt.quantize_weight(weight.detach(), input_amax)
+        if "weight" in self._parameters:
+            del self.weight
+        for name, tensor in tensors.items():
+            self.register_buffer(name, tensor)
+        self._quantized = {name: tensor.dtype for name, tensor in tensors.items() if tensor is not None}
+
+    def _format_linear(self, x: torch.Tensor) -> torch.Tensor:
+        # the kernels index rows as ``row * K``
+        rows = x.reshape(-1, self.in_features).contiguous()
+        out = self.fmt.linear(rows, *(getattr(self, name) for name in self.fmt.buffers))
+        return out.reshape(*x.shape[:-1], self.out_features)
+
+    def quantized_tensors(self) -> Mapping[str, torch.dtype]:
+        """Each of the format's buffers, with the dtype the format made it in."""
+        return self._quantized
+
+    def lora_local_shape(self) -> tuple[int, int]:
+        # the stored weight is packed; the delta is over the linear's own widths
+        return self.in_features, self.out_features
+
+    def quant_capability(self) -> QuantCapability:
+        return QuantCapability(False, f"already {self.fmt.name}")
+
+
+class QuantLinear(QuantWeight, nn.Module, LoraCapable):
     """``x @ W.T (+ b)`` with ``W`` held in a ``LinearFormat``; input of any rank, output in its dtype. Replaces the
     module that held the bf16 weight, so the weight's bytes go.
 
@@ -159,11 +209,7 @@ class QuantLinear(nn.Module, LoraCapable):
         input_amax: float | None = None, lora_target: LoraTarget | None = None,
     ):
         super().__init__()
-        self.fmt = fmt
-        self.out_features, self.in_features = weight.shape
-        fmt.check(self.out_features, self.in_features, weight.dtype)
-        for name, tensor in fmt.quantize_weight(weight.detach(), input_amax).items():
-            self.register_buffer(name, tensor)
+        self._hold(fmt, weight, input_amax)
         self.register_buffer("bias", None if bias is None else bias.detach().clone())
         self._lora_target = lora_target or LoraTarget(
             in_features=self.in_features, out_slices=(self.out_features,), parallel="none",
@@ -177,22 +223,13 @@ class QuantLinear(nn.Module, LoraCapable):
         return cls(linear.weight, linear.bias, fmt, input_amax=input_amax, lora_target=target)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        # the kernels index rows as ``row * K``
-        rows = x.reshape(-1, self.in_features).contiguous()
-        out = self.fmt.linear(rows, *(getattr(self, name) for name in self.fmt.buffers))
+        out = self._format_linear(x)
         if self.bias is not None:
             out = out + self.bias
-        return out.reshape(*x.shape[:-1], self.out_features)
+        return out
 
     def lora_target(self) -> LoraTarget:
         return self._lora_target
-
-    def lora_local_shape(self) -> tuple[int, int]:
-        # the stored weight is packed; the delta is over the linear's own widths
-        return self.in_features, self.out_features
-
-    def quant_capability(self) -> QuantCapability:
-        return QuantCapability(False, f"already {self.fmt.name}")
 
     def extra_repr(self) -> str:
         return f"in_features={self.in_features}, out_features={self.out_features}, format={self.fmt.name}"
@@ -203,6 +240,14 @@ class QuantCapability(NamedTuple):
 
     capable: bool
     reason: str | None = None
+
+
+def quant_twin_class(module: nn.Module) -> type | None:
+    """The class ``module`` swaps to when it holds a format: its family's ``quant_twin`` over its own kind. None for
+    a kind that names no twin, which a ``QuantLinear`` replaces instead."""
+    kind = type(module)
+    family = next((c for c in kind.__mro__ if "quant_twin" in c.__dict__), None)
+    return None if family is None else twin_class(kind, family.quant_twin, "Quant")
 
 
 def quant_capability(module: nn.Module) -> QuantCapability | None:
@@ -249,11 +294,13 @@ class QuantizableLinears:
     new layer can't change dtype silently; ``keep_bf16`` wins where both match.
 
     ``input_amax`` maps patterns to the largest input magnitude measured on those linears, for a format whose
-    activation scale has a range to place (NVFP4's). The first matching pattern counts."""
+    activation scale has a range to place (NVFP4's). The first matching pattern counts. ``formats`` are the formats
+    the model was measured in, the only ones a deployment may ask of it."""
 
     candidates: tuple[str, ...]
     keep_bf16: tuple[str, ...]
     input_amax: Mapping[str, float] = field(default_factory=dict)
+    formats: frozenset[str] = frozenset()
 
     def selected(self, name: str, keep: tuple[str, ...] = ()) -> bool:
         if any(matches(name, pattern) for pattern in (*self.keep_bf16, *keep)):
@@ -266,24 +313,45 @@ class QuantizableLinears:
         return next((amax for pattern, amax in self.input_amax.items() if matches(name, pattern)), None)
 
 
+class LinearSettings(NamedTuple):
+    """A model's three ``linear_*`` kwargs, checked in its constructor. ``what`` names the module in messages."""
+
+    declaration: QuantizableLinears
+    dtype: str
+    keep_bf16: tuple[str, ...]
+    steps: StepDtypes | None
+    what: str
+
+
+def check_linear_kwargs(
+    declaration: QuantizableLinears, linear_dtype: str, linear_keep_bf16: Sequence[str] | None,
+    linear_dtype_steps: int | Sequence[str] | None, what: str,
+) -> LinearSettings:
+    """The three ``linear_*`` kwargs as one `LinearSettings`. Raises ValueError for a format ``declaration`` doesn't
+    list."""
+    dtype = check_linear_dtype(linear_dtype)
+    if dtype != BF16 and dtype not in declaration.formats:
+        listed = ", ".join(sorted(declaration.formats)) or "none"
+        raise ValueError(f"{what}: linear_dtype {dtype} is not among the formats it was measured in ({listed})")
+    keep = check_linear_keep(linear_keep_bf16)
+    return LinearSettings(declaration, dtype, keep, check_linear_dtype_steps(linear_dtype_steps, dtype), what)
+
+
 class LinearSelection(NamedTuple):
-    """What ``select_linears`` picked: the format, and the names to quantize with each one's declared input amax;
-    empty when nothing will be."""
+    """What ``select_linears`` picked: the format, the names to quantize with each one's declared input amax, and the
+    device their weights are on; empty when nothing will be."""
 
     fmt: LinearFormat | None
     names: tuple[str, ...]
     input_amax: tuple[float | None, ...] = ()
+    device: torch.device | None = None
 
 
-def select_linears(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
-    what: str = "transformer",
-) -> LinearSelection:
-    """The linears of ``module`` (weights loaded) that ``linear_dtype`` would replace, checked: a keep pattern that
-    names none of the candidates, or a selected linear whose kind or widths the format can't take, raises before
-    anything is replaced. ``bf16``, or a GPU without the format's GEMM, selects nothing."""
-    check_linear_dtype(linear_dtype)
-    keep = check_linear_keep(keep)
+def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelection:
+    """The linears of ``module`` (weights loaded) that ``settings`` would replace, checked: a keep pattern that names
+    none of the candidates, a GPU without the format's GEMM, or a selected linear whose kind or widths the format
+    can't take, raises before anything is replaced. ``bf16`` selects nothing."""
+    linear_dtype, declaration, keep, what = settings.dtype, settings.declaration, settings.keep_bf16, settings.what
     linears: dict[str, nn.Module] = {}
     for name, child in module.named_modules():
         if quant_capability(child) is not None:
@@ -301,38 +369,65 @@ def select_linears(
     if not names:
         logger.info("%s: linear_dtype %s selects no linear; staying bf16", what, linear_dtype)
         return LinearSelection(fmt, ())
-    reason = fmt.unavailable_reason(linears[names[0]].weight.device)
+    device = linears[names[0]].weight.device
+    reason = fmt.unavailable_reason(device)
     if reason is not None:
-        logger.warning("%s: linear_dtype %s requested, but %s; its linears stay bf16", what, linear_dtype, reason)
-        return LinearSelection(fmt, ())
+        raise ValueError(f"{what}: linear_dtype {linear_dtype} can't run on {device}: {reason}")
     for name in names:
         capability = quant_capability(linears[name])
         if not capability.capable:
             raise ValueError(f"{what}: {name!r} can't run {linear_dtype}: {capability.reason}")
         out_features, in_features = linears[name].weight.shape
+        # A merged or QKV linear's parts on this rank. With each part whole blocks, a block never spans two of them,
+        # so a rank quantizes the same blocks TP 1 does.
+        parts = getattr(linears[name], "output_partition_sizes", (out_features,))
         try:
-            fmt.check(out_features, in_features, linears[name].weight.dtype)
+            for part in parts:
+                fmt.check(part, in_features, linears[name].weight.dtype)
         except ValueError as error:
             raise ValueError(f"{what}: {name!r}: {error}") from None
-    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names))
+    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names), device)
 
 
 def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]:
-    """Replace ``selection``'s linears with ``QuantLinear``s, one at a time, so the bf16 weight of each goes before
-    the next is quantized. Returns the names replaced."""
+    """Put ``selection``'s linears in its format, one at a time, so the bf16 weight of each goes before the next is
+    quantized: a ``QuantLinear`` replaces a plain linear, and a tensor-parallel linear swaps to its twin and
+    quantizes its own rank's weight. Returns the names replaced."""
     for name, amax in zip(selection.names, selection.input_amax, strict=True):
         parent_name, _, leaf = name.rpartition(".")
         parent = module.get_submodule(parent_name)
-        setattr(parent, leaf, QuantLinear.from_linear(getattr(parent, leaf), selection.fmt, amax))
+        linear = getattr(parent, leaf)
+        twin = quant_twin_class(linear)
+        if twin is None:
+            setattr(parent, leaf, QuantLinear.from_linear(linear, selection.fmt, amax))
+        else:
+            weight = linear.weight
+            linear.__class__ = twin
+            linear._hold(selection.fmt, weight, amax)
     if selection.names:
         logger.info("linear_dtype %s: %d linears", selection.fmt.name, len(selection.names))
     return list(selection.names)
 
 
-def apply_linear_dtype(
-    module: nn.Module, linear_dtype: str, declaration: QuantizableLinears, keep: Sequence[str] = (),
-    what: str = "transformer",
-) -> list[str]:
-    """``select_linears`` then ``quantize_linears``: serve ``module``'s declared linears in ``linear_dtype``.
-    Returns the names replaced, empty when nothing was."""
-    return quantize_linears(module, select_linears(module, linear_dtype, declaration, keep, what))
+class AppliedLinears(NamedTuple):
+    """What `quantize_at_load` replaced, and under a step schedule the schedule and the bf16 copy its bf16 steps run.
+    Both are None when nothing was replaced, since every step is then bf16."""
+
+    names: tuple[str, ...]
+    steps: StepDtypes | None
+    bf16_twin: nn.Module | None
+
+
+def quantize_at_load(
+    module: nn.Module, settings: LinearSettings, groups: Sequence[CommGroup | None] = (),
+) -> AppliedLinears:
+    """Put ``module``'s selected linears in the format, once its weights have loaded and any LoRA merged. Under a
+    step schedule, the bf16 steps get a copy of ``module`` taken before quantizing, which shares ``groups``, the
+    node's comm groups its layers hold, with ``module``."""
+    selection = select_linears(module, settings)
+    if not selection.names:
+        return AppliedLinears((), None, None)
+    selection.fmt.prepare_device(selection.device)
+    # The memo inline: it keeps every object it copied alive, and each bf16 weight has to go as its linear is quantized.
+    twin = copy.deepcopy(module, {id(g): g for g in groups if g is not None}) if settings.steps is not None else None
+    return AppliedLinears(tuple(quantize_linears(module, selection)), settings.steps, twin)

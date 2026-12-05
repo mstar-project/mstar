@@ -91,6 +91,9 @@ Set the following deployment options under `model_kwargs` in the config.
 | `vae_decode_fast_sizes` | `["1280x704"]` | `WxH` sizes the fast decode compiles for. The shipped configs add `832x480`. |
 | `vae_decode_tiling` | `auto` | `auto` tiles the VAE decode only when free memory is short; `tiled` or `untiled` forces a path. The `WAN22_VAE_DECODE_TILING` variable overrides it. |
 | `max_video_pixels` | `268435456` | Ceiling on `height x width x num_frames`. Larger requests are a 400. |
+| `linear_dtype` | `bf16` | `fp8_block` runs the DiT blocks' linears in block FP8, quantized at load: e4m3 weights with one fp32 scale per 128 x 128 block. Needs compute capability 9.x (Hopper), where its block-scaled GEMMs run; other GPUs are refused at load. Videos change against bf16, so it is off by default. |
+| `linear_keep_bf16` | none | Module-name patterns kept in bf16 under `fp8_block`, for example `blocks.0-3.*.*`. |
+| `linear_dtype_steps` | none | Run some denoise steps in bf16: a count of leading steps, or a dtype per step. Holds a second copy of the DiT's weights. |
 
 `backend: sdpa` on the `dit_self_attn` resource runs torch's SDPA instead of the engine's ragged attention.
 
