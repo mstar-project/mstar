@@ -67,6 +67,8 @@ Use your own representative prompts. Pin sampling settings if you depended on th
 
 List the ranks of each lockstep group in ascending order. Drop a non-null `autocast_dtype` for models that run without autocast.
 
+After 0.3.0 the GLM configs `glm52_tp8_mtp.yaml`, `glm52_tp8_longctx.yaml` and `glm5_next_tp8_mtp.yaml` are gone: serve `glm52_tp8.yaml` or `glm5_next_tp8.yaml` with the [MTP or long-context override](/models/glm#configs).
+
 ## Port an external model package {#model-code}
 
 Use the [model porting guide](/adding_models) and the [state contract](/contributing/state-contract) to check one graph walk before loading weights.

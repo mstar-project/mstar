@@ -7,7 +7,7 @@ Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.
 
 ## Install and start {#serve}
 
-The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight 80 GB GPUs and roughly 306 GB of weights. For local weights set `model_kwargs.checkpoint_path`.
+The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight GPUs and roughly 306 GB of weights; `glm5_next_tp4.yaml` serves it on four 141 GB GPUs ([Deployment configs](#configs)). For local weights set `model_kwargs.checkpoint_path`.
 
 ### `glm52` {#run-glm52}
 
@@ -69,18 +69,110 @@ print(text.decode())
 
 ## Deployment configs {#configs}
 
-| File | GPUs | Parallelism | When to use |
-|---|---|---|---|
-| `configs/glm52_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens, captured decode. |
-| `configs/glm52_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
-| `configs/glm52_tp8_longctx.yaml` | 8 | TP8 | Contexts to 256k tokens through the paged DSA, with at most 64 concurrent requests. Decode and a prompt's first chunk to 4096 tokens are captured. |
-| `configs/glm52_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm52_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. Decode and a prompt in one chunk are captured. |
-| `configs/glm5_next_tp8.yaml` | 8 | TP8 | The default: contexts up to 2048 tokens. |
-| `configs/glm5_next_tp8_mtp.yaml` | 8 | TP8 | MTP drafting with 3 draft tokens per step. Greedy only. |
-| `configs/glm5_next_tp8_longctx.yaml` | 8 | TP8 | Contexts to 1M tokens through the k-pool DSA, with at most 64 concurrent requests. |
-| `configs/glm5_next_tp8_longctx_mtp.yaml` | 8 | TP8 | `glm5_next_tp8_longctx.yaml` with MTP drafting, 3 draft tokens per step. Greedy only. |
+One config per deployment. MTP and long context are overrides of the same config, below.
 
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+| Config | Model | GPUs | MTP | Context (tokens) |
+|---|---|---|---|---|
+| `configs/glm5_next_tp8.yaml` | GLM-5.3-Flash | 8x H200, TP8 | off | 2048 |
+| `configs/glm5_next_tp4.yaml` | GLM-5.3-Flash | 4x H200, TP4 | off | 2048 |
+| `configs/glm52_tp8.yaml` | GLM-5.2-FP8 | 8x H200, TP8 | off | 2048 |
+
+```bash
+mstar serve glm5_next --config configs/glm5_next_tp4.yaml --gpus 0,1,2,3
+```
+
+To use an alternative or an override, pass `--config` with your copy of the config after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
+
+### MTP, for greedy workloads {#mtp}
+
+Each decode step can draft 3 tokens from the checkpoint's MTP layer and verify them in one pass (GLM-5.3-Flash emits about 2.6 tokens a step). GLM-5.3-Flash on 4x H200 (1024 in, 256 out) gains 53%, 38%, 21% and 15% output tok/s at 1, 8, 32 and 64 concurrent requests; GLM-5.2 on 8x H200 (1024 in, 512 out) 47%, 36%, 26% and 26%. The drafts are verified greedily, so on a deployment with MTP a request that sets no `temperature` runs greedy, and one with a `temperature` above 0 or a `repetition_penalty` other than 1 is a 400: MTP serves no sampled request, so a workload that samples needs a deployment without this override. A GLM-5.3 verify step books its whole block of k + 1 cache rows, so its pool is four times the plain one; GLM-5.2 takes its rejected rows back and needs one more page a request:
+
+```yaml
+# glm5_next: greedy requests (MTP)
+model_kwargs:
+  mtp_num_draft_tokens: 3
+resources:
+  kv_cache:
+    # 64 x 2048 x 4 / 128 + 1; 12 latent planes (the MTP layer's too) of 576: ~7.2 GB/rank
+    max_num_pages: 4097
+```
+
+```yaml
+# glm52: greedy requests (MTP)
+model_kwargs:
+  mtp_num_draft_tokens: 3
+resources:
+  kv:
+    # 64 x ceil((2048 + 4) / 128) + 1; 79 latent planes of 576: ~12.7 GB/rank
+    max_num_pages: 1089
+```
+
+### Long context {#long-context}
+
+The configs hold a request to `index_topk`, 2048 tokens, where dense MLA computes exactly what the sparse DSA attention would. Longer contexts take the paged DSA path (`dsa_long_context`); it needs no other capture set, so it is an override of the same config, and the page counts below hold with the MTP override too (apply that one first). GLM-5.3-Flash serves its native 1M tokens:
+
+```yaml
+# glm5_next: long context
+max_seq_len: 1048576
+model_kwargs:
+  dsa_long_context: true
+  max_seq_len: 1048576
+  # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
+  dsa_shard_prefill: true
+# A longer prompt prefills in chunks of this many tokens, the model's default: its latents, index
+# keys and KDA state land before the next chunk reads them.
+max_batch_tokens:
+  LLM: 8192
+resources:
+  kv_cache:
+    # 11 latent planes (512 wide) and 11 index planes (384 wide), bf16: 19.7 KB a token
+    # (21.5 KB with MTP's planes). 8960 x 128 = one 1M-token request and ~100k tokens of
+    # others, ~22.6 GB/rank (24.7 with MTP).
+    max_num_pages: 8960
+# A prompt's first chunk replays a captured bucket; a later chunk runs eager and compiles its
+# kernels on first use: two- and three-chunk prompts take those compiles before the server binds.
+warmup_requests:
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+```
+
+GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs hold beside ~96 GB/rank of weights):
+
+```yaml
+# glm52: long context
+max_seq_len: 262144
+model_kwargs:
+  dsa_long_context: true
+  max_seq_len: 262144
+  # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
+  dsa_shard_prefill: true
+# A longer prompt prefills in chunks of this many tokens, the model's default, which bounds a
+# step's activations.
+max_batch_tokens:
+  LLM: 8192
+resources:
+  kv:
+    # 78 latent planes (576 wide) and 21 index planes (128 wide), bf16: 95 KB a token
+    # (97 KB with MTP's). 2304 x 128 = one 256k window and ~33k tokens of others, ~28 GB/rank.
+    max_num_pages: 2304
+# A prompt's first chunk to 4096 tokens replays a captured bucket; a longer chunk, and every later
+# one, runs eager and compiles on first use (6k to 20k tokens here).
+warmup_requests:
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 600, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
+```
+
+With long context the pool holds about one full window and cannot evict or preempt: the index planes rule out `cpu_offload_pages`. So a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running, and the rest wait for those to finish. With MTP as well, a verify step's rejected rows, latents and index keys alike, are taken back before the next step plans, so each verify step waits on the host for its count, as GLM-5.2's MTP does at short context; GLM-5.3's short-context MTP keeps rejected rows as holes and doesn't wait. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+
+### Pool sizes and prefill graphs {#pools}
+
+Pool sizes follow from the context, not from free memory (the engine does not size pools from free memory yet):
+
+- `max_concurrent_requests` is 64, the largest captured decode batch; past it the scheduler splits decode into two steps. GLM-5.3's KDA pool holds one slot per request plus the sink (`kda_state.max_slots: 65`), so a prefill never waits in the worker for a slot.
+- KV pages = requests x the rows a request books / 128 + the sink page: 64 x 2048 / 128 + 1 = 1025, ~1.5 GB/rank for GLM-5.3 and ~11.8 GB/rank for GLM-5.2 (the MTP override's arithmetic is above). More pages hold nothing at 2048 tokens: under TP the prefix cache is off. At TP4 GLM-5.3 leaves ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
+
+A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch), so its ladder runs to 4 x 2048 = 8192 tokens and no step runs eager; with long context a prompt's first chunk of up to 8192 tokens replays a capture, and 8192 is also the most a captured DSA prefill plans. GLM-5.2 captures one prompt's prefill every 64 tokens to 2048 and a batch's (up to 16 prompts) to 4096; a longer step runs the compiled eager forward.
 
 ## Settings and defaults {#options}
 
@@ -90,9 +182,9 @@ Deployment keys under `model_kwargs`:
 |---|---|---|---|
 | `kernels` | `glm52` | `auto` | `auto` runs the tuned kernels, among them the fused fp8 MoE that lets decode capture. `reference` runs the numerics anchor, eager. |
 | `moe_quant_kernel` | `glm5_next` | `reference`; `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
-| `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
-| `dsa_long_context` | both | `false`; `true` in the `longctx` configs | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. Each query row attends the 2048 earlier tokens its indexer scores highest (on `glm5_next`, over pooled keys), with the index keys on the KV cache's pages. |
-| `dsa_shard_prefill` | both | `false`; `true` in the `longctx` configs | With `dsa_long_context`, each TP rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
+| `mtp_num_draft_tokens` | both | 0; 3 in the [MTP override](#mtp) | Draft tokens per decode step from the checkpoint's MTP layer. |
+| `dsa_long_context` | both | `false`; `true` in the [long-context override](#long-context) | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. Each query row attends the 2048 earlier tokens its indexer scores highest (on `glm5_next`, over pooled keys), with the index keys on the KV cache's pages. |
+| `dsa_shard_prefill` | both | `false`; `true` in the long-context override | With `dsa_long_context`, each TP rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `prefill_graphs` | `glm5_next` | `false`; `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
@@ -111,7 +203,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `
 ## Limits {#limits}
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window is a 400, and under MTP so is one past the room the prompt leaves.
-- With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens in `glm52_tp8_longctx.yaml`, 1M in `glm5_next_tp8_longctx.yaml`. The `longctx_mtp` configs keep MTP on there: a verify step's rejected rows, latents and index keys alike, are taken back before the next step plans, so each verify step waits on the host for its count, as GLM-5.2's MTP does at short context; GLM-5.3's short-context MTP keeps rejected rows as holes and doesn't wait. The draft passes attend densely, the MTP layer's seed pass selects. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running; the rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+- With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens on GLM-5.2 and 1M on GLM-5.3-Flash in the [long-context override](#long-context), where a request is admitted only once its whole footprint fits. With MTP there too, the draft passes attend densely and the MTP layer's seed pass selects.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs; a request that sets `return_logprobs` is refused.
