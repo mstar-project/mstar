@@ -1020,6 +1020,14 @@ class Engine:
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
+            cut = self._verify_cuts.get(node)
+            if cut is not None:
+                # `Rebuilds.keep_samples` logs one sampled id a step from the stop check's host rows, which a verify
+                # step stages no such id in: the log would miss every run, and a rebuild reprefill a wrong history
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but its walk {cut.walk!r} "
+                    "verifies drafts, whose runs of tokens a rebuild's log of one sampled id a step doesn't keep"
+                )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
                 raise ValueError(

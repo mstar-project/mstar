@@ -393,6 +393,17 @@ def test_a_rebuild_policy_on_a_node_with_a_resource_that_cant_drop_is_refused_at
         engine._check_rebuild_policies(_model())
 
 
+def test_a_rebuild_policy_on_a_node_that_verifies_drafts_is_refused_at_load():
+    """A verify step's runs reach the host as `VERIFY_TOKENS`, not as the one sampled id a step that
+    `Rebuilds.keep_samples` logs, so a rebuilt request would reprefill a history missing them."""
+    engine = _boot_engine({"kv": _manager()})
+    engine._check_rebuild_policies(_model())
+
+    engine._verify_cuts = {NODE: SimpleNamespace(walk=WALK)}
+    with pytest.raises(ValueError, match=f"its walk '{WALK}' verifies drafts"):
+        engine._check_rebuild_policies(_model())
+
+
 @pytest.mark.parametrize("split, combined", [({WALK}, None), ({"mixed"}, {(NODE, WALK): "mixed"})])
 def test_a_rebuild_policy_whose_steps_split_by_capture_key_is_refused_at_load(split, combined):
     with pytest.raises(ValueError, match="capture key"):

@@ -104,10 +104,11 @@ class _Node:
     the submodule, and (``capture=True``) a warmed-up ``AcceleratorGraphRunner``
     whose replay path is the engine's: lease, pad, declare over the padded
     ids, plan on the lease, stage and replay, map the slot's outputs back.
-    ``inputs`` holds the last step's real rows, which the host's cut reads.
+    ``inputs`` holds the last step's real rows, which the host's cut reads. Every request samples at
+    ``temperature``, greedy by default.
     """
 
-    def __init__(self, model, submodule, capture: bool, prompts: dict[str, list[int]]):
+    def __init__(self, model, submodule, capture: bool, prompts: dict[str, list[int]], temperature: float = 0.0):
         self.model, self.sub, self.prompts = model, submodule, prompts
         specs = node_resources(model)
         apply_yaml_overrides(specs, KV_YAML)
@@ -135,7 +136,7 @@ class _Node:
         submodule.bind_node_state(handles)
         self.inputs = []
         self.overrides = model.get_request_resource_configs(
-            [], [], model_kwargs={"temperature": 0.0, "ignore_eos": True},
+            [], [], model_kwargs={"temperature": temperature, "ignore_eos": True},
         )
         self.cg = None
         if capture:
