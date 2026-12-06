@@ -914,10 +914,7 @@ class _KeepsBlocks(adapters.OpBinding):
 
 
 def _keeps_blocks(monkeypatch) -> _KeepsBlocks:
-    binding = _KeepsBlocks()
-    for kind in (_Recurrence, _OtherRecurrence):
-        monkeypatch.setitem(adapters.BINDINGS, (adapters.VALUE, kind), binding)
-    return binding
+    return _bind(monkeypatch, _KeepsBlocks())
 
 
 def _value(updates, span=2) -> Array:
@@ -942,13 +939,69 @@ def _value_step(h, verify=True) -> SubmoduleStep:
     return step
 
 
+class _SettlesInStep(_KeepsBlocks):
+    """Settles a verify step inside it, as GDN's rerun does: no verify blocks between steps."""
+
+    def verify_blocks(self, array):
+        return {}
+
+    def settles(self, array):
+        return array.verify_span > 1
+
+
+class _SettleRaises(_KeepsBlocks):
+    def settle(self, run, kept, label):
+        raise RuntimeError("the kernel failed")
+
+
+def _bind(monkeypatch, binding):
+    for kind in (_Recurrence, _OtherRecurrence):
+        monkeypatch.setitem(adapters.BINDINGS, (adapters.VALUE, kind), binding)
+    return binding
+
+
 @pytest.mark.parametrize("updates, found", [
     ({}, "[]"), ({"a": _Recurrence(), "b": _OtherRecurrence()}, "['a', 'b']"),
 ], ids=["none", "two"])
-def test_a_value_verifies_only_through_an_update_with_verify_blocks(monkeypatch, updates, found):
-    _keeps_blocks(monkeypatch)
-    _refused(re.escape(f"a Value verifies through one update that keeps verify blocks, and the array has {found}"),
+@pytest.mark.parametrize("binding", [_KeepsBlocks, _SettlesInStep], ids=["blocks", "in-step"])
+def test_a_value_verifies_only_through_one_update_that_settles_it(monkeypatch, updates, found, binding):
+    _bind(monkeypatch, binding())
+    _refused(re.escape(f"a Value verifies through one update that settles it, and the array has {found}"),
              lambda: build_specs([_array(span=1), _value(updates)]))
+
+
+def test_an_update_that_settles_in_the_step_keeps_no_blocks_and_its_value_reads_whole(monkeypatch):
+    """GDN's shape: the update settles without verify blocks, so the pool holds only the Value's fields, the entry is
+    whole between steps and a read before the layer's update reads it, and the settle reaches the update's binding."""
+    binding = _bind(monkeypatch, _SettlesInStep())
+    (config,) = (spec.config for spec in build_specs([_array(span=1), _value({"a": _Recurrence()})])
+                 if spec.resource_key == "v")
+    assert set(config.blocks) == {"x"}, "a settle inside the step keeps no block between steps"
+    h, run = _value_handle()
+    assert isinstance(h.verify, adapters.UpdateSettleRun)
+    step = _value_step(h)
+    h.begin_step(step)
+    h.verify.check_read()  # the refusal `test_a_value_that_verifies_is_not_read_whole` meets
+    h._update(_Recurrence, 0)
+    h._update(_Recurrence, 1)
+    kept = torch.tensor([1])
+    settle(h, kept)
+    h.check_step(step)
+    assert binding.settled == [(run, kept, "main")]
+
+
+def test_a_settle_that_raises_leaves_the_step_unsettled(monkeypatch):
+    """The step is marked settled once the binding returns: a settle that raises leaves it for the step's end to
+    refuse, not one that looks settled with rejected tokens still in the state."""
+    _bind(monkeypatch, _SettleRaises())
+    h, _ = _value_handle()
+    step = _value_step(h)
+    h.begin_step(step)
+    h._update(_Recurrence, 0)
+    h._update(_Recurrence, 1)
+    with pytest.raises(RuntimeError, match="the kernel failed"):
+        settle(h, torch.tensor([1]))
+    _refused("a verify step ends with no settle", lambda: h.check_step(step))
 
 
 def test_a_value_s_pool_holds_its_update_s_verify_blocks(monkeypatch):

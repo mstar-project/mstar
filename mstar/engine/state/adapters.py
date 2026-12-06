@@ -840,9 +840,14 @@ class OpBinding:
         """The pool blocks beyond ``array``'s fields that the op, a Value's update, keeps between verify steps."""
         return EMPTY
 
+    def settles(self, array: Array) -> bool:
+        """Whether the op, a Value's update, settles ``array``'s verify steps: by default, one that keeps verify
+        blocks between them."""
+        return bool(self.verify_blocks(array))
+
     def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
         """Settle this verify step on ``run``, the update's: row r keeps what its first ``kept[r]`` tokens ran."""
-        raise ValueError(f"{type(self).__name__} keeps no verify blocks, so it settles no verify step")
+        raise ValueError(f"{type(self).__name__} settles no verify step")
 
     def apply(self, spec: NodeResourceSpec | None, settings: Mapping[str, Any]) -> None:
         """Set ``settings``, the op's `kernel_settings`, on ``spec``, its resource's."""
@@ -1597,7 +1602,8 @@ class HolesRun(VerifyRun):
 
 
 class UpdateSettle(OpBinding):
-    """Verify steps on a Value, which the update that keeps verify blocks settles in the graph."""
+    """Verify steps on a Value, which its settling update (`OpBinding.settles`) settles in the graph: one that keeps
+    verify blocks the next step replays from (KDA's), or one that reruns the kept tokens in the step (GDN's)."""
 
     def check(self, array: Array, key: str, verify: Verify) -> None:
         _settling_update(array)
@@ -1607,8 +1613,9 @@ class UpdateSettle(OpBinding):
 
 
 class UpdateSettleRun(VerifyRun):
-    """The verify steps of a Value. Between them part of the entry lives in the settling update's verify blocks, so
-    the Value is never read whole."""
+    """The verify steps of a Value. Where the settling update keeps verify blocks, part of the entry lives in them
+    between steps, so the Value is never read whole. Where it reruns the step, the entry is whole between steps, and
+    a read inside one comes before the layer's update, as in any step."""
 
     def __init__(self, handle: "ValueHandle"):
         super().__init__(handle)
@@ -1620,8 +1627,9 @@ class UpdateSettleRun(VerifyRun):
         self._verifying, self._settled = declared.verify, False
 
     def check_read(self) -> None:
-        raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its update's "
-                                     "verify blocks between verify steps")
+        if self._binding.verify_blocks(self.handle.array):
+            raise self.handle._no_layout("a read of a Value that verifies, part of whose entry lives in its update's "
+                                         "verify blocks between verify steps")
 
     def check_update(self) -> None:
         if self._settled:
@@ -1637,8 +1645,9 @@ class UpdateSettleRun(VerifyRun):
         unrun = sorted({(field, layer) for field in updated for layer in h.array.layers} - h._updated)
         if unrun:
             raise h._refusal(f"settle before the updates of {unrun}, and it comes after the step's last update")
-        self._settled = True
+        # marked once the binding settled, so one that raises leaves the step unsettled for `end` to refuse
         self._binding.settle(self._run, kept, h.label)
+        self._settled = True
 
     def end(self, ctx) -> None:
         if self._verifying and not self._settled:
@@ -1811,7 +1820,8 @@ class LinearAttnBinding(OpBinding):
                                  f"rule that picks its stored dtype reads it")
 
     def steps(self, array: Array, key: str, op: Op, declared: ArrayStep, segments, steps: dict[str, Any]) -> None:
-        steps[key] = LinearAttnStep(segments=segments)
+        # the resource learns a step verifies from the step's own flag (a Value at span 1 refuses verify steps)
+        steps[key] = LinearAttnStep(segments=segments, speculative=declared.verify)
 
     @staticmethod
     def kinds() -> str:
@@ -1827,6 +1837,14 @@ class GDN(LinearAttnBinding):
     kernel_settings = frozenset({"splits"})
     geometry = DeltaNetGeometry
 
+    def check(self, array: Array, key: str, op: GatedDeltaNet) -> None:
+        super().check(array, key, op)
+        stored = self.block(array.entry.tensors["state"]).dtype
+        if array.verify_span > 1 and stored is not torch.float32:
+            raise _no_layout(array, f"verify_span {array.verify_span} beside a state stored in {stored}, and the "
+                                    "kernel a verify step runs (FlashInfer's gated_delta_rule_mtp) reads a float32 "
+                                    "state")
+
     def specs(self, array: Array, key: str, op: GatedDeltaNet) -> list[NodeResourceSpec]:
         return [LinearAttnSpec(
             resource_key=key, nodes=array.nodes,
@@ -1834,6 +1852,21 @@ class GDN(LinearAttnBinding):
                 recurrent_state=array.name, variant=LinearAttnVariant.GDN, qk_l2norm=op.qk_l2norm, sm_scale=op.scale,
             ),
         )]
+
+    def settles(self, array: Array) -> bool:
+        """A verify step's rerun settles it inside the step, so the update keeps no blocks between steps."""
+        return array.verify_span > 1
+
+    def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
+        """Rerun each layer the step ran over its rows' first ``kept[r]`` tokens, from the slots the forward left as
+        they were (`GDNManager.settle`): device ops a capture records, padding rows on the sink."""
+        run.settle(kept)
+
+    def bind(self, array: Array, key: str, resources: Mapping[str, Any]) -> Any:
+        if array.verify_span > 1:
+            # the resource refuses what its kernels can't verify on, and compiles them before the node serves
+            resources[key].bind_verify(array.verify_span)
+        return resources[key]
 
     def block(self, tensor: TensorType) -> RecurrentBlockConfig:
         """Stored in fp32 unless the decode kernel takes the declared dtype (`bf16_gdn_state_fits`)."""
@@ -1874,11 +1907,6 @@ class KDA(LinearAttnBinding):
                 recurrent_state=array.name, variant=LinearAttnVariant.KDA, backend=LinearAttnBackend.TRITON,
             ),
         )]
-
-    def steps(
-        self, array: Array, key: str, op: KimiDelta, declared: ArrayStep, segments, steps: dict[str, Any],
-    ) -> None:
-        steps[key] = LinearAttnStep(segments=segments, speculative=declared.verify)
 
     def layout(self, field: str) -> OpBinding:
         return K_LAST_STATE if field == "state" else OpBinding()
@@ -4263,15 +4291,15 @@ def _bindings(
 
 
 def _settling_update(array: Array) -> BoundOp:
-    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding keeps
-    verify blocks."""
+    """The update that settles the verify steps of ``array``, a Value: of its updates, the one whose binding settles
+    them (`OpBinding.settles`)."""
     storage = storage_of(array)
     settling = [
         BoundOp(key, op, BINDINGS[(storage, type(op))]) for key, op in array.updates.items()
-        if BINDINGS[(storage, type(op))].verify_blocks(array)
+        if BINDINGS[(storage, type(op))].settles(array)
     ]
     if len(settling) != 1:
-        raise _no_layout(array, f"a Value verifies through one update that keeps verify blocks, and the array has "
+        raise _no_layout(array, f"a Value verifies through one update that settles it, and the array has "
                                 f"{[each.key for each in settling]}")
     return settling[0]
 
