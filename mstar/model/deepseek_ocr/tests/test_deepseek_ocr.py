@@ -191,14 +191,23 @@ def test_decoder_refuses_a_checkpoint_missing_one_expert():
 
 
 def test_graph_and_resources(tmp_path):
+    from mstar.engine.state.adapters import node_resources
+
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
     assert isinstance(model, Model)
     assert set(model.get_graph_walk_graphs()) == {"prefill_text", "prefill_vision", "decode"}
-    resources = {spec.resource_key: spec for spec in model.get_node_resources()}
+    # the declarations build what the decoder's hand-written specs held before the port
+    resources = {spec.resource_key: spec for spec in node_resources(model)}
     assert set(resources) == {"kv_cache", "attn", "rope", "sampler"}
     assert all(spec.nodes == {"LLM"} for spec in resources.values())
     kv = resources["kv_cache"].config
-    assert (kv.num_layers, kv.num_kv_heads, kv.head_dim, kv.max_seq_len) == (12, 10, 128, 8192)
+    assert (kv.num_layers, kv.num_qo_heads, kv.num_kv_heads, kv.head_dim, kv.max_seq_len) == (12, 10, 10, 128, 8192)
+    rope = resources["rope"].config
+    assert (rope.rotary_dim, rope.interleave, rope.rope_scale, rope.rope_theta, rope.rope_table_dtype) == (
+        128, False, 1.0, 10000.0, torch.bfloat16,
+    )
+    attn = resources["attn"].config
+    assert attn.sliding_window is None and len(attn.splits) == 1
     assert model.get_loop_caps(max_output_tokens=100) == {"decode_loop": 99}
     # decode's one signal loops back and reaches the client off the host copy
     # (DeviceLoopback); a second signal would send every row's token through Python
@@ -260,15 +269,20 @@ def test_request_with_neither_image_nor_text_is_refused(tmp_path, prompt):
 
 def test_min_p_reaches_the_samplers_refusal(tmp_path):
     # Qwen3_5Adapter documents min_p as refused; dropped here, a request would run without it
+    from mstar.engine.state import Sampler
+    from mstar.engine.state.adapters import build_specs, sampling_configs
+
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
-    (spec,) = [s for s in model.get_node_resources() if s.resource_key == "sampler"]
-    config = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})["sampler"]
+    declared = model.declare_state()
+    (spec,) = build_specs([d for d in declared if isinstance(d, Sampler)])
+    settings = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})
+    config = sampling_configs(settings, declared)["sampler"]
     with pytest.raises(ValueError, match="min_p"):
         config.validate(spec)
 
 
 def test_unlimited_ocr_window_is_refused(tmp_path):
-    """R-SWA keeps the prompt visible beside the window, which no attention resource expresses yet."""
+    """R-SWA keeps the prompt visible beside the window, which no read on the state contract keeps yet."""
     with pytest.raises(NotImplementedError, match="sliding-window"):
         DeepseekOCRModel(str(_checkpoint_dir(tmp_path, sliding_window_size=128)))
 
