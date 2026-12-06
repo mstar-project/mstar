@@ -24,8 +24,6 @@ import shutil
 import signal
 from typing import TYPE_CHECKING, Any, Callable, NamedTuple
 
-import yaml
-
 from mstar.api_server.openai.adapters import get_adapter
 from mstar.integrations.dynamo.bridges import (
     RealtimeBridge,
@@ -33,6 +31,7 @@ from mstar.integrations.dynamo.bridges import (
     TensorBridge,
     get_tensor_spec,
 )
+from mstar.utils.config_yaml import load_config
 from mstar.utils.socket_prefix import per_launch_socket_prefix
 
 if TYPE_CHECKING:
@@ -63,8 +62,7 @@ def build_server(args) -> tuple[APIServer, mp.process.BaseProcess, str]:
     keep_api_key_from_children(None)
     from mstar.model.registry import get_model_class, model_init_kwargs
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
     if config.get("openpi") is not None:
         logger.warning("The openpi WebSocket (`openpi:` in the config) is served by mstar-serve's Python frontend "
                        "only; the Dynamo worker serves without it")
