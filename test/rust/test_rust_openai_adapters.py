@@ -241,12 +241,15 @@ def test_a_chat_class_listed_as_not_ported_passes_the_route_and_chat_checks(monk
 
 @pytest.mark.parametrize("cls", _chat_classes())
 def test_a_request_field_under_chat_template_kwargs_is_refused_alike(cls, tmp_path):
-    """Every chat class refuses each of Python's ``CHAT_REQUEST_FIELDS`` nested there with the Python adapter's
-    400, so mstar-server's list is Python's; a template variable beside it changes nothing."""
+    """Every chat class refuses each of Python's ``CHAT_REQUEST_FIELDS``, and generation knobs and the LoRA
+    adapter, nested there with the Python adapter's 400, so mstar-server's list is Python's; a template variable
+    beside it changes nothing."""
     pytest.importorskip("pydantic")
     adapter = ADAPTER_REGISTRY[_model_of(cls)]
+    knobs = ["top_k", "min_p", "max_output_tokens", "max_new_tokens", "talker_temperature", "ignore_eos",
+             "lora_adapter"]
     with _mock_server(cls) as (port, _proc):
-        for field in sorted(CHAT_REQUEST_FIELDS):
+        for field in sorted(CHAT_REQUEST_FIELDS) + knobs:
             body = {"messages": [{"role": "user", "content": "hi"}],
                     "chat_template_kwargs": {"current_date": "2026-11-08", field: True}}
             with pytest.raises(ValueError) as refusal:

@@ -36,11 +36,12 @@ from typing import TYPE_CHECKING
 from mstar.api_server import media_io
 from mstar.api_server.openai import glm_chat
 from mstar.api_server.openai.speech_chunking import _cut_evenly, split_sentences
+from mstar.engine.resources.lora.config import LORA_ADAPTER_KWARG
 from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, PromptPart
 from mstar.model.qwen3_asr.constants import ASR_TEXT_TAG
 from mstar.model.registry import qwen_3_5_dense_sizes as QWEN_3_5_DENSE_SIZES
 from mstar.model.whisper.config import WORDS_MARKER
-from mstar.utils.generation_kwargs import normalize_generation_kwargs
+from mstar.utils.generation_kwargs import is_server_knob, normalize_generation_kwargs
 
 logger = logging.getLogger(__name__)
 
@@ -208,14 +209,20 @@ UNSERVED_CHAT_FIELDS = ("logprobs", "top_logprobs", "logit_bias", "presence_pena
 # the tool fields, and the deprecated names of the first two
 TOOL_FIELDS = ("tools", "tool_choice", "functions", "function_call")
 # What a chat's top level carries that the server reads, or sets (``reply_prefix``, from tool_choice), itself:
-# ``ChatCompletionRequest``'s declared fields and the ones the chat refusal and the adapters read. None is a
-# template variable, so under ``chat_template_kwargs`` one is refused (`_refuse_nested_request_fields`).
-# mstar-server's ``CHAT_REQUEST_FIELDS``.
+# ``ChatCompletionRequest``'s declared fields and the ones the chat refusal and the adapters read, besides the
+# generation knobs and ``lora_adapter`` (`_is_request_field`). None is a template variable, so under
+# ``chat_template_kwargs`` one is refused (`_refuse_nested_request_fields`). mstar-server's ``is_request_field``.
 CHAT_REQUEST_FIELDS = frozenset((
     "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop",
     "stream", "stream_options", "modalities", "audio",
     *UNSERVED_CHAT_FIELDS, "best_of", "response_format", *TOOL_FIELDS, *CHAT_ENVELOPE_KEYS, "reply_prefix",
 ))
+
+
+def _is_request_field(key: str) -> bool:
+    """Whether the server reads ``key`` at a chat's top level: a chat field (`CHAT_REQUEST_FIELDS`), a generation
+    knob (``top_k``, ``max_output_tokens``, ``talker_temperature``), or the LoRA adapter to run under."""
+    return key in CHAT_REQUEST_FIELDS or key == LORA_ADAPTER_KWARG or is_server_knob(key)
 
 
 def _refuse_tool_calls(mk: dict) -> None:
@@ -240,16 +247,17 @@ def _refuse_tool_calls(mk: dict) -> None:
 
 
 def _refuse_nested_request_fields(mk: dict) -> None:
-    """Refuse a request field (`CHAT_REQUEST_FIELDS`) under ``chat_template_kwargs``, naming it.
+    """Refuse a request field (`_is_request_field`) under ``chat_template_kwargs``, naming it.
 
     The template's variables are read as flat keys (`_flatten_template_kwargs`), so a nested field would be a second
     spelling of one the server reads at the top level only: ``tools`` would reach the template but not the reply
-    parser, ``logprobs: true`` would get a 200 without them. One spelling per field, so the 400 says where it goes.
+    parser, ``logprobs: true`` would get a 200 without them. One spelling per field. The 400 gives no place to send
+    it, since a field the server sets itself (``reply_prefix`` on GLM) is refused at the top level too.
     """
     nested = mk.get("chat_template_kwargs")
-    if isinstance(nested, dict) and (fields := sorted(CHAT_REQUEST_FIELDS.intersection(nested))):
-        raise ValueError(f"{fields[0]} is a request field: send it at the top level of the request, "
-                         "not in chat_template_kwargs")
+    if isinstance(nested, dict) and (fields := sorted(filter(_is_request_field, nested))):
+        raise ValueError(f"{fields[0]} is a request field, not a template variable: "
+                         "chat_template_kwargs can't carry it")
 
 
 def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
@@ -414,7 +422,8 @@ class OpenAIAdapter:
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:  # noqa: ARG002
         """``req`` as a submission. ``limits`` are the served model's (`ChatLimits`), which an adapter that bounds
-        what a chat lists reads; None where the caller has no model."""
+        what a chat lists reads, and so takes no default (GLM's); None where the caller has no model, for the
+        others."""
         # Output modalities vary by model: e.g. Qwen3-Omni speech output also
         # emits text, whereas BAGEL chat is text-only.
         raise NotImplementedError("chat is not supported by this model")
@@ -1860,7 +1869,7 @@ class GlmChatAdapter(TextChatAdapter):
             raise ValueError(f"{type(model).__name__} names no prompt limit (prompt_limit), which caps a GLM chat")
 
     def chat_to_request(
-        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits,
     ) -> SubmitArgs:
         # the served model's, which names a limit (check_model)
         glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), limits.max_items)

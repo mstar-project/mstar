@@ -56,8 +56,9 @@ _INT_RULES = {
     "height": (">= 1", lambda v: v >= 1),
     "width": (">= 1", lambda v: v >= 1),
 }
-# enable_thinking: what a chat template reads; "false" is truthy there
-_BOOL_KNOBS = (*BOOL_KNOBS, "do_sample", "return_token_ids", "enable_thinking")
+# what a chat template reads, checked as a knob since "false" is truthy there
+TEMPLATE_KNOBS = ("enable_thinking",)
+_BOOL_KNOBS = (*BOOL_KNOBS, "do_sample", "return_token_ids", *TEMPLATE_KNOBS)
 
 # other names for max_output_tokens, in precedence order after it
 MAX_OUTPUT_TOKENS_ALIASES = ("max_new_tokens", "max_completion_tokens", "max_tokens")
@@ -92,6 +93,15 @@ def _knob(key: str, names) -> str | None:
         if key == name or key.endswith("_" + name):
             return name
     return None
+
+
+def is_server_knob(key: str) -> bool:
+    """Whether the server reads ``key`` itself: ``seed``, a length alias or a knob above, with a stage prefix or
+    without. A template's own variable (`TEMPLATE_KNOBS`) is checked here too, but the template reads it."""
+    if _knob(key, TEMPLATE_KNOBS) is not None:
+        return False
+    return key == "seed" or key in MAX_OUTPUT_TOKENS_ALIASES or any(
+        _knob(key, names) is not None for names in (_REAL_RULES, _INT_RULES, _BOOL_KNOBS))
 
 
 def normalize_generation_kwargs(model_kwargs: dict | None) -> dict:

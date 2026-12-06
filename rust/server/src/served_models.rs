@@ -15,7 +15,7 @@ use crate::adapters::py_value_repr;
 
 /// `lora_adapter`, the model kwarg a request runs under an adapter by
 /// (`LORA_ADAPTER_KWARG`).
-const LORA_ADAPTER_KWARG: &str = "lora_adapter";
+pub(crate) const LORA_ADAPTER_KWARG: &str = "lora_adapter";
 
 #[derive(Deserialize)]
 struct Launched {

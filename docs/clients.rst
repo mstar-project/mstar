@@ -494,8 +494,8 @@ Endpoints and model coverage:
        accepted and have no effect, and so is ``parallel_tool_calls`` except on the GLMs, where
        ``false`` ends the reply at its first call; a stream ends with a usage chunk when
        ``stream_options`` sets ``include_usage``. A request field under
-       ``chat_template_kwargs`` (``tools``, ``logprobs``, ``max_tokens``, ...) is a 400 naming
-       it: send it at the top level.
+       ``chat_template_kwargs`` (``tools``, ``logprobs``, ``max_tokens``, ..., a generation knob
+       such as ``top_k``, or ``lora_adapter``) is a 400 naming it: send it at the top level.
    * - ``POST /v1/load_lora_adapter``, ``POST /v1/unload_lora_adapter``
      - any LoRA model whose ``resources: lora:`` block sets ``runtime_updates: true``;
        404 otherwise

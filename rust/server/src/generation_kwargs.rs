@@ -75,8 +75,10 @@ const INT_RULES: &[Rule<i128>] = &[
     ("height", ">= 1", |v| v >= 1),
     ("width", ">= 1", |v| v >= 1),
 ];
-/// `_BOOL_KNOBS`: the sampler's, and `do_sample`, `return_token_ids` and
-/// `enable_thinking` (what a chat template reads; `"false"` is truthy there).
+/// `TEMPLATE_KNOBS`: what a chat template reads, checked as a knob since
+/// `"false"` is truthy there.
+const TEMPLATE_KNOBS: &[&str] = &["enable_thinking"];
+/// `_BOOL_KNOBS`: the sampler's, `do_sample`, `return_token_ids` and the template's.
 const BOOL_KNOBS: &[&str] =
     &["ignore_eos", "penalize_prompt", "return_logprobs", "do_sample", "return_token_ids", "enable_thinking"];
 /// Other names for `max_output_tokens`, in precedence order after it.
@@ -85,6 +87,23 @@ const MAX_OUTPUT_TOKENS_ALIASES: &[&str] = &["max_new_tokens", "max_completion_t
 /// The knob `key` names: itself, or a `<stage>_<knob>` suffix of one.
 fn knob<'a, T>(key: &str, rules: &'a [Rule<T>]) -> Option<&'a Rule<T>> {
     rules.iter().find(|(name, _, _)| key == *name || key.ends_with(&format!("_{name}")))
+}
+
+/// Whether `key` names one of `names`, itself or with a stage prefix.
+fn names_one(key: &str, names: &[&str]) -> bool {
+    names.iter().any(|name| key == *name || key.ends_with(&format!("_{name}")))
+}
+
+/// `is_server_knob`: whether the server reads `key` itself: `seed`, a length
+/// alias or a knob above, with a stage prefix or without. A template's own
+/// variable (`TEMPLATE_KNOBS`) is checked here too, but the template reads it.
+pub fn is_server_knob(key: &str) -> bool {
+    !names_one(key, TEMPLATE_KNOBS)
+        && (key == "seed"
+            || MAX_OUTPUT_TOKENS_ALIASES.contains(&key)
+            || knob(key, REAL_RULES).is_some()
+            || knob(key, INT_RULES).is_some()
+            || names_one(key, BOOL_KNOBS))
 }
 
 /// Python's `float(s)` of a string: surrounding whitespace, `_` between digits,
@@ -232,8 +251,7 @@ pub fn normalize(mk: Kwargs) -> Result<Kwargs, String> {
             if !integer(value).is_some_and(ok) {
                 return Err(format!("{key} must be an integer {rule}; got {}", value.repr()));
             }
-        } else if BOOL_KNOBS.iter().any(|name| key == name || key.ends_with(&format!("_{name}")))
-            && !matches!(value, Kwarg::Json(Value::Bool(_)))
+        } else if names_one(key, BOOL_KNOBS) && !matches!(value, Kwarg::Json(Value::Bool(_)))
         {
             return Err(format!("{key} must be true or false; got {}", value.repr()));
         }

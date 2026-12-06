@@ -266,17 +266,25 @@ fn the_declared_chat_fields_are_the_request_s() {
 
 #[test]
 fn a_request_field_under_chat_template_kwargs_is_refused_on_every_chat() {
-    // declared, refused when on, read by the tool-calling adapters, set by the server, and request bookkeeping
-    for field in ["stream", "max_tokens", "logprobs", "best_of", "tools", "tool_choice", "reply_prefix", "user"] {
+    // declared, refused when on, read by the tool-calling adapters, set by the server, request bookkeeping,
+    // generation knobs (a stage's too) and the LoRA adapter
+    for field in [
+        "stream", "max_tokens", "logprobs", "best_of", "tools", "tool_choice", "reply_prefix", "user", "top_k",
+        "max_new_tokens", "talker_temperature", "ignore_eos", "lora_adapter",
+    ] {
         let fields = format!(r#""chat_template_kwargs":{{"current_date":"2026-11-08","{field}":false}}"#);
         for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
             let err = adapter.chat_to_request(&chat_with(&fields), Path::new("/unused"), false).unwrap_err();
             assert_eq!(
                 err,
-                format!("{field} is a request field: send it at the top level of the request, not in chat_template_kwargs"),
+                format!("{field} is a request field, not a template variable: chat_template_kwargs can't carry it"),
                 "{name}"
             );
         }
+    }
+    // the template's own switch, though checked as a knob
+    for field in ["enable_thinking", "talker_enable_thinking", "current_date", "reasoning_effort"] {
+        assert!(!is_request_field(field), "{field}");
     }
     // the first by name, whatever the order sent
     let fields = r#""chat_template_kwargs":{"tools":[],"logprobs":true}"#;
