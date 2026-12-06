@@ -188,7 +188,9 @@ def test_rank_0s_moves_round_trip_typed():
 def test_rank_0s_leases_and_page_trails_round_trip_typed():
     body = ScheduleTPNode(
         "llm", "decode", ["r"],
-        prefix_hits={"r": {"kv": CachedLease([4, 5, 6], [4]), "state": CachedSnapshot(7, 128, 192)}},
+        prefix_hits={"r": {"kv": CachedLease([4, 5, 6], [4]), "state": CachedSnapshot(7, 128, 192)},
+                     # a hit no snapshot fits under
+                     "s": {"kv": CachedLease([8], []), "state": CachedSnapshot(None, 0, 64)}},
         page_trails={"kv": (3, 17, 2, 0, 1)},
     )
 

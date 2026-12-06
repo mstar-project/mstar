@@ -50,6 +50,8 @@ NODE, WALK, PAGE = "llm", "prefill", 4
 class _StubChains:
     """Keys each request's whole pages of ids, as the KV cache's chains do."""
 
+    placement = None
+
     def __init__(self):
         self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
         self.keys: dict[str, list[bytes]] = {}
@@ -218,6 +220,35 @@ def test_snapshots_open_above_one_rank_where_rank_0_decides_the_hits():
     pool = _pool(world_size=2)
     assert pool._kv is not None, "prefix_cache_tp leases each hit's snapshot from rank 0"
     assert pool.block("state", 0).shape[0] == pool.config.max_slots + 2
+
+
+@pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "placed"])
+def test_snapshots_are_refused_beside_a_kv_pool_placed_over_the_sp_ranks(placed, monkeypatch):
+    """A node whose KV pool is placed over its SP ranks splits a long prefill over them, and a split step writes no
+    snapshots: the pool refuses the pair when it binds the cache, not at the first split step that would keep one."""
+    monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
+    tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1])
+    cfg = PagedKVConfig(
+        num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, num_qo_heads=2, max_num_pages=8,
+        page_size=PAGE, prefix_cache_tp=True, context_parallel=placed,
+    )
+    # what `KVManager.build` does first: TP placement shards heads over the TP ranks
+    cfg.shard(2)
+    kv = KVManager(
+        cfg=cfg, name="kv", joint_comm_group=JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp),
+        transfer_engine_info=None, device=torch.device("cpu"), dtype=torch.float32,
+    )
+    assert (kv.placement is not None) == placed
+    pool = _build(RecurrentStateConfig(
+        num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
+        max_slots=4, prefix_slots=2, kv_cache="kv",
+    ), world_size=2)
+    if placed:
+        with pytest.raises(ValueError, match="places its positions over the SP ranks"):
+            pool.bind_kv(kv)
+    else:
+        pool.bind_kv(kv)
+        assert pool._kv is kv
 
 
 def test_a_pool_keeps_snapshot_slots_only_for_a_cache_the_engine_opens():

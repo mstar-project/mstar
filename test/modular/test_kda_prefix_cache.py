@@ -208,8 +208,10 @@ def test_a_prefill_keeps_the_state_a_prompt_cut_at_its_last_page_boundary_leaves
     node, cut = _Node(), _Node()
     node.prefill("a", A)
     cut.prefill("cut", A[:2 * PAGE])
+    # within rounding: the two convs run over spans of other lengths, so their kernels round otherwise (the restore
+    # test below holds the bits where the spans match)
     for kept, cold in zip(node.state(node.snapshot("a", 2 * PAGE)), cut.state(cut.slot("cut")), strict=True):
-        assert torch.equal(kept, cold), "the snapshot at the boundary isn't the state a prompt ending there leaves"
+        torch.testing.assert_close(kept, cold, rtol=1e-5, atol=1e-5)
 
 
 def test_a_prompt_sharing_the_pages_restores_the_snapshot_and_runs_on_as_a_cold_run():

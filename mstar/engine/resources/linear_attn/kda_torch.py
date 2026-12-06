@@ -48,7 +48,7 @@ def chunk_kda(
     value: torch.Tensor,
     g: torch.Tensor,
     beta: torch.Tensor,
-    chunk_size: int = 64,
+    chunk_size: int,
     initial_state: torch.Tensor | None = None,
 ) -> tuple[torch.Tensor, torch.Tensor]:
     """Chunked gated delta rule (reference ``chunk_kimi_delta_attention``)."""
@@ -219,7 +219,7 @@ class TorchKDAKernels:
 
     # the prefill loops over the spans on the host
     prefill_capturable = False
-    # `chunk_kda`'s chunk length, which the pool keeps each snapshot on the end of
+    # the chunk length the prefill runs `chunk_kda` at, which the pool keeps each snapshot on the end of
     chunk = 64
 
     def layout(self, spans, num_tokens, fixed, snapshots=None):
@@ -254,8 +254,7 @@ class TorchKDAKernels:
         rec_state.index_copy_(0, slots, rec.transpose(-1, -2))
         return out.squeeze(1)
 
-    @staticmethod
-    def _prefill(qkv, g_log, beta, plan, conv_state, rec_state, weight, h, d):
+    def _prefill(self, qkv, g_log, beta, plan, conv_state, rec_state, weight, h, d):
         out = torch.empty(qkv.shape[0], h, d, dtype=qkv.dtype, device=qkv.device)
         slots = plan.slot_ids.long()
         keep: dict[int, list[tuple[int, int]]] = {}
@@ -290,7 +289,7 @@ class TorchKDAKernels:
                     piece = slice(at, end)
                     core, rec = chunk_kda(
                         q[:, piece], k[:, piece], v[:, piece], g_log[rows][piece].unsqueeze(0),
-                        beta[rows][piece].unsqueeze(0), initial_state=rec,
+                        beta[rows][piece].unsqueeze(0), chunk_size=self.chunk, initial_state=rec,
                     )
                     out[rows][piece] = core[0]
                     at = end
