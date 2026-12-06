@@ -1,0 +1,15 @@
+# Every version CI pins, and only here: ci.yml and install.sh install through this file
+# (PIP_CONSTRAINT, UV_CONSTRAINT), so a release can't fail every PR at once, and a bump is one line.
+ruff==0.16.0  # pyproject's dev extra pins the same; CPU Core fails to resolve if they differ
+pytest==9.2.0
+pytest-xdist==3.8.0
+torch==2.10.0  # matches the CPU index's 2.10.0+cpu
+torchvision==0.25.0
+torchaudio==2.10.0
+triton==3.6.0  # the version torch 2.10.0 pins
+# transformers 5.25 needs huggingface-hub 2.4 or newer, and diffusers 0.39 holds huggingface-hub under 2
+transformers==5.24.1
+diffusers==0.39.0  # the release the Wan VAE decoder was verified on
+audioseal>=0.2,<0.3
+qwen-tts==0.1.1  # installed with --no-deps: its metadata pins transformers==4.57.3
+opentelemetry-api<1.46  # as pyproject.toml bounds it for fastapi; rust-interop installs mstar --no-deps
