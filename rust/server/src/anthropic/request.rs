@@ -144,8 +144,9 @@ pub fn to_chat_request(
 }
 
 /// Refuses a request past the chat's caps (`chat_caps`) before it is translated:
-/// messages, tools, content blocks in all, and tool references in all, each of
-/// which the template expands into a tool's definition.
+/// messages, tools, and content blocks in all, the blocks of tool results
+/// included. A tool reference, which the template expands into a tool's
+/// definition, is one of those blocks, so the cap holds them too.
 fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
     let ([max_messages, max_tools, max_blocks], why) = chat_caps();
     let empty = Vec::new();
@@ -159,7 +160,7 @@ fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
     if let Some(n) = translate::listed(body, "tools").filter(|&n| n > max_tools) {
         return Err(format!("tools takes at most {max_tools} tools{why}; got {n}"));
     }
-    let (mut blocks, mut refs) = (0, 0);
+    let mut blocks = 0;
     let contents = std::iter::once(body.get("system")).chain(messages.iter().map(|m| m.get("content")));
     for content in contents.filter_map(|c| c.and_then(Value::as_array)) {
         blocks += content.len();
@@ -169,21 +170,12 @@ fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
             }
             if let Some(inner) = block.get("content").and_then(Value::as_array) {
                 blocks += inner.len();
-                refs += inner
-                    .iter()
-                    .filter(|b| b.get("type") == Some(&Value::from("tool_reference")))
-                    .count();
             }
         }
     }
     if blocks > max_blocks {
         return Err(format!(
             "a request takes at most {max_blocks} content blocks in all{why}; got {blocks}"
-        ));
-    }
-    if refs > max_tools {
-        return Err(format!(
-            "tool results take at most {max_tools} tool references in all{why}; got {refs}"
         ));
     }
     Ok(())

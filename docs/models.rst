@@ -607,7 +607,9 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   (function tools) and ``tool_choice``: ``auto`` (the default), ``none``, which leaves
   the tools out of the prompt, or ``required`` or a named function, which the prompt forces
   by opening the call, so that reply does not reason; ``parallel_tool_calls: false`` ends the
-  reply at its first call. A call to a function the request did not offer stays text, and
+  reply at its first call, and a named function's call ends the reply too. A call to a
+  function the request did not offer stays text where it was written, in the reasoning or
+  the answer, and
   the deprecated ``functions`` and ``function_call`` are a 400 unless they are off
   (``functions: []``, ``function_call: "auto"`` or ``"none"``). A chat lists no more
   messages, tools, or content parts and past calls in all than the served prompt limit
@@ -615,7 +617,8 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   chat template refuses a chat. ``stop`` takes up to 4
   strings of up to 256 characters, matched on the answer. ``enable_thinking``,
   ``reasoning_effort`` and ``clear_thinking`` reach the template, flat in the body or under
-  ``chat_template_kwargs``, which drops any other key. GLM-5.3-Flash always reasons, so
+  ``chat_template_kwargs``, whose other keys are read as flat ones; a request field there
+  (``tools``, ``tool_choice``) is a 400. GLM-5.3-Flash always reasons, so
   ``enable_thinking: false`` is a 400 there. See :ref:`coding-agents` for
   ``/v1/messages`` and ``/v1/responses``.
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or

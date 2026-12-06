@@ -43,7 +43,7 @@ class _StubAPI:
     def __init__(self, model_name):
         self.model_name = model_name
         self.served_models = ServedModels.of(model_name, None)
-        self.limit = None  # the loaded model's prompt limit
+        self.limit = 4096  # the loaded model's prompt limit, which a GLM model names (check_model)
         self.model = types.SimpleNamespace(prompt_limit=lambda: self.limit)
         self.upload_dir = "/nonexistent"
         self.last_submit = None
@@ -102,6 +102,20 @@ def _body(**kw):
             **kw}
 
 
+def _limits():
+    """A served GLM's limits: its prompt limit caps what a request lists."""
+    from mstar.api_server.openai.adapters import ChatLimits
+
+    return ChatLimits(4096)
+
+
+def _to_chat(body, **kw):
+    """``serving_messages.to_chat_request`` under a served GLM's limits."""
+    from mstar.api_server.openai import serving_messages
+
+    return serving_messages.to_chat_request(body, limits=_limits(), **kw)
+
+
 def _events(text):
     """The data of each server-sent event; the event name must match its type."""
     out = []
@@ -114,9 +128,7 @@ def _events(text):
 
 
 def test_a_conversation_translates_onto_the_chat_template(client_and_stub):
-    from mstar.api_server.openai import serving_messages
-
-    req = serving_messages.to_chat_request(_body(
+    req = _to_chat(_body(
         system=[{"type": "text", "text": "You are terse.", "cache_control": {"type": "ephemeral"}},
                 {"type": "text", "text": "Use tools."}],
         messages=[
@@ -154,10 +166,10 @@ def test_a_conversation_translates_onto_the_chat_template(client_and_stub):
 def test_claude_codes_request_translates():
     # the shape Claude Code 2.1.309 sends: context editing, an effort, adaptive thinking,
     # and a system message after the first user turn
-    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.api_server.openai import adapters
 
     adapter = adapters.get_adapter("glm5_next")
-    req = serving_messages.to_chat_request(_body(
+    req = _to_chat(_body(
         system=[{"type": "text", "text": "You are Claude Code."},
                 {"type": "text", "text": "Be careful.", "cache_control": {"type": "ephemeral"}}],
         messages=[{"role": "user", "content": [{"type": "text", "text": "fix the test"}]},
@@ -170,7 +182,7 @@ def test_claude_codes_request_translates():
     assert [(m.role, m.content) for m in req.messages] == [
         ("system", "You are Claude Code.\nBe careful."), ("user", "fix the test"),
         ("system", "# Environment\ncwd: /repo")]
-    mk = adapter.chat_to_request(req, "/nonexistent").model_kwargs
+    mk = adapter.chat_to_request(req, "/nonexistent", _limits()).model_kwargs
     assert [m["role"] for m in mk["messages"]] == ["system", "user", "system"]
     # keep 'all' is the template's clear_thinking off; effort high is the template's high
     assert mk["chat_template_kwargs"] == {"enable_thinking": True, "clear_thinking": False, "reasoning_effort": "high"}
@@ -206,7 +218,7 @@ def test_a_tool_search_result_lists_the_tool_it_loads():
     import jinja2
     import torch
 
-    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.api_server.openai import adapters
     from mstar.model.multimodal import render_chat_template
 
     class _Tokenizer:
@@ -217,10 +229,10 @@ def test_a_tool_search_result_lists_the_tool_it_loads():
             return torch.tensor([list(text.encode())])
 
     adapter = adapters.get_adapter("glm5_next")
-    req = serving_messages.to_chat_request(_body(messages=_LOADED, tools=[_SEARCH, _FETCH]),
+    req = _to_chat(_body(messages=_LOADED, tools=[_SEARCH, _FETCH]),
                                               efforts=adapter.reasoning_efforts)
     assert req.messages[-1].content == [{"type": "tool_reference", "name": "WebFetch"}]
-    mk = adapter.chat_to_request(req, "/nonexistent").model_kwargs
+    mk = adapter.chat_to_request(req, "/nonexistent", _limits()).model_kwargs
     text = bytes(render_chat_template(_Tokenizer(), "", None, mk).tolist()).decode()
     listed, response = text.split("<tool_response>")
     assert listed == "<tool>ToolSearch</tool>"
@@ -233,7 +245,7 @@ def test_a_tool_result_with_text_keeps_its_references_for_the_template():
     import jinja2
     import torch
 
-    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.api_server.openai import adapters
     from mstar.model.multimodal import render_chat_template
 
     class _Tokenizer:
@@ -247,22 +259,23 @@ def test_a_tool_result_with_text_keeps_its_references_for_the_template():
     adapter = adapters.get_adapter("glm5_next")
     result = [{"type": "text", "text": "Found one."}, {"type": "tool_reference", "tool_name": "WebFetch"},
               {"type": "text", "text": "Use it."}]
-    req = serving_messages.to_chat_request(_body(messages=[*_LOADED[:2], {"role": "user", "content": [
+    req = _to_chat(_body(messages=[*_LOADED[:2], {"role": "user", "content": [
         {"type": "tool_result", "tool_use_id": "call_6a3f", "content": result}]}], tools=[_SEARCH, _FETCH]),
         efforts=adapter.reasoning_efforts)
     assert [(m.role, m.content) for m in req.messages[2:]] == [
         ("tool", "Found one."), ("tool", [{"type": "tool_reference", "name": "WebFetch"}]), ("tool", "Use it.")]
     assert {m.model_extra["tool_call_id"] for m in req.messages[2:]} == {"call_6a3f"}
-    mk = adapter.chat_to_request(req, "/nonexistent").model_kwargs
+    mk = adapter.chat_to_request(req, "/nonexistent", _limits()).model_kwargs
     text = bytes(render_chat_template(_Tokenizer(), "", None, mk).tolist()).decode()
     assert "<tools>WebFetch:" in text and "[Found one.]" in text and "[Use it.]" in text
 
 
 def test_a_request_can_turn_its_prefix_cache_off():
-    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.api_server.openai import adapters
 
-    req = serving_messages.to_chat_request(_body(prefix_cache=False))
-    assert adapters.get_adapter("glm52").chat_to_request(req, "/nonexistent").model_kwargs["prefix_cache"] is False
+    req = _to_chat(_body(prefix_cache=False))
+    mk = adapters.get_adapter("glm52").chat_to_request(req, "/nonexistent", _limits()).model_kwargs
+    assert mk["prefix_cache"] is False
 
 
 @pytest.mark.parametrize("effort, glm52, glm53", [
@@ -270,10 +283,10 @@ def test_a_request_can_turn_its_prefix_cache_off():
     ("max", "max", "max"),
 ])
 def test_effort_maps_onto_each_templates_levels(effort, glm52, glm53):
-    from mstar.api_server.openai import adapters, serving_messages
+    from mstar.api_server.openai import adapters
 
     for model, want in (("glm52", glm52), ("glm5_next", glm53)):
-        req = serving_messages.to_chat_request(_body(output_config={"effort": effort}),
+        req = _to_chat(_body(output_config={"effort": effort}),
                                                   efforts=adapters.get_adapter(model).reasoning_efforts)
         assert req.model_extra["reasoning_effort"] == want
 
@@ -284,9 +297,7 @@ def test_effort_maps_onto_each_templates_levels(effort, glm52, glm53):
     ({"type": "none"}, "none"),
 ])
 def test_tool_choice_maps_onto_chat(choice, want):
-    from mstar.api_server.openai import serving_messages
-
-    req = serving_messages.to_chat_request(_body(tools=[WEATHER], tool_choice=choice))
+    req = _to_chat(_body(tools=[WEATHER], tool_choice=choice))
     assert req.model_extra["tool_choice"] == want
 
 
@@ -317,12 +328,11 @@ def test_tool_choice_maps_onto_chat(choice, want):
     (_body(temperature=True), "temperature must be a number, not a boolean; got True"),
     (_body(top_k=False), "top_k must be a number, not a boolean; got False"),
     (_body(thinking={"type": "adaptive", "display": "full"}), "thinking.display"),
-    (_body(messages=[{"role": "user", "content": "hi"}] * 10_001), "at most 10000 messages"),
-    (_body(tools=[WEATHER] * 1_001), "at most 1000 tools"),
-    (_body(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * 100_001}]),
-     "at most 100000 content blocks"),
-    (_body(messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t", "content": [
-        {"type": "tool_reference", "tool_name": "WebFetch"}] * 1_001}]}]), "at most 1000 tool references"),
+    # the caps, the stub's prompt limit
+    (_body(messages=[{"role": "user", "content": "hi"}] * 4097), "at most 4096 messages"),
+    (_body(tools=[WEATHER] * 4097), "at most 4096 tools"),
+    (_body(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * 4097}]),
+     "at most 4096 content blocks"),
     (_body(messages=[{"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
         {"type": "tool_reference"}]}]}]), "tool_name"),
     # a forced call opens the reply, so Anthropic refuses it with thinking on too
@@ -348,7 +358,7 @@ def test_what_cannot_be_served_is_an_anthropic_400(client_and_stub, body, messag
 ])
 def test_an_agent_request_is_capped_by_the_loaded_models_prompt_limit(client_and_stub, path, body, message):
     """The chat's caps (``glm_chat.caps``): one past the prompt limit is refused, naming it, before it is
-    translated, counted or submitted; with no limit the constants above hold."""
+    translated, counted or submitted."""
     client, stub = client_and_stub
     stub.limit = 8
     r = client.post(path, json=body)
@@ -554,7 +564,6 @@ def test_a_stream_the_engine_refuses_answers_with_its_status(client_and_stub):
 @pytest.mark.parametrize("model_name", ["glm52", "glm5_next"])
 def test_count_tokens_counts_what_the_real_model_returns(client_and_stub, model_name):
     """Both GLMs' process_prompt returns a ProcessPromptOutput, not a dict."""
-    from mstar.api_server.openai import serving_messages
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
     from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
     from mstar.model.glm52.glm52_model import Glm52Model
@@ -564,8 +573,8 @@ def test_count_tokens_counts_what_the_real_model_returns(client_and_stub, model_
     stub.model = (Glm52Model("", tokenizer_mode="byte", config_variant="full") if model_name == "glm52"
                   else Glm5NextModel(model_path_hf="", tokenizer_mode="byte"))
     body = {"model": "glm", "messages": [{"role": "user", "content": "how many tokens is this?"}]}
-    req = serving_messages.to_chat_request(body, counting=True)
-    args = ADAPTER_REGISTRY[model_name].chat_to_request(req, None)
+    req = _to_chat(body, counting=True)
+    args = ADAPTER_REGISTRY[model_name].chat_to_request(req, None, _limits())
     out = stub.model.process_prompt(args.text, args.input_modalities, args.output_modalities, **args.model_kwargs)
 
     r = client.post("/v1/messages/count_tokens", json=body)
@@ -577,7 +586,6 @@ def test_count_tokens_counts_what_the_real_model_returns(client_and_stub, model_
 def test_count_tokens_counts_a_prompt_past_the_serving_limit(client_and_stub, model_name):
     """A client counts to learn whether a conversation still fits, so the count is
     the answer, where generation refuses the prompt."""
-    from mstar.api_server.openai import serving_messages
     from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
     from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
     from mstar.model.glm52.glm52_model import Glm52Model
@@ -594,8 +602,8 @@ def test_count_tokens_counts_a_prompt_past_the_serving_limit(client_and_stub, mo
     r = client.post("/v1/messages/count_tokens", json=body)
     assert r.status_code == 200, r.text
     assert r.json()["input_tokens"] > limit
-    req = serving_messages.to_chat_request(body, counting=True)
-    args = ADAPTER_REGISTRY[model_name].chat_to_request(req, None)
+    req = _to_chat(body, counting=True)
+    args = ADAPTER_REGISTRY[model_name].chat_to_request(req, None, _limits())
     with pytest.raises(ValueError, match="served with at most"):
         stub.model.process_prompt(args.text, args.input_modalities, args.output_modalities, **args.model_kwargs)
 

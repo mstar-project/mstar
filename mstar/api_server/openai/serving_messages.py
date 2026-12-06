@@ -69,18 +69,18 @@ def error_body(status: int, message: str) -> dict:
     return {"type": "error", "error": {"type": error_type(status), "message": message}}
 
 
-def to_chat_request(body, *, counting: bool = False, efforts: tuple[str, ...] = (),
-                    limits: ChatLimits | None = None) -> ChatCompletionRequest:
+def to_chat_request(body, *, limits: ChatLimits, counting: bool = False,
+                    efforts: tuple[str, ...] = ()) -> ChatCompletionRequest:
     """The chat request a Messages request asks for; its stop sequences are the chat's ``stop``.
+    ``limits`` are the served model's, which cap what the request lists as they cap a chat.
     ``counting`` reads a ``count_tokens`` body, which has no ``max_tokens``.
-    ``efforts`` are the template's reasoning levels, least first; ``limits``
-    the served model's, which cap what the request lists as they cap a chat."""
+    ``efforts`` are the template's reasoning levels, least first."""
     if not isinstance(body, dict):
         raise ValueError("the request body must be a JSON object")
     unknown = sorted(set(body) - (_COUNT_FIELDS if counting else _FIELDS))
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
-    _check_counts(body, limits or ChatLimits())
+    _check_counts(body, limits)
     # the model names a LoRA adapter as on chat completions; with none served any name runs the model
     chat: dict = {"model": body.get("model"),
                   "messages": _system(body.get("system")) + _messages(body.get("messages"))}
@@ -119,8 +119,9 @@ def to_chat_request(body, *, counting: bool = False, efforts: tuple[str, ...] = 
 
 def _check_counts(body: dict, limits: ChatLimits) -> None:
     """Refuses a request past the chat's caps (``glm_chat.caps``) before it is
-    translated: messages, tools, content blocks in all, and tool references in
-    all, each of which the template expands into a tool's definition."""
+    translated: messages, tools, and content blocks in all, the blocks of tool
+    results included. A tool reference, which the template expands into a
+    tool's definition, is one of those blocks, so the cap holds them too."""
     (max_messages, max_tools, max_blocks), why = glm_chat.caps(limits.max_items)
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
     if len(messages) > max_messages:
@@ -128,7 +129,7 @@ def _check_counts(body: dict, limits: ChatLimits) -> None:
     tools = body.get("tools")
     if isinstance(tools, list) and len(tools) > max_tools:
         raise ValueError(f"tools takes at most {max_tools} tools{why}; got {len(tools)}")
-    blocks = refs = 0
+    blocks = 0
     for content in [body.get("system"), *(m.get("content") for m in messages if isinstance(m, dict))]:
         if not isinstance(content, list):
             continue
@@ -137,11 +138,8 @@ def _check_counts(body: dict, limits: ChatLimits) -> None:
             inner = block.get("content") if isinstance(block, dict) and block.get("type") == "tool_result" else None
             if isinstance(inner, list):
                 blocks += len(inner)
-                refs += sum(isinstance(b, dict) and b.get("type") == "tool_reference" for b in inner)
     if blocks > max_blocks:
         raise ValueError(f"a request takes at most {max_blocks} content blocks in all{why}; got {blocks}")
-    if refs > max_tools:
-        raise ValueError(f"tool results take at most {max_tools} tool references in all{why}; got {refs}")
 
 
 def _text(blocks, where: str) -> str:

@@ -277,6 +277,26 @@ def test_the_tool_fields_clients_send_by_default_pass(tmp_path, adapter, fields)
     assert set(fields).isdisjoint(sa.model_kwargs)
 
 
+# one adapter of each chat class the registry serves, so a new one is held to the shared refusal too
+_REGISTRY_CHATS = {type(a).__name__: a for a in adapters.ADAPTER_REGISTRY.values() if a.supports_chat}
+
+
+def test_the_request_fields_hold_every_declared_one():
+    assert set(ChatCompletionRequest.model_fields) <= adapters.CHAT_REQUEST_FIELDS
+
+
+@pytest.mark.parametrize("cls", sorted(_REGISTRY_CHATS))
+@pytest.mark.parametrize("field", sorted(adapters.CHAT_REQUEST_FIELDS))
+def test_a_request_field_under_chat_template_kwargs_is_refused_on_every_chat(cls, field, tmp_path):
+    """Read flat, a nested ``tools`` reached the template but not the reply parser, and a nested ``logprobs: true``
+    got a 200 without them; whatever its value, the 400 names the field and where it goes."""
+    req = ChatCompletionRequest(messages=[{"role": "user", "content": "hi"}],
+                                chat_template_kwargs={"current_date": "2026-11-08", field: False})
+    with pytest.raises(ValueError, match=f"^{field} is a request field: send it at the top level of the request, "
+                                         "not in chat_template_kwargs$"):
+        _REGISTRY_CHATS[cls].chat_to_request(req, tmp_path, adapters.ChatLimits(4096))
+
+
 def test_qwen3_chat_audio_url_input(tmp_path):
     raw = b"RIFFfakewavbytes"
     url = "data:audio/wav;base64," + base64.b64encode(raw).decode()

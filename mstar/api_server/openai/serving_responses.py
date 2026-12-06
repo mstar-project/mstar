@@ -45,7 +45,7 @@ _OFF = {"previous_response_id": (None,), "conversation": (None,), "prompt": (Non
 _EFFORT_RANK = {"minimal": 0, "low": 0, "medium": 1, "high": 2, "xhigh": 3}
 
 
-def to_chat_request(body, efforts: tuple[str, ...], limits: ChatLimits | None = None) -> ChatCompletionRequest:
+def to_chat_request(body, efforts: tuple[str, ...], limits: ChatLimits) -> ChatCompletionRequest:
     """The chat request a Responses request asks for. ``efforts`` are the
     template's reasoning levels, least first; ``limits`` the served model's,
     which cap what the request lists as they cap a chat."""
@@ -54,7 +54,7 @@ def to_chat_request(body, efforts: tuple[str, ...], limits: ChatLimits | None = 
     unknown = sorted(set(body) - _FIELDS)
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
-    _check_counts(body, limits or ChatLimits())
+    _check_counts(body, limits)
     for key, off in _OFF.items():
         if body.get(key) not in off:
             raise ValueError(f"{key}={body[key]!r} is not served: responses are stateless and not stored")

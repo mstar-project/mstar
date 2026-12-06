@@ -20,6 +20,7 @@ pytest.importorskip("mstar_rust")
 from test_rust_frontend import BINARY
 from test_rust_glm_chat import (
     CALL,
+    LIMIT,
     WEATHER,
     _answer,
     _CountingModel,
@@ -33,12 +34,14 @@ from test_rust_glm_chat import (
     _translated_alike,
 )
 
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
 TOOL = {"name": "get_weather", "description": "Weather by city", "input_schema": WEATHER["function"]["parameters"]}
 KEY = "s3cret-key"
+# why a request past a cap (the served prompt limit, LIMIT) is refused
+WHY = f", as each takes a token of the model's {LIMIT}-token prompt"
 
 
 def _body(model="glm52", **fields):
@@ -330,18 +333,14 @@ REQUEST_CASES = {
     "thinking-display-omitted": (_body(thinking={"type": "enabled", "budget_tokens": 1024, "display": "omitted"},
                                        max_tokens=2048),
         _chat(enable_thinking=True, max_tokens=2048)),
-    # the caps, refused before the request is translated
-    "messages-past-the-cap": (_body(messages=[{"role": "user", "content": "hi"}] * 10_001),
-        "messages takes at most 10000 messages; got 10001"),
-    "tools-past-the-cap": (_body(tools=[TOOL] * 1_001),
-        "tools takes at most 1000 tools; got 1001"),
-    "blocks-past-the-cap": (_body(system=[{"type": "text", "text": "x"}] * 50_000, messages=[
-        {"role": "user", "content": [{"type": "text", "text": "x"}] * 50_001}]),
-        "a request takes at most 100000 content blocks in all; got 100001"),
-    "references-past-the-cap": (_body(messages=[{"role": "user", "content": [
-        {"type": "tool_result", "tool_use_id": "t", "content": [{"type": "tool_reference", "tool_name": "WebFetch"}]}
-        for _ in range(1_001)]}]),
-        "tool results take at most 1000 tool references in all; got 1001"),
+    # the caps, the served model's prompt limit, refused before the request is translated
+    "messages-past-the-cap": (_body(messages=[{"role": "user", "content": "hi"}] * (LIMIT + 1)),
+        f"messages takes at most {LIMIT} messages{WHY}; got {LIMIT + 1}"),
+    "tools-past-the-cap": (_body(tools=[TOOL] * (LIMIT + 1)),
+        f"tools takes at most {LIMIT} tools{WHY}; got {LIMIT + 1}"),
+    "blocks-past-the-cap": (_body(system=[{"type": "text", "text": "x"}] * (LIMIT // 2), messages=[
+        {"role": "user", "content": [{"type": "text", "text": "x"}] * (LIMIT // 2 + 1)}]),
+        f"a request takes at most {LIMIT} content blocks in all{WHY}; got {LIMIT + 1}"),
     # with no LoRA served, any model name runs the model (with LoRA: test_..._lora_served)
     "any-model-without-lora": (_body(model="no-such-adapter"),
         _chat("no-such-adapter")),
@@ -460,7 +459,8 @@ def test_count_tokens_counts_the_prompt_python_renders(case, servers, tmp_path):
     assert (status, answer) == (py.status, json.loads(py.data))
     if isinstance(want, dict):
         try:
-            args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path)
+            args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path,
+                                                           ChatLimits.of(_CountingModel()))
         except ValueError as e:
             want = str(e)
         else:
@@ -568,8 +568,9 @@ REPLY_CASES = {
     "cut-after-a-whole-call": ("glm52", {"tools": [TOOL]}, "x</think>" + CALL + CALL[:60], "length", False),
     "single-call": ("glm52", {"tools": [TOOL], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
                     "go</think>" + CALL + CALL, "stop", True),
+    # a named tool is the one call asked for: the frontend ends the request at its end
     "forced-tool": ("glm5_next", {"tools": [TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}},
-                    "<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>", "stop", False),
+                    "<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>", "stop", True),
     "max-tokens": ("glm5_next", {"max_tokens": 4}, "still reasoning", "length", False),
 }
 

@@ -23,25 +23,17 @@ _CALL_TAGS = {"name": (ARG_KEY, CALL_END), "text": (CALL_END,), "args": (ARG_KEY
               "key": (ARG_KEY_END, CALL_END), "value": (ARG_VALUE_END, CALL_END)}
 
 
-# What one chat, or agent route request, may list, the same on both frontends
-# (glm.rs), where the model names no prompt limit (`caps`): the work before the
-# prompt's token limit (translating, copying, flattening, the template's render,
-# which goes over each message, tool and past call) is bounded by more than the
-# body's size.
-MAX_MESSAGES, MAX_TOOLS, MAX_PARTS = 10_000, 1_000, 100_000
-
-
-def caps(max_items: int | None) -> tuple[tuple[int, int, int], str]:
-    """The caps on messages, tools, and content parts and past calls in all, and the reason a refusal gives;
-    the agent routes cap their requests by them too. Each is ``max_items``, the model's prompt limit
-    (`ChatLimits`), where it names one: every item renders to at least one token. Without one, the
-    constants above."""
-    if max_items is None:
-        return (MAX_MESSAGES, MAX_TOOLS, MAX_PARTS), ""
+def caps(max_items: int) -> tuple[tuple[int, int, int], str]:
+    """The caps on messages, tools, and content parts and past calls in all, and the reason a refusal gives,
+    the same on both frontends (glm.rs); the agent routes cap their requests by them too. Each is
+    ``max_items``, the served model's prompt limit (`ChatLimits`), which a GLM model names
+    (``GlmChatAdapter.check_model``): every item renders to at least one token, so the work before the
+    prompt's token limit (translating, copying, flattening, the template's render) is bounded by more than
+    the body's size."""
     return (max_items,) * 3, f", as each takes a token of the model's {max_items}-token prompt"
 
 
-def check_counts(messages, tools, max_items: int | None = None) -> None:
+def check_counts(messages, tools, max_items: int) -> None:
     """Refuses a chat past the `caps` for ``max_items``: ``messages`` (``ChatMessage``),
     its content parts and past calls in all, and ``tools``."""
     (max_messages, max_tools, max_parts), why = caps(max_items)
@@ -214,7 +206,7 @@ class GlmReplyParser:
     As vLLM's ``glm47`` parser: ``<think>`` in the answer reopens the reasoning,
     a stray ``<think>`` in the reasoning and ``</think>`` in the answer drop, a
     call may end the reasoning without ``</think>``, and a call to a function the
-    request did not offer stays text.
+    request did not offer stays text where it was written, reasoning or answer.
     Content is stripped at both ends, as the template strips it on the way back.
     ``forced_call`` is the function the prompt opened a call to.
     ``single_call`` ends the reply at the end of its first call: ``done``
@@ -248,6 +240,8 @@ class GlmReplyParser:
         self._raw: list[str] = []
         self._calls = 0
         self._cut = False
+        # the state a call opened in, which a call that turns out text returns to; a forced one opens the answer
+        self._opened_in = "content"
         if forced_call is not None:
             self._state, self._raw = "call", [forced_call]
         self._props: dict = {}
@@ -316,7 +310,7 @@ class GlmReplyParser:
             elif tag == THINK_START:
                 self._state = "reasoning"
             elif tag == CALL_START:
-                self._state, self._phase = "call", "name"
+                self._opened_in, self._state, self._phase = self._state, "call", "name"
         return _merged(out)
 
     def _drain_call(self, out: list[dict], final: bool) -> bool:
@@ -433,7 +427,7 @@ class GlmReplyParser:
         self._buf, self._cut, self._state = "", True, "content"
 
     def _as_text(self, out: list[dict], text: str) -> None:
-        self._raw, self._state = [], "content"
+        self._raw, self._state = [], self._opened_in
         self._emit(out, text)
 
     def _emit(self, out: list[dict], text: str) -> None:

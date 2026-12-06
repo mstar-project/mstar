@@ -170,6 +170,16 @@ def test_a_call_to_an_unoffered_function_stays_text():
     assert calls == [] and content.startswith("<tool_call>rm_rf") and finish == "stop"
 
 
+@pytest.mark.parametrize("pieces", [1, 3, 200])
+def test_an_unoffered_call_in_the_reasoning_stays_reasoning(pieces):
+    """It is text where it was written: the reasoning goes on after it, and the answer starts at ``</think>``."""
+    unoffered = "<tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"
+    reasoning, content, calls, finish = _streamed(f"think {unoffered} more</think>Done", pieces)
+    assert (reasoning, content, calls, finish) == (f"think {unoffered} more", "Done", [], "stop")
+    # cut off before its name ends, too
+    assert _streamed("think <tool_call>get_wea", pieces) == ("think <tool_call>get_wea", "", [], "stop")
+
+
 def test_without_tools_a_call_tag_is_text():
     _, content, calls, _ = _streamed("ok</think>" + CALL, 3, tools=None)
     assert calls == [] and content == CALL
@@ -296,37 +306,39 @@ def test_arguments_json_does_not_have_are_refused(arguments):
 def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
     """mstar-server reads one as a float, so the template would render it otherwise there."""
     with pytest.raises(ValueError, match="64-bit integers"):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS)
     # the largest that is not passes as it is
     body = {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
         {"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]}]}
-    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path).model_kwargs
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS).model_kwargs
     assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"id": 18446744073709551615}
 
 
-@pytest.mark.parametrize("body, message", [
-    ({"messages": [{"role": "user", "content": "hi"}] * (glm_chat.MAX_MESSAGES + 1)}, "at most 10000 messages"),
-    ({"tools": [WEATHER] * (glm_chat.MAX_TOOLS + 1)}, "at most 1000 tools"),
-    ({"messages": [{"role": "user", "content": [{"type": "text", "text": "x"}] * (glm_chat.MAX_PARTS + 1)}]},
-     "at most 100000 content parts"),
-    ({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
-        {"function": {"name": "f", "arguments": "{}"}}] * (glm_chat.MAX_PARTS + 1)}]}, "past calls in all"),
-])
-@pytest.mark.parametrize("limits", [None, adapters.ChatLimits(), adapters.ChatLimits.of(None)])
-def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, limits, tmp_path):
-    """Where the model names no prompt limit, or the caller has no model, the caps are the constants."""
-    with pytest.raises(ValueError, match=message):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, limits)
-
-
 class _Limited:
-    """A served model whose prompt is at most ``limit`` tokens."""
+    """A served model whose prompt is at most ``limit`` tokens (None: it names no limit)."""
 
     def __init__(self, limit):
         self.limit = limit
 
     def prompt_limit(self):
         return self.limit
+
+    def prompt_lora_adapters(self):
+        return frozenset()
+
+
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_a_glm_model_without_a_prompt_limit_is_refused_at_startup(model, tmp_path):
+    """The caps are the prompt limit, so a GLM model naming none never serves a chat: `APIServer` refuses it
+    (`check_model`), as mstar-server refuses chat template facts without one."""
+    from mstar.api_server import entrypoint
+
+    adapter = adapters.get_adapter(model)
+    adapter.check_model(_Limited(8))
+    with pytest.raises(ValueError, match="names no prompt limit"):
+        adapter.check_model(_Limited(None))
+    with pytest.raises(ValueError, match="names no prompt limit"):
+        entrypoint.APIServer(upload_dir=str(tmp_path / "uploads"), model=_Limited(None), model_name=model)
 
 
 @pytest.mark.parametrize("kind", ["messages", "tools", "parts", "calls"])
@@ -376,12 +388,16 @@ def _chat(**body):
     return ChatCompletionRequest(model="glm52", **body)
 
 
+# a served GLM's, which names a prompt limit (`check_model`)
+LIMITS = adapters.ChatLimits(4096)
+
+
 def test_a_null_switch_is_unset_for_the_reply_too(tmp_path):
     """A flat ``enable_thinking: null`` reaches the template as unset, so GLM-5.2
     reasons, and the reply is split as one that reasons."""
     adapter = adapters.get_adapter("glm52")
     req = _chat(enable_thinking=None)
-    assert "enable_thinking" not in adapter.chat_to_request(req, tmp_path).model_kwargs["chat_template_kwargs"]
+    assert "enable_thinking" not in adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs["chat_template_kwargs"]
     message = _message(adapter.make_output_parser(req), "Two plus two.</think>\n\nIt is 4.")
     assert (message["reasoning_content"], message["content"]) == ("Two plus two.", "It is 4.")
 
@@ -390,7 +406,7 @@ def test_adapter_sends_messages_tools_and_template_switches(tmp_path):
     adapter = adapters.get_adapter("glm52")
     req = _chat(tools=[WEATHER], tool_choice="auto", enable_thinking=False,
                 chat_template_kwargs={"reasoning_effort": "high", "thinking": False, "tokenize": False})
-    mk = adapter.chat_to_request(req, tmp_path).model_kwargs
+    mk = adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs
     assert [m["role"] for m in mk["messages"]] == ["system", "user"]
     assert mk["tools"] == [WEATHER] and "tool_choice" not in mk
     assert mk["chat_template_kwargs"] == {"reasoning_effort": "high", "enable_thinking": False}
@@ -406,7 +422,7 @@ def test_a_flat_switch_wins_over_a_nested_one_as_on_every_chat(tmp_path):
     false, as Qwen3.5 does, and the reply is split as one that reasons."""
     adapter = adapters.get_adapter("glm52")
     req = _chat(enable_thinking=True, chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"})
-    assert adapter.chat_to_request(req, tmp_path).model_kwargs["chat_template_kwargs"] == {
+    assert adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs["chat_template_kwargs"] == {
         "enable_thinking": True, "reasoning_effort": "high"}
     message = _message(adapter.make_output_parser(req), "Two plus two.</think>\n\nIt is 4.")
     assert (message["reasoning_content"], message["content"]) == ("Two plus two.", "It is 4.")
@@ -420,7 +436,7 @@ def test_an_agent_turn_with_a_tool_result_reaches_the_template(model, tmp_path):
          "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
         {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
     ])
-    mk = adapters.get_adapter(model).chat_to_request(req, tmp_path).model_kwargs
+    mk = adapters.get_adapter(model).chat_to_request(req, tmp_path, LIMITS).model_kwargs
     assert [m["role"] for m in mk["messages"]] == ["user", "assistant", "tool"]
     assert mk["messages"][2] == {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
 
@@ -435,18 +451,18 @@ def test_a_falsy_enable_thinking_turns_thinking_off(value, tmp_path):
 def test_glm53_always_reasons(tmp_path):
     adapter = adapters.get_adapter("glm5_next")
     assert _message(adapter.make_output_parser(_chat()), "hmm</think>Hi")["reasoning_content"] == "hmm"
-    adapter.chat_to_request(_chat(enable_thinking=True), tmp_path)
+    adapter.chat_to_request(_chat(enable_thinking=True), tmp_path, LIMITS)
     # a null switch is unset, as mstar-server reads it too
-    adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": None}), tmp_path)
+    adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": None}), tmp_path, LIMITS)
     for value in (False, 0, ""):
         with pytest.raises(ValueError, match="enable_thinking"):
-            adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": value}), tmp_path)
+            adapter.chat_to_request(_chat(chat_template_kwargs={"enable_thinking": value}), tmp_path, LIMITS)
 
 
 def test_tool_choice_none_leaves_the_tools_out(tmp_path):
     adapter = adapters.get_adapter("glm52")
     req = _chat(tools=[WEATHER], tool_choice="none")
-    assert "tools" not in adapter.chat_to_request(req, tmp_path).model_kwargs
+    assert "tools" not in adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs
     assert _message(adapter.make_output_parser(req), "x</think>" + CALL)["content"] == CALL
 
 
@@ -467,7 +483,7 @@ def test_tool_choice_none_leaves_the_tools_out(tmp_path):
 ])
 def test_adapter_refuses_what_it_cannot_honour(body, tmp_path):
     with pytest.raises(ValueError):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS)
 
 
 @pytest.mark.parametrize("body", [
@@ -478,11 +494,12 @@ def test_adapter_refuses_what_it_cannot_honour(body, tmp_path):
 def test_the_legacy_function_fields_are_refused(body, tmp_path):
     """Their tools would be dropped and the reply read as plain text."""
     with pytest.raises(ValueError, match="functions and function_call are not served; send tools and tool_choice"):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS)
 
 
 def test_the_legacy_function_fields_off_drop(tmp_path):
-    mk = adapters.get_adapter("glm52").chat_to_request(_chat(functions=[], function_call="none"), tmp_path).model_kwargs
+    req = _chat(functions=[], function_call="none")
+    mk = adapters.get_adapter("glm52").chat_to_request(req, tmp_path, LIMITS).model_kwargs
     assert "functions" not in mk and "function_call" not in mk
 
 
@@ -490,13 +507,13 @@ def test_stop_strings_are_capped(tmp_path):
     adapter = adapters.get_adapter("glm52")
     assert adapter.stop_strings(_chat(stop=["END", "x" * adapters.MAX_STOP_CHARS])) == ["END", "x" * 256]
     with pytest.raises(ValueError, match="a stop string takes at most 256 characters"):
-        adapter.chat_to_request(_chat(stop="é" * 257), tmp_path)
+        adapter.chat_to_request(_chat(stop="é" * 257), tmp_path, LIMITS)
     with pytest.raises(ValueError, match="stop takes at most 4 strings, got 5"):
-        adapter.chat_to_request(_chat(stop=list("abcde")), tmp_path)
+        adapter.chat_to_request(_chat(stop=list("abcde")), tmp_path, LIMITS)
     # the adapter's words, as mstar-server's, not the request model's validation list
     for stop in (5, False, ["END", 1], {"s": "END"}):
         with pytest.raises(ValueError, match="^stop must be a string or a list of strings$"):
-            adapter.chat_to_request(_chat(stop=stop), tmp_path)
+            adapter.chat_to_request(_chat(stop=stop), tmp_path, LIMITS)
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
@@ -508,7 +525,7 @@ def test_a_refused_image_leaves_no_upload(model, tmp_path):
     messages = [{"role": "user", "content": [{"type": "text", "text": "what is this?"},
                                              {"type": "image_url", "image_url": {"url": png}}]}]
     with pytest.raises(ValueError, match="text only"):
-        adapters.get_adapter(model).chat_to_request(_chat(messages=messages), tmp_path)
+        adapters.get_adapter(model).chat_to_request(_chat(messages=messages), tmp_path, LIMITS)
     assert list(tmp_path.iterdir()) == []
 
 
@@ -530,7 +547,7 @@ ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 def test_a_forced_tool_choice_opens_the_call_in_the_prompt(model, choice, tools, prefix, thinking, reply, tmp_path):
     adapter = adapters.get_adapter(model)
     req = _chat(tools=tools, tool_choice=choice)
-    mk = adapter.chat_to_request(req, tmp_path).model_kwargs
+    mk = adapter.chat_to_request(req, tmp_path, LIMITS).model_kwargs
     assert mk["reply_prefix"] == prefix and mk["tools"] == tools
     # GLM-5.2's prompt ends <think></think>, as a turn that does not reason
     assert mk["chat_template_kwargs"].get("enable_thinking") is thinking
@@ -554,12 +571,23 @@ def test_a_forced_function_is_the_only_one_its_call_can_name(model):
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_a_named_function_is_the_replys_one_call(model):
+    """The parser takes the named function alone, so a second call, to another offered tool, would come back as
+    markup in ``content`` beside ``finish_reason: tool_calls``: the reply ends at the end of the named call."""
+    req = _chat(tools=[WEATHER, TIME], tool_choice={"type": "function", "function": {"name": "get_weather"}})
+    p = adapters.get_adapter(model).make_output_parser(req)
+    msg = _message(p, ARGS + "\n<tool_call>get_time</tool_call>")
+    assert [c["function"]["name"] for c in msg["tool_calls"]] == ["get_weather"]
+    assert msg["content"] is None and p.done and p.finish_reason == "tool_calls"
+
+
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
 def test_required_over_several_tools_is_refused(model, tmp_path):
     """The prompt can open a call but not hold its name to the tools offered: a name the model made up would be
     text with a 200, to a request that required a call."""
     adapter = adapters.get_adapter(model)
     req = _chat(tools=[WEATHER, TIME], tool_choice="required")
-    for build in (lambda: adapter.chat_to_request(req, tmp_path), lambda: adapter.make_output_parser(req)):
+    for build in (lambda: adapter.chat_to_request(req, tmp_path, LIMITS), lambda: adapter.make_output_parser(req)):
         with pytest.raises(ValueError, match="'required' takes one tool"):
             build()
 
@@ -608,7 +636,7 @@ def test_process_prompt_renders_the_chat(make, tmp_path):
     pytest.importorskip("torch")
     m = make()
     mk = adapters.get_adapter("glm52").chat_to_request(
-        _chat(tools=[WEATHER], reasoning_effort="high"), tmp_path).model_kwargs
+        _chat(tools=[WEATHER], reasoning_effort="high"), tmp_path, LIMITS).model_kwargs
     out = m.process_prompt("ignored", ["text"], ["text"], **mk)
     assert out.new_input_tensors["text_inputs"][0].tolist() == [1, 2, 3]
     messages, kw = m._tokenizer.calls[-1]
@@ -676,7 +704,7 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
             {"id": "c1", "type": "function", "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "sunny"}, {"role": "user", "content": "and Rome?"}]}
     adapter = adapters.get_adapter("glm52")
-    mk = adapter.chat_to_request(_chat(**body, tools=[WEATHER], enable_thinking=False), tmp_path).model_kwargs
+    mk = adapter.chat_to_request(_chat(**body, tools=[WEATHER], enable_thinking=False), tmp_path, LIMITS).model_kwargs
     ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS)
     assert tok.decode(ids.tolist()) == (
         "<|system|>Be brief.<|user|>weather?<|assistant|><tool_call>get_weather<arg_key>city</arg_key>"
@@ -684,7 +712,7 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
         "<|assistant|><think></think>")
     assert ids.tolist() == tok.apply_chat_template(
         mk["messages"], tools=mk["tools"], add_generation_prompt=True, return_dict=False, enable_thinking=False)
-    mk = adapter.chat_to_request(_chat(tools=[WEATHER], tool_choice="required"), tmp_path).model_kwargs
+    mk = adapter.chat_to_request(_chat(tools=[WEATHER], tool_choice="required"), tmp_path, LIMITS).model_kwargs
     ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS).tolist()
     assert tok.decode(ids).endswith("<|assistant|><think></think><tool_call>get_weather")
     assert ids[-len("get_weather") - 1] == tok.convert_tokens_to_ids("<tool_call>")
@@ -746,7 +774,7 @@ def test_a_checkpoint_without_a_chat_template_refuses_a_chat(make, body, tmp_pat
     pytest.importorskip("torch")
     m = make()
     m._tokenizer = _NoTemplateTokenizer()
-    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path).model_kwargs
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS).model_kwargs
     with pytest.raises(ValueError, match="no chat template"):
         m.process_prompt("ignored", ["text"], ["text"], **mk)
     # a bare prompt (/generate) still tokenizes as it is
@@ -758,7 +786,7 @@ def test_process_prompt_ends_with_the_reply_prefix(make, tmp_path):
     pytest.importorskip("torch")
     m = make()
     mk = adapters.get_adapter("glm52").chat_to_request(
-        _chat(tools=[WEATHER], tool_choice="required"), tmp_path).model_kwargs
+        _chat(tools=[WEATHER], tool_choice="required"), tmp_path, LIMITS).model_kwargs
     out = m.process_prompt("ignored", ["text"], ["text"], **mk)
     assert out.new_input_tensors["text_inputs"][0].tolist() == [1, 2, 3, 100 + len("<tool_call>get_weather")]
     m._tokenizer_mode = "byte"
@@ -774,7 +802,7 @@ def test_count_tokens_counts_the_prompt_process_prompt_renders_past_the_limit_to
     pytest.importorskip("torch")
     m = make()
     mk = adapters.get_adapter("glm52").chat_to_request(
-        _chat(tools=[WEATHER], tool_choice="required"), tmp_path).model_kwargs
+        _chat(tools=[WEATHER], tool_choice="required"), tmp_path, LIMITS).model_kwargs
     served = m.process_prompt("ignored", ["text"], ["text"], **mk).new_input_tensors["text_inputs"][0]
     assert m.count_prompt_tokens("ignored", ["text"], ["text"], **mk) == served.numel() == 4
     m._tokenizer_mode = "byte"
@@ -821,7 +849,7 @@ def test_the_chat_stays_in_the_data_worker(make, tmp_path):
 
     tool = {"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 2**64 - 1}}}}}
-    mk = adapters.get_adapter("glm52").chat_to_request(_chat(tools=[tool]), tmp_path).model_kwargs
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(tools=[tool]), tmp_path, LIMITS).model_kwargs
     mk["reply_prefix"] = "<tool_call>f"
     # what the data worker sends the conductor: the chat stays behind, and what goes encodes
     sent = {k: v for k, v in mk.items() if k not in make().PREPROCESS_ONLY_KWARGS}

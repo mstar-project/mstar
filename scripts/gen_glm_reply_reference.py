@@ -105,6 +105,9 @@ STRUCTURED = [
     ("weather", "Call straight from reasoning " + WEATHER_CALL),
     ("weather", "x</think>" + WEATHER_CALL[:40]),
     ("weather", "ok</think><tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"),
+    # an unoffered call stays in the reasoning it was written in, whole or cut off
+    ("weather", "think <tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call> more</think>Done"),
+    ("weather", "think <tool_call>get_wea"),
     ("weather", "<think>hmm</think>A</think>B"),
     ("weather", "r</think>A<think>more</think>B"),
     ("weather", "ok</think>Let me check. <tool_call>"),
@@ -167,11 +170,14 @@ def renderer(model: str):
 def rendered(tok, model: str, body: dict, *, generation: bool) -> str:
     """``body``'s chat as the chat route renders it for ``model`` (``render_chat_template``),
     as text: the adapter's messages, tools and template switches."""
-    from mstar.api_server.openai.adapters import get_adapter
+    from mstar.api_server.openai.adapters import ChatLimits, get_adapter
     from mstar.api_server.openai.protocol import ChatCompletionRequest
     from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
 
-    mk = get_adapter(model).chat_to_request(ChatCompletionRequest(**body), Path(tempfile.gettempdir())).model_kwargs
+    # a deployment's prompt limit, which the loop is far inside
+    limits = ChatLimits(4096)
+    mk = get_adapter(model).chat_to_request(ChatCompletionRequest(**body), Path(tempfile.gettempdir()),
+                                            limits).model_kwargs
     switches = {k: v for k, v in mk["chat_template_kwargs"].items() if k in GLM_TEMPLATE_KWARGS}
     return tok.apply_chat_template(mk["messages"], tools=mk.get("tools"), add_generation_prompt=generation,
                                    tokenize=False, **switches)

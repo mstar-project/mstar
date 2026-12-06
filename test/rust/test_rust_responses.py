@@ -20,6 +20,7 @@ pytest.importorskip("mstar_rust")
 from test_rust_frontend import BINARY
 from test_rust_glm_chat import (
     CALL,
+    LIMIT,
     WEATHER,
     _answer,
     _folded,
@@ -36,6 +37,8 @@ pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not 
 
 TOOL = {"type": "function", "name": "get_weather", "description": "Weather by city",
         "parameters": WEATHER["function"]["parameters"], "strict": False}
+# why a request past a cap (the served prompt limit, LIMIT) is refused
+WHY = f", as each takes a token of the model's {LIMIT}-token prompt"
 
 
 def _codex(model="glm52", **fields):
@@ -261,15 +264,16 @@ REQUEST_CASES = {
     "reasoning-summary-a-string": (_codex(input=[{"type": "reasoning", "summary": "plan"},
                                                 {"type": "message", "role": "user", "content": "q"}]),
         "a reasoning item's content and summary are text parts; got {'type': 'reasoning', 'summary': 'plan'}"),
-    # the caps, refused before the request is translated
-    "input-past-the-cap": (_codex(input=[{"type": "message", "role": "user", "content": "hi"}] * 10_001),
-        "input takes at most 10000 items; got 10001"),
-    "tools-past-the-cap": (_codex(tools=[TOOL] * 1_001),
-        "tools takes at most 1000 tools; got 1001"),
+    # the caps, the served model's prompt limit, refused before the request is translated
+    "input-past-the-cap": (_codex(input=[{"type": "message", "role": "user", "content": "hi"}] * (LIMIT + 1)),
+        f"input takes at most {LIMIT} items{WHY}; got {LIMIT + 1}"),
+    "tools-past-the-cap": (_codex(tools=[TOOL] * (LIMIT + 1)),
+        f"tools takes at most {LIMIT} tools{WHY}; got {LIMIT + 1}"),
     "parts-past-the-cap": (_codex(input=[
-        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}] * 50_000},
-        {"type": "function_call_output", "call_id": "c", "output": [{"type": "input_text", "text": "x"}] * 50_001}]),
-        "a request takes at most 100000 content parts in all; got 100001"),
+        {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "x"}] * (LIMIT // 2)},
+        {"type": "function_call_output", "call_id": "c",
+         "output": [{"type": "input_text", "text": "x"}] * (LIMIT // 2 + 1)}]),
+        f"a request takes at most {LIMIT} content parts in all{WHY}; got {LIMIT + 1}"),
     # with no LoRA served, any model name runs the model (with LoRA: test_..._lora_served)
     "any-model-without-lora": (_codex(model="no-such-adapter"),
         _chat("no-such-adapter")),

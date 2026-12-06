@@ -21,7 +21,7 @@ from test_rust_frontend import BINARY, _Chunk, _model_stack, _StubAPIServer
 from test_rust_openai_adapters import PNG, _normalized, _post, _python_request
 
 from mstar.api_server.entrypoint import APIServer
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
 from mstar.api_server.rust_frontend import CHAT_TEMPLATE_ENV, chat_template_facts
 from mstar.api_server.served_models import ServedModels
 
@@ -39,7 +39,25 @@ CALL = ("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_valu
 ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 
 
-def _glm_stack(model, stub, loaded=None, **env):
+class _Limited:
+    """A loaded model whose prompt is at most ``limit`` tokens (None: no limit)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def prompt_limit(self):
+        return self.limit
+
+    def get_output_sample_rate(self, modality):
+        return 24000
+
+
+# the served model's prompt limit, which GLM chat's caps are
+LIMIT = 4096
+SERVED = _Limited(LIMIT)
+
+
+def _glm_stack(model, stub, loaded=SERVED, **env):
     """mstar-server for ``model`` with the chat template facts its launcher passes
     for the ``loaded`` model."""
     facts = json.dumps(chat_template_facts(ADAPTER_REGISTRY[model], loaded))
@@ -148,15 +166,20 @@ GLM_CASES = {
         {"role": "tool", "content": "ok"}]},
     "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
-    # the caps, refused before the chat is copied
-    "messages-past-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * 10_001},
-    "tools-past-the-cap": _chat("glm52", tools=[WEATHER] * 1_001),
+    # the caps, the served model's prompt limit, refused before the chat is copied
+    "messages-past-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * (LIMIT + 1)},
+    "tools-past-the-cap": _chat("glm52", tools=[WEATHER] * (LIMIT + 1)),
     "parts-past-the-cap": {"model": "glm52", "messages": [
-        {"role": "user", "content": [{"type": "text", "text": "x"}] * 100_001}]},
+        {"role": "user", "content": [{"type": "text", "text": "x"}] * (LIMIT + 1)}]},
     "calls-past-the-cap": {"model": "glm52", "messages": [
         {"role": "user", "content": "go"},
-        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}] * 100_001}]},
-    "messages-at-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * 10_000},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": "{}"}}] * (LIMIT + 1)}]},
+    "messages-at-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * LIMIT},
+    # a request field under chat_template_kwargs, which every chat refuses naming it
+    "nested-tools": _chat("glm52", chat_template_kwargs={"tools": [WEATHER], "reasoning_effort": "high"}),
+    "nested-tool-choice": _chat("glm52", tools=[WEATHER], chat_template_kwargs={"tool_choice": "required"}),
+    "nested-reply-prefix": _chat("glm5_next", chat_template_kwargs={"reply_prefix": "<tool_call>get_weather"}),
+    "nested-logprobs": _chat("glm52", chat_template_kwargs={"logprobs": True}),
     "call-without-name": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"}, {"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}]},
     "call-without-function": {"model": "glm52", "messages": [
@@ -240,32 +263,16 @@ def test_a_flat_template_switch_wins_over_a_nested_one(case, key, flat, glm_serv
     assert stub.submitted[-1]["mk"]["chat_template_kwargs"][key] == flat
 
 
-class _Limited:
-    """A loaded model whose prompt is at most ``limit`` tokens (None: no limit)."""
-
-    def __init__(self, limit):
-        self.limit = limit
-
-    def prompt_limit(self):
-        return self.limit
-
-    def get_output_sample_rate(self, modality):
-        return 24000
-
-
 @pytest.mark.parametrize("limit, over, message", [
     (8, {"messages": [{"role": "user", "content": "hi"}] * 9},
      "a chat takes at most 8 messages, as each takes a token of the model's 8-token prompt; got 9"),
     (8, {"messages": [{"role": "user", "content": "hi"}], "tools": [WEATHER] * 9},
      "a chat takes at most 8 tools, as each takes a token of the model's 8-token prompt; got 9"),
-    (None, {"messages": [{"role": "user", "content": "hi"}] * 10_001},
-     "a chat takes at most 10000 messages; got 10001"),
 ])
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
 def test_the_caps_are_the_loaded_models_prompt_limit_on_both_routes(model, limit, over, message):
     """The launcher passes the loaded model's prompt limit (`chat_template_facts`), and the Python route reads it
-    (`ChatLimits.of`): one past it is refused alike, naming it, and the same chat one shorter is submitted. A model
-    naming no limit keeps the constants."""
+    (`ChatLimits.of`): one past it is refused alike, naming it, and the same chat one shorter is submitted."""
     pytest.importorskip("pydantic")
     loaded = _Limited(limit)
     at = {key: value[1:] if len(value) > 1 else value for key, value in over.items()}
@@ -281,6 +288,28 @@ def test_the_caps_are_the_loaded_models_prompt_limit_on_both_routes(model, limit
             else:
                 assert (status, py.status) == (200, 200), data
                 assert len(stub.submitted) == len(py.submitted) == 1
+
+
+@pytest.mark.parametrize("facts", [None, {"always_thinks": False, "template_kwargs": [], "max_items": None}],
+                         ids=["no-facts", "no-prompt-limit"])
+def test_mstar_server_refuses_to_start_glm_chat_without_a_prompt_limit(facts):
+    """The caps are the prompt limit, so mstar-server exits at startup, naming what is missing, rather than serve
+    a GLM chat without one; the launcher never passes such facts (`GlmChatAdapter.check_model`)."""
+    import os
+    import subprocess
+
+    from test_rust_frontend import _free_port
+
+    from mstar.api_server.rust_frontend import OPENAI_ADAPTER_ENV
+
+    env = {k: v for k, v in os.environ.items() if k != CHAT_TEMPLATE_ENV}
+    env[OPENAI_ADAPTER_ENV] = "GlmChatAdapter"
+    if facts is not None:
+        env[CHAT_TEMPLATE_ENV] = json.dumps(facts)
+    run = subprocess.run([BINARY, "glm52", str(_free_port())], env=env, capture_output=True, text=True, timeout=30,
+                         check=False)
+    assert run.returncode != 0
+    assert f"GlmChatAdapter: {'GLM chat needs' if facts is None else CHAT_TEMPLATE_ENV}" in run.stderr, run.stderr
 
 
 # ── the reply comes back as the Python chat route split it ──────────────────
@@ -339,7 +368,7 @@ class _CountingModel:
         return len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
 
     def prompt_limit(self):
-        return None
+        return LIMIT
 
 
 # what differs per request, per frontend: timestamps, and ids, which are held to
@@ -428,7 +457,7 @@ def _translated_alike(path, request, answer, submitted, want, model, tmp_path):
     status, body = answer
     if isinstance(want, dict):
         try:
-            args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path)
+            args = ADAPTER_REGISTRY[model].chat_to_request(_python_request(want), tmp_path, ChatLimits.of(SERVED))
         except ValueError as e:
             want = str(e)
         else:
@@ -449,9 +478,16 @@ REPLY_CASES = {
     "tool-call": ("glm52", {"tools": [WEATHER]}, "I need the weather.</think>\n" + CALL, "stop", False),
     "two-calls": ("glm5_next", {"tools": [WEATHER, TIME]}, "Plan</think>\n" + CALL + "\n" + TIME_CALL, "stop", False),
     "forced-one": ("glm52", {"tools": [WEATHER], "tool_choice": "required"}, ARGS, "stop", False),
+    # a named function's call is the reply, which ends with it
     "forced-named": ("glm5_next", {"tools": [WEATHER, TIME], "tool_choice": {
-        "type": "function", "function": {"name": "get_weather"}}}, ARGS, "stop", False),
+        "type": "function", "function": {"name": "get_weather"}}}, ARGS, "stop", True),
+    # the named call is the reply's one: a second, to another offered tool, is not markup in content
+    "forced-named-then-another": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": {
+        "type": "function", "function": {"name": "get_weather"}}}, ARGS + "\n" + TIME_CALL, "stop", True),
     "unoffered-call": ("glm52", {"tools": [WEATHER]}, UNOFFERED, "stop", False),
+    "unoffered-call-in-reasoning": ("glm52", {"tools": [WEATHER]},
+                                    "think " + UNOFFERED.removeprefix("ok</think>") + " more</think>Done", "stop",
+                                    False),
     "cut-in-call": ("glm52", {"tools": [WEATHER], "max_tokens": 12}, "ok</think>" + CALL[:70], "length", False),
     "single-call": ("glm52", {"tools": [WEATHER], "parallel_tool_calls": False},
                     "Plan</think>" + CALL + "\nMore" + CALL, "stop", True),
@@ -618,11 +654,11 @@ def _python_side(path, body, reply, finish, fail_after=None):
     return _python_answer(path, body, reply, finish, fail_after)[:3]
 
 
-def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=None) -> PythonAnswer:
+def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=SERVED) -> PythonAnswer:
     """What the Python route answers ``body`` with, over a data plane that hands
     out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch. ``served``
     are the served models (none but the GLM by default), and ``model`` the
-    loaded model, which ``count_tokens`` asks."""
+    loaded model, whose prompt limit caps a chat, as mstar-server's facts do."""
     import tempfile
 
     pytest.importorskip("fastapi")

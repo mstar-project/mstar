@@ -73,7 +73,8 @@ class ChatLimits:
 
     ``max_items`` is the model's prompt limit (``prompt_limit``): every message, tool, content part and past call
     renders to at least one prompt token, so a chat listing more could never fit, and is refused before the work of
-    rendering it. A lower bound, not a tuning knob. None where the model names no limit.
+    rendering it. A lower bound, not a tuning knob. None where the model names no limit, which an adapter that reads
+    it refuses at startup (``check_model``).
     """
 
     max_items: int | None = None
@@ -201,6 +202,20 @@ def _passthrough(req) -> dict:
 CHAT_ENVELOPE_KEYS = ("stream_options", "parallel_tool_calls", "user", "store", "metadata", "service_tier")
 # the longest stop string a chat takes, in characters (mstar-server's ``MAX_STOP_CHARS``)
 MAX_STOP_CHARS = 256
+# Chat fields no adapter serves, refused when on (``best_of`` and ``response_format`` have their own off values)
+UNSERVED_CHAT_FIELDS = ("logprobs", "top_logprobs", "logit_bias", "presence_penalty", "frequency_penalty",
+                        "stop_token_ids")
+# the tool fields, and the deprecated names of the first two
+TOOL_FIELDS = ("tools", "tool_choice", "functions", "function_call")
+# What a chat's top level carries that the server reads, or sets (``reply_prefix``, from tool_choice), itself:
+# ``ChatCompletionRequest``'s declared fields and the ones the chat refusal and the adapters read. None is a
+# template variable, so under ``chat_template_kwargs`` one is refused (`_refuse_nested_request_fields`).
+# mstar-server's ``CHAT_REQUEST_FIELDS``.
+CHAT_REQUEST_FIELDS = frozenset((
+    "messages", "model", "temperature", "top_p", "max_tokens", "max_completion_tokens", "n", "seed", "stop",
+    "stream", "stream_options", "modalities", "audio",
+    *UNSERVED_CHAT_FIELDS, "best_of", "response_format", *TOOL_FIELDS, *CHAT_ENVELOPE_KEYS, "reply_prefix",
+))
 
 
 def _refuse_tool_calls(mk: dict) -> None:
@@ -224,13 +239,27 @@ def _refuse_tool_calls(mk: dict) -> None:
         raise ValueError("tool calling is not supported for this model")
 
 
+def _refuse_nested_request_fields(mk: dict) -> None:
+    """Refuse a request field (`CHAT_REQUEST_FIELDS`) under ``chat_template_kwargs``, naming it.
+
+    The template's variables are read as flat keys (`_flatten_template_kwargs`), so a nested field would be a second
+    spelling of one the server reads at the top level only: ``tools`` would reach the template but not the reply
+    parser, ``logprobs: true`` would get a 200 without them. One spelling per field, so the 400 says where it goes.
+    """
+    nested = mk.get("chat_template_kwargs")
+    if isinstance(nested, dict) and (fields := sorted(CHAT_REQUEST_FIELDS.intersection(nested))):
+        raise ValueError(f"{fields[0]} is a request field: send it at the top level of the request, "
+                         "not in chat_template_kwargs")
+
+
 def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
                           serves_stop_strings: bool = False) -> None:
     """Refuse a chat that asks for more than one plain reply: more choices, stop
-    sequences, log probs, sampling penalties, a response format, or a tool call.
-    ``mk`` is the request's :func:`_passthrough`; an off value of one of these
-    fields (``logprobs: false``, ``tools: []``) is dropped from it, before any
-    ``chat_template_kwargs`` key is merged in.
+    sequences, log probs, sampling penalties, a response format, or a tool call,
+    or that sends a request field under ``chat_template_kwargs``. Every chat
+    adapter starts here. ``mk`` is the request's :func:`_passthrough`; an off
+    value of one of these fields (``logprobs: false``, ``tools: []``) is dropped
+    from it.
 
     Every chat adapter here returns one choice, ended at a stop token or
     max_tokens, as plain sampled text, so any of these dropped answers a
@@ -240,12 +269,12 @@ def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
     One whose replies the chat handler ends at a stop string
     (``serves_stop_strings``) takes ``stop``.
     """
+    _refuse_nested_request_fields(mk)
     if req.n not in (None, 1):
         raise ValueError(f"n={req.n}: this model returns one choice")
     if req.stop and not serves_stop_strings:
         raise ValueError("stop sequences are not supported; the reply ends at a stop token or max_tokens")
-    for name in ("logprobs", "top_logprobs", "logit_bias", "presence_penalty", "frequency_penalty",
-                 "stop_token_ids"):
+    for name in UNSERVED_CHAT_FIELDS:
         if mk.pop(name, None):
             raise ValueError(f"{name} is not supported")
     if mk.pop("best_of", None) not in (None, 1):
@@ -254,7 +283,7 @@ def _refuse_unserved_chat(req, mk: dict, serves_tool_calls: bool = False,
         raise ValueError("response_format needs constrained decoding; only {'type': 'text'} is served")
     if not serves_tool_calls:
         _refuse_tool_calls(mk)
-        for name in ("tools", "tool_choice", "functions", "function_call"):
+        for name in TOOL_FIELDS:
             mk.pop(name, None)
     for name in CHAT_ENVELOPE_KEYS:
         # an adapter that serves tool calls reads parallel_tool_calls itself
@@ -266,9 +295,8 @@ def _flatten_template_kwargs(mk: dict) -> None:
     """Each ``chat_template_kwargs`` key onto a flat one, which wins. vLLM-style
     clients send template variables this way (``enable_thinking``, Muse
     Glimmer's ``reasoning_strength``); the model reads them flat, and logs a
-    key it does not read as ignored. A flat key the chat refusal dropped as off
-    (``logprobs: false``) counts as not sent, so a template key of that name
-    still reaches the model, and is logged as ignored."""
+    key it does not read as ignored. A request field never gets here nested:
+    the chat refusal turned it away (`_refuse_nested_request_fields`)."""
     template_kwargs = mk.pop("chat_template_kwargs", None) or {}
     if not isinstance(template_kwargs, dict):
         raise ValueError("chat_template_kwargs must be an object")
@@ -401,6 +429,10 @@ class OpenAIAdapter:
         """A parser for a chat reply with structure inside its text (reasoning,
         tool calls), or None to return the text as ``content``."""
         return None
+
+    def check_model(self, model) -> None:  # noqa: ARG002
+        """Refuses, at startup, a served ``model`` that lacks what this adapter
+        reads of it (a ValueError). The default reads nothing."""
 
     def stop_strings(self, req: ChatCompletionRequest) -> list[str]:  # noqa: ARG002
         """The strings the chat handler ends the reply at (``stop``). An adapter
@@ -1814,13 +1846,14 @@ class GlmChatAdapter(TextChatAdapter):
     name the function and could name one not offered. The call opens the
     reply, so a forced call does not reason, and ``enable_thinking`` with it
     is a 400. ``parallel_tool_calls: false`` ends the request at the end of
-    its first call.
+    its first call, as does a named function: it is the one call asked for.
 
     ``enable_thinking`` (GLM-5.2 only: GLM-5.3 always reasons, and turning it
     off is a 400), ``reasoning_effort`` and ``clear_thinking`` reach the
     template, flat in ``extra_body`` or under ``chat_template_kwargs``, a flat
     key winning as on every chat (`_flatten_template_kwargs`); any other key
-    reaches the model flat, which logs it as ignored.
+    reaches the model flat, which logs it as ignored, and a request field
+    under ``chat_template_kwargs`` is a 400 on every chat.
     """
 
     supports_messages = True
@@ -1833,10 +1866,16 @@ class GlmChatAdapter(TextChatAdapter):
         # the template's reasoning_effort levels, least first; it reads any other as the last
         self.reasoning_efforts = reasoning_efforts
 
+    def check_model(self, model) -> None:
+        """What a chat lists is capped by the model's prompt limit (`ChatLimits`), so a model naming none is refused."""
+        if ChatLimits.of(model).max_items is None:
+            raise ValueError(f"{type(model).__name__} names no prompt limit (prompt_limit), which caps a GLM chat")
+
     def chat_to_request(
         self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
     ) -> SubmitArgs:
-        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), (limits or ChatLimits()).max_items)
+        # the served model's, which names a limit (check_model)
+        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), limits.max_items)
         # flatten_messages refuses a tool turn; the template takes each turn's role
         # from template_messages below, so the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [
@@ -1864,7 +1903,9 @@ class GlmChatAdapter(TextChatAdapter):
         # normalized as chat_to_request's are, so the parser and the prompt agree
         # (a flat null switch is unset in both)
         mk = normalize_generation_kwargs(_passthrough(req))
-        single_call = mk.get("parallel_tool_calls") is False
+        # a named function is the one call asked for: the parser takes no other (below), so a second call would
+        # come back as text
+        single_call = mk.get("parallel_tool_calls") is False or isinstance(mk.get("tool_choice"), dict)
         tools, template_kwargs, forced = self._options(mk)
         # truthiness, as the GLM-5.2 template reads it
         thinking = self.always_thinks or bool(template_kwargs.get("enable_thinking", True))
@@ -1882,7 +1923,7 @@ class GlmChatAdapter(TextChatAdapter):
         The third is the function a forced ``tool_choice`` opens the reply's
         call to."""
         if "reply_prefix" in mk:
-            raise ValueError("reply_prefix is not a request field; tool_choice sets it")
+            raise ValueError("reply_prefix is not served; tool_choice sets what the reply opens with")
         # the deprecated names of tools and tool_choice: an off value drops
         functions, function_call = mk.pop("functions", None), mk.pop("function_call", None)
         if functions not in (None, []) or function_call not in (None, "none", "auto"):
@@ -1894,6 +1935,7 @@ class GlmChatAdapter(TextChatAdapter):
         tools = mk.pop("tools", None) or None
         choice = mk.pop("tool_choice", None)
         names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
+        # no request field is nested by now (`_refuse_nested_request_fields`), only template variables
         _flatten_template_kwargs(mk)
         template_kwargs = {key: mk.pop(key) for key in GLM_TEMPLATE_KWARGS if key in mk}
         forced = None

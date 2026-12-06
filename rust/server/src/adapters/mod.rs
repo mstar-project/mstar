@@ -349,6 +349,12 @@ pub trait OpenAIAdapter: Send + Sync {
         Err("image editing is not supported by this model".to_string())
     }
 
+    /// What the adapter needs of the launcher, checked before the server takes a
+    /// request (GLM's chat template facts); the server exits on an error.
+    fn check_startup(&self) -> Result<(), String> {
+        Ok(())
+    }
+
     /// What a chat may list, checked before anything is copied (GLM's caps).
     fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
         let _ = req;

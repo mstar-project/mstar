@@ -49,10 +49,24 @@ def _codex(**kw):
         "prompt_cache_key": "conv-1", "client_metadata": {"session_id": "s1"}, **kw}
 
 
-def test_input_items_translate_onto_the_chat_template():
-    from mstar.api_server.openai import adapters, serving_responses
+def _limits():
+    """A served GLM's limits: its prompt limit caps what a request lists."""
+    from mstar.api_server.openai.adapters import ChatLimits
 
-    req = serving_responses.to_chat_request(_codex(input=[
+    return ChatLimits(4096)
+
+
+def _to_chat(body, efforts=()):
+    """``serving_responses.to_chat_request`` under a served GLM's limits."""
+    from mstar.api_server.openai import serving_responses
+
+    return serving_responses.to_chat_request(body, efforts, _limits())
+
+
+def test_input_items_translate_onto_the_chat_template():
+    from mstar.api_server.openai import adapters
+
+    req = _to_chat(_codex(input=[
         {"type": "message", "role": "developer", "content": "Prefer rg."},
         {"role": "user", "content": "list the repo"},
         {"type": "reasoning", "id": "rs_1", "summary": [], "content": [{"type": "reasoning_text", "text": "ls it"}]},
@@ -78,11 +92,11 @@ def test_input_items_translate_onto_the_chat_template():
     assert extra["parallel_tool_calls"] is False and extra["reasoning_effort"] == "high"
     assert req.max_tokens == 900 and "prompt_cache_key" not in extra and "client_metadata" not in extra
     levels = ("low", "high", "max")
-    assert serving_responses.to_chat_request(_codex(prefix_cache=False), levels).model_extra["prefix_cache"] is False
+    assert _to_chat(_codex(prefix_cache=False), levels).model_extra["prefix_cache"] is False
     with pytest.raises(ValueError, match="prefix_cache"):
-        serving_responses.to_chat_request(_codex(prefix_cache=0), levels)
+        _to_chat(_codex(prefix_cache=0), levels)
     # the GLM template takes it as it is: tool results, calls, reasoning
-    mk = adapters.get_adapter("glm5_next").chat_to_request(req, "/nonexistent").model_kwargs
+    mk = adapters.get_adapter("glm5_next").chat_to_request(req, "/nonexistent", _limits()).model_kwargs
     assert [m["role"] for m in mk["messages"]] == ["system", "system", "user", "assistant", "tool", "assistant", "user"]
     assert mk["messages"][3]["tool_calls"][0]["function"]["arguments"] == {"command": ["ls"]}
 
@@ -92,18 +106,16 @@ def test_input_items_translate_onto_the_chat_template():
     ("high", "high", "high"), ("xhigh", "max", "max"),
 ])
 def test_reasoning_effort_maps_onto_each_templates_levels(effort, glm52, glm53):
-    from mstar.api_server.openai import adapters, serving_responses
+    from mstar.api_server.openai import adapters
 
     for model, want in (("glm52", glm52), ("glm5_next", glm53)):
-        req = serving_responses.to_chat_request(_codex(reasoning={"effort": effort}),
+        req = _to_chat(_codex(reasoning={"effort": effort}),
                                                 adapters.get_adapter(model).reasoning_efforts)
         assert req.model_extra["reasoning_effort"] == want
 
 
 def test_effort_none_turns_thinking_off_where_the_model_can(client_and_stub):
-    from mstar.api_server.openai import serving_responses
-
-    req = serving_responses.to_chat_request(_codex(reasoning={"effort": "none"}), ("high", "max"))
+    req = _to_chat(_codex(reasoning={"effort": "none"}), ("high", "max"))
     assert req.model_extra["enable_thinking"] is False
     client, _ = client_and_stub  # GLM-5.3 always reasons
     r = client.post("/v1/responses", json=_codex(reasoning={"effort": "none"}))
@@ -131,15 +143,16 @@ def test_effort_none_turns_thinking_off_where_the_model_can(client_and_stub):
     ({"truncation": "auto"}, "truncation"),
     ({"seed": 3}, "seed"),
     ({"tool_choice": {"type": "file_search"}}, "tool_choice"),
-    ({"input": [{"role": "user", "content": "hi"}] * 10_001}, "at most 10000 items"),
+    # the caps, the stub's prompt limit
+    ({"input": [{"role": "user", "content": "hi"}] * 4097}, "at most 4096 items"),
     ({"max_output_tokens": True}, "max_output_tokens must be a number, not a boolean; got True"),
     ({"input": [{"type": "reasoning", "content": 5}, {"role": "user", "content": "go"}]},
      "a reasoning item's content and summary are text parts"),
     ({"input": [{"type": "reasoning", "summary": "plan"}, {"role": "user", "content": "go"}]},
      "a reasoning item's content and summary are text parts"),
-    ({"tools": [SHELL] * 1_001}, "at most 1000 tools"),
-    ({"input": [{"role": "user", "content": [{"type": "input_text", "text": "x"}] * 100_001}]},
-     "at most 100000 content parts"),
+    ({"tools": [SHELL] * 4097}, "at most 4096 tools"),
+    ({"input": [{"role": "user", "content": [{"type": "input_text", "text": "x"}] * 4097}]},
+     "at most 4096 content parts"),
 ])
 def test_what_needs_state_or_a_server_tool_is_a_400(client_and_stub, field, message):
     client, stub = client_and_stub

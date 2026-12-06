@@ -152,6 +152,10 @@ async fn main() {
              frontend: /v1/* answers 404 here, /generate is served"
         );
     }
+    if let Some(Err(e)) = adapters::from_python(&python_adapter).map(|a| a.check_startup()) {
+        eprintln!("{model_name}'s OpenAI adapter {python_adapter}: {e}");
+        std::process::exit(2);
+    }
 
     sndfile::init();
     if adapters::from_python(&python_adapter).is_some_and(|a| a.supports_realtime_transcription()) {

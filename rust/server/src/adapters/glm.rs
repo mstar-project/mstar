@@ -9,7 +9,8 @@
 //! `"required"` over several tools is a 400, since the model would name the
 //! function and could name one not offered. The call opens the reply, so a
 //! forced call does not reason, and `enable_thinking` with it is a 400.
-//! `parallel_tool_calls: false` ends the request at the end of its first call.
+//! `parallel_tool_calls: false` ends the request at the end of its first call,
+//! as does a named function: it is the one call asked for.
 
 use std::sync::OnceLock;
 
@@ -20,57 +21,56 @@ use super::*;
 use crate::generation_kwargs as gk;
 use crate::reply::{OutputParser, MAX_STOP_CHARS};
 
+const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
+
 /// What the launcher knows of the model's chat template, as
-/// `MSTAR_CHAT_TEMPLATE` (`chat_template_facts`).
-#[derive(Debug, Default, Deserialize)]
+/// `MSTAR_CHAT_TEMPLATE` (`chat_template_facts`). Every field is required.
+#[derive(Debug, Deserialize)]
 pub struct TemplateFacts {
     /// GLM-5.3's template has no thinking switch: it always reasons.
-    #[serde(default)]
     pub always_thinks: bool,
     /// The `chat_template_kwargs` keys the template reads (`GLM_TEMPLATE_KWARGS`).
-    #[serde(default)]
     pub template_kwargs: Vec<String>,
     /// Its `reasoning_effort` levels, least first, which `/v1/messages` and
     /// `/v1/responses` map an effort onto.
-    #[serde(default)]
     pub reasoning_efforts: Vec<String>,
-    /// The served model's prompt limit, which caps what a chat lists (`ChatLimits`); none: the constants.
-    #[serde(default)]
-    pub max_items: Option<usize>,
+    /// The served model's prompt limit, which caps what a chat lists (`ChatLimits`). The
+    /// launcher refuses a GLM model that names none (`GlmChatAdapter.check_model`).
+    pub max_items: usize,
 }
 
-pub fn template_facts() -> &'static TemplateFacts {
-    static FACTS: OnceLock<TemplateFacts> = OnceLock::new();
-    FACTS.get_or_init(|| match std::env::var("MSTAR_CHAT_TEMPLATE") {
-        Ok(s) if !s.is_empty() => {
-            serde_json::from_str(&s).expect("MSTAR_CHAT_TEMPLATE is the launcher's JSON")
-        }
-        _ => TemplateFacts::default(),
-    })
-}
-
-/// What one chat, or agent route request, may list where the model names no prompt
-/// limit (`glm_chat.MAX_*`): the work before the prompt's token limit (translating,
-/// copying, flattening, the template's render, which goes over each message, tool
-/// and past call) is bounded by more than the body's size.
-pub const MAX_MESSAGES: usize = 10_000;
-pub const MAX_TOOLS: usize = 1_000;
-pub const MAX_PARTS: usize = 100_000;
-
-/// `glm_chat.caps`: the caps on messages, tools, and content parts and past calls,
-/// and the reason a refusal gives. Each is `max_items`, the model's prompt limit,
-/// where it names one: every item renders to at least one token.
-fn caps(max_items: Option<usize>) -> ([usize; 3], String) {
-    match max_items {
-        Some(n) => ([n; 3], format!(", as each takes a token of the model's {n}-token prompt")),
-        None => ([MAX_MESSAGES, MAX_TOOLS, MAX_PARTS], String::new()),
+fn load_facts() -> Result<TemplateFacts, String> {
+    match std::env::var(FACTS_ENV) {
+        Ok(s) => serde_json::from_str(&s).map_err(|e| format!("{FACTS_ENV} is not the launcher's facts: {e}")),
+        // the unit tests' stand-in for the launcher: a model with a prompt limit
+        Err(_) if cfg!(test) => Ok(TemplateFacts {
+            always_thinks: false,
+            template_kwargs: Vec::new(),
+            reasoning_efforts: Vec::new(),
+            max_items: 8192,
+        }),
+        Err(_) => Err(format!("GLM chat needs {FACTS_ENV}, which the launcher sets (chat_template_facts)")),
     }
 }
 
-/// The served model's `caps` (`chat_template_facts`' `max_items`), which a chat and
-/// the agent routes' requests are held to.
+fn facts() -> &'static Result<TemplateFacts, String> {
+    static FACTS: OnceLock<Result<TemplateFacts, String>> = OnceLock::new();
+    FACTS.get_or_init(load_facts)
+}
+
+pub fn template_facts() -> &'static TemplateFacts {
+    facts().as_ref().expect("checked at startup (GlmChat::check_startup)")
+}
+
+/// `glm_chat.caps`: the caps on messages, tools, and content parts and past calls,
+/// and the reason a refusal gives. Each is the served model's prompt limit
+/// (`max_items`): every item renders to at least one token, so the work before the
+/// prompt's token limit (translating, copying, flattening, the template's render) is
+/// bounded by more than the body's size. A chat and the agent routes' requests are
+/// held to them.
 pub fn chat_caps() -> ([usize; 3], String) {
-    caps(template_facts().max_items)
+    let n = template_facts().max_items;
+    ([n; 3], format!(", as each takes a token of the model's {n}-token prompt"))
 }
 
 /// Without a grammar the prompt can open a call but not hold its name to the
@@ -115,7 +115,13 @@ impl OpenAIAdapter for GlmChat {
         true
     }
 
-    /// `glm_chat.check_counts`.
+    /// The launcher's facts are there and whole, the prompt limit included.
+    fn check_startup(&self) -> Result<(), String> {
+        facts().as_ref().map(|_| ()).map_err(Clone::clone)
+    }
+
+    /// `glm_chat.check_counts`: each cap is the model's prompt limit, as every
+    /// message, tool, content part and past call renders to at least one token.
     fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
         let ([max_messages, max_tools, max_parts], why) = chat_caps();
         if req.messages.len() > max_messages {
@@ -261,7 +267,10 @@ impl OpenAIAdapter for GlmChat {
             .map(|(k, v)| (k, gk::Kwarg::Json(v)))
             .collect();
         let mut mk = gk::into_map(gk::normalize(kwargs)?);
-        let single_call = mk.get("parallel_tool_calls") == Some(&Value::Bool(false));
+        // a named function is the one call asked for: the parser takes no other, so a
+        // second call would come back as text
+        let single_call = mk.get("parallel_tool_calls") == Some(&Value::Bool(false))
+            || mk.get("tool_choice").is_some_and(Value::is_object);
         let Options {
             tools,
             template_kwargs,
@@ -287,7 +296,7 @@ impl OpenAIAdapter for GlmChat {
 /// Takes `tools`, `tool_choice` and the template's keys out of `mk`.
 fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
     if mk.contains_key("reply_prefix") {
-        return Err("reply_prefix is not a request field; tool_choice sets it".to_string());
+        return Err("reply_prefix is not served; tool_choice sets what the reply opens with".to_string());
     }
     // the deprecated names of tools and tool_choice: an off value drops
     let functions = mk.shift_remove("functions").unwrap_or(Value::Null);
@@ -314,8 +323,9 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
         Some(tools) => tool_parameters(tools)?.names,
         None => Vec::new(),
     };
-    // each chat_template_kwargs key onto a flat one, by every chat's rule; the template's keys
-    // then leave the top level, and any other reaches the model flat
+    // each chat_template_kwargs key onto a flat one, by every chat's rule (no request field is
+    // nested by now: refuse_unserved_chat); the template's keys then leave the top level, and
+    // any other reaches the model flat
     let nested = template_kwargs_object(mk.shift_remove("chat_template_kwargs"))?;
     flatten_template_kwargs(mk, nested);
     let facts = template_facts();

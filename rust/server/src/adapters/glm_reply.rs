@@ -63,9 +63,9 @@ impl Phase {
 /// As vLLM's `glm47` parser: `<think>` in the answer reopens the reasoning, a
 /// stray `<think>` in the reasoning and `</think>` in the answer drop, a call may
 /// end the reasoning without `</think>`, and a call to a function the request
-/// did not offer stays text. Content is stripped at both ends, as the template
-/// strips it on the way back. `feed` holds back text that may be the start of a
-/// tag; `finish` flushes the rest.
+/// did not offer stays text where it was written, reasoning or answer. Content
+/// is stripped at both ends, as the template strips it on the way back. `feed`
+/// holds back text that may be the start of a tag; `finish` flushes the rest.
 ///
 /// A call streams as it is written: its id and name once the name ends, then
 /// its `arguments` in pieces that add up to the same JSON in any chunking. A
@@ -82,6 +82,9 @@ pub struct ReplyParser {
     single_call: bool,
     done: bool,
     state: State,
+    /// The state a call opened in, which a call that turns out text returns to;
+    /// a forced one opens the answer.
+    opened_in: State,
     tools: Option<Tools>,
     buf: String,
     phase: Phase,
@@ -129,6 +132,7 @@ impl ReplyParser {
             single_call,
             done: false,
             state,
+            opened_in: State::Content,
             tools,
             buf: String::new(),
             phase: Phase::Name,
@@ -190,6 +194,7 @@ impl ReplyParser {
             } else if tag == THINK_START {
                 self.state = State::Reasoning;
             } else if tag == CALL_START {
+                self.opened_in = self.state;
                 self.state = State::Call;
                 self.phase = Phase::Name;
             }
@@ -369,7 +374,7 @@ impl ReplyParser {
 
     fn as_text(&mut self, out: &mut Vec<Delta>, text: &str) {
         self.raw.clear();
-        self.state = State::Content;
+        self.state = self.opened_in;
         self.emit(out, text);
     }
 

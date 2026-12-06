@@ -35,8 +35,13 @@ from test_rust_frontend import (
 )
 
 from mstar.api_server.entrypoint import APIServer
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, OpenAIAdapter
-from mstar.api_server.rust_frontend import OPENAI_ADAPTER_ENV, openai_adapter_class
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, CHAT_REQUEST_FIELDS, ChatLimits, OpenAIAdapter
+from mstar.api_server.rust_frontend import (
+    CHAT_TEMPLATE_ENV,
+    OPENAI_ADAPTER_ENV,
+    chat_template_facts,
+    openai_adapter_class,
+)
 from mstar.api_server.served_models import ServedModels
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
@@ -65,11 +70,26 @@ def _model_of(cls: str) -> str:
     return next(m for m, a in ADAPTER_REGISTRY.items() if type(a).__name__ == cls)
 
 
+class _Served:
+    """The served model as the launcher reads it: a prompt of at most 4,096 tokens."""
+
+    def prompt_limit(self):
+        return 4096
+
+
+# what GLM chat's caps are, as the launcher passes them for _Served
+LIMITS = ChatLimits.of(_Served())
+
+
 @contextlib.contextmanager
 def _mock_server(adapter_class: str):
-    """mstar-server with no backend (its mock generator), for ``adapter_class``."""
+    """mstar-server with no backend (its mock generator), for ``adapter_class``,
+    with the chat template facts the launcher passes for it."""
     port = _free_port()
     env = dict(os.environ, **{OPENAI_ADAPTER_ENV: adapter_class})
+    facts = chat_template_facts(_classes().get(adapter_class), _Served())
+    if facts is not None:
+        env[CHAT_TEMPLATE_ENV] = json.dumps(facts)
     proc = subprocess.Popen([BINARY, "some_model", str(port)], env=env,
                             stderr=subprocess.PIPE, text=True)
     try:
@@ -161,8 +181,7 @@ CHAT = {
     "temperature": 0.5, "top_p": 0.8, "max_completion_tokens": 16, "max_tokens": 64, "seed": 3,
     "modalities": ["text", "audio"], "audio": {"voice": "Ethan"},
     "repetition_penalty": 1.05, "top_k": 20,
-    # a template key named like a refused field reaches the model, as the flat off one is dropped first
-    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08", "logprobs": True},
+    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08"},
     "tools": [], "tool_choice": "auto", "logprobs": False,
 }
 
@@ -220,6 +239,23 @@ def test_a_chat_class_listed_as_not_ported_passes_the_route_and_chat_checks(monk
     assert cls in _classes()
     assert cls not in _chat_classes()
     _check_routes(cls)
+
+
+@pytest.mark.parametrize("cls", _chat_classes())
+def test_a_request_field_under_chat_template_kwargs_is_refused_alike(cls, tmp_path):
+    """Every chat class refuses each of Python's ``CHAT_REQUEST_FIELDS`` nested there with the Python adapter's
+    400, so mstar-server's list is Python's; a template variable beside it changes nothing."""
+    pytest.importorskip("pydantic")
+    adapter = ADAPTER_REGISTRY[_model_of(cls)]
+    with _mock_server(cls) as (port, _proc):
+        for field in sorted(CHAT_REQUEST_FIELDS):
+            body = {"messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"current_date": "2026-11-08", field: True}}
+            with pytest.raises(ValueError) as refusal:
+                adapter.chat_to_request(_python_request(body), tmp_path, LIMITS)
+            assert str(refusal.value).startswith(f"{field} is a request field"), (cls, field, refusal.value)
+            status, data = _post(port, ROUTES["chat"][0], body)
+            assert (status, json.loads(data)["error"]["message"]) == (400, str(refusal.value)), (cls, field)
 
 
 @pytest.mark.parametrize("fields", [{}, {"max_completion_tokens": 0}], ids=["fields", "zero-max"])
@@ -350,6 +386,9 @@ PARITY_CASES = {
     "tool-call": ({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}, False),
     "json-mode": ({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
                   False),
+    # read flat, it was a 200 with no log probs
+    "nested-logprobs": ({"messages": [{"role": "user", "content": "hi"}],
+                         "chat_template_kwargs": {"enable_thinking": False, "logprobs": True}}, False),
     "bad-role": ({"messages": [{"role": "tool", "content": "42"}]}, False),
     # remote fetch is off unless MSTAR_ALLOW_REMOTE=1, and a server path never reads
     "remote-image": (_image_chat("https://example.com/page.png"), False),

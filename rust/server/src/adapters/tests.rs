@@ -258,6 +258,33 @@ fn chat_with(fields: &str) -> ChatCompletionRequest {
 }
 
 #[test]
+fn the_declared_chat_fields_are_the_request_s() {
+    for field in DECLARED_CHAT_FIELDS.iter().filter(|f| **f != "messages") {
+        assert!(!chat_with(&format!(r#""{field}":null"#)).extra.contains_key(*field), "{field} is not declared");
+    }
+}
+
+#[test]
+fn a_request_field_under_chat_template_kwargs_is_refused_on_every_chat() {
+    // declared, refused when on, read by the tool-calling adapters, set by the server, and request bookkeeping
+    for field in ["stream", "max_tokens", "logprobs", "best_of", "tools", "tool_choice", "reply_prefix", "user"] {
+        let fields = format!(r#""chat_template_kwargs":{{"current_date":"2026-11-08","{field}":false}}"#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+            let err = adapter.chat_to_request(&chat_with(&fields), Path::new("/unused"), false).unwrap_err();
+            assert_eq!(
+                err,
+                format!("{field} is a request field: send it at the top level of the request, not in chat_template_kwargs"),
+                "{name}"
+            );
+        }
+    }
+    // the first by name, whatever the order sent
+    let fields = r#""chat_template_kwargs":{"tools":[],"logprobs":true}"#;
+    let err = Qwen3_5.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
+    assert!(err.starts_with("logprobs is a request field"), "{err}");
+}
+
+#[test]
 fn a_chat_that_asks_for_a_tool_call_is_refused() {
     for fields in [
         r#""tools":[{"type":"function","function":{"name":"get_weather"}}]"#,
