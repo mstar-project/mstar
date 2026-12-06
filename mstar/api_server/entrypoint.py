@@ -827,12 +827,14 @@ class APIServer:
 
     def _report_ignored_params(self, model_kwargs: dict) -> None:
         """Log the keys the model does not read, once per set of keys; the
-        request is served regardless."""
+        request is served regardless. The keys its process_prompt reads
+        (PREPROCESS_ONLY_KWARGS: a GLM chat's messages and tools) are read."""
         model = getattr(self, "model", None)
         declared = model.request_kwargs() if model is not None else None
         if declared is None:
             return
-        ignored = sorted(set(model_kwargs) - declared - set(model.ENGINE_KWARGS) - set(model.LENGTH_KWARGS))
+        read = declared | set(model.ENGINE_KWARGS) | set(model.LENGTH_KWARGS) | set(model.PREPROCESS_ONLY_KWARGS)
+        ignored = sorted(set(model_kwargs) - read)
         if ignored and _first_report(tuple(ignored)):
             names = [name[:_REPORTED_NAME_CHARS] for name in ignored[:_REPORTED_NAMES_MAX]]
             more = f" and {len(ignored) - len(names)} more" if len(ignored) > len(names) else ""
