@@ -1059,8 +1059,8 @@ size and count, up to 8 views a call); decode loops its token back on the device
 
 ``baidu/Unlimited-OCR`` shares the architecture and weights layout but attends with
 R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens.
-No attention resource expresses a per-request prompt sink beside a window yet, so
-its checkpoint is refused rather than served with full attention.
+No read on the state contract keeps a per-request prompt sink beside a window yet,
+so its checkpoint is refused rather than served with full attention.
 
 Kokoro notes
 ------------

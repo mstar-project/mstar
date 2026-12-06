@@ -252,8 +252,8 @@ class LLMDriver:
         self.runner.plan(step)
         engine_inputs = ModelInputsFromEngine(request_ids=[rid], per_request_info={rid: fwd},
                                               resources=dict(self.resources), step=step)
-        step.begin_calls()
         try:
+            step.begin_calls()
             tensors = self.llm.preprocess(walk, engine_inputs, [prepared])
             with torch.autocast("cuda", dtype=torch.bfloat16):
                 token = self.llm.forward(walk, engine_inputs, **tensors)["new_token"][0]
