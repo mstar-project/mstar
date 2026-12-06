@@ -23,6 +23,9 @@ pytestmark = pytest.mark.skipif(_cuda_reason() is not None, reason=str(_cuda_rea
 
 NODE = "LLM"
 K = 3
+# the margin rule's near tie, as a log-probability gap: four bfloat16 steps of the peaked logits (0.25 apart between 32
+# and 64), where the median top-2 gap of a long prompt's reply is 3 to 5
+MARGIN = 1.0
 
 
 def _engine(monkeypatch, root, k: int, captured: bool, oracle: _Oracle | None = None):
@@ -255,6 +258,21 @@ def _decode(driver: _Driver, prompts: dict[int, list[int]], max_tokens: int,
     return driver.out
 
 
+def _recorded_logits(driver: _Driver) -> list[torch.Tensor]:
+    """The logits a plain node's steps sample from, one row a call, in order from the next call on: the prompt step's
+    last row, then each decode step's row (one request)."""
+    lm = driver.eng._submodules[NODE].submodule.model
+    logits, rows = lm.logits, []
+
+    def recorded(hidden: torch.Tensor) -> torch.Tensor:
+        out = logits(hidden)
+        rows.append(out.detach().float().clone())
+        return out
+
+    lm.logits = recorded
+    return rows
+
+
 def _prompts() -> dict[int, list[int]]:
     gen = torch.Generator().manual_seed(0)
     return {rid: torch.randint(1, 400, (12 + 5 * rid,), generator=gen).tolist() for rid in range(1, 5)}
@@ -363,16 +381,26 @@ def test_the_mtp_layers_entries_over_a_reply_are_a_prompts(tmp_path, monkeypatch
 
 def test_a_request_at_the_contexts_end_gets_k_fewer_tokens(tmp_path, monkeypatch):
     """A 480-token prompt in the 512-token context asking for 64: the conductor fits a plain node's reply to the 33
-    tokens of room and a drafting node's to k fewer, whose last step keeps its block inside the context."""
+    tokens of room and a drafting node's to k fewer, whose last step keeps its block inside the context. Its tokens
+    are the plain node's up to the margin rule: where the two first differ, the plain node's own logits there hold
+    both picks within MARGIN. Over 480 random tokens the logits flatten, and a verify block's kernels and a decode
+    row's read a near tie apart on some prompts of this length (the plain node's captured steps against its eager ones
+    too)."""
     gen = torch.Generator().manual_seed(1)
     prompt = {1: torch.randint(1, 400, (480,), generator=gen).tolist()}
 
     driver = _Driver(*_engine(monkeypatch, tmp_path / "mtp", K, captured=True))
     got = _decode(driver, prompt, 64)[1]
-    plain = _decode(_Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False)), prompt, 64)[1]
+    plain_driver = _Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False))
+    logits = _recorded_logits(plain_driver)
+    plain = _decode(plain_driver, prompt, 64)[1]
 
-    assert len(plain) == 33 and len(got) == 33 - K and got == plain[:len(got)]
+    assert len(plain) == 33 and len(got) == 33 - K and len(logits) == len(plain)
     assert int(driver.eng._resources["kv_cache"]._streams[1]["main"].stored_len) <= 512
+    at = next((j for j, (ours, theirs) in enumerate(zip(got, plain, strict=False)) if ours != theirs), None)
+    if at is not None:
+        logp = logits[at].reshape(-1).log_softmax(-1)
+        assert float(logp[plain[at]] - logp[got[at]]) <= MARGIN, (at, got, plain)
 
 
 def test_a_sampled_request_verifies_on_the_sampler_and_keeps_its_budget(tmp_path, monkeypatch):
