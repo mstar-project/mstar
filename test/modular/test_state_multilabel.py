@@ -593,10 +593,12 @@ def test_a_recurrent_pool_holds_a_slot_for_each_label_of_each_request(monkeypatc
                                  max_slots=1 + 2 * 2, labels=("main", "uncond"))
     monkeypatch.setattr("mstar.model.base.serving_resources",
                         lambda model, config: [RecurrentStateSpec(resource_key="state", nodes={"t3"}, config=state)])
-    check_kv_pools_fit(None, {"max_concurrent_requests": 2}, "cfg.yaml", logging.getLogger(__name__))
+    # the check asks the model which nodes rebuild; this one has none
+    model = SimpleNamespace(rebuild_policies=dict)
+    check_kv_pools_fit(model, {"max_concurrent_requests": 2}, "cfg.yaml", logging.getLogger(__name__))
     with pytest.raises(ValueError, match=r"3 concurrent requests \(max_concurrent_requests\) need 6 slots of "
                                          r"resources.state \(2 per request\), which leaves 4 of its 5"):
-        check_kv_pools_fit(None, {"max_concurrent_requests": 3}, "cfg.yaml", logging.getLogger(__name__))
+        check_kv_pools_fit(model, {"max_concurrent_requests": 3}, "cfg.yaml", logging.getLogger(__name__))
 
 
 def test_two_streams_of_a_request_need_the_pages_of_both(monkeypatch):
