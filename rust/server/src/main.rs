@@ -702,7 +702,9 @@ struct ChatSubmission {
 }
 
 /// `req` translated by `adapter`; a refusal is the 400's text, with any
-/// upload it saved removed.
+/// upload it saved removed. As the Python route answers them, the adapter's
+/// refusals may quote what the client sent, so paths are cut to their base
+/// names, and an unknown LoRA adapter (`lora_kwargs`) is quoted as sent.
 async fn chat_submission(
     st: &AppState,
     adapter: &'static dyn OpenAIAdapter,
@@ -714,11 +716,15 @@ async fn chat_submission(
         (req, args)
     })
     .await;
-    let mut args = translated?;
-    // resolved before it is submitted: the response names the adapter that serves it
-    let read = st.served.select(req.model.as_deref(), &mut args.model_kwargs).and_then(|served| {
-        Ok((served, adapter.output_parser(&req)?, adapter.stop_strings(&req)?))
-    });
+    let mut args = translated.map_err(|e| scrub_paths(&e))?;
+    let read = adapter
+        .output_parser(&req)
+        .and_then(|parser| Ok((parser, adapter.stop_strings(&req)?)))
+        .map_err(|e| scrub_paths(&e))
+        .and_then(|(parser, stops)| {
+            // resolved before it is submitted: the response names the adapter that serves it
+            Ok((st.served.select(req.model.as_deref(), &mut args.model_kwargs)?, parser, stops))
+        });
     match read {
         Ok((served, parser, stops)) => {
             let model = served.unwrap_or_else(|| st.model_name.clone());
@@ -755,9 +761,7 @@ async fn chat_completions(
         stops,
     } = match chat_submission(&st, adapter, req).await {
         Ok(sub) => sub,
-        // a refusal may quote what the client sent: paths cut to their base
-        // names, as the Python route answers every refusal
-        Err(e) => return error(400, &scrub_paths(&e), "invalid_request_error"),
+        Err(e) => return error(400, &e, "invalid_request_error"),
     };
     let include_usage = req
         .stream_options
