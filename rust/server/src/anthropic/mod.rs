@@ -88,7 +88,9 @@ pub async fn messages(State(st): State<AppState>, body: Result<Bytes, BytesRejec
         Ok(read) => read,
         Err(r) => return r,
     };
-    let translated = match request::to_chat_request(&body, Route::Messages, adapter) {
+    // off the async workers, as the adapter builds a chat: at the caps it takes a while
+    let translated = crate::blocking(move || request::to_chat_request(&body, Route::Messages, adapter)).await;
+    let translated = match translated {
         Ok(translated) => translated,
         Err(e) => return error(400, &scrub_paths(&e)),
     };
@@ -129,14 +131,16 @@ pub async fn count_tokens(State(st): State<AppState>, request: axum::extract::Re
         Ok(read) => read,
         Err(r) => return r,
     };
-    let req = match request::to_chat_request(&body, Route::CountTokens, adapter) {
-        Ok(translated) => translated.chat,
-        Err(e) => return error(400, &scrub_paths(&e)),
-    };
-    let model = req.model.clone();
     let (dir, remote) = (st.upload_dir.clone(), st.allow_remote);
-    let args = match crate::blocking(move || adapter.chat_to_request(&req, &dir, remote)).await {
-        Ok(args) => args,
+    // translated and built off the async workers, as a chat is built
+    let built = crate::blocking(move || {
+        let req = request::to_chat_request(&body, Route::CountTokens, adapter)?.chat;
+        let args = adapter.chat_to_request(&req, &dir, remote)?;
+        Ok::<_, String>((req.model, args))
+    })
+    .await;
+    let (model, args) = match built {
+        Ok(built) => built,
         Err(e) => return error(400, &scrub_paths(&e)),
     };
     crate::schedule_upload_cleanup(&st.upload_dir, &args);

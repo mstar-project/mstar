@@ -367,9 +367,8 @@ def _thinking(thinking, max_tokens) -> bool | None:
 
 
 async def create_message(api, model_name, adapter, body, raw_request=None):
-    limits = ChatLimits.of(api.model)
-    req, stops = to_chat_request(body, efforts=adapter.reasoning_efforts, limits=limits)
-    args = adapter.chat_to_request(req, api.upload_dir, limits)
+    # translated and built off the event loop, as chat builds its request: at the caps it takes a while
+    req, stops, args = await asyncio.to_thread(_translated, api, adapter, body)
     parser = adapter.make_output_parser(req)
     request_id = rid("msg")
     model_name = reply.submit(api, request_id, model_name, req, args)
@@ -380,6 +379,13 @@ async def create_message(api, model_name, adapter, body, raw_request=None):
         return reply.sse_response(api, request_id, _stream(model_name, request_id, events, usage, omit))
     events = reply.reply_events(api, request_id, parser, stops, usage)
     return _message(model_name, request_id, await reply.collect(events, raw_request), omit)
+
+
+def _translated(api, adapter, body):
+    """The chat request ``body`` asks for, its stop sequences, and the submission ``adapter`` builds from it."""
+    limits = ChatLimits.of(api.model)
+    req, stops = to_chat_request(body, efforts=adapter.reasoning_efforts, limits=limits)
+    return req, stops, adapter.chat_to_request(req, api.upload_dir, limits)
 
 
 async def count_tokens(api, adapter, body) -> dict:

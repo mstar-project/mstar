@@ -355,6 +355,36 @@ def test_an_agent_request_is_capped_by_the_loaded_models_prompt_limit(client_and
     assert r.json()["error"]["message"] == message + ", as each takes a token of the model's 8-token prompt; got 9"
 
 
+@pytest.mark.parametrize("path, body", [
+    ("/v1/messages", _body()),
+    ("/v1/responses", {"model": "glm-5.2", "input": [{"role": "user", "content": "hi"}]}),
+])
+def test_an_agent_request_is_translated_and_built_off_the_event_loop(client_and_stub, monkeypatch, path, body):
+    """As chat builds its request (``asyncio.to_thread``): the translation and the adapter's build go over every
+    message, which at the caps held the loop that serves every request."""
+    import threading
+
+    from mstar.api_server.openai import adapters, serving_messages, serving_responses
+
+    client, stub = client_and_stub
+    stub.next_chunks = _usage_chunks((b"Hi.", 1))
+    threads = {}
+
+    def recorded(name, fn):
+        def run(*args, **kwargs):
+            threads[name] = threading.get_ident()
+            return fn(*args, **kwargs)
+        return run
+
+    for module in (serving_messages, serving_responses):
+        monkeypatch.setattr(module, "to_chat_request", recorded("translated", module.to_chat_request))
+    monkeypatch.setattr(adapters.GlmChatAdapter, "chat_to_request",
+                        recorded("built", adapters.GlmChatAdapter.chat_to_request))
+    monkeypatch.setattr(stub, "submit_request", recorded("submitted", stub.submit_request))
+    assert client.post(path, json=body).status_code == 200
+    assert threads["translated"] == threads["built"] != threads["submitted"]
+
+
 def test_a_model_without_the_api_is_an_anthropic_404(client_and_stub):
     client, stub = client_and_stub
     stub.model_name = "bagel"

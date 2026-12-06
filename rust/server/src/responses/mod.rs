@@ -64,7 +64,13 @@ pub async fn responses(
         Ok(read) => read,
         Err(r) => return r,
     };
-    let chat = match request::to_chat_request(&body, adapter) {
+    // off the async workers, as the adapter builds a chat: at the caps it takes a while
+    let (body, chat) = crate::blocking(move || {
+        let chat = request::to_chat_request(&body, adapter);
+        (body, chat)
+    })
+    .await;
+    let chat = match chat {
         Ok(chat) => chat,
         Err(e) => return ResponseReply::error(400, &scrub_paths(&e)),
     };

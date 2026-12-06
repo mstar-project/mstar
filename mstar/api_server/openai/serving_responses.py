@@ -26,6 +26,8 @@ Where the APIs differ:
 
 from __future__ import annotations
 
+import asyncio
+
 from mstar.api_server.openai import glm_chat, reply
 from mstar.api_server.openai._util import now, rid, sse
 from mstar.api_server.openai.adapters import ChatLimits
@@ -235,9 +237,8 @@ def _reasoning(reasoning, efforts: tuple[str, ...]) -> dict:
 
 
 async def create_response(api, model_name, adapter, body, raw_request=None):
-    limits = ChatLimits.of(api.model)
-    req = to_chat_request(body, adapter.reasoning_efforts, limits)
-    args = adapter.chat_to_request(req, api.upload_dir, limits)
+    # translated and built off the event loop, as chat builds its request: at the caps it takes a while
+    req, args = await asyncio.to_thread(_translated, api, adapter, body)
     parser = adapter.make_output_parser(req)
     request_id = rid("resp")
     model_name = reply.submit(api, request_id, model_name, req, args)
@@ -250,6 +251,13 @@ async def create_response(api, model_name, adapter, body, raw_request=None):
     for e in await reply.collect(events, raw_request):
         response.add(e)
     return response.body()
+
+
+def _translated(api, adapter, body):
+    """The chat request ``body`` asks for, and the submission ``adapter`` builds from it."""
+    limits = ChatLimits.of(api.model)
+    req = to_chat_request(body, adapter.reasoning_efforts, limits)
+    return req, adapter.chat_to_request(req, api.upload_dir, limits)
 
 
 class _Response:
