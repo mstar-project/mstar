@@ -470,7 +470,7 @@ pub fn template_messages(messages: &[crate::protocol::ChatMessage]) -> Result<Va
 /// `glm_chat.check_numbers`: refuses a number past 64-bit integers in what the
 /// template reads, which serde reads as a float and Python as the integer, so
 /// the two frontends would render it differently.
-fn check_numbers(value: &Value) -> Result<(), String> {
+pub(super) fn check_numbers(value: &Value) -> Result<(), String> {
     let mut stack = vec![value];
     while let Some(v) = stack.pop() {
         match v {
