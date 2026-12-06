@@ -1814,15 +1814,18 @@ def _tiny_codec(config=None) -> CodecSubmodule:
 class _CodecDriver:
     """The codec node with its state pools, driven as the engine drives a step:
     declare, admit, plan, preprocess, forward, ``after_forward``, commit,
-    postprocess. ``captured`` runs a step as a replay does: padded to a batch
-    bucket, the padding rows on the pools' sinks. A stream is ingested once, on
-    its first step, and ``remove`` ends it, as the worker does. With the
-    watermark on, ``runners`` are its captures, and ``watermark`` replaces the
-    declared Value of its caches."""
+    postprocess. ``captured`` runs a step as a replay does: padded to the
+    smallest of ``buckets`` that fits it, the padding rows on the pools' sinks.
+    A stream is ingested once, on its first step, and ``remove`` ends it, as the
+    worker does. With the watermark on, ``runners`` are its captures, and
+    ``watermark`` replaces the declared Value of its caches."""
 
     BUCKETS = (1, 2, 4, 8)
 
-    def __init__(self, submodule: CodecSubmodule, max_slots: int = 8, runners=None, watermark=None):
+    def __init__(
+        self, submodule: CodecSubmodule, max_slots: int = 8, runners=None, watermark=None,
+        buckets: tuple[int, ...] = BUCKETS,
+    ):
         from mstar.engine.resources.base import EngineResourceInfo
         from mstar.engine.resources.recurrent.pool import RecurrentStatePool
         from mstar.engine.resources.runner import StepRunner
@@ -1847,6 +1850,7 @@ class _CodecDriver:
         self.node.bind_node_state(handles)
         self.runners = runners or {}
         self.streams: set[str] = set()
+        self.buckets = buckets
 
     def remove(self, rid: str) -> None:
         for pool in self.pools.values():
@@ -1862,7 +1866,7 @@ class _CodecDriver:
         ctx = StepContext(request_ids=tuple(rids), graph_walk="codec_chunk", slot=0, capture=False)
         rows = list(rids)
         if captured:
-            bs = next(b for b in self.BUCKETS if b >= len(rids))
+            bs = next(b for b in self.buckets if b >= len(rids))
             rows += [f"pad{i}" for i in range(bs - len(rids))]
             width = max(self.node._row_bucket(item) for item in inputs)
             ctx.slot_lease = SlotLease(slot=0, bucket=BucketKey("codec_chunk", bs, bs, width))
@@ -2046,11 +2050,17 @@ def test_qwen3_tts_watermark_runs_inside_the_codec_step():
         assert state.get(WATERMARK_STATE) == (ArrayStep(eager_add=True) if watermark else None)
 
 
+_FROM_PAGES = {"max_slots_of": "talker_kv"}
+
+
 @pytest.mark.parametrize("resources, slots", [
-    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1), ({CODEC_STATE: {"max_slots": 65}}, 65),
-])
+    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1),
+    ({CODEC_STATE: {"max_slots": 65}}, 65),
+    ({"talker_kv": {"max_num_pages": 64}, CODEC_STATE: _FROM_PAGES}, 65),
+], ids=["default", "the_codec_s", "another_pool_s"])
 def test_qwen3_tts_watermark_pool_takes_the_codec_pools_size(resources, slots):
-    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both."""
+    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both, from
+    another pool too."""
     specs = {spec.resource_key: spec for spec in node_resources(_watermarked_model())}
     apply_yaml_overrides(list(specs.values()), {"resources": resources})
     assert specs[WATERMARK_STATE].config.max_slots == specs[CODEC_STATE].config.max_slots == slots
@@ -2070,13 +2080,13 @@ def test_qwen3_tts_watermark_refuses_a_codec_frame_it_would_split(monkeypatch):
 def test_qwen3_tts_codec_watermarks_each_stream_like_the_whole_utterance(captured):
     """Two streams through the codec chunk by chunk, starting together and ending on remainders, each against the
     offline watermark of its unmarked audio: the marking inside the step, with the caches in the Value, gives one
-    stream's mark per stream. ``captured`` pads every step to a batch bucket, whose padding rows keep their caches."""
+    stream's mark per stream. ``captured`` pads every step to a bucket of 4, whose padding rows keep their caches."""
     config = _watermark_codec_config()
     frames = {rid: torch.randint(0, 32, (n, 4), generator=torch.Generator().manual_seed(n)) for rid, n in
               (("a", 11), ("b", 6))}
-    plain = _stream_codec(_CodecDriver(_watermark_codec(config, watermark=False)), frames, captured)
+    plain = _stream_codec(_CodecDriver(_watermark_codec(config, watermark=False), buckets=(4,)), frames, captured)
     codec = _watermark_codec(config)
-    marked = _stream_codec(_CodecDriver(codec), frames, captured)
+    marked = _stream_codec(_CodecDriver(codec, buckets=(4,)), frames, captured)
     for rid in frames:
         unmarked, got = torch.cat(plain[rid]), torch.cat(marked[rid])
         assert unmarked.float().std() > 1000, "a real signal, not silence or clipping"
