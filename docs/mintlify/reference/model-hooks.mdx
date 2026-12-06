@@ -200,9 +200,9 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 
 - `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
 
-- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
+- `after_forward(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. Once per step, after the forward and before the step’s state is checked and committed: modify the forward’s output in place, for work that batches across the step’s requests. `request_infos` and `inputs` hold the real rows, in step order. The step’s state handles are open, and a `Value` written here is declared `ArrayStep(eager_add=True)`, which a resident walk and a region’s step can’t declare. A node with this hook repeats no walk, since a repeat runs no host work between replays. Raising here fails the step, and under TP it must raise on every rank or on none.
 
-- `batch_postprocess(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. On a rows-only step, modify the batched rows in place. There are no per-request outputs. On other steps, the hook receives only requests whose `postprocess` succeeded, in input order. Raising here fails all those requests.
+- `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
 
 - `record_tokens(graph_walk: str, host_rows: 'HostRows', info_of: Callable[[int], CurrentForwardPassInfo]) → None`. Record a finished step's host tokens, for a node that keeps its token history on the host. Return no value.
 
