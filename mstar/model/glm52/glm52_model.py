@@ -14,6 +14,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
+    PREFILL_CHUNK_TOKENS,
     Array,
     Attend,
     Causal,
@@ -54,12 +55,13 @@ from mstar.model.glm52.config import (
     Glm52ModelConfig,
 )
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
-from mstar.model.submodule_base import NodeSubmodule
+from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
     capture_ladder,
     check_kv_pools_fit,
     load_snapshot_tokenizer,
+    long_context_kwargs,
     read_fp8_block_quant_config,
     resolve_checkpoint,
 )
@@ -114,9 +116,9 @@ class Glm52Model(ByteLevelTextOutput, Model):
         if "num_hidden_layers" in kwargs:
             # serve the first N layers of a deeper checkpoint
             self.config.num_hidden_layers = int(kwargs["num_hidden_layers"])
-        if kwargs.get("dsa_long_context", False):
-            # Opt-in DSA engine path (configs/glm52_tp8_longctx.yaml). The
-            # sparse gather reads the paged latent cache, so the naive
+        if long_context_kwargs(kwargs):
+            # Opt-in DSA engine path (configs/glm52_tp8_longctx.yaml). Sparse
+            # attention reads the paged latent cache, so the naive
             # (mla_absorb=False) backend cannot host it.
             if not self.config.mla_absorb:
                 raise ValueError(
@@ -249,8 +251,19 @@ class Glm52Model(ByteLevelTextOutput, Model):
         return state
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        # each request's draft seed sits beside its KV, so the seed pool admits every request the KV pool can
-        return {MTP_SEED: {"max_slots_of": KV}} if self.config.mtp_num_draft_tokens else {}
+        settings = {}
+        if self.config.mtp_num_draft_tokens:
+            # each request's draft seed sits beside its KV, so the seed pool admits every request the KV pool can
+            settings[MTP_SEED] = {"max_slots_of": KV}
+        return settings
+
+    def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
+        if not self.config.dsa_long_context:
+            # within index_topk a prompt is one step
+            return {}
+        # a longer prompt prefills in chunks, its latents and index keys landing before the next reads them
+        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=PREFILL_CHUNK_TOKENS)
+        return {"LLM": (policy,)}
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
         super().validate_config_yaml(config, config_path)

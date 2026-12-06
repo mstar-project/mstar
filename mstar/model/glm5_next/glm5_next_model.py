@@ -60,6 +60,7 @@ from mstar.model.utils import (
     check_kv_pools_fit,
     check_loaded,
     load_snapshot_tokenizer,
+    long_context_kwargs,
     process_weights_after_loading,
     read_fp8_block_quant_config,
     resolve_checkpoint,
@@ -125,17 +126,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if kwargs.get("prefill_capture_batch_sizes") is not None:
             self.config.prefill_capture_batch_sizes = capture_ladder(
                 "prefill_capture_batch_sizes", kwargs["prefill_capture_batch_sizes"])
-        if "max_seq_len" in kwargs and not kwargs.get("dsa_long_context", False):
-            # it sizes the long-context path only; without it, it would be dropped
-            raise ValueError("max_seq_len applies only with dsa_long_context")
-        # bool("false") is True
-        if "dsa_long_context" in kwargs and not isinstance(kwargs["dsa_long_context"], bool):
-            raise ValueError(f"dsa_long_context must be true or false, got {kwargs['dsa_long_context']!r}")
-        if "max_seq_len" in kwargs and (isinstance(kwargs["max_seq_len"], bool)
-                                        or not isinstance(kwargs["max_seq_len"], int)):
-            # int() would take True as 1 and 2.5 as 2
-            raise ValueError(f"max_seq_len must be an integer, got {kwargs['max_seq_len']!r}")
-        if kwargs.get("dsa_long_context", False):
+        if long_context_kwargs(kwargs):
             # Contexts past index_topk through the k-pool indexer and sparse MLA, a long prompt prefilled in chunks
             # (get_chunking_policies). Captured prefill buckets take a prompt's first chunk; the rest runs eager.
             self.config.dsa_long_context = True

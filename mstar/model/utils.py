@@ -706,6 +706,23 @@ def check_loaded(module: torch.nn.Module, loaded: set[str], what: str) -> None:
         raise KeyError(f"{what}: checkpoint is missing {len(missing)} parameters, e.g. {missing[:4]}")
 
 
+def long_context_kwargs(kwargs: Mapping[str, Any]) -> bool:
+    """Whether ``model_kwargs`` turn ``dsa_long_context`` on, after refusing the long-context
+    knobs a model would misread: ``max_seq_len`` without it, a switch that is not a bool
+    (``bool("false")`` is True) and a count that is not an int (``int()`` takes True as 1 and
+    2.5 as 2)."""
+    on = kwargs.get("dsa_long_context", False)
+    if "max_seq_len" in kwargs and not on:
+        # it sizes the long-context path only; without it, it would be dropped
+        raise ValueError("max_seq_len applies only with dsa_long_context")
+    if "dsa_long_context" in kwargs and not isinstance(on, bool):
+        raise ValueError(f"dsa_long_context must be true or false, got {on!r}")
+    if "max_seq_len" in kwargs and (isinstance(kwargs["max_seq_len"], bool)
+                                    or not isinstance(kwargs["max_seq_len"], int)):
+        raise ValueError(f"max_seq_len must be an integer, got {kwargs['max_seq_len']!r}")
+    return on
+
+
 def kv_pages(tokens: int, page_size: int, requests: int) -> int:
     """Pages for ``requests`` sequences of ``tokens`` each, plus the sink page
     every KV cache keeps out of circulation."""
