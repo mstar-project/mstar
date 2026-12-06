@@ -381,26 +381,39 @@ def test_the_mtp_layers_entries_over_a_reply_are_a_prompts(tmp_path, monkeypatch
 
 def test_a_request_at_the_contexts_end_gets_k_fewer_tokens(tmp_path, monkeypatch):
     """A 480-token prompt in the 512-token context asking for 64: the conductor fits a plain node's reply to the 33
-    tokens of room and a drafting node's to k fewer, whose last step keeps its block inside the context. Its tokens
-    are the plain node's up to the margin rule: where the two first differ, the plain node's own logits there hold
-    both picks within MARGIN. Over 480 random tokens the logits flatten, and a verify block's kernels and a decode
-    row's read a near tie apart on some prompts of this length (the plain node's captured steps against its eager ones
-    too)."""
+    tokens of room and a drafting node's to k fewer, whose last step keeps its block inside the context. Each of its
+    tokens is the plain node's pick within MARGIN, the plain node fed the drafting node's reply: over 480 random
+    tokens the logits flatten, and a verify block's kernels and a decode row's read a near tie apart on some prompts
+    of this length (the plain node's captured steps against its eager ones too), so the replies may part, and every
+    token after that is still checked against the same history."""
     gen = torch.Generator().manual_seed(1)
     prompt = {1: torch.randint(1, 400, (480,), generator=gen).tolist()}
 
     driver = _Driver(*_engine(monkeypatch, tmp_path / "mtp", K, captured=True))
-    got = _decode(driver, prompt, 64)[1]
-    plain_driver = _Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False))
-    logits = _recorded_logits(plain_driver)
-    plain = _decode(plain_driver, prompt, 64)[1]
+    emitted, step = [], driver.step
 
-    assert len(plain) == 33 and len(got) == 33 - K and len(logits) == len(plain)
-    assert int(driver.eng._resources["kv_cache"]._streams[1]["main"].stored_len) <= 512
-    at = next((j for j, (ours, theirs) in enumerate(zip(got, plain, strict=False)) if ours != theirs), None)
-    if at is not None:
-        logp = logits[at].reshape(-1).log_softmax(-1)
-        assert float(logp[plain[at]] - logp[got[at]]) <= MARGIN, (at, got, plain)
+    def counted(rids):
+        emitted.append(len(driver.out[1]))
+        return step(rids)
+
+    driver.step = counted
+    got = _decode(driver, prompt, 64)[1]
+    assert len(got) == 33 - K
+    # the last step's block, from its input token's position on, inside the context
+    assert len(prompt[1]) + emitted[-1] - 1 + K < 512, emitted
+
+    plain = _Driver(*_engine(monkeypatch, tmp_path / "plain", 0, captured=False))
+    assert _fitted(plain.model, plain.kv, len(prompt[1]), 64)[0] == 33
+    logits = _recorded_logits(plain)
+    plain.add(1, prompt[1], 64)
+    plain.prefill(prompt)
+    for token in got[:-1]:
+        plain.runs[1] = [token]
+        plain.step([1])
+    assert len(logits) == len(got)
+    for j, (row, token) in enumerate(zip(logits, got, strict=True)):
+        logp = row.reshape(-1).log_softmax(-1)
+        assert float(logp.max() - logp[token]) <= MARGIN, (j, got)
 
 
 def test_a_sampled_request_verifies_on_the_sampler_and_keeps_its_budget(tmp_path, monkeypatch):
