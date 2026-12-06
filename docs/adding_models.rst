@@ -583,7 +583,8 @@ overrides** in :doc:`serving`.
    - ``growth``: the ids the label's growth walk samples extend the keys, so a later
      request that re-sends the reply matches it too. An array whose ``verify_span`` is above 1
      refuses it, since a settle drops part of each reply step's adds; its keys stop at the
-     prompt, which no verify step writes, and a verify step on a keyed walk is refused.
+     prompt, which no verify step writes, and a verify step on a keyed walk is refused. Such an
+     array declares its ``lookahead``.
 
    The keys cover the label's first ``keyed_spans`` spans. An ids span is keyed by its
    token ids, a digest span by its file. Each span is its own step unless it sets
@@ -653,7 +654,11 @@ cache, when that cache isn't on every node of the pool, or when its ``prefix_cac
 off or can't open at the pool's world size; in those cases the pool allocates no snapshot
 slots. Neither does a pool whose cache the engine keeps shut for another reason, such as a
 model that names no checkpoint and sets no salt. Every cache on the node of a pool without
-snapshots stays shut, and the engine logs which pool kept it shut.
+snapshots stays shut, and the engine logs which pool kept it shut. A Value the step ending
+each prompt writes whole before any step reads it, as MTP's draft seed is, declares
+``prefill_rewrites=True``: a hit skips only steps before that one, so its pool restores
+nothing (``restores_prefix`` is False) and keeps no cache shut. A Value with an update, or
+a sized one, can't declare it.
 ``opening_prefix_caches`` in ``mstar/engine/resources/kv/config.py`` is that rule over the
 specs. The engine evaluates it once, before it builds any resource, and opens exactly the
 caches it returns of those it holds; the conductor's routing and the API server's prompt
@@ -773,11 +778,16 @@ share one namespace. Existing models define them as module-level constants in ``
 deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`).
 
 - ``Array(name, nodes=, layers=, entry=, max_len=, reads=, updates=, rewritable=, labels=,
-  positions=, verify_span=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
+  positions=, verify_span=, lookahead=)``. ``nodes`` lists who may touch the array, and ``layers`` holds the model's
   own layer ids. Layer sets of different arrays may overlap. ``labels`` names the streams a
   request may open, ``{"main"}`` by default.
   ``verify_span``, 1 by default, is the most entries one verify step adds per row (see
   ``ArrayStep``).
+  ``lookahead`` is how many positions past its own an entry reads the tokens of, as a drafter
+  layer that embeds the next token beside the hidden state at its position (EAGLE-3, MTP) does.
+  Its pool names each cached page by the key of the page holding the last token its entries
+  read, so a prefix hit takes a page only from a request whose tokens agree that far. Its keys
+  stop at the prompt. An array that verifies and keys its prompt declares it, 0 included.
 - ``Entry({field: TensorType(shape, dtype=, shard=)})``: what one entry holds. Shapes are
   global, before sharding. ``dtype=None`` is the engine's compute dtype, and ``shard`` is
   the axis split across TP ranks, ``None`` when every GPU holds all of it.

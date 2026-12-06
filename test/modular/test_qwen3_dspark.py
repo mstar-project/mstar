@@ -79,7 +79,7 @@ def _replies(refs, max_tokens=MAX, prompts=PROMPTS):
 def test_without_a_draft_block_it_is_plain_qwen3(ckpt):
     target, _ = ckpt
     model = make_model(target)
-    assert model.dspark is None
+    assert model.drafter is None
     out, _ = decode(model, PROMPTS, MAX)
     assert out == _replies(_references(target))
 

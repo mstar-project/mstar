@@ -3656,7 +3656,7 @@ class PagedStorage(Storage):
         heads, head_dim, dtype = geometry
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len, dtype=dtype,
+            max_seq_len=array.max_len, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def _read_specs(
@@ -3852,7 +3852,7 @@ class LatentStorage(PagedStorage):
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_dim,
             max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_dim,
-            dtype=dtype,
+            dtype=dtype, lookahead=array.lookahead or 0,
         )
 
 
@@ -3868,7 +3868,7 @@ class HoledStorage(LatentStorage):
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + HOLE_SLOT,
             max_seq_len=array.max_len * array.verify_span, layout=KVLayout.MLA, kv_lora_rank=rank,
-            qk_rope_head_dim=HOLE_SLOT, dtype=dtype,
+            qk_rope_head_dim=HOLE_SLOT, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
 
@@ -4046,6 +4046,7 @@ class ValueStorage(Storage):
                 blocks=blocks,
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
+                prefill_rewrites=array.prefill_rewrites,
             ),
         )
         return [pool, *ops], bound

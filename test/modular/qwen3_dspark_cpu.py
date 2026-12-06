@@ -1,7 +1,7 @@
-"""A tiny random-weight Qwen3 target, with or without a tiny random DSpark drafter, on the real `Engine`, its array and
-sampler, played synchronously as the worker plays a drafting node: a prompt step, then decode steps each built after
-the last one's token cut. And the same target and drafter recomputed densely with no engine, the oracle the engine's
-tokens and drafts are checked against.
+"""A tiny random-weight Qwen3 target, with or without a tiny random DSpark or EAGLE-3 drafter, on the real `Engine`,
+its array and sampler, played synchronously as the worker plays a drafting node: a prompt step, then decode steps each
+built after the last one's token cut. And the same target and drafter recomputed densely with no engine, the oracle
+the engine's tokens and drafts are checked against.
 
 On the CPU, FlashInfer's wrappers are dense torch math (`flashinfer_reference`) and the weights are float64, so a
 verify block and a one-token step agree far below the gap between a token's top two logits; every comparison also
@@ -51,12 +51,25 @@ DSPARK = dict(
     # the streams entering target layers 1 and 2 (the outputs of layers 0 and 1)
     target_layer_ids=[0, 1], dtype="float32", use_sliding_window=False,
 )
+# the speculators format; no layer ids, so it reads the default taps, the streams entering target layers 2, 1 and 0
+EAGLE3 = dict(
+    architectures=["Eagle3Speculator"], speculators_model_type="eagle3", draft_vocab_size=64,
+    norm_before_residual=True, target_hidden_size=None,
+    speculators_config={"algorithm": "eagle3", "proposal_methods": [
+        {"proposal_type": "greedy", "speculative_tokens": 3}]},
+    transformer_layer_config=dict(
+        model_type="llama", hidden_size=32, num_hidden_layers=1, num_attention_heads=4, num_key_value_heads=2,
+        head_dim=16, intermediate_size=48, vocab_size=VOCAB, rms_norm_eps=1e-6, rope_theta=10_000.0,
+        attention_bias=False, mlp_bias=False, hidden_act="silu",
+    ),
+)
 
 
 def patch_cpu(monkeypatch, flashinfer: bool = True) -> None:
-    """FlashInfer as torch math (unless not ``flashinfer``: a device's own), no KV transfer engine, and a prompt's
-    first token drawn on the CPU, where the sampler draws on CUDA or XPU only: argmax, as every request here is
-    greedy. Every later token of a drafting node comes from the sampler's ``verify``, which runs on the CPU."""
+    """FlashInfer and the position resource's RoPE kernel as torch math (unless not ``flashinfer``: a device's own),
+    no KV transfer engine, and a prompt's first token drawn on the CPU, where the sampler draws on CUDA or XPU only:
+    argmax, as every request here is greedy. Every later token of a drafting node comes from the sampler's
+    ``verify``, which runs on the CPU."""
     import sys
 
     from flashinfer_reference import reference_flashinfer
@@ -85,8 +98,20 @@ def patch_cpu(monkeypatch, flashinfer: bool = True) -> None:
         assert bool((torch.as_tensor(temperature) == 0).all()), "the CPU draw is greedy only"
         return logits.argmax(-1)
 
+    def rotate(q, k, pos_ids, cos_sin_cache, rotary_dim, interleave, rope_scale, rope_theta, *args, **kwargs):
+        """The plain rotate-half RoPE an EAGLE-3 layer asks of the position resource, whose kernel is a device's
+        only: in float64 angles, as the oracle's `_rope`."""
+        assert cos_sin_cache is None and not interleave and rope_scale == 1 and rotary_dim in (None, q.shape[-1])
+        for x in (q, k):
+            x.copy_(_rope(x.double(), pos_ids, rope_theta))
+
     if flashinfer:
+        import mstar.engine.resources.position.rope  # noqa: F401  (registers the op)
+
         monkeypatch.setitem(sys.modules, "flashinfer", reference_flashinfer())
+        # not on a device: capturing there imports inductor, whose decomposition table reads every op under
+        # torch.ops, and a plain function in the op's place breaks it
+        monkeypatch.setattr(torch.ops.mstar, "rope_apply_qk_inplace", rotate)
     monkeypatch.setattr(manager_mod, "KVTransferManager", _NoTransfer)
     monkeypatch.setattr(sampler_utils, "sample_tokens", draw)
 
@@ -103,14 +128,35 @@ def write_checkpoints(root: Path, target: dict | None = None, dspark: dict | Non
     return paths[0], paths[1]
 
 
-def draft_block(dspark: Path, k: int, mode: str = "synchronous") -> dict:
-    return {"method": "dspark", "model": str(dspark), "num_draft_tokens": k, "mode": mode}
+def write_eagle3(root: Path, change: dict | None = None, layer: dict | None = None) -> Path:
+    """A config-only EAGLE-3 checkpoint directory, ``change`` over its top level and ``layer`` over its layer's."""
+    config = {**EAGLE3, **(change or {})}
+    config["transformer_layer_config"] = {**EAGLE3["transformer_layer_config"], **(layer or {})}
+    path = root / "eagle3"
+    path.mkdir(parents=True, exist_ok=True)
+    (path / "config.json").write_text(json.dumps(config))
+    return path
 
 
-def make_model(target: Path, dspark: Path | None = None, k: int | None = None, mode: str = "synchronous"):
+def draft_block(drafter: Path, k: int, mode: str = "synchronous", *, method: str = "dspark") -> dict:
+    return {"method": method, "model": str(drafter), "num_draft_tokens": k, "mode": mode}
+
+
+def make_model(
+    target: Path, drafter: Path | None = None, k: int | None = None, mode: str = "synchronous", *,
+    method: str = "dspark",
+):
     from mstar.model.qwen3.qwen3_model import Qwen3Model
 
-    return Qwen3Model(str(target), draft=None if k is None else draft_block(dspark, k, mode))
+    return Qwen3Model(str(target), draft=None if k is None else draft_block(drafter, k, mode, method=method))
+
+
+def scrambled_d2t(draft_vocab: int, vocab: int) -> torch.Tensor:
+    """A draft vocabulary's offsets that send draft id ``d`` to target id ``(7 d + 3) mod vocab``, every target id at
+    most once where 7 doesn't divide ``vocab``."""
+    assert vocab % 7, vocab
+    ids = torch.arange(draft_vocab)
+    return (ids * 7 + 3) % vocab - ids
 
 
 def init_random(module: torch.nn.Module, seed: int) -> None:
@@ -130,14 +176,19 @@ def _precision(device: str, dtype: torch.dtype) -> NodePrecision:
 
 
 def build_node(model, seed: int = 0, device: str = "cpu", dtype: torch.dtype = DTYPE):
-    """The node, the target's weights random from ``seed``, the drafter's its own deterministic random ones."""
+    """The node, the target's weights random from ``seed``, the drafter's its own deterministic random ones; an
+    EAGLE-3 drafter's token map scrambled (`scrambled_d2t`), so a draft id is never its target id."""
     precision = _precision(device, dtype)
     lm = model.build_lm(device, precision=precision)
     init_random(lm, seed)
     lm.requires_grad_(False).eval()
-    if model.dspark is not None:
-        model.dspark = replace(model.dspark, checkpoint=None)
-    return model.make_submodule(lm, device, precision=precision)
+    if model.drafter is not None:
+        model.drafter = replace(model.drafter, checkpoint=None)
+    sub = model.make_submodule(lm, device, precision=precision)
+    if model.draft_method == "eagle3":
+        config = sub.drafter.config
+        sub.drafter.map_tokens(scrambled_d2t(config.draft_vocab_size, config.vocab_size))
+    return sub
 
 
 def copy_weights(dst: torch.nn.Module, src: torch.nn.Module) -> None:
@@ -193,7 +244,7 @@ class Driver:
         self.runs: dict[int, list[int]] = {}
         self.max: dict[int, int] = {}
         self.sampling: dict[int, SamplingReqConfig] = {}
-        self.verifies = model.dspark is not None
+        self.verifies = model.drafter is not None
         # each verify row's accepted drafts, in step order
         self.accepted: list[int] = []
 
@@ -456,3 +507,58 @@ def reference_drafts(lm, drafter, seq: list[int], at: int, margins: list | None 
             prev = int(top.indices[0])
             drafts.append(prev)
     return drafts
+
+
+def _eagle3_qkv(drafter, hidden: torch.Tensor, following: torch.Tensor, pos: torch.Tensor, theta: float):
+    """EAGLE-3's rotated q and k, its v and its residual, of rows reading ``hidden`` and the token ``following``
+    each, at ``pos``: as the ``speculators`` reference computes them, the attention over ``[embedding, hidden]``, each
+    RMS-normed first."""
+    attn = drafter.self_attn
+    normed = _rms(hidden, drafter.hidden_norm)
+    embeds = _rms(drafter.embed_tokens(following).double(), drafter.input_layernorm)
+    dtype = attn.o_proj.weight.dtype
+    q_size, kv_size = attn.num_heads * attn.head_dim, attn.num_kv_heads * attn.head_dim
+    q, k, v = attn.qkv_proj(torch.cat([embeds, normed], -1).to(dtype)).double().split([q_size, kv_size, kv_size], -1)
+    rows = hidden.shape[0]
+    q = _rope(q.reshape(rows, attn.num_heads, attn.head_dim), pos, theta)
+    k = _rope(k.reshape(rows, attn.num_kv_heads, attn.head_dim), pos, theta)
+    residual = normed if drafter.config.norm_before_residual else hidden.double()
+    return q, k, v.reshape(rows, attn.num_kv_heads, attn.head_dim), residual
+
+
+def _eagle3_out(drafter, attended: torch.Tensor, residual: torch.Tensor) -> torch.Tensor:
+    dtype = drafter.self_attn.o_proj.weight.dtype
+    h = residual + drafter.self_attn.o_proj(attended.reshape(residual.shape[0], -1).to(dtype)).double()
+    return h + drafter.mlp(_rms(h, drafter.post_attention_layernorm).to(dtype)).double()
+
+
+def reference_eagle3_drafts(
+    lm, drafter, seq: list[int], at: int, margins: list | None = None,
+) -> tuple[list[int], torch.Tensor]:
+    """EAGLE-3's drafts for the anchor ``seq[at]``, and its seed: the layer over the target's prompt and kept rows
+    ``0 .. at - 1``, row p reading ``fc`` of the target's taps at p and the token ``seq[p + 1]``, causal; the seed is
+    its output at ``at - 1``, which drafts d1. Draft ``m + 1`` is the output of a row at ``at + m - 1`` that reads the
+    output before it and draft ``m``, over every row before it."""
+    theta, dtype = lm.config.rope_theta, drafter.fc.weight.dtype
+    device = drafter.fc.weight.device
+    with torch.no_grad():
+        _, taps = dense_target(lm, seq[:at], drafter.taps)
+        hidden = drafter.fc(taps.to(dtype)).double()
+        following = torch.tensor(seq[1:at + 1], device=device)
+        q, keys, values, residual = _eagle3_qkv(drafter, hidden, following, torch.arange(at, device=device), theta)
+        seen = torch.ones(at, at, dtype=torch.bool, device=device).tril()
+        out = _eagle3_out(drafter, _attend(q, keys, values, seen), residual)[-1:]
+        seed, drafts = out[0], []
+        for m in range(drafter.k):
+            top = drafter.lm_head(_rms(out, drafter.norm).to(dtype)).double().log_softmax(-1)[0].topk(2)
+            if margins is not None:
+                margins.append(float(top.values[0] - top.values[1]))
+            drafts.append(int(drafter._to_target[top.indices[0]]))
+            if m + 1 == drafter.k:
+                break
+            row = torch.tensor([drafts[-1]], device=device)
+            q, k, v, residual = _eagle3_qkv(drafter, out, row, torch.tensor([at + m], device=device), theta)
+            keys, values = torch.cat([keys, k]), torch.cat([values, v])
+            out = _eagle3_out(drafter, _attend(q, keys, values, torch.ones(1, keys.shape[0], dtype=torch.bool,
+                                                                            device=device)), residual)
+    return drafts, seed

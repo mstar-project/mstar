@@ -46,6 +46,7 @@ from collections.abc import Collection, Sequence
 from typing import TYPE_CHECKING, NamedTuple
 
 from mstar.engine.resources.kv.arena import PageArena, PythonPageArena
+from mstar.engine.resources.kv.keys import page_names
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.spec import RoutingFacts
 
@@ -102,9 +103,13 @@ class KVRoutingMirror:
     """`RoutingMirror` of one paged KV resource, for the keyed ``labels`` whose
     walks run on these replicas."""
 
-    def __init__(self, num_replicas: int, num_pages: int, page_size: int, labels: Collection[str]):
+    def __init__(
+        self, num_replicas: int, num_pages: int, page_size: int, labels: Collection[str], lookahead: int = 0,
+    ):
+        """``lookahead``: how far past its own position an entry reads tokens (`PagedKVConfig.lookahead`)."""
         self._page_size = page_size
         self._labels = labels
+        self._lookahead = lookahead
         self._arenas = [PythonPageArena(num_pages, _FreePages(num_pages)) for _ in range(num_replicas)]
         self._indexes = [PrefixIndex(arena) for arena in self._arenas]
         for arena, index in zip(self._arenas, self._indexes, strict=True):
@@ -123,9 +128,11 @@ class KVRoutingMirror:
             total, ends = 0, []
             for span in layout.spans[:layout.keyed_spans]:
                 total += span.length
-                if span.end_key is not None:
+                if span.end_key is not None and not self._lookahead:
                     ends.append((total, span.end_key))
-            whole = total // self._page_size
+            # `KVManager._seed_keys`: the names of the pages, and how many of them are whole
+            keys = page_names(keys, total, self._page_size, self._lookahead)
+            whole = min(total // self._page_size, len(keys))
             if layout.retention is not None:
                 whole = min(whole, layout.retention.protected_prefix // self._page_size)
             keyed[label] = _Keyed(keys, whole, total, ends)
@@ -138,11 +145,15 @@ class KVRoutingMirror:
                 return end, key
         return None
 
+    def _takeable(self, keys: Sequence[bytes]) -> int:
+        """`KVManager._takeable`: how many of a prompt's page names a hit may take."""
+        return len(keys) if self._lookahead else len(keys) - 1
+
     def _hit(self, index: PrefixIndex, keyed: _Keyed) -> int:
-        """The positions `KVManager._lease` would hold: the matched pages but the
-        prompt's last, so the walk has input left, then up to the end of an item
-        cached inside the next page."""
-        held = min(len(index.pages_for(keyed.keys)), len(keyed.keys) - 1) * self._page_size
+        """The positions `KVManager._lease` would hold: the matched pages that leave
+        the walk input (`_takeable`), then up to the end of an item cached inside
+        the next page."""
+        held = min(len(index.pages_for(keyed.keys)), self._takeable(keyed.keys)) * self._page_size
         end = self._image_end(keyed, held)
         return end[0] if end is not None and index.page_for(end[1]) is not None else held
 
@@ -170,7 +181,7 @@ class KVRoutingMirror:
             prompt = keyed.get(label, _Keyed((), 0, 0, []))
             keys = prompt.keys
             # `KVManager._lease`, then its `_alloc`, `_index_filled_pages` and `_cache_image_end`
-            leased = index.lookup(keys)[:len(keys) - 1] if keys else []
+            leased = index.lookup(keys)[:self._takeable(keys)] if keys else []
             end = self._image_end(prompt, len(leased) * self._page_size)
             if end is not None:
                 # the lease reads the cached item end, and copies it into a page of its own

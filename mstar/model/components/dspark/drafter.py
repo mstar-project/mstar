@@ -10,22 +10,22 @@ drafts:
               added as scratch and read through the array's draft read (`DraftBlock`): every row sees the context
               and the block's first k rows; rows 0..k-1 give the base logits, and the Markov head drafts left to right
     target    the target over [anchor, d1 .. dk], which returns its taps
-    observe   the context K/V of the whole block from the taps, kept over the same slots; the step's settle keeps
+    verified  the context K/V of the whole block from the taps, kept over the same slots; the step's settle keeps
               each row's accepted + 1 entries on every layer of the array, the drafter's with the target's
 
-A prompt step adds the prompt's context K/V from its taps, so a cached prompt prefix carries the drafter's context too.
+A prompt step adds the prompt's context K/V from its taps (`prompted`), so a cached prompt prefix carries the drafter's
+context too. The context at a position reads the taps there alone, so its array's ``lookahead`` is 0.
 """
 from __future__ import annotations
 
-import json
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass
-from pathlib import Path
 
 import torch
 from torch import nn
 
 from mstar.engine.precision import NodePrecision, materialize
+from mstar.model.components.draft_checkpoint import tensor_names, weights_dir
 from mstar.model.components.dspark.config import DSparkConfig
 from mstar.model.components.norm import RMSNorm
 
@@ -46,6 +46,14 @@ class DSpark:
     checkpoint: str | None = None
     checkpoint_dir: str | None = None
     cache_dir: str | None = None
+
+    # its context entry at a position projects the taps there, which read no later token
+    lookahead = 0
+
+    @property
+    def num_layers(self) -> int:
+        """The layers it adds to the target's array."""
+        return self.config.num_layers
 
     def __post_init__(self):
         if not 1 <= self.k <= self.config.block_size:
@@ -69,40 +77,16 @@ class DSpark:
         else:
             from mstar.model.loader.iterators import iter_safetensors_shards
 
-            directory = self._weights_dir()
+            directory = weights_dir(self.checkpoint, self.checkpoint_dir, self.cache_dir)
             module.load_weights(
-                iter_safetensors_shards(directory, device=device), _checkpoint_keys(directory), target=target,
+                iter_safetensors_shards(directory, device=device), tensor_names(directory), target=target,
             )
         return module.requires_grad_(False).eval()
 
-    def _weights_dir(self) -> Path:
-        """``checkpoint_dir`` with its weights in it. A hub id's are fetched at the commit its config was read at
-        (the snapshot directory's name), so the weights and the prefix-cache root read one snapshot even if the hub's
-        branch moved since."""
-        from mstar.utils.hf_snapshot import resolve_snapshot_dir
-
-        directory = Path(self.checkpoint_dir or self.checkpoint)
-        if Path(self.checkpoint).is_dir():
-            return directory
-        return resolve_snapshot_dir(
-            self.checkpoint, cache_dir=self.cache_dir, allow_patterns=["*.json", "*.safetensors"],
-            revision=directory.name if self.checkpoint_dir else None,
-        )
-
-
-def _checkpoint_keys(directory: Path) -> set[str]:
-    """Every tensor name of the safetensors checkpoint in ``directory``, from its index or its one file's header."""
-    index = directory / "model.safetensors.index.json"
-    if index.exists():
-        return set(json.loads(index.read_text())["weight_map"])
-    from safetensors import safe_open
-
-    with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as f:
-        return set(f.keys())
-
 
 class DSparkDrafter(nn.Module):
-    """``propose`` the drafts of a verify step, and ``observe`` the context of a step's rows from the target's taps.
+    """``propose`` the drafts of a verify step, and keep the context of a step's rows from the target's taps
+    (`prompted`, `verified`), the drafter protocol of `DeclaredTokenDecoder`.
     Parameter names are the checkpoint's (``fc``, ``hidden_norm``, the backbone's ``embed_tokens`` / ``layers`` /
     ``norm`` / ``lm_head``, ``markov_head.*``)."""
 
@@ -112,8 +96,10 @@ class DSparkDrafter(nn.Module):
 
         self.config = config
         self.k = k
-        # the target layers whose entering streams `observe` reads
+        # the target layers whose entering streams it keeps its context of
         self.taps = config.taps
+        # it carries nothing between steps beyond its layers' K/V in the target's array
+        self.carries = ()
         self.backbone = Qwen3DenseLM(
             Qwen3LMConfig(
                 hidden_size=config.hidden_size, num_hidden_layers=config.num_layers,
@@ -122,7 +108,7 @@ class DSparkDrafter(nn.Module):
                 rms_norm_eps=config.rms_norm_eps, rope_theta=config.rope_theta,
                 max_position_embeddings=config.max_position_embeddings,
             ),
-            # propose's K/V is scratch; observe keeps the context's over it
+            # propose's K/V is scratch; the context's is kept over it
             array=array, first_layer=first_layer, scratch=True, comm_group=comm_group,
         )
         self.fc = nn.Linear(len(config.taps) * config.target_hidden_size, config.hidden_size, bias=False)
@@ -211,9 +197,20 @@ class DSparkDrafter(nn.Module):
             drafts.append(prev)
         return torch.stack(drafts, dim=1)
 
-    def observe(self, taps: torch.Tensor) -> None:
+    def prompted(self, taps: torch.Tensor, input_ids: torch.Tensor, sampled: torch.Tensor) -> None:
+        """A prompt step's kept context K/V of its rows (`_keep_context`); the ids it read and sampled go unread."""
+        del input_ids, sampled
+        self._keep_context(taps)
+
+    def verified(self, taps: torch.Tensor, tokens: torch.Tensor, accepted: torch.Tensor) -> None:
+        """A verify block's kept context K/V over the slots ``propose`` used (`_keep_context`), which the step's
+        settle cuts to each row's accepted + 1 entries."""
+        del tokens, accepted
+        self._keep_context(taps)
+
+    def _keep_context(self, taps: torch.Tensor) -> None:
         """The kept context K/V of every row of the step, from the target's ``taps`` ``[tokens, len(taps) *
-        target_hidden]`` at the same positions: a prompt's, or a verify block's over the slots ``propose`` used."""
+        target_hidden]`` at the same positions."""
         self.backbone.add_kv(self.hidden_norm(self.fc(taps.to(self.fc.weight.dtype))))
 
 

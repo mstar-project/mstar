@@ -299,9 +299,62 @@ def test_a_scratch_only_read_after_anything_but_a_scratch_add_is_refused(calls, 
     h.read(0, k)
 
 
-def test_a_verify_span_takes_prefix_keys_that_stop_at_the_prompt():
+@pytest.mark.parametrize("lookahead", [0, 1])
+def test_a_verify_span_takes_prefix_keys_that_stop_at_the_prompt(lookahead):
     labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
-    assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [], "a prompt step never verifies"
+    model = _StubModel(_array(lookahead=lookahead), kv_labels=labels)
+    assert state_declaration_problems(model) == [], "a prompt step never verifies"
+
+
+def test_a_verify_span_with_prompt_keys_declares_how_far_its_entries_read():
+    """A drafter's layer that embeds the next token (EAGLE-3, MTP) joins the verifying array, and a hit may take a page
+    only as far as its entries read: the array says how far, 0 included."""
+    labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
+    assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [
+        "Array 'kv'.lookahead: undeclared, and the array verifies and kv_labels()['kv'] keys ['main']; a hit reuses a "
+        "page only as far as its entries read, so declare how far past its own position an entry reads tokens (0 if "
+        "none does)"
+    ]
+    assert state_declaration_problems(_StubModel(_array(span=1), kv_labels=labels)) == [], (
+        "an array that never verifies carries no drafter's layers"
+    )
+
+
+@pytest.mark.parametrize("fields, cause", [
+    ({"lookahead": -1}, "lookahead must be None or an int >= 0"),
+    ({"lookahead": True}, "lookahead must be None or an int >= 0"),
+    ({"lookahead": 1, "max_len": 1, "rewritable": True, "verify_span": 1}, "only an append-only array"),
+    ({"lookahead": 1, "max_len": 0, "verify_span": 1, "reads": {}}, "only an append-only array"),
+])
+def test_a_lookahead_is_refused_where_no_prefix_page_holds_it(fields, cause):
+    with pytest.raises(ValueError, match=cause):
+        _array(**fields)
+
+
+@pytest.mark.parametrize("lookahead", [None, 0, 1, 17])
+def test_a_lookahead_reaches_the_pool(lookahead):
+    (pool, *_) = build_specs([_array(lookahead=lookahead)])
+    assert pool.config.lookahead == (lookahead or 0)
+
+
+def test_a_lookahead_refuses_prefix_keys_that_grow_with_replies():
+    """A page's name takes the tokens its entries read past it, and a reply's last page read a token not yet sampled:
+    whether or not the array verifies."""
+    labels = {"kv": {"main": KVLabel(growth=(("decode", "decode_loop"),),
+                                     keys=PrefixKeys("text_inputs", ("prefill",), growth=True))}}
+    assert state_declaration_problems(_StubModel(_array(span=1, lookahead=1), kv_labels=labels)) == [
+        "Array 'kv'.lookahead: 1, and kv_labels()['kv']['main'] keys grow with the label's replies, whose last page's "
+        "entries read tokens not sampled yet; keys with growth=False stop at the prompt"
+    ]
+    assert state_declaration_problems(_StubModel(_array(span=1, lookahead=0), kv_labels=labels)) == []
+
+
+@pytest.mark.parametrize("array", [
+    lambda: _holed(lookahead=1), lambda: _holed(span=1, lookahead=1),
+], ids=["holed", "latent"])
+def test_a_latent_pool_takes_the_lookahead_too(array):
+    (pool, *_) = build_specs([array()])
+    assert pool.config.lookahead == 1
 
 
 def test_a_verify_step_on_a_keyed_walk_is_refused():
