@@ -2,7 +2,8 @@ model: "qwen3_8b"
 # Qwen3-8B with DeepSeek's DSpark drafter (deepseek-ai/dspark_qwen3_8b_block7: 5 Qwen3 layers
 # reading the streams entering target layers 2, 10, 18, 26 and 34, a block of 7, a Markov head).
 # Each decode step drafts 7 tokens and verifies them in the same step, synchronously: the next
-# step is planned once this one's tokens are out. Greedy replies are the plain model's, up to
+# step is planned once this one's tokens are out (`mode: asynchronous` plans it while this one
+# runs, on CUDA graphs and FA3 verify). Greedy replies are the plain model's, up to
 # near ties; temperature > 0 verifies by speculative sampling. A repetition_penalty is refused.
 # Off: drop `draft`. Docs: docs/mintlify/models/qwen.mdx#options.
 max_seq_len: 40960

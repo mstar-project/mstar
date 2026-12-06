@@ -347,6 +347,12 @@ class RopeManager(PositionManager):
         with self._lock:
             self._deferred.hold(correction)
 
+    def apply_held_corrections(self) -> None:
+        """Move every counter by every correction held, due or not, as `KVManager.apply_held_corrections` does."""
+        if self._deferred:
+            with self._lock:
+                self._deferred.apply_all(self.correct_len)
+
     def admit(self, step: PositionStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
             with self._lock:

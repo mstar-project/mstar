@@ -72,8 +72,12 @@ def _graphs(node_name: str = NODE) -> dict:
 
 
 class _Engine(SimpleNamespace):
-    """An engine stub the scheduler can collect in a set, as it does real engines."""
+    """An engine stub the scheduler can collect in a set, as it does real engines. Its nodes verify no drafts, so a
+    refused admit has no held correction to apply."""
     __hash__ = object.__hash__
+
+    def apply_held_corrections(self, node_name):
+        del node_name
 
 
 def _kept(tokens: int) -> KeptIds:

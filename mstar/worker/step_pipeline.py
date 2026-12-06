@@ -720,6 +720,8 @@ class StepPipeline:
             return
         self._teardown(self.in_flight_rids.union(referenced_rids))
         node, walk = batch.node_name, batch.graph_walk
+        # a request holding a verify correction not due yet can't be moved, and the retry reserves past what it keeps
+        self.engine_manager.get_engine(node).apply_held_corrections(node)
         batch_ids = set(batch.request_to_worker_graph)
         if not self.lockstep.follows(node) and self.preemption.preempt(node_batch):
             return

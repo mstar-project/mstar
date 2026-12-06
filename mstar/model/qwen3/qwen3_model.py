@@ -35,9 +35,10 @@ from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
-# the draft block's keys, and its one method
-DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens"})
+# the draft block's keys, its one method, and its modes
+DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens", "mode"})
 DSPARK = "dspark"
+SYNCHRONOUS, ASYNCHRONOUS = "synchronous", "asynchronous"
 
 
 class Qwen3Model(DeclaredDecoderModel):
@@ -50,12 +51,17 @@ class Qwen3Model(DeclaredDecoderModel):
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
         """``draft``: the deployment's ``model_kwargs.draft`` block, ``method: dspark``, the drafter checkpoint as
-        ``model`` (a hub id or a directory) and ``num_draft_tokens``; None decodes plainly."""
+        ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``: ``synchronous`` (the default) plans
+        each verify step once the last one's run is cut, ``asynchronous`` while it runs; None decodes plainly."""
         super().__init__(model_path_hf, cache_dir)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
         self.dspark = None if draft is None else self._dspark(draft)
+        mode = SYNCHRONOUS if draft is None else draft.get("mode", SYNCHRONOUS)
+        if mode not in (SYNCHRONOUS, ASYNCHRONOUS):
+            raise ValueError(f"draft.mode: {SYNCHRONOUS!r} or {ASYNCHRONOUS!r}, got {mode!r}")
+        self.asynchronous = mode == ASYNCHRONOUS
 
     def _dspark(self, draft: Mapping[str, Any]):
         """The DSpark drafter the draft block names, from its checkpoint's config alone, refused where its layers
@@ -173,9 +179,10 @@ class Qwen3Model(DeclaredDecoderModel):
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         if not self._k:
             return super().get_graph_walk_graphs()
-        # verifying synchronously: each step is planned once the last one's runs are cut and routed
+        # synchronous: each step is planned once the last one's runs are cut and routed; asynchronous: while it runs,
+        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`)
         return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
-                           async_scheduling=False)
+                           async_scheduling=self.asynchronous)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if not self._k:
@@ -193,11 +200,13 @@ class Qwen3Model(DeclaredDecoderModel):
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
         """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so the loop's room leaves
         ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it. A
-        one-token reply ends at its prompt step and runs no verify step."""
+        one-token reply ends at its prompt step and runs no verify step. Asynchronous, a step planned before the last
+        one's run is cut can run past the reply's end, ``k + 1`` entries further."""
         caps = super().get_loop_caps(**model_kwargs)
         if not self._k or self.get_max_output_tokens(**model_kwargs) <= 1:
             return caps
-        return {loop: cap + self._k for loop, cap in caps.items()}
+        past = 2 * self._k + 1 if self.asynchronous else self._k
+        return {loop: cap + past for loop, cap in caps.items()}
 
     def extra_checkpoints(self) -> tuple[str, ...]:
         # a cached prompt page holds the drafter's context too
@@ -277,4 +286,4 @@ class Qwen3Model(DeclaredDecoderModel):
             array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
             precision=precision, comm_group=tp_group, target=lm,
         )
-        return Qwen3LMSubmodule(lm, self.config, drafter=drafter)
+        return Qwen3LMSubmodule(lm, self.config, drafter=drafter, asynchronous=self.asynchronous)

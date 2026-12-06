@@ -16,7 +16,6 @@ from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKE
 from mstar.model.submodule_base import (  # noqa: E402
     ARNodeSubmodule,
     BatchedModelOutput,
-    DeviceLoopback,
     HostRows,
     TokenStop,
 )
@@ -175,10 +174,16 @@ def test_the_engine_refuses_a_cut_its_rows_would_not_reach():
     with pytest.raises(RuntimeError, match="combined walks \\['mixed'\\]"):
         Engine._verify_cut(mixed, "LLM", STOP, _handles(K))
     # a rows-only step would route one token a row and hand the cut no output to cut
-    looped = DeviceLoopback(walk="decode", signal="text_inputs", sampler="sampler", buffer="new_token")
-    with pytest.raises(RuntimeError, match="loops its token back on the device"):
-        Engine._verify_cut(None, "LLM", STOP, _handles(K), looped)
-    assert Engine._verify_cut(None, "LLM", STOP, _handles(K), looped._replace(walk="prefill")).k == K
+    def node(kept=frozenset(), inline=None):
+        return SimpleNamespace(device_loopback_signals=lambda walk: kept if walk == "decode" else frozenset(),
+                               inline_signals=lambda walk: (inline or {}) if walk == "decode" else {})
+
+    with pytest.raises(RuntimeError, match=r"keeps \['text_inputs'\] on the device"):
+        Engine._verify_cut(None, "LLM", STOP, _handles(K), node(kept=frozenset({"text_inputs"})))
+    with pytest.raises(RuntimeError, match=r"keeps \['text_inputs'\] on the device"):
+        Engine._verify_cut(None, "LLM", STOP, _handles(K), node(inline={"text_inputs": "new_token"}))
+    # a row that reads its input off the device and routes its run is cut
+    assert Engine._verify_cut(None, "LLM", STOP, _handles(K), node()).k == K
     assert Engine._verify_cut(None, "LLM", STOP, _handles(K)).k == K
 
 

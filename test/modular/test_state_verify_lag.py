@@ -4,10 +4,10 @@ A request then holds one correction per verify step still to settle, applied in 
 position counter alike. The commits are numbered alike on every TP rank, so every rank applies a count at the same
 admit.
 
-`RewindRun(lag=2)` stands in here for a node that verifies asynchronously, which no model runs yet: `_Node` runs each
-step in the engine's order over the real pool and counter. It checks the lengths the host keeps; where a step planned
-ahead places its entries on the device is the asynchronous mode's own. Lag 1 is every shipped model's rule, which
-`test_state_verify.py` and the GLM-5.2 MTP tests cover.
+`RewindRun(lag=2)` is a node that verifies asynchronously (`Engine._plan_verify_ahead`): `_Node` runs each step in the
+engine's order over the real pool and counter. It checks the lengths the host keeps; where a step planned ahead places
+its entries on the device is the resident tables' (`test_resident_verify.py`), so past lag 1 its steps stand for
+resident replays. Lag 1 is the synchronous rule, which `test_state_verify.py` and the GLM-5.2 MTP tests cover.
 """
 
 from __future__ import annotations
@@ -50,6 +50,9 @@ from mstar.engine.resources.step import BucketKey, SlotLease, StepHandle, Submod
 from mstar.engine.state import ArrayStep, settle
 from mstar.engine.state.adapters import RewindRun
 
+# a step's resident plan, which is all `RewindRun.begin` reads of it: past lag 1 it refuses a verify step without one
+_RESIDENT = object()
+
 
 class _Node:
     """One node verifying on one array over the real KV pool and position counter, its verify run settling ``lag``
@@ -87,9 +90,14 @@ class _Node:
             segments=list(segments), steps={"kv": KVStep(segments=segments), "rope": PositionStep(segments=segments)},
             state={"kv": ArrayStep(verify=verify)},
         )
-        step.set_ctx(StepContext(request_ids=tuple(rows), graph_walk="decode", slot=0, capture=False))
+        ctx = StepContext(request_ids=tuple(rows), graph_walk="decode", slot=0, capture=False)
+        step.set_ctx(ctx)
         assert self.runner.admit(step).ok
         self.runner.plan(step)
+        if self.h.verify.lag > 1:
+            # past lag 1 a verify step places its block off the device's lengths, on resident tables: the pool here
+            # plans on the host, and the handle begins as on a resident step
+            ctx.resident = _RESIDENT
         h = self.h
         h.begin_step(step)
         k = torch.randn(span * len(rows), HEADS, DIM)
@@ -253,10 +261,10 @@ def test_a_handle_commit_that_raises_counts_no_commit():
     kv = _StubKV()
     h = _handle(kv=kv)
     h.verify = RewindRun(h, kv, lag=2)
-    _verify(h, [3, 2])
+    _verify(h, [3, 2], _step(h, ctx=_resident()))
     step = SubmoduleStep(segments=[Segment(1, "main", SPAN), Segment(1, "main", SPAN)],
                          state={"kv": ArrayStep(verify=True)})
-    step.set_ctx(_ctx(rows=(1,)))
+    step.set_ctx(_resident(rows=(1,)))
     with pytest.raises(AssertionError, match="two rows of request 1"):
         _verify(h, [2, 3], step)
     assert h.verify.commits == 1 and not kv.corrections[0].due()
@@ -280,20 +288,80 @@ def test_the_eager_count_tables_outlive_the_lag(monkeypatch):
     )
 
 
-def test_a_lag_past_its_capture_slot_s_reuse_raises_and_never_reads_a_later_step_s_counts():
-    """A captured step's table is its slot's, which every step on that slot and bucket reuses. A node that lags two
-    commits needs two slots a bucket, or the read refuses the table."""
+def _resident(rows=(1, 2), lease=None) -> StepContext:
+    """A step on resident tables, as every verify step past lag 1 is: eager, or with ``lease`` a capture slot's."""
+    ctx = _ctx(rows, lease=lease)
+    ctx.resident = _RESIDENT
+    return ctx
+
+
+def test_past_lag_one_each_commit_lands_its_counts_in_a_table_the_next_step_on_its_slot_leaves_alone():
+    """A captured step's table is its slot's, which the next step on that slot and bucket reuses before this step's
+    correction falls due at lag 2: a step planned ahead and thrown away lets the one after it take the slot. Each
+    commit copies its counts to a table of its own, which its correction reads."""
     kv = _StubKV()
     h = _handle(kv=kv)
     h.verify = RewindRun(h, kv, lag=2)
     lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
     _verify(h, [3, 2], _step(h, ctx=_ctx(lease=lease, capture=True)))
-    for _ in range(2):
-        _verify(h, [], _step(h, ctx=_ctx(lease=lease)))
-    first, _ = kv.corrections
-    assert first.due()
-    with pytest.raises(RuntimeError, match="the count table of verify step 2 was overwritten by step 3"):
+    slot = h.verify._tables[(0, lease.bucket)]
+    for kept in ([3, 2], [1, 4]):
+        # what each replay's graph settles into its slot's staging
+        slot.staging.copy_(torch.tensor(kept))
+        _verify(h, [], _step(h, ctx=_resident(lease=lease)))
+    first, second = kv.corrections
+    assert first.due() and not second.due()
+    assert [first.delta(r) for r in (1, 2)] == [3 - SPAN, 2 - SPAN]
+    assert [second.delta(r) for r in (1, 2)] == [1 - SPAN, 4 - SPAN]
+
+
+def test_a_landed_table_read_after_its_commit_s_turn_came_round_again_raises():
+    """Commit c's table is commit c + lag's too, whose admit applies c's correction first: a read past that refuses."""
+    kv = _StubKV()
+    h = _handle(kv=kv)
+    h.verify = RewindRun(h, kv, lag=2)
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
+    _verify(h, [3, 2], _step(h, ctx=_ctx(lease=lease, capture=True)))
+    for _ in range(3):
+        _verify(h, [], _step(h, ctx=_resident(lease=lease)))
+    first, _, _ = kv.corrections
+    with pytest.raises(RuntimeError, match="the count table of verify step 2 was overwritten by step 4"):
         first.delta(1)
+
+
+def test_past_lag_one_a_verify_step_planned_on_the_host_is_refused():
+    """Its rows' host lengths count the entries the steps before it may not keep; only a resident replay places its
+    block off the device's lengths. A capture plans nothing it runs."""
+    def lagged():
+        kv = _StubKV()
+        h = _handle(kv=kv)
+        h.verify = RewindRun(h, kv)
+        h.verify.set_lag(2)
+        return h
+
+    with pytest.raises(ValueError, match="planned on the host at lag 2"):
+        _verify(lagged(), [1, 1])
+    h = lagged()
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
+    _verify(h, [1, 1], _step(h, ctx=_ctx(lease=lease, capture=True)))
+    _verify(h, [], _step(h, ctx=_resident(lease=lease)))
+    with pytest.raises(ValueError, match="lag is 0"):
+        h.verify.set_lag(0)
+
+
+def test_apply_held_settles_every_request_now_and_its_next_admit_applies_nothing_twice(monkeypatch):
+    """A refused admit's way out at lag 2: every request holds its last step's correction not due yet, so none can be
+    moved to make room, and no step commits to make it due."""
+    node = _Node(monkeypatch, lag=2)
+    node.step(kept=[1, 3])
+    node.step(kept=[2, 2])
+    assert node.held() == [{"a", "b"}, {"a", "b"}] and node.kv.in_step("a")
+    node.h.verify.apply_held()
+    assert node.held() == [] and not node.rope._deferred and not node.kv.in_step("a")
+    assert (node.length("a"), node.length("b")) == (3, 5)
+    node.step()
+    node.step()
+    assert (node.length("a"), node.length("b")) == (5, 7)
 
 
 # Offloads, drops and TP followers

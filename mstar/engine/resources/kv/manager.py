@@ -3139,6 +3139,12 @@ class KVManager(AttentionResource):
         with self._lock:
             self._deferred.hold(correction)
 
+    def apply_held_corrections(self) -> None:
+        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`)."""
+        if self._deferred:
+            with self._lock:
+                self._deferred.apply_all(self.correct_len)
+
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
         speculative verify step commits its whole block and its rejected tail

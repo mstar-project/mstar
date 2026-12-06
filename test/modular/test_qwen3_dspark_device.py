@@ -152,7 +152,12 @@ class _ProbedDriver(Driver):
 
 
 def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, force: _Force | None = None):
+    """``model``'s replies, driven a step at a time. An asynchronous node's captured steps read each anchor on the
+    device and settle two commits late, as when planned ahead; `Driver` plans each once the last is cut, which the
+    lag allows."""
     probe = _Probe() if model.dspark is not None else None
+    # the rows of each step whose anchors were read off the sampler's slot masters
+    device_reads: list[int] = []
 
     def edit(sub):
         if prepare is not None:
@@ -161,9 +166,19 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
             force(sub)
         if probe is not None:
             probe(sub)
+        real = sub.loopback_tokens
+
+        def loopback_tokens(engine_inputs):
+            device_reads.append(len(engine_inputs.request_ids))
+            return real(engine_inputs)
+
+        sub.loopback_tokens = loopback_tokens
 
     eng, sub = engine(model, device="cuda", dtype=torch.bfloat16, prepare=edit, warmup=captured)
+    ahead = captured and getattr(model, "asynchronous", False)
+    assert [run.lag for run in eng._verify_runs.get("LLM", ())] == ([2] if ahead else [1] if model.dspark else [])
     driver = _ProbedDriver(eng, model, probe, force)
+    driver.device_reads = device_reads
     for rid, prompt in prompts.items():
         driver.add(rid, prompt, MAX)
     for group in ([list(prompts)] if batched else [[rid] for rid in prompts]):
@@ -203,11 +218,28 @@ def _check_tokens(ref, prompts, out) -> None:
             assert float(logp.max() - logp[token]) <= MARGIN, (rid, j, token, int(logp.argmax()), got)
 
 
-@pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
-def test_greedy_tokens_and_drafts_match_a_dense_recomputation(tmp_path, captured):
+MODES = [
+    pytest.param(False, "synchronous", id="eager"),
+    pytest.param(True, "synchronous", id="captured"),
+    pytest.param(True, "asynchronous", id="captured-async"),
+]
+
+
+def _check_device_reads(driver, mode: str) -> None:
+    """An asynchronous node's verify rows read their anchor on the device from their second step on; a synchronous
+    node's read it routed."""
+    if mode == "asynchronous":
+        assert sum(driver.device_reads) >= len(driver.accepted) - len(PROMPTS) - 1, driver.device_reads
+    else:
+        assert not driver.device_reads
+
+
+@pytest.mark.parametrize("captured, mode", MODES)
+def test_greedy_tokens_and_drafts_match_a_dense_recomputation(tmp_path, captured, mode):
     target, dspark = _checkpoints(tmp_path)
-    model = make_model(target, dspark, K)
+    model = make_model(target, dspark, K, mode)
     driver, sub = _run(model, PROMPTS, captured)
+    _check_device_reads(driver, mode)
     ref = _oracle(model, sub)
     _check_tokens(ref, PROMPTS, driver.out)
     checked = 0
@@ -222,14 +254,15 @@ def test_greedy_tokens_and_drafts_match_a_dense_recomputation(tmp_path, captured
     assert checked >= 2 * len(PROMPTS)
 
 
-@pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
-def test_accepted_blocks_keep_what_the_next_steps_attend(tmp_path, captured):
+@pytest.mark.parametrize("captured, mode", MODES)
+def test_accepted_blocks_keep_what_the_next_steps_attend(tmp_path, captured, mode):
     """The oracle's continuation as drafts: blocks are mostly accepted whole, and the tokens still follow the margin
     rule, so each settle kept the entries the next steps attend, at their positions."""
     target, dspark = _checkpoints(tmp_path)
-    model = make_model(target, dspark, K)
+    model = make_model(target, dspark, K, mode)
     force = _Force(model)
     driver, sub = _run(model, PROMPTS, captured, force=force)
+    _check_device_reads(driver, mode)
     _check_tokens(_oracle(model, sub), PROMPTS, driver.out)
     assert sum(driver.accepted) >= K * len(driver.accepted) // 2, driver.accepted
 
@@ -246,12 +279,12 @@ def test_plain_decode_on_the_device_matches_the_recomputation(tmp_path, captured
 CHAIN_PROMPTS = {**PROMPTS, 5: [4]}
 
 
-@pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
-def test_a_chain_exercises_every_accepted_count(tmp_path, captured):
+@pytest.mark.parametrize("captured, mode", MODES)
+def test_a_chain_exercises_every_accepted_count(tmp_path, captured, mode):
     """The target's next token is u + 1, or u + 2 after a multiple of 5; the drafter proposes u + 1, so a block is
     accepted up to its first skip. The tokens and every step's accepted counts are the pure-Python chain's."""
     target, dspark = _checkpoints(tmp_path, markov_rank=VOCAB)
-    model = make_model(target, dspark, K)
+    model = make_model(target, dspark, K, mode)
     driver, _ = _run(model, CHAIN_PROMPTS, captured, prepare=_chain)
     want_out, want_accepted = _chain_run(CHAIN_PROMPTS)
     assert driver.out == want_out

@@ -1388,14 +1388,27 @@ class Rewind(OpBinding):
 class _CountTable:
     """A verify step's counts on the host, row 0 the step's number and row r the count of its row r, copied there
     from ``staging`` on the device by a copy a capture records. Past its rows it holds every one of ``ranks`` TP
-    ranks' counts, where the debug compare gathers them. ``landed`` is recorded right after the copies, in the graph
-    when captured, so a read waits for the counts and not for the rest of the forward."""
+    ranks' counts, where the debug compare gathers them, gathered on the device into ``gathered`` too. ``landed`` is
+    recorded right after the copies, in the graph when captured, so a read waits for the counts and not for the rest
+    of the forward."""
 
     def __init__(self, rows: int, ranks: int, device: torch.device):
         self.rows, self.ranks = rows, ranks
         self.host = torch.zeros(1 + rows * (1 + ranks), dtype=torch.int64, pin_memory=device.type == "cuda")
         self.staging = torch.zeros(rows, dtype=torch.int64, device=device)
+        self.gathered = torch.zeros(rows * ranks, dtype=torch.int64, device=device) if ranks else None
         self.landed = torch.cuda.Event(external=True) if device.type == "cuda" else None
+
+    def land(self, source: "_CountTable", number: int, rows: int) -> None:
+        """Copy ``source``'s counts of a step of ``rows`` rows, numbered ``number``, from the device, on the current
+        stream: behind the step that settled them."""
+        self.host[0] = number
+        self.host[1:rows + 1].copy_(source.staging[:rows], non_blocking=True)
+        if self.ranks:
+            start = 1 + self.rows
+            self.host[start:start + rows * self.ranks].copy_(source.gathered[:rows * self.ranks], non_blocking=True)
+        if self.landed is not None:
+            self.landed.record()
 
 
 class _Counts:
@@ -1449,13 +1462,17 @@ class RewindRun(VerifyRun):
     this one's counts are on the host, so they apply at the next admit, and 2 where it is planned while this one runs,
     so a request holds this step's correction and the next one's. The commits are numbered the same on every TP rank,
     so every rank applies a count at the same admit. Lag 2 only moves the host's lengths: it is right where the step
-    planned ahead places its entries after the ones this step kept, on the device, and every model today runs lag 1."""
+    planned ahead places its entries after the ones this step kept, on the device, which the engine checks before it
+    sets it (`Engine._plan_verify_ahead`, a node verifying on resident tables).
+
+    At lag 2 a step's counts also go, at its commit, to a host table of that commit's own (`_CountTable.land`), which
+    its correction reads. A step planned ahead on a capture slot and thrown away lets the step after it take this
+    step's slot, and its replay writes that slot's table before this correction applies."""
 
     def __init__(self, handle: ArrayHandle, kv: Any, lag: int = 1):
         super().__init__(handle)
-        if lag < 1:
-            raise ValueError(f"a verify step's correction falls due at an admit after its commit, and lag is {lag}")
-        self.lag = lag
+        self.lag = 1
+        self.set_lag(lag)
         # the array's steps committed outside capture
         self.commits = 0
         self._kv = kv
@@ -1471,6 +1488,21 @@ class RewindRun(VerifyRun):
         self._ctx = None
         self._settled = False
 
+    def set_lag(self, lag: int) -> None:
+        """Let each later step's correction fall due ``lag`` commits after its own. A correction already held keeps
+        its own."""
+        if lag < 1:
+            raise ValueError(f"a verify step's correction falls due at an admit after its commit, and lag is {lag}")
+        self.lag = lag
+
+    def apply_held(self) -> None:
+        """Apply every correction the array's resources hold, due or not, on every TP rank alike: after a refused
+        admit, where at a lag past 1 the requests holding one not due can't be moved to make room, and no step commits
+        to make it due."""
+        self._kv.apply_held_corrections()
+        if self.handle.positions is not None:
+            self.handle.positions.apply_held_corrections()
+
     def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
         self._table = None
         if not declared.verify:
@@ -1479,6 +1511,10 @@ class RewindRun(VerifyRun):
         if ctx.repeats > 1:
             raise refusal(f"a verify step whose capture replays {ctx.repeats} times, and its count table holds one "
                           "step's counts")
+        if self.lag > 1 and not ctx.capture and ctx.resident is None:
+            raise refusal(f"a verify step planned on the host at lag {self.lag}: its rows' host lengths still count "
+                          "the entries the steps before it may not keep, and only a resident replay places its block "
+                          "off the device's")
         if not ctx.replays:
             self._check(declared, segments)
         _refuse_keyed_rows(self.handle, self._kv, segments, ctx)
@@ -1535,6 +1571,7 @@ class RewindRun(VerifyRun):
         if self._ranks:
             # on the forward's stream, where every rank reaches it between the model's own collectives
             gathered = self._group.all_gather(self._table.staging[:rows], dim=0)
+            self._table.gathered[:gathered.numel()].copy_(gathered)
             start = 1 + self._table.rows
             self._table.host[start:start + gathered.numel()].copy_(gathered, non_blocking=True)
         if self._table.landed is not None:
@@ -1557,12 +1594,20 @@ class RewindRun(VerifyRun):
                 rows[segment.request_id] = row
         if rows:
             spans = tuple(segment.span for segment in self._segments)
+            table = self._table
+            if self.lag > 1:
+                # Commit c's correction applies at the admit of commit c + lag's step, before that step's commit takes
+                # this table again.
+                key = ("landed", self.commits % self.lag, table.rows)
+                landed = self._tables.get(key)
+                if landed is None:
+                    landed = self._tables[key] = _CountTable(table.rows, self._ranks, self._device)
+                landed.land(table, self._number, len(spans))
+                table = landed
             # One object for the step, which both resources hold until they apply it, held before this commit counts:
             # the resources' check that a row holds no correction its step's admit should have applied reads the
             # clock that admit read.
-            counts = _Counts(
-                self._table, self._number, self._segments[0].label, spans, rows, self, self.commits + self.lag,
-            )
+            counts = _Counts(table, self._number, self._segments[0].label, spans, rows, self, self.commits + self.lag)
             self._kv.defer_correct_len(counts)
             if self.handle.positions is not None:
                 self.handle.positions.defer_correct_len(counts)

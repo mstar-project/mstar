@@ -385,6 +385,10 @@ class ResidentPlanner:
     def covers(self, bucket: BucketKey) -> bool:
         return bucket.graph_walk in self.walks
 
+    def host_planned(self, walk: str) -> list[BucketKey]:
+        """The captured buckets of ``walk`` whose steps still plan a resource on the host (`host_plan_free`)."""
+        return sorted((b for b in self._streams if b.graph_walk == walk and b not in self.host_plan_free), key=repr)
+
     # Slots
 
     def slot_of(self, rid: int) -> int | None:

@@ -674,8 +674,9 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     Given a ``drafter`` (speculative decoding), every decode step verifies drafts: each row runs its last token and the
     drafter's ``k`` drafts, ``k + 1`` entries of the array, and keeps ``accepted + 1`` of them (`_verify`). The model
     declares the array's ``verify_span`` of ``k + 1`` and ``Sampler(verify=k)``. A decode row reads its token routed,
-    the last of the run the engine's token cut emitted (`TokenStop.verify_walk`), so nothing loops back on the device,
-    and no step mixes a prompt into decode. The drafter is a module with:
+    the last of the run the engine's token cut emitted (`TokenStop.verify_walk`), and no step mixes a prompt into
+    decode. ``asynchronous`` instead reads it off the sampler's slot master, where the verify put it, so the engine
+    can plan a step while the one before it runs; the run is still routed, for the cut. The drafter is a module with:
 
     - ``k``, the drafts a step, and ``taps``, the decoder layers whose entering streams it reads;
     - ``propose(anchor [n]) -> drafts [n, k]``, run first in a verify step, whose adds are scratch;
@@ -685,15 +686,20 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     KV_CACHE = KV_CACHE
     # the drafts a decode row verifies: the drafter's k, 0 on a node without one
     _drafts: int = 0
+    # whether a verify row reads its token off the sampler's slot master instead of the routed run
+    _asynchronous: bool = False
 
     def __init__(
         self, model: torch.nn.Module, config: Any, encoders: Sequence[MediaEncoder] = (), text_prompts: bool = True,
-        drafter: torch.nn.Module | None = None,
+        drafter: torch.nn.Module | None = None, asynchronous: bool = False,
     ):
         super().__init__(model, config, encoders, text_prompts)
         self.drafter = drafter
         if drafter is None:
+            if asynchronous:
+                raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
             return
+        self._asynchronous = asynchronous
         if encoders:
             raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
                              f"encoders {[e.node for e in encoders]}")
@@ -703,8 +709,26 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
 
     @functools.cached_property
     def device_loopback(self) -> DeviceLoopback | None:
-        # a verify row's token is the last of its routed run
-        return None if self._drafts else self._decode_loopback()
+        # a synchronous verify row's token is the last of its routed run
+        return None if self._drafts and not self._asynchronous else self._decode_loopback()
+
+    def device_loopback_signals(self, graph_walk: str) -> frozenset[str]:
+        # a verify step routes its run, which the engine's token cut ends, and only its next token stays on the device
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return frozenset()
+        return super().device_loopback_signals(graph_walk)
+
+    def inline_signals(self, graph_walk: str) -> dict[str, str]:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            return {}
+        return super().inline_signals(graph_walk)
+
+    def uniform_row_inputs(self, graph_walk: str, has_loopback: bool = False) -> ARNodeInputs | None:
+        if self._drafts and graph_walk == self.DECODE_WALK:
+            # a verify row's block, its anchor read in `preprocess`
+            return ARNodeInputs(input_seq_len=self._drafts + 1) if has_loopback and self.reads_loopback(
+                graph_walk) else None
+        return super().uniform_row_inputs(graph_walk, has_loopback)
 
     def enable_repeats(self, walks: Collection[str]) -> None:
         if self._drafts and self.DECODE_WALK in walks:
@@ -742,6 +766,8 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
         has_loopback: bool = False, **kwargs: Any,
     ) -> ARNodeInputs:
         if self._drafts and graph_walk == self.DECODE_WALK:
+            if has_loopback and self.reads_loopback(graph_walk):
+                return ARNodeInputs(input_seq_len=self._drafts + 1)
             # the anchor is the last token the row emitted: its prompt's sample, or its last run's
             return ARNodeInputs(input_seq_len=self._drafts + 1, input_ids=inputs["text_inputs"][0].reshape(-1)[-1:])
         return super().prepare_inputs(graph_walk, fwd_info, inputs, has_loopback, **kwargs)

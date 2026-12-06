@@ -103,14 +103,14 @@ def write_checkpoints(root: Path, target: dict | None = None, dspark: dict | Non
     return paths[0], paths[1]
 
 
-def draft_block(dspark: Path, k: int) -> dict:
-    return {"method": "dspark", "model": str(dspark), "num_draft_tokens": k}
+def draft_block(dspark: Path, k: int, mode: str = "synchronous") -> dict:
+    return {"method": "dspark", "model": str(dspark), "num_draft_tokens": k, "mode": mode}
 
 
-def make_model(target: Path, dspark: Path | None = None, k: int | None = None):
+def make_model(target: Path, dspark: Path | None = None, k: int | None = None, mode: str = "synchronous"):
     from mstar.model.qwen3.qwen3_model import Qwen3Model
 
-    return Qwen3Model(str(target), draft=None if k is None else draft_block(dspark, k))
+    return Qwen3Model(str(target), draft=None if k is None else draft_block(dspark, k, mode))
 
 
 def init_random(module: torch.nn.Module, seed: int) -> None:

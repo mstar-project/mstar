@@ -656,9 +656,13 @@ Install with ``pip install -e '.[qwen3]'`` and serve with ``mstar serve qwen3_8b
 
 **Speculative decoding.** ``configs/qwen3_8b_dspark.yaml`` (and ``_tp2``) adds DeepSeek's
 DSpark drafter (``deepseek-ai/dspark_qwen3_8b_block7``) under ``model_kwargs.draft``
-(``method: dspark``, ``model``, ``num_draft_tokens``): each decode step drafts
-``num_draft_tokens`` (``k``) tokens and verifies them in the same step, and the next step
-is planned once this one's tokens are out (synchronously). A sampled reply is distributed
+(``method: dspark``, ``model``, ``num_draft_tokens``, ``mode``): each decode step drafts
+``num_draft_tokens`` (``k``) tokens and verifies them in the same step. With ``mode:
+synchronous`` (the default) the next step is planned once this one's tokens are out; with
+``mode: asynchronous`` it is planned while this one runs, reading its first token and each
+row's length on the device, and a request gets ``2k + 1`` fewer tokens of room instead of
+``k``. Asynchronous needs CUDA graphs and resident planning on the verify walk, with FA3
+verify, and startup says why if not. A sampled reply is distributed
 as the plain model's; a greedy reply is the plain model's up to near ties, which a verify
 step's other row counts can round the other way. The drafter's five layers are layers of
 the target's KV pool (36 + 5), so ``resources.kv_cache.max_num_pages`` sizes both and a

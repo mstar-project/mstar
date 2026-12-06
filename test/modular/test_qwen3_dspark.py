@@ -109,11 +109,17 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(ckpt, k, first_wrong,
     assert accepted[want] >= len(driver.accepted) - len(PROMPTS), accepted
 
 
-def test_the_real_drafter_decodes_plain_greedy(ckpt):
+@pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
+def test_the_real_drafter_decodes_plain_greedy(ckpt, mode):
+    """Asynchronous here is its node on the host's plan: no capture keeps the sampler's slot masters, so a row reads
+    its anchor routed and the engine never plans a step ahead (`test_qwen3_dspark_device.py` runs it captured)."""
     target, dspark = ckpt
-    out, driver = decode(make_model(target, dspark, 3), PROMPTS, MAX)
+    out, driver = decode(make_model(target, dspark, 3, mode), PROMPTS, MAX)
     assert out == _replies(_references(target))
     assert driver.accepted
+    # the engine knows the node's verify walk is scheduled ahead, and with nothing captured never sets its lag
+    assert driver.eng._verify_ahead == ({"LLM"} if mode == "asynchronous" else set())
+    assert driver.eng._verify_runs["LLM"] and all(run.lag == 1 for run in driver.eng._verify_runs["LLM"])
 
 
 def test_a_stop_id_inside_a_block_ends_the_reply_there(tmp_path):
@@ -221,6 +227,29 @@ def test_drafting_turns_off_mixed_steps_combined_walks_rebuilds_and_async_planni
     assert sub.token_stop.verify_walk == "decode" and not sub.token_stop.runtime_check
 
 
+def test_asynchronous_drafting_plans_ahead_reading_each_anchor_on_the_device_and_routing_each_run(ckpt):
+    from mstar.graph.base import Loop
+
+    target, dspark = ckpt
+    model = make_model(target, dspark, 3, "asynchronous")
+    for walk in model.get_graph_walk_graphs().values():
+        assert (walk.section if isinstance(walk, Loop) else walk).enable_async_scheduling
+    sub = build_node(model)
+    assert sub.device_loopback is not None and sub.device_loopback.covers("decode")
+    # the run goes to the host for the engine's cut; only the next anchor stays on the device
+    assert sub.device_loopback_signals("decode") == frozenset() and sub.inline_signals("decode") == {}
+    # where the sampler keeps no slot masters (no capture) a row brings its anchor routed
+    sub.reads_loopback = lambda walk: False
+    assert sub.uniform_row_inputs("decode", has_loopback=True) is None
+    sub.reads_loopback = lambda walk: True
+    row = sub.uniform_row_inputs("decode", has_loopback=True)
+    assert row.input_ids is None and row.input_seq_len == 4
+    looped = sub.prepare_inputs("decode", None, {"text_inputs": []}, has_loopback=True)
+    assert looped.input_ids is None and looped.input_seq_len == 4
+    routed = sub.prepare_inputs("decode", None, {"text_inputs": [torch.tensor([7, 8, 9])]}, has_loopback=False)
+    assert routed.input_ids.tolist() == [9] and routed.input_seq_len == 4
+
+
 def test_a_verify_step_leaves_k_positions_of_room_under_the_context(ckpt):
     """The loop's cap leaves the block's k scratch positions past the reply's budget inside the context."""
     target, dspark = ckpt
@@ -230,6 +259,11 @@ def test_a_verify_step_leaves_k_positions_of_room_under_the_context(ckpt):
     }
     # a one-token reply ends at its prompt step, so a prompt k short of the context still fits
     assert drafting.get_loop_caps(max_output_tokens=1) == plain.get_loop_caps(max_output_tokens=1)
+    # planned ahead, one more block can run past the reply's end before its cut is known
+    ahead = make_model(target, dspark, 3, "asynchronous")
+    assert ahead.get_loop_caps(max_output_tokens=10) == {
+        loop: cap + 7 for loop, cap in plain.get_loop_caps(max_output_tokens=10).items()
+    }
 
 
 def test_the_prefix_root_names_the_drafters_checkpoint(ckpt):
@@ -308,7 +342,8 @@ def test_a_format_or_option_the_drafter_doesnt_implement_is_refused(change, mess
     ({"num_draft_tokens": 0}, "int >= 1"),
     ({"num_draft_tokens": 5}, "1 to its block_size 4"),
     ({"model": None}, "name the drafter checkpoint"),
-    ({"mode": "async"}, "a block of"),
+    ({"lag": 2}, "a block of"),
+    ({"mode": "async"}, "'synchronous' or 'asynchronous', got 'async'"),
 ])
 def test_a_draft_block_qwen3_cant_serve_is_refused(ckpt, draft, message):
     from mstar.model.qwen3.qwen3_model import Qwen3Model

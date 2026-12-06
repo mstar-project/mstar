@@ -130,6 +130,11 @@ class _SchedEngine(_Engine):
         self.offloaded = list(offloaded)
         self.holders = set(holders)
         self.dropped = set(dropped)
+        # nodes whose held verify corrections a refused admit applied, in order
+        self.settled = []
+
+    def apply_held_corrections(self, node_name):
+        self.settled.append(node_name)
 
     def evictable(self, node_name, resources=None):
         del node_name, resources
@@ -209,7 +214,7 @@ def test_offloading_requeues_without_evicting():
     assert sorted(worker._graph_runtime.pushed_back) == ["r0", "r1"]
     # nothing to evict: the rid is already on its way to the host, and
     # `check_ready` gates the retry on reloading it
-    assert _engine(worker).offloaded == []
+    assert _engine(worker).offloaded == [] and _engine(worker).settled == []
     assert worker.admission.held_until == {}
 
 
@@ -223,6 +228,8 @@ def test_allocation_failure_still_evicts():
 
     # the set has to reach the teardown: it is what the teardown spares
     assert spared == [frozenset({"spec_rid"})]
+    # before the eviction: a request holding a verify correction not due yet can't be moved
+    assert _engine(worker).settled == ["node"]
     assert _engine(worker).offloaded == ["holder"]
     # exactly one push-back per request: the delegation must not double up
     assert sorted(worker._graph_runtime.pushed_back) == ["r0", "r1"]

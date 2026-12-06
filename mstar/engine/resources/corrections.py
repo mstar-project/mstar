@@ -71,6 +71,14 @@ class HeldCorrections:
             for rid in list(left):
                 self._apply(correction, left, rid, move)
 
+    def apply_all(self, move: Move) -> None:
+        """Apply every move, due or not, in step order. A read of one not due waits for its step's counts. At a lag
+        past 1 a refused admit's way out: a request holding a move not due can't be moved, and no step commits to
+        make it due."""
+        for correction, left in list(self._held.items()):
+            for rid in list(left):
+                self._apply(correction, left, rid, move)
+
     def apply_request(self, rid: str, move: Move) -> None:
         """Apply the request's due moves, in step order."""
         for correction, left in list(self._held.items()):
