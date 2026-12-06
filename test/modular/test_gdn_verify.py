@@ -487,7 +487,7 @@ def test_a_pool_that_keeps_prefix_snapshots_is_refused_at_bind(kept):
     count by a verify step's whole block, since the settle's kept counts stay on the device: a verifying Value
     refuses a pool that keeps snapshots. The same YAML on an engine that keeps no prefix cache for the pool binds."""
     pool_spec = _pool_spec()
-    pool_spec.apply_yaml_overrides(prefix_slots=4)
+    pool_spec.apply_yaml_overrides(prefix_slots=2)
     pool = RecurrentStatePool.build(pool_spec, EngineResourceInfo(
         device=CPU, prefix_caches=frozenset({POOL}) if kept else frozenset(),
     ))
@@ -497,6 +497,6 @@ def test_a_pool_that_keeps_prefix_snapshots_is_refused_at_bind(kept):
         manager.bind_verify(K + 1)
         assert manager._verify_span == K + 1
         return
-    with pytest.raises(ValueError, match="verify_span 4, and its pool keeps 4 prefix snapshots"):
+    with pytest.raises(ValueError, match="verify_span 4, and the pool keeps 2 prefix snapshots"):
         manager.bind_verify(K + 1)
     assert manager._verify_span == 1

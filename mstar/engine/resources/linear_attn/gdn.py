@@ -637,7 +637,7 @@ class GDNManager(LinearAttnManager):
             return f"the node runs on {self._world_size} ranks, and no test covers the verify rerun on more than one"
         if self._pool is not None and self._pool.config.prefix_slots:
             # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them
-            return (f"its pool keeps {self._pool.config.prefix_slots} prefix snapshots (prefix_slots), placed at each "
+            return (f"the pool keeps {self._pool.config.prefix_slots} prefix snapshots (prefix_slots), placed at each "
                     "row's token count, and the pool's commit counts a verify step's whole block, rejected tokens "
                     "included")
         try:
