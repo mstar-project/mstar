@@ -479,3 +479,24 @@ def test_a_node_on_more_than_one_rank_is_refused_at_bind():
     two = SimpleNamespace(world_size=2, tp_group=one, sp_group=one)
     with pytest.raises(ValueError, match="runs on 2 ranks"):
         _build(comm_group=two)
+
+
+@pytest.mark.parametrize("kept", [True, False])
+def test_a_pool_that_keeps_prefix_snapshots_is_refused_at_bind(kept):
+    """The pool places its prefix snapshots at each row's token count (`SlotState.tokens`), and its commit moves that
+    count by a verify step's whole block, since the settle's kept counts stay on the device: a verifying Value
+    refuses a pool that keeps snapshots. The same YAML on an engine that keeps no prefix cache for the pool binds."""
+    pool_spec = _pool_spec()
+    pool_spec.apply_yaml_overrides(prefix_slots=4)
+    pool = RecurrentStatePool.build(pool_spec, EngineResourceInfo(
+        device=CPU, prefix_caches=frozenset({POOL}) if kept else frozenset(),
+    ))
+    _, manager = _build(verifying=False)
+    manager.bind_dependencies({POOL: pool})
+    if not kept:
+        manager.bind_verify(K + 1)
+        assert manager._verify_span == K + 1
+        return
+    with pytest.raises(ValueError, match="verify_span 4, and its pool keeps 4 prefix snapshots"):
+        manager.bind_verify(K + 1)
+    assert manager._verify_span == 1
