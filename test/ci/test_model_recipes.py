@@ -27,7 +27,7 @@ INSTALL = re.compile(r'<InstallCommand extras="([\w,-]+)"')
 SHARED_EXTRAS = {
     "asr": ("whisper_large", "qwen3_asr", "higgs_audio", "canary", "parakeet", "nemotron_asr"),
     "audio": ("omnilingual_asr",),
-    "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr"),
+    "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b", "deepseek_ocr", "unlimited_ocr"),
     "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
     "glm": ("glm52", "glm5_next"),
     "flux2_klein": ("z_image_turbo",),
@@ -51,6 +51,7 @@ MODEL_OPTIONS = {
     "kokoro": {"voice"}, "orpheus": {"voice"}, "voxcpm2": {"instruct", "instructions"},
     "whisper_large": {"language"}, "qwen3_asr": {"language"}, "canary": {"language"},
     "parakeet": {"language"}, "nemotron_asr": {"language"},
+    "unlimited_ocr": {"max_output_tokens"},
 }
 
 # Native wire modalities for the deployments with /generate examples. V-JEPA
@@ -58,7 +59,7 @@ MODEL_OPTIONS = {
 NATIVE_OUTPUTS = {
     "text": ("command_a_plus", "glm52", "glm5_next", "ripple_65b", "muse_glimmer", "qwen3_8b", "qwen3_5",
              "qwen3_8", "phi4mm", "qwen3_omni", "minicpm_o", "nemotron_duplex", "cosmos3_edge",
-             "deepseek_ocr"),
+             "deepseek_ocr", "unlimited_ocr"),
     "audio": ("qwen3_tts", "cosyvoice3", "fish_s2_pro", "qwen3_omni", "minicpm_o", "nemotron_duplex",
               "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_super"),
     "video": ("wan22", "vjepa2", "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_droid", "cosmos3_edge",

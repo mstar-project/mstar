@@ -49,7 +49,7 @@ A layer never touches the storage directly. It reads through a `Read` that the m
 
 <MasksFigure caption="Which entries a query in this step can see under each mask. Block() reads an array with max_len=0, which holds only this step’s entries." />
 
-The mask also tells the engine what the model never says outright. Under `Window(size)`, entries `size` or more behind the query can't be seen again, so the engine can free them. `Causal` and `Window` only look back, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. On each walk, a layer reads through exactly one read, and a layer that two reads claim fails at load.
+The mask also tells the engine what the model never says outright. Under `Window(size)`, entries `size` or more behind the query can't be seen again, so the engine can free them. `Window(size, prompt=True)` also sees the row's whole prompt, the entries its layout lays out on the label, so the engine frees none of the row's entries. `Causal` and a `Window` without `prompt` only look back, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. On each walk, a layer reads through exactly one read, and a layer that two reads claim fails at load.
 
 ### State overwritten in place {#updates}
 
@@ -202,7 +202,7 @@ The engine builds a resource from each declaration, and a deployment tunes it un
 
 ### Pick an attention read {#attention}
 
-For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
+For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. `Window(N, prompt=True)` keeps each row's prompt beside the window, as Unlimited-OCR's R-SWA does: the read takes every layer of the array, the pool keeps every entry and shares none between requests, and a step of several queries past a row's prompt, such as a rebuilt reply or a verified draft, is refused, so its node declares no rebuild policy. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
 
 <a id="kept-window"></a>
 

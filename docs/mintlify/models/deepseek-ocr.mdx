@@ -12,6 +12,8 @@ import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
 DeepSeek-OCR reads page images and returns their text: scans, screenshots and rendered PDF pages. DeepEncoder (SAM-B into CLIP-L, then a projector) encodes each page, and a 3B DeepSeek-V2 MoE decoder (570M active) writes the text.
 
+Baidu's Unlimited-OCR is the same network, trained further for long documents. Its decoder attends with R-SWA: each generated token sees the whole prompt plus the last 128 tokens, so a reply of many pages costs no more per token than a short one.
+
 <ModelGraphFigure
   nodes={[
     { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
@@ -26,11 +28,14 @@ DeepSeek-OCR reads page images and returns their text: scans, screenshots and re
 The default puts the encoder and the decoder on one GPU. The encoder runs once per page and then idles.
 
 <a id="run-deepseek-ocr"></a>
+<a id="run-unlimited-ocr"></a>
 <a id="configs"></a>
 
 <DeployCommand extra="bagel" request="read-page" checkpoints={[
   {"key": "deepseek_ocr", "label": "DeepSeek-OCR", "anchor": "run-deepseek-ocr", "weights": "https://huggingface.co/deepseek-ai/DeepSeek-OCR",
-   "configs": [{"file": "deepseek_ocr.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The encoder and the decoder run on one GPU, with an 8192-token context and gundam views of up to 9 tiles.", "tested": "H200, Nov 2026"}]}
+   "configs": [{"file": "deepseek_ocr.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The encoder and the decoder run on one GPU, with an 8192-token context and gundam views of up to 9 tiles.", "tested": "H200, Nov 2026"}]},
+  {"key": "unlimited_ocr", "label": "Unlimited-OCR", "anchor": "run-unlimited-ocr", "weights": "https://huggingface.co/baidu/Unlimited-OCR", "request": "read-document",
+   "configs": [{"file": "unlimited_ocr.yaml", "gpus": 1, "name": "Default", "use": "The only shipped config. The encoder and the decoder run on one GPU, with a 32768-token context and gundam views of up to 32 tiles."}]}
 ]} />
 
 To change the view mode, [copy the shipped YAML](/serving#custom-configs), edit its `model_kwargs` and pass `--config` with its path.
@@ -75,6 +80,42 @@ print(text.decode())
 
 On `/v1/chat/completions`, send the page as an `image_url` part and the instruction as a text part.
 
+### Read a document {#read-document}
+
+Unlimited-OCR reads one page with the model card's `document parsing.`, and a document of several pages with `Multi page parsing.`. Render a PDF to page images first (PyMuPDF at 200 dpi, say) and send them in page order. The server reads the files in the order they arrive, and the reply separates the pages with `<PAGE>`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Multi page parsing.',
+    images=['page1.png', 'page2.png', 'page3.png'],
+    output_modalities=('text',),
+    max_output_tokens=16384,
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Multi page parsing.' \
+  -F files=@page1.png -F files=@page2.png -F files=@page3.png \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"max_output_tokens": 16384}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
 ## Settings and defaults {#options}
 
 The view settings are deployment knobs in the YAML's `model_kwargs`. The API server cuts the views with PIL, as the model card's `infer` does.
@@ -82,15 +123,18 @@ The view settings are deployment knobs in the YAML's `model_kwargs`. The API ser
 | Knob | Default | Effect |
 |---|---|---|
 | `image_mode` | `gundam` | The model card's view modes. `tiny`, `small`, `base` and `large` cut one view. `gundam` cuts a 1024 px padded global view plus 640 px tiles. |
-| `max_crops` | 9 | The most tiles `gundam` cuts. The model card's `infer` allows 9 and vLLM allows 6; A4 and Letter pages get the same 2x3 grid either way. Other modes refuse it. |
+| `max_crops` | 9, or 32 for Unlimited-OCR | The most tiles `gundam` cuts. The model card's `infer` allows 9 and vLLM allows 6; A4 and Letter pages get the same 2x3 grid either way. Unlimited-OCR's card allows 32. Other modes refuse it. |
 
-Decoding is greedy unless the request sets `temperature`, as the model card decodes. `max_output_tokens` defaults to 4096, and a request whose prompt plus `max_output_tokens` exceeds the 8192-token context is refused.
+Decoding is greedy unless the request sets `temperature`, as the model card decodes. For DeepSeek-OCR, `max_output_tokens` defaults to 4096, and a request whose prompt plus `max_output_tokens` exceeds the 8192-token context is refused. For Unlimited-OCR it defaults to 8192 within a 32768-token context.
 
 The images go first in the prompt, each as `<image>` on its own line, then the text, whatever order the chat parts arrive in. With the instruction before the page, the model mostly loops. Text that already holds `<image>` is used as written.
+
+Unlimited-OCR's prompts are its model card's: `<image>` with no newline after it, then the instruction. A request of several images is the card's `infer_multi`: each page is one 1024 px view (273 tokens) whatever `image_mode` says, all ahead of the text. Its cache keeps every token and doesn't prefix cache, and a request is never dropped to make room, so it's admitted only with room for its whole reply.
 
 ## Limits {#limits}
 
 - There is no n-gram repetition ban yet (the model card's `no_repeat_ngram_size`, vLLM's `NGramPerReqLogitsProcessor`), so a page that loops runs to `max_output_tokens`.
 - Video and audio input are refused.
 - The chat route refuses tool calls, `n` above 1, stop sequences and OpenAI `logprobs`.
-- `baidu/Unlimited-OCR` shares the architecture but attends with R-SWA: generated tokens see the whole prompt plus the last 128 generated tokens. No read on the state contract keeps that yet, so its checkpoint is refused at load.
+- Unlimited-OCR runs on FlashInfer only, without context or sequence parallelism.
+- `baidu/Unlimited-OCR-2` is refused at load: its sparse-reference window (a learned block router, YaRN and page-2D RoPE) isn't ported.

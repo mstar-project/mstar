@@ -1179,10 +1179,13 @@ The spec types are:
        ``prompt_sink=True`` beside ``sliding_window=N`` (FlashInfer only) also lets a
        query see every token of its request's prompt: a query at ``q`` of a request whose
        prompt is ``P`` tokens sees ``k <= q`` with ``k < P`` or ``k > q - N``
-       (Unlimited-OCR's R-SWA). The prompt is what the request's ``kv_layout`` lays out on
+       (Unlimited-OCR's R-SWA). A model declares it as a ``Window(N, prompt=True)`` read.
+       The prompt is what the request's ``kv_layout`` lays out on
        the cache, which the conductor hands the attention (``PromptSinkReqConfig``). Such
        an attention reads every layer, so it takes no ``layers``, and the cache keeps every
-       token. Each layer runs the window and the prompt behind it as two FlashInfer passes,
+       token and doesn't prefix cache, since a reply's K/V under the window isn't what a
+       later prompt holding that reply computes. It doesn't run under context or sequence
+       parallelism. Each layer runs the window and the prompt behind it as two FlashInfer passes,
        merged on their log-sum-exps (``attn/prompt_sink.py``). That is exact for a row of
        one query and for a prompt; a row of several queries past its prompt is refused, at
        admission for a layout with a scratch write and otherwise at its plan, and since a
