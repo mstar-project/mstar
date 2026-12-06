@@ -1,5 +1,5 @@
 """The decoder node of an encoder-decoder speech model (Canary): the
-encoder's output written once into a cross-attention context at prefill, then
+encoder's output added once to a cross-attention context at prefill, then
 one token per decode step."""
 from __future__ import annotations
 
@@ -15,36 +15,40 @@ from mstar.engine.accelerator_graph_config import (
     PackedAcceleratorGraphConfig,
     geometric_batch_sizes,
 )
-from mstar.engine.resources import AttentionStep, KVStep, Segment, SubmoduleStep
-from mstar.model.components.sampled_token_decoder import SampledTokenDecoder
+from mstar.engine.state import (
+    ArrayStep,
+    Segment,
+    SubmoduleStep,
+    positions,
+)
+from mstar.model.components.sampled_token_decoder import DeclaredTokenDecoder
 from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine
 
 
-class EncoderDecoderNode(SampledTokenDecoder):
-    """A `SampledTokenDecoder` whose prefill walk also takes the encoder's
+class EncoderDecoderNode(DeclaredTokenDecoder):
+    """A `DeclaredTokenDecoder` whose prefill walk also takes the encoder's
     output, ``encoder_states``, and whose decoder cross-attends to it.
 
     It adds the cross-attention part only: the prefill row carries the
-    encoder output, each step declares the context stream's segments (the
-    encoder output's rows on the prefill that writes them, zero after; the
+    encoder output, each step lists the context array's segments (the
+    encoder output's rows on the prefill that adds them, zero after; the
     commit turns that reservation into resident pages), and the decoder gets
-    the absolute positions as a forward argument. The context gets a KV cache
-    of its own, so the self-attention resource never plans over it. The
-    prefill writes the context eagerly in ``preprocess`` (`KVStep.eager_write`),
-    so its graph is sized by the prompt alone: one packed capture per prefill
-    batch size up to ``MAX_PREFILL_BATCH_SIZE``, of ``PREFILL_PROMPT_TOKENS`` a
-    row.
+    the absolute positions as a forward argument. The context is an array of
+    its own, so the self-attention resource never plans over it. The prefill
+    adds the context eagerly in ``preprocess`` (`ArrayStep.eager_add`), so its
+    graph is sized by the prompt alone: one packed capture per prefill batch
+    size up to ``MAX_PREFILL_BATCH_SIZE``, of ``PREFILL_PROMPT_TOKENS`` a row.
 
-    A subclass declares the cross-attention keys below, its self-attention
-    `layer_steps`, ``ATTN_KEY``, ``PREFILL_PROMPT_TOKENS`` and
-    ``MAX_PREFILL_BATCH_SIZE``, which bounds a prefill step's context
-    reservation and its captures. The decoder module provides ``embed(ids)``, ``logits(hidden)``,
-    ``write_cross_kv(encoder_states)``, which writes the context stream, and
-    ``forward(input_embeds, *, label, position_ids)``.
+    A subclass names its self-attention array, its context array and the
+    context's label, ``PREFILL_PROMPT_TOKENS`` and ``MAX_PREFILL_BATCH_SIZE``,
+    which bounds a prefill step's context reservation and its captures. The
+    decoder module provides ``embed(ids)``, ``logits(hidden)``,
+    ``add_context(encoder_states)``, which adds the encoder output to the
+    context array, and ``forward(input_embeds, *, label, position_ids)``.
     """
 
+    KV_CACHE: str
     CROSS_KV_CACHE: str
-    CROSS_ATTN: str
     CONTEXT_LABEL: str
     # the scaffold's text-prefill and mixed captures; this node captures its own prefill
     CAPTURE_PREFILL = False
@@ -125,10 +129,9 @@ class EncoderDecoderNode(SampledTokenDecoder):
             Segment(request_id=rid, label=self.CONTEXT_LABEL, span=self._context_span(inp))
             for rid, inp in zip(request_ids, inputs, strict=True)
         )
-        return replace(step, steps={
-            **step.steps,
-            self.CROSS_KV_CACHE: KVStep(segments=context, eager_write=graph_walk == self.PREFILL_WALK),
-            self.CROSS_ATTN: AttentionStep(segments=context, causal=False),
+        return replace(step, state={
+            **step.state,
+            self.CROSS_KV_CACHE: ArrayStep(segments=context, eager_add=graph_walk == self.PREFILL_WALK),
         })
 
     def preprocess(
@@ -141,12 +144,12 @@ class EncoderDecoderNode(SampledTokenDecoder):
         if graph_walk == self.PREFILL_WALK:
             # outside the graph; in segment order, which is how the context
             # plan laid out the pages
-            self.model.write_cross_kv(torch.cat([inp.tensor_inputs["encoder_states"] for inp in inputs], dim=0))
+            self.model.add_context(torch.cat([inp.tensor_inputs["encoder_states"] for inp in inputs], dim=0))
         return out
 
     def decoder_kwargs(
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine,
         num_tokens: int, **tensors: torch.Tensor,
     ) -> dict[str, Any]:
-        # the position resource's planned ids (a slot buffer when captured)
-        return {"position_ids": engine_inputs.resources[self.POS_KEY].pos_ids("main")[:num_tokens], **tensors}
+        # the array's planned position ids (a slot buffer when captured)
+        return {"position_ids": positions(self.kv)[:num_tokens], **tensors}

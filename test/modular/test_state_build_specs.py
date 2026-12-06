@@ -21,36 +21,56 @@ from test_startup_graph_validation import _prefill_decode, _ToyModel, _validate
 from test_state_ports import QWEN3_5, _qwen3_5
 
 from mstar.engine.resources.attn.config import AttentionSpec
+from mstar.engine.resources.attn.ragged.config import RaggedBlockCausalAttentionSpec
+from mstar.engine.resources.base import EngineResourceInfo
+from mstar.engine.resources.kv.bounded.config import BoundedKVSpec, SinkWindow
+from mstar.engine.resources.kv.bounded.manager import BoundedKVManager
 from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.linear_attn.config import LinearAttnSpec, LinearAttnVariant
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateSpec
 from mstar.engine.resources.recurrent.pool import RecurrentStatePool
 from mstar.engine.resources.sampler.config import SamplerSpec
-from mstar.engine.resources.spec import CombinedSplit, apply_yaml_overrides, spec_dependency_problems
+from mstar.engine.resources.sequence_shard import sequence_parallel_refusals
+from mstar.engine.resources.spec import (
+    CombinedSplit,
+    apply_yaml_overrides,
+    resolve_spec_dependencies,
+    spec_dependency_problems,
+)
 from mstar.engine.state import (
     Array,
     Attend,
+    Bidirectional,
     Block,
+    BlockCausal,
     Causal,
     CausalConv,
     Entry,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
+    Mamba2,
     Positions,
     Read,
+    Rope,
     Sampler,
+    SeqShard,
     TensorType,
     Value,
     Window,
+    position,
 )
 from mstar.engine.state.adapters import (
     BINDINGS,
     VALUE,
+    BoundedHandle,
     LinearAttnBinding,
     StateSetup,
     _resolve,
     build_specs,
+    node_handles,
     node_resources,
+    state_setup,
 )
 from mstar.engine.state.contract import Mask, Op
 from mstar.model.base import Model, enabled_resources, serving_resources
@@ -86,6 +106,22 @@ def _gdn(**overrides) -> Array:
     })
 
 
+def _ssm_entry(ssm_dtype=torch.float32, conv_channels=4 * 16 + 2 * 16, **extra) -> Entry:
+    """A Mamba-2 Value's entry, 4 heads of 16 over a state of 16 in one group, which a conv of 96 channels matches."""
+    return Entry({
+        "ssm": TensorType((4, 16, 16), dtype=ssm_dtype, shard=0),
+        "conv": TensorType((conv_channels, 3), dtype=None, shard=0),
+        **extra,
+    })
+
+
+def _mamba(**overrides) -> Array:
+    return Value("mamba", **{
+        "nodes": {"llm"}, "layers": {2, 4}, "entry": _ssm_entry(),
+        "updates": {"conv": CausalConv(), "ssm": Mamba2()}, **overrides,
+    })
+
+
 def _by_key(*arrays, **kwargs) -> dict:
     return {spec.resource_key: spec for spec in build_specs(arrays, **kwargs)}
 
@@ -103,6 +139,12 @@ def test_a_pool_takes_its_geometry_from_the_entry_and_its_query_heads_from_the_r
     assert (config.num_layers, config.num_kv_heads, config.head_dim, config.max_seq_len, config.num_qo_heads) == (
         4, 4, 16, 512, 8,
     )
+
+
+@pytest.mark.parametrize("declared", [None, torch.float32])
+def test_a_pool_takes_the_entry_dtype_and_none_for_the_compute_dtype(declared):
+    config = _by_key(_kv(entry=KVEntry(heads=4, head_dim=16, dtype=declared)))["kv"].config
+    assert config.dtype is declared, "a declared KV dtype should reach PagedKVConfig"
 
 
 def test_an_attention_names_the_array_as_its_cache():
@@ -127,6 +169,14 @@ def test_a_window_read_of_every_layer_lists_them_all():
     assert _by_key(_kv(reads={"attn": _read(mask=Window(6))}))["attn"].config.layers == (0, 1, 2, 3)
 
 
+def test_a_read_s_scale_is_its_attention_s_softmax_scale():
+    specs = _by_key(_kv(reads={
+        "local": _read(mask=Window(6), op=Attend(q_heads=8, scale=0.25), layers={2}), "global": _read(layers={5, 7, 9}),
+    }))
+    assert specs["local"].config.sm_scale == 0.25, "the backend would attend at head_dim ** -0.5"
+    assert specs["global"].config.sm_scale is None
+
+
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
     specs = _by_key(_kv(), _gdn())
     assert set(specs) == {"kv", "attn", "gdn", "delta"}, "a CausalConv runs through the delta's spec and has none"
@@ -148,7 +198,8 @@ def test_a_value_with_no_layers_builds_a_pool_of_no_layers_and_its_linear_attent
 def test_a_pool_with_no_layers_fingerprints_as_one_with_layers_does():
     def fingerprint(layers) -> bytes:
         config = replace(_by_key(_kv(), _gdn(layers=layers))["gdn"].config, max_slots=4)
-        return RecurrentStatePool(torch.device("cpu"), config, kv_dtype=torch.bfloat16).fingerprint()
+        info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=torch.bfloat16)
+        return RecurrentStatePool(torch.device("cpu"), config, info=info).fingerprint()
 
     assert fingerprint(set()) == fingerprint({0, 1}), "the fingerprint names only each block's shape and stored dtype"
 
@@ -166,6 +217,17 @@ def test_an_append_only_array_on_other_nodes_does_not_stop_the_link():
     other = Array("vision_kv", nodes={"vision"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
                   reads={"vision_attn": _read()})
     assert _by_key(other, _kv(), _gdn())["gdn"].config.kv_cache == "kv", "only an array on the value's nodes can link"
+
+
+def test_a_cross_read_array_on_the_value_nodes_does_not_stop_the_link():
+    context = Array("context", nodes={"llm"}, layers={2, 5}, entry=KVEntry(heads=4, head_dim=16), max_len=64,
+                    reads={"cross": _read(mask=Bidirectional(), queries="kv")})
+    assert _by_key(_kv(), context, _gdn())["gdn"].config.kv_cache == "kv", "a context holds no row's own entries"
+
+
+def test_a_value_beside_an_array_whose_reads_differ_by_walk_links_to_its_pages():
+    by_walk = _kv(reads={"attn": _read(walks={"prefill"}), "attn_decode": _read(walks={"decode"})})
+    assert _by_key(by_walk, _gdn())["gdn"].config.kv_cache == "kv", "its pages hold each row's own entries"
 
 
 def test_a_value_specs_sit_on_the_value_nodes_not_the_pool_nodes():
@@ -194,11 +256,11 @@ def test_a_block_with_no_declared_dtype_keeps_none_for_the_pool_to_resolve():
 @pytest.mark.parametrize("kv_dtype, stored", [
     (torch.bfloat16, torch.bfloat16),
     (torch.float16, torch.float16),
-    (None, torch.get_default_dtype()),    # autocast off
 ])
 def test_the_pool_stores_a_none_block_in_the_engine_dtype(kv_dtype, stored):
     config = replace(_by_key(_kv(), _gdn())["gdn"].config, max_slots=4)
-    assert RecurrentStatePool(torch.device("cpu"), config, kv_dtype=kv_dtype)._blocks["conv"].dtype is stored
+    info = EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype)
+    assert RecurrentStatePool(torch.device("cpu"), config, info=info)._blocks["conv"].dtype is stored
 
 
 def test_a_block_with_a_declared_dtype_is_stored_in_it():
@@ -255,6 +317,9 @@ def test_a_gated_delta_net_defaults_to_the_config_defaults():
 class _OtherMask(Mask):
     """A mask `build_specs` has no layout for."""
 
+    uses_query_position = True
+    sees_step_whole = False
+
 
 @dataclass(frozen=True)
 class _OtherUpdate(Op):
@@ -267,8 +332,15 @@ _MIXED = _read(op=Attend(q_heads=4))
 # The array each refusal names, its declarations, and what the message says is missing.
 NO_LAYOUT = {
     "a read through no op": ("kv", lambda: [_kv(reads={"r": _read(op=None)})], "reads['r'].op"),
-    "a read of one walk": ("kv", lambda: [_kv(reads={"r": _read(walks={"decode"})})], "reads['r'].walks"),
+    "a cross read of one walk": ("ctx", lambda: [_kv(), Array(
+        "ctx", nodes={"llm"}, layers={2, 5, 7, 9}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
+        reads={"x": _read(mask=Bidirectional(), queries="kv", walks={"decode"})},
+    )], "reads['x'].walks"),
     "a mask of no known name": ("kv", lambda: [_kv(reads={"r": _read(mask=_OtherMask())})], "reads['r'].mask"),
+    "a scale on a cross read": ("ctx", lambda: [_kv(), Array(
+        "ctx", nodes={"llm"}, layers={2, 5, 7, 9}, entry=KVEntry(heads=4, head_dim=16), max_len=512,
+        reads={"x": _read(mask=Bidirectional(), queries="kv", op=Attend(q_heads=8, scale=0.5))},
+    )], "reads['x'].op.scale"),
     "two query head counts": ("kv", lambda: [_kv(reads={"a": _read(layers={2}), "b": _MIXED})], "q_heads"),
     "no reads": ("kv", lambda: [_kv(reads={})], "reads is empty"),
     "an entry of other fields": (
@@ -289,14 +361,6 @@ NO_LAYOUT = {
         }))],
         "one shape",
     ),
-    "a declared dtype": (
-        "kv",
-        lambda: [_kv(entry=Entry({
-            "k": TensorType((4, 16), dtype=torch.bfloat16, shard=0),
-            "v": TensorType((4, 16), dtype=torch.bfloat16, shard=0),
-        }))],
-        "no dtype",
-    ),
     "replicated heads": (
         "kv",
         lambda: [_kv(entry=Entry({"k": TensorType((4, 16), dtype=None), "v": TensorType((4, 16), dtype=None)}))],
@@ -313,8 +377,7 @@ NO_LAYOUT = {
                              updates={"delta": GatedDeltaNet()})],
         "entry",
     ),
-    "a value with a host field": ("gdn", lambda: [_kv(), _gdn(entry=_gdn_entry(host={"done": bool}))], "entry"),
-    "a value with no update": ("gdn", lambda: [_kv(), _gdn(updates={})], "GatedDeltaNet"),
+    "a value with a host field": ("gdn", lambda: [_kv(), _gdn(entry=_gdn_entry(host={"done": bool}))], "updates"),
     "a value with only a conv": ("gdn", lambda: [_kv(), _gdn(updates={"conv": CausalConv()})], "GatedDeltaNet"),
     "an update of another kernel": (
         "gdn", lambda: [_kv(), _gdn(updates={"delta": GatedDeltaNet(), "x": _OtherUpdate()})], "updates ['x']",
@@ -367,7 +430,7 @@ class _OtherLinear(LinearAttnBinding):
 
 
 def test_an_op_with_no_binding_on_its_storage_is_refused_as_no_layout_yet():
-    refusal = "Array 'gdn': no layout yet: updates ['other'] must be CausalConv or GatedDeltaNet"
+    refusal = "Array 'gdn': no layout yet: updates ['other'] must be CausalConv or GatedDeltaNet or KimiDelta or Mamba2"
     with pytest.raises(ValueError, match=re.escape(refusal)):
         build_specs([_kv(), _gdn(updates={"delta": GatedDeltaNet(), "other": _OtherRecurrence()})])
 
@@ -380,7 +443,7 @@ def test_resolve_records_the_resource_every_op_runs_on():
 
 
 @pytest.mark.parametrize("field, refusal", [
-    ({"positions": Positions()}, "positions, which only an append-only array that keeps entries holds"),
+    ({"positions": Positions()}, "positions, which today's resources don't keep on HostValueStorage"),
 ])
 def test_a_host_value_is_refused_what_only_another_storage_holds(field, refusal):
     flags = replace(Value("flags", nodes={"talker"}, layers={0}, entry=Entry({}, host={"sent": bool})), **field)
@@ -404,7 +467,7 @@ def test_a_conv_needs_exactly_one_linear_attention_update_to_run_inside(monkeypa
     monkeypatch.setitem(BINDINGS, (VALUE, _OtherRecurrence), _OtherLinear())
     with pytest.raises(ValueError, match=re.escape(
         f"Array 'gdn': no layout yet: updates['conv'] is a CausalConv, which today's resources run inside one linear "
-        f"attention update (GatedDeltaNet, _OtherRecurrence), and the array has {linear}",
+        f"attention update (GatedDeltaNet, KimiDelta, Mamba2, _OtherRecurrence), and the array has {linear}",
     )):
         build_specs([_kv(), _gdn(updates=updates)])
 
@@ -462,6 +525,14 @@ def test_a_hook_page_count_builds_the_spec_the_same_key_under_resources_builds()
     assert hooked[0].config == written[0].config and hooked[0].config.max_num_pages == 256
 
 
+def test_a_hook_page_size_builds_the_spec_the_same_key_under_resources_builds():
+    hooked = build_specs([_kv()], kernel_settings={"kv": {"page_size": 64}})
+    written = build_specs([_kv()])
+    apply_yaml_overrides(written, {"resources": {"kv": {"page_size": 64}}})
+    apply_yaml_overrides(hooked, {})
+    assert hooked[0].config == written[0].config and hooked[0].config.page_size == 64
+
+
 def test_a_hook_slot_count_builds_the_spec_the_same_key_under_resources_builds():
     hooked = build_specs([_kv(), _gdn()], kernel_settings={"gdn": {"max_slots": 64}})
     written = build_specs([_kv(), _gdn()])
@@ -494,10 +565,10 @@ def test_a_yaml_page_count_overrides_the_hook_as_a_server_builds_the_specs():
 
 
 @pytest.mark.parametrize("arrays, key, settings, allowed", [
-    (lambda: [_kv()], "kv", {"max_slots": 8}, "['max_num_pages']"),
-    (lambda: [_kv()], "kv", {"page_size": 64}, "['max_num_pages']"),
-    (lambda: [_kv(), _gdn()], "gdn", {"max_num_pages": 8}, "['max_slots']"),
-    (lambda: [_kv(), _gdn()], "gdn", {"prefix_slots": 8}, "['max_slots']"),
+    (lambda: [_kv()], "kv", {"max_slots": 8}, "['max_num_pages', 'page_size']"),
+    (lambda: [_kv()], "kv", {"prefix_cache": False}, "['max_num_pages', 'page_size']"),
+    (lambda: [_kv(), _gdn()], "gdn", {"max_num_pages": 8}, "['max_slots', 'max_slots_of']"),
+    (lambda: [_kv(), _gdn()], "gdn", {"prefix_slots": 8}, "['max_slots', 'max_slots_of']"),
     (lambda: [_FLAG], "flag", {"max_slots": 8}, "[]"),
     (lambda: [_FLAG], "flag", {"max_num_pages": 8}, "[]"),
     (lambda: [_within()], "vision", {"max_slots": 8}, "[]"),
@@ -733,3 +804,395 @@ def test_validate_deployment_reports_a_state_with_no_declared_dtype_with_the_res
 def test_validate_deployment_refuses_kernel_settings_with_the_rest(tmp_path):
     problems = _validation_problems(_Declaring(_kv(), settings={"attn": {"backend": "sdpa"}}), tmp_path)
     assert len(problems) == 1 and "kernel_settings['attn']" in problems[0], problems
+
+
+def _plain(**overrides) -> Array:
+    return Value("state", **{
+        "nodes": {"llm"}, "layers": {0, 2}, "entry": Entry({
+            "h": TensorType((2, 8), dtype=torch.float32),
+            "count": TensorType((), dtype=torch.int64),
+            "conv": TensorType((4, 3), dtype=None),
+            "sharded": TensorType((4, 3), dtype=torch.float32, shard=0),
+        }), **overrides,
+    })
+
+
+def test_a_plain_value_builds_one_block_per_field_and_no_kernel():
+    specs = _by_key(_plain())
+    assert set(specs) == {"state"} and isinstance(specs["state"], RecurrentStateSpec), "it needs no KV or LinearAttn"
+    config = specs["state"].config
+    assert config.num_layers == 2 and config.kv_cache is None
+    assert list(config.blocks) == ["h", "count", "conv", "sharded"], "a pool's blocks keep the entry's order"
+    assert config.blocks["count"].shape == () and config.blocks["count"].dtype is torch.int64, "0-d reaches the pool"
+    assert config.blocks["conv"].dtype is None, "None is the compute dtype, resolved by the pool"
+    assert config.blocks["sharded"].shard_dims == (0,) and config.blocks["h"].shard_dims == ()
+
+
+def test_a_values_labels_reach_its_spec_on_both_paths():
+    plain = replace(_plain(), labels=frozenset({"main", "cfg"}))
+    gdn = replace(_gdn(), labels=frozenset({"main", "cfg"}))
+    assert _by_key(plain)["state"].config.labels == ("cfg", "main")
+    assert _by_key(_kv(), gdn)["gdn"].config.labels == ("cfg", "main")
+    assert _by_key(_kv(), _gdn())["gdn"].config.labels == ("main",), "a pool's default, as main's"
+
+
+def test_a_field_named_state_on_a_plain_value_is_an_ordinary_field():
+    entry = Entry({"state": TensorType((2, 8, 4), dtype=torch.float16)})
+    block = _by_key(_plain(entry=entry))["state"].config.blocks["state"]
+    assert block.shape == (2, 8, 4) and block.dtype is torch.float16, "only a GatedDeltaNet's state is stored K-last"
+
+
+def test_kernel_settings_sizes_a_plain_value_and_yaml_overrides_it():
+    (hooked,) = build_specs([_plain()], kernel_settings={"state": {"max_slots": 5}})
+    assert hooked.config.max_slots == 5, "the hook's size reaches a plain Value's pool"
+    apply_yaml_overrides([hooked], {"resources": {"state": {"max_slots": 9}}})
+    assert hooked.config.max_slots == 9, "YAML wins over the hook"
+
+
+def test_a_value_sized_by_another_takes_its_slot_count_unless_the_yaml_sizes_it():
+    settings = {"state": {"max_slots": 5}, "seed": {"max_slots_of": "state"}}
+    specs = _by_key(_plain(), replace(_plain(), name="seed"), kernel_settings=settings)
+    apply_yaml_overrides(list(specs.values()), {"resources": {"state": {"max_slots": 9}}})
+    assert specs["seed"].config.max_slots == 9, "a YAML that sizes the pool it follows sizes it too"
+    apply_yaml_overrides(list(specs.values()), {"resources": {"seed": {"max_slots": 3}}})
+    assert specs["seed"].config.max_slots == 3, "YAML wins over the link"
+
+
+def test_a_slot_count_taken_from_anything_but_a_pool_sized_on_its_own_is_refused():
+    specs = build_specs([_kv(), _plain()], kernel_settings={"state": {"max_slots_of": "nope"}})
+    with pytest.raises(ValueError, match="max_slots_of names 'nope', which is neither a paged KV pool nor a recurrent"):
+        apply_yaml_overrides(specs, {})
+    settings = {"state": {"max_slots_of": "kv"}, "seed": {"max_slots_of": "state"}}
+    specs = build_specs([_kv(), _plain(), replace(_plain(), name="seed")], kernel_settings=settings)
+    with pytest.raises(ValueError, match="max_slots_of names 'state', which takes its own size from 'kv'"):
+        apply_yaml_overrides(specs, {})
+
+
+@pytest.mark.parametrize("build, cause", [
+    (lambda: replace(_plain(), reads={"r": Read(mask=Causal())}), r"reads\['r'\]\.op: today's resources run no read"),
+])
+def test_a_plain_value_refuses_what_a_pool_cant_hold(build, cause):
+    with pytest.raises(ValueError, match=cause):
+        build_specs([build()])
+
+
+def test_kernel_settings_picks_a_kept_reads_decode_kernel_and_yaml_overrides_it():
+    specs = build_specs([_kv()], kernel_settings={"attn": {"decode_tensor_cores": False}})
+    assert specs[1].config.decode_tensor_cores is False, "Qwen3-TTS's two query heads per KV head want the CUDA kernel"
+    apply_yaml_overrides(specs, {"resources": {"attn": {"decode_tensor_cores": True}}})
+    assert specs[1].config.decode_tensor_cores is True, "YAML wins over the hook"
+
+
+@pytest.mark.parametrize("field", ["decode_tensor_cores", "decode_fmha"])
+def test_a_kept_reads_decode_setting_takes_the_yaml_paths_check(field):
+    """The string "false" would otherwise be stored as set, and read as true."""
+    with pytest.raises(ValueError, match=rf"Array 'kv': kernel_settings\['attn'\]: {field} must be true or false"):
+        build_specs([_kv()], kernel_settings={"attn": {field: "false"}})
+
+
+def test_decode_tensor_cores_on_a_within_step_read_is_refused():
+    array = Array("a", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"r": _read(mask=Block(), op=Attend(q_heads=4))})
+    with pytest.raises(ValueError, match=r"Array 'a': kernel_settings\['r'\] sets \['decode_tensor_cores'\]"):
+        build_specs([array], kernel_settings={"r": {"decode_tensor_cores": False}})
+
+
+def test_a_samplers_window_and_top_p_first_reach_its_spec():
+    (spec,) = build_specs([Sampler("tts_sampler", nodes={"tts"}, vocab_size=8, repetition_window=16, top_p_first=True)])
+    assert spec.max_repetition_window == 16 and spec.enable_top_p_first, "the sampler would refuse the request's window"
+
+
+def test_a_block_causal_read_within_a_step_builds_a_ragged_block_causal_spec():
+    (spec,) = build_specs(
+        [_within(reads={"vision_attn": _read(mask=BlockCausal(50))})],
+        kernel_settings={"vision_attn": {"max_segments_per_request": 4}},
+    )
+    assert type(spec) is RaggedBlockCausalAttentionSpec and spec.block_size == 50, spec
+    assert spec.config.max_segments_per_request == 4, "the ragged kernel's settings reach the block-causal spec too"
+
+
+def test_block_causal_reads_of_two_sizes_keep_two_specs():
+    audio = Array("audio", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"audio_attn": _read(mask=BlockCausal(25))})
+    specs = build_specs([_within(reads={"vision_attn": _read(mask=BlockCausal(50))}), audio])
+    assert sorted(spec.block_size for spec in specs) == [25, 50], "one shared spec would plan one block size for both"
+
+
+def test_sdpa_refuses_a_block_causal_read():
+    array = _within(reads={"vision_attn": _read(mask=BlockCausal(4), packed=False)})
+    setup, problems = state_setup({"resources": {"vision_attn": {"backend": "sdpa"}}}, [array])
+    assert "vision_attn" not in setup.by_read, "a worker would attend each row whole"
+    assert len(problems) == 1 and "mask must be Block, the mask SdpaAttend runs within a step" in problems[0], problems
+
+
+def test_a_block_causal_read_within_a_step_is_refused_on_a_node_that_splits_its_steps():
+    """Its resource takes no split steps, which the engine would otherwise refuse only once it builds the resource."""
+    audio = Array("audio", nodes={"llm"}, layers={0}, entry=KVEntry(heads=4, head_dim=16), max_len=0,
+                  reads={"audio_attn": _read(mask=BlockCausal(25))})
+    shard = SeqShard("shard", nodes={"llm"}, labels={"vision"})
+    specs = resolve_spec_dependencies(build_specs([_within(labels={"vision"}), audio, shard]))
+    refusals = sequence_parallel_refusals(specs.values(), "llm", 1, 2)
+    assert any("'audio_attn' takes no split steps" in refusal for refusal in refusals), (
+        "the node would load, and its SP ranks would each attend a share of the audio as if it were whole"
+    )
+
+
+_EXTRA = {"extra": TensorType((2,), dtype=None)}
+
+
+@pytest.mark.parametrize("value, refusal", [
+    (lambda: _gdn(entry=Entry({**_gdn_entry().tensors, **_EXTRA})),
+     "Array 'gdn': no layout yet: entry must be exactly state and conv, the blocks DeltaNetGeometry reads"),
+    (lambda: _mamba(entry=_ssm_entry(**_EXTRA)),
+     "Array 'mamba': no layout yet: entry must be exactly ssm and conv, the blocks Mamba2Geometry reads"),
+], ids=["gdn", "mamba2"])
+def test_a_linear_value_holds_its_op_s_field_and_a_conv(value, refusal):
+    with pytest.raises(ValueError, match=re.escape(refusal)):
+        build_specs([_kv(), value()])
+
+
+@pytest.mark.parametrize("value, field", [
+    (lambda: _gdn(entry=_gdn_entry(state_dtype=None)), "Array 'gdn'.entry.tensors['state']"),
+    (lambda: _mamba(entry=_ssm_entry(ssm_dtype=None)), "Array 'mamba'.entry.tensors['ssm']"),
+], ids=["gdn", "mamba2"])
+def test_a_linear_value_declares_its_state_dtype(value, field):
+    with pytest.raises(ValueError, match=re.escape(f"{field}.dtype must be declared")):
+        build_specs([_kv(), value()])
+
+
+def test_a_mamba2_conv_matches_its_heads_and_groups():
+    """A conv one channel short of ``heads * head_dim + 2 * groups * state_size`` matches no group count."""
+    with pytest.raises(ValueError, match=re.escape("Array 'mamba': no layout yet: conv block (95, 3) does not match")):
+        build_specs([_kv(), _mamba(entry=_ssm_entry(conv_channels=95))])
+
+
+def test_a_mamba2_update_takes_no_kernel_settings():
+    with pytest.raises(ValueError, match=re.escape(
+        "kernel_settings['ssm'] names no read or update of the declarations that takes kernel settings",
+    )):
+        build_specs([_kv(), _mamba()], kernel_settings={"ssm": {"splits": (_SPLIT,)}})
+
+
+def test_only_a_snapshot_writing_value_links_its_pool_to_the_kv():
+    specs = _by_key(_kv(), _gdn(), _mamba())
+    assert specs["gdn"].config.kv_cache == "kv", "GDN's kernels write the snapshots a prefix hit restores"
+    assert specs["mamba"].config.kv_cache is None, "no Mamba-2 kernel writes a snapshot, so the pool keeps none"
+    assert specs["ssm"].config.variant is LinearAttnVariant.MAMBA2
+    alone = _by_key(_mamba())
+    assert alone["mamba"].config.kv_cache is None, "a Mamba-2 Value needs no paged array on its nodes"
+
+
+def _context(read: Read) -> Array:
+    return Array("ctx", nodes={"llm"}, layers={2, 5}, entry=KVEntry(heads=4, head_dim=16), max_len=64,
+                 reads={"x": read})
+
+
+@pytest.mark.parametrize("arrays, key", [
+    (lambda: [_kv(reads={"r": _read(packed=False)})], "r"),
+    (lambda: [_kv(reads={"r": _read(packed=False, walks={"decode"}), "p": _read(walks={"prefill"})})], "r"),
+    (lambda: [_kv(), _context(_read(mask=Bidirectional(), queries="kv", packed=False))], "x"),
+], ids=["paged", "paged by walk", "paged cross"])
+def test_a_paged_read_takes_packed_queries(arrays, key):
+    """Padded rows reach no paged kernel, which would read the padding as tokens."""
+    with pytest.raises(ValueError, match=re.escape(
+        f"no layout yet: reads[{key!r}].packed is False, and the paged kernels take packed queries",
+    )):
+        build_specs(arrays())
+
+
+# Unbounded arrays
+
+
+def _window(**overrides) -> Read:
+    return Read(**{"mask": Window(5), "op": Attend(q_heads=4), "packed": False, **overrides})
+
+
+def _unbounded(**overrides) -> Array:
+    return Array("enc", **{
+        "nodes": {"llm"}, "layers": {0, 1}, "entry": KVEntry(heads=4, head_dim=16), "max_len": None,
+        "reads": {"enc_attn": _window()}, **overrides,
+    })
+
+
+def _no_layout(refusal: str, *arrays, **kwargs) -> None:
+    with pytest.raises(ValueError, match=re.escape(f"Array 'enc': no layout yet: {refusal}")):
+        build_specs(arrays, **kwargs)
+
+
+def test_an_unbounded_array_is_one_bounded_kv_holding_its_window():
+    (spec,) = build_specs([_unbounded()])
+    config = spec.config
+    assert isinstance(spec, BoundedKVSpec) and spec.resource_key == "enc" and spec.nodes == {"llm"}
+    assert (config.num_layers, config.num_heads, config.head_dim, config.dtype) == (2, 4, 16, None)
+    assert (config.rows_per_request, config.max_source_len) == (1, 0), "one row per request, with no source"
+    assert config.retention == SinkWindow(0, 4) and config.query_window == 4, "Window(5) reaches distances 0 to 4"
+
+
+@pytest.mark.parametrize("reads, masks", [
+    ({"enc_attn": _window(mask=Causal())}, ["Causal"]),
+    ({"enc_attn": _window(layers={0}), "more": _window(layers={1})}, ["Window", "Window"]),
+    ({}, []),
+], ids=["causal", "two reads", "no read"])
+def test_an_unbounded_array_reads_through_one_window(reads, masks):
+    _no_layout(f"an unbounded array reads through one Window or kept-window read, whose window the bounded KV keeps, "
+               f"and its reads have masks {masks}", _unbounded(reads=reads))
+
+
+def test_an_unbounded_array_has_no_reach_read_yet():
+    _no_layout("reads['enc_attn'].op must be Attend, the reads today's resources run on this array",
+               _unbounded(reads={"enc_attn": Read(mask=Window(5), packed=False)}))
+
+
+@pytest.mark.parametrize("read, refusal", [
+    (_window(packed=True), "reads['enc_attn'] takes packed queries, and the bounded kernels take rows padded"),
+    (_window(walks={"decode"}), "reads['enc_attn'].walks must be None"),
+    (_window(layers={0}), "reads['enc_attn'].layers must be the array's"),
+], ids=["packed", "walks", "some layers"])
+def test_a_bounded_read_takes_padded_rows_and_no_walks(read, refusal):
+    _no_layout(refusal, _unbounded(reads={"enc_attn": read}))
+
+
+def test_an_unbounded_array_s_entry_is_a_kv_entry():
+    entry = Entry({"k": TensorType((4, 16), dtype=None), "v": TensorType((4, 16), dtype=None)})
+    _no_layout("entry must be a KVEntry, all BoundedKVConfig holds: k and v of one shape and dtype, sharded on their "
+               "heads",
+               _unbounded(entry=entry))
+
+
+def test_a_bounded_read_has_as_many_query_heads_as_its_entry():
+    _no_layout("reads['enc_attn'].op.q_heads is 8, and the bounded kernels run one query head per head of the "
+               "entry's 4", _unbounded(reads={"enc_attn": _window(op=Attend(q_heads=8))}))
+
+
+def test_a_bounded_read_takes_no_scale():
+    _no_layout("reads['enc_attn'].op.scale must be None, since the bounded kernels attend at head_dim ** -0.5",
+               _unbounded(reads={"enc_attn": _window(op=Attend(q_heads=4, scale=0.25))}))
+
+
+def test_a_bounded_read_takes_a_head_dim_the_kernels_tile():
+    _no_layout("entry head_dim 72, and the bounded kernels tile a power of two of at least 16",
+               _unbounded(entry=KVEntry(heads=4, head_dim=72)))
+
+
+def test_a_bounded_array_has_one_label():
+    _no_layout("an unbounded array takes one label, the bounded KV's one row per request, and it has ['cfg', 'main']",
+               _unbounded(labels={"main", "cfg"}))
+
+
+def test_a_bounded_array_takes_no_rope():
+    assert len(build_specs([_unbounded(positions=Positions())])) == 1, "a count of entries builds no position spec"
+    _no_layout("positions.rope, and its storage keeps no position ids to rotate at",
+               _unbounded(positions=Positions(rope=Rope())))
+
+
+def test_the_bounded_read_takes_only_its_precision_as_a_kernel_setting():
+    with pytest.raises(ValueError, match=re.escape("kernel_settings['enc_attn'] sets ['max_slots']; it may set only "
+                                                   "['ieee']")):
+        build_specs([_unbounded()], kernel_settings={"enc_attn": {"max_slots": 4}})
+
+
+def test_kernel_settings_size_the_bounded_array():
+    (spec,) = build_specs([_unbounded()], kernel_settings={"enc": {"max_slots": 7}})
+    assert spec.config.max_slots == 7, "max_slots under the array's name sizes its bounded KV"
+    with pytest.raises(ValueError, match=re.escape("kernel_settings['enc'] sets ['max_num_pages']; it may set only "
+                                                   "['max_slots']")):
+        build_specs([_unbounded()], kernel_settings={"enc": {"max_num_pages": 7}})
+
+
+def test_a_bounded_read_runs_on_no_sdpa():
+    """The read runs on the array's own resource, so a deployment names that."""
+    _, problems = state_setup({"resources": {"enc": {"backend": "sdpa"}}}, [_unbounded()])
+    assert problems == ["resources.enc: backend sdpa runs only an Attend read within a step, and Array "
+                        "'enc'.reads['enc_attn'] isn't one"]
+
+
+def test_a_cross_read_of_an_unbounded_array_s_queries_is_refused():
+    context = Array("ctx", nodes={"llm"}, layers={0, 1}, entry=KVEntry(heads=4, head_dim=16), max_len=64,
+                    reads={"x": _read(mask=Bidirectional(), op=Attend(q_heads=4), queries="enc")})
+    with pytest.raises(ValueError, match=re.escape(
+        "Array 'ctx': no layout yet: reads['x'] keeps entries and reads the queries of 'enc', which isn't an "
+        "append-only array that keeps entries in pages",
+    )):
+        build_specs([_unbounded(), context])
+
+
+class _StubBounded:
+    """Counts as the bounded KV does, without a cache."""
+
+    position = BoundedKVManager.position
+
+    def written(self, rid):
+        return {1: 9}.get(rid, 0)
+
+
+def test_node_handles_build_a_bounded_handle():
+    (h,) = node_handles(_Declaring(_unbounded(positions=Positions())), "llm", {"enc": _StubBounded()}).values()
+    assert isinstance(h, BoundedHandle) and list(h.reads) == ["enc_attn"], "the handle takes its read by its key"
+    assert [bound.key for bound in h._bindings] == ["enc_attn", "rope"], "the read, then the positions entry"
+    assert position(h, 1, "main") == 9 and h.written(1) == 9, "position() and the step builder read one count"
+
+
+def _kept(grows="sink", **overrides) -> Array:
+    """An unbounded array whose rows begin from starts of 2 to 4 entries, read through a kept window."""
+    return _unbounded(**{
+        "reads": {"enc_attn": _window(mask=Bidirectional(kept_window=True))}, "start_lengths": range(2, 5),
+        "kept_windows": {"enc_attn": KeptWindow(3, window=1, grows=grows)}, **overrides,
+    })
+
+
+@pytest.mark.parametrize("grows, kept", [
+    ("sink", lambda n: SinkWindow(3 + n, 1)),
+    ("window", lambda n: SinkWindow(3, 1 + n)),
+    (None, lambda n: SinkWindow(3, 1)),
+], ids=["sink", "window", "neither"])
+def test_a_kept_window_read_on_an_unbounded_array_builds_a_bounded_kv_over_its_starts(grows, kept):
+    (spec,) = build_specs([_kept(grows)])
+    config = spec.config
+    assert isinstance(spec, BoundedKVSpec) and (config.min_source_len, config.max_source_len) == (2, 4)
+    assert config.query_window is None and config.rows_per_request == 1, "every query of a step sees the same keys"
+    assert [config.retention_for(n) for n in range(2, 5)] == [kept(n) for n in range(2, 5)], (
+        "the side grows names gains the start's length, as upstream truncates"
+    )
+
+
+def test_an_unbounded_kept_window_read_without_start_lengths_is_refused():
+    _no_layout("reads['enc_attn'] keeps a window whose sizes grow from each row's start, and start_lengths is None",
+               _kept(start_lengths=None))
+
+
+def test_an_unbounded_kept_window_read_without_a_base_is_refused():
+    _no_layout("kept_windows gives no base for the kept-window read 'enc_attn'", _kept(kept_windows={}))
+
+
+def test_start_lengths_beside_a_window_read_are_refused():
+    _no_layout("start_lengths or kept_windows beside the Window read 'enc_attn', whose size is its own",
+               _unbounded(start_lengths=range(2, 5)))
+
+
+def test_a_base_for_no_kept_window_read_is_refused():
+    _no_layout("kept_windows names ['other'], which aren't kept-window reads of the array",
+               _kept(kept_windows={"enc_attn": KeptWindow(3, window=1), "other": KeptWindow(1, window=1)}))
+
+
+def test_last_first_reaches_the_bounded_kvs_reverse_order():
+    (spec,) = build_specs([_kept(reads={"enc_attn": _window(mask=Bidirectional(kept_window=True, last_first=True))})])
+    assert spec.config.reverse_step_order, "the window would cut each step's adds in order, keeping the last longest"
+
+
+_FP32_KV = TensorType((4, 16), dtype=torch.float32, shard=0)
+
+
+def test_a_float32_bounded_read_attends_in_ieee_fp32_by_default():
+    """TF32 would change a float32 cache's attention, so only a kernel setting asks for it. An entry in its nodes'
+    dtype leaves the choice to the bounded KV, which knows that dtype once it is settled."""
+    (fp32,) = build_specs([_kept(entry=Entry({"k": _FP32_KV, "v": _FP32_KV}))])
+    (half,) = build_specs([_kept(entry=KVEntry(heads=4, head_dim=16, dtype=torch.bfloat16))])
+    (compute,) = build_specs([_kept()])
+    assert fp32.config.ieee is True and half.config.ieee is False, "only a float32 entry attends in IEEE fp32"
+    assert compute.config.ieee is None, "an entry in a float32 node's dtype would attend in TF32"
+
+
+def test_a_bounded_reads_ieee_is_a_kernel_setting():
+    (spec,) = build_specs([_kept(entry=Entry({"k": _FP32_KV, "v": _FP32_KV}))],
+                          kernel_settings={"enc_attn": {"ieee": False}})
+    assert spec.config.ieee is False, "the read's setting under its key would not reach its bounded KV"

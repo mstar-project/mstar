@@ -328,6 +328,15 @@ class Qwen3_8_Dense(Qwen3_5_Dense):
     DEFAULT_MODEL_ID = "Qwen/Qwen3.8-27B"
 
 
+class Qwen3Dense(Qwen3_5_Dense):
+    """Qwen3 dense (text in, text out), defaulting to the 8B."""
+
+    DEFAULT_MODEL_ID = "Qwen/Qwen3-8B"
+
+    def get_supported_modalities(self):
+        return {RequestType.T2T}
+
+
 class MuseGlimmer(Model):
     """Muse Glimmer 30B (text + image in, text out) benchmark metadata."""
 
@@ -589,6 +598,7 @@ class ModelType(Enum):
     QWEN3_5 = "qwen3.5"
     MINICPMO45 = "minicpmo45"
     QWEN3_8 = "qwen3.8"
+    QWEN3 = "qwen3"
     MUSE_GLIMMER = "muse_glimmer"
 
     def inst(self, **kwargs) -> Model:
@@ -636,6 +646,8 @@ class ModelType(Enum):
             return Qwen3_5_Dense(**kwargs)
         if self == ModelType.QWEN3_8:
             return Qwen3_8_Dense(**kwargs)
+        if self == ModelType.QWEN3:
+            return Qwen3Dense(**kwargs)
         if self == ModelType.MUSE_GLIMMER:
             return MuseGlimmer(**kwargs)
         raise NotImplementedError(f"Unknown model type {self}")

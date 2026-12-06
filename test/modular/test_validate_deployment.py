@@ -162,9 +162,12 @@ def test_missing_node_groups_is_refused(tmp_path):
     _refused(_Model(), str(cfg), r"must define `node_groups`")
 
 
-def test_unknown_autocast_dtype_is_refused(tmp_path):
-    """Each worker refused it after spawn."""
-    _refused(_Model(), _cfg(tmp_path, autocast_dtype="bf16"), r"autocast_dtype 'bf16' is not a torch dtype")
+def test_the_model_wide_autocast_dtype_is_refused(tmp_path):
+    """Node precision replaced it; the conductor refuses it before any worker spawns."""
+    _refused(
+        _Model(), _cfg(tmp_path, autocast_dtype="bfloat16"),
+        r"`autocast_dtype:` in the serving config is no longer read",
+    )
 
 
 @pytest.mark.parametrize("node_groups,pattern", [
@@ -312,6 +315,19 @@ def test_the_sp_checks_run_when_the_lora_specs_fail_to_build(tmp_path):
     problems = _problems(_Model(specs=[lora]), cfg)
     assert any("building the node resources failed: OSError" in p for p in problems), problems
     assert any("node 'llm' runs on 2 SP ranks but neither splits tokens" in p for p in problems), problems
+
+
+def test_a_lora_root_on_a_node_the_model_lacks_is_refused(tmp_path):
+    """Its pool would bind no node, so an adapter's modules there would load and never apply."""
+    from torch import nn
+
+    from mstar.model.components.lora.modules import LoraRoot
+
+    class _WithLora(_Model):
+        def lora_roots(self):
+            return (LoraRoot(node="vision", build=lambda _: nn.Sequential(nn.Linear(4, 4)), root_path=""),)
+
+    _refused(_WithLora(), _cfg(tmp_path), r"lora_roots\(\) declares roots on \['vision'\], which are not nodes")
 
 
 def _paged_llm(*extra, node="llm", kv_heads=2, **kw) -> _Model:
@@ -503,14 +519,24 @@ def test_a_node_storing_kv_by_position_keeps_its_window_layers_whole(resources, 
 
 
 @pytest.mark.parametrize("attention, pattern", [
-    (_attention, r"exchanges=False, which can hand a rank no tokens, beside an attention that exchanges"),
-    (_cross, r"ragged cross-attention 'xattn' .* declares exchanges=False, which can leave a rank no tokens"),
+    (_attention, r"is independent \(exchanges=False\), which can hand a rank no tokens, beside an attention that"),
+    (_cross, r"ragged cross-attention 'xattn' .* is independent \(exchanges=False\), which can leave a rank no tokens"),
 ], ids=["attention", "cross_attention"])
 def test_a_split_without_exchanges_beside_an_attention_is_refused(attention, pattern):
     """A split nothing exchanges can give a rank no tokens, which no attention over them can take."""
     shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
     refusals = sequence_parallel_refusals(_paged_llm(shard, attention()).get_node_resources(), "llm", 1, 4)
     assert any(re.search(pattern, refusal) for refusal in refusals), refusals
+
+
+@pytest.mark.parametrize("exchange", ["ulysses", "all_gather", "ring"])
+def test_a_deployment_sets_an_independent_shards_exchange_to_auto_or_none(exchange, tmp_path):
+    """MiniMax-H3's ``vae_shard``: the model's `SeqShard` can't name an attention's exchange, nor can ``resources:``."""
+    shard = SeqShardSpec("shard", {"llm"}, ("main",), 1, exchanges=False)
+    cfg = _cfg(tmp_path, [{"node_names": ["llm"], "ranks": [0, 1], "sp_size": 2}],
+               resources={"shard": {"exchange": exchange}})
+    _refused(_Model(specs=[shard]), cfg, r"resources.shard: an independent shard \(exchanges=False\) exchanges "
+                                         rf"nothing, so its exchange is auto or none, not '{exchange}'")
 
 
 def test_expert_parallelism_on_a_node_that_splits_its_steps_is_refused():

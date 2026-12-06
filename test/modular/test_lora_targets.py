@@ -740,7 +740,9 @@ def _cross_attention(parallel: bool) -> nn.Module:
     from mstar.model.components.attention import CrossAttention
     from mstar.model.components.distributed.attention import ParallelCrossAttention
 
-    return (ParallelCrossAttention if parallel else CrossAttention)(hidden_size=HIDDEN, num_heads=2, head_dim=4)
+    if parallel:
+        return ParallelCrossAttention(hidden_size=HIDDEN, num_heads=2, head_dim=4, context_kv_key="context", layer=0)
+    return CrossAttention(hidden_size=HIDDEN, num_heads=2, head_dim=4)
 
 
 # a module that runs these children other than through their forward over the step's
@@ -797,7 +799,7 @@ def test_absorbed_mla_refuses_the_projections_it_folds_at_load(absorb):
 
     def build(_):
         root = nn.Module()
-        root.layers = nn.ModuleList([MLAAttention(cfg, kv_key="kv", attn_key="attn", pos_key="pos")])
+        root.layers = nn.ModuleList([MLAAttention(cfg, kv_key="kv")])
         return root
 
     spec = module_lora_spec(build, nodes={"N"}, root_path="")

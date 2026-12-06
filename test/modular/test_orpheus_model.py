@@ -142,7 +142,7 @@ def test_no_checkpoint_download_fetches_the_training_state(monkeypatch):
     monkeypatch.setattr(loader, "load_weights", lambda *a, **k: None)
     model = OrpheusModel("canopylabs/orpheus-3b-0.1-ft")
     model.checkpoint_path()
-    model._create_llm_submodule("meta", tp_group=CommGroup.trivial())
+    model._create_llm_submodule("meta", model.get_node_precision("LLM"), tp_group=CommGroup.trivial())
 
     def fetched(name, call):
         return any(fnmatch(name, p) for p in call["allow_patterns"] or ["*"])

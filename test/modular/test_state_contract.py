@@ -19,13 +19,18 @@ import torch
 from mstar.engine.state import (
     Array,
     Attend,
+    Bidirectional,
     Block,
+    BlockCausal,
     Causal,
     CausalConv,
     Entry,
     Fork,
+    FrameWindow,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
+    Mamba2,
     PagedNHD,
     Positions,
     Read,
@@ -35,7 +40,7 @@ from mstar.engine.state import (
     Value,
     Window,
 )
-from mstar.engine.state.contract import Op
+from mstar.engine.state.contract import Mask, Op
 
 _ENTRY = KVEntry(heads=4, head_dim=8)
 _GDN = Entry({
@@ -65,7 +70,6 @@ def _holding(tensor: TensorType) -> Array:
 
 
 REFUSALS = {
-    "empty shape": (lambda: _holding(TensorType((), dtype=None)), "Array 'kv'.entry.tensors['k'].shape"),
     "list shape": (lambda: _holding(TensorType([4, 8], dtype=None)), "Array 'kv'.entry.tensors['k'].shape"),
     "zero in shape": (lambda: _holding(TensorType((4, 0), dtype=None)), "Array 'kv'.entry.tensors['k'].shape"),
     "bool in shape": (lambda: _holding(TensorType((True, 8), dtype=None)), "Array 'kv'.entry.tensors['k'].shape"),
@@ -81,6 +85,12 @@ REFUSALS = {
                               "Array 'gdn'.entry.host['ids']"),
     "window of zero": (lambda: _array(reads={"r": _read(mask=Window(0))}), "Array 'kv'.reads['r'].mask.size"),
     "q_heads of zero": (lambda: _array(reads={"r": _read(op=Attend(q_heads=0))}), "Array 'kv'.reads['r'].op.q_heads"),
+    "scale of zero": (
+        lambda: _array(reads={"r": _read(op=Attend(q_heads=8, scale=0.0))}), "Array 'kv'.reads['r'].op.scale",
+    ),
+    "scale as text": (
+        lambda: _array(reads={"r": _read(op=Attend(q_heads=8, scale="0.1"))}), "Array 'kv'.reads['r'].op.scale",
+    ),
     "empty read layers": (lambda: _array(reads={"r": _read(layers=set())}), "Array 'kv'.reads['r'].layers"),
     "empty read walks": (lambda: _array(reads={"r": _read(walks=set())}), "Array 'kv'.reads['r'].walks"),
     "read layers from an empty generator": (lambda: _array(reads={"r": _read(layers=(i for i in ()))}),
@@ -145,6 +155,18 @@ REFUSALS = {
     "queries with a mask that uses the query's position": (
         lambda: _array(reads={"r": _read(queries="video")}), "Array 'kv'.reads['r'].queries",
     ),
+    "queries with no op": (
+        lambda: _array(reads={"r": Read(mask=Bidirectional(), queries="video")}),
+        "Array 'kv'.reads['r'].queries: a read with no op",
+    ),
+    "queries naming the read's own array": (
+        lambda: _array(reads={"r": _read(mask=Bidirectional(), queries="kv")}),
+        "Array 'kv'.reads['r'].queries names this array",
+    ),
+    "queries naming the read's own array, within the step": (
+        lambda: _array(max_len=0, reads={"r": _read(mask=Block(), queries="kv")}),
+        "Array 'kv'.reads['r'].queries names this array",
+    ),
     "update on one entry that isn't rewritable": (
         lambda: _array(entry=_GDN, max_len=1, updates={"u": CausalConv()}),
         "Array 'kv'.updates['u']: only a Value",
@@ -177,8 +199,14 @@ def test_a_bad_declaration_is_refused_naming_the_array_and_field(name):
     assert str(refused.value).startswith(where), f"the refusal should open with {where}: {refused.value}"
 
 
+@dataclass(frozen=True)
+class _UndeclaredMask(Mask):
+    """Sets neither property a mask declares."""
+
+
 @pytest.mark.parametrize("build, where", [
     (lambda: Read(mask="nope"), "Read.mask"),
+    (lambda: Read(mask=_UndeclaredMask()), "Read.mask: _UndeclaredMask leaves ['uses_query_position'"),
     (lambda: Read(mask=Causal(), op="garbage"), "Read.op"),
     (lambda: Read(mask=Causal(), op=CausalConv()), "Read.op: a read changes no field"),
 ])
@@ -186,6 +214,34 @@ def test_a_bad_mask_or_op_is_refused_when_the_read_is_built(build, where):
     with pytest.raises(ValueError) as refused:
         build()
     assert str(refused.value).startswith(where), f"the refusal should open with {where}: {refused.value}"
+
+
+@pytest.mark.parametrize("mask, uses_query_position, sees_step_whole", [
+    (Causal(), True, False), (Window(4), True, False), (Block(), False, True), (Bidirectional(), False, True),
+    (FrameWindow(4, frames=2), True, True),
+    (BlockCausal(4), True, True),
+])
+def test_each_mask_says_whether_it_uses_the_query_position_and_sees_a_step_whole(
+    mask, uses_query_position, sees_step_whole,
+):
+    """`queries` takes a mask that uses no query position, and a regrouped walk refuses one that sees a step whole."""
+    assert (mask.uses_query_position, mask.sees_step_whole) == (uses_query_position, sees_step_whole)
+
+
+@pytest.mark.parametrize("mask, change", [
+    (Block(), "Block sees each step's adds as a whole"),
+    (Bidirectional(), "Bidirectional sees each step's adds as a whole"),
+    (FrameWindow(4, frames=2), "A step boundary inside a frame cuts what the frame's queries see"),
+])
+def test_each_mask_that_sees_a_step_whole_says_what_a_split_step_changes(mask, change):
+    """The refusal of a regrouped walk gives the sentence of the read's mask."""
+    assert mask.split_step_change() == change
+
+
+@pytest.mark.parametrize("size", [0, -1, 2.0, True])
+def test_block_causal_refuses_a_bad_size(size):
+    with pytest.raises(ValueError, match=re.escape(f"BlockCausal.size must be a positive int, got {size!r}")):
+        BlockCausal(size)
 
 
 @dataclass(frozen=True)
@@ -284,3 +340,97 @@ def test_a_fork_refuses_a_time_it_doesnt_have():
 def test_a_sampler_with_a_list_of_eos_ids_stays_hashable():
     sampler = Sampler("s", nodes={"LLM"}, vocab_size=8, eos_ids=[1, 2])
     assert hash(sampler) == hash(Sampler("s", nodes={"LLM"}, vocab_size=8, eos_ids=(1, 2)))
+
+
+def test_a_scalar_field_declares_an_empty_shape():
+    assert _value(entry=Entry({"count": TensorType((), dtype=torch.int64)})).entry.tensors["count"].shape == ()
+
+
+def test_a_scalar_field_has_no_axis_to_shard():
+    with pytest.raises(ValueError, match=r"shard must be None or an axis of shape \(\)"):
+        _value(entry=Entry({"count": TensorType((), dtype=torch.int64, shard=0)}))
+
+
+def test_a_scalar_field_has_no_kv_layout():
+    with pytest.raises(ValueError, match="Attend needs entry fields"):
+        _array(entry=_entry(TensorType((), dtype=None), TensorType((), dtype=None)), reads={"attn": _read()})
+
+
+@pytest.mark.parametrize("window", [-1, 2.0, None])
+def test_a_sampler_refuses_a_repetition_window_that_is_not_an_int_of_at_least_zero(window):
+    with pytest.raises(ValueError, match="repetition_window must be an int >= 0"):
+        Sampler("s", nodes={"n"}, vocab_size=8, repetition_window=window)
+
+
+_SSM = Entry({
+    "ssm": TensorType((4, 8, 16), dtype=torch.float32, shard=0),
+    "conv": TensorType((4 * 8 + 2 * 16, 3), dtype=None, shard=0),
+})
+
+
+def test_a_mamba2_update_needs_a_rank_three_ssm():
+    _value(entry=_SSM, updates={"ssm": Mamba2()})
+    with pytest.raises(ValueError, match=re.escape(
+        "Array 'gdn'.updates['ssm']: Mamba2 needs entry field ssm of shape (heads, head_dim, state_size)",
+    )):
+        _value(entry=Entry({"ssm": TensorType((4, 8), dtype=torch.float32)}), updates={"ssm": Mamba2()})
+
+
+@pytest.mark.parametrize("limit", [(1.0, 0.0), (0.5, 0.5), (-1.0, 1.0), (0.0, 1.0, 2.0), [0.0, 1.0], ("0", "1")])
+def test_a_mamba2_time_step_limit_is_an_increasing_range(limit):
+    _value(entry=_SSM, updates={"ssm": Mamba2(time_step_limit=(0.001, 0.1))})
+    with pytest.raises(ValueError, match=re.escape(
+        f"Array 'gdn'.updates['ssm'].time_step_limit must be a tuple (low, high) with 0 <= low < high, got {limit!r}",
+    )):
+        _value(entry=_SSM, updates={"ssm": Mamba2(time_step_limit=limit)})
+
+
+@pytest.mark.parametrize("max_len", [-1, 1.5, True, "8"])
+def test_max_len_is_none_or_a_non_negative_int(max_len):
+    assert _array(max_len=None).max_len is None, "None declares an unbounded log"
+    with pytest.raises(ValueError, match=re.escape(f"Array 'kv'.max_len must be None or an int >= 0, got {max_len!r}")):
+        _array(max_len=max_len)
+
+
+# Starts on an unbounded array
+
+
+def test_start_lengths_and_kept_windows_sit_only_on_an_unbounded_array():
+    _array(max_len=None, start_lengths=range(2, 5), kept_windows={"attn": KeptWindow(1, window=0, grows="sink")})
+    for field in ({"start_lengths": range(2, 5)}, {"kept_windows": {"attn": KeptWindow(1, window=2)}}):
+        with pytest.raises(ValueError, match=re.escape(
+            "Array 'kv': start_lengths and kept_windows size an unbounded array's kept window, and max_len is 16",
+        )):
+            _array(**field)
+
+
+@pytest.mark.parametrize("lengths", [range(4, 2), range(0, 8, 2), range(-1, 3), (2, 3, 4)])
+def test_start_lengths_are_every_length_between_two(lengths):
+    """The bounded KV sizes its slots over every length from the shortest start to the longest."""
+    with pytest.raises(ValueError, match=re.escape(
+        f"Array 'kv'.start_lengths must be a non-empty range of step 1 over lengths >= 0, got {lengths!r}",
+    )):
+        _array(max_len=None, start_lengths=lengths)
+
+
+def test_a_kept_windows_base_is_a_kept_window():
+    with pytest.raises(ValueError, match=re.escape("Array 'kv'.kept_windows['attn'] must be a KeptWindow, got (1, 0)")):
+        _array(max_len=None, kept_windows={"attn": (1, 0)})
+
+
+def test_a_kept_window_may_be_a_sink_alone():
+    """A 25 Hz conformer keeps its first entries and no window, as upstream truncates it to its prompt and 50 more."""
+    assert KeptWindow(50, window=0, grows="sink").window == 0, "a sink alone keeps entries"
+
+
+def test_a_kept_window_grows_on_its_sink_or_its_window():
+    with pytest.raises(ValueError, match=re.escape("KeptWindow.grows must be None, 'sink' or 'window', got 'both'")):
+        KeptWindow(1, window=1, grows="both")
+
+
+def test_last_first_needs_a_kept_window():
+    """The mask ignores order, so last-first means something only where a kept window cuts the adds."""
+    with pytest.raises(ValueError, match=re.escape(
+        "Bidirectional.last_first orders what a kept window cuts, and kept_window is False",
+    )):
+        Bidirectional(last_first=True)

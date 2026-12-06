@@ -1,0 +1,126 @@
+---
+title: "FLUX.2 klein and Z-Image"
+description: "Generate images with klein or Z-Image, and edit a reference image with klein."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/flux-z-image" />
+
+Use FLUX.2 klein for text-to-image or a reference-image edit. Choose `flux2_klein` (4B) or `flux2_klein_9b`. Z-Image-Turbo serves text-to-image only. [Cosmos3](/models/cosmos3) also generates images.
+
+<ModelGraphFigure
+  caption="FLUX.2 klein"
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "vae_encoder", role: "enc", walks: [{ name: "encode_image" }] },
+    { name: "dit", role: "llm",
+      walks: [{ name: "image_gen", loop: "once per step" }, { name: "image_edit", loop: true }] },
+    { name: "vae_decoder", role: "dec",
+      walks: [{ name: "image_gen", out: "image" }, { name: "image_edit", out: "image" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "vae_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="Z-Image-Turbo"
+  nodes={[
+    { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
+    { name: "dit", role: "llm", walks: [{ name: "image_gen", loop: "once per step" }] },
+    { name: "vae_decoder", role: "dec", walks: [{ name: "image_gen", out: "image" }] },
+  ]}
+  edges={[
+    { from: "text_encoder", to: "dit", kind: "signal" },
+    { from: "dit", to: "vae_decoder" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+<a id="run-flux2-klein"></a>
+<a id="run-flux2-klein-9b"></a>
+<a id="run-z-image-turbo"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="flux2_klein" request="generate-image" checkpoints={[
+  {"key": "flux2_klein", "label": "FLUX.2-klein-4B", "anchor": "run-flux2-klein", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-4B",
+   "configs": [{"file": "flux2_klein.yaml", "gpus": 1, "name": "Default", "use": "Up to 8 requests per step.", "tested": "H200, Nov 2026"}]},
+  {"key": "flux2_klein_9b", "label": "FLUX.2-klein-9B", "anchor": "run-flux2-klein-9b", "weights": "https://huggingface.co/black-forest-labs/FLUX.2-klein-9B", "note": "Accept the FLUX Non-Commercial license on Hugging Face to get download access.",
+   "configs": [{"file": "flux2_klein_9b.yaml", "gpus": 1, "name": "Default", "use": "Up to 4 requests per step."}]},
+  {"key": "z_image_turbo", "label": "Z-Image-Turbo", "anchor": "run-z-image-turbo", "weights": "https://huggingface.co/Tongyi-MAI/Z-Image-Turbo",
+   "configs": [{"file": "z_image_turbo.yaml", "gpus": 1, "name": "Default", "use": "Up to 8 requests per step.", "tested": "H200 at a reduced size, Nov 2026"}]}
+]} />
+
+Each config captures the denoise step at 1024x1024 and sets `resources: dit_attn: backend: sdpa`.
+
+## Send a request {#request}
+
+### Generate an image {#generate-image}
+
+Save the returned PNG.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+image = client.generate_image("An orange cat watching snow fall.")
+Path("image.png").write_bytes(image)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/images/generations \
+  -H 'Content-Type: application/json' \
+  -d '{"prompt":"An orange cat watching snow fall."}' \
+  | python3 -c 'import json, sys; print(json.load(sys.stdin)["data"][0]["b64_json"])' \
+  | base64 --decode > image.png
+```
+
+## Settings and defaults {#options}
+
+Set these under `model_kwargs` in the config.
+
+| Knob | If unset | Effect |
+|---|---|---|
+| `compile` | `true` | `torch.compile` of the transformer, one trace per shape. |
+| `accelerator_graph` | `true` | Capture the denoise step for each `capture_sizes` entry (`[[1024, 1024]]`) and `capture_batch_sizes` entry (`[1, 2, 4, 8]`). The klein configs capture every batch size up to `max_batch_size`. Other shapes run eager. |
+| `capture_edit_sizes` | `capture_sizes` | klein only: edit shapes with one reference image of the output size. `[]` captures none. |
+| `capture_caption_lengths` | `[32, 64]`, or `[32, 64, 96, 128]` in the shipped config | Z-Image only: caption lengths captured per batch size. |
+| `max_batch_size` | `8` | Rows per denoise step. |
+| `max_image_area` | `4194304` (2048x2048) | Larger requests are a 400. |
+| `vae_compile` | `false` | Compiled VAE decode. The shipped configs turn it on. Set `false` for bit-exact, repeatable output. |
+| `async_scheduling` | `true` | Build the next denoise step while the current one runs. `false` is lockstep. |
+| `lora` | none | klein only: adapters merged into the weights at load, `[{path: ..., scale: ...}]` (diffusers, PEFT or BFL-layout safetensors). |
+
+<Accordion title="Compile exactness and low-precision linears">
+
+| Knob | If unset | Effect |
+|---|---|---|
+| `compile_eager_rounding` | `true` | Inductor rounds intermediates where eager PyTorch does and fuses no FMAs. |
+| `compile_exact_ops` | `false` | Set `true` or list `norms` or `activations` to keep those operations’ eager results inside the compiled forward. The klein configs set `[norms]`. Z-Image uses `false`. |
+| `linear_dtype` | `bf16` | `mxfp8` or `nvfp4` runs the block linears through cuBLASLt's block-scaled GEMM. Needs compute capability 10.0 or higher. Other GPUs stay on bf16 with a warning. Images change against bf16, so it is off by default. |
+| `linear_keep_bf16` | none | Module-name patterns kept in bf16 under a low-precision `linear_dtype`, for example `single_blocks.0-3.*`. |
+| `linear_dtype_steps` | none | Run some denoise steps in bf16: a count of leading steps, or a dtype per step. Holds a second copy of the weights. |
+
+Compiled output is not bit-exact with eager, since a 4- or 8-step sampler amplifies the last bit of each fused reduction. Over 100 test prompts, the plain compile measured a median PSNR from eager of 37.6 dB on klein-4B and 35.6 dB on 9B. Keeping the norms made the klein transformers bit-exact, so the klein configs set `[norms]`. On Z-Image the norms cost 45% of batch-one latency, so its config sets `false`, a median of 34 dB from eager. With `[norms]`, Z-Image measured 55.9 dB or more on every prompt.
+
+</Accordion>
+
+`backend` under `resources: dit_attn` picks the attention kernel. The configs ship `sdpa`, which runs torch's SDPA, and `flashinfer` runs FlashInfer instead. Remove the block to let M\* pick a kernel for your GPU and head size.
+
+## Limits {#limits}
+
+- Z-Image refuses reference images and sides over 8192 px.
+- `/v1/images/edits` takes one image and no mask. Send several reference images through the SDK or `/generate`.
+- klein's `lora` is a merge at load, not a per-request adapter, and a DoRA adapter is refused. Neither model serves [per-request LoRA](/models/lora).

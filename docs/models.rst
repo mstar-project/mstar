@@ -128,6 +128,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        reproduce the reference's Positronic command-dict wire.
        ``backbone``, ``action_expert`` and ``action_head`` run in one ``node_groups``
        entry: the expert reads the backbone's hidden states inside each Euler step.
+   * - ``qwen3_8b``
+     - ``Qwen/Qwen3-8B``
+     - Dense Qwen3 text chat; see the notes below.
    * - ``qwen3_5_{0.8,2,4,9,27}b``
      - ``Qwen/Qwen3.5-4B``
      - Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear
@@ -244,9 +247,11 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        A request carries the whole camera trajectory as JSON in ``model_kwargs``, which the API
        server caps at 1 MiB: about 3,900 frames of ``[4, 4]`` float32 poses; send ``[F, 3, 4]``
        rows for up to the 4,077-frame maximum. One rollout at a time: the model refuses any
-       other ``max_concurrent_requests`` until each rollout's text K/V and VAE caches, which
-       are outside the rolling K/V pool (``resources: dit_kv: pool_tokens``), are engine
-       resources. The DiT's attention runs
+       other ``max_concurrent_requests``. The pool holds one rollout's sink, latest window and
+       chunk at 720x1280 (``resources: dit_kv: pool_tokens``, 64,800 tokens a layer), and the
+       engine keeps 9.5 GB free for that rollout's VAE caches (``resources: vae_caches:
+       max_bytes``); a deployment that serves only 464x832 can set 27144 and 3994438656. The VAE
+       decode needs cuDNN 9.16 or later for bf16. The DiT's attention runs
        through the engine's ragged attention resource, its blocks are compiled (Inductor's
        deterministic mode), the condition encode runs channels-last, and the VAE decode is
        channels-last, compiled and bf16 where cuDNN >= 9.16 (frames 51 dB from the fp32 decode).
@@ -656,6 +661,21 @@ then the answer ``to=user``. Tool calls are refused for now. Images resize with 
 reference's antialiased Lanczos, which torchvision has from 0.27 (torch 2.12); an older
 torchvision falls back to PIL's Lanczos with a warning, and its pixels differ slightly.
 
+Qwen3-8B (``qwen3_8b``)
+-----------------------
+
+Text-only chat on ``Qwen/Qwen3-8B`` (``Qwen3ForCausalLM``) on the shared decoder
+scaffold, its state declared on the state contract, through the checkpoint's chat template (``enable_thinking``, flat or in
+``chat_template_kwargs``, reaches it); other sizes aren't registered. Prefill, the
+mixed prefill/decode step and decode are captured. Sampling defaults come from the
+checkpoint's ``generation_config.json``. A request is bounded by the checkpoint's
+context: one that asks no length decodes at most 2048 tokens (the server's default output
+cap), fewer where its prompt leaves less room, and a prompt past the context is a 400.
+Rope scaling, sliding windows and attention biases are refused at startup rather than
+ignored.
+
+Install with ``pip install -e '.[qwen3]'`` and serve with ``mstar serve qwen3_8b --gpus 0``.
+
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------
 
@@ -970,8 +990,8 @@ false``, which uses the request's ``system_prompt`` instead, as vllm-omni does.
 ``configs/minicpm_o.yaml`` runs three workers on one GPU (LLM and encoders, TTS, vocoder);
 it sets ``mps: true``, so their kernels overlap (see *Several workers on one GPU* in :doc:`serving`). Each spoken
 reply holds a slot of each ``t2w_*`` resource (~0.4 GiB in all) while it speaks, so their
-``max_slots`` cap the replies being voiced at once. ``t2w_state`` has one more than each of the
-three ``t2w_*_kv`` (its sink); startup refuses counts that disagree. The slots don't hold
+``max_slots`` cap the replies being voiced at once. ``t2w_conv``, ``t2w_vocoder`` and ``t2w_tail`` each have
+one more than each of the three ``t2w_*_kv`` (their sink); startup refuses counts that disagree. The slots don't hold
 back the TTS, which keeps a spoken reply's ``tts_kv`` pages (up to 32) until its last code,
 so ``max_concurrent_requests`` caps the requests in flight and startup refuses a ``tts_kv``
 that can't hold that many full replies: overfilled, the TTS would stall. A reply's LLM
@@ -1350,9 +1370,11 @@ Qwen3-TTS notes
   accumulates in the model dtype, rounding after every add (the reference sums
   in fp32 and rounds once), and Qwen3-Omni in fp32, rounded once. With
   ``depth_kernel: true`` in ``model_kwargs`` on a Hopper GPU with 128 or more
-  SMs, a step of up to 64 rows whose residual draws the graph sampler can hand
+  SMs, a step of 2 to 64 rows whose residual draws the graph sampler can hand
   over runs the whole loop, sampling included, as one persistent kernel
-  (``mstar.model.qwen3_tts.components.depth_frame``). The kernel needs Triton
+  (``mstar.model.qwen3_tts.components.depth_frame``), on the 0.6B and the
+  1.7B; the 0.6B's 1024-wide Talker runs it zero-padded to the 1.7B's width.
+  A one-row step runs the loop, which is faster there. The kernel needs Triton
   3.7, which comes with torch 2.12. Under torch 2.11's Triton 3.6, startup logs
   why and runs the loop.
 - The Codec does not run beside the Talker on a side stream (``side_stream``,
@@ -1420,17 +1442,21 @@ Qwen3-TTS notes
          enabled: true      # default false
          message: 0xBEEF    # 16-bit payload: int 0..65535 or a 16-character 0/1 string (default 0)
          alpha: 1.0         # strength, in (0, 4] (default 1.0)
-         generator: audioseal_wm_streaming   # AudioSeal card name or checkpoint path (default)
+         generator: audioseal_wm_streaming   # an AudioSeal card the package bundles (default)
 
   Unknown keys or out-of-range values fail startup, and so does ``enabled: true``
-  without the package. Each request's PCM is marked chunk by chunk with its own
-  streaming state, so a streamed utterance carries the same mark as a whole one.
+  without the package. The codec marks each request's chunk inside its own step, before
+  the step commits, with the stream's own generator state, so a streamed utterance
+  carries the same mark as a whole one. A stream's state takes about 63 KiB in the
+  ``watermark_state`` pool, which takes ``codec_state``'s ``max_slots``. The generator marks
+  whole 320-sample frames, so a codec whose frame isn't a multiple of 320 samples fails
+  startup with the watermark on. Qwen3-TTS's frame is 1,920 samples, six of them.
   At startup the engine captures the generator per chunk length of the codec
   schedule (by default 1, 3, 8, 16 and 25 frames) and batch bucket, so marking a step's
   chunks costs one graph replay per distinct length. The captures hold GPU memory: about
   2.5 GiB for the default 30 graphs (5 lengths, 6 batch buckets) on an H200, 5.7 GiB with
-  25 lengths. A chunk outside them (another length, more rows than the largest bucket,
-  a partial frame) runs eagerly, and the first one of each kind is logged.
+  25 lengths. A chunk outside them (another length, more rows than the largest bucket)
+  runs eagerly, and the first one of each kind is logged.
   Check files with ``python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav``
   (``--message``, the deployment's payload: without it the verdict is the
   score alone, and an unmarked file re-encoded as MP3 can score above 0.5;
@@ -1593,29 +1619,31 @@ Nemotron VoiceChat (``nemotron_duplex``) notes
   (``mamba``) and the agent-text sampler (``nano_sampler``). Its decode step is
   captured as a CUDA graph for batch sizes 1 to 32.
 - Every per-session resource is sized for 32 sessions: a slot in each of
-  ``mamba_state``, ``encoder_state``, ``encoder_front`` and ``codec_state`` (``max_slots``, one
-  more than the sessions, for the sink) and in ``encoder_kv`` (``max_slots``,
+  ``mamba_state``, ``encoder_state``, ``encoder_front``, ``codec_state`` and ``talker_prev``
+  (``max_slots``, one more than the sessions, for the sink) and in ``encoder_kv`` (``max_slots``,
   no sink), and its pages in ``nano_kv`` and
   ``talker_kv`` (``max_num_pages``; both sized from ``max_session_s``, and the
   nano's from ``max_prompt_tokens`` too). The shipped configs set a
   conservative ``max_concurrent_requests: 16`` (below); raising it to 32 needs
-  no other change, and to serve more, raise the cap and all six with it. The server
+  no other change, and to serve more, raise the cap and all eight with it. The server
   refuses to start with a cap one of them cannot hold, since a session past
   any of them would wait on admit, and its frames with it, until another ends.
   The nano, the talker and the encoder each run at most 32 sessions
   a step, their widest CUDA graph; more are split over several steps rather
   than run eagerly.
 - ``eartts_talker`` advances every live session in one backbone pass per frame
-  through the engine's paged KV (``talker_kv`` / ``talker_attn`` /
-  ``talker_pos``): each session owns two streams, the conditional and the
+  through the engine's paged KV (``talker_kv``): each session owns two
+  streams, the conditional and the
   unconditional CFG context, planned together under one combined label, so a
   step is one packed batch of two tokens per session (a session's first step
   prefills its 38-token speaker/text warm-up instead). The pool's head dim is
   128: FlashInfer computes 64/128/256 exactly and returns wrong values for the
   talker's 72, so q/k/v are zero-padded (exact) and RoPE is applied in torch
-  from the positions the position resource planned. Sampling noise is drawn
-  per row from the request's seeded generator before the step, so a session's
-  speech does not depend on which other sessions share it. The per-frame step
+  from the step's positions. A session's sampling noise at its k-th talker
+  step is row k of a memo that one generator, seeded as every session's is,
+  fills in step order, so a session's speech does not depend on which other
+  sessions share it. The memo holds a row per step of the talker loop's cap,
+  about 0.61 MB per second of ``max_session_s`` (99 MB at 160 s). The per-frame step
   is captured as a CUDA graph for 1 to 32 sessions; a session's first step
   (its 38-token speaker warm-up) runs eager. The talker KV pool is 1025 pages
   of 128 positions (28 GiB): 32 sessions x 2 streams x 16 pages plus a sink
@@ -1675,8 +1703,11 @@ Nemotron VoiceChat (``nemotron_duplex``) notes
   any one file, past it gets a 400, as does one of more than two channels, and so
   does a live call whose appends pass it: ``audio_in`` declares the session's
   samples as its ``max_items``, which the client stream counts before the encoder
-  sees them (raise ``max_session_s``, not the stream's limit, for longer calls). A
-  call that ends with no more than 16 ms of audio, which the encoder cannot
+  sees them (raise ``max_session_s``, not the stream's limit, for longer calls).
+  The server refuses to start with a ``max_session_s`` past 596 s, where a
+  session's talker positions would pass the talker's 7500-position sliding
+  window: the talker reads every layer causally, which Gemma3's sliding layers
+  match only within it. A call that ends with no more than 16 ms of audio, which the encoder cannot
   featurize, fails with a 500 (the worker reports it without a client status).
   ``/generate/ws`` appends must be 16 kHz audio (they are neither
   resampled nor rescaled one by one, which would put a seam at every append);
@@ -1729,7 +1760,7 @@ Nemotron VoiceChat (``nemotron_duplex``) notes
   talker (with its codec) on two ranks. Launch with ``--tensor-comm-protocol SHM`` on a
   single node. Text samples at ``temperature: 0.7, top_p: 0.9`` by default;
   send ``temperature: 0`` for greedy. The talker's mixture-of-Gaussians sampling
-  is stochastic by design and seeded per request.
+  is stochastic by design, and every session draws the same seeded noise.
 - Known limitation of the checkpoint: it often answers speech that is not
   addressed to it, such as a side conversation or background speech, where it
   should keep its turn (about half of such pairs on Full-Duplex-Bench v1.5).
@@ -1882,8 +1913,10 @@ Cosmos3 environment requirements
   prefill, the captured CUDA graphs, and multi-request batches.
 - The default denoise attention backend is ``dense_gen``
   (``Cosmos3Config.attention_backend``), which runs bs=1 eager generation
-  attention as one FlashAttention-3 varlen kernel from the ``fa3-fwd`` wheel
-  (AITER's varlen kernel on ROCm).
+  attention as FlashAttention-3 kernels from the ``fa3-fwd`` wheel: varlen, or
+  on Hopper the fixed-length kernel for a single non-causal segment such as a
+  guidance-off step, and once per segment when every segment is at least 1536
+  rows, such as the guidance pair (AITER's varlen kernel on ROCm).
   That wheel is ABI-tied to the installed torch/CUDA build (Hopper builds
   exist for at least torch 2.9 + cu12.8 and torch 2.11 + cu13.0); install the
   one matching your environment. It ships kernels for sm_80 and sm_90a only.
@@ -1907,7 +1940,10 @@ Cosmos3 environment requirements
 - Generated video containers are written with ``torchcodec``'s ``VideoEncoder``
   when available (torchcodec >= 0.9), otherwise directly with PyAV (``av``,
   ``video_encode.encode_mp4``), whose wheel bundles FFmpeg with libx264; that also
-  covers a torchcodec that cannot load FFmpeg.
+  covers a torchcodec that cannot load FFmpeg. With torchcodec a clip of 48 frames or
+  more encodes in parallel pieces (``video_encode.encode_mp4_chunked``, up to 4, without
+  B-frames), joined into one stream: a keyframe starts each piece, and the file is a few
+  percent larger. A 121-frame 832x480 clip encodes in about half the time of one encode.
 - Sound-enabled video responses mux the AAC track with the ``ffmpeg`` and
   ``ffprobe`` binaries, which must be on ``PATH`` (system packages, not
   pip-installable).
@@ -2003,10 +2039,23 @@ image (one latent) keeps the compiled stock ``vae.decode`` on that copy, which
 is faster for a single frame. False decodes everything with the compiled stock
 ``vae.decode`` on the shared instance.
 
+Placed on several ranks with ``tp_size`` (``configs/cosmos3_super_i2v_4step_tp2.yaml``
+puts it on both GPUs), the ``vae_decoder`` node splits every decode by rows over them
+(``HeightShardedDecoder`` in ``mstar/model/components/wan_vae.py``), images included:
+each rank decodes a band of every frame, a 3-row conv takes one row of each neighbour's
+band, the mid-block attention gathers the frame, and the uint8 frames are gathered at
+the end. On Super I2V at 832x480x121 (2x H200) the decode takes 0.95 s instead of 1.56 s.
+The frames match a one-rank decode up to conv-algorithm rounding: a few uint8 levels on
+a minority of pixels, since cuDNN picks its bf16 algorithms per shape. It needs
+``vae_decode_fast``.
+The decode runs in lockstep on the node's ranks, so a rank that fails mid-decode
+(an out-of-memory error, say) leaves the others waiting in a collective: at 1280x720x121 each
+rank peaks about 10 GB above its idle use on an H200, with about 60 GB to spare.
+
 Two or more requests at the same denoise step run one cross-request forward
 (``max_gen_batch_size``, default 8) for video, image, sound and action. With
 ``compile_denoise_batched`` (default on) the layer stack these steps share is
-compiled with the same mode, once, while the server starts, with the packed
+compiled with the same mode while the server starts, with only the packed
 length dynamic: no batch size or mix of resolutions compiles mid-traffic. The
 per-request patchify, rotary tables and unpatchify around it run eager.
 Compiled, a batched action step's outputs differ from the eager stack's at the
@@ -2014,6 +2063,19 @@ kernel-drift level. At 832x480x121 one request's guidance pair is 24k tokens,
 which already fills the GPU's GEMM and attention throughput, so a batch of N
 costs about N single steps: batching keeps requests in step rather than adding
 throughput.
+
+The denoise-step captures are built for the guidance regime the deployment's
+default ``guidance_scale`` runs: both branches when it is not 1, the
+conditional branch alone when it is 1, which the distilled 4-step Super
+checkpoints force. A denoise step in the other regime runs eager. The text
+prefill is captured in both regimes, since a guided checkpoint also serves
+guidance-scale-1 requests (the Edge configs' action requests, forward and
+inverse dynamics); a distilled checkpoint captures only its own.
+``gen_capture_image`` lists the (height, width) image tiers to capture
+(default 192x320, 480x832 and 720x1280, each still bounded by
+``graph_max_latent_area``); the Super T2I config captures its 1024x1024
+default. ``compile_prefill`` (default off) compiles the captured text prefill
+in ``denoise_compile_mode``; the Super T2I config turns it on.
 
 The action policy (``cosmos3_edge_droid``, or ``cosmos3_edge`` with an action
 ``domain_name``) predicts a chunk of robot actions from the current observation:
@@ -2041,7 +2103,13 @@ and ``cosmos3_edge_droid`` guides only inside the cookbook's interval
 runs alone, batched requests too). For a control loop use ``/generate/ws`` (one
 connection, pipelined observations): ``examples/cosmos3_action_ws_client.py``
 builds that request, runs the loop and reports chunks/s, actions/s and latency
-percentiles.
+percentiles. Both DROID configs set ``compile_vae_encode_size: [736, 544]``:
+the ``vae_encoder`` node compiles the one-frame encode at that size, in
+Inductor's deterministic mode on channels-last encoder weights, and a startup
+``warmup_requests`` entry builds it, so a RoboLab observation encodes in 4.6 ms
+instead of 9.3 ms on an H200 (Nano). Every other encode (another size, a
+video clip) runs eager, about 9% slower than on stock weights, so nothing
+compiles mid-traffic. Unset, every encode runs eager on stock weights.
 
 Cosmos3 streaming rollout (windowed video)
 ------------------------------------------
@@ -2092,7 +2160,7 @@ own ``window_decoder`` partition; a request opts in per call:
    * - ``session_id``
      - —
      - Names a world-state session: the DiT node keeps the rollout's last window
-       and the decoder its context. The most recent ``session_store_size`` idle
+       and the stream's decode context. The most recent ``session_store_size`` idle
        sessions are kept; a session with a request in flight is never evicted, and
        a second request on it is refused until the first finishes.
    * - ``resume_session``
@@ -2116,6 +2184,16 @@ own ``window_decoder`` partition; a request opts in per call:
      -F 'text=a drone flies over a coastal town at dawn' \
      -F 'output_modalities=video' \
      -F 'model_kwargs={"num_frames":241,"window_mode":"chained","stream_video":true}'
+
+The streaming decoder keeps each stream's VAE decoder cache between windows, 1.33 GiB at
+832x480 in bf16, and the engine admits a stream's decode by those bytes. Its budget holds
+one stream at 1280x720 (3.06 GiB) by default, so two 832x480 streams decode at once and a
+third waits for one to end; ``resources: decode_cache: max_bytes`` raises it. The windowed
+configs (``cosmos3_edge``, its ``sp2`` and ``dp2`` variants, and ``cosmos3_nano_ar``) set it to
+eight 832x480 streams (three at 1280x720). A windowed request past
+``windowed_decode_max_latent_area`` (3600 latent pixels, 1280x720) is a 400.
+``windowed_decode_warm_cache: false`` keeps no cache and decodes every window behind
+re-decoded context.
 
 .. warning::
 

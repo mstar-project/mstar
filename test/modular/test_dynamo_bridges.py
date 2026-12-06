@@ -1172,9 +1172,29 @@ def test_the_worker_runs_the_deployment_s_warmups_before_it_serves(monkeypatch):
     monkeypatch.setattr(worker, "build_server", lambda args: (server, None, "whisper_large"))
     monkeypatch.setattr(entrypoint, "_data_parallel_replicas",
                         lambda model, path: entrypoint.DataParallelReplicas(1, 1))
+    monkeypatch.setattr(entrypoint, "_node_replicas", lambda model, path: {})
     monkeypatch.setattr(entrypoint, "_run_warmup_requests",
                         lambda server, specs, replicas, **kw: events.append(("warmup", specs, kw)))
     monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
     monkeypatch.setattr(worker, "serve", lambda server, name, args: events.append("serve"))
     worker._serve_until_shutdown(SimpleNamespace(config="c.yaml", cache_dir="/models"))
     assert events == ["setup", ("warmup", [{"text": "hi"}], {"cache_dir": "/models"}), "serve"]
+
+
+def test_the_worker_counts_each_node_s_replicas_before_it_serves(monkeypatch):
+    """Without the count a Dynamo worker took sessions on a node it runs on two replicas, where a resumed request
+    finds its session on the other one about half the time; the server refuses them from the count."""
+    from mstar.api_server import entrypoint
+    from mstar.integrations.dynamo import worker
+
+    served = []
+    server = SimpleNamespace(
+        model_config={"model": "cosmos3_edge"}, model="the model", fatal_error=None, cleanup=lambda: None,
+        finalize_setup=lambda: None)
+    monkeypatch.setattr(worker, "build_server", lambda args: (server, None, "cosmos3_edge"))
+    monkeypatch.setattr(entrypoint, "_node_replicas",
+                        lambda model, path: {"dit": 2} if (model, path) == ("the model", "c.yaml") else {})
+    monkeypatch.setattr(entrypoint, "_shutdown_conductor_process", lambda proc: None)
+    monkeypatch.setattr(worker, "serve", lambda server, name, args: served.append(dict(server.node_replicas)))
+    worker._serve_until_shutdown(SimpleNamespace(config="c.yaml", cache_dir=None))
+    assert served == [{"dit": 2}]

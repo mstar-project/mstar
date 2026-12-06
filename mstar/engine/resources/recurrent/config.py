@@ -6,16 +6,17 @@ layer, so capacity is a slot count and a fork is a fixed-size copy.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec, check_sizes
+from mstar.engine.resources.spec import NodeResourceSpec, ResourceReqConfig, check_sizes, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.base import EngineResourceInfo, Resource
     from mstar.engine.resources.spec import Storage
 
 
@@ -40,10 +41,14 @@ class RecurrentBlockConfig:
         self.shape = tuple(self.shape)
         self._unsharded_shape = self.shape
 
-    def resolved_dtype(self, kv_dtype: torch.dtype | None) -> torch.dtype:
-        """The dtype the pool stores this block in; a resource planned against
-        the pool reads it here rather than from ``dtype``."""
-        return self.dtype or kv_dtype or torch.get_default_dtype()
+    def resolved_dtype(self, info: "EngineResourceInfo", resource_key: str) -> torch.dtype:
+        """The dtype the pool stores this block in: its own, else its nodes' common one
+        (`EngineResourceInfo.resolve_dtype`). A resource planned against the pool reads
+        it here rather than from ``dtype``. A declared fp8 is kept: the linear-attention
+        kernels that take one read it as is (GDN on Blackwell), with no scales to lose."""
+        if self.dtype is not None:
+            return self.dtype
+        return info.resolve_dtype(None, resource_key)
 
     def shard(self, num_shards: int) -> None:
         from mstar.distributed.utils import divide
@@ -304,6 +309,11 @@ class RecurrentStateConfig:
     prefix_slots: int = 0
     kv_cache: str | None = None
 
+    # The pool this one takes its size from, unless the deployment sizes this one, for state every request holds
+    # beside its state there: a paged KV pool, whose pages give this pool a slot per label for each request they could
+    # hold, or another recurrent pool, whose max_slots this one takes.
+    max_slots_of: str | None = None
+
     def __post_init__(self):
         if not self.blocks:
             raise ValueError("a recurrent state pool must declare a block")
@@ -340,6 +350,10 @@ class RecurrentStateConfig:
             block.shard(num_shards)
 
 
+# the blocks holding a pool's recurrent state, which ``state_dtype`` in YAML retypes
+STATE_BLOCKS = ("state", "ssm")
+
+
 @dataclass
 class RecurrentStateSpec(NodeResourceSpec):
     config: RecurrentStateConfig
@@ -359,6 +373,24 @@ class RecurrentStateSpec(NodeResourceSpec):
     def depends_on(self) -> set[str]:
         return {self.config.kv_cache} if self.config.kv_cache else set()
 
+    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+        from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
+
+        state, key = self.config, self.config.max_slots_of
+        if key is None:
+            return []
+        other = specs.get(key)
+        if isinstance(other, KVSpec) and isinstance(other.config, PagedKVConfig):
+            # a request holds at least one of its pages
+            state.max_slots = other.config.max_num_pages * len(state.labels) + (0 if state.disable_sink_slot else 1)
+        elif isinstance(other, RecurrentStateSpec):
+            if other.config.max_slots_of is not None:
+                return [f"max_slots_of names {key!r}, which takes its own size from {other.config.max_slots_of!r}"]
+            state.max_slots = other.config.max_slots
+        else:
+            return [f"max_slots_of names {key!r}, which is neither a paged KV pool nor a recurrent state pool"]
+        return []
+
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         # snapshots are keyed by `kv_cache`'s pages, and kept at one rank only
         return bool(self.config.prefix_slots) and self.config.kv_cache is not None and world_size == 1
@@ -367,38 +399,49 @@ class RecurrentStateSpec(NodeResourceSpec):
     def restores_prefix(self) -> bool:
         return True
 
+    def capacity_problem(
+        self, requests: int, request: ResourceReqConfig | None, axis_sizes: Sequence[Mapping[str, int]] = (),
+    ) -> str | None:
+        """A request keeps a slot for each label until it is torn down, and offloading frees none."""
+        state = self.config
+        need = requests * len(state.labels)
+        if need <= state.usable_slots:
+            return None
+        return (
+            f"{requests} concurrent requests (max_concurrent_requests) need {need} slots of resources."
+            f"{self.resource_key} ({len(state.labels)} per request), which leaves {state.usable_slots} of its "
+            f"{state.max_slots} to requests; raise max_slots or lower max_concurrent_requests"
+        )
+
     def apply_yaml_overrides(
         self, max_slots: int | None = None, state_dtype: str | None = None,
-        prefix_slots: int | None = None,
+        prefix_slots: int | None = None, max_slots_of: str | None = None,
     ):
-        """How many slots this deployment gets, the state's dtype, and how
-        many snapshots it keeps for prefix reuse.
+        """How many slots this deployment gets, or the pool it takes them
+        from, the state's dtype, and how many snapshots it keeps for prefix
+        reuse. A ``max_slots`` here wins over ``max_slots_of``.
 
         Block shapes are the model's and not tunable. The dtype trades
         accumulated precision against bandwidth and decides which kernels the
         backend can reach.
         """
+        if max_slots_of is not None:
+            self.config.max_slots_of = max_slots_of
         if max_slots is not None:
-            self.config.max_slots = max_slots
+            self.config.max_slots, self.config.max_slots_of = max_slots, None
         if prefix_slots is not None:
             self.config.prefix_slots = prefix_slots
         self.config.check_slots()
         if state_dtype is not None:
-            try:
-                dtype = getattr(torch, state_dtype)
-            except AttributeError:
-                dtype = None
-            if not isinstance(dtype, torch.dtype):
+            dtype = parse_yaml_dtype(state_dtype)
+            # the recurrent state: DeltaNet's "state", Mamba2's "ssm"
+            name = next((n for n in STATE_BLOCKS if n in self.config.blocks), None)
+            if name is None:
                 raise ValueError(
-                    f"state_dtype {state_dtype!r} is not a torch dtype"
+                    "state_dtype was set but this pool has no state block "
+                    f"({' or '.join(map(repr, STATE_BLOCKS))}); it has {sorted(self.config.blocks)}"
                 )
-            block = self.config.blocks.get("state")
-            if block is None:
-                raise ValueError(
-                    "state_dtype was set but this pool has no 'state' block; "
-                    f"it has {sorted(self.config.blocks)}"
-                )
-            self.config.blocks["state"] = replace(block, dtype=dtype)
+            self.config.blocks[name] = replace(self.config.blocks[name], dtype=dtype)
 
 
 @dataclass(frozen=True)

@@ -19,6 +19,7 @@ import torch
 
 from mstar.engine.engine import checkpoint_identity
 from mstar.engine.resources.attn.base import AttentionManager
+from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
@@ -129,7 +130,7 @@ def test_a_kv_fingerprint_ignores_how_many_pages_the_pool_has():
 def _recurrent(dtype: torch.dtype | None, kv_dtype: torch.dtype) -> RecurrentStatePool:
     blocks = {"conv": RecurrentBlockConfig(shape=(2, 3), dtype=dtype)}
     return RecurrentStatePool(torch.device("cpu"), RecurrentStateConfig(num_layers=1, max_slots=4, blocks=blocks),
-                              kv_dtype=kv_dtype)
+                              info=EngineResourceInfo(device=torch.device("cpu"), compute_dtype=kv_dtype))
 
 
 def test_a_recurrent_fingerprint_changes_with_the_dtype_a_block_resolves_to():

@@ -4,12 +4,27 @@ import hashlib
 import json
 from collections.abc import Collection, Iterable, Mapping, Sequence
 from dataclasses import fields, is_dataclass
+from enum import Enum
 from itertools import product
 from typing import TYPE_CHECKING, get_origin
 
 import torch
 
-from mstar.engine.state.contract import Array, Block, Read, Sampler, SeqShard, read_layers
+from mstar.engine.resources.recurrent.config import STATE_BLOCKS
+from mstar.engine.state.contract import (
+    EMPTY,
+    Array,
+    Bidirectional,
+    Block,
+    BlockCausal,
+    Read,
+    Sampler,
+    Selected,
+    SeqShard,
+    TopK,
+    is_value,
+    read_layers,
+)
 
 if TYPE_CHECKING:
     from mstar.model.base import Model
@@ -25,9 +40,11 @@ def state_declaration_problems(model: "Model") -> list[str]:
         return []
     arrays = [d for d in declarations if isinstance(d, Array)]
     problems = _name_problems(declarations)
-    walks = {walk: set(graph.get_nodes()) for walk, graph in model.get_graph_walk_graphs().items()}
+    graphs = model.get_graph_walk_graphs()
+    walks = {walk: set(graph.get_nodes()) for walk, graph in graphs.items()}
     nodes = sorted(set().union(*walks.values()))
-    combined = {walk for by_name in model.get_combined_graph_walks().values() for walk in by_name}
+    combined_by_node = model.get_combined_graph_walks()
+    combined = {walk for by_name in combined_by_node.values() for walk in by_name}
     for declared in declarations:
         problems += [
             f"{type(declared).__name__} {declared.name!r}.nodes: {node!r} is not a node of the model, which has "
@@ -36,10 +53,14 @@ def state_declaration_problems(model: "Model") -> list[str]:
         ]
     for array in arrays:
         problems += _read_problems(array, walks, combined)
+        problems += _combined_walk_problems(array, combined_walks(array, combined_by_node))
         problems += _array_problems(array)
     problems += _kv_label_problems(model.kv_labels(), arrays)
+    problems += _kept_window_label_problems(model.kv_labels(), arrays)
     problems += _cross_read_problems(arrays)
-    problems += _host_problems(arrays, model.kv_labels())
+    problems += _selected_problems(arrays)
+    problems += _regrouping_problems(model, arrays, graphs)
+    problems += _value_problems(arrays, model.kv_labels())
     for declared in declarations:
         if isinstance(declared, Sampler):
             problems += _sampler_problems(declared)
@@ -53,9 +74,41 @@ def position_key(array: Array) -> str:
     return f"{array.name.removesuffix('_kv')}_pos" if array.name.endswith("_kv") else "rope"
 
 
+def reads_differ_by_walk(array: Array) -> bool:
+    return any(read.walks is not None for read in array.reads.values())
+
+
+def keeps_one_window(array: Array) -> bool:
+    """Whether ``array``'s one read is a kept window cut by entry, on its one label and every walk, with no positions
+    and no queries: what the rolling store holds, in a region sized when the request opens."""
+    if len(array.reads) != 1 or len(array.labels) != 1 or array.positions is not None:
+        return False
+    (read,) = array.reads.values()
+    return (isinstance(read.mask, Bidirectional) and read.mask.kept_window and not read.mask.whole_pages
+            and read.walks is None and read.queries is None)
+
+
+def runs_on_walk(read: Read, walk: str | None) -> bool:
+    """Whether ``read`` runs on ``walk``, as a read that names no walk runs on every one."""
+    return read.walks is None or walk in read.walks
+
+
+def combined_walks(array: Array, by_node: Mapping[str, Mapping[str, Collection[str]]]) -> dict[str, Collection[str]]:
+    """The combined walks of ``array``'s nodes, with the walks each batches, from each node's in ``by_node``."""
+    return {walk: members for node in sorted(array.nodes) for walk, members in by_node.get(node, EMPTY).items()}
+
+
 def host_field_holders(arrays: Iterable[Array]) -> list[Array]:
     """The arrays of ``arrays`` that hold host fields."""
     return [array for array in arrays if array.entry.host]
+
+
+def written_by_step(array: Array) -> frozenset[str]:
+    """The fields of a Value's entry that its step writes itself, the ones no update op writes in place, and none for
+    any other array."""
+    if not is_value(array):
+        return frozenset()
+    return frozenset(array.entry.tensors.keys() - {field for op in array.updates.values() for field in op.writes})
 
 
 def query_array(array: Array, read: Read, arrays: Mapping[str, Array]) -> Array:
@@ -92,19 +145,28 @@ def _array_problems(array: Array) -> list[str]:
     where = f"Array {array.name!r}"
     problems: list[str] = []
     for key, read in array.reads.items():
-        if isinstance(read.mask, Block) and array.max_len:
+        if isinstance(read.mask, Block) and array.max_len != 0:
             problems.append(f"{where}.reads[{key!r}].mask: Block needs max_len 0, and max_len is {array.max_len}")
-        elif not isinstance(read.mask, Block) and not array.max_len:
-            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block read, "
-                            f"and this one is {type(read.mask).__name__}")
+        elif not isinstance(read.mask, Block | BlockCausal) and array.max_len == 0:
+            problems.append(f"{where}.reads[{key!r}].mask: every read of an array with max_len 0 is a Block or "
+                            f"BlockCausal read, and this one is {type(read.mask).__name__}")
+        if array.verify_span > 1 and read.mask.sees_step_whole:
+            problems.append(f"{where}.verify_span: {array.verify_span} beside reads[{key!r}]. "
+                            f"{read.mask.split_step_change()}, and a settle keeps only part of a verify step's adds")
     if array.positions is not None:
-        if array.rewritable or not array.max_len:
+        if array.rewritable or array.max_len == 0:
             problems.append(f"{where}.positions: positions sit only on an append-only array that keeps entries")
         rope = array.positions.rope
         llama31 = () if rope is None else (rope.low_freq_factor, rope.high_freq_factor, rope.old_context_len)
         if None in llama31 and any(factor is not None for factor in llama31):
             problems.append(f"{where}.positions.rope: low_freq_factor, high_freq_factor and old_context_len are "
                             f"all set or all None, and they are {llama31}")
+        # `Rope` checks the factor count only against a rotary_dim it is given, and None rotates the whole head
+        if rope is not None and rope.longrope is not None and rope.rotary_dim is None and "k" in array.entry.tensors:
+            head_dim, factors = array.entry.tensors["k"].shape[-1], len(rope.longrope.short_factor)
+            if factors != head_dim // 2:
+                problems.append(f"{where}.positions.rope.longrope: it needs {head_dim // 2} factors per set for the "
+                                f"head dim {head_dim}, which a rotary_dim of None rotates, and got {factors}")
     return problems
 
 
@@ -119,13 +181,40 @@ def _kv_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Se
             f"kv_labels()[{key!r}][{label!r}]: it is not in Array {key!r}.labels, {sorted(by_name[key].labels)}"
             for label in sorted(labels.keys() - by_name[key].labels)
         ]
+        if by_name[key].verify_span > 1:
+            problems += [
+                f"Array {key!r}.verify_span: {by_name[key].verify_span}, and kv_labels()[{key!r}][{label!r}] keys for "
+                "prefix reuse, which would key the entries a settle drops"
+                for label, kv_label in sorted(labels.items()) if kv_label.keys is not None
+            ]
+    return problems
+
+
+def _kept_window_label_problems(kv_labels: Mapping[str, Mapping[str, object]], arrays: Sequence[Array]) -> list[str]:
+    """A kept window is sized by each request's layout, and the conductor refuses a request that opens a label with
+    no layout only on the pools ``kv_labels`` names. The rolling store refuses a request with no layout itself."""
+    problems: list[str] = []
+    for array in arrays:
+        if keeps_one_window(array):
+            continue
+        kept = [key for key, read in array.reads.items() if isinstance(read.mask, Bidirectional)
+                and read.mask.kept_window]
+        missing = sorted(array.labels - kv_labels.get(array.name, EMPTY).keys())
+        if kept and missing:
+            problems.append(f"Array {array.name!r}.reads[{kept[0]!r}] keeps a window, and labels {missing} aren't in "
+                            f"kv_labels()[{array.name!r}], so a request could open them with no layout and reads"
+                            f"[{kept[0]!r}] would reach every entry; add them to kv_labels()[{array.name!r}]")
     return problems
 
 
 def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
     by_name = {array.name: array for array in arrays}
+    named = {read.queries for array in arrays for read in array.reads.values()}
     problems: list[str] = []
     for array in arrays:
+        if array.max_len == 0 and not array.reads and array.name not in named:
+            problems.append(f"Array {array.name!r}.reads: with max_len 0 and no reads, the array only lays out another "
+                            f"read's queries, and no read's queries names {array.name!r}")
         for key, read in array.reads.items():
             if read.queries is None:
                 continue
@@ -136,26 +225,113 @@ def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
             elif not array.nodes <= queried.nodes:
                 problems.append(f"{where}: {read.queries!r} isn't on nodes {sorted(array.nodes - queried.nodes)}, so a "
                                 "step there has no segments to lay the queries out by")
-            elif queried.max_len:
-                problems.append(f"{where}: {read.queries!r} keeps entries, and queries are laid out by the segments "
-                                "of an array with max_len 0")
     return problems
 
 
-def _host_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str, object]]) -> list[str]:
-    """A prefix hit restores a Value's snapshot, and a snapshot doesn't carry host fields yet."""
+def _selected_problems(arrays: Sequence[Array]) -> list[str]:
+    """A `Selected` read's picks index its own array's log, so the array ``of`` names holds an entry at each of its
+    positions, and only a `TopK` read picks them."""
+    by_name = {array.name: array for array in arrays}
+    problems: list[str] = []
+    for array in arrays:
+        for key, read in array.reads.items():
+            if not isinstance(read.mask, Selected):
+                continue
+            where = f"Array {array.name!r}.reads[{key!r}].mask.of"
+            keys = by_name.get(read.mask.of)
+            if keys is None:
+                problems.append(f"{where}: {read.mask.of!r} names no declared array, of {sorted(by_name)}")
+                continue
+            differ = [name for name in ("nodes", "labels", "max_len", "verify_span")
+                      if getattr(keys, name) != getattr(array, name)]
+            if differ:
+                problems.append(f"{where}: Array {keys.name!r} has other {', '.join(differ)}, and it holds an entry at "
+                                "each position the picks name")
+            if not keys.reads or any(not isinstance(other.op, TopK) for other in keys.reads.values()):
+                problems.append(f"{where}: Array {keys.name!r} has a read other than TopK, the read that picks")
+    return problems
+
+
+def _regrouping_problems(model: "Model", arrays: Sequence[Array], graphs: Mapping[str, object]) -> list[str]:
+    # A keyed walk whose node reads another tensor than the keyed one is checked per request instead, before the data
+    # worker keys its spans (`PreprocessWorkerThread._check_whole_steps`).
+    whole = [
+        (array, key, read) for array in arrays for key, read in array.reads.items()
+        if read.mask.sees_step_whole
+    ]
+    regrouped = [
+        *((node, walk, "a chunking policy splits across steps", "leave it out of the policy")
+          for node, policies in model.get_chunking_policies().items() for policy in policies if policy.chunkable
+          for walk in policy.walks),
+        *((node, walk, f"kv_labels()[{array.name!r}][{label!r}] keys for prefix reuse, and a hit can end inside a "
+                       "step", "leave it out of the label's keys")
+          for array in arrays for label, kv_label in model.kv_labels().get(array.name, {}).items()
+          if kv_label.keys is not None for node in array.nodes
+          for walk in (
+              *(walk for walk in kv_label.keys.walks if _reads_input(graphs, walk, node, kv_label.keys.tensor)),
+              *(grown for grown, _ in kv_label.growth if kv_label.keys.growth),
+          )),
+        *((node, walk, f"{node}'s rebuild policy runs it again with the ids sampled after the prompt",
+           "drop the rebuild policy")
+          # A rebuild reruns its steps as they ran, and only a walk that reads the ids input takes the ids sampled
+          # since.
+          for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in whole)
+          for walk in policy.ids_walks(node, graphs)),
+    ]
+    # A rebuild replaces the steps its loop runs with prefill rows, where a kept window cuts other entries than each
+    # step saw.
+    kept = [(array, key, read) for array, key, read in whole if isinstance(read.mask, Bidirectional)
+            and read.mask.kept_window]
+    replaced = [
+        (node, walk, f"{node}'s rebuild policy replaces with its prefill rows", "drop the rebuild policy")
+        for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in kept)
+        for walk in policy.loop_walks(node, graphs)
+    ]
+    # once per array, which several of its nodes may report
+    return list(dict.fromkeys(
+        f"Array {array.name!r}.reads[{key!r}]: {type(read.mask).__name__} on walk {walk!r}, which {cause}. "
+        + (why or read.mask.split_step_change()) + f", so {fix}"
+        for sources, reads, why in (
+            (regrouped, whole, None),
+            (replaced, kept, "A kept window cuts other entries from a prefill row than from the steps it replaces"),
+        )
+        for node, walk, cause, fix in sources
+        for array, key, read in reads if node in array.nodes and runs_on_walk(read, walk)
+    ))
+
+
+def _reads_input(graphs: Mapping[str, object], walk: str, node: str, tensor: str) -> bool:
+    """Whether ``node`` takes ``tensor`` as an input on ``walk``, or ``walk`` is no walk of the model."""
+    nodes = graphs[walk].get_nodes() if walk in graphs else {}
+    return walk not in graphs or (node in nodes and tensor in nodes[node].input_names)
+
+
+def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str, object]]) -> list[str]:
+    """What a Value's entry can't hold yet. A prefix hit restores a Value's snapshot, and a snapshot carries neither its
+    host fields nor a field its step writes itself, which no kernel writes mid-prefill."""
+    plain = [array for array in arrays if written_by_step(array)]
     holders = host_field_holders(arrays)
-    if not holders:
+    if not plain and not holders:
         return []
     keyed = {
         node for array in arrays if any(label.keys is not None for label in kv_labels.get(array.name, {}).values())
         for node in array.nodes
     }
-    return [
+    problems = [
+        f"Array {array.name!r}.layers is empty, and the fields its step writes itself are read and written per layer"
+        for array in plain if not array.layers
+    ]
+    problems += [
         f"Array {array.name!r}.entry.host: nodes {sorted(array.nodes & keyed)} have prefix keys, and a prefix hit "
         "wouldn't restore host fields"
         for array in holders if array.nodes & keyed
     ]
+    problems += [
+        f"Array {array.name!r}: nodes {sorted(array.nodes & keyed)} have prefix keys, and a prefix hit wouldn't "
+        "restore its entry"
+        for array in plain if array.nodes & keyed
+    ]
+    return problems
 
 
 def _sampler_problems(sampler: Sampler) -> list[str]:
@@ -172,11 +348,10 @@ def _shard_problems(
     shard: SeqShard, arrays: Sequence[Array], walks: Mapping[str, set[str]], combined: set[str],
 ) -> list[str]:
     """``walks`` are rows' walks, as a read's are, and ``labels`` those an array on the shard's nodes opens: a label
-    nothing opens would never split, and nothing would say so. The shard's handle brackets one label."""
+    nothing opens would never split, and nothing would say so. An independent shard's label is one no array opens,
+    since every array's read or update mixes the units of a label it opens."""
     where = f"SeqShard {shard.name!r}"
     problems: list[str] = []
-    if len(shard.labels) > 1:
-        problems.append(f"{where}.labels: {sorted(shard.labels)} are several, and the handle brackets one")
     for walk in sorted(shard.walks or ()):
         if walk in combined:
             problems.append(f"{where}.walks: {walk!r} is a combined walk; list the walks it combines, and it splits "
@@ -186,9 +361,13 @@ def _shard_problems(
         elif not walks[walk] & shard.nodes:
             problems.append(f"{where}.walks: {walk!r} runs none of the shard's nodes {sorted(shard.nodes)}")
     opened = {label for array in arrays if array.nodes & shard.nodes for label in array.labels}
-    if shard.labels - opened:
+    if shard.independent and shard.labels & opened:
+        problems.append(f"{where}.labels: {sorted(shard.labels & opened)} are opened by an array on nodes "
+                        f"{sorted(shard.nodes)}, whose ops mix their units, and the shard is independent")
+    elif shard.labels - opened and not shard.independent:
         problems.append(f"{where}.labels: {sorted(shard.labels - opened)} are opened by no array on nodes "
-                        f"{sorted(shard.nodes)}, which open {sorted(opened)}")
+                        f"{sorted(shard.nodes)}, which open {sorted(opened)}; only an independent shard, whose "
+                        "label's units no op mixes, needs no array")
     if len(_query_rows(shard, arrays)) > 1:
         problems.append(f"{where}.labels: reads on nodes {sorted(shard.nodes)} take queries on {sorted(shard.labels)} "
                         "both as rows of one span (packed=False) and as packed tokens or a segmented row, and the "
@@ -197,10 +376,11 @@ def _shard_problems(
 
 
 def shard_axis(shard: SeqShard, arrays: Sequence[Array]) -> int:
-    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 1
-    where they take rows of one span (`Read.packed` False, not `segmented`), every row cut alike; 0 where they take
-    packed tokens or a request's segments in one row, cut contiguously. `_shard_problems` refuses a mix."""
-    return 1 if _query_rows(shard, arrays) == {True} else 0
+    """The axis ``shard`` cuts its label's tensors on, from how the reads on its nodes take queries on the label: 0
+    where they take packed tokens or a request's segments in one row, cut contiguously; 1 where they take rows of one
+    span (`Read.packed` False, not `segmented`), every row cut alike, as an independent shard's label, which no read
+    takes, is cut (each request's clips one row). `_shard_problems` refuses a mix."""
+    return 1 if shard.independent or _query_rows(shard, arrays) == {True} else 0
 
 
 def _query_rows(shard: SeqShard, arrays: Sequence[Array]) -> set[bool]:
@@ -235,15 +415,62 @@ def _read_problems(array: Array, walks: Mapping[str, set[str]], combined: set[st
     return problems
 
 
+def _combined_walk_problems(array: Array, combined: Mapping[str, Collection[str]]) -> list[str]:
+    """A combined walk's rows read by their own walks, and a combined step reads each layer for all its rows, with one
+    mask per resource."""
+    if not reads_differ_by_walk(array):
+        return []
+    problems: list[str] = []
+    for walk, members in sorted(combined.items()):
+        for layer in sorted(array.layers):
+            reads = [
+                (member, key, read.mask) for member in sorted(members) for key, read in array.reads.items()
+                if layer in read_layers(array, read) and runs_on_walk(read, member)
+            ]
+            clash = next(((a, b) for a in reads for b in reads if a[2] != b[2]), None)
+            if clash is not None:
+                (one, key, mask), (other, other_key, other_mask) = clash
+                problems.append(
+                    f"Array {array.name!r}: combined walk {walk!r} runs {one!r} through reads[{key!r}] "
+                    f"({type(mask).__name__}) and {other!r} through reads[{other_key!r}] ({type(other_mask).__name__}) "
+                    f"on layer {layer}; a combined step plans one mask per resource"
+                )
+                break
+            readers = {member for member, _, _ in reads}
+            if readers and readers != set(members):
+                problems.append(
+                    f"Array {array.name!r}: combined walk {walk!r} runs {min(readers)!r}, which reads layer {layer}, "
+                    f"and {min(set(members) - readers)!r}, which doesn't; a combined step reads each layer for all its "
+                    "rows"
+                )
+                break
+    return problems
+
+
 def deployment_problems(model: "Model", resources: Mapping[str, Mapping[str, object]]) -> list[str]:
-    """What a deployment's ``resources:`` block asks of the declarations that they can't do: of a sampler."""
-    return [
+    """What a deployment's ``resources:`` block asks of the declarations that they can't do: of a sampler, of an
+    array whose step writes its state itself, and of an array a kept window reads."""
+    declarations = model.declare_state()
+    problems = [
         f"Sampler {declared.name!r}.draws: enable_logprobs, and draws is {declared.draws}; log-probs take one token "
         "per step"
-        for declared in model.declare_state()
+        for declared in declarations
         if isinstance(declared, Sampler) and declared.draws > 1
         and resources.get(declared.name, {}).get("enable_logprobs")
     ]
+    for array in declarations:
+        if not isinstance(array, Array):
+            continue
+        # a pool with no state block refuses state_dtype itself
+        if "state_dtype" in resources.get(array.name, {}) and written_by_step(array) & set(STATE_BLOCKS):
+            problems.append(f"Array {array.name!r}: resources.{array.name}.state_dtype, and its step writes state "
+                            "itself, where only a field an update op writes takes a stored dtype")
+        longer = resources.get(array.name, {}).get("max_seq_len")
+        kept = any(isinstance(read.mask, Bidirectional) and read.mask.kept_window for read in array.reads.values())
+        if kept and longer is not None and array.max_len is not None and longer > array.max_len:
+            problems.append(f"Array {array.name!r}: resources.{array.name}.max_seq_len is {longer}, past its max_len "
+                            f"of {array.max_len}, which its kept window's requests are checked against; raise max_len")
+    return problems
 
 
 def split_read_problems(
@@ -253,15 +480,24 @@ def split_read_problems(
     """What a read within a step asks of a node on SP ranks that no exchange serves, where ``split`` gives, per such
     node, the labels its sequence shard lists: SDPA (``sdpa_reads``, the reads a ``backend: sdpa`` block binds) over
     split keys, which runs outside the engine's resources and so would attend one rank's share, and a cross read whose
-    queries split as well as its keys. The engine refuses these at load and ``validate_deployment`` reports them, both
-    from the declarations, so neither waits for a step that splits."""
+    queries split as well as its keys, and a kept array's read with no op, which gathers its reach from this rank's
+    pages. The engine refuses these at load and ``validate_deployment`` reports them, both from the declarations, so
+    none waits for a step that splits."""
     arrays = {declared.name: declared for declared in declarations if isinstance(declared, Array)}
     problems = []
     for array in arrays.values():
-        if array.max_len:
+        if array.max_len is None:
             continue
         nodes = [node for node in sorted(array.nodes) if array.labels & set(split.get(node, ()))]
         if not nodes:
+            continue
+        if array.max_len:
+            problems += [
+                f"Array {array.name!r}.reads[{key!r}]: a read with no op gathers its reach from this rank's pages, "
+                f"which hold one rank's share of labels {sorted(array.labels)} where the sequence shard of {nodes} "
+                "splits them over SP ranks; run the node on one SP rank"
+                for key, read in array.reads.items() if read.op is None
+            ]
             continue
         for key, read in array.reads.items():
             queries = query_array(array, read, arrays)
@@ -279,13 +515,35 @@ def split_read_problems(
     return problems
 
 
-def declaration_digest(declarations: Sequence[Array | Sampler | SeqShard]) -> str:
-    """A SHA-256 that matches across processes, which Python's `hash` doesn't, since it randomizes strings per process.
+def declaration_digests(
+    declarations: Sequence[Array | Sampler | SeqShard], kernel_settings: Mapping[str, Mapping[str, object]] = EMPTY,
+) -> dict[str, str]:
+    """Each declaration's SHA-256, by name, and with ``kernel_settings`` that of the hook's settings, under
+    ``kernel_settings()``, since a pool size can follow the deployment too. A SHA-256 matches across processes, as
+    Python's `hash` doesn't, since it randomizes strings per process.
 
-    Every field of every declaration goes in, with keys sorted and dtypes and classes by name.
+    Every field goes in, with keys sorted and dtypes, enums and classes by name.
     """
-    ordered = sorted(declarations, key=lambda declared: declared.name)
-    return hashlib.sha256(json.dumps(_canonical(ordered), sort_keys=True).encode()).hexdigest()
+    digests = {declared.name: _sha256(declared) for declared in declarations}
+    if kernel_settings:
+        digests["kernel_settings()"] = _sha256(kernel_settings)
+    return digests
+
+
+def _sha256(value) -> str:
+    return hashlib.sha256(json.dumps(_canonical(value), sort_keys=True).encode()).hexdigest()
+
+
+def digest_mismatch(ours: Mapping[str, str], theirs: Mapping[str, str], *, here: str, there: str) -> str | None:
+    """None when the two processes built the same declarations, or which ones differ."""
+    differ = [
+        name if name in ours and name in theirs else f"{name} (only on the {here if name in ours else there})"
+        for name in sorted(ours.keys() | theirs.keys()) if ours.get(name) != theirs.get(name)
+    ]
+    if not differ:
+        return None
+    return (f"the {here} and the {there} declare different state: {', '.join(differ)}. A declaration that follows the "
+            "deployment reads it in get_worker_graphs, which every process calls before declare_state")
 
 
 def _canonical(value):
@@ -297,7 +555,7 @@ def _canonical(value):
         return sorted(value)
     if isinstance(value, list | tuple):
         return [_canonical(item) for item in value]
-    if isinstance(value, torch.dtype) or get_origin(value) is tuple:
+    if isinstance(value, torch.dtype | Enum | range) or get_origin(value) is tuple:
         return str(value)
     if isinstance(value, type):
         return value.__name__

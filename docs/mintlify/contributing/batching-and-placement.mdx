@@ -1,0 +1,48 @@
+---
+title: "Batch, capture and place"
+description: "Choose compatible rows, replay the right capture, and place the same model on several GPUs."
+---
+
+import { CaptureFigure } from "/snippets/fig-capture.jsx";
+
+Start from a forward that matches the reference on one row, then follow the [checklist](/adding_models#checklist) for each change below. Capture and placing a node on several GPUs each add rules the same forward has to follow.
+
+## Choose a batch {#batching}
+
+The worker chooses which ready rows to run. The model describes which rows are compatible in `can_batch`, sets `input_seq_len` in `prepare_inputs`, and implements `forward_batched`. Include any distinction that changes the forward, such as an image grid, a guidance branch, or a different tensor layout. Stack or pack the selected rows in `preprocess`.
+
+For decode, a batch usually contains one token per row. Packed prefill rows have different token lengths. A combined walk can execute prefill and decode rows in the same step. Keep the segments, attention layout, positions and returned rows in the same row order. Under chunked prefill, a submodule whose sampled token only matters on the final chunk should keep only the final chunk’s sample. [Decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py) · [Scheduler tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_micro_scheduler.py)
+
+## Declare capture shapes {#capture}
+
+| Forward shape | Capture configuration |
+| --- | --- |
+| Rows of equal length, such as one decode token each | `BatchedAcceleratorGraphConfig`. Supply a representative row and supported batch sizes. |
+| Packed variable-length tokens | `PackedAcceleratorGraphConfig`. Supply token-count buckets and a factory for capture inputs. |
+| A repeated inner region inside an otherwise eager forward | `PiecewiseBatchedConfig` or `PiecewisePackedConfig`. Declare the region’s input geometry and invoke it through the engine. |
+
+Capture inputs must exercise the same operations as a real replay. If two rows with the same count can follow different forwards, include that distinction in the capture key. For BAGEL, guided and unguided decode need separate captures. The submodule’s `cg_key_info`, its capture key, and the step’s matching capture metadata must describe the same bucket. Before the step is declared, the engine picks the bucket and the slot it replays on. A bucket can keep two slots, so the next step is planned on one while the current step replays on the other. A batch that fits no bucket runs eagerly. A step whose declaration differs between the captured and eager paths is checked against its slot's lease (`slot_lease`), not the capture key. Cosmos3's captured denoise step declares both guidance branches, whether or not a request is inside its guidance interval, while its eager step declares only the branches it runs. The [capture tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_accelerator_graph_capture.py) cover bucket matching, and the [config types](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_config.py) list every field.
+
+Leave capture and resource allocation to the engine. The engine plans the next step on its own stream, so a buffer rewritten there can race with a forward that is still reading it. Engine resources that copy host data into fixed buffers may need double buffering. Padding rows must read and write the resource’s sink, a spare slot no request owns, so they never move a real request forward. [Runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py) · [Resource base](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/base.py)
+
+<CaptureFigure caption="Three rows replay the bucket of 4, and the padding row writes to the sink. A packed step of 2,600 tokens fits no bucket and runs eagerly." />
+
+## Place nodes on ranks {#placement}
+
+A `node_groups` entry names graph nodes, ranks, and optionally the walks on which that placement applies. A single-rank configuration can place several nodes together. Giving different nodes different ranks allows requests to overlap or different stages to stream. Listing several ranks doesn't make a model shard its weights. The model has to support each kind of split:
+
+| Deployment choice | What the model must support |
+| --- | --- |
+| Tensor parallelism | The node named in `tp_enabled_nodes`, with compatible sharded layers and weight loading. The ranks that share the node must perform the same collectives in the same order and with the same shapes. |
+| Sequence or context parallelism | A declared `SeqShard`, or KV and reads that support `context_parallel`. Check head counts and page geometry for the group. [State and exchange choices](/contributing/state-contract#sequence-parallelism) |
+| Guidance (CFG) parallelism | The node mapped to its branch count in `cfg_enabled_nodes`, and a graph that produces and combines the conditional and unconditional branches. [BAGEL CFG placement](https://github.com/mstar-project/mstar/blob/main/configs/bagel_cfg_parallel.yaml) |
+| Expert parallelism | The node named in `ep_enabled_nodes`, with expert dispatch and combine across the chosen ranks. Validate the checkpoint’s expert geometry and deployment with the model’s config. |
+| Data-parallel replicas | The conductor chooses among replicas. Resources can supply a routing estimate, for example for prefix reuse. [Routing](/contributing/state-contract#routing) |
+
+[Split a node across GPUs](/adding_models#parallelism) shows where each name goes. Ranks that run one node together, called lockstep ranks, must also agree on a failure, an admission decision and teardown. A per-rank early return before a collective can hang its peers. [Lockstep worker](https://github.com/mstar-project/mstar/blob/main/mstar/worker/lockstep.py)
+
+## Tune a deployment {#configuration}
+
+Override capacities by declared name under `resources:` in YAML. This is where a deployment chooses KV pages and host offload, the attention backend, or sampler capacity. The model declares the geometry needed for correctness. See the [state reference](/contributing/state-contract#resources) for how names map to the resources.
+
+The model can let several threads prepare requests on the host ([Preprocessing threads](/adding_models#preprocessing-threads)). Measure with the model’s actual media inputs before changing a limit. For kernel choices, add rows to the tuned tables, one per GPU and keyed by shape, instead of branching on the device name in a model ([Tuned kernel configs](/adding_models#tuned-kernel-configs)). Capture variants and larger buckets cost startup time and memory. Compare throughput, latency, and startup at the target concurrency, with a second workload to catch regressions. [Kernel tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables) · [Evaluation](/evaluation)
