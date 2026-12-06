@@ -3,27 +3,48 @@ title: "OmniVoice"
 description: "Install the separate runtime and generate multilingual speech with a designed or cloned voice."
 ---
 
-OmniVoice supports speech synthesis in more than 600 languages. It can pick a voice, construct one from a description, or clone a speaker. Its output is 24 kHz.
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
-## Install and start {#serve}
+<RecipeSummary models={modelCards} page="/models/omnivoice" />
 
-The PyPI release lacks the required `omnivoice_flashinfer` module. Install the git package in a separate environment with transformers 5.3 or later. Verify it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+OmniVoice supports speech synthesis in more than 600 languages. It can build a voice from a description or clone a speaker. Given neither, the model picks a voice itself. Its output is 24 kHz.
 
-### `omnivoice` {#run-omnivoice}
+OmniVoice fills a grid of codec tokens, called the canvas, by masked diffusion. Each unmasking step, the backbone reveals the cells it is most confident about. The codec then decodes the tokens to audio, and the reference encoder encodes a clip to clone.
 
-Text, audio → audio. The default `omnivoice.yaml` uses 1 GPU. The [weights](https://huggingface.co/k2-fsa/OmniVoice) use CC-BY-NC.
+<ModelGraphFigure
+  nodes={[
+    { name: "ref_encoder", role: "enc", walks: [{ name: "encode_reference" }] },
+    { name: "backbone", role: "llm",
+      walks: [{ name: "speech_gen", loop: "once per step" }, { name: "speech_gen_clone", loop: true }] },
+    { name: "code2wav", role: "dec",
+      walks: [{ name: "speech_gen", out: "audio" }, { name: "speech_gen_clone", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "ref_encoder", to: "backbone", kind: "signal" },
+    { from: "backbone", to: "code2wav" },
+  ]}
+/>
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[omnivoice]"
-uv pip install --torch-backend=auto "git+https://github.com/k2-fsa/OmniVoice.git"
-mstar serve omnivoice
-```
+## Deploy {#serve}
 
-[Send the request](#synthesize).
+The PyPI release of OmniVoice lacks the `omnivoice_flashinfer` module M\* needs, so the commands install it from git. It needs transformers 5.3 or later. Check it with `python -c "import omnivoice.models.omnivoice_flashinfer"`.
+
+<a id="run-omnivoice"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="omnivoice" request="synthesize" checkpoints={[
+  {"key": "omnivoice", "label": "OmniVoice", "anchor": "run-omnivoice", "weights": "https://huggingface.co/k2-fsa/OmniVoice", "setup": ["uv pip install --torch-backend=auto \"git+https://github.com/k2-fsa/OmniVoice.git\""], "note": "The weights are under CC-BY-NC, which allows non-commercial use only.",
+   "configs": [
+     {"file": "omnivoice.yaml", "gpus": 1, "name": "One worker", "layout": "Reference encoder, backbone and codec decode on one worker"},
+     {"file": "omnivoice_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec decode on a second worker on GPU 0, mps: true", "use": "The unmasking loop no longer stops for each finished request's decode."}]}
+]} />
+
+[Share a GPU between workers](/serving#shared-gpu) explains `mps: true`.
 
 ## Send a request {#request}
-
-Run either client example in a second terminal after `/health` returns 200.
 
 ### Synthesize a sentence {#synthesize}
 
@@ -51,44 +72,33 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
 ```
 
-## Deployment configs {#configs}
-
-| File | GPUs | Layout | Use |
-|---|---|---|---|
-| `omnivoice.yaml` | 1 | Reference encoder, backbone and codec decode on one worker | Default |
-| `omnivoice_split.yaml` | 1 | Codec decode on a second worker on GPU 0, `mps: true` | The unmask loop no longer stops for each finished request's decode |
-
-`mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
-
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
-
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `instructions`, `voice`, `speed` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `language` | none | A name (`Vietnamese`) or an id (`vi`). An unrecognized value warns and falls back to language-agnostic mode. |
 | `instructions`, `voice` | none | Voice description (`instruct` on `/generate`). On `/v1/audio/speech`, `voice` supplies the description when no instruction is set. |
-| `ref_audio`, `ref_text` | none | Clone a voice. `ref_text` is required with the clip. |
+| `ref_audio`, `ref_text` | none | Clone a voice. `ref_text` is required with the clip. The SDK uploads a local file with `reference_audio="ref.wav"`. |
 | `speed` | 1.0 | Scales the estimated duration. |
 | `duration` | estimated | Target length of the speech in seconds. |
 | `num_step` | 32 | Unmasking steps. |
-| `guidance_scale` | 2.0 | Classifier-free guidance; 0 turns it off. |
+| `guidance_scale` | 2.0 | Classifier-free guidance. 0 turns it off. |
 | `t_shift` | 0.1 | Must be above 0. |
 | `position_temperature`, `class_temperature` | 5.0, 0.0 | Which cell is revealed next, and which token. 0 is argmax. |
 
-Deployment settings:
+Deployment knobs:
 
 | Knob | Default | Effect |
 |---|---|---|
 | `model_kwargs.backbone_graphs` | `true` | `false` runs the backbone's layer loop eagerly instead of replaying captured graphs. |
-| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone; larger steps run eagerly. See [Config files](/serving#config-files). |
+| `prefill_token_buckets: {backbone: {backbone_layers: [...]}}` | up to 8192 tokens | The packed-token buckets captured for the backbone. Larger steps run eagerly. See [Config files](/serving#config-files). |
 
 ## Limits {#limits}
 
 - No built-in speakers.
-- A request whose estimated speech is over 30 s is a 400. Split the text or pass a shorter `duration`.
+- A request whose estimated speech is over 30 s gets a 400. Split the text or pass a shorter `duration`.
 - `num_step` may be at most 64.
 - `temperature` and `top_p` are not mapped: OmniVoice ranks the whole canvas by confidence instead of sampling one token per position.
 - Logits match the reference to half-precision rounding, not bit for bit.

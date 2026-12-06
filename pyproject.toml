@@ -27,6 +27,9 @@ classifiers = [
 ]
 dependencies = [
     "fastapi",
+    # fastapi 0.165 calls opentelemetry's get_logger with positional arguments, which
+    # opentelemetry-api 1.46 refuses, so every request fails with a TypeError.
+    "opentelemetry-api<1.46",
     # floors for the HTTP stack: the first releases with the published
     # parser and form-limit fixes
     "starlette>=1.3.1",
@@ -78,6 +81,13 @@ command_a_plus = [
     "flashinfer-python==0.7.2",
     "huggingface-hub>=1.5",
     "mooncake-transfer-engine>=0.3.13.post1",
+    "ninja",
+    "safetensors",
+    "transformers>=5.17",
+]
+qwen3 = [
+    "flashinfer-python==0.7.2",
+    "huggingface-hub>=1.5",
     "ninja",
     "safetensors",
     "transformers>=5.17",

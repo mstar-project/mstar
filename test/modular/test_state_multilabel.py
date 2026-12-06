@@ -50,6 +50,7 @@ from mstar.engine.resources.kv.config import (
     refuse_undeclared_labels,
 )
 from mstar.engine.resources.kv.plan import group_by_plan_label
+from mstar.engine.resources.kv.rolling import RollingKVConfig, RollingKVSpec
 from mstar.engine.resources.position.config import PositionStep
 from mstar.engine.resources.recurrent.config import RecurrentBlockConfig, RecurrentStateConfig, RecurrentStateSpec
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
@@ -437,23 +438,38 @@ class _DenseExchange(_StubExchange):
 
 
 @pytest.mark.parametrize("attn", [_StubDense, _DenseExchange], ids=["direct", "exchange"])
-def test_an_add_while_another_layers_add_waits_for_its_read_is_refused(attn):
+def test_an_add_while_another_layers_scratch_add_waits_for_its_read_is_refused(attn):
     h = _kv_handle(attn=attn())
     _begin(h)
-    _add(h, 0)
+    _add(h, 0, keep=False)
     _refused(r"Array 'kv': an add on layer 1 while layer 0's add waits for its read", lambda: _add(h, 1))
 
 
 @pytest.mark.parametrize("attn", [_StubDense, _DenseExchange], ids=["direct", "exchange"])
-def test_a_kept_step_that_ends_with_an_add_unread_is_refused(attn):
-    h = _kv_handle(attn=attn())
+def test_a_kept_add_reaches_the_pages_on_a_kernel_that_takes_k_and_v_at_the_read(attn):
+    kv = _StubKV()
+    h = _kv_handle(kv=kv, attn=attn())
     step = _begin(h)
     q, _, _ = _tensors()
     for layer in range(4):
         _add(h, layer)
         if layer < 3:
             h.read(layer, q)
-    _refused(r"Array 'kv': the step ends with layer 3's add unread", lambda: h.check_step(step))
+    h.check_step(step)
+    assert kv.writes == [(layer, "main") for layer in range(4)], "a kept add no page holds is lost to later steps"
+
+
+@pytest.mark.parametrize("attn", [_StubDense, _DenseExchange], ids=["direct", "exchange"])
+def test_a_scratch_add_on_a_kernel_that_takes_k_and_v_at_the_read_writes_no_page(attn):
+    kv = _StubKV()
+    h = _kv_handle(kv=kv, attn=attn())
+    step = _begin(h, kv=ArrayStep(keep=False))
+    q, _, _ = _tensors()
+    for layer in range(4):
+        _add(h, layer)
+        h.read(layer, q)
+    h.check_step(step)
+    assert kv.writes == [], "the kernel attends a scratch add from k and v, so writing it only costs a copy"
 
 
 # Keyed spans on a walk read as a whole
@@ -656,11 +672,26 @@ def test_a_node_takes_the_handle_another_node_of_its_process_built():
 
 def test_a_pool_its_window_sizes_holds_any_cap():
     """The pool check asks every spec, so a pool that requests don't size says so itself."""
-    ring = KVSpec(resource_key="ring", nodes={"t3"}, config=RingKVConfig(
-        num_layers=1, num_kv_heads=2, head_dim=8, tokens_per_frame=4,
-        layers=(RingKVLayerConfig(ring_frames=8, ring_buckets=1, pinned_dilation=1),),
+    rolling = RollingKVSpec(resource_key="dit_kv", nodes={"dit"}, config=RollingKVConfig(
+        num_layers=1, num_heads=2, head_dim=8, pool_tokens=64,
     ))
-    assert ring.capacity_problem(1000, None) is None, "a ring buffer's window sizes it, not its requests"
+    assert rolling.capacity_problem(1000, None) is None, "the rolling store's windows size its pool, not its requests"
+
+
+def test_the_pool_check_holds_the_cap_to_the_ring_sessions(caplog):
+    """A request holds its session from its first step until it is torn down, so the cap is the most that can run."""
+    ring = KVSpec(resource_key="kv", nodes={"dit"}, config=RingKVConfig(
+        num_layers=1, num_kv_heads=2, head_dim=8, tokens_per_frame=4, num_sessions=2,
+        layers=(RingKVLayerConfig(ring_frames=8, ring_buckets=8, pinned_dilation=1),),
+    ))
+    assert ring.capacity_problem(3, None) == (
+        "3 concurrent requests (max_concurrent_requests) need 3 sessions of resources.kv, which has 2; raise "
+        "num_sessions or lower max_concurrent_requests"
+    )
+    assert ring.capacity_problem(2, None) is None
+    with caplog.at_level(logging.WARNING):
+        assert ring.capacity_problem(1, None) is None, "sessions past the cap are only a warning"
+    assert "resources.kv holds 2 sessions and max_concurrent_requests is 1, so 1 of them" in caplog.text
 
 
 def test_a_paged_pool_with_no_layout_holds_one_stream_of_its_max_len_a_request():
