@@ -152,10 +152,11 @@ class _ProbedDriver(Driver):
         return stopped
 
 
-def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, force: _Force | None = None):
+def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, force: _Force | None = None,
+         ahead: bool | None = None):
     """``model``'s replies, driven a step at a time. An asynchronous node's captured steps read each anchor on the
     device and settle two commits late, as when planned ahead; `Driver` plans each once the last is cut, which the
-    lag allows."""
+    lag allows. ``ahead``: whether the engine plans the node ahead, if not every captured asynchronous node."""
     probe = _Probe() if model.dspark is not None else None
     # the rows of each step whose anchors were read off the sampler's slot masters
     device_reads: list[int] = []
@@ -176,8 +177,15 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
         sub.loopback_tokens = loopback_tokens
 
     eng, sub = engine(model, device="cuda", dtype=torch.bfloat16, prepare=edit, warmup=captured)
-    ahead = captured and getattr(model, "asynchronous", False)
+    if ahead is None:
+        from mstar.engine.resources.attn.fa3_paged import fa3_paged_unavailable_reason
+
+        # auto plans ahead where FA3's paged verify runs, as on Hopper
+        fa3 = fa3_paged_unavailable_reason(torch.device("cuda"), SHAPES["head_dim"], torch.bfloat16) is None
+        ahead = captured and getattr(model, "asynchronous", False) and (fa3 or not getattr(model, "auto", False))
     assert [run.lag for run in eng._verify_runs.get("LLM", ())] == ([2] if ahead else [1] if model.dspark else [])
+    if captured:
+        assert eng._verify_ahead == ({"LLM"} if ahead else set())
     driver = _ProbedDriver(eng, model, probe, force)
     driver.device_reads = device_reads
     for rid, prompt in prompts.items():
@@ -223,14 +231,16 @@ MODES = [
     pytest.param(False, "synchronous", id="eager"),
     pytest.param(True, "synchronous", id="captured"),
     pytest.param(True, "asynchronous", id="captured-async"),
+    # planned ahead as asynchronous where FA3's paged verify runs, each step once the last is cut elsewhere
+    pytest.param(True, "auto", id="captured-auto"),
 ]
 
 
-def _check_device_reads(driver, mode: str) -> None:
+def _check_device_reads(driver, mode: str, prompts=PROMPTS) -> None:
     """An asynchronous node's verify rows read their anchor on the device from their second step on; a synchronous
     node's read it routed."""
-    if mode == "asynchronous":
-        assert sum(driver.device_reads) >= len(driver.accepted) - len(PROMPTS) - 1, driver.device_reads
+    if mode != "synchronous":
+        assert sum(driver.device_reads) >= len(driver.accepted) - len(prompts) - 1, driver.device_reads
     else:
         assert not driver.device_reads
 
@@ -336,6 +346,22 @@ def test_a_chain_exercises_every_accepted_count(tmp_path, captured, mode):
     assert driver.out == want_out
     assert driver.accepted == want_accepted
     assert {0, 1, K} <= set(want_accepted), collections.Counter(want_accepted)
+
+
+def test_auto_where_fa3_verify_can_t_run_plans_each_step_once_the_last_is_cut(tmp_path, monkeypatch):
+    """``mode: auto`` where FA3's paged kernel can't run (as off Hopper): verify steps run on FlashInfer's host plan,
+    so the walk isn't resident and the engine plans each step once the last is cut, at lag 1. Its captures were built
+    asynchronous, so its rows still read each anchor on the device; the chain's tokens and accepted counts are exact."""
+    from mstar.engine.resources.attn import fa3_paged
+
+    monkeypatch.setattr(fa3_paged, "fa3_paged_unavailable_reason",
+                        lambda *args, **kwargs: "paged FA3 runs on SM90, not compute capability (8, 0)")
+    target, dspark = _checkpoints(tmp_path, markov_rank=VOCAB)
+    driver, _ = _run(make_model(target, dspark, K, "auto"), CHAIN_PROMPTS, True, prepare=_chain, ahead=False)
+    want_out, want_accepted = _chain_run(CHAIN_PROMPTS)
+    assert driver.out == want_out
+    assert driver.accepted == want_accepted
+    _check_device_reads(driver, "auto", CHAIN_PROMPTS)
 
 
 def _next(u: int) -> int:

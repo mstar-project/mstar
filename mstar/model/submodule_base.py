@@ -1659,6 +1659,11 @@ class ARNodeSubmodule(NodeSubmodule):
     # Set by a submodule whose decode walk reads its last sampled token back on
     # the device; the loop-back hooks below follow from it.
     device_loopback: DeviceLoopback | None = None
+
+    # Set by a submodule whose verify walk is scheduled asynchronously where the
+    # engine can plan each verify step while the last one runs, and synchronously
+    # where it can't (`Engine._plan_verify_ahead`) instead of refusing to start.
+    verify_ahead_optional: bool = False
     # The walks a deployment asks to repeat (``step_repeats:``): their stop is
     # the runtime's. Empty otherwise, so a deployment that doesn't ask runs the
     # node as declared. Whether they also run on resident tables and loop their

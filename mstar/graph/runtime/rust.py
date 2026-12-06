@@ -394,8 +394,14 @@ class RustGraphRuntime(GraphRuntime):
     def get_worker_graph_id_for_node(self, node: str, graph_walk: str) -> int:
         return self._rust.get_worker_graph_id_for_node(node, graph_walk)
 
+    # the nodes `hold_synchronous` took out of async scheduling, which the compiled graphs still opt in
+    _synchronous: frozenset[str] = frozenset()
+
     def is_async_schedulable(self, node_name: str, graph_walk: str) -> bool:
-        return self._rust.is_async_schedulable(node_name, graph_walk)
+        return node_name not in self._synchronous and self._rust.is_async_schedulable(node_name, graph_walk)
+
+    def hold_synchronous(self, node_name: str) -> None:
+        self._synchronous |= {node_name}
 
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         return self._rust.get_output_signals(node_name, graph_walk)
@@ -553,6 +559,8 @@ class RustGraphRuntime(GraphRuntime):
         walk_counts: list[int] | None = None,
         loop_strides: list[int] | None = None,
     ) -> list[SpeculationOutput]:
+        if node_name in self._synchronous:
+            return []
         return [
             SpeculationOutput(
                 node_name=n, graph_walk=w,
@@ -562,6 +570,8 @@ class RustGraphRuntime(GraphRuntime):
             for n, w, new_iter, loop_name, signals in self._rust.speculate_node(
                 node_name, graph_walks, rids, walk_counts, loop_strides,
             )
+            # a held destination opts out too, as the compiled graphs' own flag does
+            if n not in self._synchronous
         ]
 
     def get_spec_target(

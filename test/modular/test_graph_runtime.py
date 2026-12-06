@@ -829,6 +829,23 @@ def test_speculate_node_skips_a_walk_whose_source_opted_out_of_async():
     assert _spec_targets(runtime, "prefill", "decode", rid) == []
 
 
+@pytest.mark.parametrize("held", ["prefill", "ar_decode"])
+def test_a_node_held_synchronous_is_scheduled_as_one_that_opted_out_of_async(held):
+    """`hold_synchronous`, as the engine does at startup for a node it finds can't plan its verify steps ahead: the
+    graphs still opt it in, and neither its steps nor a step into it speculate."""
+    mgr, runtime, rid = _build(
+        _make_ar_walk_graph(), 0, "decode",
+        nodes={"prefill", "ar_decode"}, loops={"ar_loop"},
+    )
+    _ingest(runtime, rid, [GraphEdge(name="prompt", next_node="prefill")])
+    assert [o.node_name for o in _spec_targets(runtime, "prefill", "decode", rid)] == ["ar_decode"]
+
+    runtime.hold_synchronous(held)
+    assert not runtime.is_async_schedulable(held, "decode")
+    assert runtime.is_async_schedulable(({"prefill", "ar_decode"} - {held}).pop(), "decode")
+    assert _spec_targets(runtime, "prefill", "decode", rid) == []
+
+
 def test_speculate_node_refuses_a_parallel_target_without_tp_async():
     """A parallel node is only a valid target as a leader-side same-node
     loop-back under TP async; a transition INTO one gives a follower no

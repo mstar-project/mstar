@@ -250,6 +250,24 @@ def test_asynchronous_drafting_plans_ahead_reading_each_anchor_on_the_device_and
     assert routed.input_ids.tolist() == [9] and routed.input_seq_len == 4
 
 
+def test_auto_drafting_is_built_asynchronous_and_lets_the_engine_plan_each_step_once_the_last_is_cut(ckpt):
+    """``mode: auto`` is sized and captured as asynchronous in every process, its rows reading each anchor on the
+    device; only its node lets the engine fall back to synchronous verify where it can't plan ahead
+    (`test_verify_ahead.py`, and on a device `test_qwen3_dspark_device.py`)."""
+    from mstar.graph.base import Loop
+
+    target, dspark = ckpt
+    auto, ahead = make_model(target, dspark, 3, "auto"), make_model(target, dspark, 3, "asynchronous")
+    assert auto.asynchronous and auto.get_loop_caps(max_output_tokens=10) == ahead.get_loop_caps(max_output_tokens=10)
+    for walk in auto.get_graph_walk_graphs().values():
+        assert (walk.section if isinstance(walk, Loop) else walk).enable_async_scheduling
+    sub = build_node(auto)
+    assert sub.device_loopback is not None and sub.device_loopback.covers("decode")
+    assert sub.verify_ahead_optional
+    for model in (ahead, make_model(target, dspark, 3)):
+        assert not build_node(model).verify_ahead_optional
+
+
 def test_a_verify_step_leaves_k_positions_of_room_under_the_context(ckpt):
     """The loop's cap leaves the block's k scratch positions past the reply's budget inside the context."""
     target, dspark = ckpt
@@ -352,7 +370,7 @@ def test_a_format_or_option_the_drafter_doesnt_implement_is_refused(change, mess
     ({"num_draft_tokens": 5}, "1 to its block_size 4"),
     ({"model": None}, "name the drafter checkpoint"),
     ({"lag": 2}, "a block of"),
-    ({"mode": "async"}, "'synchronous' or 'asynchronous', got 'async'"),
+    ({"mode": "async"}, "'synchronous', 'asynchronous' or 'auto', got 'async'"),
 ])
 def test_a_draft_block_qwen3_cant_serve_is_refused(ckpt, draft, message):
     from mstar.model.qwen3.qwen3_model import Qwen3Model
