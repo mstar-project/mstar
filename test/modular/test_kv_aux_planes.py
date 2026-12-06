@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import sys
-from pathlib import Path
 
 import pytest
 import torch
@@ -17,7 +16,6 @@ from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 
-ROOT = Path(__file__).resolve().parents[2]
 PAGE_SIZE = 4
 WIDTH = 3
 
@@ -120,6 +118,9 @@ def test_the_long_context_glm_pool_is_refused_only_where_another_instance_reads_
     on its pages: the parallel config the conductor hands its workers tells the engine no other instance reads it.
     Prefill and decode on two instances would retrieve a request's KV across them, and a retrieve can't move the
     index keys, so that placement is refused when the pool is built."""
+    from test_glm_configs import LONG
+    from test_glm_configs import _config as glm_config
+
     from mstar.distributed.communication import GlobalParallelConfig
     from mstar.engine.resources import apply_yaml_overrides
     from mstar.engine.resources.base import EngineResourceInfo, build_resource
@@ -127,7 +128,7 @@ def test_the_long_context_glm_pool_is_refused_only_where_another_instance_reads_
     from mstar.model.glm52.config import KV
     from mstar.model.glm52.glm52_model import Glm52Model
 
-    config = yaml.safe_load((ROOT / "configs" / "glm52_tp8_longctx.yaml").read_text())
+    config = glm_config("glm52_tp8.yaml", (LONG,))
     if node_groups is not None:
         config["node_groups"] = node_groups
     path = tmp_path / "deployment.yaml"

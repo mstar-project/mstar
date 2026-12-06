@@ -2,7 +2,7 @@
 one, and each config, with the overrides the page gives for it applied, starts and holds its
 requests."""
 import json
-import math
+import logging
 import re
 from pathlib import Path
 
@@ -10,8 +10,8 @@ import pytest
 import yaml
 
 from mstar.engine.accelerator_graph_config import DEFAULT_CAPTURE_BATCH_SIZES
-from mstar.engine.state.adapters import HOLED, storage_of
 from mstar.model.registry import get_model_class, model_init_kwargs
+from mstar.model.utils import check_kv_pools_fit
 from mstar.validation import validate_deployment
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -109,42 +109,35 @@ def test_deployment_starts(name, overrides, tmp_path):
 
 
 @pytest.mark.parametrize("name, overrides", DEPLOYMENTS)
-def test_pools_hold_every_request(name, overrides):
-    """The short configs hold every request's whole window (and GLM-5.3's KDA pool a slot per
-    request), so no admitted request finds a pool full. The long-context ones hold one full
-    window only: a request waits until its footprint fits beside the running ones. Each pool
-    keeps one page (slot) back as its sink."""
+def test_pools_hold_every_request(name, overrides, caplog):
+    """Startup's pool check, as it runs: the short configs hold every request at full length
+    (GLM-5.3's KDA pool a slot per request), so no admitted request finds a pool full. The
+    long-context pools hold one full window only, which startup passes since each request
+    reserves its footprint at admission, and the rest wait there."""
     cfg = _config(name, overrides)
-    model, requests = _model(cfg), cfg["max_concurrent_requests"]
     # past the largest decode capture the scheduler splits decode into two steps
-    assert requests <= max(DEFAULT_CAPTURE_BATCH_SIZES)
-    key = KV_KEY[cfg["model"]]
-    kv = cfg["resources"][key]
-    if cfg["model"] == "glm5_next":
-        assert cfg["resources"]["kda_state"]["max_slots"] - 1 == requests
-    # a request holds its context's rows and a verify step's block past them; with holes, a block a token
-    (latents,) = [each for each in model.declare_state() if each.name == key]
-    if storage_of(latents) is HOLED:
-        rows = latents.max_len * latents.verify_span
-    else:
-        rows = latents.max_len + (latents.verify_span if latents.verify_span > 1 else 0)
-    per_request = math.ceil(rows / kv["page_size"])
-    need = per_request if model.config.dsa_long_context else requests * per_request
-    assert kv["max_num_pages"] - 1 >= need
+    assert cfg["max_concurrent_requests"] <= max(DEFAULT_CAPTURE_BATCH_SIZES)
+    caplog.set_level(logging.INFO)
+    check_kv_pools_fit(_model(cfg), cfg, name, logging.getLogger(__name__))
+    waits = [record.getMessage() for record in caplog.records if "wait there for pages" in record.getMessage()]
+    assert [f"resources.{KV_KEY[cfg['model']]}" in wait for wait in waits] == ([True] if LONG in overrides else [])
 
 
 @pytest.mark.parametrize("name, overrides", [d for d in DEPLOYMENTS if d.values[0].startswith("glm5_next")])
 def test_glm53_prefill_ladder_takes_every_step(name, overrides):
-    """A prefill step takes up to the largest capture batch of prompts; at 2048 tokens the
-    ladder covers the largest such step, and a captured DSA prefill plans at most MAX_ROWS."""
+    """A prefill step takes up to the largest capture batch of prompts: within 2048 tokens the
+    model's ladder covers the largest such step, and with long context a prompt's first chunk,
+    which a captured DSA prefill plans whole."""
     from mstar.engine.resources.dsa import sparse_mla
-    from mstar.model.glm5_next.submodules import PREFILL_CAPTURE_BATCH_SIZES, PREFILL_TOKEN_BUCKETS
+    from mstar.model.glm5_next.submodules import PREFILL_CAPTURE_BATCH_SIZES, prefill_token_buckets
 
     cfg = _config(name, overrides)
+    # the model's own ladder, which a config's list would replace
+    assert "prefill_token_buckets" not in cfg
     model = _model(cfg)
-    top = max(cfg.get("prefill_token_buckets", {}).get("LLM", {}).get("prefill") or PREFILL_TOKEN_BUCKETS)
-    rows = max(model.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES)
+    batch_sizes = model.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES
+    top = max(prefill_token_buckets(model.config, batch_sizes))
     if model.config.dsa_long_context:
-        assert top <= sparse_mla.MAX_ROWS
+        assert top == sparse_mla.MAX_ROWS
     else:
-        assert top >= rows * model.config.context_limit
+        assert top == max(PREFILL_CAPTURE_BATCH_SIZES) * model.config.context_limit

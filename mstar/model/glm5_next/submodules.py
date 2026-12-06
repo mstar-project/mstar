@@ -3,7 +3,7 @@ from __future__ import annotations
 
 import logging
 import time
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 from typing import Any, NamedTuple
 
 import torch
@@ -20,6 +20,7 @@ from mstar.engine.accelerator_graph_config import (
 )
 from mstar.engine.engine import ExecutingBatch
 from mstar.engine.state import (
+    PREFILL_CHUNK_TOKENS,
     ArrayStep,
     SampleStep,
     Segment,
@@ -60,12 +61,22 @@ logger = logging.getLogger(__name__)
 # How long a read waits for a verify step's verdict before the process exits
 _VERDICT_DEADLINE_S = 300.0
 
-# Captured prefill shapes, which a deployment's serving config `prefill_token_buckets` replaces.
-# They start above the MoE decode path's 64 tokens, since the fused runner routes padding rows
-# safely; 64 apart from 1024 to one request's 2048, then 256 apart to 4096 for steps of several
-# prompts.
-PREFILL_TOKEN_BUCKETS = (*range(128, 1024, 128), *range(1024, 2049, 64), *range(2304, 4097, 256))
 PREFILL_CAPTURE_BATCH_SIZES = (1, 2, 4)
+
+
+def prefill_token_buckets(config: Glm5NextModelConfig, batch_sizes: Sequence[int]) -> list[int]:
+    """Captured prefill shapes, which a deployment's serving config `prefill_token_buckets` replaces, up to the most
+    tokens a captured step takes: the largest of ``batch_sizes`` prompts, each to the context, or with
+    dsa_long_context a prompt's first chunk, which a captured sparse prefill plans whole. They start above the MoE
+    decode path's 64 tokens, since the fused runner routes padding rows safely; 128 apart to 1024, 64 apart to one
+    request's 2048, then 256 apart for steps of several prompts."""
+    top = max(batch_sizes, default=1) * config.context_limit
+    if config.dsa_long_context:
+        top = min(top, PREFILL_CHUNK_TOKENS)
+    ladder = (*range(128, 1024, 128), *range(1024, 2049, 64), *range(2304, top, 256))
+    return [*(n for n in ladder if n < top), top]
+
+
 # a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
 MTP_NEXT = "mtp_next"
 
@@ -231,20 +242,20 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
             ),
         ]
         if self.config.prefill_graphs:
+            prefill_batch_sizes = [
+                b for b in (self.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES)
+                if max_slots is None or b <= max_slots
+            ]
             # One graph per (rows, token bucket); a batch past every token bucket
             # runs eager rather than being split.
             configs.append(PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill",
-                capture_token_lengths=list(PREFILL_TOKEN_BUCKETS),
+                capture_token_lengths=prefill_token_buckets(self.config, prefill_batch_sizes),
                 make_node_input=lambda n: ARNodeInputs(
                     input_ids=torch.zeros(n, dtype=torch.long, device=device),
                     input_seq_len=n,
                 ),
-                capture_batch_sizes=[
-                    b for b in (self.config.prefill_capture_batch_sizes
-                                or PREFILL_CAPTURE_BATCH_SIZES)
-                    if max_slots is None or b <= max_slots
-                ],
+                capture_batch_sizes=prefill_batch_sizes,
                 compile=False,
             ))
         return configs

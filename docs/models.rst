@@ -673,13 +673,10 @@ GLM-5.3-Flash serves its native 1M tokens:
    model_kwargs:
      dsa_long_context: true
      max_seq_len: 1048576
-     # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
-     dsa_shard_prefill: true
-   # A longer prompt prefills in chunks of this many tokens, the model's default: its latents, index
-   # keys and KDA state land before the next chunk reads them.
-   max_batch_tokens:
-     LLM: 8192
    resources:
+     index_keys:
+       # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
+       shard_prefill: true
      kv_cache:
        # 11 latent planes (512 wide) and 11 index planes (384 wide), bf16: 19.7 KB a token
        # (21.5 KB with MTP's planes). 8960 x 128 = one 1M-token request and ~100k tokens of
@@ -701,13 +698,10 @@ GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs 
    model_kwargs:
      dsa_long_context: true
      max_seq_len: 262144
-     # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
-     dsa_shard_prefill: true
-   # A longer prompt prefills in chunks of this many tokens, the model's default, which bounds a
-   # step's activations.
-   max_batch_tokens:
-     LLM: 8192
    resources:
+     index_keys:
+       # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
+       shard_prefill: true
      kv:
        # 78 latent planes (576 wide) and 21 index planes (128 wide), bf16: 95 KB a token
        # (97 KB with MTP's). 2304 x 128 = one 256k window and ~33k tokens of others, ~28 GB/rank.
