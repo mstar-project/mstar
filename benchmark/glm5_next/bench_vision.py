@@ -1,9 +1,13 @@
-"""GLM-5.3-Flash over OpenAI chat, image prompts: one client for M* and vLLM alike.
+"""GLM-5.3-Flash with image prompts: one client for M* and vLLM alike.
 
 Closed loop at a fixed concurrency: each worker sends its next request when its last one finishes. Every request is
 greedy with a fixed output length (``ignore_eos``), so both engines generate the same number of tokens; a run whose
-mean output falls short of it is flagged (``short_output``). Output tokens come from the engine's ``usage``
-(``stream_options.include_usage``), else from the streamed chunks.
+mean output falls short of it is flagged (``short_output``).
+
+Requests go over OpenAI chat, except M*'s with images: chat on ``glm5_next`` takes text only, so those go to
+``/generate``, which renders the same user turn with the chat template. Output tokens come from chat's ``usage``
+(``stream_options.include_usage``), else from the streamed chunks; ``/generate`` reports no usage, and streams one
+token a chunk without MTP drafting, which the vision config leaves off.
 
 Workloads:
 - ``text``: short questions (benchmark/assets/simple_text_queries.txt)
@@ -91,46 +95,79 @@ def _images(n: int, offset: int) -> list[str]:
     return [base64.b64encode(r["image"]["bytes"]).decode() for r in rows]
 
 
-def _image_part(data: str) -> dict:
-    return {"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{data}"}}
+@dataclass
+class Prompt:
+    text: str
+    # base64 JPEGs, sent before the text
+    images: list[str]
 
 
-def build(workload: str, n: int, offset: int) -> list[list[dict]]:
-    """The chat content of each request."""
+def build(workload: str, n: int, offset: int) -> list[Prompt]:
+    """Each request's prompt."""
     if workload == "text":
-        return [[{"type": "text", "text": t}] for t in _texts(n)]
+        return [Prompt(t, []) for t in _texts(n)]
     if workload == "image":
-        return [[_image_part(i), {"type": "text", "text": "Describe this image in detail."}]
-                for i in _images(n, offset)]
+        return [Prompt("Describe this image in detail.", [i]) for i in _images(n, offset)]
     images = _images(2 * n, offset)
-    return [[_image_part(images[2 * i]), _image_part(images[2 * i + 1]),
-             {"type": "text", "text": "How do these two dishes differ?"}] for i in range(n)]
+    return [Prompt("How do these two dishes differ?", images[2 * i:2 * i + 2]) for i in range(n)]
 
 
-async def one(session, url, model, content, max_tokens) -> Result:
+def _chat(model: str, prompt: Prompt, max_tokens: int) -> dict:
     # every engine here reports usage when asked: a streamed chunk may carry several tokens, or none
-    body = {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0.0,
+    content = [{"type": "image_url", "image_url": {"url": f"data:image/jpeg;base64,{i}"}} for i in prompt.images]
+    content.append({"type": "text", "text": prompt.text})
+    return {"model": model, "messages": [{"role": "user", "content": content}], "temperature": 0.0,
             "stream": True, "max_tokens": max_tokens, "ignore_eos": True,
             "stream_options": {"include_usage": True}}
+
+
+def _generate(prompt: Prompt, max_tokens: int) -> aiohttp.FormData:
+    form = aiohttp.FormData()
+    form.add_field("text", prompt.text)
+    for k, image in enumerate(prompt.images):
+        form.add_field("files", base64.b64decode(image), filename=f"image{k}.jpg", content_type="image/jpeg")
+    form.add_field("input_modalities", "image,text")
+    form.add_field("output_modalities", "text")
+    form.add_field("streaming", "true")
+    form.add_field("model_kwargs", json.dumps({"temperature": 0.0, "max_tokens": max_tokens, "ignore_eos": True}))
+    return form
+
+
+async def one(session, url, model, prompt: Prompt, max_tokens, engine) -> Result:
+    generate = engine == "mstar" and bool(prompt.images)
     start = time.perf_counter()
     first, reported, chunks = None, None, 0
     try:
-        async with session.post(f"{url}/v1/chat/completions", json=body) as r:
+        if generate:
+            request = session.post(f"{url}/generate", data=_generate(prompt, max_tokens))
+        else:
+            request = session.post(f"{url}/v1/chat/completions", json=_chat(model, prompt, max_tokens))
+        async with request as r:
             if r.status != 200:
                 return Result(0, 0, 0, None, False, f"{r.status}: {(await r.text())[:200]}")
             async for raw in r.content:
                 line = raw.strip()
-                if not line.startswith(b"data: ") or line == b"data: [DONE]":
-                    continue
-                chunk = json.loads(line[6:])
-                if chunk.get("usage"):
-                    reported = chunk["usage"].get("completion_tokens") or reported
-                for choice in chunk.get("choices", []):
-                    delta = choice.get("delta", {})
-                    if delta.get("content") or delta.get("reasoning_content") or delta.get("reasoning"):
-                        if first is None:
-                            first = time.perf_counter()
-                        chunks += 1
+                if generate:
+                    # NDJSON, one chunk a line; a failure after the stream opened comes as an "error" chunk
+                    if not line:
+                        continue
+                    chunk = json.loads(line)
+                    if chunk.get("modality") == "error":
+                        message = base64.b64decode(chunk.get("data") or "").decode(errors="replace")
+                        return Result(0, 0, 0, None, False, message[:200])
+                    text = chunk.get("modality") == "text" and chunk.get("data")
+                else:
+                    if not line.startswith(b"data: ") or line == b"data: [DONE]":
+                        continue
+                    chunk = json.loads(line[6:])
+                    if chunk.get("usage"):
+                        reported = chunk["usage"].get("completion_tokens") or reported
+                    deltas = [choice.get("delta", {}) for choice in chunk.get("choices", [])]
+                    text = any(d.get("content") or d.get("reasoning_content") or d.get("reasoning") for d in deltas)
+                if text:
+                    if first is None:
+                        first = time.perf_counter()
+                    chunks += 1
     except Exception as e:  # noqa: BLE001
         return Result(0, 0, 0, None, False, repr(e))
     end = time.perf_counter()
@@ -150,8 +187,8 @@ async def run(args) -> Summary:
 
             async def worker():
                 while queue:
-                    content = queue.pop(0)
-                    results.append(await one(session, args.url, args.model, content, args.output_len))
+                    prompt = queue.pop(0)
+                    results.append(await one(session, args.url, args.model, prompt, args.output_len, args.engine))
             await asyncio.gather(*(worker() for _ in range(args.concurrency)))
             return results
 

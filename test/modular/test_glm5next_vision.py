@@ -628,7 +628,22 @@ def _step(engine: Engine, walk: str, tensors: dict, layouts: dict | None = None)
     return {rid: int(outputs.per_rid_outputs[rid]["new_token"][0]) for rid in rids}
 
 
+def _head(lm, engine: Engine, walk: str, tensors: dict, layouts: dict | None = None) -> tuple[dict, torch.Tensor]:
+    """`_step`'s tokens, and the ``lm_head`` rows they were sampled from, one per request in ``tensors``' order."""
+    rows = []
+    hook = lm.lm_head.register_forward_hook(lambda module, args, out: rows.append(out.detach().float().clone()))
+    try:
+        got = _step(engine, walk, tensors, layouts)
+    finally:
+        hook.remove()
+    (logits,) = rows
+    return got, logits
+
+
 def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine, _threads):
+    """The media walk's logits are a text prefill's whose embeddings get the tower rows at the pads, and not the
+    plain text prefill's. The logits, not the token: in this reduced model the greedy token doesn't depend on the
+    pads, so it would be the same with no splice or a misplaced one."""
     engine, sub, lm = _engine
     ids = torch.tensor([0, 1, 2, 241, 240, 240, 240, 242, 105, 3], dtype=torch.long)
     layout = {"offset": [4], "tokens": [3], "output": ["vision_embeds"], "grid": [[1, 2, 6]]}
@@ -636,7 +651,7 @@ def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine, _threads):
     rows = torch.randn(3, lm.config.hidden_size)
     for rid in ("img", "ref", "pads", "two"):
         engine.add_request(rid, {SAMPLER: SamplingReqConfig(temperature=0.0)})
-    got = _step(engine, VISION_WALK, {"img": {"text_inputs": [ids], "vision_embeds": [rows]}}, {"img": layout})
+    got, img = _head(lm, engine, VISION_WALK, {"img": {"text_inputs": [ids], "vision_embeds": [rows]}}, {"img": layout})
 
     # The trunk over the spliced embeddings, by hand: a text prefill of the same ids whose embeddings get the rows at
     # the pads. Its KDA layers run only inside a planned step, so the reference is one too.
@@ -646,21 +661,26 @@ def test_media_prefill_splices_the_tower_rows_at_the_pads(_engine, _threads):
         return out
 
     hook = lm.model.embed_tokens.register_forward_hook(splice)
-    want = _step(engine, "prefill", {"ref": {"text_inputs": [ids]}})["ref"]
-    hook.remove()
-    assert got["img"] == want
+    try:
+        want, ref = _head(lm, engine, "prefill", {"ref": {"text_inputs": [ids]}})
+    finally:
+        hook.remove()
+    torch.testing.assert_close(img, ref)
+    assert got["img"] == want["ref"]
+    _, text = _head(lm, engine, "prefill", {"two": {"text_inputs": [ids]}})
+    assert not torch.allclose(img, text), "the tower rows changed nothing the head reads"
     # rows that are the pads' own embeddings prefill exactly as the text walk does
     pads = lm.model.embed_tokens(ids[4:7]).detach()
-    media = _step(engine, VISION_WALK, {"pads": {"text_inputs": [ids], "vision_embeds": [pads]}}, {"pads": layout})
-    text = _step(engine, "prefill", {"two": {"text_inputs": [ids]}})
-    assert media["pads"] == text["two"]
+    tensors = {"pads": {"text_inputs": [ids], "vision_embeds": [pads]}}
+    _, media = _head(lm, engine, VISION_WALK, tensors, {"pads": layout})
+    torch.testing.assert_close(media, text)
     for rid in ("img", "ref", "pads", "two"):
         engine.remove_request(rid)
 
 
 def test_a_media_step_of_two_prompts_splices_each_its_own_rows(_engine, _threads):
     """Two media prompts in one prefill step: the step packs their rows and masks in row order, so each prompt's
-    pads take its own rows, and each gets the token it gets alone."""
+    pads take its own rows, and each gets the logits it gets alone."""
     engine, sub, lm = _engine
     ids = {
         "a": torch.tensor([0, 1, 2, 241, 240, 240, 240, 242, 105, 3], dtype=torch.long),
@@ -682,7 +702,7 @@ def test_a_media_step_of_two_prompts_splices_each_its_own_rows(_engine, _threads
     hook = lm.model.register_forward_pre_hook(
         lambda module, args, kwargs: seen.append(kwargs.get("inputs_embeds")), with_kwargs=True,
     )
-    got = _step(engine, VISION_WALK, {rid: tensors(rid) for rid in ids}, layouts)
+    _, got = _head(lm, engine, VISION_WALK, {rid: tensors(rid) for rid in ids}, layouts)
     hook.remove()
     # the trunk's embeddings: each prompt's ids embedded, its pads (240) replaced by its own rows, in row order
     want = []
@@ -693,10 +713,11 @@ def test_a_media_step_of_two_prompts_splices_each_its_own_rows(_engine, _threads
             want.append(embeds)
     (packed,) = [e for e in seen if e is not None]
     torch.testing.assert_close(packed, torch.cat(want))
-    # and each prompt gets the token it gets in a step of its own
-    for rid in ids:
+    # and each prompt gets the logits it gets in a step of its own, the step's rows in its request order
+    for row, rid in enumerate(ids):
         alone = f"{rid} alone"
-        assert got[rid] == _step(engine, VISION_WALK, {alone: tensors(rid)}, {alone: layouts[rid]})[alone]
+        _, logits = _head(lm, engine, VISION_WALK, {alone: tensors(rid)}, {alone: layouts[rid]})
+        torch.testing.assert_close(got[row:row + 1], logits)
     for rid in ("a", "b", "a alone", "b alone"):
         engine.remove_request(rid)
 

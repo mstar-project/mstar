@@ -33,6 +33,7 @@ from mstar.utils.h2d import to_device_nonblocking
 if TYPE_CHECKING:
     from mstar.communication.tensors import NameToTensorList
     from mstar.graph.base import TensorPointerInfo
+    from mstar.model.submodule_base import ARNodeInputs
 
 TEXT = "text"
 VIDEO = "video"
@@ -564,16 +565,17 @@ def prompt_media(
     return {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
 
 
-def pack_media(rows: Sequence, device: torch.device) -> dict[str, torch.Tensor]:
+def pack_media(inputs: Sequence[ARNodeInputs], device: torch.device) -> dict[str, torch.Tensor]:
     """A step's ``MEDIA_EMBEDS``, its rows' in row order as `splice_media`'s cumulative mask count reads them, and its
-    ``MEDIA_MASK`` over the step's tokens on ``device``: one host mask and one copy. ``rows`` are the step's
-    `ARNodeInputs`, each with a whole prompt's `prompt_media` in its ``tensor_inputs`` or none: a row without media
-    (a decode or text row) masks none of its ``input_seq_len`` tokens. The mask comes back even when no row has
-    media, all False, so a captured replay never splices in the rows a previous step left in its static buffer."""
+    ``MEDIA_MASK`` over the step's tokens on ``device``: one host mask and one copy. Each of the step's ``inputs``
+    holds a prompt's `prompt_media` in its ``tensor_inputs``, or a chunk's part of it
+    (`SampledTokenDecoder.split_inputs` cuts the embeds and the mask with the row), or none: a row without media (a
+    decode or text row) masks none of its ``input_seq_len`` tokens. The mask comes back even when no row has media,
+    all False, so a captured replay never splices in the rows a previous step left in its static buffer."""
     embeds: list[torch.Tensor] = []
     masks: list[torch.Tensor] = []
     plain = 0
-    for row in rows:
+    for row in inputs:
         mask = row.tensor_inputs.get(MEDIA_MASK)
         if mask is None:
             plain += row.input_seq_len
