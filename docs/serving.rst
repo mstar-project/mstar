@@ -264,6 +264,11 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
      - *(optional)* How many requests run at once. Requests past the cap wait in the
        conductor's queue, except a live call (open client input), which is refused with
        a 503.
+   * - ``max_output_tokens``
+     - *(optional)* The output budget of a request that sets no length of its own, where it is
+       below the model's default; like that default, it is cut to the context the prompt leaves.
+       A KV pool that reserves each request's footprint at admission reserves the prompt and this
+       budget, so it admits more requests at once than it would at the model's default.
    * - ``unpausable_outputs``
      - *(optional)* The output modalities a pause would break, such as ``[audio]``. A request
        that streams one of them reserves its whole KV footprint and is never preempted once it
