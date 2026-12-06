@@ -7,7 +7,7 @@ import pytest
 import torch
 
 from mstar.engine.resources.dsa import paged
-from mstar.engine.resources.dsa.paged import DSAContext
+from mstar.engine.resources.dsa.paged import DSAContext, DSAHost
 from mstar.utils.h2d import PinnedStager
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="CUDA paths")
@@ -35,8 +35,7 @@ def _ctx(lens, rows_per_req, gen, device):
         row_req=torch.tensor(row_req, dtype=torch.int32, device=device),
         pages=torch.tensor(perm[:sum(pages)], dtype=torch.int32, device=device),
         page_start=torch.tensor(starts, dtype=torch.int32, device=device),
-        host_pos=positions, spans=spans, host_page_start=starts,
-        max_pools=max(positions) + 1, page_size=PAGE, topk=TOPK, kpool=1)
+        host=DSAHost(positions, spans, starts), max_pools=max(positions) + 1, page_size=PAGE, topk=TOPK, kpool=1)
 
 
 def _to(ctx, device):

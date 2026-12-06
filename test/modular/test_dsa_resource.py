@@ -168,10 +168,10 @@ def test_an_eager_prefill_plans_its_rows_and_pages():
     ctx = _prefill(dsa)
     assert dsa.current() is ctx
     assert ctx.row_req.tolist() == [0, 0, 0, 1, 1, 1, 1]
-    assert ctx.pos.tolist() == ctx.host_pos == [0, 1, 2, 5, 6, 7, 8]
+    assert ctx.pos.tolist() == ctx.host.pos == [0, 1, 2, 5, 6, 7, 8]
     assert ctx.pages.dtype == torch.int32 and ctx.pages.tolist() == [0, 5, 6, 7]
-    assert ctx.page_start.tolist() == ctx.host_page_start == [0, 1]
-    assert ctx.spans == [(0, 3, 0), (3, 4, 1)]  # (first row, rows, request)
+    assert ctx.page_start.tolist() == ctx.host.page_start == [0, 1]
+    assert ctx.host.spans == [(0, 3, 0), (3, 4, 1)]  # (first row, rows, request)
     assert ctx.max_pools == 9  # the step's longest context
     # a row sees 9 keys, past topk; prefill rows score in chunks of one request
     assert ctx.needs_selection and not ctx.decode_rows and ctx.sparse_plan is None
@@ -200,8 +200,8 @@ def test_a_pre_plan_is_promoted_not_redone():
     assert dsa.supports_preplan
     _stage(dsa, "decode", [[1, 2]], [7], [1])
     ahead = dsa.plan(DSAStep(), _step("decode", [[1, 2]], [8], [1], is_preplan=True))["main"]
-    assert dsa.current().host_pos == [6]  # the live plan stays until the step runs
-    assert _stage(dsa, "decode", [[3]], [2], [1]) is ahead and dsa.current().host_pos == [7]
+    assert dsa.current().host.pos == [6]  # the live plan stays until the step runs
+    assert _stage(dsa, "decode", [[3]], [2], [1]) is ahead and dsa.current().host.pos == [7]
 
 
 def test_plans_under_one_capture_lease_fill_the_same_buffers():
@@ -219,7 +219,7 @@ def test_plans_under_one_capture_lease_fill_the_same_buffers():
     assert second.pages.data_ptr() == first.pages.data_ptr()
     assert second.pos.tolist() == [7, 1] and second.pages[:3].tolist() == [3, 5, 6]
     # every row scores on its own over the serving window's keys
-    assert second.host_pos is None and second.decode_rows and second.max_pools == MAX_SEQ_LEN
+    assert second.host is None and second.decode_rows and second.max_pools == MAX_SEQ_LEN
 
 
 def test_needs_selection_is_the_plan_s_answer_below_topk_and_always_without_dense_below_topk():
@@ -281,8 +281,8 @@ def test_sharded_prefill_selection_equals_unsharded():
         pos=torch.tensor(positions, dtype=torch.int32),
         row_req=torch.tensor(row_req, dtype=torch.int32),
         pages=torch.arange(sum(pages), dtype=torch.int32),
-        page_start=torch.tensor(starts, dtype=torch.int32), host_pos=positions, spans=spans,
-        host_page_start=starts, max_pools=max(ctx_lens), page_size=page, topk=topk, kpool=1)
+        page_start=torch.tensor(starts, dtype=torch.int32), host=paged.DSAHost(positions, spans, starts),
+        max_pools=max(ctx_lens), page_size=page, topk=topk, kpool=1)
     q, w = torch.randn(len(positions), nh, d), torch.randn(len(positions), nh)
     want = paged.select(q, w, index_layer, ctx)
     group = _FakeGroup(4)

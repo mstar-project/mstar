@@ -37,14 +37,23 @@ class DSASpan(NamedTuple):
     request: int
 
 
+class DSAHost(NamedTuple):
+    """An eager step's rows on the host: each row's position, each request's ``DSASpan`` in
+    row order, and each request's first entry in the step's flat page list."""
+
+    pos: list[int]
+    spans: list[DSASpan]
+    page_start: list[int]
+
+
 @dataclass
 class DSAContext:
     """A step's DSA rows, as ``DSAManager.plan`` builds them from the KV plan.
 
     Device, per step row: ``pos`` its position (keys it sees are ``[0, pos]``), ``row_req`` its
     request. Per request: ``page_start`` its first entry in ``pages``, the flat page list of
-    the step's requests. Host, when the step runs eager: ``host_pos``, ``spans`` (each
-    request's ``DSASpan``, in row order) and ``host_page_start``. ``max_pools`` is the
+    the step's requests. ``host`` holds the same rows on the host when the step runs eager,
+    and is None under a capture. ``max_pools`` is the
     score width (the step's most pools, or a CUDA graph's fixed width); ``sparse_plan`` the
     graph slot's plan, or the eager one the first layer builds through ``eager``.
 
@@ -56,9 +65,7 @@ class DSAContext:
     row_req: torch.Tensor
     pages: torch.Tensor
     page_start: torch.Tensor
-    host_pos: list[int] | None
-    spans: list[DSASpan] | None
-    host_page_start: list[int] | None
+    host: DSAHost | None
     max_pools: int
     page_size: int
     topk: int
@@ -79,7 +86,7 @@ class DSAContext:
         return self.topk + self.kpool - 1
 
     def attn_lens(self) -> list[int]:
-        return attn_lens(self.host_pos, self.topk, self.kpool)
+        return attn_lens(self.host.pos, self.topk, self.kpool)
 
     def row_meta(self) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
         """Per row, int32, what the top-k takes: the pools it sees, its request's first entry
@@ -172,17 +179,18 @@ def select(q: torch.Tensor, w: torch.Tensor, view: torch.Tensor,
     longer spans (prefill) in chunks of one request's rows; a TP ``group`` splits a prefill's
     rows across ranks (``sparse_mla.select_rows``). ``score_bytes`` and ``shard_min_rows`` are
     the resource's ``DSAConfig`` sizing."""
-    if ctx.decode_rows or ctx.spans is None or all(n == 1 for _, n, _ in ctx.spans):
+    host = ctx.host
+    if ctx.decode_rows or host is None or all(n == 1 for _, n, _ in host.spans):
         scores = _decode_scores(q, w, view, ctx, ctx.pos, ctx.row_req, max(ctx.max_pools, 1))
         return _slots(scores, ctx)
     out = torch.empty(q.shape[0], ctx.width, dtype=torch.int32, device=q.device)
-    single = [r0 for r0, n, _ in ctx.spans if n == 1]
+    single = [r0 for r0, n, _ in host.spans if n == 1]
     if single:  # a mixed step's decode rows, in one launch
         idx = ctx.device_rows(single)
-        pools = max(1, *((ctx.host_pos[r] + 1) // ctx.kpool for r in single))
+        pools = max(1, *((host.pos[r] + 1) // ctx.kpool for r in single))
         scores = _decode_scores(q[idx], w[idx], view, ctx, ctx.pos[idx], ctx.row_req[idx], pools)
         out[idx] = _slots(scores, ctx, idx)
-    for r0, n, req in ctx.spans:
+    for r0, n, req in host.spans:
         if n > 1:
             out[r0:r0 + n] = sparse_mla.select_rows(
                 lambda a, b, req=req: _select_rows(q, w, view, ctx, req, a, b, score_bytes),
@@ -192,7 +200,7 @@ def select(q: torch.Tensor, w: torch.Tensor, view: torch.Tensor,
 
 
 def _request_pages(ctx: DSAContext, req: int) -> sparse_mla.RequestPages:
-    starts = ctx.host_page_start
+    starts = ctx.host.page_start
     end = starts[req + 1] if req + 1 < len(starts) else ctx.pages.numel()
     return sparse_mla.RequestPages(ctx.pages[starts[req]:end], ctx.page_size)
 
@@ -201,11 +209,12 @@ def _select_rows(q, w, view, ctx, req, r0, r1, score_bytes):
     """Rows ``[r0, r1)`` of request ``req``'s prefill, in chunks as wide as their last row's
     pools and at most ``score_bytes`` of fp32 scores."""
     out = torch.empty(r1 - r0, ctx.width, dtype=torch.int32, device=q.device)
-    last = ctx.host_pos[r1 - 1]
+    positions = ctx.host.pos
+    last = positions[r1 - 1]
     chunk = max(1, score_bytes // (4 * max(1, (last + 1) // ctx.kpool)))
     for c0 in range(r0, r1, chunk):
         c1 = min(c0 + chunk, r1)
-        pools = max(1, (ctx.host_pos[c1 - 1] + 1) // ctx.kpool)  # causal: the last row's
+        pools = max(1, (positions[c1 - 1] + 1) // ctx.kpool)  # causal: the last row's
         scores = _prefill_scores(q[c0:c1], w[c0:c1], view, ctx, req, c0, c1, pools)
         out[c0 - r0:c1 - r0] = _slots(scores, ctx, slice(c0, c1))
     return out
@@ -240,7 +249,7 @@ def _prefill_scores(q, w, view, ctx, req, c0, c1, pools):
         from mstar.engine.resources.dsa.kernels import prefill_scores
 
         return prefill_scores(q.contiguous(), w.float().contiguous(), view,
-                              ctx.pages, ctx.host_page_start[req], ctx.pos[c0:c1], pools,
+                              ctx.pages, ctx.host.page_start[req], ctx.pos[c0:c1], pools,
                               ctx.kpool)
     return _scores_torch(q, w, view, ctx, ctx.row_req[c0:c1].long(), ctx.pos[c0:c1], pools)
 
@@ -319,7 +328,7 @@ def sparse_attend(q_nope: torch.Tensor, q_pe: torch.Tensor, latent: torch.Tensor
     the layer's latent plane ``[pages, page_size, kv_lora_rank + kpe]``. An eager step on the
     kernel plans through ``ctx.eager``, the resource's reused plans."""
     if not sparse_mla.uses_kernel(q_nope, latent):
-        lens = ctx.attn_lens() if ctx.host_pos is not None else attn_lens(
+        lens = ctx.attn_lens() if ctx.host is not None else attn_lens(
             ctx.pos.tolist(), ctx.topk, ctx.kpool)
         return sparse_mla.reference(q_nope, q_pe, latent, slots, lens, sm_scale)
     if ctx.sparse_plan is None:  # eager: every layer of the forward shares one plan

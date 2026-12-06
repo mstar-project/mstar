@@ -41,19 +41,19 @@ def _store(lens, seed=0, pages_total=None):
     return plane, tables, ape
 
 
-def _ctx(tables, row_req, positions, device, max_pools=None, graph=False):
+def _ctx(tables, row_req, positions, device, max_pools=None, graph=False, spans=None):
+    """Rows of ``row_req`` at ``positions``, each its own span unless ``spans`` says otherwise."""
     flat, starts = [], []
     for t in tables:
         starts.append(len(flat))
         flat.extend(t)
-    spans = None if graph else [(r, 1, q) for r, q in enumerate(row_req)]
+    spans = spans or [(r, 1, q) for r, q in enumerate(row_req)]
     return dsa.DSAContext(
         pos=torch.tensor(positions, dtype=torch.int32, device=device),
         row_req=torch.tensor(row_req, dtype=torch.int32, device=device),
         pages=torch.tensor(flat, dtype=torch.int32, device=device),
         page_start=torch.tensor(starts, dtype=torch.int32, device=device),
-        host_pos=None if graph else list(positions), spans=spans,
-        host_page_start=None if graph else starts,
+        host=None if graph else dsa.DSAHost(list(positions), spans, starts),
         max_pools=max_pools or (max(positions) + 1) // KP, page_size=PAGE, topk=TOPK, kpool=KP)
 
 
@@ -113,11 +113,10 @@ def test_prefill_selection_matches_torch():
     positions = list(range(19000, 20000))
     q = torch.randn(len(positions), NH, D, device=DEV).bfloat16()
     w = torch.randn(len(positions), NH, device=DEV)
-    ctx = _ctx(tables, [0] * len(positions), positions, DEV)
-    ctx.spans = [(0, len(positions), 0)]
+    one_span = [(0, len(positions), 0)]
+    ctx = _ctx(tables, [0] * len(positions), positions, DEV, spans=one_span)
     got = dsa.select(q, w, view, ctx)
-    cpu_ctx = _ctx(tables, [0] * len(positions), positions, "cpu")
-    cpu_ctx.spans = [(0, len(positions), 0)]
+    cpu_ctx = _ctx(tables, [0] * len(positions), positions, "cpu", spans=one_span)
     want = dsa.select(q.cpu(), w.cpu(), view.cpu(), cpu_ctx)
     same = 0
     for r, n in enumerate(dsa.attn_lens(positions, TOPK, KP)):

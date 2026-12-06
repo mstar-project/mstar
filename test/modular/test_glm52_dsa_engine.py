@@ -320,7 +320,7 @@ def test_full_to_shared_threading_order(monkeypatch):
     # the FULL layer's keys sit on the latents' pages, in a plane of its own; the SHARED layer has none
     kv = driver.resources[KV]
     assert kv.kv_cache.aux[INDEX_PLANES].shape[0] == 1
-    assert dsa.current().host_pos == [4]
+    assert dsa.current().host.pos == [4]
     assert kv._streams["r0"]["main"].stored_len == 5
 
     driver.runner.remove_request("r0")

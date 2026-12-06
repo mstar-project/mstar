@@ -78,7 +78,7 @@ def _ctx(page_table, positions, page_size, topk, kpool, spans=None):
         row_req=torch.zeros(n, dtype=torch.int32),
         pages=torch.tensor(page_table, dtype=torch.int32),
         page_start=torch.zeros(1, dtype=torch.int32),
-        host_pos=list(positions), spans=spans or [(0, n, 0)], host_page_start=[0],
+        host=dsa.DSAHost(list(positions), spans or [(0, n, 0)], [0]),
         max_pools=(max(positions) + 1) // kpool, page_size=page_size, topk=topk, kpool=kpool)
 
 

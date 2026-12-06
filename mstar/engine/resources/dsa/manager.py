@@ -227,8 +227,7 @@ class DSAManager(Resource):
         return DSAContext(
             pos=staged[:rows], row_req=staged[rows:2 * rows],
             page_start=staged[2 * rows:2 * rows + n_req], pages=staged[2 * rows + reqs:],
-            host_pos=None if graph else pos[:n_real], spans=None if graph else spans,
-            host_page_start=None if graph else indptr[:-1].tolist(),
+            host=None if graph else paged.DSAHost(pos[:n_real], spans, indptr[:-1].tolist()),
             max_pools=max(max_pools, 1), page_size=self.page_size, topk=topk, kpool=kpool,
             needs_selection=needs_selection, decode_rows=graph or walk == "decode",
             sparse_plan=sparse_plan, eager=self._eager, stager=self._int_stager)
