@@ -3180,9 +3180,12 @@ class Engine:
 
     def repeat_refusal(self, node_name: str, graph_walk: str, loop_back: Collection[str]) -> str | None:
         """Why no step of this walk can replay with no host work between, or
-        None. After capture: its node must run the walk on resident tables,
-        carry every loop-back signal, and every resource must allow it."""
+        None. After capture: its node must have no ``after_forward``, run the
+        walk on resident tables, carry every loop-back signal, and every
+        resource must allow it."""
         mgmt = self._submodules[node_name]
+        if mgmt.after_forward is not None:
+            return "node: its after_forward runs on the host after every forward"
         if mgmt.resident is None or graph_walk not in mgmt.resident.walks:
             return "it doesn't run on resident tables (resident_walks, resident_planning)"
         carries = mgmt.submodule.repeat_carry(graph_walk, loop_back)

@@ -55,7 +55,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 06, 2026"/>
   
     
     <script src="../_static/searchtools.js"></script>
@@ -2103,10 +2103,14 @@ keyed by the step’s ids, which under a replay are the capture’s.
 <code class="docutils literal notranslate"><span class="pre">request_infos</span></code> and <code class="docutils literal notranslate"><span class="pre">inputs</span></code> are the real rows, in step order.</p>
 <p>The step’s state handles are open, and a Value written here is declared
 <code class="docutils literal notranslate"><span class="pre">ArrayStep(eager_add=True)</span></code>, since a capture runs the forward alone.
-Its reads and writes cover the padded rows. A raise fails the step as a
-raise in the forward does, so under TP every rank raises alike. It runs
-under the node’s autocast scope, and once per request on the
-per-request path.</p>
+Its reads and writes cover the padded rows, at the host’s plan of the
+step, so a resident walk, whose steps the host doesn’t plan, can’t
+declare one, and neither can a region’s step, whose replay would count
+calls that never ran. A node with this hook repeats no walk, since a
+repeat runs no host work between replays. A raise fails the step as a
+raise in the forward does, so under TP it must raise on every rank or
+on none. It runs under the node’s autocast scope, and once per request
+on the per-request path.</p>
 <p><code class="docutils literal notranslate"><span class="pre">piecewise_runners</span></code> are this node’s captured regions
 (<code class="docutils literal notranslate"><span class="pre">get_piecewise_accelerator_graph_configs</span></code>), as <code class="docutils literal notranslate"><span class="pre">engine_inputs</span></code> hands
 them to the forward, so this work can replay a capture too. A region
@@ -3884,7 +3888,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 05, 2026.
+  Last updated on Dec 06, 2026.
   <br/>
 </p>
   </div>

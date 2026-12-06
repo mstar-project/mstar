@@ -54,7 +54,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1"/>
   <meta name="docsearch:language" content="en"/>
   <meta name="docsearch:version" content="0.3.0" />
-    <meta name="docbuild:last-update" content="Dec 05, 2026"/>
+    <meta name="docbuild:last-update" content="Dec 06, 2026"/>
   
     
     <script src="_static/searchtools.js"></script>
@@ -2953,6 +2953,16 @@ allocator to that share while it sizes the node’s captures, and the boot fails
 if the node’s largest eager step does not fit in it beside what the worker
 already holds.</p>
 </dd>
+<dt><code class="docutils literal notranslate"><span class="pre">after_forward(outputs,</span> <span class="pre">request_infos,</span> <span class="pre">inputs,</span> <span class="pre">piecewise_runners=None)</span></code> (optional)</dt><dd><p>Once per step, after the forward and before the step’s state is checked and
+committed, for work that batches across the step’s requests: Qwen3-TTS’s codec
+watermarks every row’s audio here. <code class="docutils literal notranslate"><span class="pre">outputs</span></code> is the forward’s own output, to
+change in place, and <code class="docutils literal notranslate"><span class="pre">request_infos</span></code> and <code class="docutils literal notranslate"><span class="pre">inputs</span></code> hold the real rows, in step
+order. The step’s state handles are open, and a <code class="docutils literal notranslate"><span class="pre">Value</span></code> written here is declared
+<code class="docutils literal notranslate"><span class="pre">ArrayStep(eager_add=True)</span></code>, which a resident walk and a region’s step can’t
+declare. A node with this hook repeats no walk, since a repeat runs no host work
+between replays. A raise fails the step, and under TP it must raise on every rank
+or on none.</p>
+</dd>
 <dt><code class="docutils literal notranslate"><span class="pre">postprocess(...)</span></code> (optional)</dt><dd><p>Metadata-only fixups that run on the GPU thread. This method must not read tensor
 values. Do not call <code class="docutils literal notranslate"><span class="pre">.item()</span></code>, <code class="docutils literal notranslate"><span class="pre">.cpu()</span></code> or <code class="docutils literal notranslate"><span class="pre">.tolist()</span></code> here. This is a
 performance requirement, not a correctness requirement. Reading a value forces a host
@@ -3236,7 +3246,9 @@ an exchange, a context-parallel pool on a multi-token step, the dense backend) i
 the first add. A Value’s read and write run after the forward, in the node’s
 <code class="docutils literal notranslate"><span class="pre">after_forward</span></code>, before the step commits. A capture then needs no write, and every other
 step, replays included, checks that the step wrote the fields no update op writes. A Value
-whose update ops write every field is refused.</p></li>
+whose update ops write every field is refused. <code class="docutils literal notranslate"><span class="pre">eager_add</span></code> is refused on a resident walk,
+whose steps leave the host no write addressing of their own for the Value, and in a
+piecewise region’s step, whose replay would count calls that never ran.</p></li>
 <li><p><code class="docutils literal notranslate"><span class="pre">fixed_layout=True</span></code> (<code class="docutils literal notranslate"><span class="pre">fixed_layout</span></code>): every replay of the step’s capture bucket lays its
 rows out as the capture did, so a ragged self-attention may capture a kernel that bakes the
 layout in (cuDNN). A resource’s step takes it only if every read on the resource declares it.</p></li>
@@ -5602,7 +5614,7 @@ By M* Team
   
   <div class="footer-item">
     <p class="last-updated">
-  Last updated on Dec 05, 2026.
+  Last updated on Dec 06, 2026.
   <br/>
 </p>
   </div>

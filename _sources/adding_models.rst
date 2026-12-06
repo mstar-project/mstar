@@ -2235,6 +2235,17 @@ methods are:
    if the node's largest eager step does not fit in it beside what the worker
    already holds.
 
+``after_forward(outputs, request_infos, inputs, piecewise_runners=None)`` (optional)
+   Once per step, after the forward and before the step's state is checked and
+   committed, for work that batches across the step's requests: Qwen3-TTS's codec
+   watermarks every row's audio here. ``outputs`` is the forward's own output, to
+   change in place, and ``request_infos`` and ``inputs`` hold the real rows, in step
+   order. The step's state handles are open, and a ``Value`` written here is declared
+   ``ArrayStep(eager_add=True)``, which a resident walk and a region's step can't
+   declare. A node with this hook repeats no walk, since a repeat runs no host work
+   between replays. A raise fails the step, and under TP it must raise on every rank
+   or on none.
+
 ``postprocess(...)`` (optional)
    Metadata-only fixups that run on the GPU thread. This method must not read tensor
    values. Do not call ``.item()``, ``.cpu()`` or ``.tolist()`` here. This is a
@@ -2540,7 +2551,9 @@ form in parentheses:
   the first add. A Value's read and write run after the forward, in the node's
   ``after_forward``, before the step commits. A capture then needs no write, and every other
   step, replays included, checks that the step wrote the fields no update op writes. A Value
-  whose update ops write every field is refused.
+  whose update ops write every field is refused. ``eager_add`` is refused on a resident walk,
+  whose steps leave the host no write addressing of their own for the Value, and in a
+  piecewise region's step, whose replay would count calls that never ran.
 - ``fixed_layout=True`` (``fixed_layout``): every replay of the step's capture bucket lays its
   rows out as the capture did, so a ragged self-attention may capture a kernel that bakes the
   layout in (cuDNN). A resource's step takes it only if every read on the resource declares it.
