@@ -1413,9 +1413,11 @@ class Rewind(OpBinding):
 
     def rows(self, layout: Layout, span: int) -> Layout:
         """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
-        block writes ``span`` entries from the kept length before the settle takes the rejected ones back, so a step
-        writes up to ``span - 1`` past them: scratch, which admission reserves."""
-        return replace(layout, scratch=max(layout.scratch, span - 1))
+        block writes ``span`` entries from the kept length before the settle takes the rejected ones back. The worker
+        has built the next step before a step's stop lands, so after a step that keeps ``cap - 1`` entries in all,
+        one that keeps its whole block and stops, the step after it writes ``span`` more: ``2 * span - 1`` past
+        the kept entries, scratch, which admission reserves."""
+        return replace(layout, scratch=max(layout.scratch, 2 * span - 1))
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
