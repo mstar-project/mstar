@@ -9,8 +9,11 @@ competes only when its output is within the implementation's tolerance of the ke
 built-in tiles (the reference), which allows the grouped kernels' other summation order.
 
 An entry runs per-pair kernels up to some token count and grouped ones above it, so its rows are
-the per-pair winners up to the first bucket the grouped kernels win, then the grouped ``"*"``
-row. A sweep whose buckets never reach that crossover writes nothing: extend ``--buckets``.
+per-pair ones up to a crossover, then the grouped ``"*"`` row. The crossover is the split of the
+swept buckets with the least summed time, not the first bucket the grouped kernels win: which
+path wins needn't be monotone in the token count, and a near-tie inside the per-pair range would
+otherwise cut it short. A sweep in which the grouped kernels win no bucket writes nothing: extend
+``--buckets``.
 
 The kernels run the SwiGLU clamp of the model that calls them (``swiglu_limit``), and the clamp
 changes their arithmetic (the grouped down dot takes fp16 act, not bf16) and so their speed and
@@ -138,6 +141,9 @@ class MoeDecodeSweep:
         except ValueError as e:
             raise SystemExit(str(e)) from None
         self.provenance = {"swiglu_limit": self.swiglu_limit}  # the sweep adds it to the entry's
+        # by bucket: the fastest per-pair row and its us (None if no per-pair tiling passed), and
+        # the grouped kernels' us (NaN if they failed the reference check)
+        self.paths: dict[int, dict] = {}
         self._load(device)
 
     def _load(self, device: torch.device) -> None:
@@ -151,23 +157,51 @@ class MoeDecodeSweep:
         self.builtin = decode._tuning(device)  # the built-in table for this GPU
 
     def rows(self, chosen: list[tuple[int, Choice]]) -> Rows:
-        """The per-pair winners up to the first bucket the grouped kernels win, then the grouped
-        ``"*"`` row; per-pair winners past that bucket are reported and dropped. Every row carries
-        the built-in router config, which this sweep doesn't time."""
+        """Per-pair rows up to the crossover, then the grouped ``"*"`` row. The crossover splits
+        the buckets into per-pair ones and grouped ones above them with the least summed time
+        (``paths``), the smaller split on a tie; with none per-pair, the entry is the ``"*"`` row
+        alone. A bucket inside the per-pair range takes its winner if that is per-pair and the
+        fastest per-pair row if not; a per-pair winner above it runs grouped. Every row carries the
+        built-in router config, which this sweep doesn't time."""
         router = dict(self.builtin.router)
-        chosen = [(b, Choice(c.impl, {**c.config, "router": router})) for b, c in chosen]
-        first = next((i for i, (_, c) in enumerate(chosen) if c.config["path"] == "grouped"), None)
-        if first is None:
-            raise ValueError(f"the grouped kernels won none of buckets {[b for b, _ in chosen]}, so the "
-                             "count where they take over is unknown; sweep larger counts (--buckets)")
-        if first == 0:
-            raise ValueError(f"the grouped kernels won the smallest bucket, {chosen[0][0]}; sweep "
+
+        def routed(c: Choice) -> Choice:
+            return Choice(c.impl, {**c.config, "router": router})
+
+        chosen = [(b, routed(c)) for b, c in chosen]
+        buckets = [b for b, _ in chosen]
+        grouped = [b for b, c in chosen if c.config["path"] == "grouped"]
+        if not grouped:
+            raise ValueError(f"the grouped kernels won none of buckets {buckets}, so the count where "
+                             "they take over is unknown; sweep larger counts (--buckets)")
+        paths = [self.paths[b] for b in buckets]
+        # a split k runs buckets[:k] per-pair and the rest grouped; k stops at a bucket no per-pair
+        # tiling passed, and leaves the last bucket grouped
+        top = next((i for i, p in enumerate(paths) if p["pair"] is None), len(buckets) - 1)
+
+        def cost(k):
+            total = sum(p["pair"][1] for p in paths[:k]) + sum(p["grouped"] for p in paths[k:])
+            return math.inf if math.isnan(total) else total
+
+        k = min(range(min(top, len(buckets) - 1) + 1), key=lambda k: (cost(k), k))
+        if math.isinf(cost(k)):
+            raise ValueError(f"the grouped kernels failed the reference check at buckets "
+                             f"{[b for b, p in zip(buckets, paths, strict=True) if math.isnan(p['grouped'])]}")
+        if k == 0 and buckets[0] > 1:
+            raise ValueError(f"the grouped kernels won from the smallest bucket, {buckets[0]}; sweep "
                              "smaller counts (--buckets) to find the per-pair range")
-        later = [b for b, c in chosen[first:] if c.config["path"] == "pair"]
-        if later:
-            print(f"# buckets {later}: per-pair won after the grouped kernels took over at "
-                  f"{chosen[first][0]}; they run grouped", flush=True)
-        return (*merge_runs(chosen[:first]), (None, chosen[first][1]))
+        inside = [b for b in buckets[:k] if b in grouped]
+        if inside:
+            print(f"# buckets {inside}: the grouped kernels won, but per-pair to {buckets[k - 1]} is "
+                  f"{cost(buckets.index(grouped[0])) - cost(k):.1f} us faster over the buckets than "
+                  "per-pair up to the first of them; they run per-pair", flush=True)
+        above = [b for b, c in chosen[k:] if c.config["path"] == "pair"]
+        if above:
+            print(f"# buckets {above}: per-pair won above the crossover; they run grouped", flush=True)
+        pair = [(b, c if c.config["path"] == "pair" else routed(p["pair"][0]))
+                for (b, c), p in zip(chosen[:k], paths[:k], strict=True)]
+        star = next(c for _, c in chosen if c.config["path"] == "grouped")
+        return (*merge_runs(pair), (None, star))
 
     def check(self, entry: TableEntry) -> None:
         """Refuse an entry the kernels would refuse."""
@@ -213,6 +247,7 @@ class MoeDecodeSweep:
         grouped = Choice("triton", {"path": "grouped", "router": router})
         options = [grouped] + [Choice("triton", {"path": "pair", "gate_up": gate_up, "down": down, "router": router})
                                for gate_up, down in candidates(self.quick)]
+        pair, grouped_us = None, float("nan")
         for choice in options:
             us = us_of(as_tuning(choice, self.builtin))
             if math.isnan(us):
@@ -221,6 +256,13 @@ class MoeDecodeSweep:
             result.timed += 1
             if result.best is None or us < result.best_us:
                 result.best, result.best_us = choice, us
+            if choice is grouped:
+                grouped_us = us
+            elif pair is None or us < pair[1]:
+                pair = (choice, us)
+        self.paths[m] = {"pair": pair, "grouped": grouped_us}
         if result.best is not None:
             result.impl_us["triton"] = result.best_us
+        # each path's fastest, which the crossover is picked from, in the entry's measured block
+        result.impl_us.update({"grouped": grouped_us, "pair": math.nan if pair is None else pair[1]})
         return result

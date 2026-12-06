@@ -306,7 +306,8 @@ TINY_MODEL = ({"H": 64, "E": 8, "I": 64, "K": 2}, 7.0)
 def fake_moe_decode_sweep(on_gpu, monkeypatch):
     """benchmark.kernels.sweep.sweep over the real moe_decode op and its plugin's clamp lookup, row
     assembly and check, with canned winners in place of the GPU timings and TINY_MODEL as the
-    only model."""
+    only model. A bucket's winner is a choice, which beats the other path 1 us to 2, or
+    ``(choice, per-pair us, grouped us)``; the fastest per-pair row where grouped wins is _pair(4)."""
     pytest.importorskip("triton")
     from benchmark.kernels import moe_decode as plugin
     from benchmark.kernels import sweep as sweep_mod
@@ -319,7 +320,12 @@ def fake_moe_decode_sweep(on_gpu, monkeypatch):
             self.builtin = decode._H200
 
         def run_bucket(self, m, current):
-            return _won(m, winners[m])
+            won = winners[m]
+            best, pair_us, grouped_us = won if isinstance(won, tuple) else (
+                (won, 1.0, 2.0) if won.config["path"] == "pair" else (won, 2.0, 1.0))
+            self.paths[m] = {"pair": (best if best.config["path"] == "pair" else _pair(4), pair_us),
+                             "grouped": grouped_us}
+            return _won(m, best)
 
     monkeypatch.setattr(plugin, "model_experts", lambda: {"tiny": TINY_MODEL})
     monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
@@ -338,9 +344,10 @@ def fake_moe_decode_sweep(on_gpu, monkeypatch):
 
 def test_the_moe_decode_sweep_writes_per_pair_rows_then_the_grouped_star_row(fake_moe_decode_sweep, capsys):
     run, path, decode = fake_moe_decode_sweep
-    # per-pair to 3 tokens (two tilings), grouped from 4; a per-pair win past that runs grouped
+    # per-pair to 3 tokens (two tilings), grouped from 4. Per-pair to 5 would gain 1 us at 5 and
+    # lose 1 at 4, a tie, and on a tie the grouped kernels take the bucket.
     assert run({1: _pair(8), 2: _pair(16), 3: _pair(16), 4: GROUPED, 5: _pair(8), 6: GROUPED})
-    assert "buckets [5]: per-pair won after the grouped kernels took over at 4" in capsys.readouterr().out
+    assert "buckets [5]: per-pair won above the crossover; they run grouped" in capsys.readouterr().out
     (entry,) = parse_table(json.loads(path.read_text()), "moe_decode", str(path))
     assert [(key, choice.config["path"]) for key, choice in entry.rows] == [(1, "pair"), (3, "pair"), (None, "grouped")]
     # every row carries the built-in router config, which the sweep doesn't time
@@ -349,12 +356,34 @@ def test_the_moe_decode_sweep_writes_per_pair_rows_then_the_grouped_star_row(fak
     assert tuning.pair_max_tokens == 3 and decode._tiles(2, tuning)[0] == {"bj": 16}
 
 
+@pytest.mark.parametrize("winners, rows", [
+    # monotone: per-pair up to the first grouped win, where the first-win rule put it too
+    ({1: _pair(8), 2: _pair(16), 3: GROUPED, 4: GROUPED}, [(1, 8), (2, 16), (None, None)]),
+    # the grouped kernels win 3 by 5%, per-pair wins 4 and 5 by half: per-pair to 5, and 3 runs
+    # its fastest per-pair tiling, _pair(4)
+    ({1: _pair(8), 2: _pair(8), 3: (GROUPED, 1.05, 1.0), 4: _pair(16), 5: _pair(16), 6: GROUPED},
+     [(2, 8), (3, 4), (5, 16), (None, None)]),
+    # the grouped kernels win every bucket from 1: no per-pair range, the "*" row alone
+    ({1: GROUPED, 2: GROUPED, 4: GROUPED}, [(None, None)]),
+], ids=["monotone", "grouped-wins-inside", "grouped-everywhere"])
+def test_the_moe_decode_crossover_is_the_split_with_the_least_summed_time(fake_moe_decode_sweep, winners, rows):
+    """Which path wins needn't be monotone in the token count (GLM-5.3 under its clamp: grouped by
+    2.7% at 5 tokens, per-pair by 8% at 7 and 8), so the crossover is the split of the buckets with
+    the least summed time, not the first bucket the grouped kernels win."""
+    run, path, decode = fake_moe_decode_sweep
+    assert run(winners)
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_decode", str(path))
+    assert [(key, choice.config.get("gate_up", {}).get("bj")) for key, choice in entry.rows] == rows
+    assert decode._from_entry(entry).pair_max_tokens == (rows[-2][0] if len(rows) > 1 else 0)
+
+
 @pytest.mark.parametrize("winners, match", [
     ({1: _pair(8), 2: _pair(8), 4: _pair(16), 8: _pair(16)}, "grouped kernels won none"),
-    ({1: GROUPED, 2: GROUPED}, "won the smallest bucket"),
+    ({2: GROUPED, 4: GROUPED}, "won from the smallest bucket"),
 ])
 def test_the_moe_decode_sweep_refuses_rows_the_kernels_would_refuse(fake_moe_decode_sweep, capsys, winners, match):
-    """Without a grouped winner the crossover is unknown, and an entry the kernels refuse at their
+    """Without a grouped winner the crossover is unknown, as is the per-pair range below the
+    smallest bucket when the grouped kernels win from it, and an entry the kernels refuse at their
     first call is not written."""
     run, path, _ = fake_moe_decode_sweep
     assert not run(winners)
@@ -400,9 +429,13 @@ def test_the_moe_decode_sweep_times_the_kernels_under_the_models_clamp(monkeypat
         return experts(*args, **kw)
 
     monkeypatch.setattr(decode, "experts", recorded)
-    result = plugin.MoeDecodeSweep(shape, torch.float8_e4m3fn, torch.device("cuda")).run_bucket(2, None)
+    sweeper = plugin.MoeDecodeSweep(shape, torch.float8_e4m3fn, torch.device("cuda"))
+    result = sweeper.run_bucket(2, None)
     assert (result.timed, result.rejected) == (2, 0)
     assert limits and set(limits) == {7.0}
+    # both paths' times, which the crossover is picked from
+    (pair, pair_us), grouped_us = sweeper.paths[2]["pair"], sweeper.paths[2]["grouped"]
+    assert pair.config["gate_up"] == tiles[0] and min(pair_us, grouped_us) == result.best_us
 
 
 # --- the shipped tables and the ops that read them ------------------------------------------
