@@ -14,9 +14,14 @@ over the pools row ``r`` sees (``(pos[r] + 1) // KP``), bf16 dots with fp32 accu
 Columns past a row's pools are left unwritten: the top-k reads only ``[0, pools)``.
 
 The score kernels' counts (rows, pools, splits, a request's first page entry) change with every
-step and prompt chunk, and Triton would compile again for each new class of an integer (1, a
-multiple of 16, any other) or of a pointer's alignment, mid-request on a fresh cache. So none
-of them is specialized on (``do_not_specialize``); only the model's dims are constexprs.
+step and prompt chunk. The int32 inputs every kernel here takes (positions, rows' requests,
+requests' first page entries, the page list) are slices of the step's one staged buffer, at
+offsets that follow its row and request counts, and a prompt chunk's rows are a slice of those.
+Triton would compile again for each new class of an integer (1, a multiple of 16, any other)
+and of a pointer's 16-byte alignment, mid-request on a fresh cache. So none of them is
+specialized on (``do_not_specialize``, ``do_not_specialize_on_alignment``: the kernels read
+these as scalars or gathers, which alignment doesn't speed up); only the model's dims are
+constexprs.
 """
 from __future__ import annotations
 
@@ -42,7 +47,11 @@ def _num_sms(device_index: int) -> int:
     return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
-@triton.jit
+# the parameters that take slices of the step's staged int32 buffer
+_STAGED = ["pages", "page_start", "row_req", "pos"]
+
+
+@triton.jit(do_not_specialize_on_alignment=_STAGED)
 def _pool_keys_kernel(plane, pages, page_start, row_req, pos, ape,
                       W: tl.constexpr, D: tl.constexpr, GATE: tl.constexpr, KEY: tl.constexpr,
                       KP: tl.constexpr, PAGE: tl.constexpr):
@@ -65,7 +74,7 @@ def _pool_keys_kernel(plane, pages, page_start, row_req, pos, ape,
     tl.store(plane + (page * PAGE + p % PAGE) * W + KEY + d, key.to(tl.bfloat16))
 
 
-@triton.jit(do_not_specialize=["max_pools", "splits"])
+@triton.jit(do_not_specialize=["max_pools", "splits"], do_not_specialize_on_alignment=_STAGED)
 def _decode_scores_kernel(q, w, plane, pages, page_start, row_req, pos, out, max_pools, splits,
                           NH: tl.constexpr, D: tl.constexpr, W: tl.constexpr, KEY: tl.constexpr,
                           KP: tl.constexpr, PAGE: tl.constexpr, BP: tl.constexpr):
@@ -92,7 +101,7 @@ def _decode_scores_kernel(q, w, plane, pages, page_start, row_req, pos, out, max
 
 
 @triton.jit(do_not_specialize=["start", "R", "max_pools", "splits"],
-            do_not_specialize_on_alignment=["pos"])  # a chunk's slice of the step's positions
+            do_not_specialize_on_alignment=["pages", "pos"])
 def _prefill_scores_kernel(q, w, plane, pages, start, pos, out, R, max_pools, splits,
                            NH: tl.constexpr, D: tl.constexpr, W: tl.constexpr,
                            KEY: tl.constexpr, KP: tl.constexpr, PAGE: tl.constexpr,
@@ -124,7 +133,7 @@ def _prefill_scores_kernel(q, w, plane, pages, start, pos, out, R, max_pools, sp
                  mask=live_r[:, None] & (j[None, :] < n[:, None]))
 
 
-@triton.jit
+@triton.jit(do_not_specialize_on_alignment=_STAGED)
 def _expand_slots_kernel(first, pos, row_req, pages, page_start, out, K, W,
                          KP: tl.constexpr, PAGE: tl.constexpr, BLOCK: tl.constexpr):
     """Program per row: the members of its selected pools (``first`` holds each pool's first

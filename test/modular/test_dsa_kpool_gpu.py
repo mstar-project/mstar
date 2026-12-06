@@ -126,56 +126,110 @@ def test_prefill_selection_matches_torch():
     assert same >= 0.95 * len(positions)
 
 
-def _compiled(fn) -> int:
+def _variants(fn, launches) -> list[int]:
+    """How many kernels ``fn`` holds after each of ``launches``, run from an empty in-memory
+    kernel cache (Triton's disk cache still spares the compiles), so that a variant an earlier
+    test compiled can't hide a second one. The cache it had is put back afterwards."""
     caches = getattr(fn, "device_caches", None)
     if caches is None:
         pytest.skip("this Triton keeps no per-device kernel cache")
-    return sum(len(c[0]) for c in caches.values())
+    saved = dict(caches)
+    caches.clear()
+    try:
+        held = []
+        for launch in launches:
+            launch()
+            held.append(sum(len(c[0]) for c in caches.values()))
+        return held
+    finally:
+        caches.clear()
+        caches.update(saved)
+
+
+def _staged(ctx) -> tuple[torch.Tensor, ...]:
+    """``ctx``'s positions, rows' requests, requests' first page entries and page list as views of
+    one int32 buffer, laid out as DSAManager stages a step's, so that each view's 16-byte alignment
+    follows the step's row and request counts."""
+    parts = (ctx.pos, ctx.row_req, ctx.page_start, ctx.pages)
+    return torch.cat(parts).split([p.numel() for p in parts])
 
 
 def test_prefill_scores_compile_once_whatever_the_counts():
     """One long prompt's chunks take many row and pool counts, their split count follows them, the
-    request's pages start anywhere in the step's page list, and a chunk's positions are a slice of
-    the step's at any row. Triton would key a compile on each integer being 1, a multiple of 16 or
-    neither, and on the slice's alignment; none may compile the kernel again mid-request."""
+    request's pages start anywhere in the step's page list, the page list anywhere in the staged
+    buffer, and a chunk's positions are a slice of the step's at any row. Triton would key a
+    compile on each integer being 1, a multiple of 16 or neither, and on each pointer's alignment;
+    none may compile the kernel again mid-request."""
     from mstar.engine.resources.dsa.kernels import _prefill_scores_kernel, prefill_scores
 
     lens = [64000]
     plane, tables, ape = _store(lens, seed=9)
     view = _write_pools(plane, tables, lens, ape, DEV)
     table = torch.tensor(tables[0], dtype=torch.int32, device=DEV)
-    before = _compiled(_prefill_scores_kernel)
-    # (rows, pools, the request's first page entry, the chunk's first row in the step's positions):
-    # rows, pools and the entry each 1, odd and a multiple of 16 somewhere; the positions are off
-    # 16-byte alignment from a first row that isn't a multiple of 4
-    for rows, pools, start, c0 in [(16, 1600, 0, 0), (17, 1601, 1, 3), (1, 3203, 17, 5),
-                                   (256, 6400, 16, 1), (1023, 16000, 3, 0)]:
-        pages = torch.cat([table.new_zeros(start), table])
+
+    def launch(rows, pools, start, c0, at):
+        pages = torch.cat([table.new_zeros(at + start), table])[at:]
         pos = torch.arange(pools * KP - rows - c0, pools * KP, dtype=torch.int32, device=DEV)[c0:]
         q = torch.randn(rows, NH, D, device=DEV).bfloat16()
         w = torch.randn(rows, NH, device=DEV)
-        prefill_scores(q, w, view, pages, start, pos, pools, KP)
-    torch.cuda.synchronize()
-    assert _compiled(_prefill_scores_kernel) - before <= 1
+        return lambda: prefill_scores(q, w, view, pages, start, pos, pools, KP)
+
+    # (rows, pools, the request's first page entry, the chunk's first row in the step's positions,
+    # the page list's first entry in the staged buffer): rows, pools, splits and the page entry each
+    # 1, a multiple of 16 and neither somewhere (splits 25, 26, 51, 17, 5 on an H200, then 1 and 16
+    # on any GPU); the positions and the page list on and off 16-byte alignment
+    cases = [(16, 1600, 0, 0, 0), (17, 1601, 1, 3, 1), (1, 3203, 17, 5, 2), (256, 6400, 16, 1, 3),
+             (1023, 16000, 3, 0, 5), (1, 1, 0, 2, 0), (4, 1024, 5, 1, 4)]
+    assert _variants(_prefill_scores_kernel, [launch(*c) for c in cases]) == [1] * len(cases)
 
 
-def test_decode_scores_compile_once_whatever_the_pools():
-    """An eager step's decode rows score at the step's most pools: one, an odd count, a multiple of
-    16. None may compile the kernel again mid-request."""
+def test_decode_scores_compile_once_whatever_the_counts():
+    """An eager step's decode rows score at the step's most pools, in a split count that follows
+    them, from slices of the staged buffer whose alignment follows the step's row count. None may
+    compile the kernel again mid-request."""
     from mstar.engine.resources.dsa.kernels import _decode_scores_kernel, decode_scores
 
-    lens = [9000, 2049, 100]
+    lens = [9000, 2049, 100, 517]
     plane, tables, ape = _store(lens, seed=10)
     view = _write_pools(plane, tables, lens, ape, DEV)
-    before = _compiled(_decode_scores_kernel)
-    # most pools 1, 17, 2048, 2250
-    for positions in ([3, 6, 2], [67, 30, 10], [8191, 2047, 99], [8999, 2048, 99]):
-        ctx = _ctx(tables, [0, 1, 2], positions, DEV)
-        q = torch.randn(3, NH, D, device=DEV).bfloat16()
-        w = torch.randn(3, NH, device=DEV)
-        decode_scores(q, w, view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ctx.max_pools, KP)
-    torch.cuda.synchronize()
-    assert _compiled(_decode_scores_kernel) - before <= 1
+
+    def launch(positions):
+        rows = len(positions)
+        ctx = _ctx(tables, list(range(rows)), positions, DEV)
+        pos, row_req, page_start, pages = _staged(ctx)
+        q = torch.randn(rows, NH, D, device=DEV).bfloat16()
+        w = torch.randn(rows, NH, device=DEV)
+        return lambda: decode_scores(q, w, view, pages, page_start, row_req, pos, ctx.max_pools, KP)
+
+    # three rows put the rows' requests, the page entries and the page list off 16-byte alignment,
+    # four on it; most pools 1, 17, 1000, 2048 and 2250 in 1, 1, 16, 32 and 36 splits
+    cases = [[3, 6, 2], [67, 30, 10, 5], [3999, 2047, 99], [8191, 2048, 99, 516], [8999, 2048, 99]]
+    assert _variants(_decode_scores_kernel, [launch(p) for p in cases]) == [1] * len(cases)
+
+
+def test_pool_keys_and_slot_expansion_compile_once_whatever_the_offsets():
+    """A step's pool-key writes and its rows' slot expansion read slices of the staged buffer (a
+    prompt chunk's rows a slice of those) whose alignment follows the row and request counts. None
+    may compile either kernel again mid-request."""
+    from mstar.engine.resources.dsa.kernels import _expand_slots_kernel, _pool_keys_kernel, expand_slots, pool_keys
+
+    lens = [1000, 517, 300, 4096]
+    plane, tables, ape = _store(lens, seed=11)
+    view, ape = plane.to(DEV), ape.to(DEV)
+
+    def launches(positions, r0):
+        ctx = _ctx(tables, list(range(len(positions))), positions, DEV)
+        pos, row_req, page_start, pages = _staged(ctx)
+        pos, row_req = pos[r0:], row_req[r0:]
+        first = torch.full((len(positions) - r0, TOPK // KP), -1, dtype=torch.int32, device=DEV)
+        return (lambda: pool_keys(view, pages, page_start, row_req, pos, ape, ROW),
+                lambda: expand_slots(first, pos, row_req, pages, page_start, KP, PAGE, ctx.width))
+
+    # three rows put the rows' requests, the page entries and the page list off 16-byte alignment,
+    # four on it; rows from the second put the positions off it
+    cases = [launches([3, 7, 11], 0), launches([999, 516, 299, 4095], 0), launches([999, 516, 299, 4095], 1)]
+    assert _variants(_pool_keys_kernel, [keys for keys, _ in cases]) == [1] * len(cases)
+    assert _variants(_expand_slots_kernel, [slots for _, slots in cases]) == [1] * len(cases)
 
 
 def test_expand_slots_kernel_matches_torch():
