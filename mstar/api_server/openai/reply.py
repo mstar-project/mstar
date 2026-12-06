@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import asyncio
 from dataclasses import dataclass, field
+from typing import Protocol, runtime_checkable
 
 from fastapi import HTTPException
 
@@ -28,6 +29,39 @@ from mstar.utils.utf8_stream import Utf8Stream
 
 # how often a non-streaming handler checks whether its client is still there
 _DISCONNECT_POLL_S = 0.05
+
+
+@runtime_checkable
+class OutputParser(Protocol):
+    """A chat reply's parser (an adapter's ``make_output_parser``), as :func:`reply_events` reads it; Rust's
+    ``reply::OutputParser`` trait declares the same.
+
+    ``feed`` and ``finish`` return the deltas the text completes, in this module's shapes, and
+    ``{"dropped": text}`` for text that never goes out but a stop string may end in (`_passed`).
+    """
+
+    def feed(self, text: str) -> list[dict]:
+        """The deltas the reply's next ``text`` completes; whatever may still turn out otherwise is held back."""
+        ...
+
+    def finish(self) -> list[dict]:
+        """Whatever it held back, at the end of the reply."""
+        ...
+
+    @property
+    def reasoning(self) -> bool:
+        """The text read so far leaves the reply inside its reasoning: its tokens count as reasoning ones."""
+        ...
+
+    @property
+    def done(self) -> bool:
+        """The reply is whole before the model stops (``parallel_tool_calls: false`` after its first call)."""
+        ...
+
+    @property
+    def finish_reason(self) -> str:
+        """``tool_calls`` where the reply made calls, every one of them whole, else ``stop``."""
+        ...
 
 
 @dataclass
@@ -132,13 +166,15 @@ def _started(text: str, stop: str) -> int:
     return 0
 
 
-def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> str | None:
+def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> tuple[str | None, bool]:
     """Appends to ``out`` the deltas that may go out; returns the stop string
-    that ended the reply, if one did. Stops match the answer (``content``)
-    only: reasoning and tool calls go out whole. Held content goes out before
-    a delta of another kind, so a stop matches within one stretch of content.
-    The space a parser drops at the end of the answer (``dropped``) never goes
-    out, but a stop may end in it."""
+    that ended the reply, if one did, and whether a call's first delta (its
+    ``id``) went out. Stops match the answer (``content``) only: reasoning and
+    tool calls go out whole. Held content goes out before a delta of another
+    kind, so a stop matches within one stretch of content. The space a parser
+    drops at the end of the answer (``dropped``) never goes out, but a stop
+    may end in it."""
+    called = False
     for d in deltas:
         if "dropped" in d:
             if matcher is not None:
@@ -146,23 +182,23 @@ def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> str |
                 if text:
                     out.append({"content": text})
                 if stop is not None:
-                    return stop
+                    return stop, called
             continue
-        if matcher is None:
-            out.append(d)
-            continue
-        content = d.get("content")
-        if content is None:
+        if matcher is not None:
+            content = d.get("content")
+            if content is not None:
+                text, stop = matcher.feed(content)
+                if text:
+                    out.append({"content": text})
+                if stop is not None:
+                    return stop, called
+                continue
             if held := matcher.flush():
                 out.append({"content": held})
-            out.append(d)
-            continue
-        text, stop = matcher.feed(content)
-        if text:
-            out.append({"content": text})
-        if stop is not None:
-            return stop
-    return None
+        out.append(d)
+        if "tool_calls" in d:
+            called = called or any("id" in c for c in d["tool_calls"])
+    return None, called
 
 
 def submit(api, request_id: str, model_name: str, req, args) -> str:
@@ -184,7 +220,7 @@ def submit(api, request_id: str, model_name: str, req, args) -> str:
     return (model_kwargs or {}).get(LORA_ADAPTER_KWARG) or model_name
 
 
-async def stream_events(api, request_id: str, raw_request, parser=None, stops=None):
+async def stream_events(api, request_id: str, raw_request, parser: OutputParser | None = None, stops=None):
     """``reply_events`` of a streamed request once its results start: a
     request the engine refuses raises its status here rather than inside a 200."""
     # named before the wait, which a resubmission under the id could outlast
@@ -198,7 +234,7 @@ def sse_response(api, request_id: str, body) -> ReleasingStreamingResponse:
                                       media_type="text/event-stream", headers={"Cache-Control": "no-cache"})
 
 
-def finish_reason(parser, usage: Usage, stop_string: str | None, called: bool) -> str:
+def finish_reason(parser: OutputParser | None, usage: Usage, stop_string: str | None, called: bool) -> str:
     """``tool_calls`` needs a call that went out (``called``): a stop string
     can end the reply before a call the parser read."""
     if called and parser is not None and parser.finish_reason == "tool_calls":
@@ -206,7 +242,7 @@ def finish_reason(parser, usage: Usage, stop_string: str | None, called: bool) -
     return "stop" if stop_string is not None else usage.finish_reason
 
 
-def reply_events(api, request_id: str, parser=None, stops: list[str] | None = None,
+def reply_events(api, request_id: str, parser: OutputParser | None = None, stops: list[str] | None = None,
                  batches=None, key=None):
     """The events of a request's reply, one list per batch of result chunks.
     Bound to the submission when called, as Starlette iterates a stream's body
@@ -230,20 +266,14 @@ def reply_events(api, request_id: str, parser=None, stops: list[str] | None = No
     return _events(batches, lambda: api.abort_submission(key, outcome="success"), parser, stops, Usage())
 
 
-async def _events(batches, served, parser, stops, usage):
+async def _events(batches, served, parser: OutputParser | None, stops, usage):
     matcher = StopMatcher(stops) if stops else None
     stop: str | None = None
     # a byte-level BPE token's bytes can end inside a character: hold them
     text = Utf8Stream()
     failed = False
+    # a call went out: a stop string can end the reply before a call the parser read
     called = False
-
-    def passed(deltas: list[dict], out: list) -> str | None:
-        nonlocal called
-        start = len(out)
-        stop = _passed(deltas, matcher, out)
-        called = called or any("id" in c for d in out[start:] for c in d.get("tool_calls", ()))
-        return stop
 
     try:
         async for batch in batches:
@@ -259,7 +289,9 @@ async def _events(batches, served, parser, stops, usage):
                     if not piece:
                         continue
                     deltas = [{"content": piece}] if parser is None else parser.feed(piece)
-                    if (stop := passed(deltas, events)) is not None:
+                    stop, went = _passed(deltas, matcher, events)
+                    called |= went
+                    if stop is not None:
                         break
                     if parser is not None and parser.done:
                         break
@@ -301,7 +333,8 @@ async def _events(batches, served, parser, stops, usage):
     else:
         deltas = parser.feed(tail) + parser.finish()
     events = []
-    stop = passed(deltas, events)
+    stop, went = _passed(deltas, matcher, events)
+    called |= went
     if stop is None and matcher is not None and (held := matcher.flush()):
         events.append({"content": held})
     events.append(Finish(finish_reason(parser, usage, stop, called), usage, stop))

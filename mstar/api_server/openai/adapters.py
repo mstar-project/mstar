@@ -52,6 +52,7 @@ if TYPE_CHECKING:  # for type checkers / IDEs only (annotations are lazy via __f
         TranscriptionRequest,
         VideoGenerationRequest,
     )
+    from mstar.api_server.openai.reply import OutputParser
 
 
 @dataclass
@@ -369,7 +370,7 @@ class OpenAIAdapter:
         # emits text, whereas BAGEL chat is text-only.
         raise NotImplementedError("chat is not supported by this model")
 
-    def make_output_parser(self, req: ChatCompletionRequest):  # noqa: ARG002
+    def make_output_parser(self, req: ChatCompletionRequest) -> OutputParser | None:  # noqa: ARG002
         """A parser for a chat reply with structure inside its text (reasoning,
         tool calls), or None to return the text as ``content``."""
         return None
@@ -1814,7 +1815,7 @@ class GlmChatAdapter(TextChatAdapter):
         mk["chat_template_kwargs"] = template_kwargs
         return args
 
-    def make_output_parser(self, req: ChatCompletionRequest):
+    def make_output_parser(self, req: ChatCompletionRequest) -> glm_chat.GlmReplyParser:
         # normalized as chat_to_request's are, so the parser and the prompt agree
         # (a flat null switch is unset in both)
         mk = normalize_generation_kwargs(_passthrough(req))

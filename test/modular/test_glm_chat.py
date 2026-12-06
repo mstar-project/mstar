@@ -9,7 +9,7 @@ pytest.importorskip("pydantic")
 
 from mstar.api_server.openai import adapters, glm_chat, serving_chat  # noqa: E402
 from mstar.api_server.openai.protocol import ChatCompletionRequest  # noqa: E402
-from mstar.api_server.openai.reply import Finish, Usage  # noqa: E402
+from mstar.api_server.openai.reply import Finish, OutputParser, Usage  # noqa: E402
 
 WEATHER = {"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object",
@@ -134,6 +134,13 @@ def test_a_call_streams_as_it_is_written():
     assert p.feed("a <") == [{"tool_calls": [{"index": 0, "function": {"arguments": "a "}}]}]
     assert p.feed("b> </arg_v") == [{"tool_calls": [{"index": 0, "function": {"arguments": "<b> "}}]}]
     assert p.feed("alue></tool_call>") == [{"tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}]
+
+
+def test_the_glm_parser_is_the_output_parser_the_reply_reads():
+    """`reply.OutputParser` names every member `reply_events` reads, and GLM's adapter returns one."""
+    parser = adapters.get_adapter("glm52").make_output_parser(_chat(tools=[WEATHER]))
+    assert isinstance(parser, OutputParser)
+    assert not isinstance(object(), OutputParser)
 
 
 def test_a_single_call_parser_is_done_at_the_end_of_its_call():
