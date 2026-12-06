@@ -877,6 +877,29 @@ def test_a_decode_never_evicts_the_snapshot_a_prompt_restored_in_the_same_step()
     assert pool._snap_meta.get(restored) == filed, "r's decode evicted b's restore"
 
 
+def test_a_commit_above_one_rank_takes_no_snapshot_slot_so_a_lease_beside_it_cant_split_the_ranks():
+    """Rank 0 leases the next step's snapshot while a step commits, and a follower adopts it later.
+    A commit that evicted for a short keyed row ending a page would pass over rank 0's leased
+    snapshot and take the follower's, whose adopt would then find it gone."""
+    ranks = [_pool(world_size=2), _pool(world_size=2)]
+    for pool in ranks:
+        _reply(pool, "r")
+        _snapshot(pool, "a", A, 8, 1.0)
+        _snapshot(pool, "c", [5] * 20, 8, 2.0)
+    leased = ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)]
+    for rank, pool in enumerate(ranks):
+        step, ctx = _step("r", 1), _ctx("r")  # 3 + 1 tokens, onto the first page's end
+        assert pool.admit(step, ctx).ok
+        pool.plan(step, ctx)
+        if rank == 0:
+            with pool._lock:
+                pool._take_snapshot("b", "main", [pool._kv.chain_key("a", "main", 2)], 8)
+        pool.commit(step, ctx)
+    assert ranks[0]._snap_by_key == ranks[1]._snap_by_key, "the ranks' commits filed apart"
+    assert ranks[0]._snap_free == ranks[1]._snap_free
+    assert ranks[0]._snap_by_key[ranks[0]._kv.chain_key("a", "main", 2)] == leased
+
+
 def _answered(pool: RecurrentStatePool, rid: str, prompt: list[int], reply: list[int]) -> None:
     """Prefill ``prompt``, decode ``reply`` with the KV chain keying it, and finish the request."""
     step = _prefill(pool, rid, prompt, hit=None)
