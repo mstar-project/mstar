@@ -268,6 +268,25 @@ def test_a_request_that_asks_no_length_decodes_to_the_context(tmp_path, monkeypa
     assert new_request.request_info.max_tokens == 29
 
 
+@pytest.mark.parametrize("budget, model_kwargs, cap", [
+    (10, {}, 10),
+    # cut to the room the prompt leaves, as the model's default is, never refused
+    (50, {}, 29),
+    (10, {"max_output_tokens": 20}, 20),
+], ids=["budget", "cut_to_the_context", "request_names_its_own"])
+def test_the_deployments_budget_caps_a_request_that_names_no_length(tmp_path, monkeypatch, budget, model_kwargs, cap):
+    """A deployment's max_output_tokens stands in for the model's default: the request's loop cap, which its pools
+    reserve by, and its count follow it."""
+    model = _Model(max_seq_len=PROMPT + 29)
+
+    new_request = _ingest(
+        model, _preprocess(model, model_kwargs), tmp_path, monkeypatch, max_output_tokens=budget,
+    )
+
+    assert new_request.loop_caps["decode_loop"] == cap
+    assert new_request.request_info.max_tokens == cap
+
+
 @pytest.mark.parametrize("streaming, outputs", [
     (False, ["text", "audio"]), (True, ["text"]),
 ], ids=["unstreamed audio", "streamed text"])
