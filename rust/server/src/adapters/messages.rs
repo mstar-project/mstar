@@ -282,30 +282,34 @@ pub(super) const DECLARED_CHAT_FIELDS: [&str; 13] = [
 
 /// Whether a chat's top level carries `field` for the server to read, or set
 /// (`reply_prefix`, from tool_choice), itself: the declared fields and the ones the
-/// chat refusal and the adapters read. None is a template variable.
-/// `CHAT_REQUEST_FIELDS` in `api_server/openai/adapters.py`.
-fn is_request_field(field: &str) -> bool {
+/// chat refusal and the adapters read, a generation knob (`top_k`,
+/// `talker_temperature`), or the LoRA adapter to run under. None is a template
+/// variable. `_is_request_field` in `api_server/openai/adapters.py`.
+pub(super) fn is_request_field(field: &str) -> bool {
     DECLARED_CHAT_FIELDS
         .iter()
         .chain(&UNSERVED_CHAT_FIELDS)
-        .chain(&["best_of", "response_format", "reply_prefix"])
+        .chain(&["best_of", "response_format", "reply_prefix", crate::served_models::LORA_ADAPTER_KWARG])
         .chain(&TOOL_FIELDS)
         .chain(&CHAT_ENVELOPE_FIELDS)
         .any(|f| *f == field)
+        || crate::generation_kwargs::is_server_knob(field)
 }
 
 /// `_refuse_nested_request_fields`: a request field under `chat_template_kwargs`
 /// is refused, naming it. The template's variables are read as flat keys, so a
 /// nested field would be a second spelling of one the server reads at the top
-/// level only (`tools` reaching the template but not the reply parser).
+/// level only (`tools` reaching the template but not the reply parser). The 400
+/// gives no place to send it, since a field the server sets itself
+/// (`reply_prefix` on GLM) is refused at the top level too.
 fn refuse_nested_request_fields(mk: &BTreeMap<String, Value>) -> Result<(), String> {
     let Some(Value::Object(nested)) = mk.get("chat_template_kwargs") else {
         return Ok(());
     };
     match nested.keys().filter(|k| is_request_field(k)).min() {
-        Some(field) => Err(format!(
-            "{field} is a request field: send it at the top level of the request, not in chat_template_kwargs"
-        )),
+        Some(field) => {
+            Err(format!("{field} is a request field, not a template variable: chat_template_kwargs can't carry it"))
+        }
         None => Ok(()),
     }
 }

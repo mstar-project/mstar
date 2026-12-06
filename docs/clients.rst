@@ -495,7 +495,8 @@ Endpoints and model coverage:
        ``parallel_tool_calls`` except on the GLMs, where ``false`` ends the reply at its first
        call; a stream ends with a usage chunk when ``stream_options`` sets ``include_usage``. A
        request field under ``chat_template_kwargs`` (``tools``, ``logprobs``, ``max_tokens``,
-       ...) is a 400 naming it: send it at the top level.
+       ..., a generation knob such as ``top_k``, or ``lora_adapter``) is a 400 naming it: send
+       it at the top level.
    * - ``POST /v1/messages``, ``POST /v1/messages/count_tokens``
      - ``glm52``, ``glm5_next``
      - Anthropic's Messages API, for Claude Code: streamed or whole, tools, thinking blocks
