@@ -598,6 +598,10 @@ class APIServer:
             model_name, model_config, lora.adapter_digests if lora is not None else None,
         )
         self.served_models.refuse_unserved(model)
+        from mstar.api_server.openai.adapters import get_adapter
+        if model is not None and (adapter := get_adapter(model_name)) is not None:
+            # what the OpenAI routes read of the model, before any request (GLM chat's prompt limit)
+            adapter.check_model(model)
         # Requests to a model with client streams keep their input open until
         # the client ends it (see ``stream_input``).
         connections = model.get_partition_topology().client_connections() if model is not None else []

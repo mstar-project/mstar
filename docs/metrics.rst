@@ -105,7 +105,7 @@ Exported by the API server, recorded where a request leaves it, the same way for
    delivery, or the conductor went away. ``abort``: the client went away, or its
    finished result was dropped unread. ``timeout``: ``--timeout`` expired. A chat
    reply the API server ends itself (at a stop string, or at the one tool call
-   ``parallel_tool_calls: false`` allows) is a ``success``.
+   ``parallel_tool_calls: false`` or a named ``tool_choice`` allows) is a ``success``.
 
 ``mstar_requests_in_flight{model_name}``
    Gauge, read at scrape time. Requests the API server holds: submitted and not yet

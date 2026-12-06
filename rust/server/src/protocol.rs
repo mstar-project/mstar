@@ -129,6 +129,8 @@ pub enum Content {
     Parts(Vec<Value>),
 }
 
+/// A field declared here is one `DECLARED_CHAT_FIELDS` lists, which a chat
+/// refuses under `chat_template_kwargs`.
 #[derive(Debug, Clone, Deserialize)]
 pub struct ChatCompletionRequest {
     pub messages: Vec<ChatMessage>,

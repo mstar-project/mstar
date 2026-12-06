@@ -45,6 +45,10 @@ class _StubModel(StubModel):
     def get_output_sample_rate(self, modality="audio"):
         return 24000
 
+    def prompt_limit(self):
+        # a served GLM's caps (GlmChatAdapter.check_model)
+        return 4096
+
 
 class _StubAPI:
     open_result_stream = APIServer.open_result_stream

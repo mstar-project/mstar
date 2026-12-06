@@ -430,10 +430,11 @@ and its bridge (see :doc:`installation`).
    * - ``MSTAR_CHAT_TEMPLATE``
      - unset
      - What the Rust frontend's GLM chat needs of the model's chat template, as
-       JSON: whether the model always reasons and the ``chat_template_kwargs`` keys
-       the template reads. Not for deployments to set:
-       ``launch_rust_server`` sets it from ``chat_template_facts`` for
-       ``glm52`` and ``glm5_next``.
+       JSON: whether the model always reasons, the ``chat_template_kwargs`` keys
+       the template reads, and the prompt limit that caps a chat. Not for
+       deployments to set: ``launch_rust_server`` sets it from
+       ``chat_template_facts`` for ``glm52`` and ``glm5_next``, and the
+       frontend exits at startup without it.
    * - ``MSTAR_ALLOW_REMOTE``
      - ``0``
      - Allow ``http(s)`` media URLs in requests, fetched server-side by both
