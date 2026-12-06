@@ -1,6 +1,7 @@
 """GLM-5.2 MTP on the resource-pools engine, CPU, reduced config."""
 from __future__ import annotations
 
+import dataclasses
 import logging
 import sys
 import threading
@@ -755,6 +756,24 @@ def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
     assert sub.cg_key_info("prefill", {7: None}, {7: first}) == EAGER_PREFILL_KEY
     assert sub.split_inputs("prefill", info, whole, 0, 20).kwargs == {}
     assert sub.cg_key_info("prefill", {7: None}, {7: EMPTY_INPUT_METADATA}) is None
+
+
+def test_the_seed_holds_the_mtp_state_in_its_pool_s_dtype(monkeypatch):
+    """``fp32_modules: [lm_head]`` keeps the head's weight in fp32 while the seed's pool holds the node's dtype, and
+    the pool refuses a write in any other: the prefill writes the MTP state in the pool's dtype, not the head's.
+    Here the trunk and the head run fp32 and the pool holds bf16, the same split."""
+    from mstar.engine.resources.recurrent import pool as pool_mod
+
+    base = pool_mod.RecurrentStatePool
+    monkeypatch.setattr(pool_mod, "RecurrentStatePool", lambda *, info, **kwargs: base(
+        info=dataclasses.replace(info, compute_dtype=torch.bfloat16), **kwargs))
+    cfg = _cfg(1, mla_absorb=True)
+    sub = Glm52LLMSubmodule(_model(cfg), cfg)
+    driver = _Driver(sub, cfg, ["r0"])
+    assert (sub.lm_head.weight.dtype, sub.seed.block("hidden", 0).dtype) == (torch.float32, torch.bfloat16)
+    prompt = torch.arange(5, dtype=torch.long) + 3
+    out = driver.step("prefill", {"r0": (_fwd_info("r0", 8, True), {"text_inputs": [prompt]})})["r0"]
+    assert out["new_token"][0].numel() == 1
 
 
 def test_a_chunked_mtp_prefill_seeds_as_a_whole_one():

@@ -127,6 +127,9 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self.kv = handles[KV]
         self.sampler = handles[SAMPLER]
         self.seed = handles.get(MTP_SEED)
+        # The seed's MTP state declares no dtype, so it takes its pool's, the node's; the head's may differ, as
+        # `fp32_modules: [lm_head]` keeps it in fp32, and the pool refuses a write in another dtype.
+        self._seed_dtype = self.seed.block("hidden", _SEED).dtype if self.seed is not None else None
 
     def declare_step(
         self,
@@ -537,7 +540,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         """The next verify step's seed in each row's slot: ``token``, the input it verifies, the MTP
         state, and d1, the draft for the token after ``token``. The head and the next draft pass's
         hnorm both read the shared_head-normed rows."""
-        self.seed.write(_SEED, token=token, hidden=h_head.to(self.lm_head.weight.dtype),
+        self.seed.write(_SEED, token=token, hidden=h_head.to(self._seed_dtype),
                         draft=self._draft_tokens(h_head, token))
 
     def _draft_tokens(self, h_head: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:

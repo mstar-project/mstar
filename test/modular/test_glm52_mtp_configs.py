@@ -110,7 +110,7 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
 
     written = {}
     store = SimpleNamespace(seed=SimpleNamespace(write=lambda slot, **fields: written.update(fields)),
-                            lm_head=SimpleNamespace(weight=torch.zeros(1)), _draft_tokens=ns._draft_tokens)
+                            _seed_dtype=torch.float32, _draft_tokens=ns._draft_tokens)
     h_head = torch.randn(n, hidden)
     Glm52LLMSubmodule._write_seed(store, h_head, torch.tensor([4, 6]))
     assert torch.equal(written["hidden"], h_head)
