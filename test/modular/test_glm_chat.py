@@ -242,22 +242,32 @@ def test_arguments_take_the_schema_type(schema, raw, want):
 
 @pytest.mark.parametrize("schema, raw, want", [
     # glm_reply.rs's a_value_goes_into_the_arguments_as_the_model_wrote_it has the same cases
-    ({}, "18446744073709551617", "18446744073709551617"),
+    ({}, "18446744073709551615", "18446744073709551615"),
     ({"type": "integer"}, " 12345678901234567891 ", "12345678901234567891"),
+    ({}, "-9223372036854775808", "-9223372036854775808"),
     ({}, "[1,2.50]", "[1,2.50]"),
     ({"type": "number"}, "1e5", "1e5"),
-    ({"type": "integer"}, "1e20", "100000000000000000000"),
+    ({"type": "integer"}, "1.8e19", "18000000000000000000"),
     ({"type": "integer"}, "-0.0", "0"),
     ({"type": "integer"}, "7.5e-1", '"7.5e-1"'),
     ({"type": "object"}, '{"k":"\\u00e9"}', '{"k":"\\u00e9"}'),
+    ({}, "[true, false, -1e-5]", "[true, false, -1e-5]"),
+    # past 64-bit integers, which the chat refuses when the call comes back: a string
+    ({}, "18446744073709551616", '"18446744073709551616"'),
+    ({}, "-9223372036854775809", '"-9223372036854775809"'),
+    ({"type": "integer"}, "1e20", '"1e20"'),
+    ({"type": "number"}, "6.02e23", '"6.02e23"'),
+    ({}, '{"ids": [1, 123456789012345678901234567890]}', '"{\\"ids\\": [1, 123456789012345678901234567890]}"'),
 ])
 def test_a_value_goes_into_the_arguments_as_the_model_wrote_it(schema, raw, want):
-    """So a number keeps its digits, where mstar-server would round one past 64 bits."""
+    """So a number keeps its digits, where mstar-server would round one past 64 bits,
+    and the arguments come back through the chat when a client sends the call back."""
     tools = glm_chat.tool_parameters([{"type": "function", "function": {
         "name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}])
     call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
-    assert _message(_parser(tools=tools), "x</think>" + call)["tool_calls"][0]["function"]["arguments"] == \
-        f'{{"a": {want}}}'
+    arguments = _message(_parser(tools=tools), "x</think>" + call)["tool_calls"][0]["function"]["arguments"]
+    assert arguments == f'{{"a": {want}}}'
+    glm_chat.check_numbers(json.loads(arguments))
 
 
 def test_a_partial_tag_is_held_until_it_resolves():
