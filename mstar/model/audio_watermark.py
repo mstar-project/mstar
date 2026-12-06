@@ -242,7 +242,7 @@ class AudioSealWatermarker:
     streaming layers would run, with each layer's state passed in and out
     instead of kept on the module. Its shapes depend on the batch and chunk
     length only, so the engine can capture it per (batch, length) bucket
-    (``piecewise_configs``) and ``apply_pcm16`` replays those captures."""
+    (``piecewise_configs``) and ``mark_pcm16`` replays those captures."""
 
     def __init__(self, generator: torch.nn.Module, config: AudioWatermarkConfig, no_compile):
         self.generator = generator
@@ -458,7 +458,10 @@ class AudioSealWatermarker:
         chunk. A final chunk flushes the stream's pending partial frame.
         Streams at the same frame count run as one batch.
         """
-        finals = finals or [False] * len(chunks)
+        finals = [False] * len(chunks) if finals is None else finals
+        if not len(chunks) == len(streams) == len(finals):
+            # before any stream is marked, so a retry finds them as they were
+            raise ValueError(f"{len(chunks)} chunks for {len(streams)} streams and {len(finals)} finals")
         results: list[torch.Tensor | None] = [None] * len(chunks)
         groups: dict[int, list[tuple[int, torch.Tensor, int]]] = defaultdict(list)
         for i, (chunk, stream, final) in enumerate(zip(chunks, streams, finals, strict=True)):
@@ -546,11 +549,12 @@ class AudioSealWatermarker:
         Chunks of whole frames with nothing pending (every Qwen3-TTS chunk) go
         through `mark_pcm16`, ``runners`` included, and anything else through
         ``apply``."""
-        finals = finals or [False] * len(chunks)
+        finals = [False] * len(chunks) if finals is None else finals
+        if not len(chunks) == len(streams) == len(finals):
+            raise ValueError(f"{len(chunks)} chunks for {len(streams)} streams and {len(finals)} finals")
         results: list[torch.Tensor | None] = [None] * len(chunks)
         whole, other = [], []
-        # with finals, so a list of another length is refused before any stream is marked
-        for i, (chunk, stream, _) in enumerate(zip(chunks, streams, finals, strict=True)):
+        for i, (chunk, stream) in enumerate(zip(chunks, streams, strict=True)):
             if stream.finished:
                 raise RuntimeError("watermark stream got a chunk after its final one")
             samples = chunk.numel()
