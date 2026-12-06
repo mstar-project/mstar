@@ -33,7 +33,7 @@ from mstar.engine.state import (
 )
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.base import KVLabel, Model, ProcessPromptOutput, WalkStep
+from mstar.model.base import KVLabel, Model, PrefixKeys, ProcessPromptOutput, WalkStep
 from mstar.model.components.request_kwargs import (
     SAMPLING_KEYS,
     generation_config_dir,
@@ -97,6 +97,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         self.cache_dir = cache_dir
         checkpoint_path = kwargs.get("checkpoint_path")
         self.model_path_hf = checkpoint_path or model_path_hf
+        # the checkpoint the LLM's weights loaded from, which the prefix cache's root names
+        self._checkpoint_dir: str | None = None
         self._config_variant = kwargs.get("config_variant", "full")
         if self._config_variant == "reduced":
             self.config = Glm5NextModelConfig.reduced()
@@ -232,7 +234,18 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         check_kv_pools_fit(self, config, config_path, logger)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
-        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
+        # The prompt's ids key its pages for prefix reuse, the DSA index keys on them and the KDA state's snapshots
+        # beside them. The reply's ids (the stop check's rows) key the pages decode fills only at one rank, since
+        # `KVManager.enable_prefix_cache` keys no growth walk above one, and every shipped GLM-5.3 config runs on four
+        # or eight. Under MTP nothing is keyed yet: a hit would reuse the MTP layer's row for a cached page's last
+        # token, which paired the token after the page as the request that filled it had it.
+        keys = None if self.config.mtp_num_draft_tokens else PrefixKeys("text_inputs", ("prefill",), growth=True)
+        return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),), keys=keys)}}
+
+    def checkpoint_path(self) -> str | None:
+        # the prefix cache's root names the weights this worker loaded (`_create_submodule`); with none loaded (dummy
+        # mode, a test's random weights) a deployment's salt roots it, or it stays shut
+        return self._checkpoint_dir
 
     def get_request_resource_configs(
         self, input_modalities: list[str], output_modalities: list[str], model_kwargs: dict,
@@ -494,6 +507,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 "mode (None).", node_name,
             )
             return None
+        self._checkpoint_dir = source
 
         self._maybe_apply_checkpoint_quant_config(source)
 

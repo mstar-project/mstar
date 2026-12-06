@@ -806,6 +806,8 @@ class KVManager(AttentionResource):
             self._arena.trail = (0, 0)
         self._device = device
         self._lock = threading.RLock()
+        # the admission lines the next `commit` writes (`_report_admission`)
+        self._reports: list[tuple[str, str, int, int, int]] = []
 
         # (slot, (label, group), capture_len) -> KVPlanState, a view of its slot's buffer
         self._static_plan_states: dict[tuple[int, tuple[str, int], int], KVPlanState] = {}
@@ -1441,22 +1443,32 @@ class KVManager(AttentionResource):
         self._arena.release(copy)
 
     def _report_admission(self, segment: Segment, stream: CacheStream) -> None:
-        """One line per request that a declared stream admitted."""
+        """One line per request that a declared stream admitted, with what the admit matched. Called under the lock
+        in `admit`, which runs before the step launches on every rank, so it only records the line, and the `commit`
+        after the launch writes it (`_write_reports`)."""
         # silent where the cache is closed: the keys are still on the stream,
         # and a line saying nothing matched would read as a miss
         chain = stream.chain
         if self._index is None or chain is None or chain.reported:
             return
         chain.reported = True
-        matched = chain.cursor
-        logger.info(
-            "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
-            "prompt already cached %s, replica %s",
-            self.name, segment.request_id, segment.label,
-            matched, chain.keyed_pages, chain.from_host,
-            bool(matched) and matched == chain.keyed_pages,
-            self._replica,
-        )
+        # the cursor as admitted: the commit indexes a miss's pages and moves it on
+        self._reports.append((segment.request_id, segment.label, chain.cursor, chain.keyed_pages, chain.from_host))
+
+    def _write_reports(self) -> None:
+        """Write the lines `_report_admission` recorded, outside the lock."""
+        if not self._reports:
+            return
+        with self._lock:
+            reports, self._reports = self._reports, []
+        for rid, label, matched, keyed_pages, from_host in reports:
+            logger.info(
+                "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
+                "prompt already cached %s, replica %s",
+                self.name, rid, label, matched, keyed_pages, from_host,
+                bool(matched) and matched == keyed_pages,
+                self._replica,
+            )
 
     def _take_local_match(
         self, rid: str, stream: CacheStream, published_len: int, rooted: list[bytes] | None,
@@ -1552,6 +1564,19 @@ class KVManager(AttentionResource):
     def keyed_walks(self, label: str) -> frozenset[str]:
         """The walks whose writes under ``label`` the prefix cache keys."""
         return self._keyed_walks.get(label, frozenset())
+
+    def lease_tokens(self, rid: str, label: str) -> int:
+        """The tokens the stream's prefix lease holds, 0 without one."""
+        with self._lock:
+            stream = self._streams.get(rid, {}).get(label)
+            return stream.lease_len if stream is not None and stream.lease is not None else 0
+
+    def prefix_converted(self, rid: str, label: str) -> bool:
+        """Whether an admit took the stream's prefix lease onto the stream and no commit followed:
+        a refused admit leaves the pages there, for the retry's probe to answer."""
+        with self._lock:
+            stream = self._streams.get(rid, {}).get(label)
+            return stream is not None and stream.converted
 
     def chain_key(self, rid: str, label: str, pages: int) -> bytes | None:
         """The index key of the stream's first ``pages`` pages, or None until
@@ -1876,6 +1901,9 @@ class KVManager(AttentionResource):
             self.config.layout.value, self.config.tokens_per_page,
             self.kv_cache.tensor.dtype, self._world_size,
             self.config.prefix_cache_salt,
+            # the aux planes a page holds beside its KV (DSA's index keys)
+            *([sorted((name, aux.num_layers, aux.width) for name, aux in self.config.aux_planes.items())]
+              if self.config.aux_planes else []),
             *(() if cp is None else ("context_parallel", cp.size, type(cp).__name__)),
         )
 
@@ -3335,6 +3363,8 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
+        # the step has launched, so the lines its admit recorded no longer hold it up
+        self._write_reports()
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,

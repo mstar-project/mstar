@@ -243,7 +243,7 @@ class LinearAttnManager(AttentionResource):
         # the node never splits a captured step (`SeqShardSpec.eager`)
         assert ctx.slot_lease is None, "a leased step split for a linear attention"
         if addressing.snapshots:
-            # the pool keeps snapshots at one rank only (`RecurrentStateSpec.keeps_prefix_cache`)
+            # the pool refuses snapshots beside a placed KV pool (`RecurrentStatePool.bind_kv`)
             raise ValueError(f"a split step of {label!r} keeps prefix snapshots, which split steps don't write")
         pieces = r.row_pieces(spans)
         taps = self.conv_taps
