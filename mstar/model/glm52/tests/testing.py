@@ -56,6 +56,50 @@ def fake_quantize_fp8_block(
     return w_fp8, scale_inv, dequant
 
 
+# -- DSA's selection in torch: the references the paged path and its kernels are held to ------
+
+def select_topk_causal(
+    scores: torch.Tensor, positions: torch.Tensor, topk: int
+) -> torch.Tensor:
+    """Per-row top-``topk`` key positions of causally masked ``scores``.
+
+    ``scores`` is ``(T, num_keys)`` with every key past a row's position already ``-inf``; the
+    result is ``(T, topk)`` int32, -1 padded where a row sees fewer than ``topk`` keys. Ties
+    break toward the earlier key (a stable sort), so a row's pick depends neither on the batch's
+    packing nor on the device, as torch.topk's would.
+    """
+    num_tokens, num_keys = scores.shape
+    k_eff = min(topk, num_keys)
+    order = scores.sort(dim=1, descending=True, stable=True).indices[:, :k_eff]
+    # the -inf tail sorts last (stable: by ascending index), so rank >= p_t+1
+    # is exactly the invisible remainder
+    rank = torch.arange(k_eff, device=scores.device)
+    invisible = rank.unsqueeze(0) >= positions.unsqueeze(1) + 1
+    selection = torch.full(
+        (num_tokens, topk), -1, dtype=torch.int32, device=scores.device)
+    selection[:, :k_eff] = order.to(torch.int32).masked_fill(invisible, -1)
+    return selection
+
+
+def index_topk(
+    q: torch.Tensor, weights: torch.Tensor, keys: torch.Tensor,
+    positions: torch.Tensor, topk: int,
+) -> torch.Tensor:
+    """Top-``topk`` key positions per query row, ``(T, topk)`` int32, -1 padded.
+
+    ``q`` ``(T, H, D)`` and ``weights`` ``(T, H)`` are the indexer's queries and head weights
+    (any scales folded in), ``keys`` ``(S, D)`` a request's keys by position and ``positions``
+    ``(T,)`` the rows' own: a row sees keys ``0 .. position``, itself included."""
+    # score[t, s] = sum_h w[t, h] * relu(q[t, h] . k[s]): relu per head, raw weights (no
+    # softmax), fp32 even under the engine's bf16 autocast
+    with torch.autocast(q.device.type, enabled=False):
+        dots = torch.einsum("thd,sd->ths", q.float(), keys.float()).relu()
+        scores = torch.einsum("th,ths->ts", weights.float(), dots)
+    key_pos = torch.arange(keys.shape[0], device=scores.device)
+    scores = scores.masked_fill(key_pos.unsqueeze(0) > positions.unsqueeze(1), float("-inf"))
+    return select_topk_causal(scores, positions, topk)
+
+
 def cpu_rope_apply_qk_inplace(
     q, k, pos_ids, cos_sin_cache, rotary_dim, interleave, rope_scale, rope_theta, **llama31,
 ) -> None:
@@ -257,12 +301,13 @@ def build_cpu_resources(
     in ``request_ids`` are ingested.
     """
     from mstar.engine.resources.attn.flashinfer_mla import FlashInferMLAManager
-    from mstar.engine.resources.dsa.config import DSAConfig
+    from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig
     from mstar.engine.resources.dsa.manager import DSAManager
     from mstar.engine.resources.kv import manager as manager_mod
-    from mstar.engine.resources.kv.config import KVLayout, PagedKVConfig
+    from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, PagedKVConfig
     from mstar.engine.resources.kv.manager import KVManager
     from mstar.engine.resources.recurrent.pool import RecurrentStatePool
+    from mstar.model.glm52.components.indexer import is_full_indexer_layer
 
     num_layers = config.num_hidden_layers + (1 if config.mtp_num_draft_tokens > 0 else 0)
     device = torch.device("cpu")
@@ -270,12 +315,17 @@ def build_cpu_resources(
     manager_mod.KVTransferManager = _StubTransferManager
     try:
         if config.mla_absorb:
+            aux = {}
+            if config.dsa_long_context:
+                # the key array's planes on the latents' pages, one per FULL indexer layer
+                full = [i for i in range(config.num_hidden_layers) if is_full_indexer_layer(config, i)]
+                aux[INDEX_PLANES] = AuxPlanes(num_layers=len(full), width=config.index_head_dim)
             kv_cfg = PagedKVConfig(
                 num_layers=num_layers, num_kv_heads=1, head_dim=config.cache_latent_dim,
                 max_seq_len=config.max_seq_len, max_num_pages=max_num_pages,
                 page_size=page_size, num_qo_heads=config.num_attention_heads,
                 layout=KVLayout.MLA, kv_lora_rank=config.kv_lora_rank,
-                qk_rope_head_dim=config.qk_rope_head_dim,
+                qk_rope_head_dim=config.qk_rope_head_dim, aux_planes=aux,
             )
             kv = KVManager(
                 cfg=kv_cfg, name=KV, joint_comm_group=None,
@@ -312,9 +362,12 @@ def build_cpu_resources(
     }
     if config.dsa_long_context:
         resources[INDEX_KEYS] = DSAManager(
-            DSAConfig(kv_cache=KV, topk=config.index_topk),
-            page_size=page_size, device=device,
+            DSAConfig(kv_cache=KV, topk=config.index_topk, sm_scale=config.softmax_scale,
+                      dense_below_topk=True, index_head_dim=config.index_head_dim,
+                      index_heads=config.index_n_heads),
+            kv_cfg, device,
         )
+        resources[INDEX_KEYS].bind_dependencies({KV: kv})
     if config.mtp_num_draft_tokens > 0:
         resources[MTP_SEED] = RecurrentStatePool(
             device=device, config=_spec(config, MTP_SEED).config, name=MTP_SEED,
