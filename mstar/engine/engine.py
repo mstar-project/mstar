@@ -1823,8 +1823,9 @@ class Engine:
             if not rids:
                 return
         # The batch call keys each row under its own walk, so a combined-walk
-        # step takes it too; only the absence of host rows falls through.
-        if host_rows is not None:
+        # step takes it too; only the absence of host rows, or a buffer a span
+        # cuts (`HostRows.spanned`), falls through to the per-request rows.
+        if host_rows is not None and not host_rows.spanned:
             ctx = batch.step_context
             self._runner.extend_prefix_chains_batch(
                 rids, batch.node_name,

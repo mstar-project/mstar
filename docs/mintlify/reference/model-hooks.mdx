@@ -188,7 +188,7 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
 
-- `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
+- `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. A stop buffer under the same name (`check_stop_buffers`) is cut the same way, so `check_stop` reads the cut rows off the step's one host copy, and a host transport sends that copy. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
 
 - `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
 

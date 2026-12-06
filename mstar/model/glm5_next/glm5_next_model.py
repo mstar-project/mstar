@@ -193,13 +193,16 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             ),
         ]
         if k:
-            # the token the next verify step verifies first, the state it drafts from, and its first draft
+            # the token the next verify step verifies first, the state it drafts from, its first draft, and the
+            # reply's budget a verify step cuts its tokens at (the tokens it may still send, and whether a stop token
+            # ends it)
             state.append(Value(
                 MTP_SEED, nodes=nodes, layers={0},
                 entry=Entry({
                     "token": TensorType((), dtype=torch.long),
                     "hidden": TensorType((cfg.hidden_size,), dtype=self.kda_conv_dtype),
                     "draft": TensorType((), dtype=torch.long),
+                    "budget": TensorType((2,), dtype=torch.long),
                 }),
             ))
         if cfg.dsa_long_context:
