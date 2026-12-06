@@ -128,8 +128,9 @@ def test_a_draft_the_target_holds_all_of_is_always_kept_and_one_it_holds_none_of
 
 
 # A toy target over 4 tokens whose next token depends on the last one, so each of a verify row's k + 1 distributions
-# follows the drafts before it, as a model's do. A reply is _LENGTH tokens after _START.
-_LOGITS = torch.tensor([[2.0, 0.5, -1.0, 0.0], [0.0, 1.5, 1.0, -0.5], [-1.0, 0.0, 0.5, 2.5], [1.0, 1.0, -2.0, 0.5]])
+# follows the drafts before it, as a model's do. Its argmax goes 0 -> 1 -> 2 -> 3 -> 0, so no two rows of an argmax
+# draft chain share a distribution, and a draw from the wrong row shows. A reply is _LENGTH tokens after _START.
+_LOGITS = torch.tensor([[0.5, 2.5, -1.0, 0.0], [0.0, -0.5, 2.0, 1.0], [-1.0, 0.0, 0.5, 2.5], [2.0, 1.0, -2.0, 0.5]])
 _START, _LENGTH, _REPLIES = 0, 4, 1 << 15
 
 

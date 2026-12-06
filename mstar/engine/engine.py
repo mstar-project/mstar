@@ -76,7 +76,7 @@ from mstar.engine.resources.step import (
 )
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
-from mstar.engine.state.contract import Array
+from mstar.engine.state.contract import Array, Sampler
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.engine.verify_cut import VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
@@ -1016,17 +1016,21 @@ class Engine:
     def _check_rebuild_policies(self, model: "Model") -> None:
         """Raise for a node here whose rebuild policy a rebuild row couldn't run under."""
         combined = model.combined_walk_of()
+        verifying = {
+            node: declared.name for declared in model.declare_state()
+            if isinstance(declared, Sampler) and declared.verify for node in declared.nodes
+        }
         for node, policy in model.rebuild_policies().items():
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
-            cut = self._verify_cuts.get(node)
-            if cut is not None:
-                # `Rebuilds.keep_samples` logs one sampled id a step from the stop check's host rows, which a verify
-                # step stages no such id in: the log would miss every run, and a rebuild reprefill a wrong history
+            if node in verifying:
+                # `Rebuilds.keep_samples` logs one sampled id a step from the stop check's host rows, and a step that
+                # verifies drafts emits a run a row: the log would miss them, and a rebuild reprefill a wrong history
                 raise ValueError(
-                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but its walk {cut.walk!r} "
-                    "verifies drafts, whose runs of tokens a rebuild's log of one sampled id a step doesn't keep"
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but its sampler "
+                    f"{verifying[node]!r} verifies drafts, whose runs of tokens a rebuild's log of one sampled id a "
+                    "step doesn't keep"
                 )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
