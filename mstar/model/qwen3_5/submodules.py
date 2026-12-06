@@ -141,11 +141,10 @@ class LLMSubmodule(DeclaredTokenDecoder):
         if mtp_k:
             # Each decode step verifies mtp_k drafts of the checkpoint's MTP layer (`_verify`) and emits a run, which
             # the engine's token cut ends (`DeclaredTokenDecoder`, whose drafter this node's own layer stands in for).
-            # A prompt step runs eagerly: its MTP pass reads each chunk's next token from the host, which no prefill
-            # capture stages.
+            # A prompt step captures as a plain node's does: each row's next token after its chunk (`MTP_NEXT`) is
+            # one more input its preprocess stages, so no request compiles the prompt path on the way.
             self._drafts = mtp_k
             self.token_stop = replace(self.token_stop, runtime_check=False, verify_walk=self.DECODE_WALK)
-            self.CAPTURE_PREFILL = False
 
     def bind_state(self, handles: Mapping[str, Any]) -> None:
         super().bind_state(handles)
@@ -342,10 +341,14 @@ class LLMSubmodule(DeclaredTokenDecoder):
         hidden = lm(lm.embed(input_ids), label="main", cos_sin=cos_sin)
         last = at_last_token(self.kv, torch.arange(num_tokens, device=input_ids.device))
         new_tokens = sample(self.sampler, lm.logits(hidden.index_select(0, last)))
-        # each row's next token: the prompt's, and at each row's last the next chunk's or the sampled one
-        following = torch.roll(input_ids, -1).index_copy(
-            0, last, torch.where(next_ids >= 0, next_ids, new_tokens.to(next_ids.dtype)).to(input_ids.dtype),
-        )
+        # each row's next token: the prompt's, and at each row's last the next chunk's or the sampled one. A captured
+        # step's padding row (no tokens) repeats the last row before it, so its token goes to a sink past the rows
+        real = torch.ones_like(last, dtype=torch.bool)
+        real[1:] = last[1:] != last[:-1]
+        at = torch.where(real, last, num_tokens)
+        following = torch.cat([torch.roll(input_ids, -1), input_ids[:1]]).index_copy(
+            0, at, torch.where(next_ids >= 0, next_ids, new_tokens.to(next_ids.dtype)).to(input_ids.dtype),
+        )[:num_tokens]
         self._seed(lm.mtp(hidden, lm.embed(following), cos_sin, keep=last))
         return new_tokens
 

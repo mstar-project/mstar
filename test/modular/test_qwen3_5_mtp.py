@@ -346,12 +346,57 @@ def test_a_prompt_step_stages_each_rows_next_token(monkeypatch):
     assert set(decode) == {"input_ids"} and decode["input_ids"].tolist() == [9, 4]
 
 
-def test_only_decode_is_captured_and_its_row_is_the_block():
-    (decode,) = _sub().get_accelerator_graph_configs(torch.device("cpu"))
+def test_decode_and_prompts_are_captured_and_the_decode_row_is_the_block():
+    """A prompt step captures as a plain node's does, so a request doesn't compile the prompt path on its way: the
+    first after startup took 17 s when it ran eagerly. No mixed step is captured, since none runs."""
+    configs = _sub().get_accelerator_graph_configs(torch.device("cpu"))
+    plain = _sub(0).get_accelerator_graph_configs(torch.device("cpu"))
 
-    assert decode.capture_graph_walk == "decode"
+    assert [c.capture_graph_walk for c in configs] == [c.capture_graph_walk for c in plain if c.capture_graph_walk
+                                                       != MIXED] == ["decode", PREFILL_TEXT]
+    decode = configs[0]
     assert decode.single_request_inputs.input_seq_len == K + 1
     assert decode.single_request_inputs.input_ids.tolist() == [0]
+
+
+class _PromptLM:
+    """The language model a prompt step's forward calls, as identities that keep what the MTP pass reads: the
+    stack's output is its embedding, the token's id."""
+
+    def __init__(self):
+        self.embedded: list[torch.Tensor] = []
+
+    def embed(self, ids: torch.Tensor) -> torch.Tensor:
+        self.embedded.append(ids.clone())
+        return ids.float()[:, None]
+
+    def __call__(self, x: torch.Tensor, label: str, cos_sin) -> torch.Tensor:
+        return x
+
+    def logits(self, hidden: torch.Tensor) -> torch.Tensor:
+        return hidden
+
+    def mtp(self, hidden: torch.Tensor, embeds: torch.Tensor, cos_sin, keep: torch.Tensor) -> torch.Tensor:
+        return hidden.index_select(0, keep)
+
+
+def test_a_captured_prompt_steps_padding_row_leaves_each_rows_next_token(monkeypatch):
+    """The MTP pass reads each row's next token: the prompt's, and at a row's last the next chunk's first or the
+    sampled one. A captured step pads its rows, and a padding row holds no tokens, so its last token is the real row's
+    before it and its next token, stale in the static buffer, must not land there."""
+    from mstar.model.qwen3_5 import submodules
+
+    sub, lm = _sub(), _PromptLM()
+    sub.model, sub.kv, sub.sampler = lm, None, None
+    monkeypatch.setattr(sub, "decoder_kwargs", lambda *args, **kwargs: {"cos_sin": None})
+    monkeypatch.setattr(sub, "_seed", lambda hidden: None)
+    # a chunk of 3 tokens whose next chunk starts with 30, a prompt's last 2 tokens, then a padding row
+    monkeypatch.setattr(submodules, "at_last_token", lambda kv, rows: torch.tensor([2, 4, 4]))
+    monkeypatch.setattr(submodules, "sample", lambda sampler, logits: torch.tensor([70, 71, 72]))
+
+    sub._forward(PREFILL_TEXT, None, torch.tensor([10, 11, 12, 20, 21]), **{MTP_NEXT: torch.tensor([30, -1, 5])})
+
+    assert lm.embedded[-1].tolist() == [11, 12, 30, 21, 71]
 
 
 # ── the draft passes ──

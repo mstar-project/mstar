@@ -45,6 +45,9 @@ def _engine(monkeypatch, root, k: int, captured: bool, oracle: _Oracle | None = 
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
     monkeypatch.setattr(qwen3_5_model, "AutoTokenizer", _Tokenizer)
     monkeypatch.setattr(LLMSubmodule, "DECODE_CAPTURE_BATCH_SIZES", [8])
+    # one prompt capture, 4 rows of 128 tokens: the tests' prompt steps fit it
+    monkeypatch.setattr(LLMSubmodule, "PREFILL_TOKEN_BUCKETS", [128])
+    monkeypatch.setattr(LLMSubmodule, "PREFILL_CAPTURE_BATCH_SIZES", [4])
     root.mkdir(exist_ok=True)
     (root / "config.json").write_text(json.dumps({
         "architectures": ["Qwen3_5ForConditionalGeneration"], "model_type": "qwen3_5",
@@ -332,8 +335,27 @@ def test_the_mtp_layers_own_drafts_keep_the_plain_stream(plain_stream, tmp_path,
     replays = _replays(monkeypatch)
 
     assert _decode(driver, _prompts(), MAX_TOKENS) == plain_stream
-    # the prompt step runs eagerly, and each decode step replays the bs=8 capture
-    assert len(replays) == (driver.steps if captured else 0)
+    # the prompt step replays the 4-row capture, and each decode step the bs=8 one
+    assert len(replays) == (driver.steps + 1 if captured else 0)
+
+
+def test_a_captured_prompt_step_seeds_as_an_eager_one(tmp_path, monkeypatch):
+    """Three prompts replay the 4-row prompt capture with a padding row: each request's seed, the MTP layer's output
+    at its prompt's last row and its first draft, is the one an eager prompt step leaves."""
+    prompts = {rid: prompt for rid, prompt in _prompts().items() if rid < 4}
+    seeds = {}
+    for captured in (False, True):
+        driver = _Driver(*_engine(monkeypatch, tmp_path / f"captured{captured}", K, captured=captured))
+        replays = _replays(monkeypatch)
+        for rid, prompt in prompts.items():
+            driver.add(rid, prompt, 4)
+        driver.prefill(prompts)
+        assert len(replays) == int(captured)
+        seeds[captured] = {rid: _seed(driver.eng, rid) for rid in prompts}
+    for rid in prompts:
+        (eager, draft), (replayed, replayed_draft) = seeds[False][rid], seeds[True][rid]
+        rel = float((replayed - eager).norm() / eager.norm())
+        assert rel < 0.05 and replayed_draft == draft, f"request {rid}: its seed is {rel:.3f} off an eager step's"
 
 
 def test_the_step_that_spends_the_budget_keeps_its_block_within_the_pages(tmp_path, monkeypatch):
