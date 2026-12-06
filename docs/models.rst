@@ -598,7 +598,9 @@ BAGEL notes
 GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
 --------------------------------------------------
 
-One config per deployment; MTP and long context are overrides of the same config, below:
+One config per deployment; MTP and long context are overrides of the same config, below. Put
+an override's keys into the copy's own blocks (its ``model_kwargs`` into the config's
+``model_kwargs``): the server refuses a config that names a key twice.
 
 .. list-table:: GLM deployments
    :header-rows: 1
@@ -672,6 +674,9 @@ GLM-5.3-Flash serves its native 1M tokens:
 
    # glm5_next: long context
    max_seq_len: 1048576
+   # the budget of a request with no max_tokens, which would otherwise reserve the whole window:
+   # at 32k about 33 with 1k-token prompts run at once
+   max_output_tokens: 32768
    model_kwargs:
      dsa_long_context: true
      max_seq_len: 1048576
@@ -684,10 +689,12 @@ GLM-5.3-Flash serves its native 1M tokens:
        # (21.5 KB with MTP's planes). 8960 x 128 = one 1M-token request and ~100k tokens of
        # others, ~22.6 GB/rank (24.7 with MTP).
        max_num_pages: 8960
-   # A prompt's first chunk replays a captured bucket; a later chunk runs eager and compiles its
-   # kernels on first use: two- and three-chunk prompts take those compiles before the server binds,
-   # each its own text, since one that hit the other's cached prefix would skip the chunks it is for.
+   # A prompt's first chunk up to 4096 tokens replays a captured bucket; a longer chunk, and every
+   # later one, runs eager and compiles its kernels on first use: prompts of 6k, 12.5k and 20k
+   # tokens take those compiles before the server binds, each its own text, since one that hit
+   # another's cached prefix would skip the chunks it is for.
    warmup_requests:
+     - {text: "Sphinx of black quartz, judge my vow. ", repeat: 600, model_kwargs: {max_output_tokens: 4}}
      - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
      - {text: "Pack my box with five dozen liquor jugs now. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
 
@@ -698,6 +705,9 @@ GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs 
 
    # glm52: long context
    max_seq_len: 262144
+   # the budget of a request with no max_tokens, which would otherwise reserve the whole window:
+   # at 32k about eight with 1k-token prompts run at once
+   max_output_tokens: 32768
    model_kwargs:
      dsa_long_context: true
      max_seq_len: 262144
@@ -718,8 +728,11 @@ GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs 
 
 With long context the pool holds about one full window and cannot evict or preempt: the
 index planes rule out ``cpu_offload_pages``. So a request is admitted only once the pages it
-can grow into, its prompt and its ``max_tokens``, fit beside the requests running, and the
-rest wait for those to finish. With MTP as well, a verify step's rejected rows, latents and
+can grow into, its prompt and its ``max_tokens`` (with a verify block's draft rows under MTP),
+fit beside the requests running, and the rest wait for those to finish. One with no
+``max_tokens`` takes the override's ``max_output_tokens``, where it would otherwise reserve the
+whole window; that is the pool's capacity policy until a running request's pages can be
+preempted to the host. With MTP as well, a verify step's rejected rows, latents and
 index keys alike, are taken back before the next step plans, so each verify step waits on the
 host for its count, as GLM-5.2's MTP does at short context; GLM-5.3's short-context MTP keeps
 rejected rows as holes and doesn't wait. ``python -m benchmark.glm.longctx_probe`` measures
