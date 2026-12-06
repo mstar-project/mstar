@@ -254,3 +254,9 @@ class KVResidentTables:
         advance_column(
             self.planner.store, step.slots, self.kv_len.stride, self.kv_len.col, step.buffers.advance[self.key],
         )
+
+    def abandon(self, step: CapturedResidentStep) -> None:
+        """The capture's forward raised before its commit: a verify step's settle after it, eager, must not write
+        this step's buffer, or raise for a batch smaller than its bucket."""
+        del step
+        self._capturing, self._settled = None, False

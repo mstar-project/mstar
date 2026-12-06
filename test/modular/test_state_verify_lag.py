@@ -384,9 +384,9 @@ def test_apply_held_settles_every_request_now_and_its_next_admit_applies_nothing
     node.step(kept=[1, 3])
     node.step(kept=[2, 2])
     assert node.held() == [{"a", "b"}, {"a", "b"}] and node.kv.in_step("a")
-    assert node.h.verify.apply_held(), "a refused batch asks again once its held corrections apply"
+    assert node.h.verify.apply_held() == {"a", "b"}, "a refused batch of theirs asks again once they apply"
     assert node.held() == [] and not node.rope._deferred and not node.kv.in_step("a")
-    assert not node.h.verify.apply_held(), "nothing was held: the refusal makes room"
+    assert node.h.verify.apply_held() == frozenset(), "nothing was held: the refusal makes room"
     assert (node.length("a"), node.length("b")) == (3, 5)
     node.step()
     node.step()

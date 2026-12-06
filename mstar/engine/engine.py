@@ -1091,12 +1091,12 @@ class Engine:
             logger.info("%s: verify steps on walk %r planned ahead, each correction due 2 commits after its step",
                         node_name, walk)
 
-    def apply_held_corrections(self, node_name: str) -> bool:
-        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`), and say
-        whether one was held. After an admit refused for room, on every rank alike: planned ahead, every request holds
-        its last step's correction not due yet, so none can be moved to make room, and no step commits to make it
-        due."""
-        return any([run.apply_held() for run in self._verify_runs.get(node_name, ())])
+    def apply_held_corrections(self, node_name: str) -> frozenset:
+        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`), and return
+        the requests that held one. After an admit refused for room, on every rank alike: planned ahead, every request
+        holds its last step's correction not due yet, so none can be moved to make room, and no step commits to make
+        it due."""
+        return frozenset().union(*[run.apply_held() for run in self._verify_runs.get(node_name, ())])
 
     def cut_verify_step(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,
@@ -1118,6 +1118,14 @@ class Engine:
             mgmt = self._submodules.get(node)
             if mgmt is None:
                 continue
+            cut = self._verify_cuts.get(node)
+            if cut is not None:
+                # `Rebuilds.keep_samples` logs one sampled id a step from the stop check's host rows, which a verify
+                # step stages no such id in: the log would miss every run, and a rebuild reprefill a wrong history
+                raise ValueError(
+                    f"{type(model).__name__}: {node!r} declares a rebuild policy, but its walk {cut.walk!r} "
+                    "verifies drafts, whose runs of tokens a rebuild's log of one sampled id a step doesn't keep"
+                )
             refusing = sorted(key for key, resource in mgmt.resources.items() if not resource.supports_drop)
             if refusing:
                 raise ValueError(

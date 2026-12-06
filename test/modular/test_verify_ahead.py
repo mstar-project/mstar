@@ -147,10 +147,11 @@ def test_only_a_verify_step_reading_its_anchor_on_the_device_loops_its_rows_back
 
 def test_a_refused_admit_applies_every_correction_the_node_s_arrays_hold():
     applied = []
-    # only the MTP array's pool held one: the refused batch asks again before anything is moved for it
-    runs = tuple(SimpleNamespace(apply_held=lambda name=name: applied.append(name) or name == "mtp")
+    # each array's pool says which requests held one, and the refused batch asks again only where its own rows did
+    held = {"mtp": frozenset({"a"}), "kv": frozenset({"a", "b"})}
+    runs = tuple(SimpleNamespace(apply_held=lambda name=name: applied.append(name) or held[name])
                  for name in ("mtp", "kv"))
     engine = SimpleNamespace(_verify_runs={NODE: runs})
-    assert Engine.apply_held_corrections(engine, NODE)
-    assert not Engine.apply_held_corrections(engine, "other")
+    assert Engine.apply_held_corrections(engine, NODE) == {"a", "b"}
+    assert Engine.apply_held_corrections(engine, "other") == frozenset()
     assert applied == ["mtp", "kv"], "every array's, even past the first that held one"

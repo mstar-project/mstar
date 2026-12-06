@@ -73,6 +73,11 @@ class ResidentHooks:
         """Record, inside the capture and after the forward, the step's table updates."""
         return
 
+    def resident_abandon(self, step: CapturedResidentStep) -> None:
+        """The forward after this step's `resident_gather` raised, so no `resident_commit` comes: let go of what the
+        gather kept for it (`ResidentPlanner.recording`)."""
+        return
+
     def resident_advance(self, plan: ResidentPlan) -> None:
         """Advance the host's copy of the table by the rule ``resident_commit`` recorded."""
         return

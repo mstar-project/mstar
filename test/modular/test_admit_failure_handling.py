@@ -125,19 +125,19 @@ class _SchedEngine(_Engine):
     the eviction read. ``holders`` are the requests with pages to reclaim;
     ``offloaded`` lists what was evicted, in order."""
 
-    def __init__(self, *args, offloaded=(), holders=(), dropped=(), held=False, **kwargs):
+    def __init__(self, *args, offloaded=(), holders=(), dropped=(), held=(), **kwargs):
         super().__init__(*args, **kwargs)
         self.offloaded = list(offloaded)
         self.holders = set(holders)
         self.dropped = set(dropped)
-        # nodes whose held verify corrections a refused admit applied, in order, and whether one was held
+        # nodes whose held verify corrections a refused admit applied, in order, and for each refused admit in turn
+        # the requests that held one, then none
         self.settled = []
-        self.held = held
+        self.held = list(held)
 
     def apply_held_corrections(self, node_name):
         self.settled.append(node_name)
-        held, self.held = self.held, False
-        return held
+        return frozenset(self.held.pop(0)) if self.held else frozenset()
 
     def evictable(self, node_name, resources=None):
         del node_name, resources
@@ -239,15 +239,24 @@ def test_allocation_failure_still_evicts():
     assert set(worker.admission.held_until) == {"holder"}
 
 
-def test_an_allocation_failure_that_applied_held_corrections_retries_before_evicting():
-    """The refused admit counted entries its rows' held corrections take back, so its shortage may be gone: the batch
-    asks again, and only a refusal with nothing held evicts."""
-    worker = _evicting_worker(["holder"], sched=_scheduler(_SchedEngine(held=True)))
+def test_an_allocation_failure_whose_rows_held_corrections_retries_before_evicting():
+    """The refused admit counted entries its own rows' held corrections take back, so its shortage may be gone: the
+    batch asks again first. A decode step of another request commits between the retries and holds a correction
+    again, as every verify step does at lag 2; the second refusal's rows hold none, so it evicts."""
+    worker = _evicting_worker(["holder"], sched=_scheduler(_SchedEngine(held=[{"r0", "holder"}, {"holder"}])))
     worker.pipeline._handle_admit_failure(*_batches(_alloc_failed()))
     assert _engine(worker).settled == ["node"] and _engine(worker).offloaded == []
     assert sorted(worker._graph_runtime.pushed_back) == ["r0", "r1"] and worker.admission.held_until == {}
     worker.pipeline._handle_admit_failure(*_batches(_alloc_failed()))
     assert _engine(worker).settled == ["node", "node"] and _engine(worker).offloaded == ["holder"]
+
+
+def test_an_allocation_failure_while_only_other_requests_hold_corrections_evicts_at_once():
+    """A prompt refused beside running verify steps: their corrections apply, so they can be moved, and say nothing
+    of what the prompt needs, so its refusal makes room at once rather than waiting for them to finish."""
+    worker = _evicting_worker(["holder"], sched=_scheduler(_SchedEngine(held=[{"holder"}])))
+    worker.pipeline._handle_admit_failure(*_batches(_alloc_failed()))
+    assert _engine(worker).settled == ["node"] and _engine(worker).offloaded == ["holder"]
 
 
 class _StoppedLoopRuntime(_Runtime):

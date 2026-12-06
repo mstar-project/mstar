@@ -6,6 +6,7 @@ its verify drew.
 """
 from __future__ import annotations
 
+import math
 import sys
 
 import pytest
@@ -102,6 +103,109 @@ def test_a_sampled_run_is_distributed_as_the_target_token_by_token(drafts):
     for run, mass in expected.items():
         # about 4.5 standard errors at 60000 rows
         assert abs(observed.get(run, 0.0) - mass) < 0.009, (run, observed.get(run), mass)
+
+
+def test_a_draft_the_target_holds_all_of_is_always_kept_and_one_it_holds_none_of_never_is():
+    """The closed forms at the ends. Draft = target (p = 1 at every draft, as for a greedy row drafting its own argmax):
+    every draft is kept at any number, and the token after them follows p_{k+1}. A draft p holds none of is refused at
+    every number, and the token in its place follows p itself, from which removing the draft removes nothing."""
+    rows, k, vocab = 4096, 3, 5
+    drafts = torch.randint(vocab - 1, (rows, k), generator=torch.Generator().manual_seed(0))
+    seed, offset = torch.arange(rows) * 7919, torch.arange(rows) * 13
+    after = torch.tensor([0.1, 0.2, 0.3, 0.4, 0.0])
+    p = torch.zeros(rows, k + 1, vocab)
+    p[:, :k].scatter_(2, drafts[..., None], 1.0)
+    p[:, k] = after
+    tokens, accepted = chain_verify(p.view(-1, vocab), drafts, seed, offset)
+    assert (accepted == k).all() and torch.equal(tokens[:, :k], drafts)
+    # about 4 standard errors at 4096 rows
+    assert (torch.bincount(tokens[:, k], minlength=vocab) / rows - after).abs().max() < 0.03
+
+    p[:, 0] = after
+    tokens, accepted = chain_verify(p.view(-1, vocab), torch.full((rows, k), vocab - 1), seed, offset)
+    assert (accepted == 0).all()
+    assert (torch.bincount(tokens[:, 0], minlength=vocab) / rows - after).abs().max() < 0.03
+
+
+# A toy target over 4 tokens whose next token depends on the last one, so each of a verify row's k + 1 distributions
+# follows the drafts before it, as a model's do. A reply is _LENGTH tokens after _START.
+_LOGITS = torch.tensor([[2.0, 0.5, -1.0, 0.0], [0.0, 1.5, 1.0, -0.5], [-1.0, 0.0, 0.5, 2.5], [1.0, 1.0, -2.0, 0.5]])
+_START, _LENGTH, _REPLIES = 0, 4, 1 << 15
+
+
+def _reply_index(replies: torch.Tensor) -> torch.Tensor:
+    """Each reply ``[n, _LENGTH]``'s index among the vocab ** _LENGTH replies."""
+    return (replies * _LOGITS.shape[-1] ** torch.arange(replies.shape[1])).sum(1)
+
+
+def _frequencies(replies: torch.Tensor) -> torch.Tensor:
+    return torch.bincount(_reply_index(replies), minlength=_LOGITS.shape[-1] ** _LENGTH).double() / len(replies)
+
+
+def _speculative_replies(p: torch.Tensor, draft_after: torch.Tensor, k: int) -> tuple[torch.Tensor, float]:
+    """_REPLIES replies decoded k drafts a verify step, each step's drafts the drafter's greedy chain from the reply's
+    last token (``draft_after[token]``), verified against ``p`` at the reply's own seed and an offset that moves by
+    ``k + 1`` a step, as the sampler moves it. Also the drafts accepted a verify row."""
+    n, arange = _REPLIES, torch.arange(k + 1)
+    out = torch.zeros(n, _LENGTH + k + 1, dtype=torch.long)
+    emitted, last = torch.zeros(n, dtype=torch.long), torch.full((n,), _START)
+    seed, offset = torch.arange(n) * 7919 + 1, torch.zeros(n, dtype=torch.long)
+    verified = kept = 0
+    while (live := (emitted < _LENGTH).nonzero().squeeze(1)).numel():
+        drafts = [draft_after[last[live]]]
+        for _ in range(k - 1):
+            drafts.append(draft_after[drafts[-1]])
+        drafts = torch.stack(drafts, 1)
+        # row j of the block follows the anchor and the j drafts after it
+        follows = torch.cat([last[live, None], drafts], 1)
+        tokens, accepted = chain_verify(p[follows].reshape(-1, p.shape[-1]), drafts, seed[live], offset[live])
+        offset[live] += k + 1
+        run = arange[None, :] <= accepted[:, None]
+        cols = emitted[live, None] + arange
+        out[live[:, None].expand_as(cols)[run], cols[run]] = tokens[run]
+        emitted[live] += accepted + 1
+        last[live] = tokens.gather(1, accepted[:, None]).squeeze(1)
+        verified, kept = verified + live.numel(), kept + int(accepted.sum())
+    return out[:, :_LENGTH], kept / verified
+
+
+def _plain_replies(p: torch.Tensor) -> torch.Tensor:
+    """_REPLIES replies sampled one token a step, from ``p`` after the last token."""
+    generator, last, out = torch.Generator().manual_seed(0), torch.full((_REPLIES,), _START), []
+    for _ in range(_LENGTH):
+        last = torch.multinomial(p[last], 1, generator=generator).squeeze(1)
+        out.append(last)
+    return torch.stack(out, 1)
+
+
+@pytest.mark.parametrize("k", [1, 3])
+@pytest.mark.parametrize("drafter", ["argmax", "mismatched"])
+def test_speculative_decoding_samples_the_replies_plain_sampling_does(k, drafter):
+    """Over whole replies of several verify steps, decoding with drafts (spec on) and sampling one token a step (spec
+    off) draw from one distribution, the product of the target's p(next | last) along the reply: the distance between
+    the two samples, and from each to that law, stays within sampling noise. A drafter that drafts the target's argmax
+    has most drafts kept; one that drafts another token has most refused, so the token drawn in a refused draft's place
+    decides most replies."""
+    p = torch.softmax(_LOGITS, -1)
+    top = p.argmax(-1)
+    spec, kept = _speculative_replies(p, top if drafter == "argmax" else (top + 1) % len(top), k)
+    assert (kept > 0.4 * k) if drafter == "argmax" else (0 < kept < 0.25 * k), kept
+
+    grid = torch.cartesian_prod(*[torch.arange(len(top))] * _LENGTH)
+    before = torch.cat([torch.full((len(grid), 1), _START), grid[:, :-1]], 1)
+    law = torch.zeros(len(grid), dtype=torch.float64)
+    law[_reply_index(grid)] = p.double()[before, grid].prod(1)
+    # The mean distance of a sample of n replies from the law: each reply's frequency is off by
+    # sqrt(2 / pi) sqrt(q (1 - q) / n) on average. Two samples are sqrt(2) times as far apart.
+    noise = 0.5 * math.sqrt(2 / math.pi / _REPLIES) * (law * (1 - law)).sqrt().sum().item()
+    on, off = _frequencies(spec), _frequencies(_plain_replies(p))
+
+    def distance(a, b):
+        return 0.5 * (a - b).abs().sum().item()
+
+    assert distance(off, law) < 1.5 * noise, "the plain sampler this test compares with doesn't sample the law"
+    assert distance(on, law) < 1.5 * noise, (distance(on, law), noise)
+    assert distance(on, off) < 1.5 * math.sqrt(2) * noise, (distance(on, off), noise)
 
 
 def test_draws_depend_on_seed_and_offset_alone():

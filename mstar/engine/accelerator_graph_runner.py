@@ -3,7 +3,7 @@ import gc
 import logging
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
 from typing import Any, Callable, Collection, Iterator, Mapping, NamedTuple, Sequence
@@ -1362,23 +1362,20 @@ class AcceleratorGraphRunner:
             )
 
             def run_forward():
-                if resident is not None:
-                    planner.gather(resident)
-                try:
-                    if step is not None:
-                        step.begin_calls()
-                    out = forward(
-                        graph_walk=walk,
-                        engine_inputs=engine_inputs,
-                        **static_inputs,
-                    )
-                    if step is not None:
-                        step.check_calls()
-                finally:
-                    if step is not None:
-                        step.end_calls()
-                if resident is not None:
-                    planner.commit_in_graph(resident)
+                with planner.recording(resident) if resident is not None else nullcontext():
+                    try:
+                        if step is not None:
+                            step.begin_calls()
+                        out = forward(
+                            graph_walk=walk,
+                            engine_inputs=engine_inputs,
+                            **static_inputs,
+                        )
+                        if step is not None:
+                            step.check_calls()
+                    finally:
+                        if step is not None:
+                            step.end_calls()
                 return out
 
             self._graph_backend.set_device()
