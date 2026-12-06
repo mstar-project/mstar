@@ -2156,6 +2156,15 @@ def test_a_resident_walk_can_not_declare_forks_or_a_sink(field, value):
         planner.capture_step(BucketKey(WALK, 1, 1), 0, SubmoduleStep(steps={"kv": kv}, segments=segments))
 
 
+def test_a_resident_walk_can_not_declare_an_eager_add():
+    """Calls outside the graph address the pool by its last host plan, which on a resident walk is another step's."""
+    _, _, planner = _setup({})
+    segments = [Segment(1, "main", 1)]
+    step = SubmoduleStep(steps={}, segments=segments, state={"caches": SimpleNamespace(eager_add=True)})
+    with pytest.raises(ValueError, match="the step sets eager_add on caches, whose calls outside the graph"):
+        planner.capture_step(BucketKey(WALK, 1, 1), 0, step)
+
+
 def test_a_resident_walk_is_one_token_a_row_in_one_stream():
     _, _, planner = _setup({})
     two = [Segment(1, "main", 2)]
