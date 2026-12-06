@@ -34,7 +34,7 @@ from mstar.engine.resources.resident import build_planner
 from mstar.engine.resources.sampler import utils as sampler_utils
 from mstar.engine.resources.sampler.config import SamplerStep
 from mstar.engine.resources.sampler.resource import SamplerResource
-from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
+from mstar.engine.resources.step import PIECEWISE_WALK, BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
     ArrayStep,
@@ -1132,6 +1132,22 @@ def test_a_value_step_with_eager_calls_still_needs_its_write(leased):
 def test_a_replay_checks_no_value_write_its_graph_made():
     h = _plain_value_handle()
     h.check_step(_begin(h, ctx=_ctx(leased=True)))
+
+
+def test_a_region_s_step_sets_no_eager_add():
+    """A region's replay counts its rows as written, so a write that never ran would pass there and fail eagerly."""
+    h = _plain_value_handle()
+    region = StepContext(request_ids=(1,), graph_walk=PIECEWISE_WALK, slot=0, capture=True)
+    _refused(r"Array 'wm': a region's step sets eager_add", lambda: _begin(h, ctx=region, wm=ArrayStep(eager_add=True)))
+
+
+def test_a_resident_replay_whose_step_sets_eager_add_is_refused():
+    """A replay skips the step's checks, and its capture's declaration may not have set eager_add: a resident step's
+    calls outside the graph would address the host's last plan, another step's."""
+    h = _plain_value_handle()
+    ctx = _ctx(leased=True)
+    ctx.resident = object()
+    _refused(r"Array 'wm': a resident step sets eager_add", lambda: _begin(h, ctx=ctx, wm=ArrayStep(eager_add=True)))
 
 
 def test_an_eager_step_with_eager_adds_still_needs_its_adds():

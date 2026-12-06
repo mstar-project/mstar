@@ -858,13 +858,26 @@ def test_a_value_sized_by_another_takes_its_slot_count_unless_the_yaml_sizes_it(
     assert specs["seed"].config.max_slots == 3, "YAML wins over the link"
 
 
-def test_a_slot_count_taken_from_anything_but_a_pool_sized_on_its_own_is_refused():
+def test_a_slot_count_taken_from_anything_but_a_pool_is_refused():
     specs = build_specs([_kv(), _plain()], kernel_settings={"state": {"max_slots_of": "nope"}})
     with pytest.raises(ValueError, match="max_slots_of names 'nope', which is neither a paged KV pool nor a recurrent"):
         apply_yaml_overrides(specs, {})
+
+
+@pytest.mark.parametrize("order", [("seed", "state"), ("state", "seed")])
+def test_a_slot_count_follows_a_pool_that_takes_its_own_from_another(order):
+    """The pool it follows is sized first, so the specs' order doesn't matter."""
     settings = {"state": {"max_slots_of": "kv"}, "seed": {"max_slots_of": "state"}}
-    specs = build_specs([_kv(), _plain(), replace(_plain(), name="seed")], kernel_settings=settings)
-    with pytest.raises(ValueError, match="max_slots_of names 'state', which takes its own size from 'kv'"):
+    values = {"state": _plain(), "seed": replace(_plain(), name="seed")}
+    specs = _by_key(_kv(), *(values[name] for name in order), kernel_settings=settings)
+    apply_yaml_overrides(list(specs.values()), {})
+    assert specs["seed"].config.max_slots == specs["state"].config.max_slots > 0
+
+
+def test_slot_counts_that_follow_each_other_round_are_refused():
+    settings = {"state": {"max_slots_of": "seed"}, "seed": {"max_slots_of": "state"}}
+    specs = build_specs([_plain(), replace(_plain(), name="seed")], kernel_settings=settings)
+    with pytest.raises(ValueError, match="whose size comes back to"):
         apply_yaml_overrides(specs, {})
 
 
