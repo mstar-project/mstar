@@ -27,18 +27,30 @@ class HostRows(NamedTuple):
 
     Row i of every buffer belongs to ``request_ids[i]``, the order the forward
     ran the requests in; a padded replay leaves extra rows past the real ones.
+
+    A buffer named like a spanned output (``NodeSubmodule.spanned_outputs``)
+    is cut to each row's span in the per-request rows the stop check also
+    gets, and one batched buffer can't hold rows of several widths, so
+    ``spanned`` names it and ``get`` hides it: a batched reader takes those
+    rows per request instead, cut.
     """
 
     request_ids: tuple
     buffers: dict[str, torch.Tensor]
+    spanned: frozenset[str] = frozenset()
+
+    def get(self, name: str) -> torch.Tensor | None:
+        """Buffer ``name``; None when the step staged none, or a span cuts
+        its rows."""
+        return None if name in self.spanned else self.buffers.get(name)
 
     def first_values(self, name: str, request_ids: Sequence[str]):
         """``(rid, value)`` for each of ``request_ids`` that has a row, where
         ``value`` is the first element of its row of buffer ``name``, off one
-        ``tolist``; None when the step staged no such buffer. A request with
+        ``tolist``; None when ``get`` gives no such buffer. A request with
         no row is skipped, as the per-request stop path skips a request with
         no output."""
-        buffer = self.buffers.get(name)
+        buffer = self.get(name)
         if not torch.is_tensor(buffer) or buffer.dim() == 0:
             return None
         # padded rows past the real ones fall off the zip

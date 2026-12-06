@@ -25,7 +25,7 @@ _HOST_SPANS_PURPOSE = tuple(f"output_spans{slot}" for slot in range(_HOST_ROWS_R
 
 def _host_column(host_rows: HostRows | None, name: str) -> torch.Tensor | None:
     """Host buffer ``name``'s first value per row, a view; None without one."""
-    buf = None if host_rows is None else host_rows.buffers.get(name)
+    buf = None if host_rows is None else host_rows.get(name)
     if not torch.is_tensor(buf) or buf.dim() == 0 or buf.numel() == 0:
         return None
     return buf.reshape(buf.shape[0], -1)[:, 0]
@@ -158,6 +158,40 @@ class _HostSpans(NamedTuple):
         spans = outputs.host_spans or outputs.output_spans
         return cls(spans, outputs.span_request_ids) if spans else None
 
+    def cut(self, per_rid: Mapping[int, Mapping[str, list[torch.Tensor]]]) -> tuple[dict[int, list[str]], bool]:
+        """Cut each request's tensors of a spanned name in ``per_rid`` to its
+        row's span along the last dim, the one cut of both the outputs the
+        store sends (``crop_to_spans``) and the stop check's rows
+        (``rows_to_per_rid``). Each cut is a view that replaces the tensor
+        in its list. Returns rid -> the names whose span is empty, and
+        whether any tensor was cut."""
+        empty: dict[int, list[str]] = {}
+        cut = False
+        for name, span in self.spans.items():
+            # columns, not a [start, end] list per row
+            starts, ends = span.t().tolist()
+            for rid, start, end in zip(self.request_ids, starts, ends, strict=True):
+                row = per_rid.get(rid)
+                tensors = row.get(name) if row is not None else None
+                if not tensors:
+                    continue
+                if end <= start:
+                    empty.setdefault(rid, []).append(name)
+                for i, tensor in enumerate(tensors):
+                    if start > 0 or end < tensor.shape[-1]:
+                        tensors[i] = tensor[..., max(start, 0):max(end, 0)]
+                        cut = True
+        return empty, cut
+
+
+def _host_rows(outputs: BatchedModelOutput, request_ids, host: dict) -> HostRows:
+    """The batched view of the stop check's host rows, which names the
+    buffers a span cuts (``HostRows.spanned``): their rows are cut in the
+    per-request view (``rows_to_per_rid``), and a batched reader takes them
+    from there."""
+    spanned = frozenset(outputs.output_spans or ()).intersection(host)
+    return HostRows(tuple(request_ids), host, spanned)
+
 
 def rows_to_per_rid(
     host: dict, request_ids: list[int], spans: _HostSpans | None = None,
@@ -178,14 +212,8 @@ def rows_to_per_rid(
         out[rid] = {
             name: [views[i]] for name, views in rows.items() if i < len(views)
         }
-    for name, span in (spans.spans.items() if spans is not None else ()):
-        if name not in rows:
-            continue
-        starts, ends = span.t().tolist()
-        for rid, start, end in zip(spans.request_ids, starts, ends, strict=True):
-            row = out.get(rid, {}).get(name)
-            if row and (start > 0 or end < row[0].shape[-1]):
-                row[0] = row[0][..., max(start, 0):max(end, 0)]
+    if spans is not None:
+        spans.cut(out)
     return out
 
 
@@ -201,24 +229,7 @@ def crop_to_spans(outputs: "BatchedModelOutput") -> dict[int, list[str]]:
     Returns rid -> the outputs whose span is empty, which the caller leaves
     out of the store as it does a withheld output.
     """
-    spans = outputs.host_spans or outputs.output_spans
-    per_rid = outputs.per_rid_outputs
-    cut = False
-    empty: dict[int, list[str]] = {}
-    for name, span in spans.items():
-        # columns, not a [start, end] list per row
-        starts, ends = span.t().tolist()
-        for rid, start, end in zip(outputs.span_request_ids, starts, ends, strict=True):
-            row = per_rid.get(rid)
-            tensors = row.get(name) if row is not None else None
-            if not tensors:
-                continue
-            if end <= start:
-                empty.setdefault(rid, []).append(name)
-            for i, tensor in enumerate(tensors):
-                if start > 0 or end < tensor.shape[-1]:
-                    tensors[i] = tensor[..., max(start, 0):max(end, 0)]
-                    cut = True
+    empty, cut = _HostSpans.of(outputs).cut(outputs.per_rid_outputs)
     if cut:
         # the views no longer describe the stored rows
         outputs.row_views = None
@@ -257,9 +268,8 @@ class HostCopies:
             return
         slot = self._host_rows_slot = (self._host_rows_slot + 1) % _HOST_ROWS_RING
         if rows:
-            outputs.host_rows = HostRows(
-                tuple(outputs.row_request_ids),
-                self._copy_to_pinned(buffers, f"host_rows{slot}"),
+            outputs.host_rows = _host_rows(
+                outputs, outputs.row_request_ids, self._copy_to_pinned(buffers, f"host_rows{slot}"),
             )
         if outputs.output_spans:
             outputs.host_spans = self._copy_to_pinned(
@@ -389,7 +399,7 @@ class HostCopies:
                 host = outputs.check_stop_buffers
                 return (
                     rows_to_per_rid(host, row_rids, _HostSpans.of(outputs)),
-                    HostRows(tuple(row_rids), host),
+                    _host_rows(outputs, row_rids, host),
                 )
             return source, None
         if not source:
@@ -404,7 +414,7 @@ class HostCopies:
             host = self._d2h_batched(outputs.check_stop_buffers, side)
             return (
                 _LazyPerRid(host, row_rids, _HostSpans.of(outputs)),
-                HostRows(tuple(row_rids), host),
+                _host_rows(outputs, row_rids, host),
             )
 
         # Shared by every name copied this step, so two names never land in
