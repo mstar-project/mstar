@@ -106,6 +106,12 @@ class Qwen3Attention(ParallelAttention):
     _fuse_qk = False
     _fuse = False
 
+    def __init__(self, *args, keep: bool | None = None, **kwargs):
+        """``keep``: False makes the K/V ``forward`` adds scratch, read this step and kept by nothing (a drafter's
+        propose pass, whose kept entries `add_kv` adds). On the state contract only (`Qwen3DenseLM`'s ``scratch``)."""
+        super().__init__(*args, **kwargs)
+        self.keep = keep
+
     def bind_resources(self, resources: dict) -> None:
         super().bind_resources(resources)
         # the kernel is plain non-interleaved RoPE over the whole head dim;
@@ -120,6 +126,10 @@ class Qwen3Attention(ParallelAttention):
         declared = None if self.state is None else self.state.array.positions
         self._theta = None if declared is None else _plain_theta(declared.rope, self.head_dim)
         self._fuse = self._theta is not None
+        if self.state is not None and self.keep is not None and not self._fuse:
+            # the unfused path keeps every add
+            raise ValueError(f"Qwen3Attention(keep={self.keep}) on layer {self.layer}: the array's rope isn't plain "
+                             "RoPE, which the fused state ops compute")
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         # The state op is a graph break. Called from a helper method, the op makes Dynamo compile that helper as one
@@ -131,7 +141,7 @@ class Qwen3Attention(ParallelAttention):
             q, k, v = self._project_qkv(hidden_states)
             out = qk_norm_rope_attend(
                 self.state, self.layer, q, k, v, self.q_norm.weight, self.k_norm.weight, positions(self.state),
-                self._theta, float(self.q_norm.variance_epsilon), float(self.k_norm.variance_epsilon),
+                self._theta, float(self.q_norm.variance_epsilon), float(self.k_norm.variance_epsilon), keep=self.keep,
             )
             return self.o_proj(out.reshape(num_tokens, self.num_heads * self.head_dim))
         pos_ids = self.pos.pos_ids(self.attend.label) if self._fuse_qk else None
@@ -142,6 +152,19 @@ class Qwen3Attention(ParallelAttention):
         attn_output = self.attend.norm_rope_attend(q, k, v, self.q_norm, self.k_norm, pos_ids, self._rope_theta)
         attn_output = attn_output.reshape(num_tokens, self.num_heads * self.head_dim)
         return self.o_proj(attn_output)
+
+    def add_kv(self, hidden_states: torch.Tensor) -> None:
+        """This layer's kept K/V of ``hidden_states`` at the step's positions, without a read: context that the stack's
+        forward doesn't run over (a DSpark drafter's, from the target's taps)."""
+        if not self._fuse:
+            raise RuntimeError(f"Qwen3Attention.add_kv on layer {self.layer} needs the array's plain RoPE")
+        # q is two thirds of the projection's rows, discarded: about 1% of a DSpark verify step's matmul work (5 such
+        # projections beside the target's 36 layers), and a LoRA or quantized projection runs as is
+        _, k, v = self._project_qkv(hidden_states)
+        qk_norm_rope_add(
+            self.state, self.layer, k, v, self.k_norm.weight, positions(self.state), self._theta,
+            float(self.k_norm.variance_epsilon),
+        )
 
 
 @dataclass
@@ -175,11 +198,17 @@ class Qwen3DenseLM(nn.Module):
         kv_key: str | None = None,
         pos_key: str | None = None,
         array: str | None = None,
+        first_layer: int = 0,
+        scratch: bool = False,
         comm_group: CommGroup | None = None,
     ):
         """``array`` is what the layers attend through on a model on the state contract, and the keys are the resources
-        a model still on resources names."""
+        a model still on resources names. On the contract, ``first_layer`` is the array's layer of this stack's first,
+        for a stack whose layers follow another's in one array (a drafter's), and ``scratch`` makes the K/V its forward
+        adds scratch (`Qwen3Attention`'s ``keep``), kept only by `add_kv`."""
         super().__init__()
+        if array is None and (first_layer or scratch):
+            raise ValueError("Qwen3DenseLM: first_layer and scratch place the layers in an array; pass array")
         self.config = config
         comm_group = comm_group or CommGroup.trivial()
         keys = {"attn_key": attn_key, "kv_key": kv_key, "pos_key": pos_key} if array is None else {"kv_key": array}
@@ -200,7 +229,8 @@ class Qwen3DenseLM(nn.Module):
                     rms_norm_eps=config.rms_norm_eps,
                     rope_theta=config.rope_theta,
                     input_hidden_size=config.hidden_size,
-                    layer=None if array is None else i,
+                    layer=None if array is None else first_layer + i,
+                    keep=False if scratch else None,
                     **keys,
                 ),
                 mlp=ParallelGatedMLP(
@@ -251,20 +281,29 @@ class Qwen3DenseLM(nn.Module):
     def embed(self, input_ids: torch.Tensor) -> torch.Tensor:
         return self.embed_tokens(input_ids)
 
-    def forward(self, input_embeds: torch.Tensor, *, label: str | None = None) -> torch.Tensor:
+    def forward(
+        self, input_embeds: torch.Tensor, *, label: str | None = None, taps: tuple[int, ...] = (),
+    ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
         """``(tokens, hidden)`` -> ``(tokens, hidden)`` after the final norm.
 
         On resources, the label and layer index are cursors on the shared
         resources: bind the label once, advance the index per layer. Passing
         them as arguments instead would make inductor specialize on the int.
         On the state contract each row's label comes from the step's segments,
-        and ``label`` goes unread.
+        and ``label`` goes unread. ``taps`` also returns the residual streams
+        entering those layers (`run_layers`), what a drafter reads.
         """
         attention = self.layers[0].self_attn
         if attention.state is not None:
-            return run_layers(self.layers, input_embeds, self.norm, no_cursor)
+            return run_layers(self.layers, input_embeds, self.norm, no_cursor, taps=taps)
         attention.attend.bind_step(label)
-        return run_layers(self.layers, input_embeds, self.norm)
+        return run_layers(self.layers, input_embeds, self.norm, taps=taps)
+
+    def add_kv(self, hidden_states: torch.Tensor) -> None:
+        """Every layer's kept K/V of the same ``hidden_states`` (`Qwen3Attention.add_kv`), without running the stack:
+        context the stack adds but doesn't run over (a DSpark drafter's)."""
+        for layer in self.layers:
+            layer.self_attn.add_kv(hidden_states)
 
     def logits(self, hidden_states: torch.Tensor) -> torch.Tensor:
         return self.lm_head(hidden_states)
