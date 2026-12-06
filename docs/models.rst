@@ -106,8 +106,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
        one entry; the server refuses to start otherwise.
    * - ``qwen3_8b``
      - ``Qwen/Qwen3-8B``
-     - Dense Qwen3 text chat, optionally with a DSpark drafter for speculative decoding
-       (``configs/qwen3_8b_dspark.yaml``); see the notes below.
+     - Dense Qwen3 text chat, optionally with a DSpark or EAGLE-3 drafter for speculative
+       decoding (``configs/qwen3_8b_dspark.yaml``, ``configs/qwen3_8b_eagle3.yaml``); see the
+       notes below.
    * - ``qwen3_5_{0.8,2,4,9,27}b``
      - ``Qwen/Qwen3.5-4B``
      - Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear
@@ -674,6 +675,17 @@ prefill/decode step and drops no request: with no ``cpu_offload_pages`` every re
 reserves its whole footprint at admission. Startup refuses a drafter whose KV heads, head
 size, query heads, RoPE theta, vocabulary or tapped width differ from the target's, or that
 reads the last layer's output.
+
+``configs/qwen3_8b_eagle3.yaml`` drafts with EAGLE-3 instead (``method: eagle3``,
+``RedHatAI/Qwen3-8B-speculator.eagle3`` in the ``speculators`` format, ``k`` = 3, the depth
+it was trained to chain; a larger ``k`` logs a warning). Its one layer is a layer of the
+target's KV pool (36 + 1), read causally like the target's, and its output at each request's
+last kept position is a per-request seed beside the KV. Its entry at a position reads the
+next token, so a prefix hit leaves the last page it matched (the array's ``lookahead`` of 1),
+and the node refuses chunked prefill. The rest is as for DSpark above. Startup refuses a
+checkpoint in another format, with more than one layer, biases, scaled RoPE or a
+``norm_before_fc``/``fc_norm``/``norm_output`` variant, and a token map (``d2t``) that sends
+two draft ids to one target id.
 
 Qwen3.5 / Qwen3.8 (``qwen3_5_*``, ``qwen3_8_27b``)
 --------------------------------------------------

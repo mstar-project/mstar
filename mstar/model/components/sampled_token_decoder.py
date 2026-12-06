@@ -679,8 +679,13 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     can plan a step while the one before it runs; the run is still routed, for the cut. The drafter is a module with:
 
     - ``k``, the drafts a step, and ``taps``, the decoder layers whose entering streams it reads;
+    - ``carries``, the names of the arrays it carries between steps beside its layers' entries in ``KV_CACHE`` (a
+      `Value`), which every step of the node lists and writes;
     - ``propose(anchor [n]) -> drafts [n, k]``, run first in a verify step, whose adds are scratch;
-    - ``observe(taps [tokens, ...])``, run last in every step, which keeps its entries of the step's rows.
+    - ``prompted(taps [tokens, ...], input_ids [tokens], sampled [rows])``, run last in a prompt step, once it sampled
+      each row's first token, which keeps its entries of the step's rows;
+    - ``verified(taps [n * (k + 1), ...], tokens [n, k + 1], accepted [n])``, run last in a verify step, after its
+      settle, which keeps its entries of the blocks.
     """
 
     KV_CACHE = KV_CACHE
@@ -745,8 +750,13 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     ) -> SubmoduleStep:
         # a node that verifies declares no repetition penalty, so counts no prompt
         sampled = SampleStep(apply_penalty=False) if self._drafts else SampleStep(prompt_tokens=prefill_tokens)
-        return SubmoduleStep(segments=segments,
-                             state={self.KV_CACHE: ArrayStep(advance=advance), self.SAMPLER: sampled})
+        return SubmoduleStep(segments=segments, state={
+            self.KV_CACHE: ArrayStep(advance=advance), self.SAMPLER: sampled, **self._drafter_state(),
+        })
+
+    def _drafter_state(self) -> dict[str, ArrayStep]:
+        """The steps of the arrays the drafter carries, which every step of a drafting node writes."""
+        return {name: ArrayStep() for name in self.drafter.carries} if self._drafts else {}
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
@@ -798,7 +808,10 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
                 Segment(request_id=rid, label="main", span=inp.input_seq_len)
                 for rid, inp in zip(request_ids, inputs, strict=True)
             ],
-            state={self.KV_CACHE: ArrayStep(verify=True), self.SAMPLER: SampleStep(apply_penalty=False)},
+            state={
+                self.KV_CACHE: ArrayStep(verify=True), self.SAMPLER: SampleStep(apply_penalty=False),
+                **self._drafter_state(),
+            },
         )
 
     def _forward(
@@ -809,12 +822,13 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
             return super()._forward(graph_walk, engine_inputs, input_ids, **tensors)
         if graph_walk == self.DECODE_WALK:
             raise RuntimeError(f"{type(self).__name__}: a verify step runs batched (`forward_batched`)")
-        # a prompt: the target, the drafter's context of its rows from the taps, and the reply's first token
+        # a prompt: the target, the reply's first token, and the drafter's entries of the prompt's rows
         model = self.model
         decoder_kwargs = self.decoder_kwargs(graph_walk, engine_inputs, input_ids.shape[0], **tensors)
         hidden, taps = model(model.embed(input_ids), label="main", taps=self.drafter.taps, **decoder_kwargs)
-        self.drafter.observe(taps)
-        return self.sample_tokens(engine_inputs, model.logits(self.last_token_hidden(engine_inputs, hidden)))
+        sampled = self.sample_tokens(engine_inputs, model.logits(self.last_token_hidden(engine_inputs, hidden)))
+        self.drafter.prompted(taps, input_ids, sampled)
+        return sampled
 
     def forward_batched(
         self, graph_walk: str, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor | None = None,
@@ -834,8 +848,8 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     ) -> tuple[torch.Tensor, torch.Tensor]:
         """A verify step: the drafter drafts from each row's anchor, the target runs every row's block ``[anchor,
         d1 .. dk]``, the sampler verifies the drafts against its logits, the array keeps each row's ``accepted + 1``
-        entries, and the drafter keeps the block's context from the target's taps. Returns the tokens ``[n, k + 1]``
-        and the drafts accepted ``[n]``."""
+        entries, and the drafter keeps its entries of the blocks from the target's taps and the verdict. Returns the
+        tokens ``[n, k + 1]`` and the drafts accepted ``[n]``."""
         drafter, model = self.drafter, self.model
         anchor = input_ids.reshape(-1)
         drafts = drafter.propose(anchor)
@@ -844,7 +858,7 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
         hidden, taps = model(model.embed(block), label="main", taps=drafter.taps, **decoder_kwargs)
         tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
         settle(self.kv, accepted + 1)
-        drafter.observe(taps)
+        drafter.verified(taps, tokens, accepted)
         return tokens, accepted
 
     def next_position(self, rid_handle: int) -> int:

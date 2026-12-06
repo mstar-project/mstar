@@ -942,6 +942,19 @@ _QWEN3_REPOS = {
         "max_position_embeddings": 40960, "tie_word_embeddings": False, "dtype": "bfloat16",
         "markov_head_type": "vanilla", "enable_confidence_head": True,
     },
+    "RedHatAI/Qwen3-8B-speculator.eagle3": {
+        "architectures": ["Eagle3Speculator"], "speculators_model_type": "eagle3", "draft_vocab_size": 32000,
+        "norm_before_residual": True, "target_hidden_size": None, "torch_dtype": "bfloat16",
+        "speculators_config": {"algorithm": "eagle3", "proposal_methods": [
+            {"proposal_type": "greedy", "speculative_tokens": 3, "accept_tolerance": 0.0, "verifier_accept_k": 1},
+        ]},
+        "transformer_layer_config": {
+            "model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 1, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288, "vocab_size": 151936,
+            "rms_norm_eps": 1e-6, "rope_theta": 1000000, "rope_scaling": None, "max_position_embeddings": 40960,
+            "attention_bias": False, "mlp_bias": False, "hidden_act": "silu",
+        },
+    },
 }
 
 
@@ -1056,8 +1069,8 @@ def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeyp
     assert value_placement_problems(model, list(conductor.worker_graphs.values())) == []
 
 
-# shipped configs whose model keeps a Value on a node with more than one walk: the draft seeds of MTP
-SPLITTABLE_VALUE_CONFIGS = ["glm52_tp8_mtp.yaml", "glm5_next_tp8_mtp.yaml"]
+# shipped configs whose model keeps a Value on a node with more than one walk: the draft seeds of MTP and EAGLE-3
+SPLITTABLE_VALUE_CONFIGS = ["glm52_tp8_mtp.yaml", "glm5_next_tp8_mtp.yaml", "qwen3_8b_eagle3.yaml"]
 
 
 def _split_a_values_walks(model, config: dict) -> tuple[dict, str]:

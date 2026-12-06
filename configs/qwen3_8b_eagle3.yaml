@@ -1,0 +1,31 @@
+model: "qwen3_8b"
+# Qwen3-8B with an EAGLE-3 drafter (RedHatAI/Qwen3-8B-speculator.eagle3: one decoder layer reading
+# the streams entering target layers 2, 18 and 33, drafting over a 32,000-token vocabulary mapped
+# back to the target's). Each decode step chains 3 drafts, the depth its checkpoint was trained
+# to, and verifies them in the same step, synchronously: the next step is planned once this one's
+# tokens are out (`mode: asynchronous` plans it while this one runs, on CUDA graphs and FA3
+# verify). Greedy replies are the plain model's, up to near ties; temperature > 0 verifies by
+# speculative sampling. A repetition_penalty is refused.
+# Off: drop `draft`. Docs: docs/mintlify/models/qwen.mdx#options.
+max_seq_len: 40960
+model_kwargs:
+  draft:
+    method: eagle3
+    model: RedHatAI/Qwen3-8B-speculator.eagle3
+    num_draft_tokens: 3
+resources:
+  kv_cache:
+    # target and drafter KV in one pool: 36 + 1 layers x 8 KV heads x 128 dims x K and V x bf16
+    # = 148 KiB a token
+    # 32-token pages: an arrival that hits the prefix cache recomputes at most 31 tokens past its
+    # last full page instead of 127, and a hit takes a cached page only where the prompt agrees
+    # through the token after it, which the drafter's entries read (lookahead 1). Same token
+    # capacity as 1024 pages of 128.
+    page_size: 32
+    max_num_pages: 4096
+    # host pages to preempt into, ~9.25 GiB of pinned host memory: a drafting node never drops
+    # a request, so with none every request reserves its whole footprint at admission
+    cpu_offload_pages: 2048
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
