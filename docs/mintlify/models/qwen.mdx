@@ -152,7 +152,7 @@ Deployment knobs in the YAML:
 | `resources.kv_cache.max_num_pages` | 2048, or 1024 in `qwen3_8b.yaml` | KV pool size in 128-token pages. Raise it for many concurrent long videos: a 1 to 3 minute video is a prefill of about 11k to 12k tokens. |
 | `resources.gdn_state.max_slots` | 256, or 129 in the shipped configs | DeltaNet state slots: the concurrency you serve plus one spare. |
 | `resources.gdn_state.state_dtype` | the checkpoint's `mamba_ssm_dtype` | `bfloat16` halves state traffic at some precision and needs FlashInfer's bf16 decode kernel. |
-| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache. Used only when the LLM runs on one GPU. |
+| `resources.gdn_state.prefix_slots` | 0, or 128 in the one-GPU and DP2 configs | DeltaNet state snapshots kept for the prefix cache. Used when the LLM runs on one GPU, or on several with `prefix_cache_tp`. |
 | `prefill_token_buckets` | | The prefill sizes captured as CUDA graphs for each [walk](/architecture#graph-walks), the path a request takes through the model ([Config reference](/reference/config#prefill-token-buckets)). Each bucket adds captures and startup time. |
 | `resources.lora` | | Per-request LoRA adapters ([LoRA](/models/lora)). |
 
