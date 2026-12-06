@@ -873,6 +873,22 @@ def test_speculate_node_refuses_a_parallel_target_without_tp_async():
     assert _spec_targets(runtime, "prefill", "decode", rid) == []
 
 
+def test_only_a_parallel_node_outside_tp_async_is_scheduled_serially():
+    """What the engine asks before it plans a TP node's verify steps ahead (`Engine._plan_verify_ahead`): only a
+    leader under TP async plans a parallel node's next step during this one."""
+    _, runtime, _ = _build(
+        _make_ar_walk_graph(), 0, "decode",
+        nodes={"prefill", "ar_decode"}, loops={"ar_loop"},
+    )
+    assert not runtime.schedules_tp_serially("ar_decode")
+    runtime.set_node_metadata(parallel_nodes={"prefill", "ar_decode"}, parallel_leader_nodes={"prefill", "ar_decode"},
+                              tp_async_nodes={"prefill"})
+    assert runtime.schedules_tp_serially("ar_decode")
+    assert not runtime.schedules_tp_serially("prefill")
+    runtime.set_node_metadata(parallel_nodes={"prefill"}, parallel_leader_nodes={"prefill"}, tp_async_nodes=set())
+    assert not runtime.schedules_tp_serially("ar_decode")
+
+
 def test_speculate_node_returns_every_walks_targets():
     """A walk whose sample rid has no target adds nothing; each target names
     its walk, and the caller picks."""

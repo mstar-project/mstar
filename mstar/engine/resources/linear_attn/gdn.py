@@ -638,7 +638,7 @@ class GDNManager(LinearAttnManager):
         try:
             gdn_kernel("gated_delta_rule_mtp", self._device)
         except ImportError as e:
-            return f"the multi-token kernel, FlashInfer's gated_delta_rule_mtp on CUDA, doesn't import ({e})"
+            return f"the multi-token kernel, FlashInfer's gated_delta_rule_mtp, doesn't import ({e})"
         return None
 
     def _warm_verify(self, block: int) -> None:

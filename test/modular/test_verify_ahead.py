@@ -26,12 +26,13 @@ NODE, WALK = "LLM", "decode"
 
 
 def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropped=(), inputs=("text_inputs",),
-            peer=True, peer_wired=True, optional=False):
+            peer=True, peer_wired=True, optional=False, serial=False):
     """The engine state `_plan_verify_ahead` reads, for one verify node whose verify walk is ``WALK``, whose captures
     of ``dropped`` (walk, batch size) pairs failed, whose steps take ``inputs`` off the node's last step, whose
     lockstep instance has a ``peer`` rank that can (or can't) plan ahead and whose looped-back rows get (or miss,
-    ``peer_wired``) their routed reads, and whose verify ahead is ``optional`` (``draft.mode: auto``). Its runtime's
-    ``held`` lists the nodes it was told to hold synchronous."""
+    ``peer_wired``) their routed reads, whose verify ahead is ``optional`` (``draft.mode: auto``), and which runs
+    tensor parallel without TP async scheduling where ``serial``. Its runtime's ``held`` lists the nodes it was told to
+    hold synchronous."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
     planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
@@ -50,7 +51,8 @@ def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropp
     )
     held = []
     runtime = SimpleNamespace(get_consumed_edges=lambda source, dest, walk: {(name, dest) for name in inputs},
-                              hold_synchronous=held.append, held=held)
+                              hold_synchronous=held.append, held=held,
+                              schedules_tp_serially=lambda node: serial and node == NODE)
     return SimpleNamespace(
         _verify_ahead={NODE} if ahead else set(), _verify_runs={NODE: (run,)},
         _verify_cuts={NODE: SimpleNamespace(walk=WALK)}, _submodules={NODE: mgmt}, _graph_runtime=runtime,
@@ -85,6 +87,8 @@ REFUSALS = [
     (dict(peer=False), "another rank of its lockstep instance can't"),
     # the scheduler admits up to the sizes configured, and a batch of 5 to 8 rows would find no capture
     (dict(dropped=[(WALK, 8)]), r"its captures \[.*bs=8.*\] failed, so a batch of their size runs eager"),
+    # tp_async_sched off: the leader plans no step early, and each correction would wait a commit for nothing
+    (dict(serial=True), r"tp_async_sched is off for it.*turn tp_async_sched on, or use synchronous verify"),
 ]
 
 

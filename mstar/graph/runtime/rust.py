@@ -314,11 +314,15 @@ class RustGraphRuntime(GraphRuntime):
 
     # --------- Bookkeeping ----------
 
+    # the parallel nodes outside `tp_async_nodes`, which `schedules_tp_serially` reports
+    _tp_serial: frozenset[str] = frozenset()
+
     def set_node_metadata(
         self, parallel_nodes: set[str],
         parallel_leader_nodes: set[str],
         tp_async_nodes: set[str],
     ):
+        self._tp_serial = frozenset(parallel_nodes) - frozenset(tp_async_nodes)
         self._rust.set_node_metadata(
             sorted(parallel_nodes), sorted(parallel_leader_nodes),
             sorted(tp_async_nodes),
@@ -402,6 +406,9 @@ class RustGraphRuntime(GraphRuntime):
 
     def hold_synchronous(self, node_name: str) -> None:
         self._synchronous |= {node_name}
+
+    def schedules_tp_serially(self, node_name: str) -> bool:
+        return node_name in self._tp_serial
 
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         return self._rust.get_output_signals(node_name, graph_walk)
