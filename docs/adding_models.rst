@@ -1445,11 +1445,13 @@ The rows below name specs where a declaration doesn't reach them yet.
      - The row above, plus a second ``Array`` for the encoder context with a
        ``Bidirectional()`` read whose ``queries`` names the first; see `Cross-attention
        (encoder-decoder models)`_.
-   * - An LLM with DeepSeek sparse attention (GLM-5.2)
+   * - An LLM with DeepSeek sparse attention (GLM-5.2, GLM-5.3)
      - An ``Array`` with a ``LatentEntry``, ``Positions`` and a ``LatentAttend`` read. Under
        DSA its mask is ``Selected(of=...)``, naming a key ``Array`` of ``k`` with a ``TopK``
-       read. With MTP, ``verify_span`` is ``k + 1`` and a ``Value`` carries the next verify step's
-       input token and the draft's seed, so the decode loop carries only the count.
+       read, or, for GLM-5.3's k-pool indexer, of ``k`` and ``gate`` with a ``KPoolTopK``
+       read, whose keys sit on the latent array's pages. With MTP, ``verify_span`` is
+       ``k + 1`` and a ``Value`` carries the next verify step's input token and the draft's
+       seed, so the decode loop carries only the count.
    * - A node that carries per-request state between steps of a loop (an RNN-T
        decoder, recurrent attention)
      - A ``Value`` with tensor fields, read and written whole, and for a linear-attention
@@ -4366,7 +4368,10 @@ Sizing the caches is only half of it: ``configs/whisper_large.yaml`` also sets
 worker offloading decoding requests to admit them. ``WhisperModel.validate_config_yaml``
 refuses at startup a cap that either cache cannot hold after the YAML's ``resources:``
 overrides, through ``mstar.model.utils.check_kv_pools_fit``, which any model with KV caches
-can call the same way. A model on the contract can size a pool by the request it is sized for,
+can call the same way. Whisper's caches have host pages. On a pool with no host pages and no
+node that rebuilds, every request reserves its whole footprint when it is admitted
+(``KVReqConfig.reserves_footprint``), so past what the pool holds requests wait there, and the
+check asks only that one request at full length fit. A model on the contract can size a pool by the request it is sized for,
 ``request_layouts={array: {label: Layout}}`` with its ``loop_caps``, as Chatterbox passes its
 T3 layout on both labels of a guided request with the decode loop at its limit.
 

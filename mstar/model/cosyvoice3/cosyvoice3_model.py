@@ -337,8 +337,10 @@ class CosyVoice3Model(Model):
         return 2 + cfg.max_text_tokens + prompt_speech + self._speech_limit
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a request cap the LM KV pool or a stream-state pool cannot hold:
-        nothing preempts a stream once a pool is full, and a serving-config ladder
+        """Refuse an LM KV pool too small for a request at full length, since each
+        request reserves its pages at admission and past what the pool holds waits
+        there, a request cap a stream-state pool cannot hold, since nothing preempts
+        a stream once a pool is full, and a serving-config ladder
         for the flow's new-frame region, whose frame buckets also cap how rows
         pack and size the flow's cache (``flow_new_frame_buckets``)."""
         # a malformed key is EngineManager's to report

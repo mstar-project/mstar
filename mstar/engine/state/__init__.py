@@ -1,5 +1,9 @@
 """The model-facing state contract. ``__all__`` is its whole surface, and after release the surface only grows."""
 
+from mstar.engine.resources.dsa.prefill import (
+    PREFILL_CHUNK_TOKENS,  # noqa: F401
+    prefill_capture_key,  # noqa: F401
+)
 from mstar.engine.resources.kv.config import Span
 from mstar.engine.resources.position.config import (
     MAX_POSITION_KWARG,  # noqa: F401
@@ -84,7 +88,8 @@ from mstar.engine.state.state_op import state_op
 # replaces its `steps`, `cg_key_info` and `_ctx`. One model uses the fused draw: `FusedDrawArgs`, `fused_draw_args`,
 # `drew`, `draw_row` and `draw_row_layout`. They're frozen together once a second model draws in place, or a state op
 # on a sampler replaces `drew`. `MAX_POSITION_KWARG` stays out too: it names the prompt length a `LongRoPE` request
-# picks its table by, until the engine reads that length off the request's layout.
+# picks its table by, until the engine reads that length off the request's layout. `prefill_capture_key` and
+# `PREFILL_CHUNK_TOKENS`, a sparse-attention prefill's capture key and chunk, go with `cg_key_info`.
 __all__ = [
     "Array",
     "ArrayStep",

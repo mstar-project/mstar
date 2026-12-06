@@ -60,7 +60,9 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``zai-org/GLM-5.3-Flash``
      - GLM-5.3-Flash (320B/18B): hybrid KDA linear-attention + MLA MoE causal
        LM, text in / text out, fp8 checkpoint, TP8. ``configs/glm5_next_tp8_mtp.yaml``
-       drafts with MTP k=3 (greedy only).
+       drafts with MTP k=3 (greedy only). ``configs/glm5_next_tp8_longctx.yaml`` serves a
+       1M-token window; ``python -m benchmark.glm.longctx_probe`` measures decode
+       speed and passkey retrieval by prompt length against a running server.
    * - ``kokoro``
      - ``hexgrad/Kokoro-82M``
      - TTS (82M, not autoregressive): misaki G2P + PL-BERT prosody + iSTFTNet
@@ -540,7 +542,7 @@ FastConformer ASR (``canary``, ``canary_qwen``, ``parakeet``, ``nemotron_asr``) 
   can't hold. A decode iteration is 64 greedy steps, and its tokens stream out as it ends. ``compile_step: false`` in
   their ``model_kwargs`` decodes with eager kernels instead of the compiled step.
 - Canary's and Canary-Qwen's YAMLs size the KV caches for ``max_concurrent_requests`` (64),
-  and startup refuses a cap the caches can't hold.
+  and past what they hold, requests wait at admission.
 - Canary-Qwen's default KV cache takes about 15 GB (64 requests at 2048 tokens); on a
   smaller GPU, lower ``max_concurrent_requests`` and ``resources.kv_cache.max_num_pages``
   together.
@@ -603,8 +605,9 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or
   ``max_seq_len`` with ``dsa_long_context``). GLM-5.3-Flash holds contexts to
   ``index_topk`` (2048), where dense MLA computes exactly what its sparse attention does,
-  so ``max_tokens`` above 2048 is a 400 rather than being shortened; under MTP, a
-  ``max_tokens`` past the room the prompt leaves is refused too.
+  unless ``dsa_long_context`` serves up to ``max_seq_len``; a ``max_tokens`` past its window
+  is a 400 rather than being shortened, and under MTP, a ``max_tokens`` past the room the
+  prompt leaves is refused too.
 
 Muse Glimmer (``muse_glimmer``)
 -------------------------------
@@ -1540,9 +1543,9 @@ VoxCPM2 notes
 - A request may hold the whole 8,192-position context, and nothing preempts a
   request once a KV cache is full, so each LM's cache defaults to 2,049 pages
   (32 such requests and the sink page, about 9.7 GB for both) and the YAML sets
-  ``max_concurrent_requests: 32``; the conductor queues the rest. Start-up
-  refuses a cap the caches cannot hold, so raise ``resources.base_kv`` and
-  ``resources.res_kv`` ``max_num_pages`` with it. Text over
+  ``max_concurrent_requests: 32``; the conductor queues the rest. Past what the
+  caches hold, requests wait at admission, so raise ``resources.base_kv`` and
+  ``resources.res_kv`` ``max_num_pages`` with the cap. Text over
   ``max_text_tokens`` (1,365 by default) gets a 400: English speech runs at up
   to about 2.9 patches per token, so longer text may not fit in the
   4,096-patch (655 s) audio budget.

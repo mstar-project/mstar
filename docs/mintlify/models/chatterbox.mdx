@@ -115,5 +115,5 @@ Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` an
 - Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops before that, as in the reference package. Use `sentence_chunking: true` for long text.
 - Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored.
 - `ref_audio` clips over 60 s or below 8 kHz are refused, and paths on the server are never read. Only the first 30 s of a clip is used. Turbo refuses a reference clip shorter than 5 s.
-- Startup refuses a `max_concurrent_requests` whose requests at `max_new_tokens_limit` do not fit the T3 KV pool.
+- Each request reserves its T3 KV pages at `max_new_tokens_limit` when it is admitted. A request the pool has no room for waits there. Startup refuses only a pool too small for one request.
 - Streamed audio is not sample-identical to a whole-utterance decode.

@@ -173,6 +173,10 @@ class InputMetadata(NamedTuple):
     # input_name -> where that streamed input's chunk sits in its stream
     stream_chunks: Mapping[str, StreamChunkInfo] = MappingProxyType({})
     dynamic_loop_iter_counts: Mapping[str, int] = MappingProxyType({})
+    # A row the engine cuts from a longer input (`ChunkRange`): where its chunk starts, past a cached prefix included,
+    # and whether it ends the input. A row that runs whole starts at 0 and ends it.
+    chunk_start: int = 0
+    is_final_chunk: bool = True
 
     # TODO: fold in prepare_inputs' is_final_stream_chunk kwarg once the Chatterbox work settles.
     # TODO: move step_metadata and dynamic_loop_iter_counts here off CurrentForwardPassInfo (move, don't copy).

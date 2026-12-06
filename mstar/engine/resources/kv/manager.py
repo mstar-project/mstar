@@ -4578,9 +4578,7 @@ class KVManager(AttentionResource):
             return None
         overrides = self._overrides[rid]
         prompt = overrides.pages(self._nodes, dict.fromkeys(overrides.loop_caps or (), 0), self.config)
-        # A request that no drop here can free, and that no host can take, would wait holding its pages once
-        # it ran short, so it reserves what it grows into.
-        if overrides.unpausable or not (overrides.rebuildable or self._cpu_pool is not None):
+        if overrides.reserves_footprint(host_pages=self._cpu_pool is not None):
             self._classify(rid, guaranteed=True)
         pages = self._footprint(rid) if rid in self._guaranteed else prompt
         capacity = self.config.request_pages

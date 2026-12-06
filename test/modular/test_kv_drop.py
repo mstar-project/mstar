@@ -8,6 +8,7 @@ recomputing could not bring the request back or something still uses its pages.
 
 from __future__ import annotations
 
+import logging
 import sys
 from array import array
 from dataclasses import replace
@@ -43,7 +44,7 @@ from mstar.engine.resources.runner import StepRunner
 from mstar.engine.resources.sampler.config import SamplingReqConfig
 from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.engine.resources.sequence_shard import SequenceShard
-from mstar.engine.resources.step import FULL_ADMIT_NOT_READY, FULL_ADMIT_REBUILD, Segment, StepContext
+from mstar.engine.resources.step import ASKS, FULL_ADMIT_NOT_READY, FULL_ADMIT_REBUILD, Segment, StepContext
 from mstar.model.base import LabelLayout, Span
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import StubModel, make_model
@@ -397,3 +398,37 @@ def test_a_rebuild_policy_on_a_node_with_a_resource_that_cant_drop_is_refused_at
 def test_a_rebuild_policy_whose_steps_split_by_capture_key_is_refused_at_load(split, combined):
     with pytest.raises(ValueError, match="capture key"):
         _boot_engine({"kv": _manager()}, frozenset(split))._check_rebuild_policies(_model(combined))
+
+
+@pytest.mark.parametrize("rebuilds, host", [(False, False), (True, False), (False, True)])
+def test_the_startup_pool_check_holds_a_pool_to_what_its_admission_reserves(rebuilds, host):
+    """A request that no drop can free and no host pool can take reserves its whole footprint at its first ask, and
+    waits there until it fits, so the startup check passes a pool that holds one such request at full length, here 8
+    pages of 15, under a cap of 2. A request a drop or the host can free is admitted on its prompt and can run short,
+    so there the check holds the pool to the cap's requests at full length, and refuses."""
+    from mstar.engine.resources.kv.config import KVSpec
+    from mstar.model.utils import check_kv_pools_fit
+
+    sizes = dict(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=8 * PAGE_SIZE, max_num_pages=16,
+                 page_size=PAGE_SIZE)
+    kv = KVManager(cfg=PagedKVConfig(**sizes), name="kv", joint_comm_group=None, device=CPU, dtype=torch.float32,
+                   transfer_engine_info=TransferEngineInfo("h", "h", LocalTransferEngine("h")))
+    kv.local_loops = {"decode_loop"}
+    request = _config(list(range(PAGE_SIZE)), cap=7 * PAGE_SIZE)
+    request.rebuildable = rebuilds
+    kv.ingest_request("r", request)
+    kv._cpu_pool = SimpleNamespace() if host else None
+    assert kv.ask("r", NODE, WALK) is ASKS
+    reserves = "r" in kv._guaranteed
+    assert kv._asks["r"] == (8 if reserves else 1), "a reserving request asks for its footprint, another its prompt"
+
+    spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(**sizes, cpu_offload_pages=64 * host))
+    policies = _model().rebuild_policies if rebuilds else dict
+    model = make_model(get_node_resources=lambda: [spec], rebuild_policies=policies)
+    config = {"max_concurrent_requests": 2}
+    if reserves:
+        check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
+    else:
+        with pytest.raises(ValueError, match=r"2 concurrent requests \(max_concurrent_requests\) need 17 pages"):
+            check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
+    assert reserves == (not rebuilds and not host)
