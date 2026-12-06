@@ -110,7 +110,8 @@
           {
             "group": "Action models",
             "pages": [
-              "models/pi05"
+              "models/pi05",
+              "models/praxis1"
             ]
           }
         ]

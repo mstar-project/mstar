@@ -1,0 +1,81 @@
+---
+title: "Praxis-1"
+description: "Robot policy graph, checkpoint config reader and planned cold openpi bring-up mode."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/praxis1" />
+
+<Warning>
+**Not served yet.** This build has the graph and the checkpoint's config reader but no node computation, so `mstar serve praxis1_droid` and `mstar serve praxis1_yam` refuse to start before downloading weights.
+</Warning>
+
+Praxis-1 is a video-action robot policy. The planned cold-only openpi bring-up mode returns 21 denormalized relative Cartesian action rows at 15 Hz, targeting the reference `context_mode=stateless`. `praxis1_droid` serves the single-arm DROID rig and `praxis1_yam` serves the bimanual YAM rig.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "backbone", role: "llm", walks: [{ name: "action_chunk" }] },
+    { name: "action_expert", role: "dec", walks: [{ name: "action_chunk" }] },
+    { name: "action_head", role: "dec", walks: [{ name: "action_chunk", out: "action" }] },
+  ]}
+  edges={[
+    { from: "backbone", to: "action_expert" },
+    { from: "action_expert", to: "action_head" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+Both checkpoints need the public Wan2.2 VAE and Qwen3.5-2B beside the checkpoint.
+
+<a id="run-praxis1-droid"></a>
+<a id="run-praxis1-yam"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="all" request="praxis1-action" checkpoints={[
+  {"key": "praxis1_droid", "label": "Praxis-1 DROID", "anchor": "run-praxis1-droid", "weights": "https://huggingface.co/runwayml/praxis-1-droid",
+   "configs": [
+     {"file": "praxis1_droid.yaml", "gpus": 1, "name": "DROID", "use": "Single-arm DROID rig (not served yet)."}]},
+  {"key": "praxis1_yam", "label": "Praxis-1 YAM", "anchor": "run-praxis1-yam", "weights": "https://huggingface.co/runwayml/praxis-1-yam",
+   "configs": [
+     {"file": "praxis1_yam.yaml", "gpus": 1, "name": "YAM", "use": "Bimanual YAM rig (not served yet)."}]}
+]} />
+
+## Send a request {#request}
+
+### Get a Praxis-1 action chunk {#praxis1-action}
+
+Once node computation lands, send camera frames, the task prompt and `robot_state` to `/generate` or the Praxis-specific openpi policy WebSocket.
+
+**Python SDK**
+
+```python
+from pathlib import Path
+from mstar.client import MStarClient
+
+client = MStarClient("http://127.0.0.1:8000")
+reply = client.generate(
+    text="pick up the cup",
+    images=[Path("exterior.png").read_bytes(), Path("wrist.png").read_bytes()],
+    output_modalities=["action"],
+    robot_state=[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0],
+)
+print(reply.actions)
+```
+
+**curl**
+
+```bash
+curl -s http://127.0.0.1:8000/generate \
+  -F 'text=pick up the cup' \
+  -F 'files=@exterior.png' \
+  -F 'files=@wrist.png' \
+  -F 'output_modalities=action' \
+  -F 'streaming=false' \
+  -F 'model_kwargs={"robot_state": [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0]}' \
+| python3 -c 'import json, sys; print(json.load(sys.stdin)["outputs"]["action"][0]["data"])'
+```
