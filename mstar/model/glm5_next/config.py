@@ -167,9 +167,6 @@ class Glm5NextModelConfig:
     # --- tokens / generation defaults ---
     eos_token_ids: tuple[int, ...] = (154820, 154827, 154829)
     pad_token_id: int = 154820
-    # None: a request that names no max_tokens may run to the end of the window,
-    # as in vLLM; check_stop ends each request where its prompt leaves no room.
-    max_output_tokens: int | None = None
 
     # --- quantization / serving knobs ---
     # the checkpoint's fp8 e4m3 [128, 128] block scales (``weight_scale_inv``), from config.json
