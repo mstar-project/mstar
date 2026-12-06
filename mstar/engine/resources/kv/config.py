@@ -117,6 +117,10 @@ class KVConfig(ABC):
         window sizes rather than its requests."""
         return None
 
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """`NodeResourceSpec.reserves_footprint` for a pool of this config. False by default."""
+        return False
+
 
 @dataclass(frozen=True)
 class AuxPlanes:
@@ -266,6 +270,12 @@ class PagedKVConfig(KVConfig):
             and (world_size == 1 or self.prefix_cache_tp)
             and (checkpoint_named or bool(self.prefix_cache_salt))
         )
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """Where no drop can free a request's pages (no node rebuilds) and no host pool can take them, as
+        `KVManager._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
+        streams none."""
+        return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_pages=self.cpu_offload_pages > 0)
 
     def place(self, joint: "JointGroups | None", pool: str) -> "ContextParallel | None":
         """This rank's placement of the pool, resolved from ``context_parallel``; None when it is off.
@@ -1002,6 +1012,9 @@ class KVSpec(NodeResourceSpec):
     ) -> str | None:
         """Forwarded to the config, as `apply_yaml_overrides` is: how requests fill a pool is the storage strategy's."""
         return self.config.capacity_problem(self, requests, request, axis_sizes)
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        return self.config.reserves_footprint(rebuilds)
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)

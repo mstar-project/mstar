@@ -21,6 +21,6 @@ EAGER_PREFILL_KEY = "eager"
 
 
 def prefill_capture_key(chunk_starts: Iterable[int]) -> str | None:
-    """The capture key of a prefill step whose rows' chunks start at ``chunk_starts``: None, every capture's, when each
-    row starts its prompt, and `EAGER_PREFILL_KEY` when one starts past 0."""
+    """The capture key of a prefill step whose rows' chunks start at ``chunk_starts``. A step whose rows all start
+    their prompts gets None, the key every capture is taken under; any other gets `EAGER_PREFILL_KEY`."""
     return EAGER_PREFILL_KEY if any(start > 0 for start in chunk_starts) else None
