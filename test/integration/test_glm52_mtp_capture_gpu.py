@@ -129,6 +129,28 @@ def test_captured_mtp_matches_eager_and_plain_decode(tmp_path, monkeypatch, eage
         assert streams[True][rid] == ref, ("captured", rid, streams[True][rid], ref)
 
 
+def test_a_captured_sampled_verify_draws_what_eager_draws(tmp_path, monkeypatch, eager_capture):
+    """At temperature 1 and one seed, captured == eager MTP: each verify row draws on its filtered
+    probabilities at its request's seed and offset, which a replay reads as an eager step does. The
+    sampled stream isn't the greedy one, so the steps did sample."""
+    monkeypatch.setattr(AcceleratorGraphRunner, "CAPTURE_BATCH_SIZES", [1, 2, 4])
+    monkeypatch.setattr(Glm52LLMSubmodule, "MTP_CAPTURE_BATCH_SIZES", [1, 2, 4])
+    streams = {}
+    for capture, temperature in ((False, 0.0), (False, 1.0), (True, 1.0)):
+        ckpt = tmp_path / f"t{temperature:g}-{int(capture)}"
+        ckpt.mkdir()
+        model, submodule = _load(ckpt, monkeypatch, fp8=False, cfg_overrides={**_mtp_cfg(3), **eager_capture})
+        node = _MtpNode(model, submodule, capture=capture, prompts=PROMPTS, temperature=temperature)
+        if capture:
+            assert node.cg.any_graphs and node.cg.dropped_buckets == []
+        streams[capture, temperature] = node.generate()
+        node.close()
+    for rid, eager in streams[False, 1.0].items():
+        assert len(eager) == MAX_TOKENS, (rid, eager)
+        assert streams[True, 1.0][rid] == eager, ("captured", rid, streams[True, 1.0][rid], eager)
+    assert streams[False, 1.0] != streams[False, 0.0], "temperature 1 drew the greedy streams"
+
+
 def test_padded_capture_rows_leave_real_seeds_alone(tmp_path, monkeypatch, eager_capture):
     """A batch of two replayed in the bs-4 bucket: the padding rows write the sink slot, so
     the real requests' seeds and streams are the unpadded ones."""
