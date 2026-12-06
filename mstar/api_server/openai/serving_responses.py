@@ -26,8 +26,9 @@ Where the APIs differ:
 
 from __future__ import annotations
 
-from mstar.api_server.openai import reply
+from mstar.api_server.openai import glm_chat, reply
 from mstar.api_server.openai._util import now, rid, sse
+from mstar.api_server.openai.adapters import ChatLimits
 from mstar.api_server.openai.protocol import ChatCompletionRequest
 
 _FIELDS = {"model", "input", "instructions", "tools", "tool_choice", "parallel_tool_calls", "max_output_tokens",
@@ -42,15 +43,16 @@ _OFF = {"previous_response_id": (None,), "conversation": (None,), "prompt": (Non
 _EFFORT_RANK = {"minimal": 0, "low": 0, "medium": 1, "high": 2, "xhigh": 3}
 
 
-def to_chat_request(body, efforts: tuple[str, ...]) -> ChatCompletionRequest:
+def to_chat_request(body, efforts: tuple[str, ...], limits: ChatLimits | None = None) -> ChatCompletionRequest:
     """The chat request a Responses request asks for. ``efforts`` are the
-    template's reasoning levels, least first."""
+    template's reasoning levels, least first; ``limits`` the served model's,
+    which cap what the request lists as they cap a chat."""
     if not isinstance(body, dict):
         raise ValueError("the request body must be a JSON object")
     unknown = sorted(set(body) - _FIELDS)
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
-    _check_counts(body)
+    _check_counts(body, limits or ChatLimits())
     for key, off in _OFF.items():
         if body.get(key) not in off:
             raise ValueError(f"{key}={body[key]!r} is not served: responses are stateless and not stored")
@@ -87,18 +89,20 @@ def to_chat_request(body, efforts: tuple[str, ...]) -> ChatCompletionRequest:
     return ChatCompletionRequest(**chat)
 
 
-def _check_counts(body: dict) -> None:
-    """Refuses a request past ``reply``'s caps before it is translated."""
+def _check_counts(body: dict, limits: ChatLimits) -> None:
+    """Refuses a request past the chat's caps (``glm_chat.caps``) before it is
+    translated: input items, tools and content parts in all."""
+    (max_items, max_tools, max_parts), why = glm_chat.caps(limits.max_items)
     items = body.get("input") if isinstance(body.get("input"), list) else []
-    if len(items) > reply.MAX_ITEMS:
-        raise ValueError(f"input takes at most {reply.MAX_ITEMS} items; got {len(items)}")
+    if len(items) > max_items:
+        raise ValueError(f"input takes at most {max_items} items{why}; got {len(items)}")
     tools = body.get("tools")
-    if isinstance(tools, list) and len(tools) > reply.MAX_TOOLS:
-        raise ValueError(f"tools takes at most {reply.MAX_TOOLS} tools; got {len(tools)}")
+    if isinstance(tools, list) and len(tools) > max_tools:
+        raise ValueError(f"tools takes at most {max_tools} tools{why}; got {len(tools)}")
     parts = sum(len(item[key]) for item in items if isinstance(item, dict)
                 for key in ("content", "summary", "output") if isinstance(item.get(key), list))
-    if parts > reply.MAX_BLOCKS:
-        raise ValueError(f"a request takes at most {reply.MAX_BLOCKS} content parts in all; got {parts}")
+    if parts > max_parts:
+        raise ValueError(f"a request takes at most {max_parts} content parts in all{why}; got {parts}")
 
 
 def _parts_text(content, where: str) -> str:
@@ -231,8 +235,9 @@ def _reasoning(reasoning, efforts: tuple[str, ...]) -> dict:
 
 
 async def create_response(api, model_name, adapter, body, raw_request=None):
-    req = to_chat_request(body, adapter.reasoning_efforts)
-    args = adapter.chat_to_request(req, api.upload_dir)
+    limits = ChatLimits.of(api.model)
+    req = to_chat_request(body, adapter.reasoning_efforts, limits)
+    args = adapter.chat_to_request(req, api.upload_dir, limits)
     parser = adapter.make_output_parser(req)
     request_id = rid("resp")
     model_name = reply.submit(api, request_id, model_name, req, args)

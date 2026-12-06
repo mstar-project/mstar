@@ -3,7 +3,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::adapters::{py_value_repr, truthy, OpenAIAdapter};
+use crate::adapters::{chat_caps, py_value_repr, truthy, OpenAIAdapter};
 use crate::protocol::ChatCompletionRequest;
 use crate::translate::{self, Effort};
 
@@ -158,22 +158,20 @@ pub fn to_chat_request(
     serde_json::from_value(Value::Object(chat)).map_err(|e| e.to_string())
 }
 
-/// Refuses a request past the caps (`translate::MAX_*`) before it is translated.
+/// Refuses a request past the chat's caps (`chat_caps`) before it is translated:
+/// input items, tools and content parts in all.
 fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
+    let ([max_items, max_tools, max_parts], why) = chat_caps();
     let empty = Vec::new();
     let items = body.get("input").and_then(Value::as_array).unwrap_or(&empty);
-    if items.len() > translate::MAX_ITEMS {
+    if items.len() > max_items {
         return Err(format!(
-            "input takes at most {} items; got {}",
-            translate::MAX_ITEMS,
+            "input takes at most {max_items} items{why}; got {}",
             items.len()
         ));
     }
-    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > translate::MAX_TOOLS) {
-        return Err(format!(
-            "tools takes at most {} tools; got {n}",
-            translate::MAX_TOOLS
-        ));
+    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > max_tools) {
+        return Err(format!("tools takes at most {max_tools} tools{why}; got {n}"));
     }
     let parts: usize = items
         .iter()
@@ -181,10 +179,9 @@ fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
         .flat_map(|item| ["content", "summary", "output"].map(|key| translate::listed(item, key)))
         .flatten()
         .sum();
-    if parts > translate::MAX_BLOCKS {
+    if parts > max_parts {
         return Err(format!(
-            "a request takes at most {} content parts in all; got {parts}",
-            translate::MAX_BLOCKS
+            "a request takes at most {max_parts} content parts in all{why}; got {parts}"
         ));
     }
     Ok(())

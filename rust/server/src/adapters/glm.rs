@@ -49,22 +49,28 @@ pub fn template_facts() -> &'static TemplateFacts {
     })
 }
 
-/// What one chat may list where the model names no prompt limit (`glm_chat.MAX_*`):
-/// the work before the prompt's token limit (copying, flattening, the template's
-/// render, which goes over each message, tool and past call) is bounded by more
-/// than the body's size.
+/// What one chat, or agent route request, may list where the model names no prompt
+/// limit (`glm_chat.MAX_*`): the work before the prompt's token limit (translating,
+/// copying, flattening, the template's render, which goes over each message, tool
+/// and past call) is bounded by more than the body's size.
 pub const MAX_MESSAGES: usize = 10_000;
 pub const MAX_TOOLS: usize = 1_000;
 pub const MAX_PARTS: usize = 100_000;
 
-/// `glm_chat.check_counts`: the caps on messages, tools, and content parts and past
-/// calls, and the reason a refusal gives. Each is `max_items`, the model's prompt
-/// limit, where it names one: every item renders to at least one token.
+/// `glm_chat.caps`: the caps on messages, tools, and content parts and past calls,
+/// and the reason a refusal gives. Each is `max_items`, the model's prompt limit,
+/// where it names one: every item renders to at least one token.
 fn caps(max_items: Option<usize>) -> ([usize; 3], String) {
     match max_items {
         Some(n) => ([n; 3], format!(", as each takes a token of the model's {n}-token prompt")),
         None => ([MAX_MESSAGES, MAX_TOOLS, MAX_PARTS], String::new()),
     }
+}
+
+/// The served model's `caps` (`chat_template_facts`' `max_items`), which a chat and
+/// the agent routes' requests are held to.
+pub fn chat_caps() -> ([usize; 3], String) {
+    caps(template_facts().max_items)
 }
 
 /// Without a grammar the prompt can open a call but not hold its name to the
@@ -111,7 +117,7 @@ impl OpenAIAdapter for GlmChat {
 
     /// `glm_chat.check_counts`.
     fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
-        let ([max_messages, max_tools, max_parts], why) = caps(template_facts().max_items);
+        let ([max_messages, max_tools, max_parts], why) = chat_caps();
         if req.messages.len() > max_messages {
             return Err(format!(
                 "a chat takes at most {max_messages} messages{why}; got {}",

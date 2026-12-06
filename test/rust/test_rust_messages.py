@@ -486,11 +486,47 @@ def test_count_tokens_counts_a_prompt_past_the_serving_limit_on_both(model):
     body = {"model": model, "messages": [{"role": "user", "content": "x" * (limit + 1)}]}
     stub = _GlmStub()
     stub.model = real
-    with _glm_stack(model, stub) as (port, _upload):
+    with _glm_stack(model, stub, real) as (port, _upload):
         (status, answer), _, submitted = _rust_answer(port, stub, "/v1/messages/count_tokens", body)
     py = _python_answer("/v1/messages/count_tokens", body, [], "stop", model=real)
     assert (status, answer) == (py.status, json.loads(py.data))
     assert status == 200 and answer["input_tokens"] > limit and submitted is None
+
+
+_ONE_PAST = ", as each takes a token of the model's 8-token prompt; got 9"
+
+
+@pytest.mark.parametrize("path, over, message", [
+    ("/v1/messages", _body(messages=[{"role": "user", "content": "hi"}] * 9),
+     "messages takes at most 8 messages" + _ONE_PAST),
+    ("/v1/messages", _body(tools=[TOOL] * 9), "tools takes at most 8 tools" + _ONE_PAST),
+    ("/v1/messages/count_tokens", {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * 9},
+     "messages takes at most 8 messages" + _ONE_PAST),
+    ("/v1/responses", {"model": "glm52", "input": [{"role": "user", "content": "hi"}] * 9},
+     "input takes at most 8 items" + _ONE_PAST),
+])
+def test_the_agent_routes_caps_are_the_loaded_models_prompt_limit_on_both(path, over, message):
+    """The agent routes hold a request to the chat's caps, the loaded model's prompt limit: one past it is
+    refused alike on both frontends, naming it, before anything is counted or submitted, and one fewer is
+    submitted alike. A model naming no limit keeps the constants (REQUEST_CASES' ``*-past-the-cap``)."""
+    from test_rust_glm_chat import _Limited
+
+    pytest.importorskip("pydantic")
+    loaded = _Limited(8)
+    stub = _GlmStub()
+    with _glm_stack("glm52", stub, loaded) as (port, _upload):
+        (status, answer), _, submitted = _rust_answer(port, stub, path, over)
+        py = _python_answer(path, over, [b"ok"], "stop", model=loaded)
+        assert (status, answer) == (py.status, json.loads(py.data))
+        assert status == 400 and answer["error"]["message"] == message
+        assert submitted is None and not py.submitted
+        if path != "/v1/messages/count_tokens":
+            at = {key: value[1:] if isinstance(value, list) and len(value) == 9 else value
+                  for key, value in over.items()}
+            (status, _), _, submitted = _rust_answer(port, stub, path, at)
+            py = _python_answer(path, at, [b"ok"], "stop", model=loaded)
+            assert (status, py.status) == (200, 200)
+            assert submitted is not None and len(py.submitted) == 1
 
 
 def test_count_tokens_checks_the_lora_adapter_on_both():

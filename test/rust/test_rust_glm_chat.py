@@ -338,6 +338,9 @@ class _CountingModel:
         kwargs = {k: model_kwargs[k] for k in sorted(model_kwargs)}
         return len(json.dumps([text, input_modalities, output_modalities, parts, kwargs], ensure_ascii=False))
 
+    def prompt_limit(self):
+        return None
+
 
 # what differs per request, per frontend: timestamps, and ids, which are held to
 # the same relations (an item_id names the item whose id it is, a call_id the call)

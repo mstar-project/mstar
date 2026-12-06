@@ -14,9 +14,9 @@
 
 A failed reply has no ``Finish``.
 
-``template_level`` and the caps are the request side the two agent routes
-share: the template's reasoning level for the effort a client names, and what
-one request may list.
+``template_level`` is the request side the two agent routes share: the
+template's reasoning level for the effort a client names. What one request may
+list is the chat's caps (``glm_chat.caps``).
 """
 
 from __future__ import annotations
@@ -212,14 +212,6 @@ def _passed(deltas: list[dict], matcher: StopMatcher | None, out: list) -> tuple
         if "tool_calls" in d:
             called = called or any("id" in c for c in d["tool_calls"])
     return None, called
-
-
-# What one Messages or Responses request may list, checked before it is
-# translated, the same on both frontends (translate.rs): messages or input
-# items, content blocks or parts in all, and tools (tool references in all too,
-# each of which the template expands into a tool's definition). The body's size
-# alone left translation and the template's render unbounded in the count.
-MAX_ITEMS, MAX_BLOCKS, MAX_TOOLS = 10_000, 100_000, 1_000
 
 
 def refuse_bool_numbers(body: dict, keys) -> None:

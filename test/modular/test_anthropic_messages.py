@@ -43,7 +43,8 @@ class _StubAPI:
     def __init__(self, model_name):
         self.model_name = model_name
         self.served_models = ServedModels.of(model_name, None)
-        self.model = types.SimpleNamespace()
+        self.limit = None  # the loaded model's prompt limit
+        self.model = types.SimpleNamespace(prompt_limit=lambda: self.limit)
         self.upload_dir = "/nonexistent"
         self.last_submit = None
         self.next_chunks: list = []
@@ -334,6 +335,24 @@ def test_what_cannot_be_served_is_an_anthropic_400(client_and_stub, body, messag
     err = r.json()
     assert err["type"] == "error" and err["error"]["type"] == "invalid_request_error"
     assert message in err["error"]["message"]
+
+
+@pytest.mark.parametrize("path, body, message", [
+    ("/v1/messages", _body(messages=[{"role": "user", "content": "hi"}] * 9), "messages takes at most 8 messages"),
+    ("/v1/messages", _body(tools=[WEATHER] * 9), "tools takes at most 8 tools"),
+    ("/v1/messages/count_tokens", {"model": "glm-5.2", "messages": [{"role": "user", "content": "hi"}] * 9},
+     "messages takes at most 8 messages"),
+    ("/v1/responses", {"model": "glm-5.2", "input": [{"role": "user", "content": "hi"}] * 9},
+     "input takes at most 8 items"),
+])
+def test_an_agent_request_is_capped_by_the_loaded_models_prompt_limit(client_and_stub, path, body, message):
+    """The chat's caps (``glm_chat.caps``): one past the prompt limit is refused, naming it, before it is
+    translated, counted or submitted; with no limit the constants above hold."""
+    client, stub = client_and_stub
+    stub.limit = 8
+    r = client.post(path, json=body)
+    assert r.status_code == 400 and stub.last_submit is None
+    assert r.json()["error"]["message"] == message + ", as each takes a token of the model's 8-token prompt; got 9"
 
 
 def test_a_model_without_the_api_is_an_anthropic_404(client_and_stub):

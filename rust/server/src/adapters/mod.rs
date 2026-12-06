@@ -44,7 +44,7 @@ mod video;
 
 pub use asr::*;
 pub use chat::*;
-pub use glm::GlmChat;
+pub use glm::{chat_caps, GlmChat};
 pub use images::*;
 pub use messages::flatten_messages;
 use messages::*;

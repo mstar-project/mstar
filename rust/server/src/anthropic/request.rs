@@ -3,7 +3,7 @@
 
 use serde_json::{json, Map, Value};
 
-use crate::adapters::{py_type_name, py_value_repr, truthy, OpenAIAdapter};
+use crate::adapters::{chat_caps, py_type_name, py_value_repr, truthy, OpenAIAdapter};
 use crate::protocol::ChatCompletionRequest;
 use crate::reply::MAX_STOP_CHARS;
 use crate::translate::{self, Effort};
@@ -159,22 +159,21 @@ pub fn to_chat_request(
     })
 }
 
-/// Refuses a request past the caps (`translate::MAX_*`) before it is translated.
+/// Refuses a request past the chat's caps (`chat_caps`) before it is translated:
+/// messages, tools, content blocks in all, and tool references in all, each of
+/// which the template expands into a tool's definition.
 fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
+    let ([max_messages, max_tools, max_blocks], why) = chat_caps();
     let empty = Vec::new();
     let messages = body.get("messages").and_then(Value::as_array).unwrap_or(&empty);
-    if messages.len() > translate::MAX_ITEMS {
+    if messages.len() > max_messages {
         return Err(format!(
-            "messages takes at most {} messages; got {}",
-            translate::MAX_ITEMS,
+            "messages takes at most {max_messages} messages{why}; got {}",
             messages.len()
         ));
     }
-    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > translate::MAX_TOOLS) {
-        return Err(format!(
-            "tools takes at most {} tools; got {n}",
-            translate::MAX_TOOLS
-        ));
+    if let Some(n) = translate::listed(body, "tools").filter(|&n| n > max_tools) {
+        return Err(format!("tools takes at most {max_tools} tools{why}; got {n}"));
     }
     let (mut blocks, mut refs) = (0, 0);
     let contents = std::iter::once(body.get("system")).chain(messages.iter().map(|m| m.get("content")));
@@ -193,16 +192,14 @@ fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
             }
         }
     }
-    if blocks > translate::MAX_BLOCKS {
+    if blocks > max_blocks {
         return Err(format!(
-            "a request takes at most {} content blocks in all; got {blocks}",
-            translate::MAX_BLOCKS
+            "a request takes at most {max_blocks} content blocks in all{why}; got {blocks}"
         ));
     }
-    if refs > translate::MAX_TOOLS {
+    if refs > max_tools {
         return Err(format!(
-            "tool results take at most {} tool references in all; got {refs}",
-            translate::MAX_TOOLS
+            "tool results take at most {max_tools} tool references in all{why}; got {refs}"
         ));
     }
     Ok(())

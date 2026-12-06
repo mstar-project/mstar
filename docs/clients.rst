@@ -800,8 +800,9 @@ Messages stream has no ``message_stop``, and a Responses stream ends in ``respon
   not know, images and documents (the model reads text), server tools, a reply prefilled with
   a final assistant turn, what needs stored state (``previous_response_id``,
   ``store: true``, ``background``), a boolean where a number goes, and an integer past 64
-  bits. A request lists at most 10,000 messages or input items, 100,000 content blocks or
-  parts in all, and 1,000 tools or tool references. ``/v1/messages`` drops ``metadata`` and a
+  bits. As a chat, a request lists no more messages or input items, content blocks or parts
+  in all, or tools and tool references than the served prompt limit has tokens, and a
+  ``count_tokens`` request too; the 400 names the limit. ``/v1/messages`` drops ``metadata`` and a
   block's ``cache_control`` (a top-level ``cache_control`` is a field it does not know);
   ``/v1/responses`` echoes ``metadata`` in the response and drops ``prompt_cache_key``,
   ``client_metadata``, ``user``, ``safety_identifier`` and ``stream_options``.

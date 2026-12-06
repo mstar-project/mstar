@@ -34,8 +34,9 @@ from __future__ import annotations
 import asyncio
 import json
 
-from mstar.api_server.openai import reply
+from mstar.api_server.openai import glm_chat, reply
 from mstar.api_server.openai._util import rid, sse
+from mstar.api_server.openai.adapters import ChatLimits
 from mstar.api_server.openai.protocol import ChatCompletionRequest
 from mstar.utils.threads import ThreadPool
 
@@ -69,17 +70,18 @@ def error_body(status: int, message: str) -> dict:
     return {"type": "error", "error": {"type": error_type(status), "message": message}}
 
 
-def to_chat_request(body, *, counting: bool = False,
-                    efforts: tuple[str, ...] = ()) -> tuple[ChatCompletionRequest, list[str]]:
+def to_chat_request(body, *, counting: bool = False, efforts: tuple[str, ...] = (),
+                    limits: ChatLimits | None = None) -> tuple[ChatCompletionRequest, list[str]]:
     """The chat request a Messages request asks for, and its stop sequences.
     ``counting`` reads a ``count_tokens`` body, which has no ``max_tokens``.
-    ``efforts`` are the template's reasoning levels, least first."""
+    ``efforts`` are the template's reasoning levels, least first; ``limits``
+    the served model's, which cap what the request lists as they cap a chat."""
     if not isinstance(body, dict):
         raise ValueError("the request body must be a JSON object")
     unknown = sorted(set(body) - (_COUNT_FIELDS if counting else _FIELDS))
     if unknown:
         raise ValueError(f"unsupported field(s) {unknown}")
-    _check_counts(body)
+    _check_counts(body, limits or ChatLimits())
     # the model names a LoRA adapter as on chat completions; with none served any name runs the model
     chat: dict = {"model": body.get("model"),
                   "messages": _system(body.get("system")) + _messages(body.get("messages"))}
@@ -116,14 +118,17 @@ def to_chat_request(body, *, counting: bool = False,
     return ChatCompletionRequest(**chat), stops
 
 
-def _check_counts(body: dict) -> None:
-    """Refuses a request past ``reply``'s caps before it is translated."""
+def _check_counts(body: dict, limits: ChatLimits) -> None:
+    """Refuses a request past the chat's caps (``glm_chat.caps``) before it is
+    translated: messages, tools, content blocks in all, and tool references in
+    all, each of which the template expands into a tool's definition."""
+    (max_messages, max_tools, max_blocks), why = glm_chat.caps(limits.max_items)
     messages = body.get("messages") if isinstance(body.get("messages"), list) else []
-    if len(messages) > reply.MAX_ITEMS:
-        raise ValueError(f"messages takes at most {reply.MAX_ITEMS} messages; got {len(messages)}")
+    if len(messages) > max_messages:
+        raise ValueError(f"messages takes at most {max_messages} messages{why}; got {len(messages)}")
     tools = body.get("tools")
-    if isinstance(tools, list) and len(tools) > reply.MAX_TOOLS:
-        raise ValueError(f"tools takes at most {reply.MAX_TOOLS} tools; got {len(tools)}")
+    if isinstance(tools, list) and len(tools) > max_tools:
+        raise ValueError(f"tools takes at most {max_tools} tools{why}; got {len(tools)}")
     blocks = refs = 0
     for content in [body.get("system"), *(m.get("content") for m in messages if isinstance(m, dict))]:
         if not isinstance(content, list):
@@ -134,10 +139,10 @@ def _check_counts(body: dict) -> None:
             if isinstance(inner, list):
                 blocks += len(inner)
                 refs += sum(isinstance(b, dict) and b.get("type") == "tool_reference" for b in inner)
-    if blocks > reply.MAX_BLOCKS:
-        raise ValueError(f"a request takes at most {reply.MAX_BLOCKS} content blocks in all; got {blocks}")
-    if refs > reply.MAX_TOOLS:
-        raise ValueError(f"tool results take at most {reply.MAX_TOOLS} tool references in all; got {refs}")
+    if blocks > max_blocks:
+        raise ValueError(f"a request takes at most {max_blocks} content blocks in all{why}; got {blocks}")
+    if refs > max_tools:
+        raise ValueError(f"tool results take at most {max_tools} tool references in all{why}; got {refs}")
 
 
 def _text(blocks, where: str) -> str:
@@ -362,8 +367,9 @@ def _thinking(thinking, max_tokens) -> bool | None:
 
 
 async def create_message(api, model_name, adapter, body, raw_request=None):
-    req, stops = to_chat_request(body, efforts=adapter.reasoning_efforts)
-    args = adapter.chat_to_request(req, api.upload_dir)
+    limits = ChatLimits.of(api.model)
+    req, stops = to_chat_request(body, efforts=adapter.reasoning_efforts, limits=limits)
+    args = adapter.chat_to_request(req, api.upload_dir, limits)
     parser = adapter.make_output_parser(req)
     request_id = rid("msg")
     model_name = reply.submit(api, request_id, model_name, req, args)
@@ -379,13 +385,15 @@ async def create_message(api, model_name, adapter, body, raw_request=None):
 async def count_tokens(api, adapter, body) -> dict:
     """``input_tokens`` of the prompt a Messages request renders, past the
     model's serving limit too (``prompt_tokens``). Translated and counted on
-    the counting threads."""
+    the counting threads. A request listing more than the prompt limit is
+    refused as generation refuses it (``ChatLimits``): it could not fit."""
     return {"input_tokens": await on_counting_threads(_count, api, adapter, body)}
 
 
 def _count(api, adapter, body) -> int:
-    req, _ = to_chat_request(body, counting=True, efforts=adapter.reasoning_efforts)
-    args = adapter.chat_to_request(req, api.upload_dir)
+    limits = ChatLimits.of(api.model)
+    req, _ = to_chat_request(body, counting=True, efforts=adapter.reasoning_efforts, limits=limits)
+    args = adapter.chat_to_request(req, api.upload_dir, limits)
     # the LoRA adapter its model names is checked as generation checks it; the
     # count is the prompt's, whichever adapter would run it
     api.lora_kwargs(req.model, args.model_kwargs)
