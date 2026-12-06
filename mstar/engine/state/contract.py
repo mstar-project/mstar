@@ -263,16 +263,29 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
+    """Attention with the model's query heads. With ``distance_bias``, each read also passes ``distance_bias``,
+    (tokens, q_heads, ``distance_bias``), whose entry d adds to the score of the key at distance d (the query's
+    position minus the key's) before ``scale``, as a learned relative position does, and nothing past the last entry.
+    With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more logit per query that joins the softmax and
+    weighs no value. Either one runs only on an array that keeps entries in pages, through `Causal` or `Window`; the
+    bounded KV takes its own ``distance_bias`` as a read argument without declaring one (`Window`)."""
+
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
+    distance_bias: int | None = None    # the distances each read's bias covers; None: no bias
+    sinks: bool = False    # each read passes a sink logit per query and head
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
+        if self.distance_bias is not None and not _is_positive(self.distance_bias):
+            raise ValueError(f"{where}.distance_bias must be None or a positive int, got {self.distance_bias!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -281,6 +294,12 @@ class Attend(Op):
                              f"got {k.dtype}, {v.dtype} and {k.shard}, {v.shard}")
         if self.q_heads % k.shape[0]:
             raise ValueError(f"{where}: q_heads {self.q_heads} is not a multiple of k's {k.shape[0]} heads")
+
+    @property
+    def read_args(self) -> frozenset[str]:
+        """The arguments beyond ``q`` that each read through this op passes."""
+        return frozenset(({"distance_bias"} if self.distance_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()))
 
 
 @dataclass(frozen=True, kw_only=True)

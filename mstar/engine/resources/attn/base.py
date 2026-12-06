@@ -28,7 +28,7 @@ from mstar.engine.resources.context_parallel import (
     TPContextParallelWrapper,
     TPPlacement,
 )
-from mstar.engine.resources.kv.config import KVConfig, KVGroup, PagedKVConfig, RingKVConfig
+from mstar.engine.resources.kv.config import KVConfig, KVGroup, KVLayout, PagedKVConfig, RingKVConfig
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import HostLens, PagedIndptrs
 from mstar.engine.resources.sequence_shard import (
@@ -60,6 +60,7 @@ _BACKEND_KV_CONFIG: dict[AttnBackend, type[KVConfig]] = {
     AttnBackend.FLEX: RingKVConfig,
     AttnBackend.XPU_PAGED: PagedKVConfig,
     AttnBackend.AITER: PagedKVConfig,
+    AttnBackend.REL_BIAS: PagedKVConfig,
 }
 
 
@@ -185,7 +186,9 @@ def flashinfer_kwargs(kv_config: KVConfig, backend: str, decode_tensor_cores: bo
 
 # backends whose kernels take 16-bit floats only: FlashInfer, and FlashAttention-3
 # (AITER on ROCm), or FlashInfer where it can't run, for dense
-HALF_ONLY_BACKENDS = frozenset({AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.DENSE})
+HALF_ONLY_BACKENDS = frozenset({
+    AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.DENSE, AttnBackend.REL_BIAS,
+})
 
 
 def refuse_kernel_dtype(dtype: torch.dtype, backend: AttnBackend, resource_key: str, device: torch.device) -> None:
@@ -322,10 +325,13 @@ class AttentionManager(AttentionResource):
     def _refuse_unread(spec: AttentionSpec, backend: AttnBackend) -> None:
         """A backend that ignores ``sliding_window`` or ``sm_scale`` would attend
         with the wrong mask or scale; refuse the spec instead."""
-        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA)
+        reads_scale = (AttnBackend.FLASHINFER, AttnBackend.FLASHINFER_MLA, AttnBackend.REL_BIAS)
+        reads_bias = (AttnBackend.REL_BIAS,)
         for name, set_, readers in (
-            ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER,)),
+            ("sliding_window", spec.config.sliding_window is not None, (AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)),
             ("sm_scale", spec.config.sm_scale is not None, reads_scale),
+            ("distance_bias", spec.config.distance_bias is not None, reads_bias),
+            ("sinks", spec.config.sinks, reads_bias),
         ):
             if set_ and backend not in readers:
                 raise ValueError(
@@ -350,6 +356,10 @@ class AttentionManager(AttentionResource):
 
     @classmethod
     def _build_backend(cls, spec: AttentionSpec, info: EngineResourceInfo):
+        if spec.config.backend is AttnBackend.REL_BIAS or (
+            spec.config.backend is AttnBackend.AUTO and (spec.config.distance_bias is not None or spec.config.sinks)
+        ):
+            return cls._build_rel_bias(spec, info)
         window = spec.config.sliding_window
         if spec.config.backend is not AttnBackend.AUTO:
             # a named backend that would ignore the window or the scale is refused before
@@ -548,6 +558,40 @@ class AttentionManager(AttentionResource):
                 kv_config=kv_config,
             )
         raise ValueError(f"Unknown attention backend {backend!r}")
+
+    @classmethod
+    def _build_rel_bias(cls, spec: AttentionSpec, info: EngineResourceInfo):
+        """`AttnBackend.REL_BIAS`, which AUTO is for an attention that declares a distance bias or
+        sinks: the one backend whose kernel takes them, on any accelerator Triton runs on."""
+        kv_config = info.dependency(spec.config.kv_cache).config
+        if not isinstance(kv_config, PagedKVConfig) or kv_config.layout is not KVLayout.NHD:
+            raise TypeError(f"attention backend 'rel_bias' reads a paged NHD pool, and KV resource "
+                            f"{spec.config.kv_cache!r} holds a {type(kv_config).__name__}")
+        refused = [name for name, set_ in (
+            ("splits", bool(spec.config.splits)),
+            ("decode_fmha", spec.config.decode_fmha),
+            ("context_parallel on its pool", kv_config.context_parallel),
+            ("a sequence shard over its node", spec.shard_key is not None),
+        ) if set_]
+        if refused:
+            raise ValueError(f"attention {spec.resource_key!r} runs the rel_bias backend, which takes none of: "
+                             f"{', '.join(refused)}")
+        kv_config.shard(info.head_shards)
+        dtype = cls._planned_dtype(spec, info, kv_config)
+        refuse_kernel_dtype(dtype, AttnBackend.REL_BIAS, spec.resource_key, info.device)
+        from mstar.engine.resources.attn.rel_bias import RelBiasAttentionManager
+
+        return RelBiasAttentionManager(
+            kv_cache=spec.config.kv_cache,
+            device=info.device,
+            dtype=dtype,
+            kv_config=kv_config,
+            distance_bias=spec.config.distance_bias,
+            sinks=spec.config.sinks,
+            sliding_window=spec.config.sliding_window,
+            layers=spec.config.layers,
+            sm_scale=spec.config.sm_scale,
+        )
 
     @property
     def requires_kv_write(self) -> bool:
