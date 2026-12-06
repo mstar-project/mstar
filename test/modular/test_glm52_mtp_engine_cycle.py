@@ -717,7 +717,7 @@ def test_a_rejected_block_s_index_keys_are_never_in_reach(monkeypatch):
     def picked(self, plane, q, w, label=None):
         ctx = self.current(label)
         table = ctx.pages.tolist()
-        reach = max(ctx.host_pos)
+        reach = max(ctx.host.pos)
         for slot in state["stale"] - state["written"]:
             position = table.index(slot // page) * page + slot % page
             assert position > reach, f"rejected row at {position} within reach of a row at {reach}"

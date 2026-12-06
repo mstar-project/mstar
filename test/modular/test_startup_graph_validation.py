@@ -1052,8 +1052,10 @@ def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeyp
 OVERSUBSCRIBED: dict[str, str] = {
     "glm52_tp8_longctx.yaml": "the pool holds about one 256k-token request beside ~96 GB of weights a rank, and "
                               "short requests run beside a long one",
+    "glm52_tp8_longctx_mtp.yaml": "glm52_tp8_longctx.yaml's pool, with drafting",
     "glm5_next_tp8_longctx.yaml": "the pool holds one 1M-token request and ~100k tokens of others beside the weights, "
                                   "and its 64 KDA slots let short requests run beside a long one",
+    "glm5_next_tp8_longctx_mtp.yaml": "glm5_next_tp8_longctx.yaml's pool, with drafting",
 }
 
 

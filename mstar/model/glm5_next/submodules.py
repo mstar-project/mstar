@@ -347,6 +347,7 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
         return prefill_capture_key((per_request_input_metadata or {}).values(), mid_prompt_eager=self.mtp_k > 0)
+
     def _check_mtp_sampling(self, fwd_info: CurrentForwardPassInfo) -> None:
         """MTP verifies by argmax: refuse what it would silently ignore."""
         cfg = fwd_info.resource_configs.get(SAMPLER) if fwd_info.resource_configs else None
