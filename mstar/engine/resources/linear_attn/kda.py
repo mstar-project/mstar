@@ -222,7 +222,7 @@ class KDAManager(LinearAttnManager):
             # the kernels store each snapshot themselves, through no checkpoint buffer, and only
             # the state and conv tail, at a chunk end
             self._pool.bind_snapshot_writer(
-                buffered=False, blocks=("state", "conv"), chunk=getattr(self.kernels, "chunk", 1),
+                buffered=False, blocks=("state", "conv"), chunk=self.kernels.chunk,
             )
 
     # Step lifecycle

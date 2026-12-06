@@ -146,9 +146,9 @@ class RecurrentAddressing:
 
 
 class RecurrentStatePool(Resource):
-    # it reads the KV pool only to key prefix snapshots, which are off above one rank. Its heads
-    # shard over TP alone, so every SP replica of a slot holds the same state, which a split step
-    # leaves alike on every one (`linear_attn.base`)
+    # it reads the KV pool only to key prefix snapshots, which it refuses beside a placed one
+    # (`bind_kv`). Its heads shard over TP alone, so every SP replica of a slot holds the same state,
+    # which a split step leaves alike on every one (`linear_attn.base`)
     supports_context_parallel = True
     supports_split_steps = True
     # the node's planner and this pool's table of slots, once bound
@@ -830,7 +830,15 @@ class RecurrentStatePool(Resource):
 
     def bind_kv(self, kv: "KVManager") -> None:
         """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names.
-        A pool with no snapshot slots keys none."""
+        A pool with no snapshot slots keys none. One with them refuses a ``kv`` placed over the
+        node's SP ranks: the node splits a long prefill over them, and a split step writes no
+        snapshots (`linear_attn.base`)."""
+        if self.config.prefix_slots and kv.placement is not None:
+            raise ValueError(
+                f"recurrent state pool {self._name!r} keeps prefix snapshots (prefix_slots), and KV pool "
+                f"{self.config.kv_cache!r} places its positions over the SP ranks (context_parallel), whose split "
+                "steps write none; set prefix_slots to 0, or turn prefix_cache_tp or context_parallel off"
+            )
         self._kv = kv if self.config.prefix_slots else None
         if self._kv is not None:
             kv.bind_snapshots(self)
@@ -941,8 +949,9 @@ class RecurrentStatePool(Resource):
         return lease
 
     def lease_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> CachedSnapshot | None:
-        """On rank 0 of a TP node, the snapshot the request restores, leased as its step is sent
-        off the KV cache's lease. The followers reserve the same snapshot writes off its hit."""
+        """On rank 0 of a TP node, the snapshot the request restores, leased off the KV cache's lease when the
+        micro scheduler measures a chunkable row (`Engine.unserved_len`), or else when its step is sent; the send
+        then gets back the lease taken first. The followers reserve the same snapshot writes off its hit."""
         kv = self._kv
         if kv is None or self._world_size == 1:
             return None
@@ -958,7 +967,7 @@ class RecurrentStatePool(Resource):
                 if not self._can_restore(rid, label):
                     return None
                 lease = self._take_snapshot(rid, label, keys, hit)
-        return CachedSnapshot(-1 if lease.slot is None else lease.slot, lease.tokens, lease.hit)
+        return CachedSnapshot(lease.slot, lease.tokens, lease.hit)
 
     def adopt_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str, lease: CachedSnapshot, caught_up: bool,
@@ -974,22 +983,22 @@ class RecurrentStatePool(Resource):
                 f"recurrent state pool {self._name!r}: rank 0 leased a snapshot for {rid}, whose "
                 "walk this rank's pool keeps none for"
             )
-        key = kv.chain_key(rid, label, tokens // kv.config.tokens_per_page) if slot >= 0 else None
+        key = kv.chain_key(rid, label, tokens // kv.config.tokens_per_page) if slot is not None else None
         with self._lock:
             if rid in self._leases or (rid, label) in self._restores:
                 return True
             found = self._snap_by_key.get(key) if key is not None else None
-            ready = rid in self._slots and (slot < 0 or found is not None)
+            ready = rid in self._slots and (slot is None or found is not None)
             if not ready and not caught_up:
                 return False
-            if not self._can_restore(rid, label) or (slot >= 0 and found != slot):
+            if not self._can_restore(rid, label) or (slot is not None and found != slot):
                 raise RuntimeError(
                     f"recurrent state pool {self._name!r}: rank 0 leased snapshot slot {slot} "
                     f"({tokens} tokens) for {rid}/{label}; this rank holds {found} under its key"
                 )
-            if slot >= 0:
+            if slot is not None:
                 self._snap_refs[slot] = self._snap_refs.get(slot, 0) + 1
-            self._leases[rid] = SnapshotLease(label, None if slot < 0 else slot, tokens, hit)
+            self._leases[rid] = SnapshotLease(label, slot, tokens, hit)
         return True
 
     def release_cached_prefix(self, rid: str, node_name: str, graph_walk: str) -> None:

@@ -165,9 +165,9 @@ class CachedLease:
 @dataclass
 class CachedSnapshot:
     """Rank 0's lease of the recurrent state under a stream's cached prefix, which a TP follower takes as given:
-    the snapshot ``slot`` (-1 where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
+    the snapshot ``slot`` (None where none fits), the ``tokens`` it restores and the KV cache's ``hit`` it was cut
     from."""
-    slot: int
+    slot: int | None
     tokens: int
     hit: int
 
@@ -383,8 +383,9 @@ class Resource(ResidentHooks, ABC):
     def lease_cached_prefix(
         self, rid: str, node_name: str, graph_walk: str,
     ) -> CachedLease | CachedSnapshot | None:
-        """On rank 0 of a TP node, lease the request's cached prefix as its step is sent and
-        return the lease, or None."""
+        """On rank 0 of a TP node, lease the request's cached prefix and return the lease, or None. It leases
+        when the micro scheduler measures a chunkable row (`Engine.unserved_len`), or else when the step is sent;
+        the send then gets back the lease taken first."""
         return None
 
     def adopt_cached_prefix(
