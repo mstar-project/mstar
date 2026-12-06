@@ -5,7 +5,6 @@ use serde_json::{json, Map, Value};
 
 use crate::adapters::{chat_caps, py_type_name, py_value_repr, truthy, OpenAIAdapter};
 use crate::protocol::ChatCompletionRequest;
-use crate::reply::MAX_STOP_CHARS;
 use crate::translate::{self, Effort};
 
 const FIELDS: &[&str] = &[
@@ -36,9 +35,6 @@ const COUNT_FIELDS: &[&str] = &[
     "context_management",
     "output_config",
 ];
-/// The stop matcher scans every stop on each token.
-const MAX_STOPS: usize = 16;
-
 /// Which route's body is read.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Route {
@@ -47,10 +43,9 @@ pub enum Route {
     CountTokens,
 }
 
-/// A Messages request translated onto chat.
+/// A Messages request translated onto chat; its `stop_sequences` are the chat's `stop`.
 pub struct Translated {
     pub chat: ChatCompletionRequest,
-    pub stop_sequences: Vec<String>,
     /// `thinking.display: "omitted"`: the reply's thinking blocks go out empty.
     pub omit_thinking: bool,
 }
@@ -121,18 +116,15 @@ pub fn to_chat_request(
         chat.insert("clear_thinking".into(), Value::Bool(false));
     }
     chat.extend(output_config(get("output_config"), adapter)?);
-    let stop_sequences = match body.get("stop_sequences").filter(|s| truthy(s)) {
-        None => Vec::new(),
+    // the chat's stop, which the adapter's stop check reads (`stop_strings`), as on chat
+    match body.get("stop_sequences").filter(|s| truthy(s)) {
+        None => {}
         Some(Value::Array(items))
             if items
                 .iter()
                 .all(|s| s.as_str().is_some_and(|s| !s.is_empty())) =>
         {
-            items
-                .iter()
-                .filter_map(Value::as_str)
-                .map(str::to_string)
-                .collect()
+            chat.insert("stop".into(), Value::Array(items.clone()));
         }
         Some(other) => {
             return Err(format!(
@@ -140,13 +132,6 @@ pub fn to_chat_request(
                 py_value_repr(other)
             ))
         }
-    };
-    if stop_sequences.len() > MAX_STOPS
-        || stop_sequences
-            .iter()
-            .any(|s| s.chars().count() > MAX_STOP_CHARS)
-    {
-        return Err(format!("stop_sequences takes at most {MAX_STOPS} strings of at most {MAX_STOP_CHARS} characters"));
     }
     let chat = serde_json::from_value(Value::Object(chat)).map_err(|e| e.to_string())?;
     let omit_thinking = get("thinking").is_some_and(|t| {
@@ -154,7 +139,6 @@ pub fn to_chat_request(
     });
     Ok(Translated {
         chat,
-        stop_sequences,
         omit_thinking,
     })
 }

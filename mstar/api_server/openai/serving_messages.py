@@ -52,8 +52,6 @@ _FIELDS ={"model", "messages", "system", "max_tokens", "stop_sequences", "stream
 _COUNT_FIELDS = {"model", "messages", "system", "tools", "tool_choice", "thinking", "context_management",
                  "output_config"}
 _EFFORT_RANK = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 3}
-# the stop matcher scans every stop on each token, on the event loop that serves every request
-_MAX_STOPS, _MAX_STOP_CHARS = 16, 256
 
 _STOP_REASONS = {"tool_calls": "tool_use", "length": "max_tokens"}
 
@@ -71,8 +69,8 @@ def error_body(status: int, message: str) -> dict:
 
 
 def to_chat_request(body, *, counting: bool = False, efforts: tuple[str, ...] = (),
-                    limits: ChatLimits | None = None) -> tuple[ChatCompletionRequest, list[str]]:
-    """The chat request a Messages request asks for, and its stop sequences.
+                    limits: ChatLimits | None = None) -> ChatCompletionRequest:
+    """The chat request a Messages request asks for; its stop sequences are the chat's ``stop``.
     ``counting`` reads a ``count_tokens`` body, which has no ``max_tokens``.
     ``efforts`` are the template's reasoning levels, least first; ``limits``
     the served model's, which cap what the request lists as they cap a chat."""
@@ -112,10 +110,10 @@ def to_chat_request(body, *, counting: bool = False, efforts: tuple[str, ...] = 
     stops = body.get("stop_sequences") or []
     if not isinstance(stops, list) or not all(isinstance(s, str) and s for s in stops):
         raise ValueError(f"stop_sequences must be a list of non-empty strings; got {stops!r}")
-    if len(stops) > _MAX_STOPS or any(len(s) > _MAX_STOP_CHARS for s in stops):
-        raise ValueError(f"stop_sequences takes at most {_MAX_STOPS} strings of at most "
-                         f"{_MAX_STOP_CHARS} characters")
-    return ChatCompletionRequest(**chat), stops
+    if stops:
+        # the chat's stop, which the adapter's stop check reads (``stop_strings``), as on chat
+        chat["stop"] = stops
+    return ChatCompletionRequest(**chat)
 
 
 def _check_counts(body: dict, limits: ChatLimits) -> None:
@@ -382,10 +380,12 @@ async def create_message(api, model_name, adapter, body, raw_request=None):
 
 
 def _translated(api, adapter, body):
-    """The chat request ``body`` asks for, its stop sequences, and the submission ``adapter`` builds from it."""
+    """The chat request ``body`` asks for, its stop sequences as the adapter checks a chat's ``stop``
+    (``stop_strings``), and the submission ``adapter`` builds from it."""
     limits = ChatLimits.of(api.model)
-    req, stops = to_chat_request(body, efforts=adapter.reasoning_efforts, limits=limits)
-    return req, stops, adapter.chat_to_request(req, api.upload_dir, limits)
+    req = to_chat_request(body, efforts=adapter.reasoning_efforts, limits=limits)
+    args = adapter.chat_to_request(req, api.upload_dir, limits)
+    return req, adapter.stop_strings(req), args
 
 
 async def count_tokens(api, adapter, body) -> dict:
@@ -398,7 +398,7 @@ async def count_tokens(api, adapter, body) -> dict:
 
 def _count(api, adapter, body) -> int:
     limits = ChatLimits.of(api.model)
-    req, _ = to_chat_request(body, counting=True, efforts=adapter.reasoning_efforts, limits=limits)
+    req = to_chat_request(body, counting=True, efforts=adapter.reasoning_efforts, limits=limits)
     args = adapter.chat_to_request(req, api.upload_dir, limits)
     # the LoRA adapter its model names is checked as generation checks it; the
     # count is the prompt's, whichever adapter would run it

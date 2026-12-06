@@ -107,7 +107,7 @@ pub async fn messages(State(st): State<AppState>, body: Result<Bytes, BytesRejec
         &request_id,
         stream,
         sub.parser,
-        translated.stop_sequences,
+        sub.stops,
         format,
     )
     .await

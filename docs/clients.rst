@@ -769,8 +769,9 @@ refusal in its API's error shape, a body over ``MSTAR_MAX_BODY_MB``, a method ot
 ends with an error event in its API's shape: chat completions then sends ``[DONE]``, a
 Messages stream has no ``message_stop``, and a Responses stream ends in ``response.failed``.
 
-- **Stop strings.** ``stop`` (chat completions, at most 4) and ``stop_sequences`` (Messages,
-  at most 16 of at most 256 characters) match the answer only, not the reasoning or a call's arguments. The first to appear ends
+- **Stop strings.** ``stop`` (chat completions) and ``stop_sequences`` (Messages, which go
+  through chat's ``stop``) take at most 4 of at most 256 characters, and match the answer
+  only, not the reasoning or a call's arguments. The first to appear ends
   the reply before it (``finish_reason: "stop"``, ``stop_reason: "stop_sequence"``, after a
   whole call too) and stops the request in the engine.
 - **Forced calls.** ``tool_choice`` ``"required"`` or a named function (Messages: ``any`` or
