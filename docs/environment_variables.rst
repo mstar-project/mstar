@@ -775,8 +775,8 @@ Worker scheduling
        routes the signal with no tensor (no per-request store, hold or
        cleanup per step). Only nodes that declare the read
        (``DeviceLoopback``: the decode walks of Qwen3.5, Glimmer, Higgs Audio,
-       Qwen3-ASR, the Cosmos3 reasoner, Qwen3-Omni's text-only Thinker and Whisper, which also keeps its timestamp rule state in
-       the sampler's declared loop-back state; the other
+       Qwen3-ASR, the Cosmos3 reasoner, Qwen3-Omni's text-only Thinker,
+       MiniCPM-o's text and TTS decodes, and Whisper; the other
        ``SampledTokenDecoder`` nodes turn it off with
        ``device_loopback = None``) and only when the sampler has graph
        buffers; the sampler keeps the masters for those nodes alone, so a
