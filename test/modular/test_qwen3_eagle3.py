@@ -141,12 +141,16 @@ def test_the_real_drafter_decodes_plain_greedy(ckpt, mode):
 # ── what EAGLE-3 drafts ──
 
 
+@pytest.mark.parametrize("norm_before_residual", [True, False])
 @pytest.mark.parametrize("k", [1, 3])
 @pytest.mark.parametrize("spoil", ["every2", "none", "all"])
-def test_eagle3_drafts_what_a_dense_recomputation_drafts(ckpt, k, spoil):
+def test_eagle3_drafts_what_a_dense_recomputation_drafts(ckpt, tmp_path, k, spoil, norm_before_residual):
     """Every verify step's seed and real drafts are EAGLE-3 recomputed densely over the kept tokens: so the prompt
     step's entries and seed, each block's kept entries, the settle of rejected rows on its layer, the seed at each
-    row's last kept position, the chain's scratch passes and the token map each compute what EAGLE-3 computes."""
+    row's last kept position, the chain's scratch passes and the token map each compute what EAGLE-3 computes. So
+    does a head whose residual skips the norm (``norm_before_residual`` false), which no shipped head is."""
+    if not norm_before_residual:
+        ckpt = ckpt[0], write_eagle3(tmp_path / "unnormed", {"norm_before_residual": False})
     refs = _references(ckpt[0])
     record: list = []
     seeds: list = []
