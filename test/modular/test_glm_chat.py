@@ -2,6 +2,7 @@
 back split into reasoning, content and tool calls, streamed or whole."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -689,6 +690,41 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
     assert ids[-len("get_weather") - 1] == tok.convert_tokens_to_ids("<tool_call>")
     with pytest.raises(ValueError, match="the chat template refused the chat: a tool turn follows a call"):
         render_chat_template(tok, "", None, {"messages": [{"role": "tool", "content": "x"}]}, GLM_TEMPLATE_KWARGS)
+
+
+REFERENCE_GENERATOR = Path(__file__).resolve().parents[2] / "scripts/gen_glm_reply_reference.py"
+
+
+def _reference_generator() -> dict:
+    """``scripts/gen_glm_reply_reference.py``'s globals; its templates render through transformers."""
+    import runpy
+
+    pytest.importorskip("transformers")
+    return runpy.run_path(str(REFERENCE_GENERATOR))
+
+
+@pytest.mark.parametrize("model, thinking", [("glm52", True), ("glm52", False), ("glm5_next", True)])
+def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_messages(model, thinking):
+    """Each assistant turn of a tool loop as the checkpoint's own chat template writes it (vendored beside the
+    reply reference), after the prompt the chat route renders before it: the route's parser for that request
+    reads it as the turn's reasoning, content and calls. GLM's format, not the parser's own record of itself; the
+    reference holds the same turns for the Rust parser."""
+    gen = _reference_generator()
+    turns = list(gen["loop_turns"](model, thinking))
+    assert [m.get("tool_calls") is not None for _, _, m in turns] == [True, False]
+    for body, reply, message in turns:
+        got = _message(adapters.get_adapter(model).make_output_parser(ChatCompletionRequest(**body)), reply)
+        want = gen["expected"](message)
+        assert (got.get("reasoning_content") or "", got["content"] or "") == (want["reasoning"], want["content"])
+        assert [[c["function"]["name"], json.loads(c["function"]["arguments"])] for c in got.get("tool_calls") or []] \
+            == [[name, json.loads(arguments)] for name, arguments in want["calls"]]
+
+
+def test_the_reply_reference_is_what_its_generator_writes():
+    """The cases the Rust parser replays (glm_reply.rs) are regenerated, not edited: what the Python parser and the
+    vendored templates make of them now. A change to either regenerates the file, which the Rust test then reads."""
+    gen = _reference_generator()
+    assert gen["REFERENCE"].read_text() == gen["reference"](), "run scripts/gen_glm_reply_reference.py"
 
 
 class _NoTemplateTokenizer(_RecordingTokenizer):
