@@ -74,6 +74,7 @@ try:  # rust/src/kv_plan.rs; an older build has none
 except ImportError:
     _rust_packed_addressing = None
 from mstar.utils.knobs import kv_chain_lazy_steps, kv_pinned_indptrs
+from mstar.utils.logging_config import REQUEST_LOGGER
 from mstar.utils.profiler import PhaseLaps
 
 if TYPE_CHECKING:
@@ -88,6 +89,8 @@ if TYPE_CHECKING:
     )
 
 logger = logging.getLogger(__name__)
+# each request's admission line, off unless `MSTAR_LOG_REQUESTS=1` or DEBUG turns it on
+request_log = logging.getLogger(REQUEST_LOGGER)
 
 # Off by default: `assert_pages_conserved` walks every stream of every live
 # request after each admit, commit, reset and remove, and after each change to
@@ -806,8 +809,6 @@ class KVManager(AttentionResource):
             self._arena.trail = (0, 0)
         self._device = device
         self._lock = threading.RLock()
-        # the admission lines the next `commit` writes (`_report_admission`)
-        self._reports: list[tuple[str, str, int, int, int]] = []
 
         # (slot, (label, group), capture_len) -> KVPlanState, a view of its slot's buffer
         self._static_plan_states: dict[tuple[int, tuple[str, int], int], KVPlanState] = {}
@@ -1443,32 +1444,24 @@ class KVManager(AttentionResource):
         self._arena.release(copy)
 
     def _report_admission(self, segment: Segment, stream: CacheStream) -> None:
-        """One line per request that a declared stream admitted, with what the admit matched. Called under the lock
-        in `admit`, which runs before the step launches on every rank, so it only records the line, and the `commit`
-        after the launch writes it (`_write_reports`)."""
+        """One line per request that a declared stream admitted, with what the admit matched, at DEBUG on
+        `REQUEST_LOGGER`: it runs under the lock before the step launches, on every rank, where a disabled logger
+        costs nothing. `mstar_prefix_cache_hit_tokens_total` counts the hits for operators."""
         # silent where the cache is closed: the keys are still on the stream,
         # and a line saying nothing matched would read as a miss
         chain = stream.chain
         if self._index is None or chain is None or chain.reported:
             return
         chain.reported = True
-        # the cursor as admitted: the commit indexes a miss's pages and moves it on
-        self._reports.append((segment.request_id, segment.label, chain.cursor, chain.keyed_pages, chain.from_host))
-
-    def _write_reports(self) -> None:
-        """Write the lines `_report_admission` recorded, outside the lock."""
-        if not self._reports:
-            return
-        with self._lock:
-            reports, self._reports = self._reports, []
-        for rid, label, matched, keyed_pages, from_host in reports:
-            logger.info(
-                "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
-                "prompt already cached %s, replica %s",
-                self.name, rid, label, matched, keyed_pages, from_host,
-                bool(matched) and matched == keyed_pages,
-                self._replica,
-            )
+        matched = chain.cursor
+        request_log.debug(
+            "KV %s: %s/%s matched %d of its %d pages, %d from the host, whole "
+            "prompt already cached %s, replica %s",
+            self.name, segment.request_id, segment.label,
+            matched, chain.keyed_pages, chain.from_host,
+            bool(matched) and matched == chain.keyed_pages,
+            self._replica,
+        )
 
     def _take_local_match(
         self, rid: str, stream: CacheStream, published_len: int, rooted: list[bytes] | None,
@@ -3363,8 +3356,6 @@ class KVManager(AttentionResource):
                     self._apply_fork(rid, from_label, to_label)
             if _DEBUG_ASSERTS:
                 self.assert_pages_conserved()
-        # the step has launched, so the lines its admit recorded no longer hold it up
-        self._write_reports()
 
     def _assert_layout(
         self, segment: Segment, stream: CacheStream, touched: list[tuple[int, int]], ctx: StepContext,

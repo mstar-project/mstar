@@ -189,8 +189,9 @@ keys stay as they were) is `test/modular/test_lora_prefix_keys.py`.
 
 On one server, one long prompt is sent greedily, one request at a time: first with
 `prefix_cache: false` once per namespace as the reference, then cached in the order
-base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line
-gives each cached request's hit. Pass, with exit code 0, when:
+base, a, b, a, base, b. The `KV ... <id>/<label> matched N of its M pages` log line,
+at DEBUG on `mstar.requests`, which the run turns on with `MSTAR_LOG_REQUESTS=1`, gives
+each cached request's hit. Pass, with exit code 0, when:
 
 * the first request in each namespace matched 0 pages (no namespace was served another
   one's KV),
