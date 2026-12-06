@@ -335,6 +335,14 @@ class PagedKVConfig(KVConfig):
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
 
+    def block_table_width(self, page_size: int) -> int:
+        """The widest row of pages a stream of this pool holds, in pages of ``page_size``: its own
+        context or override (not the serving config's top-level ``max_seq_len``), and never more
+        than requests can hold, since a stream's pages are distinct pages of the pool. The resident
+        block tables (`KVManager.bind_resident`) and FA3's paged table (`FA3PagedWrapper`) are both
+        this wide, so the one's row is the other's."""
+        return min(-(-self.max_seq_len // page_size), self.request_pages)
+
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
         every group, each window group's under that group's retention."""

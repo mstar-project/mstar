@@ -125,8 +125,6 @@ ALLOWED_IN_FUNCTION = {
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
     ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):
         "the audio block loop's replay, which runs its captured graph; no state call sits behind it",
-    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._broadcast", "disable"):
-        "the TP broadcast of the verdict, which dynamo can't trace in place; no state call sits behind it",
     ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._stage_verdict", "disable"):
         "the model's own verdict mailbox, whose pinned table a captured replay keeps; no state call sits behind it",
     ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._forward_decode", "disable"):

@@ -581,7 +581,9 @@ overrides** in :doc:`serving`.
    - ``walks``: only a write from one of these walks keeps the keys going. A write from
      another walk ends them, and the rest of the label is computed, never served.
    - ``growth``: the ids the label's growth walk samples extend the keys, so a later
-     request that re-sends the reply matches it too.
+     request that re-sends the reply matches it too. An array whose ``verify_span`` is above 1
+     refuses it, since a settle drops part of each reply step's adds; its keys stop at the
+     prompt, which no verify step writes, and a verify step on a keyed walk is refused.
 
    The keys cover the label's first ``keyed_spans`` spans. An ids span is keyed by its
    token ids, a digest span by its file. Each span is its own step unless it sets
@@ -614,6 +616,12 @@ overrides** in :doc:`serving`.
    returns ``None``, which leaves the weights out of the root. A model without a
    checkpoint therefore needs ``prefix_cache_salt`` set to use the cache at all. Without
    one, the engine keeps the cache shut and logs why.
+
+``extra_checkpoints(self) -> tuple[str, ...]``
+   The directories of other weights the cached pages depend on, such as a drafter whose
+   layers are layers of the target's array. The cache hashes each beside the checkpoint,
+   so pages one drafter wrote don't match a deployment of another. The default returns
+   none, which keeps the root as it was; a path that isn't a directory fails at load.
 
 A recurrent layer can't skip tokens: its state after a token is all it keeps of the tokens
 before it. On a node with a recurrent state pool, a hit is cut to the longest snapshot of
@@ -799,6 +807,11 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   entry the row still holds, so it runs on the paged kernel, and on a captured step, beside
   reads on other walks, as Cosmos3's generation steps read their windowed context beside its
   prefill read.
+  ``DraftBlock(hide_last=)`` is a block drafter's mask: it sees what ``Bidirectional()`` sees
+  but the last ``hide_last`` entries the step adds, which only pad the block to the step's span.
+  Each row adds at least ``hide_last`` entries and sees at least one. It runs on FlashInfer's
+  paged kernel, which cuts the hidden keys off its host plan, so every other backend, a resident
+  step, a split step and a context-parallel pool refuse it at startup.
   ``FrameWindow(tokens, frames=, stride=1)`` sees frames of ``tokens`` entries: every
   ``stride``-th of the latest ``frames``, and the step's own frame. An array whose reads are
   all frame windows is held in a ring of frames per session, which a compiled region adds to
@@ -1134,7 +1147,15 @@ The spec types are:
        captured one-token decode rows on FlashInfer's trtllm-gen fmha kernel on Blackwell,
        with no FlashInfer plan per step; a geometry trtllm-gen has no kernel for keeps
        the paged kernel, with a warning. Eager steps and prompt rows stay on the paged
-       kernels. Qwen3.5 declares ``True``. ``sm_scale`` (default
+       kernels. Qwen3.5 declares ``True``. ``verify_backend`` (FlashInfer only) picks
+       the kernel of the verify steps (causal, or a ``DraftBlock`` read's) over a pool
+       whose array declares a ``verify_span`` above 1: ``fa3`` runs them on FlashAttention-3's paged kernel
+       (``FA3PagedWrapper``), which reads each row's KV length on the device, and is
+       refused at startup where it can't run (see :ref:`flash-attn-3`); ``flashinfer``
+       plans them on FlashInfer as any other step; ``auto`` (default) takes FA3 where it
+       runs and FlashInfer elsewhere, logging why. A captured bucket replays only the
+       kind of step it captured.
+       ``sm_scale`` (default
        ``1/sqrt(head_dim)``) sets the softmax scale; FlashInfer and ``FLASHINFER_MLA``
        read it, and the other backends refuse it. ``FLASHINFER_MLA`` is
        Multi-head Latent Attention over a ``KVLayout.MLA`` cache. It needs ``sm_scale``,
@@ -2289,6 +2310,16 @@ methods are:
    this worker speculates into reads, nor the loop-back signal. Startup refuses a
    ``TokenStop.withhold`` that breaks this; a ``StopCheck`` from ``check_stop`` is not
    checked.
+   A decode walk whose steps verify drafts emits a run of tokens a row, which a
+   ``TokenStop`` names as its ``verify_walk`` (with ``runtime_check=False`` and no
+   ``withhold``). The forward returns each row's whole block and its accepted count as the
+   ``verify_tokens`` and ``verify_accepted`` stop buffers, and the block as its ``new_token``
+   row output. The engine's token cut (``mstar/engine/verify_cut.py``) trims each row's output
+   to ``accepted + 1`` tokens, then to its first stop id and the budget its request has left,
+   before anything reads it, and ``check_stop_batched`` reads the cut's verdict. The cut needs
+   the node's sampler on the contract (``Sampler(verify=k)``) and refuses a verify walk inside
+   a combined walk. It counts drafts, accepted drafts and verify rows as the ``mstar_spec_*``
+   metrics (:doc:`metrics`).
 
 ``on_request_added(self, request_id, request_info)`` (optional)
    Called on the worker's main thread when the request reaches the worker, before any of
@@ -2474,6 +2505,12 @@ step does to each array and sampler it touches. The engine expands ``state`` int
   verify step that ends without a ``settle`` raises. The pool and the position counter apply
   the counts at their next admit, or sooner where an offload, a drop or ``position()`` needs
   them.
+  An array whose ``verify_span`` is above 1 takes no read that sees a step whole, since a
+  settle keeps only part of the step's adds, unless the read declares ``scratch_only=True``:
+  it reads only the step's scratch adds of its layer, and nothing it returns feeds an add the
+  step keeps, as a block drafter's layers read their draft block. The handle refuses such a
+  read unless the layer's latest add in the step was scratch (``add(..., keep=False)``), and a
+  layer's reads are scratch-only on every walk or on none.
 - ``SampleStep(apply_penalty=, apply_filters=, prompt_tokens=, kept_rows=)``.
   ``prompt_tokens`` initializes the repetition-penalty mask with the prompt tokens. Only the
   prefill step passes them, because the sampler tracks every token it samples afterwards.
@@ -2683,8 +2720,14 @@ calls, which any other format runs:
    out = attend(self.kv, self.layer, q, k, v)  # the layer's add, then its read, behind one break
 
 ``reads`` may name only the array in ``adds``, and the call refuses an array with ``max_len=0``,
-as ``add_read`` does. The engine picks the kernel or the reference at bind, and a step whose reads
-attend its own ``k`` and ``v`` (a context-parallel pool's multi-token step) runs the reference.
+as ``add_read`` does. An op that adds takes ``keep`` as ``add`` does, and its reference takes a
+keyword-only ``keep=None`` that it passes to its ``add``: ``attend(self.kv, self.layer, q, k, v,
+keep=False)`` is a scratch add, as a drafter's block makes in a verify step. Qwen3's
+``qk_norm_rope_add`` (``mstar/model/components/qwen3_lm.py``) runs ``qk_norm_rope_attend``'s
+kernel over no query heads: an add with no read, for K/V a layer writes and doesn't attend in that
+step, such as a drafter's context, and the pages it writes are bit for bit what the attending op
+writes. The engine picks the kernel or the reference at bind, and a step whose reads attend its own
+``k`` and ``v`` (a context-parallel pool's multi-token step) runs the reference.
 ``target`` says where this step's entries go on the layer. A conformance test holds each kernel to
 its reference on each listed format, what it returns included, and ``MSTAR_KV_DEBUG_ASSERTS=1``
 checks that an eager call writes nothing outside the step's slots.
@@ -2770,8 +2813,9 @@ the signal, so the worker routes it without a tensor and sends the client's copy
 row whose last step did not keep its value on the device (its first decode step, after
 the prefill) still brings it routed, and that read puts it over the slot's.
 ``SampledTokenDecoder`` declares it for Qwen3.5, Muse Glimmer, Higgs Audio, Qwen3-ASR and the Cosmos3 reasoner,
-and a node on it that reads the routed token sets ``device_loopback = None``; Whisper and
-Qwen3-Omni's Thinker declare their own. A node on ``DeclaredTokenDecoder`` and Whisper's decoder
+and a node on it that reads the routed token sets ``device_loopback = None``; Whisper,
+Qwen3-Omni's Thinker and MiniCPM-o's text and TTS decoders declare their own. A node on
+``DeclaredTokenDecoder`` and Whisper's decoder
 read the tokens with ``last_sampled``, and put a row's routed token over its slot's with
 ``splice_loopback_ids``.
 Its ``walk`` may be a ``frozenset`` of walks when several decode walks read the token back; a
@@ -3396,7 +3440,8 @@ that a misspelled setting is never silently ignored:
    * - ``AttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter`` / ``dense`` / ``flex`` /
        ``xpu_paged``), ``flashinfer_backend`` (``auto`` / ``fa2`` / ``fa3``),
-       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``
+       ``decode_tensor_cores`` (``true`` / ``false``), ``decode_fmha`` (``true`` / ``false``), ``dtype``,
+       ``verify_backend`` (``auto`` / ``flashinfer`` / ``fa3``)
    * - ``CrossAttentionSpec``
      - ``backend`` (``auto`` / ``flashinfer`` / ``aiter``), ``flashinfer_backend``
        (``auto`` / ``fa2`` / ``fa3``), ``decode_tensor_cores`` (``true`` / ``false``),

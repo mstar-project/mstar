@@ -1,6 +1,6 @@
 ---
 title: "GLM-5.2 and GLM-5.3-Flash"
-description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+description: "Size an eight-GPU deployment and choose standard, long-context or speculative decoding."
 ---
 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
@@ -46,7 +46,7 @@ The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights
   {"key": "glm52", "label": "GLM-5.2-FP8", "anchor": "run-glm52", "weights": "https://huggingface.co/zai-org/GLM-5.2-FP8",
    "configs": [
      {"file": "glm52_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens, with captured decode."},
-     {"file": "glm52_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step. It serves greedy requests only."},
+     {"file": "glm52_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step."},
      {"file": "glm52_tp8_longctx.yaml", "gpus": 8, "name": "Long context", "layout": "TP8", "use": "Eager DSA decode to 8192 tokens, with at most 24 concurrent requests."}]},
   {"key": "glm5_next", "label": "GLM-5.3-Flash", "anchor": "run-glm5-next", "weights": "https://huggingface.co/zai-org/GLM-5.3-Flash",
    "configs": [
@@ -107,6 +107,6 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 
 - Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 gets a 400, and under MTP so does one past the room the prompt leaves.
 - With `dsa_long_context`, a prompt must still fit in 2048 tokens, and decode runs past it. The path is eager, and it cannot be combined with MTP.
-- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- With MTP drafting, a request with a repetition penalty is refused. On `glm5_next`, so is a `temperature` above 0. `glm52` verifies its drafts at the request's own sampling settings.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

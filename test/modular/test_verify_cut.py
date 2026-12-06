@@ -1,0 +1,249 @@
+"""The token cut of a node whose decode walk verifies drafts (`mstar.engine.verify_cut`): each row's run of
+``accepted + 1`` tokens ends at its first stop id and at its request's budget in tokens, its output is cut to the run,
+and the stop check reads the cut's verdict."""
+from __future__ import annotations
+
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, ".")
+
+from mstar.engine.engine import Engine  # noqa: E402
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS, VerifyCut  # noqa: E402
+from mstar.model.submodule_base import (  # noqa: E402
+    ARNodeSubmodule,
+    BatchedModelOutput,
+    DeviceLoopback,
+    HostRows,
+    TokenStop,
+)
+from mstar.observability import catalog  # noqa: E402
+from mstar.observability.recorders import EdgeTransfers  # noqa: E402
+from mstar.testing_utils.engine import make_engine  # noqa: E402
+from mstar.worker.rebuild import Rebuilds  # noqa: E402
+from mstar.worker.worker_metrics import WorkerMetrics  # noqa: E402
+
+EOS = 9
+K = 3
+STOP = TokenStop(
+    loop="decode_loop", buffer="new_token", stop_ids=frozenset({EOS}), sampler="sampler", walk="decode",
+    prefill_walks=frozenset({"prefill"}), verify_walk="decode",
+)
+
+
+def _info(max_tokens: int = 100, ignore_eos: bool = False):
+    return SimpleNamespace(
+        max_tokens=max_tokens, graph_walk="decode",
+        resource_configs={"sampler": SimpleNamespace(ignore_eos=ignore_eos)},
+    )
+
+
+def _step(blocks: list[list[int]], accepted: list[int]) -> tuple[BatchedModelOutput, HostRows]:
+    """A verify step's outputs as the worker holds them once its rows landed: each row's block under the stop's
+    buffer, and the same block (``text_inputs`` is the same list, as `TokenStepNode.postprocess` sets it)."""
+    tokens = torch.tensor(blocks)
+    rids = tuple(range(len(blocks)))
+    per_rid = {}
+    for rid in rids:
+        run = [tokens[rid]]
+        per_rid[rid] = {"new_token": run, "text_inputs": run}
+    outputs = BatchedModelOutput(per_rid_outputs=per_rid)
+    host = HostRows(rids, {VERIFY_TOKENS: tokens, VERIFY_ACCEPTED: torch.tensor(accepted)})
+    return outputs, host
+
+
+def _runs(outputs: BatchedModelOutput) -> dict[int, list[int]]:
+    return {rid: out["new_token"][0].tolist() for rid, out in outputs.per_rid_outputs.items()}
+
+
+def test_a_row_emits_its_accepted_drafts_and_the_token_after_them():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, 2, 3, 4], [5, 6, 7, 8]], accepted=[3, 1])
+
+    cut.cut_step(outputs, host, {0: _info(), 1: _info()})
+
+    assert _runs(outputs) == {0: [1, 2, 3, 4], 1: [5, 6]}
+    # the routed loop-back signal is the same list, so it is cut with it
+    assert outputs.per_rid_outputs[1]["text_inputs"][0].tolist() == [5, 6]
+    assert host.buffers[VERIFY_STOPPED].tolist() == [False, False]
+
+
+def test_a_stop_id_in_the_run_ends_it_and_the_reply_and_one_past_the_run_does_not():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, EOS, 3, 4], [5, 6, EOS, 8]], accepted=[3, 1])
+
+    cut.cut_step(outputs, host, {0: _info(), 1: _info()})
+
+    # row 1 kept 2 tokens, and its EOS is the third, which it never emits
+    assert _runs(outputs) == {0: [1, EOS], 1: [5, 6]}
+    assert host.buffers[VERIFY_STOPPED].tolist() == [True, False]
+
+
+def test_ignore_eos_runs_past_a_stop_id():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, EOS, 3, 4]], accepted=[3])
+
+    cut.cut_step(outputs, host, {0: _info(ignore_eos=True)})
+
+    assert _runs(outputs) == {0: [1, EOS, 3, 4]}
+    assert host.buffers[VERIFY_STOPPED].tolist() == [False]
+
+
+def test_the_budget_counts_the_prompt_token_and_every_earlier_run():
+    cut = VerifyCut("LLM", STOP, K)
+    # 8 tokens: the prompt walk's first, then 4 and 3 from verify steps
+    infos = {0: _info(max_tokens=8)}
+    first, host = _step([[1, 2, 3, 4]], accepted=[3])
+    cut.cut_step(first, host, infos)
+    assert host.buffers[VERIFY_STOPPED].tolist() == [False]
+
+    second, host = _step([[5, 6, 7, 8]], accepted=[3])
+    cut.cut_step(second, host, infos)
+
+    assert _runs(second) == {0: [5, 6, 7]}
+    assert host.buffers[VERIFY_STOPPED].tolist() == [True]
+
+
+def test_a_torn_down_request_starts_its_budget_over():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, 2, 3, 4]], accepted=[3])
+    cut.cut_step(outputs, host, {0: _info(max_tokens=6)})
+
+    cut.remove_request(0)
+    outputs, host = _step([[1, 2, 3, 4]], accepted=[3])
+    cut.cut_step(outputs, host, {0: _info(max_tokens=6)})
+
+    assert _runs(outputs) == {0: [1, 2, 3, 4]}
+
+
+def test_the_counters_count_drafts_before_the_cut():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, EOS, 3, 4], [5, 6, 7, 8]], accepted=[3, 0])
+
+    cut.cut_step(outputs, host, {0: _info(), 1: _info()})
+
+    assert (cut.drafted, cut.accepted, cut.verify_rows) == (6, 3, 2)
+    assert cut.accepted_hist.tolist() == [1, 0, 0, 1]
+    assert cut.acceptance_length() == 2.5
+
+
+def test_a_step_that_stages_its_whole_block_under_the_stop_buffer_is_refused():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, 2, 3, 4]], accepted=[3])
+    host.buffers["new_token"] = host.buffers[VERIFY_TOKENS]
+
+    with pytest.raises(RuntimeError, match="stages 'new_token'"):
+        cut.cut_step(outputs, host, {0: _info()})
+
+
+def test_a_verify_walk_stops_on_the_cut_not_on_the_runtime_check():
+    with pytest.raises(ValueError, match="drop runtime_check"):
+        TokenStop(loop="l", buffer="b", stop_ids=frozenset(), sampler="s", verify_walk="decode", runtime_check=True)
+
+
+def test_the_stop_check_reads_the_cuts_verdict():
+    # the stop checks read nothing of the node but its TokenStop
+    node = SimpleNamespace(token_stop=STOP)
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, EOS, 3, 4], [5, 6, 7, 8]], accepted=[3, 3])
+    cut.cut_step(outputs, host, {0: _info(), 1: _info()})
+
+    stops = ARNodeSubmodule.check_stop_batched(node, [0, 1], {0: _info(), 1: _info()}, host)
+
+    assert stops == {0: {"decode_loop"}}
+    with pytest.raises(RuntimeError, match="token cut"):
+        ARNodeSubmodule.check_stop(node, "0", _info(), outputs.per_rid_outputs[0])
+    # a verify step the cut never saw: its blocks would decide the stop
+    _, uncut = _step([[1, EOS, 3, 4]], accepted=[3])
+    with pytest.raises(RuntimeError, match="reached its stop check uncut"):
+        ARNodeSubmodule.check_stop_batched(node, [0], {0: _info()}, uncut)
+
+
+def _handles(verify: int):
+    return {"sampler": SimpleNamespace(sampler=SimpleNamespace(verify=verify))}
+
+
+def test_the_engine_refuses_a_cut_its_rows_would_not_reach():
+    with pytest.raises(RuntimeError, match="on the state contract"):
+        Engine._verify_cut(None, "LLM", STOP, {})
+    with pytest.raises(ValueError, match="Sampler\\(verify=k\\)"):
+        Engine._verify_cut(None, "LLM", STOP, _handles(0))
+    mixed = SimpleNamespace(get_combined_graph_walks=lambda: {"LLM": {"mixed": {"prefill", "decode"}}})
+    with pytest.raises(RuntimeError, match="combined walks \\['mixed'\\]"):
+        Engine._verify_cut(mixed, "LLM", STOP, _handles(K))
+    # a rows-only step would route one token a row and hand the cut no output to cut
+    looped = DeviceLoopback(walk="decode", signal="text_inputs", sampler="sampler", buffer="new_token")
+    with pytest.raises(RuntimeError, match="loops its token back on the device"):
+        Engine._verify_cut(None, "LLM", STOP, _handles(K), looped)
+    assert Engine._verify_cut(None, "LLM", STOP, _handles(K), looped._replace(walk="prefill")).k == K
+    assert Engine._verify_cut(None, "LLM", STOP, _handles(K)).k == K
+
+
+def test_the_engine_cuts_a_step_of_its_verify_walk_and_refuses_verify_tokens_elsewhere():
+    eng = make_engine(_verify_cuts={"LLM": VerifyCut("LLM", STOP, K)})
+    outputs, host = _step([[1, 2, 3, 4]], accepted=[0])
+    for node, walk in (("LLM", "prefill"), ("Talker", "decode")):
+        # its blocks would reach the client whole
+        step = SimpleNamespace(node_name=node, step_context=SimpleNamespace(graph_walk=walk),
+                               per_request_info={0: _info()})
+        with pytest.raises(RuntimeError, match="names no such verify_walk"):
+            eng.cut_verify_step(step, outputs, host)
+    assert _runs(outputs) == {0: [1, 2, 3, 4]}
+
+    verify = SimpleNamespace(node_name="LLM", step_context=SimpleNamespace(graph_walk="decode"),
+                             per_request_info={0: _info()})
+    eng.cut_verify_step(verify, outputs, host)
+    assert _runs(outputs) == {0: [1]}
+    assert eng.verify_cuts()["LLM"]._emitted == {0: 1}
+
+
+def test_the_worker_cuts_a_step_that_hands_over_verify_tokens_before_its_stop_check():
+    from test_send_registration_failure import _decode_step, _postprocess_worker
+
+    w = _postprocess_worker(refuse=set())
+    engine = w.engine_manager.get_engine("llm")
+    order = []
+    engine.cut_verify_step = lambda batch, outputs, host_rows: order.append(("cut", sorted(host_rows.buffers)))
+    check = engine.check_stop_for_batch
+    engine.check_stop_for_batch = lambda *args, **kwargs: (order.append(("stop",)), check(*args, **kwargs))[1]
+
+    pending, outputs = _decode_step([0, 1])
+    outputs.check_stop_buffers = {VERIFY_TOKENS: torch.tensor([[1, 2, 3, 4], [5, 6, 7, 8]]),
+                                  VERIFY_ACCEPTED: torch.tensor([3, 1])}
+    w.pipeline._finish_step(pending, outputs)
+    assert order == [("cut", [VERIFY_ACCEPTED, VERIFY_TOKENS]), ("stop",)]
+
+    # a step that hands over no block never reaches the cut
+    order.clear()
+    pending, outputs = _decode_step([0, 1])
+    w.pipeline._finish_step(pending, outputs)
+    assert order == [("stop",)]
+
+
+def test_the_worker_reports_the_cuts_counters_from_when_counting_starts():
+    cut = VerifyCut("LLM", STOP, K)
+    outputs, host = _step([[1, 2, 3, 4]], accepted=[2])
+    cut.cut_step(outputs, host, {0: _info()})
+    eng = SimpleNamespace(paged_kv_caches=list, verify_cuts=lambda: {"LLM": cut})
+    metrics = WorkerMetrics(
+        "worker_0", 3600.0, frozenset({"LLM"}), eng, SimpleNamespace(pending_rows=dict), Rebuilds({}, {}),
+        send=[].append, enable_transfers=lambda: EdgeTransfers("SHM"), preemptions={},
+    )
+    metrics.start_counting()
+    outputs, host = _step([[1, 2, 3, 4], [5, 6, 7, 8]], accepted=[3, 1])
+    cut.cut_step(outputs, host, {0: _info(), 1: _info()})
+
+    snapshots = {s.name: s for s in metrics.snapshot()}
+
+    values = {
+        family.name: (snapshots[family.name].label_values, snapshots[family.name].values)
+        for family in (catalog.SPEC_DRAFT_TOKENS, catalog.SPEC_ACCEPTED_TOKENS, catalog.SPEC_VERIFY_ROWS)
+    }
+    assert values == {
+        catalog.SPEC_DRAFT_TOKENS.name: ([["LLM"]], [6]),
+        catalog.SPEC_ACCEPTED_TOKENS.name: ([["LLM"]], [4]),
+        catalog.SPEC_VERIFY_ROWS.name: ([["LLM"]], [2]),
+    }

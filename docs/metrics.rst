@@ -281,6 +281,18 @@ TP, SP or CFG instance count once: the instance's first rank reports.
 ``mstar_rebuild_host_bytes_total{model_name, component}``
    Gauge. Bytes of the rebuild host pool, the serving config's ``rebuild_host_mb``.
 
+``mstar_spec_draft_tokens_total{model_name, component}``
+   Counter. Drafts the verify steps of a node that verifies drafts (speculative decoding)
+   checked: ``k`` per row.
+
+``mstar_spec_accepted_tokens_total{model_name, component}``
+   Counter. Drafts those verify steps accepted, before a stop id or the token budget cut a
+   row's run. The acceptance length, the mean run a verify row keeps before that cut, is
+   ``(accepted + verify_rows) / verify_rows``.
+
+``mstar_spec_verify_rows_total{model_name, component}``
+   Counter. Rows of those verify steps, one per request per step.
+
 ``mstar_step_seconds{model_name, component, graph_walk}``
    Histogram, seconds, engine steps that ran a forward. From when the worker hands the
    step to its GPU thread, or from the end of the previous step if that was later, to

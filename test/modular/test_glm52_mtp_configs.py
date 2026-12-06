@@ -84,6 +84,7 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
     """Each chained draft pass, and the seed for the next step, reads the previous pass's
     shared_head-normed output, as d1 reads the trunk's post-final-norm state. Chaining under
     the norm costs acceptance, which no stream comparison sees."""
+    from mstar.engine.resources.sampler.verify import greedy_verify
     from mstar.model.glm52 import submodules
 
     k, n, hidden, vocab = 3, 2, 8, 16
@@ -97,10 +98,11 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
     ns._draft_tokens = lambda h_head, prev: h_head.sum(-1).abs().long() % vocab
     ns._hidden = lambda ids, pos: torch.randn(ids.shape[0], hidden)
     ns.lm_head = lambda h: torch.randn(h.shape[0], vocab)
-    ns._broadcast = lambda t: t
+    ns.sampler = None
     ns._stage_verdict = lambda *a: None
     ns._write_seed = lambda h_head, prev: None
     monkeypatch.setattr(submodules, "settle", lambda h, kept: None)
+    monkeypatch.setattr(submodules, "verify", lambda s, logits, drafts: greedy_verify(logits, drafts))
     monkeypatch.setattr(submodules, "positions", lambda h: torch.arange(n * block))
     Glm52LLMSubmodule._mtp_decode(ns, SimpleNamespace(request_ids=["r0", "r1"]))
     # k - 1 chained passes: the first reads the seed, the second the first pass's head input

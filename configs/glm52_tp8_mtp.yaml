@@ -5,11 +5,11 @@ model: "glm52"
 # step drafts k tokens, verifies them in one trunk pass of k+1 rows per request,
 # emits the accepted drafts and the token after them, and takes the rejected KV
 # rows back. The draft module's KV is one more layer plane on the trunk's page
-# table. Under kernels: auto the whole step replays as one CUDA graph.
+# table. Under kernels: auto the whole step replays as one CUDA graph. The
+# sampler verifies the drafts at each request's own sampling settings.
 #
-# Limits: greedy only (requests asking for temperature > 0 or a repetition
-# penalty are refused per request), and short context, since MTP and
-# dsa_long_context are mutually exclusive.
+# Limits: no repetition penalty (refused per request), and short context, since
+# MTP and dsa_long_context are mutually exclusive.
 max_seq_len: 2048
 dist_timeout_s: 7200
 tp_allreduce: "symm_multimem"

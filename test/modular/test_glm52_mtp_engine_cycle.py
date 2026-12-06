@@ -48,6 +48,7 @@ from mstar.model.glm52.config import (  # noqa: E402
 from mstar.model.glm52.glm52_model import Glm52Model  # noqa: E402
 from mstar.model.glm52.submodules import Glm52LLMSubmodule  # noqa: E402
 from mstar.model.glm52.tests.testing import (  # noqa: E402
+    GreedySampler,
     bind_cpu_state,
     build_cpu_resources,
     close_step,
@@ -351,19 +352,20 @@ def test_kv_length_tracks_the_verified_stream(wrong_every):
 
 
 def test_every_rank_keeps_rank_0s_verdict(monkeypatch):
-    """Every rank trims, emits and seeds by rank 0's broadcast verdict: here rank 0 accepts
-    none while this rank's drafts were all right."""
+    """Every rank trims, emits and seeds by the verdict the sampler hands back, rank 0's on
+    every rank: here rank 0 accepts none while this rank's drafts were all right."""
     k = 2
     (base, _), _ = _run_pair(k=k, max_tokens=12, ignore_eos=True, mla_absorb=True)
     calls = []
+    greedy = GreedySampler.verify
 
-    def rank0(self, verdict):
-        calls.append(verdict.shape)
-        verdict = verdict.clone()
-        verdict[:, k + 1] = 0
-        return verdict
+    def rank0(self, request_ids, logits, drafts):
+        tokens, accepted = greedy(self, request_ids, logits, drafts)
+        calls.append(tokens.shape)
+        # a row's first token is the target's after its input token, whatever it accepted
+        return tokens, torch.zeros_like(accepted)
 
-    monkeypatch.setattr(Glm52LLMSubmodule, "_broadcast", rank0)
+    monkeypatch.setattr(GreedySampler, "verify", rank0)
     cfg = _cfg(k, True)
     sub = Glm52LLMSubmodule(_model(cfg), cfg)
     _oracle(sub, {"r0": base.tolist()}, 0)
@@ -371,7 +373,7 @@ def test_every_rank_keeps_rank_0s_verdict(monkeypatch):
                   _fwd_info("r0", 12, True))
     assert torch.equal(spec, base)
     # one token from the prefill, then one per verify step
-    assert calls == [(1, k + 2)] * (base.numel() - 1)
+    assert calls == [(1, k + 1)] * (base.numel() - 1)
 
 
 def test_batch_of_two_matches_single_streams():
@@ -408,15 +410,6 @@ def test_batch_of_two_matches_single_streams():
     for rid in prompts:
         got = torch.cat(emitted[rid])
         assert torch.equal(got, singles[rid]), f"{rid}: {got.tolist()} vs {singles[rid].tolist()}"
-
-
-def test_non_greedy_request_is_refused_under_mtp():
-    cfg = _cfg(2, True)
-    sub = Glm52LLMSubmodule(_model(cfg), cfg)
-    info = _fwd_info("r0", 8, True)
-    info.resource_configs[SAMPLER].temperature = 0.7
-    with pytest.raises(RuntimeError, match="greedy-only"):
-        sub.prepare_inputs("prefill", info, {"text_inputs": [torch.tensor([1, 2, 3])]})
 
 
 # ── the context limit ────────────────────────────────────────────────────

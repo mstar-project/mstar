@@ -27,6 +27,7 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    read_layers,
 )
 
 if TYPE_CHECKING:
@@ -114,6 +115,11 @@ class ArrayHandle(StepHandle):
         self._pool_layer = pool_layers(array)
         # replaced by the run of the array's verify entry, where its storage binds one
         self.verify = VerifyRun(self)
+        # each layer a scratch-only read reads, with its key; analysis keeps a layer's reads scratch-only on every
+        # walk or on none
+        self._scratch_reads = {
+            layer: key for key, read in array.reads.items() if read.scratch_only for layer in read_layers(array, read)
+        }
 
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
@@ -328,6 +334,11 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        # a kept add is the layer's last, so a layer in `_scratch` and not in `_kept` last added scratch
+        if layer in self._scratch_reads and (layer in self._kept or layer not in self._scratch):
+            raise self._refusal(f"a read on layer {layer} through reads[{self._scratch_reads[layer]!r}], which "
+                                "declares scratch_only, and the layer's latest add in the step isn't scratch "
+                                "(add(..., keep=False)), so it would see entries the step keeps")
         if layer not in self._scratch and layer not in self._kept:
             self._read_unwritten.add(layer)
         self._read.add(layer)
@@ -431,8 +442,9 @@ class ArrayHandle(StepHandle):
         """Whether ``op``'s fused kernel writes this array itself, in place of its reference running the calls."""
         return False
 
-    def fused_target(self, layer: int) -> Any:
-        """Record ``layer``'s add, which a fused op makes, and give where its kernel writes the step's entries."""
+    def fused_target(self, layer: int, keep: bool | None) -> Any:
+        """Record ``layer``'s add, which a fused op makes with ``keep`` as `add` takes it, and give where its kernel
+        writes the step's entries."""
         raise self._unsupported("fused_target")
 
     def _pages(self) -> torch.Tensor:
@@ -488,6 +500,7 @@ class SamplerHandle(StepHandle):
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
         return ValueError(f"Sampler {self.name!r}: {cause}")
@@ -499,6 +512,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._step = step
 
     def check_step(self, step) -> None:
         # a step that keeps no row's sample may skip the kernel: an eager prefill short of its last chunk
@@ -515,6 +529,7 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._step = None
 
 
 class ShardHandle(StepHandle):
@@ -720,6 +735,26 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"sample number {s._drawn} in one step, and draws is {s.sampler.draws}")
     return s.resource.sample(list(s.rows), logits=logits)
+
+
+@torch.compiler.disable
+def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
+    V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
+    ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
+    ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
+    each kept row's sampling state."""
+    if not s._open:
+        raise s._refusal("verify in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("verify on a sampler that declares no drafts to verify")
+    if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
+        # the rows' entries past what they keep would stay
+        raise s._refusal("verify in a step that runs no array's verify step")
+    s._drawn += 1
+    if s._drawn > s.sampler.draws:
+        raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
+    return s.resource.verify(list(s.rows), logits, drafts)
 
 
 @torch.compiler.disable

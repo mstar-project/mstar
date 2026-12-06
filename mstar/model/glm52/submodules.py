@@ -29,6 +29,7 @@ from mstar.engine.state import (
     positions,
     sample,
     settle,
+    verify,
 )
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.submodule_base import (
@@ -132,19 +133,17 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         piecewise_leases=None,
         **kwargs,
     ) -> SubmoduleStep | None:
-        # The verify and the drafts are argmaxes in the forward: no sampler.
-        verify = self.mtp_k > 0 and graph_walk == "decode"
-        state = {KV: ArrayStep(verify=verify)}
+        # under MTP a decode step verifies its drafts on the sampler, where a prefill samples
+        state = {KV: ArrayStep(verify=self.mtp_k > 0 and graph_walk == "decode")}
         if self.config.dsa_long_context:
             state[INDEX_KEYS] = ArrayStep()
         if self.mtp_k > 0:
             state[MTP_SEED] = ArrayStep()
-        if not verify:
-            prompts = (
-                {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
-                if graph_walk == "prefill" else {}
-            )
-            state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts)
+        prompts = (
+            {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
+            if graph_walk == "prefill" else {}
+        )
+        state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts)
         return SubmoduleStep(
             segments=[
                 Segment(rid, _MAIN, inp.input_seq_len)
@@ -274,16 +273,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         **kwargs,
     ) -> ARNodeInputs:
         if self.config.mtp_num_draft_tokens > 0:
-            sampling = fwd_info.resource_configs[SAMPLER]
-            # greedy only: the drafts and the verify bypass the sampler, so a temperature
-            # would be ignored, and a repetition penalty would move even the prefill's argmax
-            if sampling.temperature != 0 or sampling.repetition_penalty != 1:
-                raise RuntimeError(
-                    f"request {fwd_info.request_id}: MTP speculative decoding is greedy-only "
-                    f"but the request asks for temperature={sampling.temperature}, "
-                    f"repetition_penalty={sampling.repetition_penalty}. Send "
-                    "temperature=0 without a penalty, or serve a k=0 config."
-                )
             if graph_walk == "decode":
                 # the step verifies the last emitted token, which the step before it left in the seed, and k drafts
                 count = _Count(*inputs["count"][0].tolist())
@@ -448,12 +437,12 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     def _mtp_decode(self, engine_inputs: ModelInputsFromEngine) -> dict[str, NameToTensorList]:
         """One verify step. Drafts: d1 from the seed, each later one an MTP pass whose query
-        sits at its row of this step's block. Verify: the trunk over [last | drafts], the
-        verdict (the target's argmax per row, then the accepted count) settled on the latent array
-        and sent to the host's mailbox.
+        sits at its row of this step's block. Verify: the trunk over [last | drafts], and the
+        sampler's verdict on its logits (the accepted drafts and the token after them, then the
+        accepted count), settled on the latent array and sent to the host's mailbox.
         Seed: the next step's input, the token after the accepted drafts, and the MTP pass over
-        the block with the target's argmax as each row's next token (up to the accepted row it
-        equals the drafts), read at the last accepted row."""
+        the block with the verdict's tokens as each row's next token, read at the last accepted
+        row."""
         lm, k, block = self.language_model, self.mtp_k, self.mtp_block
         seed = self.seed.read(_SEED)
         last, h, d1 = seed.fields["token"], seed.fields["hidden"], seed.fields["draft"]
@@ -473,18 +462,14 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         drafts = torch.stack(drafts, 1)
         ids = torch.cat([last.view(n, 1), drafts], 1).view(-1)
         hidden = self._hidden(ids, position_ids)
-        target = self.lm_head(hidden).argmax(-1).view(n, block)
-        accepted = (drafts == target[:, :k]).long().cumprod(1).sum(1)
-        # every rank keeps rank 0's verdict: each trims its KV and seeds its next step by it, so
-        # an argmax near-tie read apart on two ranks would leave their streams apart
-        verdict = self._broadcast(torch.cat([target, accepted[:, None]], 1))
-        target, accepted = verdict[:, :block].contiguous(), verdict[:, block]
+        # rank 0's verdict on every rank, so each trims its KV and seeds its next step alike
+        tokens, accepted = verify(self.sampler, self.lm_head(hidden), drafts)
         # each row keeps its input token and the drafts it accepted
         settle(self.kv, accepted + 1)
-        self._stage_verdict(engine_inputs, verdict)
-        h_head, _ = lm.mtp(embed(target.view(-1)), hidden, position_ids + 1)
+        self._stage_verdict(engine_inputs, torch.cat([tokens, accepted[:, None]], 1))
+        h_head, _ = lm.mtp(embed(tokens.reshape(-1)), hidden, position_ids + 1)
         at = torch.arange(n, device=accepted.device) * block + accepted
-        self._write_seed(h_head.index_select(0, at), target.view(-1).index_select(0, at))
+        self._write_seed(h_head.index_select(0, at), tokens.reshape(-1).index_select(0, at))
         # the step's tokens reach the host through its mailbox
         return {}
 
@@ -507,12 +492,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         verdicts, ready = self._mailboxes[self._mailbox_key(engine_inputs)]
         verdicts[: verdict.shape[0]].copy_(verdict, non_blocking=True)
         ready.copy_(self._one, non_blocking=True)
-
-    # dynamo traces no in-place broadcast
-    @torch.compiler.disable
-    def _broadcast(self, t: torch.Tensor) -> torch.Tensor:
-        """Rank 0's copy: every rank must keep the same tail."""
-        return self.lm_head.comm_group.broadcast(t, src=0)
 
     # ── MTP host side: the verdict mailbox ──
 
