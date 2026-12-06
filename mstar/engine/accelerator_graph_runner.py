@@ -1,4 +1,5 @@
 import ctypes
+import gc
 import logging
 import os
 import threading
@@ -198,6 +199,12 @@ def capture_into_graph(
     failed up front with the guard that broke: dynamo saves the CUDA RNG state
     before it compiles, which CUDA refuses during capture, so such a capture
     cannot succeed and would otherwise die with an unrelated error.
+
+    No cyclic garbage collection runs while the stream captures. A collection
+    frees every unreachable cycle there is, whoever made it, and a free that
+    touches CUDA (an event's, or a workspace's) is illegal mid-capture and
+    aborts the process. Reference counting still frees what the capture drops;
+    the cycles wait for the first collection after it.
     """
     backend = DeviceCapability.of(device).graph_backend
     if backend is None:
@@ -209,6 +216,8 @@ def capture_into_graph(
     # candidates and emptying the allocator's cache, which fails the capture
     benchmark = torch.backends.cudnn.benchmark
     torch.backends.cudnn.benchmark = False
+    collecting = gc.isenabled()
+    gc.disable()
     try:
         with torch.compiler.set_stance("fail_on_recompile"), \
                 autocast_scope(autocast_dtype, backend.device_type):
@@ -220,6 +229,8 @@ def capture_into_graph(
         raise
     finally:
         torch.backends.cudnn.benchmark = benchmark
+        if collecting:
+            gc.enable()
     backend.synchronize()
     pool.on_success()
     return graph, output

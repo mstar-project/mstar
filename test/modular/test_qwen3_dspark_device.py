@@ -15,6 +15,7 @@ so every accepted count runs inside the graphs.
 from __future__ import annotations
 
 import collections
+import gc
 import sys
 
 import pytest
@@ -265,6 +266,51 @@ def test_accepted_blocks_keep_what_the_next_steps_attend(tmp_path, captured, mod
     _check_device_reads(driver, mode)
     _check_tokens(_oracle(model, sub), PROMPTS, driver.out)
     assert sum(driver.accepted) >= K * len(driver.accepted) // 2, driver.accepted
+
+
+class _EventCycle:
+    """A reference cycle owning a recorded event, which its finalizer queries: a free that touches CUDA."""
+
+    def __init__(self):
+        self.event, self.me = torch.cuda.Event(), self
+        self.event.record()
+
+    def __del__(self):
+        self.event.query()
+
+
+@pytest.mark.parametrize("mode", ["synchronous", "asynchronous"])
+def test_a_collection_due_inside_a_capture_waits_for_it_to_end(tmp_path, monkeypatch, mode):
+    """Every capture starts with a collection due on each allocation and an `_EventCycle` it just dropped. Collected
+    there, the cycle's query fails the capture, and the decode steps would run eager. What was garbage before is
+    collected first: an engine an earlier test dropped is freed by the collector, and its pinned count tables' frees
+    abort the process mid-capture."""
+    from mstar.engine import accelerator_graph_runner as runner
+
+    capture, entered = runner.capture_into_graph, []
+
+    def capture_with_garbage(run, *args, **kwargs):
+        gc.collect()
+        cycle = [_EventCycle()]
+
+        def run_with_garbage():
+            threshold = gc.get_threshold()
+            gc.set_threshold(1, 1)
+            cycle.clear()
+            try:
+                return run()
+            finally:
+                gc.set_threshold(*threshold)
+
+        entered.append(True)
+        return capture(run_with_garbage, *args, **kwargs)
+
+    monkeypatch.setattr(runner, "capture_into_graph", capture_with_garbage)
+    target, dspark = _checkpoints(tmp_path)
+    model = make_model(target, dspark, K, mode)
+    driver, sub = _run(model, PROMPTS, True)
+    assert entered
+    _check_tokens(_oracle(model, sub), PROMPTS, driver.out)
 
 
 @pytest.mark.parametrize("captured", [False, True], ids=["eager", "captured"])
