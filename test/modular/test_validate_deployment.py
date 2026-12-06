@@ -576,20 +576,53 @@ def test_qwen3_5_on_sp_ranks_runs_with_its_kv_positions_placed_over_them(tp, pla
     recurrent layers follow by Ulysses (at a TP size leaving their heads two SP ranks' worth).
     Over KV stored by head it splits only where the deployment opts into Ulysses, which no GPU
     has run: refused by default."""
+    model, path = _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch)
+    if not placed and shard is None:
+        _refused(model, path, r"node 'LLM' runs on 2 SP ranks, and its steps never split")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+@pytest.mark.parametrize("tp, placed, shard, prefix_cache, refused", [
+    (4, True, None, True, False), (2, True, {"exchange": "all_gather"}, True, True),
+    (1, False, {"exchange": "ulysses"}, True, True), (1, False, {"exchange": "ulysses"}, False, False),
+], ids=["copied", "all_gather", "ulysses", "ulysses_cache_off"])
+def test_qwen3_5_on_sp_ranks_keeps_prefix_snapshots_only_where_its_steps_run_copied(
+    tp, placed, shard, prefix_cache, refused, tmp_path, monkeypatch,
+):
+    """A split step writes no prefix snapshots, so a node whose steps split, by position or by head, refuses a
+    pool that keeps them under a cache open over its ranks (prefix_cache_tp), before any worker starts, rather
+    than failing the first keyed prompt long enough to split. Where its steps run copied the pool keeps them,
+    and with the cache shut it keeps none to refuse."""
+    model, path = _qwen3_5_on_two_sp_ranks(
+        tp, placed, shard, tmp_path, monkeypatch,
+        kv={"prefix_cache_tp": True, "prefix_cache": prefix_cache}, state={"prefix_slots": 8},
+    )
+    if refused:
+        _refused(model, path, r"linear attention 'linear_attn''s pool 'gdn_state' keeps prefix snapshots "
+                              r"\(prefix_slots\) .* node 'LLM' splits its steps over 2 SP ranks, which write none")
+        return
+    assert _validate(model, path).worker_graphs
+
+
+def _qwen3_5_on_two_sp_ranks(tp, placed, shard, tmp_path, monkeypatch, kv=None, state=None):
+    """Qwen3.5-27B's shipped config with its LLM on ``tp`` x 2 SP ranks: its KV placed over them where
+    ``placed``, its sequence shard set to ``shard``, and ``kv`` and ``state`` over its KV and GDN pools."""
     config = yaml.safe_load((ROOT / "configs/qwen3_5_27b_tp4.yaml").read_text())
     llm, = (group for group in config["node_groups"] if group["node_names"] == ["LLM"])
     llm.update(ranks=list(range(2 * tp)), tp_size=tp, sp_size=2)
+    resources = config["resources"]
     if placed:
-        config["resources"]["kv_cache"] = {"context_parallel": True}
+        resources["kv_cache"] = {"context_parallel": True}
     if shard is not None:
-        config["resources"]["llm_shard"] = shard
+        resources["llm_shard"] = shard
+    if kv:
+        resources.setdefault("kv_cache", {}).update(kv)
+    if state:
+        resources["gdn_state"].update(state)
     path = tmp_path / "cfg.yaml"
     path.write_text(yaml.safe_dump(config))
-    model = _qwen3_5(config["model"], {}, tmp_path, monkeypatch)
-    if not placed and shard is None:
-        _refused(model, str(path), r"node 'LLM' runs on 2 SP ranks, and its steps never split")
-        return
-    assert _validate(model, str(path)).worker_graphs
+    return _qwen3_5(config["model"], {}, tmp_path, monkeypatch), str(path)
 
 
 class _CfgModel(_Model):

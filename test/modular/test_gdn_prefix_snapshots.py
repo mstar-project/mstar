@@ -34,7 +34,6 @@ class _StubChains:
     """Keys every whole page of a request as its index."""
 
     config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
-    placement = None
 
     def keyed_label(self, rid, node_name, graph_walk):
         return "main"

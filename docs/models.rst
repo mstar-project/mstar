@@ -758,7 +758,10 @@ only raises the floor. Chunked prefill is off
 on SP ranks, so a long prompt splits whole.
 The recurrent state is held whole on every SP rank, so decode is unchanged. No
 shipped config splits yet: a TP2 x SP2 9B config lands with its GPU parity run.
-Prefix caching stays on at one rank as before; above one rank it is off.
+Prefix caching stays on at one rank as before. Above one rank it opens with
+``kv_cache: {prefix_cache_tp: true}``, and on SP ranks only where the LLM's steps run copied:
+a split step writes no DeltaNet snapshots, so a node whose steps split refuses
+``gdn_state.prefix_slots`` beside ``prefix_cache_tp`` at startup.
 
 A captured decode step builds its rotary tables inside the graph from the
 planned positions, rather than staging tables built eagerly before the replay

@@ -50,8 +50,6 @@ NODE, WALK, PAGE = "llm", "prefill", 4
 class _StubChains:
     """Keys each request's whole pages of ids, as the KV cache's chains do."""
 
-    placement = None
-
     def __init__(self):
         self.config = PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=4 * PAGE, page_size=PAGE)
         self.keys: dict[str, list[bytes]] = {}
@@ -223,9 +221,10 @@ def test_snapshots_open_above_one_rank_where_rank_0_decides_the_hits():
 
 
 @pytest.mark.parametrize("placed", [False, True], ids=["unplaced", "placed"])
-def test_snapshots_are_refused_beside_a_kv_pool_placed_over_the_sp_ranks(placed, monkeypatch):
-    """A node whose KV pool is placed over its SP ranks splits a long prefill over them, and a split step writes no
-    snapshots: the pool refuses the pair when it binds the cache, not at the first split step that would keep one."""
+def test_a_pool_keeps_its_snapshots_beside_a_kv_pool_placed_over_its_ranks(placed, monkeypatch):
+    """Placing the KV cache's positions over the ranks doesn't split a step, and here, over TP ranks alone, none
+    splits. Only a node whose steps split refuses snapshots, at startup (`LinearAttnSpec.split_step_refusals`), so
+    the pool keys its snapshots by a placed cache as by any other."""
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
     tp = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1])
     cfg = PagedKVConfig(
@@ -243,12 +242,8 @@ def test_snapshots_are_refused_beside_a_kv_pool_placed_over_the_sp_ranks(placed,
         num_layers=2, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
         max_slots=4, prefix_slots=2, kv_cache="kv",
     ), world_size=2)
-    if placed:
-        with pytest.raises(ValueError, match="places its positions over the SP ranks"):
-            pool.bind_kv(kv)
-    else:
-        pool.bind_kv(kv)
-        assert pool._kv is kv
+    pool.bind_kv(kv)
+    assert pool._kv is kv and kv._snapshots == [pool], "the pool keys no snapshots by a placed cache"
 
 
 def test_a_pool_keeps_snapshot_slots_only_for_a_cache_the_engine_opens():

@@ -146,9 +146,9 @@ class RecurrentAddressing:
 
 
 class RecurrentStatePool(Resource):
-    # it reads the KV pool only to key prefix snapshots, which it refuses beside a placed one
-    # (`bind_kv`). Its heads shard over TP alone, so every SP replica of a slot holds the same state,
-    # which a split step leaves alike on every one (`linear_attn.base`)
+    # it reads the KV pool only to key prefix snapshots, which a node whose steps split refuses
+    # (`LinearAttnSpec.split_step_refusals`). Its heads shard over TP alone, so every SP replica of a
+    # slot holds the same state, which a split step leaves alike on every one (`linear_attn.base`)
     supports_context_parallel = True
     supports_split_steps = True
     # the node's planner and this pool's table of slots, once bound
@@ -830,15 +830,7 @@ class RecurrentStatePool(Resource):
 
     def bind_kv(self, kv: "KVManager") -> None:
         """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names.
-        A pool with no snapshot slots keys none. One with them refuses a ``kv`` placed over the
-        node's SP ranks: the node splits a long prefill over them, and a split step writes no
-        snapshots (`linear_attn.base`)."""
-        if self.config.prefix_slots and kv.placement is not None:
-            raise ValueError(
-                f"recurrent state pool {self._name!r} keeps prefix snapshots (prefix_slots), and KV pool "
-                f"{self.config.kv_cache!r} places its positions over the SP ranks (context_parallel), whose split "
-                "steps write none; set prefix_slots to 0, or turn prefix_cache_tp or context_parallel off"
-            )
+        A pool with no snapshot slots keys none."""
         self._kv = kv if self.config.prefix_slots else None
         if self._kv is not None:
             kv.bind_snapshots(self)

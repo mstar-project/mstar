@@ -651,6 +651,8 @@ the node of a pool without snapshots stays shut, and the engine logs which pool 
 Above one rank rank 0 leases a request's snapshot as it sends the step, as it does the KV
 pages, and the other ranks restore the same slot. A prompt cut into chunks is leased as rank 0
 measures it, so every chunk starts past the hit, and only its first chunk carries the lease.
+A node whose steps split over SP ranks refuses such a pool at startup, since a split step
+writes no snapshots (``LinearAttnSpec.split_step_refusals``).
 ``opening_prefix_caches`` in ``mstar/engine/resources/kv/config.py`` is that rule over the
 specs. The engine evaluates it once, before it builds any resource, and opens exactly the
 caches it returns of those it holds; the conductor's routing and the API server's prompt
@@ -3566,8 +3568,9 @@ resource takes its own exchange wherever the node's shard splits, whatever the s
   saves memory there, not time. ``state_passing`` and Mamba-2's split are tested on CPU only and no
   in-tree model adopts them yet. Both exchanges run eagerly, so a node with a recurrent layer
   never splits a captured step: the shard's floor sits above its largest captured bucket, so
-  a bigger step runs eagerly and splits, and every other step keeps its graph. Prefix snapshots
-  stay off above one rank.
+  a bigger step runs eagerly and splits, and every other step keeps its graph. A split step
+  writes no prefix snapshots, so a node whose steps split refuses a pool that keeps them
+  (``prefix_slots`` under a cache with ``prefix_cache_tp``) at startup; copied steps keep them.
 - A **sliding-window** attention over a pool stored by position keeps its window layers whole on
   every SP rank (``PagedKVConfig.placed_groups``) while the full layers' slots stripe: its copied
   steps (decode included) attend as on one rank, with no collective, and its split steps gather
