@@ -19,6 +19,7 @@ import base64
 from mstar.api_server import media_io
 from mstar.api_server.openai import reply
 from mstar.api_server.openai._util import SSE_DONE, error_type, now, rid, sse
+from mstar.api_server.openai.adapters import ChatLimits
 from mstar.api_server.request_types import USAGE
 
 
@@ -27,7 +28,7 @@ async def create_chat_completion(api, model_name, adapter, req, raw_request=None
     sample_rate = api.model.get_output_sample_rate("audio") if api.model is not None else 24000
     audio_format = _audio_format(req, sample_rate)
     # off the loop: media parts may be decoded, written or fetched (MSTAR_ALLOW_REMOTE)
-    args = await asyncio.to_thread(adapter.chat_to_request, req, api.upload_dir)
+    args = await asyncio.to_thread(adapter.chat_to_request, req, api.upload_dir, ChatLimits.of(api.model))
     parser = adapter.make_output_parser(req)
     stops = adapter.stop_strings(req)
     request_id = rid("chatcmpl")

@@ -43,7 +43,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from mstar.api_server.openai._util import check_inline_result
-from mstar.api_server.openai.adapters import CHAT_ENVELOPE_KEYS, OpenAIAdapter, SubmitArgs, _refuse_tool_calls
+from mstar.api_server.openai.adapters import (
+    CHAT_ENVELOPE_KEYS,
+    ChatLimits,
+    OpenAIAdapter,
+    SubmitArgs,
+    _refuse_tool_calls,
+)
 from mstar.api_server.openai.protocol import (
     ChatCompletionRequest,
     ImageGenerationRequest,
@@ -231,7 +237,7 @@ class RequestBridge:
                 # matched on the decoded answer by the native chat route; the bridge streams
                 # the model's text as it comes and would run past the stop
                 raise ValueError("stop is not supported on this endpoint")
-            args = self.adapter.chat_to_request(req, self.server.upload_dir)
+            args = self.adapter.chat_to_request(req, self.server.upload_dir, ChatLimits.of(self.server.model))
         except ValueError as exc:
             raise _BadRequestError(str(exc)) from exc
         rid = self._submit(args, prefix="chatcmpl")
@@ -646,7 +652,7 @@ class RealtimeBridge:
             body["max_completion_tokens"] = max_tokens
 
         req = ChatCompletionRequest.model_validate(body)
-        return self.adapter.chat_to_request(req, self.server.upload_dir)
+        return self.adapter.chat_to_request(req, self.server.upload_dir, ChatLimits.of(self.server.model))
 
     async def _run_turn(self, turn: _RealtimeTurn, args: SubmitArgs, context) -> None:
         """Drive one utterance through the engine and buffer its events.

@@ -172,6 +172,7 @@ class _FakeRealtimeServer:
     def __init__(self, chunks, upload_dir, stop_ctx=None, stop_after=None):
         self.chunks = chunks
         self.upload_dir = Path(upload_dir)
+        self.model = None
         self.submitted = []
         self.aborted = []
         self._stop_ctx = stop_ctx

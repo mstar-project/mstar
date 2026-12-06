@@ -472,7 +472,7 @@ def _chat(chunks, tmp_path, **fields):
 
     api = _ChatAPI(chunks, tmp_path)
     adapter = SimpleNamespace(
-        chat_to_request=lambda req, upload_dir: SubmitArgs(text="hi", input_modalities=["text"]),
+        chat_to_request=lambda req, upload_dir, limits: SubmitArgs(text="hi", input_modalities=["text"]),
         make_output_parser=lambda req: None,
         stop_strings=lambda req: None,
     )

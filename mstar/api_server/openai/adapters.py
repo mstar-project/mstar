@@ -67,6 +67,23 @@ class SubmitArgs:
     prompt_parts: list[PromptPart] | None = None
 
 
+@dataclass(frozen=True)
+class ChatLimits:
+    """What the served model bounds a chat by, which ``chat_to_request`` takes from the route.
+
+    ``max_items`` is the model's prompt limit (``prompt_limit``): every message, tool, content part and past call
+    renders to at least one prompt token, so a chat listing more could never fit, and is refused before the work of
+    rendering it. A lower bound, not a tuning knob. None where the model names no limit.
+    """
+
+    max_items: int | None = None
+
+    @classmethod
+    def of(cls, model) -> ChatLimits:
+        """``model``'s limits; none without a model."""
+        return cls(None if model is None else model.prompt_limit())
+
+
 @dataclass
 class Transcript:
     """A finished transcription as the serving layer reports it.
@@ -365,7 +382,11 @@ class OpenAIAdapter:
         """The sentence chunks of a ``/v1/audio/speech`` input that chunking applies to."""
         return split_sentences(text, max_chars=self.speech_chunk_max_chars)
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:  # noqa: ARG002
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:  # noqa: ARG002
+        """``req`` as a submission. ``limits`` are the served model's (`ChatLimits`), which an adapter that bounds
+        what a chat lists reads; None where the caller has no model."""
         # Output modalities vary by model: e.g. Qwen3-Omni speech output also
         # emits text, whereas BAGEL chat is text-only.
         raise NotImplementedError("chat is not supported by this model")
@@ -456,7 +477,9 @@ class BagelAdapter(OpenAIAdapter):
     supports_chat = True
     supports_images = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
@@ -518,7 +541,9 @@ class Qwen3OmniAdapter(OpenAIAdapter):
             return audio_cfg["voice"]
         return getattr(req, "voice", None)
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
@@ -577,7 +602,9 @@ class Qwen3_5Adapter(OpenAIAdapter):
 
     supports_chat = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         _apply_sampling(req, mk)
@@ -1130,7 +1157,9 @@ class Cosmos3EdgeAdapter(Cosmos3Adapter):
 
     supports_chat = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         _apply_sampling(req, mk)
@@ -1705,7 +1734,9 @@ class TextChatAdapter(OpenAIAdapter):
     # set by a subclass whose replies the chat handler ends at a stop string
     serves_stop_strings = False
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls,
                               serves_stop_strings=self.serves_stop_strings)
@@ -1790,14 +1821,16 @@ class GlmChatAdapter(TextChatAdapter):
     def __init__(self, *, always_thinks: bool):
         self.always_thinks = always_thinks
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
-        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"))
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
+        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), (limits or ChatLimits()).max_items)
         # flatten_messages refuses a tool turn; the template takes each turn's role
         # from template_messages below, so the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
-        args = super().chat_to_request(checked, upload_dir)
+        args = super().chat_to_request(checked, upload_dir, limits)
         mk = args.model_kwargs
         tools, template_kwargs, forced = self._options(mk)
         thinking = template_kwargs.get("enable_thinking")

@@ -311,9 +311,43 @@ def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
     ({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
         {"function": {"name": "f", "arguments": "{}"}}] * (glm_chat.MAX_PARTS + 1)}]}, "past calls in all"),
 ])
-def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, tmp_path):
+@pytest.mark.parametrize("limits", [None, adapters.ChatLimits(), adapters.ChatLimits.of(None)])
+def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, limits, tmp_path):
+    """Where the model names no prompt limit, or the caller has no model, the caps are the constants."""
     with pytest.raises(ValueError, match=message):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, limits)
+
+
+class _Limited:
+    """A served model whose prompt is at most ``limit`` tokens."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def prompt_limit(self):
+        return self.limit
+
+
+@pytest.mark.parametrize("kind", ["messages", "tools", "parts", "calls"])
+def test_each_cap_is_the_models_prompt_limit(kind, tmp_path):
+    """Each message, tool, content part and past call renders to at least one token, so a chat listing more of
+    one than the prompt limit (`ChatLimits.of`) could never fit: refused, naming the limit. One at it goes on."""
+    limits = adapters.ChatLimits.of(_Limited(8))
+
+    def chat(n):
+        if kind == "messages":
+            return _chat(messages=[{"role": "user", "content": "hi"}] * n)
+        if kind == "tools":
+            return _chat(tools=[WEATHER] * n)
+        if kind == "parts":
+            return _chat(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * n}])
+        return _chat(messages=[{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+            {"function": {"name": "get_weather", "arguments": "{}"}}] * n}])
+
+    glm = adapters.get_adapter("glm52")
+    glm.chat_to_request(chat(8), tmp_path, limits)
+    with pytest.raises(ValueError, match="at most 8 .*the model's 8-token prompt; got 9"):
+        glm.chat_to_request(chat(9), tmp_path, limits)
 
 
 def test_a_long_run_of_one_roles_messages_flattens_in_linear_time(tmp_path):

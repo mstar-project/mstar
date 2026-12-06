@@ -39,9 +39,10 @@ CALL = ("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_valu
 ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 
 
-def _glm_stack(model, stub, **env):
-    """mstar-server for ``model`` with the chat template facts its launcher passes."""
-    facts = json.dumps(chat_template_facts(ADAPTER_REGISTRY[model]))
+def _glm_stack(model, stub, loaded=None, **env):
+    """mstar-server for ``model`` with the chat template facts its launcher passes
+    for the ``loaded`` model."""
+    facts = json.dumps(chat_template_facts(ADAPTER_REGISTRY[model], loaded))
     return _model_stack(model, stub, env={CHAT_TEMPLATE_ENV: facts, **env})
 
 
@@ -237,6 +238,49 @@ def test_a_flat_template_switch_wins_over_a_nested_one(case, key, flat, glm_serv
     status, data = _post(port, "/v1/chat/completions", body, timeout=30)
     assert status == 200, data
     assert stub.submitted[-1]["mk"]["chat_template_kwargs"][key] == flat
+
+
+class _Limited:
+    """A loaded model whose prompt is at most ``limit`` tokens (None: no limit)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def prompt_limit(self):
+        return self.limit
+
+    def get_output_sample_rate(self, modality):
+        return 24000
+
+
+@pytest.mark.parametrize("limit, over, message", [
+    (8, {"messages": [{"role": "user", "content": "hi"}] * 9},
+     "a chat takes at most 8 messages, as each takes a token of the model's 8-token prompt; got 9"),
+    (8, {"messages": [{"role": "user", "content": "hi"}], "tools": [WEATHER] * 9},
+     "a chat takes at most 8 tools, as each takes a token of the model's 8-token prompt; got 9"),
+    (None, {"messages": [{"role": "user", "content": "hi"}] * 10_001},
+     "a chat takes at most 10000 messages; got 10001"),
+])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_the_caps_are_the_loaded_models_prompt_limit_on_both_routes(model, limit, over, message):
+    """The launcher passes the loaded model's prompt limit (`chat_template_facts`), and the Python route reads it
+    (`ChatLimits.of`): one past it is refused alike, naming it, and the same chat one shorter is submitted. A model
+    naming no limit keeps the constants."""
+    pytest.importorskip("pydantic")
+    loaded = _Limited(limit)
+    at = {key: value[1:] if len(value) > 1 else value for key, value in over.items()}
+    stub = _GlmStub()
+    with _glm_stack(model, stub, loaded) as (port, _upload):
+        for body, refused in (({"model": model, **over}, True), ({"model": model, **at}, False)):
+            py = _python_answer("/v1/chat/completions", body, [b"ok"], "stop", model=loaded)
+            status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+            if refused:
+                assert (status, json.loads(data)) == (py.status, json.loads(py.data))
+                assert status == 400 and json.loads(data)["error"]["message"] == message
+                assert not stub.submitted and not py.submitted
+            else:
+                assert (status, py.status) == (200, 200), data
+                assert len(stub.submitted) == len(py.submitted) == 1
 
 
 # ── the reply comes back as the Python chat route split it ──────────────────

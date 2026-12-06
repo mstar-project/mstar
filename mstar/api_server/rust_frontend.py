@@ -352,17 +352,19 @@ def conversation_facts(server) -> dict | None:
     return facts
 
 
-def chat_template_facts(adapter) -> dict | None:
+def chat_template_facts(adapter, model=None) -> dict | None:
     """``CHAT_TEMPLATE_ENV``'s value for an adapter whose port renders the chat
-    template's switches (``GlmChatAdapter``): whether the model always reasons
-    and the ``chat_template_kwargs`` keys its template reads. ``None`` for any
-    other adapter."""
-    from mstar.api_server.openai.adapters import GlmChatAdapter
+    template's switches (``GlmChatAdapter``): whether the model always reasons,
+    the ``chat_template_kwargs`` keys its template reads, and ``max_items``,
+    the served ``model``'s cap on what a chat lists (`ChatLimits`). ``None``
+    for any other adapter."""
+    from mstar.api_server.openai.adapters import ChatLimits, GlmChatAdapter
     from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
 
     if not isinstance(adapter, GlmChatAdapter):
         return None
-    return {"always_thinks": adapter.always_thinks, "template_kwargs": list(GLM_TEMPLATE_KWARGS)}
+    return {"always_thinks": adapter.always_thinks, "template_kwargs": list(GLM_TEMPLATE_KWARGS),
+            "max_items": ChatLimits.of(model).max_items}
 
 
 def realtime_facts(server, adapter, directory: str) -> dict | None:
