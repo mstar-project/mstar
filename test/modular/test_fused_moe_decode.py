@@ -171,15 +171,16 @@ def test_a_grouped_launch_compiles_as_the_next_power_of_two_does(tokens, launche
 
 
 def test_no_kernel_of_a_grouped_step_specializes_on_the_token_count():
-    """Triton keys a compile on an int argument's value class (1, a multiple of 16), so a
-    kernel that specializes on T compiles again for an odd count its capture never ran: the
-    router's logits at 33 tokens (TB 64 with T of neither class) compiled for 0.45 s on an
-    H200 after a capture of 1, 2, 4 ... 64."""
+    """Triton keys a compile on an int argument's value class (1, a multiple of 16, neither),
+    so a kernel that specializes on a count compiles again, mid-request, at a count whose
+    class its capture never ran: TB 64 with T of neither class after a capture of 1, 2, 4 ...
+    64. The plan also takes the pair count T * K, a multiple of 16 at 64 tokens but not at 33."""
     if not hasattr(decode._plan_kernel, "params"):
         pytest.skip("needs triton's JITFunction")
+    counts = {"_plan_kernel": {"T", "TK"}}
     for name in ("_router_logits_kernel", "_router_topk_kernel", *GROUPED):
         kernel = getattr(decode, name)
-        assert "T" in [p.name for p in kernel.params if p.do_not_specialize], name
+        assert counts.get(name, {"T"}) <= {p.name for p in kernel.params if p.do_not_specialize}, name
 
 
 def test_split_x_rounds_hidden_up_to_a_power_of_two(launches):
