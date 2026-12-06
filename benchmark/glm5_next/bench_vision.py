@@ -126,7 +126,8 @@ def _generate(prompt: Prompt, max_tokens: int) -> aiohttp.FormData:
     form.add_field("text", prompt.text)
     for k, image in enumerate(prompt.images):
         form.add_field("files", base64.b64decode(image), filename=f"image{k}.jpg", content_type="image/jpeg")
-    form.add_field("input_modalities", "image,text")
+    # one slot per file: an explicit list is the layout, and the server refuses one that names fewer images
+    form.add_field("input_modalities", ",".join(["image"] * len(prompt.images) + ["text"]))
     form.add_field("output_modalities", "text")
     form.add_field("streaming", "true")
     form.add_field("model_kwargs", json.dumps({"temperature": 0.0, "max_tokens": max_tokens, "ignore_eos": True}))
