@@ -75,7 +75,7 @@ def test_growth_past_its_bound_fails_its_commit(debug):
     for _ in range(3):
         _grow(kv, "r0", 2)
 
-    with pytest.raises(AssertionError, match="past its layout's spans and growth"):
+    with pytest.raises(AssertionError, match="past its layout's spans, growth and scratch"):
         _grow(kv, "r0", 1)
 
 
