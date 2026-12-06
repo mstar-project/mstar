@@ -402,9 +402,12 @@ def test_a_resident_step_of_a_block_that_never_settles_is_refused():
         node.step([1], {1: 2}, settle=False)
 
 
-def test_a_capture_whose_forward_raises_leaves_no_step_for_an_eager_settle():
-    """A capture whose forward raises is dropped, and the planner's recording lets its gather go: an eager verify
-    step's settle after it, of fewer rows than the dropped bucket, writes no capture's buffer and raises nothing."""
+@pytest.mark.parametrize("raises_in", ["forward", "gather"])
+def test_a_capture_that_raises_leaves_no_step_for_an_eager_settle(monkeypatch, raises_in):
+    """A capture whose forward raises, or whose last owner's gather does after the KV pool's has kept the step (a
+    refusal such as the position manager's label check), is dropped, and the planner's recording lets the gathers
+    go: an eager verify step's settle after it, of fewer rows than the dropped bucket, writes no capture's buffer and
+    raises nothing."""
     node = _Node(lag=1)
     node.prefill(1, 6)
     p = node.plan([1], bs=4)
@@ -412,7 +415,16 @@ def test_a_capture_whose_forward_raises_leaves_no_step_for_an_eager_settle():
         p.ctx.plan_results[name] = pool.plan(p.steps[name], p.ctx)
     node.rope.plan(p.rope, p.ctx)
     node.planner.flush(p.ctx.resident_plan)
-    with pytest.raises(RuntimeError, match="the forward"), node.planner.recording(p.captured):
+    if raises_in == "gather":
+        last = node.planner._owners[-1]
+        gather = last.resident_gather
+
+        def refusing(step):
+            gather(step)
+            raise RuntimeError("the gather refused the step")
+
+        monkeypatch.setattr(last, "resident_gather", refusing)
+    with pytest.raises(RuntimeError, match=f"the {raises_in}"), node.planner.recording(p.captured):
         raise RuntimeError("the forward raised")
     advance = p.captured.buffers.advance["kv"].clone()
     node.kv.resident_settle(torch.tensor([2]))

@@ -764,10 +764,12 @@ class ResidentPlanner:
     @contextmanager
     def recording(self, step: CapturedResidentStep) -> Iterator[None]:
         """Around a resident step's forward, at warm-up and in its capture: `gather` before it and `commit_in_graph`
-        after it. A forward that raises commits nothing, and no owner keeps the step for a commit that won't come
-        (`resident_abandon`): the capture is dropped, and the eager steps after it run on the host's plan."""
-        self.gather(step)
+        after it. A gather or forward that raises commits nothing, and no owner keeps the step for a commit that won't
+        come (`resident_abandon`, which an owner whose gather never ran takes as well): the capture is dropped, and the
+        eager steps after it run on the host's plan. A gather raises where an owner refuses the step after another
+        has kept it, as the position manager's label check can after the KV pool's."""
         try:
+            self.gather(step)
             yield
         except BaseException:
             for resource in self._owners:
