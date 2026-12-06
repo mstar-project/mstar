@@ -99,10 +99,10 @@ def test_a_greedy_reply_is_the_plain_servers_up_to_a_near_tie(replies):
 
 
 def test_the_mtp_layers_drafts_are_accepted(replies):
-    """Past its first draft too: the 2B keeps 2.81 tokens a step on these prompts (an H200), and 1.78 when each
-    draft pass repeats the first draft."""
+    """Past its first draft too: the 2B keeps 2.81 tokens a step on these greedy prompts (an H200), and 1.78 when
+    each draft pass repeats the first draft. The floor leaves 0.31 of margin under 2.81."""
     # the prompt step streams the first token alone, each decode step the tokens it kept
     kept = sum(len(reply.ids) - 1 for reply in replies["mtp"])
     steps = sum(len(reply.chunks) - 1 for reply in replies["mtp"])
     per_step = kept / steps
-    assert per_step >= 2.3, f"a decode step keeps {per_step:.2f} tokens of its 3 drafts and the token after"
+    assert per_step >= 2.5, f"a decode step keeps {per_step:.2f} tokens of its 3 drafts and the token after"
