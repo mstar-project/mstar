@@ -32,7 +32,8 @@ from __future__ import annotations
 
 import logging
 import threading
-from collections.abc import Collection, Iterable, Mapping
+from collections.abc import Collection, Iterable, Iterator, Mapping
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from itertools import chain
 from types import MappingProxyType
@@ -759,6 +760,20 @@ class ResidentPlanner:
     def commit_in_graph(self, step: CapturedResidentStep) -> None:
         for resource in self._owners:
             resource.resident_commit(step)
+
+    @contextmanager
+    def recording(self, step: CapturedResidentStep) -> Iterator[None]:
+        """Around a resident step's forward, at warm-up and in its capture: `gather` before it and `commit_in_graph`
+        after it. A forward that raises commits nothing, and no owner keeps the step for a commit that won't come
+        (`resident_abandon`): the capture is dropped, and the eager steps after it run on the host's plan."""
+        self.gather(step)
+        try:
+            yield
+        except BaseException:
+            for resource in self._owners:
+                resource.resident_abandon(step)
+            raise
+        self.commit_in_graph(step)
 
 
 def build_planner(

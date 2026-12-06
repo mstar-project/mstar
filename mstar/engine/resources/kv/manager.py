@@ -5821,6 +5821,9 @@ class KVManager(AttentionResource):
     def resident_commit(self, step: "CapturedResidentStep") -> None:
         self._resident.commit(step)
 
+    def resident_abandon(self, step: "CapturedResidentStep") -> None:
+        self._resident.abandon(step)
+
     def resident_advance(self, plan: "ResidentPlan") -> None:
         self._resident.advance(plan)
 

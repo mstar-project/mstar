@@ -188,12 +188,12 @@ class _Node:
             ctx.plan_results[name] = pool.plan(steps[name], ctx)
         self.rope.plan(rope, ctx)
         self.planner.flush(ctx.resident_plan)
-        self.planner.gather(captured)
-        self._check_addressing(rids, bucket, slot)
-        if settle:
-            for name, pool in self.pools.items():
-                pool.resident_settle(torch.tensor([kept_in[name].get(r, 1) for r in padded]))
-        self.planner.commit_in_graph(captured)
+        # as the graph runner records a resident step's forward
+        with self.planner.recording(captured):
+            self._check_addressing(rids, bucket, slot)
+            if settle:
+                for name, pool in self.pools.items():
+                    pool.resident_settle(torch.tensor([kept_in[name].get(r, 1) for r in padded]))
         # the handles first, as the engine commits them: the correction is held before the pool's commit
         for name, pool in self.pools.items():
             counts = _Counts(self.clock, self.lag, {r: kept_in[name][r] for r in rids})
@@ -400,6 +400,23 @@ def test_a_resident_step_of_a_block_that_never_settles_is_refused():
     node.prefill(1, 6)
     with pytest.raises(ValueError, match="commits with no settle"):
         node.step([1], {1: 2}, settle=False)
+
+
+def test_a_capture_whose_forward_raises_leaves_no_step_for_an_eager_settle():
+    """A capture whose forward raises is dropped, and the planner's recording lets its gather go: an eager verify
+    step's settle after it, of fewer rows than the dropped bucket, writes no capture's buffer and raises nothing."""
+    node = _Node(lag=1)
+    node.prefill(1, 6)
+    p = node.plan([1], bs=4)
+    for name, pool in node.pools.items():
+        p.ctx.plan_results[name] = pool.plan(p.steps[name], p.ctx)
+    node.rope.plan(p.rope, p.ctx)
+    node.planner.flush(p.ctx.resident_plan)
+    with pytest.raises(RuntimeError, match="the forward"), node.planner.recording(p.captured):
+        raise RuntimeError("the forward raised")
+    advance = p.captured.buffers.advance["kv"].clone()
+    node.kv.resident_settle(torch.tensor([2]))
+    assert torch.equal(p.captured.buffers.advance["kv"], advance)
 
 
 def test_the_span_ops_match_the_one_token_ops_entry_by_entry():
