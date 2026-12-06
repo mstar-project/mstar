@@ -812,8 +812,13 @@ Messages stream has no ``message_stop``, and a Responses stream ends in ``respon
   ``incomplete``, and so is that call, and ``incomplete_details`` names
   ``max_output_tokens`` only for the budget.
 - **Responses.** ``usage.input_tokens_details.cached_tokens`` is 0.
+- **Images and documents.** The model reads text. One in an earlier turn or in a tool's
+  result (a PNG Claude Code reads, Codex's ``view_image``) reaches it as
+  ``[image removed: this model can't view images]`` (a document or a file:
+  ``[document removed: this model can't read documents]``), so the session goes on; one in
+  the last user message is a 400.
 - **Refused, not dropped.** On ``/v1/messages`` and ``/v1/responses``: fields the route does
-  not know, images and documents (the model reads text), server tools, a reply prefilled with
+  not know, an image or a document in the last user message, server tools, a reply prefilled with
   a final assistant turn, what needs stored state (``previous_response_id``,
   ``store: true``, ``background``), a boolean where a number goes, and an integer past 64
   bits. As a chat, a request lists no more messages or input items, content blocks or parts

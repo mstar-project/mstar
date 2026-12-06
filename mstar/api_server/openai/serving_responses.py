@@ -3,12 +3,17 @@ the request becomes a chat request for the model's adapter, and its ``reply``
 events come back as a response object or its server-sent events. What needs
 state or a server this does not have (``previous_response_id``,
 ``conversation``, ``store: true``, built-in and custom tools), constrained
-decoding (a ``strict`` schema, structured output), images and files are a
-400, as are unknown fields. ``metadata`` comes back in the response object
-and reaches nothing else; ``client_metadata``, ``user``, ``prompt_cache_key``,
-``safety_identifier`` and ``stream_options`` are hints and drop.
+decoding (a ``strict`` schema, structured output), an image or a file in the
+last user message, and audio are a 400, as are unknown fields. ``metadata``
+comes back in the response object and reaches nothing else;
+``client_metadata``, ``user``, ``prompt_cache_key``, ``safety_identifier`` and
+``stream_options`` are hints and drop.
 
 Where the APIs differ:
+
+* An image or a file in an earlier user message or a function call's output
+  reads as a placeholder that says the model can't see it
+  (``reply.media_text``), so a session goes on after Codex's ``view_image``.
 
 * Reasoning comes back as a ``reasoning`` item's ``reasoning_text`` content,
   which Codex reads and sends back. There is no summary, and
@@ -107,8 +112,14 @@ def _check_counts(body: dict, limits: ChatLimits) -> None:
         raise ValueError(f"a request takes at most {max_parts} content parts in all{why}; got {parts}")
 
 
-def _parts_text(content, where: str) -> str:
-    """The text of a string or a list of text parts."""
+# the media parts a user message or a tool's output may carry, by what they are (`reply.media_text`)
+_MEDIA = {"input_image": "image", "input_file": "document"}
+
+
+def _parts_text(content, where: str, media: bool = False, last: bool = False) -> str:
+    """The text of a string or a list of text parts; with ``media``, an image
+    or a file part reads as ``reply.media_text`` does, a 400 in the last user
+    message (``last``)."""
     if isinstance(content, str):
         return content
     if not isinstance(content, list):
@@ -120,6 +131,8 @@ def _parts_text(content, where: str) -> str:
             texts.append(part["text"])
         elif kind == "refusal" and isinstance(part.get("refusal"), str):
             texts.append(part["refusal"])
+        elif media and kind in _MEDIA:
+            texts.append(reply.media_text(_MEDIA[kind], last))
         else:
             raise ValueError(f"{where} takes text parts only; got {kind!r}"
                              + (" (the model reads text)" if kind in ("input_image", "input_file", "input_audio")
@@ -141,7 +154,7 @@ def _input(items) -> list[dict]:
             out.append(turn)
             turn = None
 
-    for item in items:
+    for i, item in enumerate(items):
         if not isinstance(item, dict):
             raise ValueError(f"input items are objects; got {item!r}")
         kind = item.get("type", "message")
@@ -149,7 +162,8 @@ def _input(items) -> list[dict]:
             role = item.get("role")
             if role not in ("user", "assistant", "system", "developer"):
                 raise ValueError(f"a message's role must be user, assistant, system or developer, not {role!r}")
-            text = _parts_text(item.get("content"), f"a {role} message's content")
+            text = _parts_text(item.get("content"), f"a {role} message's content", media=role == "user",
+                               last=i == len(items) - 1)
             if role == "assistant":
                 if turn is not None and (turn.get("content") or turn.get("tool_calls")):
                     flush()
@@ -181,7 +195,8 @@ def _input(items) -> list[dict]:
                 raise ValueError("a function_call_output item needs its call_id")
             flush()
             out.append({"role": "tool", "tool_call_id": item["call_id"],
-                        "content": _parts_text(item.get("output", ""), "a function_call_output's output")})
+                        "content": _parts_text(item.get("output", ""), "a function_call_output's output",
+                                               media=True)})
         else:
             raise ValueError(f"input item type {kind!r} is not served; send message, function_call, "
                              "function_call_output or reasoning items")

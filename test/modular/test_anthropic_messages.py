@@ -163,6 +163,43 @@ def test_a_conversation_translates_onto_the_chat_template(client_and_stub):
     assert req.max_tokens == 4096 and req.temperature == 0.2 and req.stop == ["END"]
 
 
+IMAGE = {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}
+DOCUMENT = {"type": "document", "source": {"type": "base64", "media_type": "application/pdf", "data": "JVBE"}}
+IMAGE_REMOVED = "[image removed: this model can't view images]"
+DOCUMENT_REMOVED = "[document removed: this model can't read documents]"
+
+
+def test_an_image_or_a_document_past_the_question_reads_as_a_placeholder(client_and_stub):
+    """In an earlier turn, or in a tool's result (Claude Code reading a PNG, in the last message too), an image
+    or a document reaches the model as a placeholder saying it can't see it; in the last user message, it is a
+    400, as that message asks about it."""
+    read = [{"type": "tool_use", "id": "t1", "name": "Read", "input": {"file_path": "chart.png"}}]
+    req = _to_chat(_body(messages=[
+        {"role": "user", "content": [{"type": "text", "text": "what is this?"}, IMAGE, DOCUMENT]},
+        {"role": "assistant", "content": read},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "text", "text": "chart.png"}, IMAGE, DOCUMENT]}]},
+    ]))
+    msgs = [m.model_dump(exclude_none=True) for m in req.messages]
+    assert msgs[0] == {"role": "user", "content": f"what is this?\n{IMAGE_REMOVED}\n{DOCUMENT_REMOVED}"}
+    assert msgs[2] == {"role": "tool", "tool_call_id": "t1",
+                       "content": f"chart.png\n{IMAGE_REMOVED}\n{DOCUMENT_REMOVED}"}
+    for media, kind in ((IMAGE, "an image, and this model can't view"), (DOCUMENT, "a document, and this model "
+                                                                          "can't read")):
+        last = {"role": "user", "content": [{"type": "text", "text": "and this?"}, media]}
+        with pytest.raises(ValueError, match=f"^the last user message sends {kind}"):
+            _to_chat(_body(messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Hi."},
+                                     last]))
+    # over HTTP: the session goes on, and the model sees the placeholder
+    client, stub = client_and_stub
+    stub.next_chunks = _usage_chunks((b"It is a chart.", 4))
+    r = client.post("/v1/messages", json=_body(messages=[
+        {"role": "user", "content": "look at chart.png"}, {"role": "assistant", "content": read},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [IMAGE]}]}]))
+    assert r.status_code == 200, r.text
+    assert IMAGE_REMOVED in json.dumps(stub.last_submit["model_kwargs"]["messages"])
+
+
 def test_claude_codes_request_translates():
     # the shape Claude Code 2.1.309 sends: context editing, an effort, adaptive thinking,
     # and a system message after the first user turn
@@ -304,7 +341,9 @@ def test_tool_choice_maps_onto_chat(choice, want):
 @pytest.mark.parametrize("body, message", [
     (_body(max_tokens=None), "max_tokens"),
     (_body(messages=[{"role": "user", "content": [
-        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}]}]), "reads text"),
+        {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}]}]),
+     "the last user message sends an image, and this model can't view images"),
+    (_body(system=[{"type": "image", "source": {}}]), "system takes text blocks only; got a 'image' block"),
     (_body(tools=[{"type": "web_search_20250305", "name": "web_search"}]), "server tool"),
     (_body(messages=[{"role": "user", "content": "hi"}, {"role": "assistant", "content": "Sure:"}]), "prefill"),
     (_body(thinking={"type": "enabled", "budget_tokens": 512}), "budget_tokens"),

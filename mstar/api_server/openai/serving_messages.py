@@ -1,12 +1,17 @@
 """Anthropic's ``POST /v1/messages`` (and ``/v1/messages/count_tokens``),
 translated onto the chat path: the request becomes a chat request for the
 model's adapter, and its ``reply`` events come back as a message or its
-server-sent events. What the model cannot serve is a 400, not dropped: images
-and documents, server tools, a client tool's ``strict`` schema, redacted
-thinking, a final assistant turn (prefill) and unknown fields. ``metadata`` and
-a block's ``cache_control`` are hints and drop.
+server-sent events. What the model cannot serve is a 400, not dropped: an
+image or a document in the last user message, server tools, a client tool's
+``strict`` schema, redacted thinking, a final assistant turn (prefill) and
+unknown fields. ``metadata`` and a block's ``cache_control`` are hints and
+drop.
 
 Where the APIs differ:
+
+* An image or a document in an earlier turn or a tool result reads as a
+  placeholder that says the model can't see it (``reply.media_text``), so a
+  session goes on after Claude Code reads a PNG.
 
 * ``thinking`` absent leaves the model's default, where Anthropic does not
   think unless asked. ``budget_tokens`` is checked as Anthropic checks it but
@@ -142,8 +147,10 @@ def _check_counts(body: dict, limits: ChatLimits) -> None:
         raise ValueError(f"a request takes at most {max_blocks} content blocks in all{why}; got {blocks}")
 
 
-def _text(blocks, where: str) -> str:
-    """The text of a string or a list of text blocks, a block a line."""
+def _text(blocks, where: str, media: bool = False) -> str:
+    """The text of a string or a list of text blocks, a block a line; with
+    ``media``, an image or a document block reads as its placeholder
+    (``reply.media_text``)."""
     if isinstance(blocks, str):
         return blocks
     if not isinstance(blocks, list):
@@ -151,10 +158,13 @@ def _text(blocks, where: str) -> str:
     texts = []
     for block in blocks:
         kind = block.get("type") if isinstance(block, dict) else None
-        if kind != "text" or not isinstance(block.get("text"), str):
+        if media and kind in ("image", "document"):
+            texts.append(reply.media_text(kind, last=False))
+        elif kind == "text" and isinstance(block.get("text"), str):
+            texts.append(block["text"])
+        else:
             raise ValueError(f"{where} takes text blocks only; got a {kind or type(block).__name__!r} block"
                              + (" (the model reads text)" if kind in ("image", "document") else ""))
-        texts.append(block["text"])
     return "\n".join(texts)
 
 
@@ -169,7 +179,7 @@ def _messages(messages) -> list[dict]:
     if not isinstance(messages, list) or not messages:
         raise ValueError("messages must be a non-empty list")
     out: list[dict] = []
-    for m in messages:
+    for i, m in enumerate(messages):
         role = m.get("role") if isinstance(m, dict) else None
         if role not in ("user", "assistant", "system"):
             raise ValueError(f"a message's role must be user, assistant or system, not {role!r}")
@@ -180,20 +190,24 @@ def _messages(messages) -> list[dict]:
         blocks = [{"type": "text", "text": content}] if isinstance(content, str) else content
         if not isinstance(blocks, list):
             raise ValueError(f"a message's content must be a string or a list of blocks; got {content!r}")
-        out.extend(_user(blocks) if role == "user" else [_assistant(blocks)])
+        out.extend(_user(blocks, last=i == len(messages) - 1) if role == "user" else [_assistant(blocks)])
     if messages[-1].get("role") == "assistant":
         raise ValueError("a final assistant message (prefill) is not supported; end with a user turn")
     return out
 
 
-def _user(blocks: list) -> list[dict]:
-    """A user turn: each tool result is a tool turn, text between them a user turn."""
+def _user(blocks: list, last: bool) -> list[dict]:
+    """A user turn: each tool result is a tool turn, text between them a user
+    turn, and an image or a document reads as ``reply.media_text`` does, the
+    last message's a 400."""
     out: list[dict] = []
     texts: list[str] = []
     for block in blocks:
         kind = block.get("type") if isinstance(block, dict) else None
         if kind == "text":
             texts.append(_text([block], "a user message"))
+        elif kind in ("image", "document"):
+            texts.append(reply.media_text(kind, last))
         elif kind == "tool_result":
             if texts:
                 out.append({"role": "user", "content": "\n".join(texts)})
@@ -202,18 +216,19 @@ def _user(blocks: list) -> list[dict]:
                 raise ValueError("a tool_result block needs its tool_use_id")
             out += [{"role": "tool", "tool_call_id": block["tool_use_id"], "content": c} for c in _tool_result(block)]
         else:
-            raise ValueError(f"a user message takes text and tool_result blocks; got {kind!r}"
-                             + (" (the model reads text)" if kind in ("image", "document") else ""))
+            raise ValueError(f"a user message takes text, image, document and tool_result blocks; got {kind!r}")
     if texts:
         out.append({"role": "user", "content": "\n".join(texts)})
     return out
 
 
 def _tool_result(block: dict) -> list:
-    """A tool result's contents for the template, a tool turn each: its text, and
-    the tool references a tool search answers with, by name, which the template
-    expands into the tools' definitions. A result that mixes the two is a turn
-    per run of each, in order, so its references still expand."""
+    """A tool result's contents for the template, a tool turn each: its text
+    (an image or a document in it read as ``reply.media_text`` does, in any
+    message), and the tool references a tool search answers with, by name,
+    which the template expands into the tools' definitions. A result that mixes
+    the two is a turn per run of each, in order, so its references still
+    expand."""
     content = block.get("content") or ""
     if not isinstance(content, list) or not content:
         return [_result_text(block, content)]
@@ -234,7 +249,7 @@ def _tool_result(block: dict) -> list:
 
 
 def _result_text(block: dict, content) -> str:
-    result = _text(content, "a tool_result's content")
+    result = _text(content, "a tool_result's content", media=True)
     return "Error: " + result if block.get("is_error") else result  # the template has no flag for it
 
 

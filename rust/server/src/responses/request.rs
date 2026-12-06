@@ -187,8 +187,10 @@ fn check_counts(body: &Map<String, Value>) -> Result<(), String> {
     Ok(())
 }
 
-/// The text of a string or a list of text parts.
-fn parts_text(content: &Value, place: &str) -> Result<String, String> {
+/// The text of a string or a list of text parts; with `media`, an image or a
+/// file part reads as `translate::media_text` does, a 400 in the last user
+/// message (`last`).
+fn parts_text(content: &Value, place: &str, media: bool, last: bool) -> Result<String, String> {
     let parts = match content {
         Value::String(s) => return Ok(s.clone()),
         Value::Array(parts) => parts,
@@ -208,6 +210,8 @@ fn parts_text(content: &Value, place: &str) -> Result<String, String> {
         ) {
             (Some("input_text" | "output_text"), Some(Value::String(t)), _) => texts.push_str(t),
             (Some("refusal"), _, Some(Value::String(t))) => texts.push_str(t),
+            (Some("input_image"), _, _) if media => texts.push_str(&translate::media_text("image", last)?),
+            (Some("input_file"), _, _) if media => texts.push_str(&translate::media_text("document", last)?),
             _ => {
                 let reads = match kind.and_then(Value::as_str) {
                     Some("input_image" | "input_file" | "input_audio") => " (the model reads text)",
@@ -238,7 +242,7 @@ fn input(items: &Value) -> Result<Vec<Value>, String> {
         }
     };
     let assistant = || Map::from_iter([("role".to_string(), Value::from("assistant"))]);
-    for item in items {
+    for (i, item) in items.iter().enumerate() {
         let Value::Object(fields) = item else {
             return Err(format!(
                 "input items are objects; got {}",
@@ -260,7 +264,8 @@ fn input(items: &Value) -> Result<Vec<Value>, String> {
                         py_value_repr(role)
                     ));
                 };
-                let text = parts_text(get("content"), &format!("a {role} message's content"))?;
+                let last = i == items.len() - 1;
+                let text = parts_text(get("content"), &format!("a {role} message's content"), role == "user", last)?;
                 if role == "assistant" {
                     if turn.as_ref().is_some_and(|t| t.get("content").is_some_and(truthy) || t.get("tool_calls").is_some_and(truthy)) {
                         flush(&mut turn, &mut out);
@@ -322,7 +327,7 @@ fn input(items: &Value) -> Result<Vec<Value>, String> {
                 flush(&mut turn, &mut out);
                 let output = fields.get("output").cloned().unwrap_or(Value::from(""));
                 out.push(json!({"role": "tool", "tool_call_id": call_id,
-                                "content": parts_text(&output, "a function_call_output's output")?}));
+                                "content": parts_text(&output, "a function_call_output's output", true, false)?}));
             }
             _ => {
                 return Err(format!(

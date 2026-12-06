@@ -4,12 +4,15 @@
 //! server-sent events ([`reply`]). What needs state or a server this does not
 //! have (`previous_response_id`, `conversation`, `store: true`, built-in and
 //! custom tools), constrained decoding (a `strict` schema, structured output),
-//! images and files are a 400, as are unknown fields. `metadata` comes back in
-//! the response object and reaches nothing else; `client_metadata`, `user`,
-//! `prompt_cache_key`, `safety_identifier` and `stream_options` are hints and
-//! drop.
+//! an image or a file in the last user message, and audio are a 400, as are
+//! unknown fields. `metadata` comes back in the response object and reaches
+//! nothing else; `client_metadata`, `user`, `prompt_cache_key`,
+//! `safety_identifier` and `stream_options` are hints and drop.
 //!
 //! Where the APIs differ:
+//! * An image or a file in an earlier user message or a function call's output
+//!   reads as a placeholder that says the model can't see it
+//!   (`translate::media_text`), so a session goes on after Codex's `view_image`.
 //! * Reasoning comes back as a `reasoning` item's `reasoning_text` content,
 //!   which Codex reads and sends back. There is no summary, and
 //!   `encrypted_content` stays unset: the reasoning is no secret.

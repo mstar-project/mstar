@@ -130,7 +130,10 @@ def test_effort_none_turns_thinking_off_where_the_model_can(client_and_stub):
     ({"tools": [{"type": "web_search"}]}, "web_search"),
     ({"tools": [{"type": "custom", "name": "apply_patch"}]}, "custom"),
     ({"tools": [dict(SHELL, strict=True)]}, "strict"),
-    ({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:"}]}]}, "reads text"),
+    ({"input": [{"role": "user", "content": [{"type": "input_image", "image_url": "data:"}]}]},
+     "the last user message sends an image, and this model can't view images"),
+    ({"input": [{"role": "developer", "content": [{"type": "input_image", "image_url": "data:"}]},
+                {"role": "user", "content": "go"}]}, "takes text parts only; got 'input_image' (the model reads text)"),
     ({"text": {"format": {"type": "json_schema", "name": "x", "schema": {}}}}, "constrained decoding"),
     ({"text": "json"}, "constrained decoding"),
     ({"text": {"format": "json_object"}}, "constrained decoding"),
@@ -159,6 +162,38 @@ def test_what_needs_state_or_a_server_tool_is_a_400(client_and_stub, field, mess
     r = client.post("/v1/responses", json=_codex(**field))
     assert r.status_code == 400 and stub.last_submit is None
     assert message in r.json()["error"]["message"] and r.json()["error"]["type"] == "invalid_request_error"
+
+
+IMAGE = {"type": "input_image", "image_url": "data:image/png;base64,iVBO", "detail": "high"}
+FILE = {"type": "input_file", "file_data": "data:application/pdf;base64,JVBE", "filename": "a.pdf"}
+IMAGE_REMOVED = "[image removed: this model can't view images]"
+DOCUMENT_REMOVED = "[document removed: this model can't read documents]"
+
+
+def test_an_image_or_a_file_past_the_question_reads_as_a_placeholder(client_and_stub):
+    """In an earlier user message, or in a call's output (Codex's ``view_image``, the last item too), an image
+    or a file reaches the model as a placeholder saying it can't see it; in the last user message, it is a 400."""
+    view = {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": '{"path": "chart.png"}'}
+    levels = ("low", "high", "max")
+    req = _to_chat(_codex(input=[
+        {"role": "user", "content": [{"type": "input_text", "text": "what is this? "}, IMAGE, FILE]},
+        view, {"type": "function_call_output", "call_id": "c1", "output": [IMAGE, FILE]},
+    ]), levels)
+    msgs = [m.model_dump(exclude_none=True) for m in req.messages]
+    assert msgs[1] == {"role": "user", "content": f"what is this? {IMAGE_REMOVED}{DOCUMENT_REMOVED}"}
+    assert msgs[3] == {"role": "tool", "tool_call_id": "c1", "content": IMAGE_REMOVED + DOCUMENT_REMOVED}
+    for media, kind in ((IMAGE, "an image, and this model can't view"), (FILE, "a document, and this model "
+                                                                        "can't read")):
+        with pytest.raises(ValueError, match=f"^the last user message sends {kind}"):
+            _to_chat(_codex(input=[{"role": "user", "content": "hi"}, {"role": "user", "content": [media]}]), levels)
+    # over HTTP: the session goes on, and the model sees the placeholder
+    client, stub = client_and_stub
+    stub.next_chunks = _usage_chunks((b"Hm.</think>A chart.", 4))
+    r = client.post("/v1/responses", json=_codex(input=[
+        {"role": "user", "content": "look at chart.png"}, view,
+        {"type": "function_call_output", "call_id": "c1", "output": [IMAGE]}]))
+    assert r.status_code == 200, r.text
+    assert IMAGE_REMOVED in json.dumps(stub.last_submit["model_kwargs"]["messages"])
 
 
 def test_a_reply_is_a_response_with_reasoning_message_and_call(client_and_stub):

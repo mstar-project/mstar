@@ -14,8 +14,9 @@
 
 A failed reply has no ``Finish``.
 
-``template_level`` is the request side the two agent routes share: the
-template's reasoning level for the effort a client names. What one request may
+``template_level`` and ``media_text`` are the request side the two agent
+routes share: the template's reasoning level for the effort a client names,
+and what an image or a document in a request reads as. What one request may
 list is the chat's caps (``glm_chat.caps``).
 """
 
@@ -230,6 +231,22 @@ def template_level(rank: int, efforts: tuple[str, ...], asked: str) -> str:
         raise ValueError(f"{asked}: this model has no reasoning levels")
     wanted = ("low", "high", "high", "max")[rank]
     return wanted if wanted in efforts else efforts[0]
+
+
+# why the model gets no image or document (`media_text`)
+_UNREAD = {"image": "this model can't view images", "document": "this model can't read documents"}
+
+
+def media_text(kind: str, last: bool) -> str:
+    """What an image or a document (``kind``) in an agent request reads as.
+    The agent routes serve text chats, so one in an earlier turn or in a tool's
+    result (a PNG Claude Code reads, Codex's ``view_image``) is a placeholder
+    that says so: the model knows something was there that it can't see. One
+    in the last user message (``last``), which asks about it, is a 400."""
+    if last:
+        raise ValueError(f"the last user message sends {'an' if kind == 'image' else 'a'} {kind}, "
+                         f"and {_UNREAD[kind]}")
+    return f"[{kind} removed: {_UNREAD[kind]}]"
 
 
 def submit(api, request_id: str, model_name: str, req, args) -> str:

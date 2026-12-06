@@ -2,11 +2,15 @@
 //! Code: a port of `serving_messages.py` (#813). The request becomes a chat for
 //! the model's adapter ([`request`]), and the reply comes back as a message or
 //! its server-sent events ([`reply`]). What the model cannot serve is a 400,
-//! not dropped: images and documents, server tools, a client tool's `strict`
-//! schema, redacted thinking, a final assistant turn (prefill) and unknown
-//! fields. `metadata` and a block's `cache_control` are hints and drop.
+//! not dropped: an image or a document in the last user message, server tools,
+//! a client tool's `strict` schema, redacted thinking, a final assistant turn
+//! (prefill) and unknown fields. `metadata` and a block's `cache_control` are
+//! hints and drop.
 //!
 //! Where the APIs differ:
+//! * An image or a document in an earlier turn or a tool result reads as a
+//!   placeholder that says the model can't see it (`translate::media_text`), so
+//!   a session goes on after Claude Code reads a PNG.
 //! * `thinking` absent leaves the model's default, where Anthropic does not
 //!   think unless asked. `budget_tokens` is checked as Anthropic checks it but
 //!   not enforced. `output_config.effort` picks the template's reasoning level.

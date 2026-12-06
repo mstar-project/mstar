@@ -197,8 +197,10 @@ fn reads_text(kind: Option<&Value>) -> &'static str {
     }
 }
 
-/// The text of a string or a list of text blocks, a block a line.
-fn text(blocks: &Value, place: &str) -> Result<String, String> {
+/// The text of a string or a list of text blocks, a block a line; with
+/// `media`, an image or a document block reads as its placeholder
+/// (`translate::media_text`).
+fn text(blocks: &Value, place: &str, media: bool) -> Result<String, String> {
     let items = match blocks {
         Value::String(s) => return Ok(s.clone()),
         Value::Array(items) => items,
@@ -212,7 +214,8 @@ fn text(blocks: &Value, place: &str) -> Result<String, String> {
     for block in items {
         let kind = block.get("type");
         match (kind.and_then(Value::as_str), block.get("text")) {
-            (Some("text"), Some(Value::String(t))) => texts.push(t.as_str()),
+            (Some(k @ ("image" | "document")), _) if media => texts.push(translate::media_text(k, false)?),
+            (Some("text"), Some(Value::String(t))) => texts.push(t.clone()),
             _ => {
                 return Err(format!(
                     "{place} takes text blocks only; got a {} block{}",
@@ -229,7 +232,7 @@ fn system(system: Option<&Value>) -> Result<Vec<Value>, String> {
     let Some(system) = system.filter(|s| !s.is_null()) else {
         return Ok(Vec::new());
     };
-    let text = text(system, "system")?;
+    let text = text(system, "system", false)?;
     Ok(if text.is_empty() {
         Vec::new()
     } else {
@@ -242,7 +245,7 @@ fn turns(messages: Option<&Value>) -> Result<Vec<Value>, String> {
         return Err("messages must be a non-empty list".to_string());
     };
     let mut out = Vec::new();
-    for m in messages {
+    for (i, m) in messages.iter().enumerate() {
         let role = m.get("role").unwrap_or(&Value::Null);
         let content = m.get("content").unwrap_or(&Value::Null);
         match role.as_str() {
@@ -269,7 +272,7 @@ fn turns(messages: Option<&Value>) -> Result<Vec<Value>, String> {
             }
         };
         if role == "user" {
-            out.extend(user(&blocks)?);
+            out.extend(user(&blocks, i == messages.len() - 1)?);
         } else {
             out.push(assistant(&blocks)?);
         }
@@ -283,14 +286,17 @@ fn turns(messages: Option<&Value>) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// A user turn: each tool result is a tool turn, text between them a user turn.
-fn user(blocks: &[Value]) -> Result<Vec<Value>, String> {
+/// A user turn: each tool result is a tool turn, text between them a user
+/// turn, and an image or a document reads as `translate::media_text` does, the
+/// last message's a 400.
+fn user(blocks: &[Value], last: bool) -> Result<Vec<Value>, String> {
     let mut out = Vec::new();
     let mut texts: Vec<String> = Vec::new();
     for block in blocks {
         let kind = block.get("type");
         match kind.and_then(Value::as_str) {
-            Some("text") => texts.push(text(&Value::Array(vec![block.clone()]), "a user message")?),
+            Some("text") => texts.push(text(&Value::Array(vec![block.clone()]), "a user message", false)?),
+            Some(k @ ("image" | "document")) => texts.push(translate::media_text(k, last)?),
             Some("tool_result") => {
                 if !texts.is_empty() {
                     out.push(json!({"role": "user", "content": texts.join("\n")}));
@@ -306,8 +312,7 @@ fn user(blocks: &[Value]) -> Result<Vec<Value>, String> {
             _ => {
                 let kind_repr = py_value_repr(kind.unwrap_or(&Value::Null));
                 return Err(format!(
-                    "a user message takes text and tool_result blocks; got {kind_repr}{}",
-                    reads_text(kind)
+                    "a user message takes text, image, document and tool_result blocks; got {kind_repr}"
                 ));
             }
         }
@@ -318,10 +323,12 @@ fn user(blocks: &[Value]) -> Result<Vec<Value>, String> {
     Ok(out)
 }
 
-/// A tool result's contents for the template, a tool turn each: its text, and
-/// the tool references a tool search answers with, by name, which the template
-/// expands into the tools' definitions. A result that mixes the two is a turn
-/// per run of each, in order, so its references still expand.
+/// A tool result's contents for the template, a tool turn each: its text (an
+/// image or a document in it read as `translate::media_text` does, in any
+/// message), and the tool references a tool search answers with, by name,
+/// which the template expands into the tools' definitions. A result that mixes
+/// the two is a turn per run of each, in order, so its references still
+/// expand.
 fn tool_result(block: &Value) -> Result<Vec<Value>, String> {
     let content = block
         .get("content")
@@ -355,7 +362,7 @@ fn tool_result(block: &Value) -> Result<Vec<Value>, String> {
 }
 
 fn result_text(block: &Value, content: &Value) -> Result<Value, String> {
-    let result = text(content, "a tool_result's content")?;
+    let result = text(content, "a tool_result's content", true)?;
     // the template has no flag for it
     Ok(Value::from(if block.get("is_error").is_some_and(truthy) {
         format!("Error: {result}")
@@ -371,6 +378,7 @@ fn assistant(blocks: &[Value]) -> Result<Value, String> {
             Some("text") => texts.push(text(
                 &Value::Array(vec![block.clone()]),
                 "an assistant message",
+                false,
             )?),
             Some("thinking") => match block.get("thinking") {
                 Some(Value::String(t)) => thinking.push(t.clone()),

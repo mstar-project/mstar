@@ -162,6 +162,22 @@ pub fn template_level(
     )]))
 }
 
+/// What an image or a document (`kind`) in an agent request reads as. The
+/// agent routes serve text chats, so one in an earlier turn or in a tool's
+/// result (a PNG Claude Code reads, Codex's `view_image`) is a placeholder that
+/// says so: the model knows something was there that it can't see. One in the
+/// last user message (`last`), which asks about it, is a 400.
+pub fn media_text(kind: &str, last: bool) -> Result<String, String> {
+    let (article, unread) = match kind {
+        "image" => ("an", "this model can't view images"),
+        _ => ("a", "this model can't read documents"),
+    };
+    if last {
+        return Err(format!("the last user message sends {article} {kind}, and {unread}"));
+    }
+    Ok(format!("[{kind} removed: {unread}]"))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

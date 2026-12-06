@@ -39,6 +39,9 @@ TOOL = {"type": "function", "name": "get_weather", "description": "Weather by ci
         "parameters": WEATHER["function"]["parameters"], "strict": False}
 # why a request past a cap (the served prompt limit, LIMIT) is refused
 WHY = f", as each takes a token of the model's {LIMIT}-token prompt"
+# what an image or a file the model can't take reads as (reply.media_text)
+IMAGE_REMOVED = "[image removed: this model can't view images]"
+DOCUMENT_REMOVED = "[document removed: this model can't read documents]"
 
 
 def _codex(model="glm52", **fields):
@@ -216,9 +219,42 @@ REQUEST_CASES = {
         "or reasoning items"),
     "role-tool": (_codex(input=[{"type": "message", "role": "tool", "content": "x"}]),
         "a message's role must be user, assistant, system or developer, not 'tool'"),
-    "input-image": (_codex(input=[{"type": "message", "role": "user",
-                                  "content": [{"type": "input_image", "image_url": "data:"}]}]),
-        "a user message's content takes text parts only; got 'input_image' (the model reads text)"),
+    # an image or a file: a placeholder in an earlier user message or a call's output, a 400 in the last user message
+    "image-in-the-last-message": (_codex(input=[{"type": "message", "role": "user",
+                                                "content": [{"type": "input_image", "image_url": "data:"}]}]),
+        "the last user message sends an image, and this model can't view images"),
+    "file-in-the-last-message": (_codex(input=[{"type": "message", "role": "user",
+                                               "content": [{"type": "input_file", "file_data": "JVBE"}]}]),
+        "the last user message sends a document, and this model can't read documents"),
+    "image-in-a-developer-message": (_codex(input=[
+        {"type": "message", "role": "developer", "content": [{"type": "input_image", "image_url": "data:"}]},
+        {"type": "message", "role": "user", "content": "q"}]),
+        "a developer message's content takes text parts only; got 'input_image' (the model reads text)"),
+    "media-in-history": (_codex(input=[
+        {"type": "message", "role": "user", "content": [
+            {"type": "input_text", "text": "what is this? "}, {"type": "input_image", "image_url": "data:"},
+            {"type": "input_file", "file_id": "file_1"}]},
+        {"type": "message", "role": "assistant", "content": [{"type": "output_text", "text": "I can't see it."}]},
+        {"type": "message", "role": "user", "content": "fine"}]),
+        _chat(messages=[
+            {"role": "user", "content": "what is this? " + IMAGE_REMOVED + DOCUMENT_REMOVED},
+            {"role": "assistant", "content": "I can't see it."},
+            {"role": "user", "content": "fine"}])),
+    # Codex's view_image: the image comes back in the call's output, the last item
+    "image-in-a-call-output": (_codex(input=[
+        {"type": "message", "role": "user", "content": "look at chart.png"},
+        {"type": "function_call", "call_id": "c1", "name": "view_image", "arguments": '{"path": "chart.png"}'},
+        {"type": "function_call_output", "call_id": "c1", "output": [
+            {"type": "input_image", "image_url": "data:image/png;base64,iVBO", "detail": "high"}]}]),
+        _chat(messages=[
+            {"role": "user", "content": "look at chart.png"},
+            {"role": "assistant", "tool_calls": [{"id": "c1", "type": "function", "function": {
+                "name": "view_image", "arguments": '{"path": "chart.png"}'}}]},
+            {"role": "tool", "tool_call_id": "c1", "content": IMAGE_REMOVED}])),
+    "audio-in-history": (_codex(input=[
+        {"type": "message", "role": "user", "content": [{"type": "input_audio", "input_audio": {}}]},
+        {"type": "message", "role": "user", "content": "q"}]),
+        "a user message's content takes text parts only; got 'input_audio' (the model reads text)"),
     "content-a-number": (_codex(input=[{"type": "message", "role": "user", "content": 5}]),
         "a user message's content must be a string or a list of content parts"),
     "function-call-missing-name": (_codex(input=[{"type": "message", "role": "user", "content": "q"},

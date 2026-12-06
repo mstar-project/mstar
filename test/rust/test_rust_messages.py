@@ -42,6 +42,9 @@ TOOL = {"name": "get_weather", "description": "Weather by city", "input_schema":
 KEY = "s3cret-key"
 # why a request past a cap (the served prompt limit, LIMIT) is refused
 WHY = f", as each takes a token of the model's {LIMIT}-token prompt"
+# what an image or a document the model can't take reads as (reply.media_text)
+IMAGE_REMOVED = "[image removed: this model can't view images]"
+DOCUMENT_REMOVED = "[document removed: this model can't read documents]"
 
 
 def _body(model="glm52", **fields):
@@ -255,8 +258,36 @@ REQUEST_CASES = {
         "messages must be a non-empty list"),
     "role-tool": (_body(messages=[{"role": "tool", "content": "x"}]),
         "a message's role must be user, assistant or system, not 'tool'"),
-    "image-block": (_body(messages=[{"role": "user", "content": [{"type": "image", "source": {}}]}]),
-        "a user message takes text and tool_result blocks; got 'image' (the model reads text)"),
+    # an image or a document: a placeholder in an earlier turn or a tool result, a 400 in the last user message
+    "image-in-the-last-message": (_body(messages=[{"role": "user", "content": [
+        {"type": "text", "text": "what is this?"}, {"type": "image", "source": {}}]}]),
+        "the last user message sends an image, and this model can't view images"),
+    "document-in-the-last-message": (_body(messages=[
+        {"role": "user", "content": [{"type": "document", "source": {}}]}]),
+        "the last user message sends a document, and this model can't read documents"),
+    "media-in-history": (_body(messages=[
+        {"role": "user", "content": [{"type": "text", "text": "what is this?"}, {"type": "image", "source": {}},
+                                     {"type": "document", "source": {}}]},
+        {"role": "assistant", "content": "I can't see it."},
+        {"role": "user", "content": "fine"}]),
+        _chat(messages=[
+            {"role": "user", "content": "what is this?\n" + IMAGE_REMOVED + "\n" + DOCUMENT_REMOVED},
+            {"role": "assistant", "content": "I can't see it."},
+            {"role": "user", "content": "fine"}])),
+    # Claude Code's Read of a PNG, in the last message: the result is the tool's, not the user's question
+    "image-in-a-tool-result": (_body(messages=[
+        {"role": "user", "content": "look at chart.png"},
+        {"role": "assistant", "content": [{"type": "tool_use", "id": "t1", "name": "Read", "input": {}}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "t1", "content": [
+            {"type": "text", "text": "chart.png"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "iVBO"}}]}]}]),
+        _chat(messages=[
+            {"role": "user", "content": "look at chart.png"},
+            {"role": "assistant", "content": None, "tool_calls": [
+                {"id": "t1", "type": "function", "function": {"name": "Read", "arguments": {}}}]},
+            {"role": "tool", "tool_call_id": "t1", "content": "chart.png\n" + IMAGE_REMOVED}])),
+    "unknown-block": (_body(messages=[{"role": "user", "content": [{"type": "audio"}]}]),
+        "a user message takes text, image, document and tool_result blocks; got 'audio'"),
     "document-in-system": (_body(system=[{"type": "document", "source": {}}]),
         "system takes text blocks only; got a 'document' block (the model reads text)"),
     "system-not-text": (_body(system=5),
