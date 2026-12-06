@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 import pytest
 import torch
+import yaml
 
 sys.path.insert(0, ".")
 
@@ -15,6 +17,7 @@ from mstar.engine.resources.kv.cache import KVCache
 from mstar.engine.resources.kv.config import AuxPlanes, KVLayout, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 
+ROOT = Path(__file__).resolve().parents[2]
 PAGE_SIZE = 4
 WIDTH = 3
 
@@ -102,6 +105,57 @@ def test_a_pool_another_instance_reads_refuses_aux_planes_at_startup():
     """A P/D or replica placement would otherwise start and fail on its first retrieve."""
     with pytest.raises(ValueError, match="aux_planes"):
         _manager(needs_remote_transfer=True)
+
+
+# prefill and decode on two instances of eight ranks each
+PREFILL_DECODE = [
+    {"node_names": ["LLM"], "ranks": list(range(8)), "tp_size": 8, "graph_walks": ["prefill"]},
+    {"node_names": ["LLM"], "ranks": list(range(8, 16)), "tp_size": 8, "graph_walks": ["decode"]},
+]
+
+
+@pytest.mark.parametrize("node_groups", [None, PREFILL_DECODE], ids=["as_shipped", "prefill_decode"])
+def test_the_long_context_glm_pool_is_refused_only_where_another_instance_reads_it(node_groups, tmp_path):
+    """GLM-5.2's long-context deployment, placed as shipped on one TP group, builds its KV pool with the index keys
+    on its pages: the parallel config the conductor hands its workers tells the engine no other instance reads it.
+    Prefill and decode on two instances would retrieve a request's KV across them, and a retrieve can't move the
+    index keys, so that placement is refused when the pool is built."""
+    from mstar.distributed.communication import GlobalParallelConfig
+    from mstar.engine.resources import apply_yaml_overrides
+    from mstar.engine.resources.base import EngineResourceInfo, build_resource
+    from mstar.engine.state.adapters import node_resources
+    from mstar.model.glm52.config import KV
+    from mstar.model.glm52.glm52_model import Glm52Model
+
+    config = yaml.safe_load((ROOT / "configs" / "glm52_tp8_longctx.yaml").read_text())
+    if node_groups is not None:
+        config["node_groups"] = node_groups
+    path = tmp_path / "deployment.yaml"
+    path.write_text(yaml.safe_dump(config))
+    # the checkpoint's shapes over two layers, so the pool is small
+    model = Glm52Model("", tokenizer_mode="byte", num_hidden_layers=2, **config["model_kwargs"])
+    worker_graphs = model.get_worker_graphs(str(path))
+    # the conductor's numbering, and what the engine asks of the worker's groups for each resource
+    ranks = sorted({rank for wg in worker_graphs for rank in wg.ranks})
+    groups = GlobalParallelConfig(dict(enumerate(worker_graphs)), [f"worker_{rank}" for rank in ranks])
+    local = {node for wg in worker_graphs if 0 in wg.ranks for node in wg.section.get_nodes()}
+    specs = node_resources(model)
+    # a few pages, which the refusal doesn't read
+    apply_yaml_overrides(specs, {"resources": {KV: {"max_num_pages": 4, "page_size": 8}}})
+    spec = next(spec for spec in specs if spec.resource_key == KV)
+    assert spec.config.aux_planes
+    remote = groups.per_worker_config["worker_0"].resource_needs_remote_transfer(spec.nodes, spec.nodes & local)
+    info = EngineResourceInfo(
+        device=torch.device("cpu"), compute_dtype=torch.float32, needs_remote_transfer=remote,
+        nodes=frozenset(spec.nodes & local),
+    )
+    if node_groups is None:
+        assert not remote
+        assert build_resource(spec, info).config.aux_planes == spec.config.aux_planes
+    else:
+        assert remote
+        with pytest.raises(ValueError, match="a retrieve can't move its aux_planes"):
+            build_resource(spec, info)
 
 
 def test_a_retrieve_refuses_aux_planes():

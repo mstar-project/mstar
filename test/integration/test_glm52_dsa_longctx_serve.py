@@ -160,6 +160,8 @@ class _Serve:
                 EngineResourceInfo(
                     device=DEVICE, joint_comm_group=groups,
                     transfer_engine_info=transfer, compute_dtype=DTYPE,
+                    # one instance on one GPU, as the engine computes it for the shipped placement
+                    needs_remote_transfer=False,
                     dependencies={key: by_key[key] for key in spec.depends_on()},
                 ),
             )
