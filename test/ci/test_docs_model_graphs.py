@@ -232,7 +232,7 @@ class ModelGraphTests(unittest.TestCase):
 
     def check_node(self, node, code, config_nodes, shown_keeping):
         name, keeps = node["name"], node.get("keeps", [])
-        self.assertTrue(name in code.nodes | config_nodes, f"{name} is not a graph node or config node name of the model")
+        self.assertTrue(name in code.nodes | config_nodes, f"{name} is not a graph or config node name of the model")
         for walk in node.get("walks", []):
             if "name" in walk:
                 self.assertTrue(walk["name"] in code.walks, f"{walk['name']} is not a walk name in the model's code")
