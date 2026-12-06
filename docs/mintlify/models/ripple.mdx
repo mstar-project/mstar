@@ -83,4 +83,4 @@ A prompt holds all 80 layers' K/V until its prefill commits, so the shipped pool
 ## Limits {#limits}
 
 - `enable_thinking` is ignored: the chat template always reasons.
-- Not supported: the NVFP4 checkpoint, prefix caching (a pool that keeps a sliding window does not prefix cache) and DP replicas (a window pool cannot span instances).
+- Not supported: the NVFP4 checkpoint, prefix caching (a pool that keeps a sliding window does not prefix cache) and DP replicas (not tested).

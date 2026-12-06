@@ -826,8 +826,8 @@ comes back (aborted while queued, say) also takes back the entries only it made.
 nothing for it, so it does not see admit timing, decode growth, preemption or a reply's
 tokens, and it is approximate: a wrong prediction makes a request slower, never wrong.
 With no cache that opens (one replica, ``prefix_cache: false``, no walk that keys it,
-replicas above one rank, where the cache stays off: ``prefix_cache_tp`` on a pool with
-replicas fails at startup, or a keyed node whose recurrent state pool keeps no snapshots,
+replicas above one rank without ``prefix_cache_tp``, where the cache stays off, or a
+keyed node whose recurrent state pool keeps no snapshots,
 ``prefix_slots: 0``) the pick is the replica with the fewest live requests.
 
 **Single GPU.** Everything on rank 0:
