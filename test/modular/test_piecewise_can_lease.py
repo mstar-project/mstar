@@ -89,15 +89,17 @@ def _packed_runner(one_row):
     return runner
 
 
-def test_a_replay_applies_its_steps_host_writes_after_its_resources_commit():
+def test_a_replay_commits_its_steps_handles_before_its_resources():
+    """As the engine commits a step: a verify step's correction is held before the pool's commit frees its streams
+    to move."""
     runner = _packed_runner(True)
     order = []
     runner._step_runner = SimpleNamespace(commit=lambda step: order.append("resources"))
-    runner._declare = lambda *a, **k: SimpleNamespace(commit_calls=lambda: order.append("host fields"))
+    runner._declare = lambda *a, **k: SimpleNamespace(commit_calls=lambda: order.append("handles"))
     inputs = [SimpleNamespace(input_seq_len=100)]
     _lease({"packed": runner}, inputs)
     runner.run({}, request_ids=[7], seq_lens=[100])
-    assert order == ["resources", "host fields"]
+    assert order == ["handles", "resources"]
 
 
 def test_a_one_row_per_step_region_leases_and_replays_the_whole_step_as_one_row():

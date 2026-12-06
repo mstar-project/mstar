@@ -152,6 +152,7 @@ ADAPTER_IMPORTERS = {
     "mstar/conductor/conductor.py": "the conductor converts a request's `SampleSettings` into sampler configs",
     "mstar/validation/__init__.py": "`validate_deployment` checks a deployment's state setup before a worker spawns",
     "mstar/model/utils.py": "`check_kv_pools_fit` sizes each KV pool from a request's declared layouts at load",
+    "mstar/validation/placement.py": "placement refuses a node whose verify steps rewind its pool on walks apart",
     "benchmark/command_a_plus/validate_checkpoint.py": _BY_HAND,
     "benchmark/lora/module_parity.py": _BY_HAND,
     "benchmark/ltx2_5/profile_step.py": _BY_HAND,

@@ -801,7 +801,7 @@ def test_the_graph_built_page_arrays_match_the_host_lengths_and_the_block_table(
     for slot, n in lens.items():
         host_len[slot] = n
     tables = SimpleNamespace(host_len=host_len, page_size=page, key="kv", _qo_indptr={})
-    streams = {"kv": SimpleNamespace(reads=not appends)}
+    streams = {"kv": SimpleNamespace(reads=not appends, span=1)}
     plan = SimpleNamespace(slots=torch.tensor(order).numpy(), writes=SimpleNamespace(streams=streams), repeats=1)
     want = KVResidentTables.decode_indptrs(tables, plan, bs)
     assert attn._paged_kv_indptr_buf.tolist() == want.paged_kv_indptr.tolist()
@@ -819,7 +819,7 @@ def test_a_step_that_repeats_plans_its_schedule_for_its_last_replay(reads):
     from mstar.engine.resources.kv.resident import KVResidentTables
 
     tables = SimpleNamespace(host_len=torch.tensor([0, 15, 3]).numpy(), page_size=16, key="kv", _qo_indptr={})
-    streams = {"kv": SimpleNamespace(reads=reads)}
+    streams = {"kv": SimpleNamespace(reads=reads, span=1)}
     plan = SimpleNamespace(slots=torch.tensor([1, 2]).numpy(), writes=SimpleNamespace(streams=streams), repeats=4)
 
     got = KVResidentTables.decode_indptrs(tables, plan, 3)
@@ -1866,7 +1866,7 @@ def _fmha_manager(pool: str, wrapper):
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._kv_cache_name = pool
+    manager._kv_cache_name, manager._hide_last = pool, 0
     manager._cg_plan_states = {CGSlotKey(bucket=BucketKey(WALK, 2, 2), slot=0, label="main"): wrapper}
     return manager
 
@@ -2139,7 +2139,7 @@ def test_flashinfer_refuses_a_sliding_window():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left, manager._hide_last = 5, 0
+    manager._window_left, manager._hide_last, manager._verify_span, manager._verify_fa3 = 5, 0, 1, False
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None

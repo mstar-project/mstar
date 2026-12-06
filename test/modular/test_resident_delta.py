@@ -814,6 +814,7 @@ def _rank(*, leader: bool, parallel: bool = True) -> Worker:
     engine.can_offload = lambda node, rid: True
     engine.offload_request = lambda node, rid, affected_resources=None: engine.offload_attempts.append(node) or 1
     engine.owes_moves = lambda: False  # rank 0's journal holds no moves, so its teardowns go
+    engine.apply_held_corrections = lambda node: None  # the node verifies no drafts
     rank = make_worker(
         graph_runtime=_Queue(),
         engine_manager=SimpleNamespace(get_engine=lambda node: engine),

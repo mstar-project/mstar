@@ -13,6 +13,7 @@ on whether a capture succeeded. The batch sizes a bucket list is built from
 
 from __future__ import annotations
 
+import gc
 import sys
 from contextlib import nullcontext
 from types import SimpleNamespace
@@ -448,6 +449,32 @@ def test_benchmark_is_off_inside_the_capture_and_restored_after(torch_flag, fail
             capture_into_graph(run, AcceleratorGraphPool(torch.cuda.graph_pool_handle()), device, None)
         assert torch.backends.cudnn.benchmark is benchmark, "the caller's setting must come back"
     assert seen == [False, False], "cuDNN must not search inside the capture"
+
+
+@requires_cuda
+@pytest.mark.parametrize("fails", [False, True], ids=["captured", "failed"])
+def test_no_collection_runs_inside_the_capture_and_the_callers_setting_comes_back(fails):
+    """A collection inside a capture frees whatever cycles exist, and a CUDA free there aborts the process
+    (`test_qwen3_dspark_device.py` captures a verify step with one due on every allocation)."""
+    device = torch.device("cuda")
+    x = torch.ones(8, device=device)
+    seen = []
+
+    def run():
+        seen.append(gc.isenabled())
+        # a pageable host-to-device copy is not permitted while capturing
+        return x + torch.tensor([1.0], device=device) if fails else x * 2
+
+    collecting = gc.isenabled()
+    try:
+        for enabled in (True, False):
+            (gc.enable if enabled else gc.disable)()
+            with pytest.raises(RuntimeError) if fails else nullcontext():
+                capture_into_graph(run, AcceleratorGraphPool(torch.cuda.graph_pool_handle()), device, None)
+            assert gc.isenabled() is enabled, "the caller's setting must come back"
+    finally:
+        (gc.enable if collecting else gc.disable)()
+    assert seen == [False, False]
 
 
 def test_required_graphs_turn_a_dropped_bucket_into_a_startup_failure(monkeypatch):

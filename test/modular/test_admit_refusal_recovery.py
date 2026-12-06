@@ -260,7 +260,7 @@ def _ring_refusal(num_sessions, held, wanted):
 
 
 def test_a_full_ring_pool_holds_the_request_that_waits_and_runs_the_rest():
-    engine = SimpleNamespace(evictable=lambda n, resources=None: False)
+    engine = SimpleNamespace(evictable=lambda n, resources=None: False, apply_held_corrections=lambda node: None)
     w = _worker(
         engine_manager=SimpleNamespace(get_engine=lambda node: engine),
         scheduler=SimpleNamespace(last_in_line=lambda *args: None, could_refill=lambda *args: False),

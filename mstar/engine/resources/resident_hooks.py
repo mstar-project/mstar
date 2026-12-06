@@ -34,6 +34,17 @@ class ResidentHooks:
         """Why a node holding this resource can't run on resident tables, or None if it can."""
         return f"{type(self).__name__} keeps no resident table"
 
+    def resident_span(self) -> int:
+        """The most entries a row of a resident step may append to this resource's stream: a verify step's block,
+        for one that reads it on a kernel taking whole blocks, else 1."""
+        return 1
+
+    def resident_held(self) -> frozenset[int]:
+        """The requests whose rows hold state the host can't write back yet: a verify step's correction this
+        resource holds, not yet applied, so only the device's table knows the row's length. Such a row keeps its
+        slot, and a rewrite of it leaves that state as it is (`ResidentWrites.held`)."""
+        return frozenset()
+
     def bind_resident(self, planner: ResidentPlanner, key: str) -> None:
         """Declare this resource's tables on the node's planner, once, at load.
         ``key`` is its resource key, under which each step and capture name its
