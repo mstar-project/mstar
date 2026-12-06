@@ -17,6 +17,7 @@ from __future__ import annotations
 import math
 import os
 
+import pytest
 import torch
 import torch.nn.functional as F  # noqa: F401 — keeps parity harness imports uniform
 
@@ -32,6 +33,7 @@ from mstar.model.cosmos3.tests.test_engine_cache import (
     _prompt_md,
     _SdpaResources,
 )
+from mstar.platforms import current_platform
 
 # ---------------------------------------------------------------------------
 # CPU-safe unit tests
@@ -342,9 +344,16 @@ def test_sound_cache_once_matches_fused() -> None:
         ctx["cond"], ctx["uncond"], ctx["device"],
     )
     psnr, s_snr = _against_fused(ctx, lat, snd)
-    assert psnr >= 30, f"sound-walk cache-once video PSNR {psnr:.2f} < 30"
-    assert s_snr >= 30, f"sound-walk cache-once sound latent SNR {s_snr:.2f} < 30 dB"
+    bar, s_bar = _bars()
+    assert psnr >= bar, f"sound-walk cache-once video PSNR {psnr:.2f} < {bar}"
+    assert s_snr >= s_bar, f"sound-walk cache-once sound latent SNR {s_snr:.2f} < {s_bar} dB"
     print(f"  sound cache-once (sdpa): video PSNR={psnr:.2f} dB, sound latent SNR={s_snr:.2f} dB")
+
+
+def _bars() -> tuple[float, float]:
+    """The video PSNR and sound latent SNR bars against the fused walk. ROCm: when only its SDPA kernel changes,
+    the fused sound walk moves 21.3 dB (video) and 19.5 dB (sound latents) on MI300X, so the floors sit 3 dB under."""
+    return (18, 16) if current_platform.is_rocm() else (30, 30)
 
 
 def test_sound_engine_path_flashinfer() -> None:
@@ -362,8 +371,9 @@ def test_sound_engine_path_flashinfer() -> None:
         ctx["cond"], ctx["uncond"], ctx["device"],
     )
     psnr, s_snr = _against_fused(ctx, lat, snd)
-    assert psnr >= 30, f"sound-walk video PSNR {psnr:.2f} < 30"
-    assert s_snr >= 30, f"sound latent SNR {s_snr:.2f} < 30 dB"
+    bar, s_bar = _bars()
+    assert psnr >= bar, f"sound-walk video PSNR {psnr:.2f} < {bar}"
+    assert s_snr >= s_bar, f"sound latent SNR {s_snr:.2f} < {s_bar} dB"
     print(f"  sound engine path (flashinfer): video PSNR={psnr:.2f} dB, sound latent SNR={s_snr:.2f} dB")
 
 
@@ -408,6 +418,8 @@ def _main() -> None:
         try:
             fn()
             print(f"PASS  {name}")
+        except pytest.skip.Exception as exc:
+            print(f"SKIP  {name}: {exc}")
         except Exception as exc:  # noqa: BLE001
             failures.append((name, exc))
             print(f"FAIL  {name}: {exc!r}")
