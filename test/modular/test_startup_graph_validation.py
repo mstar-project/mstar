@@ -664,7 +664,8 @@ def _deepseek_ocr(name, model_kwargs, tmp_path, monkeypatch):
     # for its tokenizer; nothing is downloaded
     import transformers
 
-    fixture = ROOT / "mstar/model/deepseek_ocr/tests/fixtures/config.json"
+    fixtures = ROOT / "mstar/model/deepseek_ocr/tests/fixtures"
+    fixture = fixtures / ("unlimited_config.json" if name == "unlimited_ocr" else "config.json")
     (tmp_path / "config.json").write_text(fixture.read_text())
     tokenizer = types.SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda token: 128815)
     monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",

@@ -375,7 +375,11 @@ class AttentionManager(AttentionResource):
         )
         if spec.config.backend is AttnBackend.AUTO:
             cls._refuse_unread(spec, backend)
-        keeps_window = isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+        # a prompt sink reads its whole prompt, so its pool keeps every token
+        keeps_window = (
+            isinstance(kv_config, PagedKVConfig) and window is not None and window < kv_config.max_seq_len
+            and not spec.config.prompt_sink
+        )
         if keeps_window and not windowed:
             # the pool derives its window from its attentions, which resolving the specs does
             raise ValueError(
@@ -484,6 +488,13 @@ class AttentionManager(AttentionResource):
         if backend == AttnBackend.FLASHINFER:
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
+            if spec.config.prompt_sink and current_platform.is_rocm():
+                # the prompt pass merges on each pass's log-sum-exp, which AMD's FlashInfer
+                # prefill returns in no base M* can ask for (it takes no lse_base)
+                raise ValueError(
+                    f"attention {spec.resource_key!r} keeps each request's prompt beside its window, "
+                    "which FlashInfer on ROCm can't run yet"
+                )
             return FlashInferManager(
                 kv_cache=spec.config.kv_cache,
                 device=info.device,
@@ -495,6 +506,7 @@ class AttentionManager(AttentionResource):
                 decode_fmha=spec.config.decode_fmha,
                 layers=spec.config.layers,
                 sm_scale=spec.config.sm_scale,
+                prompt_sink=spec.config.prompt_sink,
                 **flashinfer_kwargs(
                     kv_config, flashinfer_backend, spec.config.decode_tensor_cores,
                 ),

@@ -1,0 +1,20 @@
+model: unlimited_ocr
+max_seq_len: 32768
+model_kwargs:
+  # The model card's single-page mode: a 1024 px global view plus 640 px tiles,
+  # up to 32 of them (its infer's default). A request of several images reads
+  # each as one 1024 px page, as the card's infer_multi does.
+  image_mode: gundam
+resources:
+  kv_cache:
+    # A request is never dropped (its prompt sink can't be rebuilt), so it is
+    # admitted with pages for its whole reply: about 76 128-token pages for a
+    # 1.5k-token page and the 8192-token default reply. 12 layers x 10 heads x
+    # 128 dims x bf16 x K,V = 60 KiB a token, so 6144 pages are 45 GiB and keep
+    # 64 such requests running at once. The prompt pass plans on the window's
+    # FlashInfer workspaces, so it takes no more of them.
+    max_num_pages: 6144
+node_groups:
+  # Colocated: the encoder runs once per page, then idles.
+  - node_names: [LLM, vision_encoder]
+    ranks: [0]

@@ -55,6 +55,7 @@ from mstar.engine.state import (
     Read,
     Rope,
     TensorType,
+    Window,
     add_read,
     at_last_token,
     causal_conv,
@@ -106,9 +107,10 @@ def _read(mask, **fields) -> Read:
     (lambda: FrameWindow(512, frames=0), "FrameWindow.frames must be a positive int, got 0"),
     (lambda: FrameWindow(512, frames=16, stride=0), "FrameWindow.stride must be a positive int, got 0"),
     (lambda: FrameWindow(512, frames=12, stride=8), "FrameWindow.frames must be a multiple of stride 8, got 12"),
+    (lambda: Window(4, prompt=1), "Window.prompt must be a bool, got 1"),
 ], ids=[
     "kept_window_int", "whole_pages_int", "whole_pages_alone", "sink_negative", "window_negative", "window_zero",
-    "sink_float", "sink_bool", "tokens_zero", "frames_zero", "stride_zero", "frames_off_stride",
+    "sink_float", "sink_bool", "tokens_zero", "frames_zero", "stride_zero", "frames_off_stride", "prompt_int",
 ])
 def test_a_window_refuses_its_own_bad_fields(make, message):
     with pytest.raises(ValueError, match=f"^{message}$"):
@@ -161,6 +163,21 @@ def test_a_rebuild_refuses_a_kept_window_on_its_decode_walks():
     plain = _array(reads={"attn": _read(Bidirectional(), walks={"decode"})})
     assert state_declaration_problems(_Model(plain, rebuilt=True)) == [], (
         "a plain Bidirectional read on decode walks was refused"
+    )
+
+
+def test_a_rebuild_refuses_a_window_beside_the_prompt():
+    """A rebuild recomputes the replies in prefill rows of several queries past the prompt, which a window beside the
+    prompt can't run (Unlimited-OCR's R-SWA), so its node drops no request."""
+    prompted = _array(reads={"attn": _read(Window(4, prompt=True))})
+    assert state_declaration_problems(_Model(prompted, rebuilt=True)) == [
+        "Array 'kv'.reads['attn']: Window on walk 'decode', which dit's rebuild policy replaces with its prefill rows. "
+        "A window beside the prompt runs one query a row past the prompt, and a prefill row of the replies holds "
+        "several, so drop the rebuild policy"
+    ]
+    assert state_declaration_problems(_Model(prompted)) == []
+    assert state_declaration_problems(_Model(_array(reads={"attn": _read(Window(4))}), rebuilt=True)) == [], (
+        "a plain Window read was refused a rebuild"
     )
 
 

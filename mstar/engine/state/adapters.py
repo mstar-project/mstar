@@ -867,6 +867,9 @@ class PagedAttend(OpBinding):
                                     "AttentionConfig has")
         if not read.packed:
             raise _no_layout(array, f"reads[{key!r}].packed is False, and the paged kernels take packed queries")
+        if isinstance(read.mask, Window) and read.mask.prompt and read_layers(array, read) != array.layers:
+            raise _no_layout(array, f"reads[{key!r}].mask keeps the prompt beside its window, which the pool keeps "
+                                    "whole, so the read must take every layer of the array")
 
     @property
     def kept_window_binding(self) -> OpBinding:
@@ -881,6 +884,8 @@ class PagedAttend(OpBinding):
 
     def specs(self, array: Array, key: str, read: Read) -> list[NodeResourceSpec]:
         windowed = isinstance(read.mask, Window)
+        # a prompt beside the window: the pool keeps every layer whole, so the attention runs them all
+        prompt = windowed and read.mask.prompt
         # AttentionConfig.layers counts among the pool's layers
         kv_layer = pool_layers(array)
         return [AttentionSpec(
@@ -888,8 +893,12 @@ class PagedAttend(OpBinding):
             config=AttentionConfig(
                 kv_cache=array.name,
                 sliding_window=read.mask.size if windowed else None,
-                layers=tuple(kv_layer[layer] for layer in sorted(read_layers(array, read))) if windowed else None,
+                layers=(
+                    tuple(kv_layer[layer] for layer in sorted(read_layers(array, read)))
+                    if windowed and not prompt else None
+                ),
                 sm_scale=read.op.scale,
+                prompt_sink=prompt,
             ),
         )]
 
@@ -1653,6 +1662,9 @@ class BoundedAttend(OpBinding):
         if read.queries is not None:
             raise _no_layout(array, f"reads[{key!r}].queries must be None, since the bounded KV keeps each row's own "
                                     "entries")
+        if isinstance(read.mask, Window) and read.mask.prompt:
+            raise _no_layout(array, f"reads[{key!r}].mask keeps the prompt beside its window, and the bounded KV keeps "
+                                    "a row's window alone")
         kept = isinstance(read.mask, Bidirectional)
         if kept and array.start_lengths is None:
             raise _no_layout(array, f"reads[{key!r}] keeps a window whose sizes grow from each row's start, and "

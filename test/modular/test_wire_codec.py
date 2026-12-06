@@ -383,6 +383,21 @@ def test_a_rolling_kv_request_config_crosses_the_wire_typed():
     assert roundtrip(msg).body.request_info.resource_configs == {"dit_kv": RollingKVReqConfig(tokens=27144)}
 
 
+def test_a_prompt_sink_request_config_crosses_the_wire_under_its_tag():
+    from mstar.engine.resources.attn.config import PromptSinkReqConfig
+
+    config = PromptSinkReqConfig(prompt_lens={"main": 1546})
+    assert _TYPE_TO_TAG[PromptSinkReqConfig] == "prompt_sink_req_config"
+    fi = _fwd_info()
+    fi.resource_configs = {"attn": config}
+    msg = WorkerMessage(
+        message_type=WorkerMessageType.INPUT_SIGNALS,
+        body=InputSignals(request_id="r", partition_name="p",
+                          request_info=fi, inputs=[]),
+    )
+    assert roundtrip(msg).body.request_info.resource_configs == {"attn": config}
+
+
 def test_non_mstar_types_are_refused_rather_than_imported_from_the_wire():
     from dataclasses import dataclass
 

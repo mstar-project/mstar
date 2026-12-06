@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Literal
 import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, parse_yaml_dtype
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, ResourceReqConfig, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -69,6 +69,12 @@ class AttentionConfig:
     # The KV layers a ``sliding_window`` attention runs, which a window shorter than the pool's
     # ``max_seq_len`` needs; the pool's other layers keep every token.
     layers: tuple[int, ...] | None = None
+    # With ``sliding_window``: a query also attends every token of its request's prompt, so a
+    # query at position q sees {k <= q : k < prompt or k > q - sliding_window} (Unlimited-OCR's
+    # R-SWA). The prompt is the request's KV layout's spans (`PromptSinkReqConfig`). The pool
+    # keeps every token, and the backend runs the window and the part of the prompt behind it
+    # as two passes merged on their log-sum-exp. FlashInfer only.
+    prompt_sink: bool = False
     # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
     dtype: torch.dtype | None = None
 
@@ -77,6 +83,10 @@ class AttentionConfig:
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
             raise ValueError("sliding_window must be a positive integer or None")
+        if self.prompt_sink and self.sliding_window is None:
+            raise ValueError("prompt_sink keeps a prompt beside a sliding_window; it needs one")
+        if self.prompt_sink and self.layers is not None:
+            raise ValueError("a prompt_sink attention runs every layer of its pool, which keeps every token")
         if self.layers is not None:
             self.layers = tuple(self.layers)
             if self.sliding_window is None:
@@ -130,7 +140,9 @@ class AttentionSpec(NodeResourceSpec):
         by position, which keeps them whole on every partner so a decode step reads them with no
         collective (`PagedKVConfig.placed_groups`). From raw fields."""
         window = getattr(self.config, "sliding_window", None)
-        return kv.storage == "by_position" and window is not None and window < kv.config.max_seq_len
+        # a prompt sink's prompt pages are the placed group's (`AttentionConfig.prompt_sink`)
+        return (kv.storage == "by_position" and window is not None and window < kv.config.max_seq_len
+                and not getattr(self.config, "prompt_sink", False))
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
@@ -154,6 +166,43 @@ class AttentionSpec(NodeResourceSpec):
         from mstar.engine.resources.attn.base import AttentionManager
 
         return AttentionManager
+
+    def request_config(self, model_kwargs: dict | None) -> "PromptSinkReqConfig | None":
+        """A prompt-sink attention's request: its prompt's length on each label of its KV
+        cache, the sum of the spans `process_prompt` laid out there (``kv_layout``, in the
+        wire's row form, a span's length first). A request without a layout for the cache
+        is a 400, since its queries would not know where the prompt ends."""
+        if not self.config.prompt_sink:
+            return None
+        layouts = ((model_kwargs or {}).get("kv_layout") or {}).get(self.config.kv_cache)
+        if not layouts:
+            raise ValueError(
+                f"attention {self.resource_key!r} keeps each request's prompt beside its window, "
+                f"and this request lays out nothing of KV {self.config.kv_cache!r}"
+            )
+        # a retained stream releases its oldest pages and compacts the rest, and the prompt
+        # pass reads a row's leading pages as its prompt
+        retained = sorted(label for label, row in layouts.items() if len(row) > 3 and row[3] is not None)
+        if retained:
+            raise ValueError(
+                f"attention {self.resource_key!r} keeps each request's prompt, and this request's "
+                f"labels {retained} of KV {self.config.kv_cache!r} declare a retention"
+            )
+        # a stream's scratch is written by steps of several queries past the prompt (a
+        # denoised window, a verified draft), which the prompt pass can't mask: refused at
+        # admission rather than at the step's plan
+        scratch = sorted(label for label, row in layouts.items() if (len(row) > 2 and row[2]) or any(
+            len(span) > 3 and span[3] for span in row[0]
+        ))
+        if scratch:
+            raise ValueError(
+                f"attention {self.resource_key!r} keeps each request's prompt and runs one query a row "
+                f"past it, and this request's labels {scratch} of KV {self.config.kv_cache!r} declare "
+                "a scratch write"
+            )
+        return PromptSinkReqConfig(prompt_lens={
+            label: sum(int(span[0]) for span in row[0]) for label, row in layouts.items()
+        })
 
     def apply_yaml_overrides(
         self,
@@ -181,6 +230,18 @@ class AttentionSpec(NodeResourceSpec):
             self.config.dtype = parse_yaml_dtype(dtype)
 
 
+@dataclass
+class PromptSinkReqConfig(ResourceReqConfig):
+    """A request on a prompt-sink attention (`AttentionConfig.prompt_sink`): label -> its
+    prompt's tokens, which every later query attends beside its window."""
+
+    prompt_lens: dict[str, int]
+
+    def validate(self, spec: "NodeResourceSpec | None" = None) -> None:
+        if any(type(n) is not int or n < 0 for n in self.prompt_lens.values()):
+            raise ValueError(f"prompt lengths must be ints >= 0, got {self.prompt_lens}")
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
@@ -197,7 +258,10 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         window = getattr(reader.config, "sliding_window", None)
         if window is not None and not paged:
             problems.append(f"attention {key!r} declares a sliding_window, which only a paged NHD pool keeps")
-        elif isinstance(reader, AttentionSpec) and (window is None or window >= cfg.max_seq_len):
+        elif isinstance(reader, AttentionSpec) and (
+            window is None or window >= cfg.max_seq_len or reader.config.prompt_sink
+        ):
+            # a prompt sink reads its whole prompt whatever the window
             reads_full = True
         elif window is not None and reader.config.layers is None:
             problems.append(
@@ -211,6 +275,13 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
                     problems.append(f"layer {layer} is declared by two attentions")
                 else:
                     window_of[layer] = window
+    sink = next((key for key, reader in readers.items() if getattr(reader.config, "prompt_sink", False)), None)
+    if sink is not None and window_of:
+        # it reads every layer (`AttentionConfig.prompt_sink`), and a kept window frees its prompt
+        problems.append(
+            f"attention {sink!r} keeps each request's prompt on every layer, which a kept window of "
+            f"layers {sorted(window_of)} would free"
+        )
     if window_of:
         windows = sorted(set(window_of.values()))
         if len(windows) > 1:
@@ -240,6 +311,15 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
             problems.append("keeps a sliding window, which doesn't prefix cache yet; drop its prefix_cache: true")
             return problems
         logger.info("KV %s keeps a sliding window, which doesn't prefix cache yet: its prefix cache is off", name)
+        cfg.prefix_cache = False
+    # A reply's K/V under a prompt sink is not what a later prompt holding that reply
+    # computes (its tokens see their whole prefix there), so no page is shared.
+    if sink is not None and cfg.prefix_cache:
+        if cfg.prefix_cache_given:
+            problems.append(f"attention {sink!r} keeps a prompt sink, which doesn't prefix cache; "
+                            "drop its prefix_cache: true")
+            return problems
+        logger.info("KV %s is read with a prompt sink, which doesn't prefix cache: its prefix cache is off", name)
         cfg.prefix_cache = False
     return problems
 

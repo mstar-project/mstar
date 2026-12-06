@@ -15,6 +15,7 @@ from mstar.model.deepseek_ocr.components.language_model import DeepseekOCRLangua
 from mstar.model.deepseek_ocr.config import MODES, DeepseekOCRTextConfig, ImageMode
 from mstar.model.deepseek_ocr.deepseek_ocr_model import DeepseekOCRModel
 from mstar.model.deepseek_ocr.preprocessing import image_views, num_image_tokens
+from mstar.model.multimodal import MEDIA_LAYOUT
 
 GUNDAM = MODES["gundam"]
 
@@ -281,9 +282,179 @@ def test_min_p_reaches_the_samplers_refusal(tmp_path):
         config.validate(spec)
 
 
-def test_unlimited_ocr_window_is_refused(tmp_path):
-    """R-SWA keeps the prompt visible beside the window, which no read on the state contract keeps yet."""
-    with pytest.raises(NotImplementedError, match="sliding-window"):
+UNLIMITED_FIXTURE = Path(__file__).parent / "fixtures" / "unlimited_config.json"
+
+
+def _unlimited_dir(tmp_path, **top):
+    config = json.loads(UNLIMITED_FIXTURE.read_text())
+    config.update(top)
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    return tmp_path
+
+
+def test_unlimited_ocr_attends_with_a_prompt_sink_and_never_drops(tmp_path):
+    """R-SWA: the read keeps each request's prompt beside a 128-token window, which a
+    rebuild's prefill of the replies can't run under, so no rebuild policy."""
+    from mstar.engine.state import Window
+    from mstar.engine.state.adapters import node_resources
+    from mstar.engine.state.analysis import state_declaration_problems
+
+    model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)))
+    assert model.unlimited and model.NAME == "Unlimited-OCR"
+    (kv,) = [d for d in model.declare_state() if d.name == "kv_cache"]
+    assert kv.reads["attn"].mask == Window(128, prompt=True)
+    assert state_declaration_problems(model) == []
+    resources = {spec.resource_key: spec for spec in node_resources(model)}
+    attn = resources["attn"].config
+    assert (attn.sliding_window, attn.prompt_sink, attn.layers) == (128, True, None)
+    assert resources["kv_cache"].config.max_seq_len == 32768
+    assert model.rebuild_policies() == {}
+    # DeepSeek-OCR keeps plain attention and its rebuild policy
+    (tmp_path / "plain").mkdir()
+    plain = DeepseekOCRModel(str(_checkpoint_dir(tmp_path / "plain")))
+    plain_attn = {s.resource_key: s for s in node_resources(plain)}["attn"].config
+    assert (plain_attn.sliding_window, plain_attn.prompt_sink) == (None, False)
+    assert plain.rebuild_policies()
+
+
+def test_unlimited_ocr_request_carries_its_prompt_length_to_the_attention(tmp_path):
+    """The conductor builds the attention's request config from the request's KV layout,
+    as the data worker converts the model's state layout: the prompt the decoder's later
+    tokens attend beside their window."""
+    from mstar.engine.state.adapters import kv_layouts, node_resources
+
+    model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)))
+    (attn,) = [s for s in node_resources(model) if s.resource_key == "attn"]
+    page = torch.full((3, 2200, 1700), 255, dtype=torch.uint8)
+    out = model.process_prompt("document parsing.", ["image", "text"], ["text"], tensors={"image_inputs": [page]})
+    layouts = kv_layouts(model.declare_state(), out.metadata["state_layout"], out.metadata.get("keyed_spans", {}))
+    rows = {key: {label: layout.row() for label, layout in labels.items()} for key, labels in layouts.items()}
+    config = attn.request_config({"kv_layout": rows})
+    assert config.prompt_lens == {"main": out.new_input_tensors["text_inputs"][0].numel()}
+
+
+def test_unlimited_ocr_prompts_and_pages(tmp_path):
+    """The card's prompts: ``<image>`` straight before the instruction; up to 32 tiles
+    a page; a request of several pages is ``infer_multi``'s, one 1024 px view a page."""
+    model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)))
+    assert model.image_mode.max_crops == 32
+    strip = torch.full((3, 300, 6000), 255, dtype=torch.uint8)
+    one = model.process_prompt("document parsing.", ["image", "text"], ["text"], tensors={"image_inputs": [strip]})
+    ids = one.new_input_tensors["text_inputs"][0].tolist()
+    text = _CharTokenizer().encode("document parsing.")
+    # BOS, the image's pads, then the instruction, with no newline before it
+    assert ids[0] == 0 and ids[-len(text):] == text and ids[-len(text) - 1] == 7
+    assert len(one.new_input_tensors["tiles"][0]) > 9
+    pages = [torch.full((3, 2200, 1700), 255, dtype=torch.uint8)] * 3
+    many = model.process_prompt("Multi page parsing.", ["image"] * 3 + ["text"], ["text"],
+                                tensors={"image_inputs": pages})
+    signals = {k: v for k, v in many.new_input_tensors.items() if v}
+    assert "tiles" not in signals and len(signals["global_views"]) == 3
+    assert int((signals["text_inputs"][0] == 7).sum()) == 3 * num_image_tokens(MODES["base"], 1, 1) == 3 * 273
+    assert [tuple(grid) for grid in many.metadata[MEDIA_LAYOUT]["grid"]] == [(1, 1)] * 3
+    # the card's own infer_multi prompt: one <image> takes every page
+    literal = model.process_prompt("<image>Multi page parsing.", ["image"] * 3 + ["text"], ["text"],
+                                   tensors={"image_inputs": pages})
+    assert torch.equal(literal.new_input_tensors["text_inputs"][0], signals["text_inputs"][0])
+
+
+def test_unlimited_ocr_reads_pages_at_1024_in_any_mode(tmp_path):
+    """A document's pages are infer_multi's 1024 px views whatever mode a single image is
+    read in, so the encoder captures that view size too."""
+    model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)), image_mode="small")
+    pages = [torch.full((3, 2200, 1700), 255, dtype=torch.uint8)] * 2
+    out = model.process_prompt("Multi page parsing.", ["image"] * 2 + ["text"], ["text"],
+                               tensors={"image_inputs": pages})
+    assert [tuple(v.shape) for v in out.new_input_tensors["global_views"]] == [(3, 1024, 1024)] * 2
+    one = model.process_prompt("document parsing.", ["image", "text"], ["text"], tensors={"image_inputs": pages[:1]})
+    assert tuple(one.new_input_tensors["global_views"][0].shape) == (3, 640, 640)
+    assert model.view_sizes() == (640, 1024)
+    (tmp_path / "plain").mkdir()
+    assert DeepseekOCRModel(str(_checkpoint_dir(tmp_path / "plain")), image_mode="small").view_sizes() == (640,)
+
+
+def test_weights_download_what_the_index_names(tmp_path, monkeypatch):
+    """The shards the index names (Unlimited-OCR's repo also holds them again as
+    model.safetensors), or model.safetensors where the repo has no index."""
+    import huggingface_hub
+    from huggingface_hub.errors import EntryNotFoundError
+
+    model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
+    model.model_path_hf = "org/ocr"
+    asked = []
+    monkeypatch.setattr(huggingface_hub, "snapshot_download", lambda **kw: asked.append(kw["allow_patterns"]))
+    index = tmp_path / "index.json"
+    index.write_text(json.dumps({"weight_map": {"a": "weights-1.safetensors", "b": "weights-2.safetensors"}}))
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", lambda *a, **kw: str(index))
+    model._resolve_weights()
+
+    def no_index(*a, **kw):
+        raise EntryNotFoundError("no index")
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", no_index)
+    model._resolve_weights()
+    shards = [[p for p in patterns if p.endswith(".safetensors")] for patterns in asked]
+    assert shards == [["weights-1.safetensors", "weights-2.safetensors"], ["model.safetensors"]]
+
+    # offline: an unsharded checkpoint cached whole loads; with neither file cached, the miss is raised
+    from huggingface_hub.errors import LocalEntryNotFoundError
+
+    def offline(cached):
+        def download(repo, filename, **kw):
+            if filename not in cached:
+                raise LocalEntryNotFoundError(f"{filename} not cached")
+            return str(tmp_path / filename)
+        return download
+
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", offline({"model.safetensors"}))
+    model._resolve_weights()
+    assert [p for p in asked[-1] if p.endswith(".safetensors")] == ["model.safetensors"]
+    monkeypatch.setattr(huggingface_hub, "hf_hub_download", offline(set()))
+    with pytest.raises(LocalEntryNotFoundError, match="index"):
+        model._resolve_weights()
+
+
+def test_the_encoder_batches_views_of_two_sizes():
+    """Unlimited-OCR in a mode smaller than 1024 px: a lone image's 640 px view and a document's
+    1024 px pages in one encoder step, each size encoded apart and every image's rows in order,
+    beside a gundam request whose first image has two tiles and second none."""
+    from types import SimpleNamespace
+
+    from mstar.model.deepseek_ocr.submodules import DeepseekOCRVisionSubmodule
+    from mstar.model.submodule_base import NodeInputs
+
+    class Encoder(torch.nn.Module):
+        """Rows a view: (side / 64)^2 of them, each the view's mean, so a row says whose it is."""
+
+        def encode_views(self, views):
+            return views.mean(dim=(1, 2, 3))[:, None, None].expand(-1, (views.shape[-1] // 64) ** 2, 4)
+
+        def assemble(self, global_rows, local, cols, rows):
+            # the global view's rows, then each tile's in order
+            return global_rows if local is None else torch.cat([global_rows, local.flatten(0, 1)])
+
+    def views(side, *values):
+        return torch.stack([torch.full((3, side, side), float(v)) for v in values])
+
+    vision = DeepseekOCRVisionSubmodule(Encoder(), "vision_embeds", view_sizes=(640, 1024))
+    single = NodeInputs(tensor_inputs={"global_views": views(640, 1)}, kwargs={"grid": [(1, 1)]})
+    document = NodeInputs(tensor_inputs={"global_views": views(1024, 2, 3)}, kwargs={"grid": [(1, 1), (1, 1)]})
+    tiled = NodeInputs(tensor_inputs={"global_views": views(1024, 4, 7), "tiles": views(640, 5, 6)},
+                       kwargs={"grid": [(2, 1), (1, 1)]})
+    out = vision._encode_requests([document, tiled, single], SimpleNamespace(piecewise_runners={}))
+    assert [tuple(rows.shape) for rows in out] == [(512, 4), (712, 4), (100, 4)]
+    assert out[0][:256].eq(2).all() and out[0][256:].eq(3).all() and out[2].eq(1).all()
+    expected = torch.cat([torch.full((n,), float(v)) for n, v in ((256, 4), (100, 5), (100, 6), (256, 7))])
+    assert torch.equal(out[1][:, 0], expected)
+
+
+def test_unlimited_ocr_2_and_mismatched_windows_are_refused(tmp_path):
+    # Unlimited-OCR-2's sparse-reference window (a learned block router) isn't ported
+    with pytest.raises(NotImplementedError, match="SR-SWA"):
+        DeepseekOCRModel(str(_unlimited_dir(tmp_path, model_type="unlimited-ocr",
+                                            sparse_attention_config={"use_sparse_attention": True})))
+    # a window on a checkpoint that isn't Unlimited-OCR's would be served as the wrong mask
+    with pytest.raises(ValueError, match="sliding window"):
         DeepseekOCRModel(str(_checkpoint_dir(tmp_path, sliding_window_size=128)))
 
 

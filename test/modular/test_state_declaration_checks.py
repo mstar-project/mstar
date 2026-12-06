@@ -774,6 +774,7 @@ _FIELD_CHANGES = {
     "no reads": _array(),
     "mask": _array(reads={"r": Read(mask=Window(4), op=_ATTEND)}),
     "window size": _array(reads={"r": Read(mask=Window(5), op=_ATTEND)}),
+    "window prompt": _array(reads={"r": Read(mask=Window(4, prompt=True), op=_ATTEND)}),
     "op": _array(reads={"r": Read(mask=Causal(), op=Attend(q_heads=4))}),
     "no op": _array(reads={"r": Read(mask=Causal())}),
     "read layers": _array(reads={"r": Read(mask=Causal(), op=_ATTEND, layers={0})}),

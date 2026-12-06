@@ -293,6 +293,7 @@ SNAPSHOT = {
     ],
     "Window": [
         ["size", "POSITIONAL_OR_KEYWORD", None],
+        ["prompt", "KEYWORD_ONLY", 'False'],
     ],
     "add_read": [
         ["h", "POSITIONAL_OR_KEYWORD", None],

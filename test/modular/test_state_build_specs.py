@@ -177,6 +177,25 @@ def test_a_read_s_scale_is_its_attention_s_softmax_scale():
     assert specs["global"].config.sm_scale is None
 
 
+def test_a_window_beside_the_prompt_keeps_every_layer_and_sinks_the_prompt():
+    """Unlimited-OCR's R-SWA: the pool keeps each row's prompt for the window's later queries, so it keeps every
+    layer whole and its attention runs them all."""
+    specs = _by_key(_kv(reads={"attn": _read(mask=Window(6, prompt=True))}))
+    config = specs["attn"].config
+    assert (config.sliding_window, config.prompt_sink, config.layers) == (6, True, None)
+    assert not _by_key(_kv(reads={"attn": _read(mask=Window(6))}))["attn"].config.prompt_sink
+    assert not _by_key(_kv())["attn"].config.prompt_sink
+
+
+def test_a_window_beside_the_prompt_reads_every_layer():
+    with pytest.raises(ValueError, match=re.escape(
+        "no layout yet: reads['local'].mask keeps the prompt beside its window, which the pool keeps whole, so the "
+        "read must take every layer of the array",
+    )):
+        build_specs([_kv(reads={"local": _read(mask=Window(6, prompt=True), layers={2}),
+                                "global": _read(layers={5, 7, 9})})])
+
+
 def test_a_value_becomes_one_pool_and_one_linear_attention_under_the_delta_key():
     specs = _by_key(_kv(), _gdn())
     assert set(specs) == {"kv", "attn", "gdn", "delta"}, "a CausalConv runs through the delta's spec and has none"
@@ -1050,6 +1069,11 @@ def test_an_unbounded_array_has_no_reach_read_yet():
 ], ids=["packed", "walks", "some layers"])
 def test_a_bounded_read_takes_padded_rows_and_no_walks(read, refusal):
     _no_layout(refusal, _unbounded(reads={"enc_attn": read}))
+
+
+def test_a_bounded_read_keeps_no_prompt_beside_its_window():
+    _no_layout("reads['enc_attn'].mask keeps the prompt beside its window, and the bounded KV keeps a row's window "
+               "alone", _unbounded(reads={"enc_attn": _window(mask=Window(5, prompt=True))}))
 
 
 def test_an_unbounded_array_s_entry_is_a_kv_entry():

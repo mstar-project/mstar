@@ -1788,6 +1788,7 @@ ADAPTER_REGISTRY: dict[str, OpenAIAdapter] = {
     "ripple_65b": TextChatAdapter(),
     # image_url and text parts in, text out, like Qwen3.5's chat
     "deepseek_ocr": Qwen3_5Adapter(),
+    "unlimited_ocr": Qwen3_5Adapter(),
 }
 
 # One key per size; every size takes the same adapter.

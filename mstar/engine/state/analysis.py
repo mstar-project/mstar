@@ -22,6 +22,7 @@ from mstar.engine.state.contract import (
     Selected,
     SeqShard,
     TopK,
+    Window,
     is_value,
     read_layers,
 )
@@ -282,18 +283,28 @@ def _regrouping_problems(model: "Model", arrays: Sequence[Array], graphs: Mappin
     # step saw.
     kept = [(array, key, read) for array, key, read in whole if isinstance(read.mask, Bidirectional)
             and read.mask.kept_window]
-    replaced = [
-        (node, walk, f"{node}'s rebuild policy replaces with its prefill rows", "drop the rebuild policy")
-        for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in kept)
-        for walk in policy.loop_walks(node, graphs)
-    ]
+    # A prompt window runs one query a row past the prompt, so it can't run those prefill rows either.
+    prompted = [(array, key, read) for array in arrays for key, read in array.reads.items()
+                if isinstance(read.mask, Window) and read.mask.prompt]
+
+    def replaced(reads):
+        return [
+            (node, walk, f"{node}'s rebuild policy replaces with its prefill rows", "drop the rebuild policy")
+            for node, policy in model.rebuild_policies().items() if any(node in array.nodes for array, _, _ in reads)
+            for walk in policy.loop_walks(node, graphs)
+        ]
+
     # once per array, which several of its nodes may report
     return list(dict.fromkeys(
         f"Array {array.name!r}.reads[{key!r}]: {type(read.mask).__name__} on walk {walk!r}, which {cause}. "
         + (why or read.mask.split_step_change()) + f", so {fix}"
         for sources, reads, why in (
             (regrouped, whole, None),
-            (replaced, kept, "A kept window cuts other entries from a prefill row than from the steps it replaces"),
+            (replaced(kept), kept,
+             "A kept window cuts other entries from a prefill row than from the steps it replaces"),
+            (replaced(prompted), prompted,
+             "A window beside the prompt runs one query a row past the prompt, and a prefill row of the replies "
+             "holds several"),
         )
         for node, walk, cause, fix in sources
         for array, key, read in reads if node in array.nodes and runs_on_walk(read, walk)

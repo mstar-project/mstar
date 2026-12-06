@@ -23,6 +23,7 @@ from mstar.api_server.request_types import (
 )
 from mstar.communication.wire import _set_polymorphic, register
 from mstar.conductor.request_info import CurrentForwardPassInfo
+from mstar.engine.resources.attn.config import PromptSinkReqConfig
 from mstar.engine.resources.base import PublishedInfo
 from mstar.engine.resources.kv.config import KVReqConfig
 from mstar.engine.resources.kv.manager import PublishedKVInfo
@@ -122,6 +123,7 @@ _TYPES: dict[str, type] = {
     "sampling_req_config": SamplingReqConfig,
     "lora_req_config": LoraReqConfig,
     "rolling_kv_req_config": RollingKVReqConfig,
+    "prompt_sink_req_config": PromptSinkReqConfig,
     "sized_value_req_config": SizedValueReqConfig,
 }
 
