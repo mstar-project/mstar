@@ -66,6 +66,15 @@ class VerifyRun:
     def settle(self, kept: torch.Tensor) -> None:
         raise self.handle._refusal("settle, and the array declares no verify span")
 
+    def _check_counts(self, kept: torch.Tensor) -> None:
+        """Refuse ``kept`` other than one int count per row of the step, padding rows included: a settle would
+        broadcast one count to every row, or truncate fractional ones. Its values reach the host only on a pool that
+        rewinds (`_Counts.delta` checks them)."""
+        rows = len(self.handle._segments)
+        if tuple(kept.shape) != (rows,) or kept.dtype not in (torch.int32, torch.int64):
+            raise self.handle._refusal(f"settle with {kept.dtype} counts of shape {tuple(kept.shape)}, and a verify "
+                                       f"step of {rows} rows takes one int count per row, padding rows included")
+
     def check_read(self) -> None:
         """Refuse a read of the whole entry, where part of it lives elsewhere between verify steps."""
 

@@ -1414,8 +1414,10 @@ class _CountTable:
 class _Counts:
     """A verify step's `Correction`: each request of ``rows`` moves back by the entries of its row's verify block it
     didn't keep, once ``run`` has committed ``due_after`` steps of its array. The counts are read from the step's table
-    when the first request is applied. A read that raises keeps nothing, so every later read of the step's rows raises
-    too."""
+    when the first request is applied. A read that raises on the table keeps nothing, so every later read of the
+    step's rows raises too, and one that raises on a count outside its row's block raises on every read of that row:
+    its request never runs again at a length its step didn't write (`HeldCorrections` keeps a move whose read
+    raises)."""
 
     def __init__(
         self, table: _CountTable, number: int, label: str, spans: tuple[int, ...], rows: dict[Any, int],
@@ -1441,7 +1443,12 @@ class _Counts:
             self._compare_ranks(kept)
             self._kept = kept
         row = self._rows[rid]
-        return self._kept[row] - self._spans[row]
+        kept, span = self._kept[row], self._spans[row]
+        # checked here, on counts the host has read anyway: one past the block moves the stream past what was written
+        if not 1 <= kept <= span:
+            raise RuntimeError(f"verify step {self._number} settles {kept} kept entries of row {rid}, whose verify "
+                               f"block holds {span}")
+        return kept - span
 
     def _compare_ranks(self, kept: list[int]) -> None:
         table = self._table
@@ -1482,10 +1489,9 @@ class RewindRun(VerifyRun):
         self._ranks = 0 if self._group is None or self._group.world_size == 1 else self._group.world_size
         self._tables: dict[tuple, _CountTable] = {}
         self._number = 0
-        # this step's table while it verifies, its segments and its context
+        # this step's table while it verifies, and its segments
         self._table: _CountTable | None = None
         self._segments: Sequence[Segment] = ()
-        self._ctx = None
         self._settled = False
 
     # whether a step has handed the resources a correction, after which the lag stays as it is
@@ -1547,7 +1553,7 @@ class RewindRun(VerifyRun):
         # a capture leaves the number to its replays, each of which writes its own before its launch
         if not ctx.capture:
             table.host[0] = self._number
-        self._table, self._segments, self._ctx, self._settled = table, segments, ctx, False
+        self._table, self._segments, self._settled = table, segments, False
 
     def _check(self, declared: ArrayStep, segments: Sequence[Segment]) -> None:
         refusal = self.handle._refusal
@@ -1571,12 +1577,9 @@ class RewindRun(VerifyRun):
             raise refusal("settle on a step that doesn't verify")
         if self._settled:
             raise refusal("a second settle in one verify step")
+        self._check_counts(kept)
         rows = len(self._segments)
-        if _DEBUG_ASSERTS and not self._ctx.capture:
-            for segment, count in zip(self._segments, kept[:rows].tolist(), strict=True):
-                if self._ctx.is_real_row(segment.request_id) and not 1 <= count <= segment.span:
-                    raise refusal(f"settle keeps {count} entries of row {segment.request_id}, whose verify block "
-                                  f"holds {segment.span}")
+        # checked at the host's read (`_Counts.delta`), after a resident replay moved the device length: detection only
         self._settled = True
         # in a resident capture, the graph's commit advances each row's device length by what it kept
         self._kv.resident_settle(kept)
@@ -1672,6 +1675,7 @@ class HolesRun(VerifyRun):
             raise h._refusal("settle on a step that doesn't verify")
         if self._marks is not None:
             raise h._refusal("a second settle in one verify step")
+        self._check_counts(kept)
         keep = torch.arange(self._block, device=kept.device) < kept[:, None]
         self._marks = torch.where(keep.reshape(-1, 1), 0.0, HOLE)
         for layer in sorted(h._kept):
@@ -1730,6 +1734,7 @@ class UpdateSettleRun(VerifyRun):
             raise h._refusal("settle on a step that doesn't verify")
         if self._settled:
             raise h._refusal("a second settle in one verify step")
+        self._check_counts(kept)
         updated = set(h.array.entry.tensors) - h._step_written
         unrun = sorted({(field, layer) for field in updated for layer in h.array.layers} - h._updated)
         if unrun:
