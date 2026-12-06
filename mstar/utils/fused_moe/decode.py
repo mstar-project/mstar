@@ -208,8 +208,12 @@ def _shared_gate_up(x, sw13, act, limit, T, q,
                     NTB: tl.constexpr, BJ: tl.constexpr, BK: tl.constexpr, CLAMP: tl.constexpr):
     """Program ``q``: BJ columns of the bf16 shared expert for token block ``q % NTB`` (TB
     tokens). The programs of one column block are adjacent, so its weights come from HBM
-    about once."""
-    t = (q % NTB) * TB + tl.arange(0, TB)
+    about once. A block past T (the grouped launch's blocks cover T's power of two) does
+    nothing."""
+    t0 = (q % NTB) * TB
+    if t0 >= T:
+        return
+    t = t0 + tl.arange(0, TB)
     j = (q // NTB) * BJ + tl.arange(0, BJ)
     kk = tl.arange(0, BK)
     live = t[:, None] < T
@@ -529,10 +533,14 @@ def _shared_down(act, sw2, part, T, q, K: tl.constexpr, I: tl.constexpr, H: tl.c
     """BN hidden rows of the shared expert's down for BM tokens. Its weights are x.dtype, so
     act enters as bf16 hi + lo (about 16 mantissa bits). The weight rows sit on the dot's M
     side, so both operands stay in shared memory and the program holds little more than its
-    accumulator: the routed down programs in the same kernel keep their occupancy."""
+    accumulator: the routed down programs in the same kernel keep their occupancy. A block
+    of tokens past T (the launch's blocks cover T's power of two) does nothing."""
+    t0 = (q // (H // BN)) * BM
+    if t0 >= T:
+        return
     c = tl.arange(0, BI)
     n = (q % (H // BN)) * BN + tl.arange(0, BN)
-    t = (q // (H // BN)) * BM + tl.arange(0, BM)
+    t = t0 + tl.arange(0, BM)
     live = t < T
     acc = tl.zeros([BN, BM], tl.float32)
     for c0 in tl.static_range(0, I, BI):
