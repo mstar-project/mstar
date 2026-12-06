@@ -5,14 +5,17 @@ reads them. A chunk's rows fit one sparse plan, so a chunk is `sparse_mla.MAX_RO
 
 A captured prefill scores each row's index keys against the keys of its own bucket, so it is right only for rows whose
 prompt starts in the step. A row whose chunk starts past 0, a later chunk or the first past a cached prefix, reads keys
-from before the step, so a prefill step with such a row runs eager. It gets a capture key no capture has,
-`EAGER_PREFILL_KEY`, and `prefill_capture_key` gives a step's key from where its rows' chunks start: the engine's
-`InputMetadata.chunk_start` for `cg_key_info`, and each row's `NodeInputs.chunk_start` for `declare_step`, so the two
-agree.
+from before the step, so a prefill step with such a row runs eager. Under MTP a chunk that stops short of its prompt's
+end runs eager too: its MTP pass pairs its last row with the next chunk's first token, an input no capture holds.
+
+Such a step gets a capture key no capture has, `EAGER_PREFILL_KEY`. `prefill_capture_key` gives a step's key from its
+rows' chunks: the engine's `InputMetadata` for `cg_key_info`, and each row's `NodeInputs` for `declare_step`, which
+carry the same `chunk_start` and `is_final_chunk`, so the two agree.
 """
 from __future__ import annotations
 
 from collections.abc import Iterable
+from typing import Protocol
 
 from mstar.engine.resources.dsa.sparse_mla import MAX_ROWS
 
@@ -20,7 +23,18 @@ PREFILL_CHUNK_TOKENS = MAX_ROWS
 EAGER_PREFILL_KEY = "eager"
 
 
-def prefill_capture_key(chunk_starts: Iterable[int]) -> str | None:
-    """The capture key of a prefill step whose rows' chunks start at ``chunk_starts``: None, every capture's, when each
-    row starts its prompt, and `EAGER_PREFILL_KEY` when one starts past 0."""
-    return EAGER_PREFILL_KEY if any(start > 0 for start in chunk_starts) else None
+class _Chunk(Protocol):
+    @property
+    def chunk_start(self) -> int: ...
+
+    @property
+    def is_final_chunk(self) -> bool: ...
+
+
+def prefill_capture_key(rows: Iterable[_Chunk], *, mid_prompt_eager: bool = False) -> str | None:
+    """The capture key of a prefill step over ``rows``: `EAGER_PREFILL_KEY` when a row's chunk starts past 0, or, with
+    ``mid_prompt_eager`` (MTP), stops short of its prompt's end, and None, every capture's, otherwise."""
+    for row in rows:
+        if row.chunk_start > 0 or (mid_prompt_eager and not row.is_final_chunk):
+            return EAGER_PREFILL_KEY
+    return None
