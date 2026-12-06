@@ -1,7 +1,8 @@
-"""A verify step writes its whole block before its settle takes the rejected entries back, so on every deployment we
-ship that drafts, a request's footprint must cover the most its steps write. Each test runs one request in a pool that
-holds just the footprint admission reserves, from the layout the model and its storage give: the worst case (a rewound
-pool keeps one entry a step, a holed one its whole block) must admit every step and never take a page past it."""
+"""A verify step writes its whole block before its settle takes the rejected entries back, and the worker builds the
+next step before a step's stop lands, so on every deployment we ship that drafts, a request's footprint must cover the
+most its steps write. Each test runs one request in a pool that holds just the footprint admission reserves, from the
+layout the model and its storage give, with the KV manager's debug checks on: the steps that write furthest must each
+be admitted, commit inside the layout and never take a page past the footprint."""
 
 from __future__ import annotations
 
@@ -49,6 +50,23 @@ def _drafting() -> list:
 @pytest.fixture(autouse=True)
 def _stub_transfer(monkeypatch):
     monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
+    # each commit checked against the layout, and a stream's most pages kept
+    monkeypatch.setattr(manager_mod, "_DEBUG_ASSERTS", True)
+
+
+def _steps(prompt: int, page: int, block: int, holed: bool) -> tuple[int, list[int | None]]:
+    """The decode cap and what each verify step keeps (None: never settled) for the steps that write furthest past
+    ``prompt``. A holed pool keeps each block whole, so ``cap`` full steps. A rewound one keeps at least one entry a
+    step and stops once ``cap`` are kept: steps that keep ``cap - 1`` in all, one that keeps its whole block and
+    stops, and the step the worker built before that stop landed, which writes ``2 * block - 1`` past
+    ``prompt + cap``. Its cap puts that last entry on a page's first slot, so a footprint one entry short holds a
+    page too few."""
+    if holed:
+        cap = -(prompt + 1) % page + 1
+        return cap, [block] * cap
+    cap = (2 - prompt - 2 * block) % page
+    cap += page if cap < 3 else 0
+    return cap, [2] + [1] * (cap - 3) + [block, None]
 
 
 def test_the_drafting_configs_are_found():
@@ -79,12 +97,10 @@ def test_a_verify_step_writes_inside_the_pages_admission_reserved(deployment, ca
             continue
         array, page = verifying[key], specs[key].config.tokens_per_page
         block = array.verify_span
-        kept = block if isinstance(BINDINGS[storage_of(array), Verify], Holes) else 1
+        holed = isinstance(BINDINGS[storage_of(array), Verify], Holes)
         for label, layout in by_label.items():
             prompt = sum(span.length for span in layout.spans)
-            # a budget that ends the prompt and an entry a step on a page's last slot, so whatever a step writes
-            # past those takes the next page
-            cap = -(prompt + 1) % page + 1
+            cap, steps = _steps(prompt, page, block, holed)
             caps = model.get_loop_caps(max_output_tokens=cap + 1)
             [(loop, _)] = layout.growth
             assert caps[loop] == cap
@@ -102,12 +118,13 @@ def test_a_verify_step_writes_inside_the_pages_admission_reserved(deployment, ca
             kv.ingest_request(RID, request)
             with caplog.at_level(logging.ERROR, logger=LOGGER):
                 assert _write(kv, "prefill", label, prompt)
-                for step in range(cap):
+                for step, kept in enumerate(steps):
                     assert _write(kv, "decode", label, block), (
-                        f"{key}/{label}'s decode step {step} of {cap} writes a {block}-entry block "
+                        f"{key}/{label}'s decode step {step} of {len(steps)} writes a {block}-entry block "
                         f"past the {footprint} pages its footprint reserved (layout {request.kv_layout[label]})"
                     )
-                    kv.correct_len(RID, label, kept - block)
+                    if kept is not None:
+                        kv.correct_len(RID, label, kept - block)
             assert not caplog.records, caplog.text
             assert kv._streams[RID][label].peak <= footprint
             checked += 1
