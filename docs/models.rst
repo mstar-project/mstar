@@ -178,6 +178,12 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - Phi-4-mini with a SigLIP vision tower and a conformer audio tower: text, images
        and audio in, text out. Each request runs under the checkpoint's vision or speech
        LoRA as its media call for, from the engine's LoRA pool.
+   * - ``inkling2_mini`` *(Beta)*
+     - ``thinkingmachines/Inkling-2-Mini``
+     - Looped mixture-of-experts LLM (24 stored layers, the middle 12 run three times a token;
+       26.4B total, 3.4B active) with a learned per-query distance bias in place of RoPE. Text
+       in, text out, in bf16 (the checkpoint's NVFP4/MXFP8 experts are dequantized at load);
+       the vision tower is not served yet. Prompt and decode steps are captured; one GPU.
    * - ``omnilingual_asr_ctc_{300m,1b,3b,7b}``
      - ``facebook/omniASR-CTC-300M`` (v1); v2 from Meta's CDN (default)
      - Meta Omnilingual ASR, CTC variants: wav2vec 2.0 encoder + CTC head, speech-to-text
