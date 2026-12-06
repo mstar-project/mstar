@@ -54,7 +54,7 @@ logger = logging.getLogger(__name__)
 DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens", "mode"})
 DSPARK = "dspark"
 EAGLE3 = "eagle3"
-SYNCHRONOUS, ASYNCHRONOUS = "synchronous", "asynchronous"
+SYNCHRONOUS, ASYNCHRONOUS, AUTO = "synchronous", "asynchronous", "auto"
 
 
 class Qwen3Model(DeclaredDecoderModel):
@@ -68,8 +68,8 @@ class Qwen3Model(DeclaredDecoderModel):
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
         """``draft``: the deployment's ``model_kwargs.draft`` block, ``method`` (``dspark`` or ``eagle3``), the
         drafter checkpoint as ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``: ``synchronous``
-        (the default) plans each verify step once the last one's run is cut, ``asynchronous`` while it runs; None
-        decodes plainly."""
+        (the default) plans each verify step once the last one's run is cut, ``asynchronous`` while it runs, ``auto``
+        while it runs where the engine's startup checks allow it and once it's cut elsewhere; None decodes plainly."""
         super().__init__(model_path_hf, cache_dir)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
@@ -78,9 +78,13 @@ class Qwen3Model(DeclaredDecoderModel):
         self.draft_method = None
         self.drafter = None if draft is None else self._drafter(draft)
         mode = SYNCHRONOUS if draft is None else draft.get("mode", SYNCHRONOUS)
-        if mode not in (SYNCHRONOUS, ASYNCHRONOUS):
-            raise ValueError(f"draft.mode: {SYNCHRONOUS!r} or {ASYNCHRONOUS!r}, got {mode!r}")
-        self.asynchronous = mode == ASYNCHRONOUS
+        if mode not in (SYNCHRONOUS, ASYNCHRONOUS, AUTO):
+            raise ValueError(f"draft.mode: {SYNCHRONOUS!r}, {ASYNCHRONOUS!r} or {AUTO!r}, got {mode!r}")
+        # auto is built as asynchronous, so every process sizes and captures it alike: its rows read each anchor on the
+        # device, and its loops leave 2k + 1 of room. Only the engine, after capture, knows whether it can plan ahead
+        # (`Engine._plan_verify_ahead`), and plans each step once the last one is cut where it can't.
+        self.asynchronous = mode != SYNCHRONOUS
+        self.auto = mode == AUTO
 
     def _drafter(self, draft: Mapping[str, Any]):
         """The drafter the draft block names, from its checkpoint's config alone, refused where its layers can't join
@@ -364,4 +368,4 @@ class Qwen3Model(DeclaredDecoderModel):
             array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
             precision=precision, comm_group=tp_group, target=lm, **({"seed": DRAFT_SEED} if self._seeded else {}),
         )
-        return Qwen3LMSubmodule(lm, self.config, drafter=drafter, asynchronous=self.asynchronous)
+        return Qwen3LMSubmodule(lm, self.config, drafter=drafter, asynchronous=self.asynchronous, fallback=self.auto)

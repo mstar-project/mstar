@@ -1027,7 +1027,9 @@ class Engine:
         """After capture: a node whose verify walk is scheduled asynchronously plans each verify step while the one
         before it runs, before that step's counts reach the host. So its arrays' corrections fall due a commit later
         (`RewindRun.set_lag`), and each verify step must place its block off the lengths on the device: refused
-        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device."""
+        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device.
+        A node whose verify ahead is optional (`ARNodeSubmodule.verify_ahead_optional`) is scheduled synchronously
+        where it would be refused, each step planned once the last one is cut, and the startup log says why."""
         for node_name in sorted(self._verify_ahead):
             runs = self._verify_runs.get(node_name, ())
             if not runs:
@@ -1035,16 +1037,18 @@ class Engine:
             mgmt = self._submodules[node_name]
             walk = self._verify_cuts[node_name].walk
             planner, runner = mgmt.resident, mgmt.accelerator_graph_runner
-            problems = []
+            problems, wired = [], True
             if not mgmt.submodule.reads_loopback(walk):
                 problems.append("its rows don't read their anchor off the device (device_loopback, "
                                 "MSTAR_DEVICE_LOOPBACK, a captured sampler)")
             elif self._graph_runtime is not None:
-                # the worker gives a row that loops back none of the last step's routed outputs (`_verify_loops_back`)
+                # the worker gives a row that loops back none of the last step's routed outputs (`_verify_loops_back`),
+                # planned ahead or not: refused even where verify ahead is optional
                 read = mgmt.submodule.device_loopback.signal
                 edges = self._graph_runtime.get_consumed_edges(node_name, node_name, walk)
                 routed = sorted({name for name, _ in edges} - {read})
                 if routed:
+                    wired = False
                     problems.append(f"its rows read {routed} routed off the last step beside their anchor {read!r}, "
                                     "and a row that reads its anchor off the device is handed none of them")
             if planner is None or walk not in planner.walks:
@@ -1058,10 +1062,21 @@ class Engine:
                 # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
                 problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
                                 "lengths")
-            # every rank of the lockstep instance sets the lag or refuses, so none waits in a collective for a peer
-            # that raised
-            if not mgmt.joint_comm_group.agree([int(not problems)])[0] and not problems:
-                problems.append("another rank of its lockstep instance can't (that rank's error says why)")
+            # every rank of the lockstep instance sets the lag, or every one refuses or falls back, so none waits in a
+            # collective for a peer that raised or plans ahead alone
+            ahead, wired = mgmt.joint_comm_group.agree([int(not problems), int(wired)])
+            if not ahead and not problems:
+                problems.append("another rank of its lockstep instance can't (that rank says why)")
+            if problems and wired and mgmt.submodule.verify_ahead_optional:
+                # the rows still read their anchors on the device, which holds the token the last step's run ends with
+                # once that step is cut
+                self._verify_ahead.discard(node_name)
+                if self._graph_runtime is not None:
+                    self._graph_runtime.hold_synchronous(node_name)
+                logger.info("%s: verify steps on walk %r planned once the last one is cut, each correction due at its "
+                            "own commit: planned ahead, each would be planned before the last one's counts are on "
+                            "the host, and %s", node_name, walk, "; ".join(problems))
+                continue
             if problems:
                 raise RuntimeError(f"{node_name}: asynchronous verify on walk {walk!r} plans each step before the last "
                                    f"one's counts are on the host, and " + "; ".join(problems))

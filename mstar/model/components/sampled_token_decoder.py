@@ -676,7 +676,9 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
     declares the array's ``verify_span`` of ``k + 1`` and ``Sampler(verify=k)``. A decode row reads its token routed,
     the last of the run the engine's token cut emitted (`TokenStop.verify_walk`), and no step mixes a prompt into
     decode. ``asynchronous`` instead reads it off the sampler's slot master, where the verify put it, so the engine
-    can plan a step while the one before it runs; the run is still routed, for the cut. The drafter is a module with:
+    can plan a step while the one before it runs; the run is still routed, for the cut. With ``fallback`` too, the
+    engine plans each step once the last one is cut where it can't plan ahead, instead of refusing to start; the rows
+    still read their anchors on the device. The drafter is a module with:
 
     - ``k``, the drafts a step, and ``taps``, the decoder layers whose entering streams it reads;
     - ``carries``, the names of the arrays it carries between steps beside its layers' entries in ``KV_CACHE`` (a
@@ -696,7 +698,7 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
 
     def __init__(
         self, model: torch.nn.Module, config: Any, encoders: Sequence[MediaEncoder] = (), text_prompts: bool = True,
-        drafter: torch.nn.Module | None = None, asynchronous: bool = False,
+        drafter: torch.nn.Module | None = None, asynchronous: bool = False, fallback: bool = False,
     ):
         super().__init__(model, config, encoders, text_prompts)
         self.drafter = drafter
@@ -705,6 +707,7 @@ class DeclaredTokenDecoder(SampledTokenDecoder):
                 raise ValueError(f"{type(self).__name__}: asynchronous verify needs a drafter")
             return
         self._asynchronous = asynchronous
+        self.verify_ahead_optional = asynchronous and fallback
         if encoders:
             raise ValueError(f"{type(self).__name__}: a drafter verifies on a text-only node, and this one has "
                              f"encoders {[e.node for e in encoders]}")

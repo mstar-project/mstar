@@ -1052,6 +1052,14 @@ class GraphRuntime(PhasedPostprocess, ABC):
         pass
 
     @abstractmethod
+    def hold_synchronous(self, node_name: str) -> None:
+        """From here on, schedule ``node_name`` as a node that opts out of
+        async scheduling: none of its steps speculates, nor any step into it.
+        For a node the engine found at startup can't plan ahead
+        (`Engine._plan_verify_ahead`), before any request arrives."""
+        pass
+
+    @abstractmethod
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         """The node's output signal names. Structural: the edge objects are
         per-request copies, but their names are not."""
