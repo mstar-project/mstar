@@ -112,6 +112,7 @@ Registry keys live in ``mstar/model/registry.py`` (``MODEL_REGISTRY`` / ``HF_MOD
      - ``Qwen/Qwen3.5-4B``
      - Hybrid-attention VLM (text + image in, text out): gated DeltaNet linear
        attention interleaved with full attention, plus a ViT tower.
+       ``configs/qwen3_5_{2b,9b}_mtp.yaml`` draft with the checkpoint's MTP layer (k=3, text only).
    * - ``qwen3_8_27b``
      - ``Qwen/Qwen3.8-27B``
      - Qwen3.8-27B on the Qwen3.5 code above (same architecture); ships a TP4 config.
@@ -785,6 +786,20 @@ planned positions, rather than staging tables built eagerly before the replay
 0.8B, H200). Greedy output can differ from earlier releases at near-tie
 tokens; prefill and eager steps are unchanged (``knobs: {ingraph_decode_rope: true}``
 does the same for captured text prefill and mixed steps).
+
+``model_kwargs: {mtp_num_draft_tokens: k}`` drafts ``k`` tokens a decode step with the
+checkpoint's MTP layer and verifies them on the sampler in the same step: a sampled reply
+samples the model's own distribution, and a greedy one is the plain model's up to near ties.
+``configs/qwen3_5_{2b,9b}_mtp.yaml`` set ``k`` = 3. On one H200 the 9B keeps 3.2 tokens a
+step and takes 2.86 ms per output token at one request against 4.49 plain; its time per
+output token is about even at 16 requests and 15% higher at 64. The MTP layer keeps its KV
+pages in ``kv_cache`` as one more full-attention layer, and ``gdn_state.state_dtype`` must
+stay ``float32``. A drafting node serves text prompts on one GPU, without LoRA adapters or a
+prefix cache, and runs no step that mixes prefill and decode. A request for more than one
+token gets ``k`` fewer tokens of room under the context, and a ``repetition_penalty`` other
+than 1 or an attached image or video gets a 400. Startup refuses a deployment that asks for a prefix cache (a
+positive ``prefix_slots``, or ``prefix_cache``, ``prefix_cache_tp`` or ``prefix_cache_salt``
+on ``kv_cache``), a ``mixed`` bucket ladder or a ``vision_encoder`` node.
 
 The prefill, mixed and vision captures compile in Inductor's deterministic mode
 whatever ``-O`` says: autotuning them bought no GPU time and took about a fifth of

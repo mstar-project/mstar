@@ -173,6 +173,9 @@ _HOOKS = frozenset({
 # The handle hooks a ported scaffold node still writes itself, by file, class and method.
 OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "node_step"): "the GDN state's step, beside the KV cache's",
+    ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "bind_state"): (
+        "under MTP a verify step settles the GDN state and reads and writes the draft seed"
+    ),
 }
 
 

@@ -1,0 +1,17 @@
+model: "qwen3_5_9b"
+# Qwen3.5-9B drafting with its own MTP layer (the checkpoint's mtp.*): each decode step drafts
+# mtp_num_draft_tokens tokens with it and verifies them on the sampler in the same forward, so a
+# greedy reply is the target's and a sampled one samples it (a repetition_penalty other than 1
+# is refused). Text prompts only, with no mixed prompt-plus-decode steps and no prefix cache;
+# off, serve qwen3_5_9b.yaml.
+max_seq_len: 32768
+model_kwargs:
+  mtp_num_draft_tokens: 3
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
+resources:
+  gdn_state:
+    max_slots: 129
+    # state_dtype must stay float32: a verify step runs FlashInfer's multi-token GDN kernel,
+    # which reads a float32 state
