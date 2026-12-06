@@ -8,6 +8,8 @@ from pathlib import Path
 
 import pytest
 import torch
+from test_glm_configs import GREEDY
+from test_glm_configs import _config as glm_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -400,32 +402,15 @@ def _specs_by_key(model: Glm5NextModel) -> dict:
     return specs
 
 
-@pytest.mark.parametrize("name", ["glm5_next_tp8.yaml", "glm5_next_tp8_mtp.yaml"])
-def test_serve_yaml_pages_cover_the_slot_pool(name):
-    """Every slot can hold a full-length request without the KV pool refusing it (under MTP
-    a request's rejected drafts take cache rows too)."""
-    import yaml
-
-    serve = yaml.safe_load((Path(__file__).parents[2] / "configs" / name).read_text())
-    kv, kda = serve["resources"]["kv_cache"], serve["resources"]["kda_state"]
-    cfg = Glm5NextModelConfig(max_seq_len=serve["max_seq_len"])
-    cfg.mtp_num_draft_tokens = serve["model_kwargs"]["mtp_num_draft_tokens"]
-    # both pools hold a sink out of circulation, and a request holds k + 1 rows a token of the context
-    requests, rows = kda["max_slots"] - 1, cfg.context_limit * (cfg.mtp_num_draft_tokens + 1)
-    assert (kv["max_num_pages"] - 1) * kv["page_size"] >= requests * rows
-
-
 def test_glm5next_refuses_a_seed_pool_short_of_the_cap():
     """Each MTP request holds a draft seed slot beside its KDA slot, so a YAML that sizes the seed pool below the cap
     is refused at load."""
-    import yaml
-
-    serve = yaml.safe_load((Path(__file__).parents[2] / "configs" / "glm5_next_tp8_mtp.yaml").read_text())
+    serve = glm_config("glm5_next_tp8.yaml", (GREEDY,))
     model = Glm5NextModel("x", **serve["model_kwargs"])
-    model.validate_config_yaml(serve, "glm5_next_tp8_mtp.yaml")
+    model.validate_config_yaml(serve, "glm5_next_tp8.yaml")
     serve["resources"][MTP_SEED] = {"max_slots": serve["max_concurrent_requests"]}
     with pytest.raises(ValueError, match=MTP_SEED):
-        model.validate_config_yaml(serve, "glm5_next_tp8_mtp.yaml")
+        model.validate_config_yaml(serve, "glm5_next_tp8.yaml")
 
 
 # main's configs/glm5_next_tp8_mtp.yaml at f8b875200 without its comments. Main kept the draft seed in the KDA pool, so

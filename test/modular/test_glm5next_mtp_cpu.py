@@ -13,6 +13,8 @@ import types
 import pytest
 import torch
 from request_walks import run_walks
+from test_glm_configs import GREEDY
+from test_glm_configs import _config as glm_config
 
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
@@ -687,13 +689,9 @@ def test_under_mtp_a_chunk_short_of_its_prompt_s_end_runs_eager():
 
 
 def test_mtp_keeps_its_holes_unless_long_context_picks_through_its_latents():
-    """The shipped MTP config holds its latents with holes, whose settle marks rejected rows on the device, so a verify
-    step waits on the host for nothing. Under dsa_long_context the latents are rewound, the index keys verify with them,
-    the MTP layer included, and each verify step waits on the host for its count."""
-    from pathlib import Path
-
-    import yaml
-
+    """The shipped config with the MTP override holds its latents with holes, whose settle marks rejected rows on the
+    device, so a verify step waits on the host for nothing. Under dsa_long_context the latents are rewound, the index
+    keys verify with them, the MTP layer included, and each verify step waits on the host for its count."""
     from mstar.engine.state.adapters import HOLED, LATENT, PAGED_KEYS, Holes, Rewind, RideRewind, Verify, storage_of
     from mstar.engine.state.adapters import _bindings as bindings
 
@@ -701,7 +699,7 @@ def test_mtp_keeps_its_holes_unless_long_context_picks_through_its_latents():
         (bound,) = [each.binding for each in bindings(storage_of(array), array) if isinstance(each.declared, Verify)]
         return type(bound)
 
-    shipped = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / "glm5_next_tp8_mtp.yaml").read_text())
+    shipped = glm_config("glm5_next_tp8.yaml", (GREEDY,))
     k = shipped["model_kwargs"]["mtp_num_draft_tokens"]
     assert k and not shipped["model_kwargs"].get("dsa_long_context")
     dense = {each.name: each for each in Glm5NextModel("x", config_variant="reduced", mtp_num_draft_tokens=k)
