@@ -11,7 +11,38 @@ on:
   # main. A check the queue requires must run on this event, or the queue
   # waits for it forever. Each queued commit is its own concurrency group.
   merge_group:
+# A new push to a pull request cancels its older run, every job of it. On main and
+# in the merge queue each commit is its own group and is never cancelled, so every
+# merge reports a result.
+concurrency:
+  group: ci-${{ github.event.pull_request.number || github.sha }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 jobs:
+  # Whether this run needs the CPU, Rust and Dynamo jobs. A pull request that changes
+  # nothing outside docs/ skips them: build still lints and runs test/ci, which holds
+  # the docs checks, and the merge queue runs every job before anything lands. If this
+  # job fails, the jobs it gates run anyway.
+  changes:
+    runs-on: ubuntu-latest
+    outputs:
+      docs_only: ${{ steps.diff.outputs.docs_only }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # the pull request merged into its base, and the base
+          fetch-depth: 2
+      - name: Does the pull request change anything outside docs/?
+        id: diff
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          # The checkout is the pull request merged into its base, so the base is HEAD^1.
+          changed=$(git diff --name-only HEAD^1 HEAD)
+          if [ "$EVENT" = pull_request ] && [ -n "$changed" ] && ! printf '%s\n' "$changed" | grep -qv '^docs/'; then
+            echo docs_only=true >> "$GITHUB_OUTPUT"
+          else
+            echo docs_only=false >> "$GITHUB_OUTPUT"
+          fi
   build:
     runs-on: ubuntu-latest
     steps:
@@ -37,6 +68,8 @@ jobs:
   # reports the result as the required check "CPU Core".
   cpu-tests:
     name: ${{ matrix.name }}
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 25
     env:
@@ -71,11 +104,6 @@ jobs:
           - name: CPU Core (TP lockstep sim)
             id: cpu-tests-tp-sim
             args: -n 3 test/modular/test_tp_async_lockstep_sim.py
-    # A new push to a PR cancels its older run. On main each merge commit gets
-    # its own group and is never cancelled, so every merge reports a result.
-    concurrency:
-      group: ${{ matrix.id }}-${{ github.event.pull_request.number || github.sha }}
-      cancel-in-progress: ${{ github.event_name == 'pull_request' }}
     steps:
       - uses: actions/checkout@v4
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
@@ -169,20 +197,26 @@ jobs:
           path: ${{ matrix.id }}.xml
           retention-days: 7
   # The required check "CPU Core": it passes only when every cpu-tests job
-  # passed (both shards and the TP lockstep sim), and fails when one failed,
-  # timed out or was cancelled. It runs on every event the workflow runs on.
+  # passed (both shards and the TP lockstep sim), or when a docs-only pull
+  # request skipped them, and fails when one failed, timed out or was cancelled.
+  # It runs on every event the workflow runs on.
   cpu-core:
     name: CPU Core
-    needs: cpu-tests
+    needs: [changes, cpu-tests]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: Every CPU Core job passed
-        run: test "${{ needs.cpu-tests.result }}" = success
+      - name: Every CPU Core job passed, or the pull request changes only docs/
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          TESTS: ${{ needs.cpu-tests.result }}
+        run: test "$TESTS" = success || { test "$DOCS_ONLY" = true && test "$TESTS" = skipped; }
   # Dynamo backend contract: bridge body translations plus a registration
   # smoke against the pinned ai-dynamo wheel (in-memory discovery backend —
   # no GPU, no etcd). Fails here when a wheel bump moves the contract.
   dynamo-smoke:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -203,6 +237,8 @@ jobs:
   # and pytest test/rust against a freshly built extension. rust-transport, the
   # required check, passes when both did.
   rust-cargo:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -230,6 +266,8 @@ jobs:
         run: cargo test --release --no-default-features --features python
       - run: cargo test --release --manifest-path rust/server/Cargo.toml
   rust-interop:
+    needs: changes
+    if: ${{ !cancelled() && needs.changes.outputs.docs_only != 'true' }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -287,11 +325,18 @@ jobs:
           # the row store needs the columnar tensor store; CPU Core skips most of it
           pytest test/rust/ test/modular/test_row_output_store.py -v
   # The required check "rust-transport": it passes only when the cargo tests and
-  # the interop tests both passed, and runs on every event the workflow runs on.
+  # the interop tests both passed, or a docs-only pull request skipped both, and
+  # runs on every event the workflow runs on.
   rust-transport:
-    needs: [rust-cargo, rust-interop]
+    needs: [changes, rust-cargo, rust-interop]
     if: always()
     runs-on: ubuntu-latest
     steps:
-      - name: The cargo and interop tests passed
-        run: test "${{ needs.rust-cargo.result }}" = success && test "${{ needs.rust-interop.result }}" = success
+      - name: The cargo and interop tests passed, or the pull request changes only docs/
+        env:
+          DOCS_ONLY: ${{ needs.changes.outputs.docs_only }}
+          CARGO: ${{ needs.rust-cargo.result }}
+          INTEROP: ${{ needs.rust-interop.result }}
+        run: |
+          test "$CARGO" = success && test "$INTEROP" = success && exit 0
+          test "$DOCS_ONLY" = true && test "$CARGO" = skipped && test "$INTEROP" = skipped
