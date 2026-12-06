@@ -8,7 +8,6 @@ import torch.nn.functional as F
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
-from mstar.engine.state import pool_prior
 from mstar.model.components.mla import MLAAttention
 from mstar.model.glm5_next.config import INDEX_KEYS, KV_CACHE, Glm5NextModelConfig
 
@@ -76,9 +75,6 @@ class Glm5NextMLAAttention(MLAAttention):
     def bind_state(self, handles: dict) -> None:
         super().bind_state(handles)
         self.keys = handles.get(INDEX_KEYS)
-        if self.keys is not None:
-            # each pool's gates add this layer's prior; the handle keeps the parameter, which the weights load into
-            pool_prior(self.keys, self.layer, self.indexer.index_kpool_compress_ape)
 
     def forward(self, hidden_states: torch.Tensor) -> torch.Tensor:
         """``hidden_states (T, hidden)`` flat engine layout, out the same."""
@@ -93,7 +89,8 @@ class Glm5NextMLAAttention(MLAAttention):
         if self.keys is None:
             return None
         k, gate = self.indexer.keys_and_gate(hidden_states)
-        self.keys.add(self.layer, k=k, gate=gate)
+        # each pool the step completes adds this layer's prior to its members' gates
+        self.keys.add(self.layer, k=k, gate=gate, prior=self.indexer.index_kpool_compress_ape)
         q, weights = self.indexer.query_and_weights(q_c, hidden_states)
         return self.keys.read(self.layer, q, weights=weights)
 

@@ -576,8 +576,17 @@ class ExecutingBatch:
     exec_timings: ExecTimings = field(default_factory=ExecTimings)
 
     def __post_init__(self):
-        # Sparse metadata: only rids with stream chunks or loop counters get
-        # an entry, so default like the .get() at prepare_inputs does. Built
+        if self.chunk_ranges:
+            # a chunked row's metadata says where its chunk starts and whether it ends the input, which the
+            # submodule's `cg_key_info` reads before the step cuts the chunk
+            metadata = dict(self.per_request_input_metadata)
+            for rid, chunk in self.chunk_ranges.items():
+                metadata[rid] = metadata.get(rid, EMPTY_INPUT_METADATA)._replace(
+                    chunk_start=chunk.start, is_final_chunk=chunk.is_final,
+                )
+            self.per_request_input_metadata = metadata
+        # Sparse metadata: only rids with stream chunks, loop counters or chunks
+        # get an entry, so default like the .get() at prepare_inputs does. Built
         # with C-level maps: this runs for every step, on every row.
         rids = self.per_request_info.keys()
         self.per_request_info_wrapped = dict(zip(rids, map(

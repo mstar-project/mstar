@@ -5,9 +5,8 @@ adapter can't pass by agreeing with itself. The differences: MTP's draft seed is
 pool held it as two blocks; and on ``reduced`` the latent pool keeps ``64 * (k + 1)`` rows where the hand-written one
 kept ``512 * (k + 1)``, since the declaration holds the context to ``min(index_topk, max_seq_len)``.
 
-Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with two more: the DSA
-resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``; and ``dsa_shard_prefill`` is the
-resource's ``shard_prefill``, where #391's layers passed their TP group to each selection.
+Under ``dsa_long_context`` the reference is #391's hand-written specs (glm/06-glm53-longctx), with one more: the DSA
+resource sits under the key array's name, ``index_keys``, where #391 named it ``dsa``.
 """
 
 from __future__ import annotations
@@ -111,7 +110,7 @@ def _hand_written(model: Glm5NextModel) -> list:
     if cfg.dsa_long_context:
         specs.append(DSASpec(resource_key="dsa", nodes={"LLM"}, config=DSAConfig(
             kv_cache=KV_CACHE, topk=cfg.index_topk, kpool=cfg.index_kpool, sm_scale=cfg.softmax_scale,
-            index_head_dim=cfg.index_head_dim,
+            index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads,
         )))
     return specs
 
@@ -124,7 +123,6 @@ def _reference(model: Glm5NextModel) -> list:
     by_key[KV_CACHE].config.max_seq_len = cfg.context_limit * (k + 1)
     if cfg.dsa_long_context:
         by_key["dsa"].resource_key = INDEX_KEYS
-        by_key["dsa"].config.shard_prefill = cfg.dsa_shard_prefill
     kda = by_key[KDA_STATE].config
     if k:
         del kda.blocks["mtp_hidden"], kda.blocks["mtp_draft"]

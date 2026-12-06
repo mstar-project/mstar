@@ -99,7 +99,6 @@ Deployment knobs under `model_kwargs`:
 | `moe_quant_kernel` | `glm5_next` | `reference`, or `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
 | `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
 | `dsa_long_context` | both | `false`, or `true` in the `longctx` configs | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. On `glm5_next`, every MLA layer runs through the k-pool indexer, which scores pools of tokens, and sparse MLA, captured. |
-| `dsa_shard_prefill` | `glm5_next` | `false`, or `true` in `glm5_next_tp8_longctx.yaml` | With `dsa_long_context`, each TP rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
@@ -111,6 +110,7 @@ Deployment knobs under `resources.index_keys`, for `glm5_next` with `dsa_long_co
 |---|---|---|
 | `workspace_mb` | 128 | MiB each FlashInfer workspace of the sparse plans starts at. There is one per walk and capture slot, and one for eager steps. |
 | `prefill_score_bytes` | 268435456 (256 MiB) | Bytes of fp32 scores an eager prefill's selection holds per launch. |
+| `shard_prefill` | `false`, or `true` in `glm5_next_tp8_longctx.yaml` | Under TP, each rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `shard_min_rows` | 64 | Rows per rank from which a prefill's selection splits across the TP ranks. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
@@ -119,7 +119,7 @@ Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window gets a 400, and under MTP so does one past the room the prompt leaves.
 - On `glm52` with `dsa_long_context`, a prompt must still fit in 2048 tokens, and decode runs past it. The path is eager, and it cannot be combined with MTP.
-- On `glm5_next` with `dsa_long_context`, prompts and outputs run to `max_seq_len` (1M tokens in `glm5_next_tp8_longctx.yaml`), and it cannot be combined with MTP. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running. The rest wait for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
+- On `glm5_next` with `dsa_long_context`, prompts and outputs run to `max_seq_len` (1M tokens in `glm5_next_tp8_longctx.yaml`), and it cannot be combined with MTP. The KV pool cannot offload or evict, so a request is admitted only once the pages it can grow into, its prompt and its `max_tokens`, fit beside the requests running. One with no `max_tokens` reserves the whole window. The rest wait at admission for those to finish. `python -m benchmark.glm.longctx_probe` measures decode speed and passkey retrieval by prompt length against a running server.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

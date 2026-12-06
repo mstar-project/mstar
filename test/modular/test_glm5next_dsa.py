@@ -22,6 +22,7 @@ from mstar.engine.engine import Engine, ExecutingBatch
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.dsa.config import INDEX_PLANES
 from mstar.engine.resources.dsa.manager import DSAManager
+from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY, PREFILL_CHUNK_TOKENS
 from mstar.engine.resources.kv import manager as kv_mod
 from mstar.engine.resources.kv.config import AuxPlanes, KVReqConfig
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -32,7 +33,7 @@ from mstar.model.base import serving_resources
 from mstar.model.glm5_next.components.causal_lm import Glm5NextForCausalLM
 from mstar.model.glm5_next.config import ATTN, INDEX_KEYS, KV_CACHE, PROMPT_LEN, SAMPLER, TOPK, Glm5NextModelConfig
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel, process_weights_after_loading
-from mstar.model.glm5_next.submodules import EAGER_PREFILL_KEY, LONG_PREFILL_CHUNK_TOKENS, Glm5NextLLMSubmodule
+from mstar.model.glm5_next.submodules import Glm5NextLLMSubmodule
 from mstar.model.submodule_base import InputMetadata
 from mstar.testing_utils.resource import StubResource
 
@@ -206,8 +207,8 @@ def test_long_context_declares_a_kpool_key_array_its_latents_pick_through():
 
 def test_long_context_builds_aux_planes_and_the_paged_dsa_resource():
     model = _model(True)
-    model.config.dsa_shard_prefill = True
-    specs = {spec.resource_key: spec for spec in serving_resources(model, {})}
+    specs = {spec.resource_key: spec
+             for spec in serving_resources(model, {"resources": {INDEX_KEYS: {"shard_prefill": True}}})}
     cfg = model.config
     assert specs[KV_CACHE].config.aux_planes == {INDEX_PLANES: AuxPlanes(
         num_layers=len(cfg.full_attn_layer_indices), width=3 * cfg.index_head_dim)}
@@ -219,25 +220,27 @@ def test_long_context_builds_aux_planes_and_the_paged_dsa_resource():
 
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     """A captured prefill scores pools within its bucket, so a step with a row past its prompt's first chunk takes a
-    capture key no bucket has, and declares it too. The key reads where the chunk starts: a speculated chunk's step
-    leaves the row's chunk loop counter behind it, as `_batch` does."""
+    capture key no bucket has, and declares it too. The key reads where the chunk starts, which the engine puts in the
+    row's metadata: a speculated chunk's step leaves the row's chunk loop counter behind it, as `_batch` does."""
     (policy,) = _model(True).get_chunking_policies()["LLM"]
-    assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == LONG_PREFILL_CHUNK_TOKENS
+    assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
     assert _model(False).get_chunking_policies() == {}
     engine, sub, _ = _engine(long_context=True)
     _add(engine, 1)
     prompt = torch.randint(0, 250, (100,))
     first = _batch("prefill", {1: prompt}, chunks={1: (0, 64)})
+    assert sub.cg_key_info("prefill", first.per_request_info, first.per_request_input_metadata) is None
     engine.prepare_inputs(first)
-    assert sub.cg_key_info("prefill", first.per_request_info) is None
     engine.exec_and_postprocess(first)
     engine.finalize_batch(first)
     later = _batch("prefill", {1: prompt}, chunks={1: (64, 100)})
-    engine.prepare_inputs(later)  # the engine cuts the chunk before it leases the step's slot
-    assert sub.cg_key_info("prefill", later.per_request_info) == EAGER_PREFILL_KEY
+    assert [(meta.chunk_start, meta.is_final_chunk) for meta in (
+        first.per_request_input_metadata[1], later.per_request_input_metadata[1])] == [(0, False), (64, True)]
+    assert sub.cg_key_info("prefill", later.per_request_info, later.per_request_input_metadata) == EAGER_PREFILL_KEY
+    engine.prepare_inputs(later)
     step = sub.declare_step("prefill", [1], later.inputs, per_request_info=later.per_request_info)
     assert step.cg_key_info == EAGER_PREFILL_KEY
-    assert sub.cg_key_info("decode", later.per_request_info) is None
+    assert sub.cg_key_info("decode", later.per_request_info, later.per_request_input_metadata) is None
 
 
 def test_a_request_between_its_chunks_keeps_its_kda_slot_in_the_prefill_cap():
@@ -267,7 +270,6 @@ def test_long_context_refuses_mtp():
 
 @pytest.mark.parametrize("kwargs", [
     {"dsa_long_context": "false"},
-    {"dsa_long_context": True, "dsa_shard_prefill": "false", "max_seq_len": 512},
     {"dsa_long_context": True, "max_seq_len": 512.9},
     {"dsa_long_context": True, "max_seq_len": True},
 ])
@@ -277,10 +279,9 @@ def test_long_context_refuses_a_knob_it_would_misread(kwargs):
         Glm5NextModel("x", config_variant="reduced", **kwargs)
 
 
-@pytest.mark.parametrize("key", ["max_seq_len", "dsa_shard_prefill"])
-def test_long_context_keys_need_the_long_context_path(key):
+def test_long_context_keys_need_the_long_context_path():
     with pytest.raises(ValueError, match="dsa_long_context"):
-        Glm5NextModel("x", config_variant="reduced", **{key: 4096})
+        Glm5NextModel("x", config_variant="reduced", max_seq_len=4096)
 
 
 # The long-context path
@@ -358,7 +359,7 @@ def test_the_engine_plans_the_key_array_s_dsa_step():
     engine, _, _ = _engine(long_context=True)
     _add(engine, "a")
     _step(engine, "prefill", {"a": torch.randint(0, 250, (100,))})
-    assert engine._resources[INDEX_KEYS].current().host_pos == list(range(100))
+    assert engine._resources[INDEX_KEYS].current().host.pos == list(range(100))
 
 
 def _serving_kv(model, prompt_len: int, max_tokens: int) -> KVReqConfig:

@@ -2,9 +2,9 @@ model: "glm5_next"
 # GLM-5.3-Flash on 8 GPUs of 80 GB with contexts to its native 1M tokens, every MLA layer
 # through the k-pool DSA and sparse MLA (dsa_long_context). Otherwise as glm5_next_tp8.yaml.
 max_seq_len: 1048576
-# One request per KDA slot below. The KV pool admits by prompt and cannot evict (aux planes
-# need cpu_offload_pages: 0): when live contexts outgrow it, decode holds requests until
-# pages free up or they time out.
+# One request per KDA slot below. A request reserves its prompt and max_tokens in the KV pool
+# when it is admitted, and one with no max_tokens reserves the whole window, so a request the
+# pool has no room for waits at admission.
 max_concurrent_requests: 64
 # FlashInfer's one-kernel all-reduce, as glm5_next_tp8.yaml: 3.2-3.5% faster decode steps
 # than symm_multimem on 4x H200
@@ -15,18 +15,15 @@ model_kwargs:
   moe_quant_kernel: "auto"
   mtp_num_draft_tokens: 0
   dsa_long_context: true
-  # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
-  dsa_shard_prefill: true
   # Tokens a request may hold, prompt and output together.
   max_seq_len: 1048576
   # A prompt's first chunk up to the largest captured bucket (4096 tokens) replays a graph; a
   # longer chunk, and every chunk after a prompt's first, runs eager.
   prefill_graphs: true
-# A longer prompt prefills in chunks of this many tokens, the model's default: its latents, index
-# keys and KDA state land before the next chunk reads them.
-max_batch_tokens:
-  LLM: 8192
 resources:
+  index_keys:
+    # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
+    shard_prefill: true
   kv_cache:
     # 11 latent planes (512 wide) and 11 index planes (3 x 128), bf16: ~19.7 KB per token
     # per rank. 8960 pages x 128 tokens = one 1M-token request plus ~100k tokens of others,

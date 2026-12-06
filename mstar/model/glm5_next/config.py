@@ -135,9 +135,6 @@ class Glm5NextModelConfig:
     # the k-pool indexer (INDEX_KEYS, mstar/engine/resources/dsa) and sparse MLA,
     # and a long prompt prefills in chunks of the node's max_batch_tokens.
     dsa_long_context: bool = False
-    # dsa_long_context under TP: each rank selects a block of a long prefill's rows and the
-    # blocks are all-gathered, instead of every rank selecting every row.
-    dsa_shard_prefill: bool = False
 
     # --- MLP / MoE ---
     first_k_dense_replace: int = 3  # layers 0..2 are dense

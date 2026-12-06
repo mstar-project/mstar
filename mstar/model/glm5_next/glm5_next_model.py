@@ -14,6 +14,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
+    PREFILL_CHUNK_TOKENS,
     Array,
     Causal,
     Entry,
@@ -124,14 +125,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if kwargs.get("prefill_capture_batch_sizes") is not None:
             self.config.prefill_capture_batch_sizes = capture_ladder(
                 "prefill_capture_batch_sizes", kwargs["prefill_capture_batch_sizes"])
-        long_only = sorted(k for k in ("max_seq_len", "dsa_shard_prefill") if k in kwargs)
-        if long_only and not kwargs.get("dsa_long_context", False):
-            # they size and split the long-context path only; without it they would be dropped
-            raise ValueError(f"{long_only} apply only with dsa_long_context")
-        for key in ("dsa_long_context", "dsa_shard_prefill"):
-            # bool("false") is True
-            if key in kwargs and not isinstance(kwargs[key], bool):
-                raise ValueError(f"{key} must be true or false, got {kwargs[key]!r}")
+        if "max_seq_len" in kwargs and not kwargs.get("dsa_long_context", False):
+            # it sizes the long-context path only; without it, it would be dropped
+            raise ValueError("max_seq_len applies only with dsa_long_context")
+        # bool("false") is True
+        if "dsa_long_context" in kwargs and not isinstance(kwargs["dsa_long_context"], bool):
+            raise ValueError(f"dsa_long_context must be true or false, got {kwargs['dsa_long_context']!r}")
         if "max_seq_len" in kwargs and (isinstance(kwargs["max_seq_len"], bool)
                                         or not isinstance(kwargs["max_seq_len"], int)):
             # int() would take True as 1 and 2.5 as 2
@@ -141,7 +140,6 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             # (get_chunking_policies). Captured prefill buckets take a prompt's first chunk; the rest runs eager.
             self.config.dsa_long_context = True
             self.config.max_seq_len = int(kwargs.get("max_seq_len", self.config.max_seq_len))
-            self.config.dsa_shard_prefill = bool(kwargs.get("dsa_shard_prefill", False))
         self.config.check_long_context()
         # Requests that may hold KDA state at once (the decode batch cap). The
         # pool holds one more slot, its sink; a serve YAML sets the pool's
@@ -225,18 +223,14 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         if self.config.mtp_num_draft_tokens:
             # each request's draft seed sits beside its KDA state, so a YAML that sizes the KDA pool sizes both
             settings[MTP_SEED] = {"max_slots_of": KDA_STATE}
-        if self.config.dsa_shard_prefill:
-            settings[INDEX_KEYS] = {"shard_prefill": True}
         return settings
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         if not self.config.dsa_long_context:
             # within index_topk a prompt is one step
             return {}
-        from mstar.model.glm5_next.submodules import LONG_PREFILL_CHUNK_TOKENS
-
         # a longer prompt prefills in chunks, its latents, index keys and KDA state landing before the next
-        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=LONG_PREFILL_CHUNK_TOKENS)
+        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=PREFILL_CHUNK_TOKENS)
         return {"LLM": (policy,)}
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
