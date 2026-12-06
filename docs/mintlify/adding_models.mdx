@@ -202,7 +202,7 @@ The three options below matter only after the port works.
 
 <a id="device-loop-back"></a>
 <Accordion title="Device loop-back">
-A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `DeclaredTokenDecoder` already declares it. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
+A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `SampledTokenDecoder` declares it for its decode walk, so every node on it takes the loop-back unless it sets `device_loopback = None`, as Canary-Qwen, Command A+ and Orpheus do. A node on another base declares its own, as Whisper, MiniCPM-o and Qwen3-Omni's Thinker do. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
 </Accordion>
 
 <a id="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
