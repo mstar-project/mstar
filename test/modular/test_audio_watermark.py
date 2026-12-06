@@ -416,13 +416,18 @@ def test_marking_rows_of_caches_refuses_a_partial_frame():
         wmk.mark_pcm16([torch.zeros(wmk.hop + 1, dtype=torch.int16)], wmk.fresh_caches[None], [False])
 
 
-def test_a_batch_of_mismatched_lengths_marks_no_stream():
+@pytest.mark.parametrize("n_streams, finals", [(2, [True]), (2, []), (3, [True, True])],
+                         ids=["short_finals", "empty_finals", "extra_stream"])
+@pytest.mark.parametrize("pcm16", [True, False], ids=["apply_pcm16", "apply"])
+def test_a_batch_of_mismatched_lengths_marks_no_stream(pcm16, n_streams, finals):
     wmk = _watermarker()
-    streams = [WatermarkStream(), WatermarkStream()]
+    streams = [WatermarkStream() for _ in range(n_streams)]
     chunks = [torch.zeros(wmk.hop, dtype=torch.int16), torch.zeros(1, dtype=torch.int16)]
-    with pytest.raises(ValueError, match="zip"):
-        wmk.apply_pcm16(chunks, streams, [True])
-    assert not streams[0].finished and streams[0].caches is None, "a retry would find the first stream finished"
+    apply = wmk.apply_pcm16 if pcm16 else wmk.apply
+    with pytest.raises(ValueError, match=f"2 chunks for {n_streams} streams and {len(finals)} finals"):
+        apply(chunks if pcm16 else [chunk.float() for chunk in chunks], streams, finals)
+    first = streams[0]
+    assert not first.finished and first.caches is None and first.pending is None, "a retry would find it marked"
 
 
 def test_the_geometry_is_read_off_the_card_without_its_weights():
