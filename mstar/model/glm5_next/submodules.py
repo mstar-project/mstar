@@ -62,15 +62,19 @@ logger = logging.getLogger(__name__)
 _VERDICT_DEADLINE_S = 300.0
 
 PREFILL_CAPTURE_BATCH_SIZES = (1, 2, 4)
+# The largest captured prefill step. A longer one runs eager: its kernels, not their launches, set its time, so a
+# graph would save it nothing a client sees, while every bucket past here adds captures to boot and their memory to
+# every GPU.
+PREFILL_GRAPH_TOKENS = 4096
 
 
 def prefill_token_buckets(config: Glm5NextModelConfig, batch_sizes: Sequence[int]) -> list[int]:
     """Captured prefill shapes, which a deployment's serving config `prefill_token_buckets` replaces, up to the most
     tokens a captured step takes: the largest of ``batch_sizes`` prompts, each to the context, or with
-    dsa_long_context a prompt's first chunk, which a captured sparse prefill plans whole. They start above the MoE
-    decode path's 64 tokens, since the fused runner routes padding rows safely; 128 apart to 1024, 64 apart to one
-    request's 2048, then 256 apart for steps of several prompts."""
-    top = max(batch_sizes, default=1) * config.context_limit
+    dsa_long_context a prompt's first chunk, which a captured sparse prefill plans whole, and at most
+    PREFILL_GRAPH_TOKENS. They start above the MoE decode path's 64 tokens, since the fused runner routes padding
+    rows safely; 128 apart to 1024, 64 apart to one request's 2048, then 256 apart for steps of several prompts."""
+    top = min(max(batch_sizes, default=1) * config.context_limit, PREFILL_GRAPH_TOKENS)
     if config.dsa_long_context:
         top = min(top, PREFILL_CHUNK_TOKENS)
     ladder = (*range(128, 1024, 128), *range(1024, 2049, 64), *range(2304, top, 256))
