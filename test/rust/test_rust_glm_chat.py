@@ -39,9 +39,10 @@ CALL = ("<tool_call>get_weather<arg_key>city</arg_key><arg_value>Paris</arg_valu
 ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 
 
-def _glm_stack(model, stub, **env):
-    """mstar-server for ``model`` with the chat template facts its launcher passes."""
-    facts = json.dumps(chat_template_facts(ADAPTER_REGISTRY[model]))
+def _glm_stack(model, stub, loaded=None, **env):
+    """mstar-server for ``model`` with the chat template facts its launcher passes
+    for the ``loaded`` model."""
+    facts = json.dumps(chat_template_facts(ADAPTER_REGISTRY[model], loaded))
     return _model_stack(model, stub, env={CHAT_TEMPLATE_ENV: facts, **env})
 
 
@@ -70,8 +71,10 @@ GLM_CASES = {
     "tools-and-switches": _chat("glm52", tools=[WEATHER, TIME], tool_choice="auto", enable_thinking=False,
                                 chat_template_kwargs={"reasoning_effort": "high", "thinking": False,
                                                       "tokenize": False}),
-    "nested-switches-win-over-flat": _chat("glm5_next", reasoning_effort="low",
+    "flat-switches-win-over-nested": _chat("glm5_next", reasoning_effort="low",
                                            chat_template_kwargs={"reasoning_effort": "max", "clear_thinking": False}),
+    "flat-thinking-wins-over-nested": _chat("glm52", enable_thinking=True, chat_template_kwargs={
+        "enable_thinking": False, "reasoning_strength": "low"}),
     "agent-turn": {"model": "glm5_next", "messages": AGENT_TURN, "tools": [WEATHER, TIME]},
     "agent-turn-glm52": {"model": "glm52", "messages": AGENT_TURN, "tools": [TIME, WEATHER],
                          "parallel_tool_calls": True},
@@ -220,6 +223,64 @@ def test_a_glm_chat_reaches_the_backend_as_the_python_route_submits_it(case, glm
     assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == \
         _python_submission(py.submitted[-1])
     assert not sub["files"]
+
+
+@pytest.mark.parametrize("case, key, flat", [
+    ("flat-switches-win-over-nested", "reasoning_effort", "low"),
+    ("flat-thinking-wins-over-nested", "enable_thinking", True),
+])
+def test_a_flat_template_switch_wins_over_a_nested_one(case, key, flat, glm_servers):
+    """Every chat's rule (`flatten_template_kwargs`, `_flatten_template_kwargs`): sent both ways, the flat value
+    reaches the template. The parity test above holds both routes to one rule; this one says which."""
+    body = GLM_CASES[case]
+    assert body[key] == flat and body["chat_template_kwargs"][key] != flat
+    port, _upload, stub = glm_servers[body["model"]]
+    status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+    assert status == 200, data
+    assert stub.submitted[-1]["mk"]["chat_template_kwargs"][key] == flat
+
+
+class _Limited:
+    """A loaded model whose prompt is at most ``limit`` tokens (None: no limit)."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def prompt_limit(self):
+        return self.limit
+
+    def get_output_sample_rate(self, modality):
+        return 24000
+
+
+@pytest.mark.parametrize("limit, over, message", [
+    (8, {"messages": [{"role": "user", "content": "hi"}] * 9},
+     "a chat takes at most 8 messages, as each takes a token of the model's 8-token prompt; got 9"),
+    (8, {"messages": [{"role": "user", "content": "hi"}], "tools": [WEATHER] * 9},
+     "a chat takes at most 8 tools, as each takes a token of the model's 8-token prompt; got 9"),
+    (None, {"messages": [{"role": "user", "content": "hi"}] * 10_001},
+     "a chat takes at most 10000 messages; got 10001"),
+])
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_the_caps_are_the_loaded_models_prompt_limit_on_both_routes(model, limit, over, message):
+    """The launcher passes the loaded model's prompt limit (`chat_template_facts`), and the Python route reads it
+    (`ChatLimits.of`): one past it is refused alike, naming it, and the same chat one shorter is submitted. A model
+    naming no limit keeps the constants."""
+    pytest.importorskip("pydantic")
+    loaded = _Limited(limit)
+    at = {key: value[1:] if len(value) > 1 else value for key, value in over.items()}
+    stub = _GlmStub()
+    with _glm_stack(model, stub, loaded) as (port, _upload):
+        for body, refused in (({"model": model, **over}, True), ({"model": model, **at}, False)):
+            py = _python_answer("/v1/chat/completions", body, [b"ok"], "stop", model=loaded)
+            status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+            if refused:
+                assert (status, json.loads(data)) == (py.status, json.loads(py.data))
+                assert status == 400 and json.loads(data)["error"]["message"] == message
+                assert not stub.submitted and not py.submitted
+            else:
+                assert (status, py.status) == (200, 200), data
+                assert len(stub.submitted) == len(py.submitted) == 1
 
 
 # ── the reply comes back as the Python chat route split it ──────────────────
@@ -387,10 +448,6 @@ REPLY_CASES = {
     "forced-one": ("glm52", {"tools": [WEATHER], "tool_choice": "required"}, ARGS, "stop", False),
     "forced-named": ("glm5_next", {"tools": [WEATHER, TIME], "tool_choice": {
         "type": "function", "function": {"name": "get_weather"}}}, ARGS, "stop", False),
-    "forced-of-two": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": "required"}, "get_weather" + ARGS, "stop",
-                      False),
-    "forced-made-up": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": "required"},
-                       "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>", "stop", False),
     "unoffered-call": ("glm52", {"tools": [WEATHER]}, UNOFFERED, "stop", False),
     "cut-in-call": ("glm52", {"tools": [WEATHER], "max_tokens": 12}, "ok</think>" + CALL[:70], "length", False),
     "single-call": ("glm52", {"tools": [WEATHER], "parallel_tool_calls": False},
@@ -511,6 +568,22 @@ def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
             if stream:
                 assert events[-1] == "[DONE]" and events[-2]["error"]["code"] == 500
             assert ((status, events), outcomes) == want
+
+
+def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
+    """A chat that parses nothing and takes no stop strings streams through the same writer on both routes: a
+    failure is the error, then ``[DONE]``, whatever the model."""
+    model = "qwen3_5_0.8b"
+    body = {"model": model, "messages": [{"role": "user", "content": "weather in Paris?"}]}
+    assert ADAPTER_REGISTRY[model].make_output_parser(None) is None
+    stub = _GlmStub()
+    stub.reply, stub.fail_after = _pieces("It is sunny in Paris today.", 6), 3
+    with _model_stack(model, stub) as (port, _upload):
+        status, data, py_outcomes = _python_side("/v1/chat/completions", {**body, "stream": True}, stub.reply,
+                                                 "stop", stub.fail_after)
+        (status_rs, events), outcomes = _rust_reply(port, stub, body, True)
+    assert events[-1] == "[DONE]" and events[-2]["error"]["code"] == 500
+    assert ((status_rs, events), outcomes) == (_normalized(status, data, True), py_outcomes)
 
 
 def test_a_client_that_leaves_mid_reply_aborts_it():

@@ -122,6 +122,9 @@ CHATS = {
     "kwarg-agrees": {"model": "chat", "lora_adapter": "chat"},
     "kwarg-disagrees": {"model": "sql", "lora_adapter": "chat"},
     "kwarg-unknown": {"lora_adapter": "nope"},
+    # quoted as sent: a name is not a server path, whatever it looks like
+    "unknown-path": {"model": "/srv/adapters/my-adapter"},
+    "kwarg-unknown-path": {"lora_adapter": "/srv/adapters/my-adapter"},
 }
 
 
@@ -138,7 +141,10 @@ def test_a_chat_runs_under_the_adapter_its_model_names(case, stream, tmp_path, m
         status, data = _post(port, "/v1/chat/completions", body)
     assert status == py.status_code
     if status != 200:
-        assert json.loads(data)["error"]["message"] == py.json()["error"]["message"]
+        message = json.loads(data)["error"]["message"]
+        assert message == py.json()["error"]["message"]
+        if case.endswith("-path"):
+            assert "'/srv/adapters/my-adapter'" in message
         assert stub.submitted == api.submitted == []
         return
     (sub,) = stub.submitted

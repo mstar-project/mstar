@@ -4,12 +4,12 @@
 //! behind the bridge; the reply comes back through [`glm_reply::ReplyParser`].
 //!
 //! `tool_choice` is `"auto"` (default), `"none"` (the tools stay out of the
-//! prompt), `"required"` or a named function. With no grammar, the prompt
-//! forces the call: it ends in `<tool_call>` and the name, which `"required"`
-//! over several tools leaves to the model (a name it makes up stays text). The
-//! call opens the reply, so a forced call does not reason, and
-//! `enable_thinking` with it is a 400. `parallel_tool_calls: false` ends the
-//! request at the end of its first call.
+//! prompt), `"required"` over one tool or a named function. With no grammar,
+//! the prompt forces the call: it ends in `<tool_call>` and the name.
+//! `"required"` over several tools is a 400, since the model would name the
+//! function and could name one not offered. The call opens the reply, so a
+//! forced call does not reason, and `enable_thinking` with it is a 400.
+//! `parallel_tool_calls: false` ends the request at the end of its first call.
 
 use std::sync::OnceLock;
 
@@ -34,6 +34,9 @@ pub struct TemplateFacts {
     /// `/v1/responses` map an effort onto.
     #[serde(default)]
     pub reasoning_efforts: Vec<String>,
+    /// The served model's prompt limit, which caps what a chat lists (`ChatLimits`); none: the constants.
+    #[serde(default)]
+    pub max_items: Option<usize>,
 }
 
 pub fn template_facts() -> &'static TemplateFacts {
@@ -46,12 +49,29 @@ pub fn template_facts() -> &'static TemplateFacts {
     })
 }
 
-/// What one chat may list (`glm_chat.MAX_*`): the work before the prompt's
-/// token limit (copying, flattening, the template's render, which goes over
-/// each message, tool and past call) is bounded by more than the body's size.
+/// What one chat may list where the model names no prompt limit (`glm_chat.MAX_*`):
+/// the work before the prompt's token limit (copying, flattening, the template's
+/// render, which goes over each message, tool and past call) is bounded by more
+/// than the body's size.
 pub const MAX_MESSAGES: usize = 10_000;
 pub const MAX_TOOLS: usize = 1_000;
 pub const MAX_PARTS: usize = 100_000;
+
+/// `glm_chat.check_counts`: the caps on messages, tools, and content parts and past
+/// calls, and the reason a refusal gives. Each is `max_items`, the model's prompt
+/// limit, where it names one: every item renders to at least one token.
+fn caps(max_items: Option<usize>) -> ([usize; 3], String) {
+    match max_items {
+        Some(n) => ([n; 3], format!(", as each takes a token of the model's {n}-token prompt")),
+        None => ([MAX_MESSAGES, MAX_TOOLS, MAX_PARTS], String::new()),
+    }
+}
+
+/// Without a grammar the prompt can open a call but not hold its name to the
+/// tools offered: a name the model made up would come back as text with a 200,
+/// to a request that required a call (`_REQUIRED_OVER_SEVERAL`).
+const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
+    the function and could name one not offered; name it in tool_choice, or use 'auto'";
 
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
 pub struct GlmChat;
@@ -60,8 +80,7 @@ pub struct GlmChat;
 struct Options {
     tools: Option<Value>,
     template_kwargs: Map<String, Value>,
-    /// The call a forced `tool_choice` opens the reply with: the function's
-    /// name, or `""` for the model to name one.
+    /// The function a forced `tool_choice` opens the reply's call to.
     forced: Option<String>,
 }
 
@@ -92,16 +111,17 @@ impl OpenAIAdapter for GlmChat {
 
     /// `glm_chat.check_counts`.
     fn check_chat(&self, req: &ChatCompletionRequest) -> Result<(), String> {
-        if req.messages.len() > MAX_MESSAGES {
+        let ([max_messages, max_tools, max_parts], why) = caps(template_facts().max_items);
+        if req.messages.len() > max_messages {
             return Err(format!(
-                "a chat takes at most {MAX_MESSAGES} messages; got {}",
+                "a chat takes at most {max_messages} messages{why}; got {}",
                 req.messages.len()
             ));
         }
         if let Some(Value::Array(tools)) = req.extra.get("tools") {
-            if tools.len() > MAX_TOOLS {
+            if tools.len() > max_tools {
                 return Err(format!(
-                    "a chat takes at most {MAX_TOOLS} tools; got {}",
+                    "a chat takes at most {max_tools} tools{why}; got {}",
                     tools.len()
                 ));
             }
@@ -122,9 +142,9 @@ impl OpenAIAdapter for GlmChat {
                 content + calls
             })
             .sum();
-        if parts > MAX_PARTS {
+        if parts > max_parts {
             return Err(format!(
-                "a chat takes at most {MAX_PARTS} content parts and past calls in all; got {parts}"
+                "a chat takes at most {max_parts} content parts and past calls in all{why}; got {parts}"
             ));
         }
         Ok(())
@@ -288,18 +308,16 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
         Some(tools) => tool_parameters(tools)?.names,
         None => Vec::new(),
     };
+    // each chat_template_kwargs key onto a flat one, by every chat's rule; the template's keys
+    // then leave the top level, and any other reaches the model flat
+    let nested = template_kwargs_object(mk.shift_remove("chat_template_kwargs"))?;
+    flatten_template_kwargs(mk, nested);
     let facts = template_facts();
-    let reads = |key: &str| facts.template_kwargs.iter().any(|k| k == key);
-    let mut template_kwargs = match mk.shift_remove("chat_template_kwargs").filter(truthy) {
-        None => Map::new(),
-        Some(Value::Object(m)) => m.into_iter().filter(|(k, _)| reads(k)).collect(),
-        Some(_) => return Err("chat_template_kwargs must be an object".to_string()),
-    };
-    for key in &facts.template_kwargs {
-        if let Some(v) = mk.shift_remove(key.as_str()) {
-            template_kwargs.entry(key.clone()).or_insert(v);
-        }
-    }
+    let mut template_kwargs: Map<String, Value> = facts
+        .template_kwargs
+        .iter()
+        .filter_map(|key| mk.shift_remove(key.as_str()).map(|v| (key.clone(), v)))
+        .collect();
     let mut forced = None;
     let required = choice == "required";
     if choice == "none" {
@@ -312,11 +330,10 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
             ));
         }
         let name = if required {
-            if names.len() == 1 {
-                names[0].clone()
-            } else {
-                String::new()
+            if names.len() > 1 {
+                return Err(REQUIRED_OVER_SEVERAL.to_string());
             }
+            names[0].clone()
         } else {
             let function = choice
                 .get("function")

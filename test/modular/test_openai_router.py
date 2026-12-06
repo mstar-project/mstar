@@ -200,7 +200,7 @@ def test_chat_rejects_malformed_data_url_as_bad_request(client_and_stub):
 def test_a_chat_s_400_logs_a_traceback_only_for_a_type_error(client_and_stub, monkeypatch, caplog, exc, level):
     from mstar.api_server.openai import adapters
 
-    def raising(self, req, upload_dir):
+    def raising(self, req, upload_dir, limits=None):
         raise exc
 
     client, stub = client_and_stub

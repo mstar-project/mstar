@@ -60,10 +60,7 @@ use axum::{
     body::{Body, Bytes},
     extract::{multipart::MultipartError, rejection::JsonRejection, DefaultBodyLimit, FromRequest, Multipart, State},
     http::{header::CONTENT_TYPE, Request, StatusCode},
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
+    response::{IntoResponse, Response},
     routing::{any, get, post},
     Json, Router,
 };
@@ -80,7 +77,6 @@ use protocol::{
 use serving::{
     collect, now, result_stream, rid, try_result_stream, AppState, Out, OutStream, DUPLICATE_ID_GRACE,
 };
-use utf8::Utf8Stream;
 
 #[tokio::main]
 async fn main() {
@@ -728,7 +724,9 @@ struct ChatSubmission {
 }
 
 /// `req` translated by `adapter`; a refusal is the 400's text, with any
-/// upload it saved removed.
+/// upload it saved removed. As the Python route answers them, the adapter's
+/// refusals may quote what the client sent, so paths are cut to their base
+/// names, and an unknown LoRA adapter (`lora_kwargs`) is quoted as sent.
 async fn chat_submission(
     st: &AppState,
     adapter: &'static dyn OpenAIAdapter,
@@ -740,11 +738,15 @@ async fn chat_submission(
         (req, args)
     })
     .await;
-    let mut args = translated?;
-    // resolved before it is submitted: the response names the adapter that serves it
-    let read = st.served.select(req.model.as_deref(), &mut args.model_kwargs).and_then(|served| {
-        Ok((served, adapter.output_parser(&req)?, adapter.stop_strings(&req)?))
-    });
+    let mut args = translated.map_err(|e| scrub_paths(&e))?;
+    let read = adapter
+        .output_parser(&req)
+        .and_then(|parser| Ok((parser, adapter.stop_strings(&req)?)))
+        .map_err(|e| scrub_paths(&e))
+        .and_then(|(parser, stops)| {
+            // resolved before it is submitted: the response names the adapter that serves it
+            Ok((st.served.select(req.model.as_deref(), &mut args.model_kwargs)?, parser, stops))
+        });
     match read {
         Ok((served, parser, stops)) => {
             let model = served.unwrap_or_else(|| st.model_name.clone());
@@ -781,23 +783,13 @@ async fn chat_completions(
         stops,
     } = match chat_submission(&st, adapter, req).await {
         Ok(sub) => sub,
-        // a refusal may quote what the client sent: paths cut to their base
-        // names, as the Python route answers every refusal
-        Err(e) => return error(400, &scrub_paths(&e), "invalid_request_error"),
+        Err(e) => return error(400, &e, "invalid_request_error"),
     };
     let include_usage = req
         .stream_options
         .as_ref()
         .and_then(|o| o.include_usage)
         .unwrap_or(false);
-    // A reply with structure in its text (reasoning, tool calls), or one that
-    // ends at a stop string, is read as reply events.
-    if parser.is_some() || !stops.is_empty() {
-        let request_id = rid("chatcmpl");
-        let format = reply::chat::ChatReply::new(request_id.clone(), model_name, include_usage);
-        let stream = req.stream.unwrap_or(false);
-        return reply::serve(&st, args, &request_id, stream, parser, stops, format).await;
-    }
     // Frontend-tokenizes fast path: flagged adapters with a loaded tokenizer
     // submit token ids and detokenize the reply in Rust, off the GIL.
     if adapter.frontend_tokenizes() {
@@ -805,17 +797,17 @@ async fn chat_completions(
             args.tokens = Some(tok.encode(&text));
         }
     }
+    let request_id = rid("chatcmpl");
+    let stream = req.stream.unwrap_or(false);
+    // Every stream, and a whole reply with structure in its text (reasoning,
+    // tool calls) or one that ends at a stop string, is read as reply events,
+    // as on the Python route: a stream ends one way whatever the model.
+    if stream || parser.is_some() || !stops.is_empty() {
+        let format = reply::chat::ChatReply::new(request_id.clone(), model_name, include_usage);
+        return reply::serve(&st, args, &request_id, stream, parser, stops, format).await;
+    }
     args.report_usage = true;
     schedule_upload_cleanup(&st.upload_dir, &args);
-    let request_id = rid("chatcmpl");
-
-    if req.stream.unwrap_or(false) {
-        let base = match open_stream(result_stream(&st, &args, &request_id, true)).await {
-            Ok(base) => base,
-            Err((status, msg)) => return error(status, &msg, error_type(status)),
-        };
-        return chat_sse(base, request_id, model_name, include_usage).into_response();
-    }
     match collect(result_stream(&st, &args, &request_id, false)).await {
         Ok(chunks) => {
             let rate = st.sample_rate;
@@ -837,20 +829,6 @@ async fn open_stream(mut base: OutStream) -> Result<OutStream, (u16, String)> {
     }
 }
 
-/// SSE `chat.completion.chunk`s: per-chunk deltas, finish, the usage chunk
-/// when `include_usage`, `[DONE]`. The role rides on the first delta (the
-/// finish one when there is none), as in `serving_chat.py`: clients time the
-/// first token from the first chunk.
-fn chat_sse(
-    base: OutStream,
-    request_id: String,
-    model_name: String,
-    include_usage: bool,
-) -> Sse<impl futures::Stream<Item = Result<Event, Infallible>>> {
-    let payloads = chat_sse_payloads(base, request_id, now(), model_name, include_usage);
-    Sse::new(payloads.map(|s| Ok(Event::default().data(s)))).keep_alive(KeepAlive::default())
-}
-
 /// OpenAI `usage` from a `usage` chunk's metadata; zeros without one (mock mode).
 fn usage_json(reported: Option<&Value>) -> Value {
     let count = |key: &str| reported.and_then(|r| r.get(key)).and_then(Value::as_i64).unwrap_or(0);
@@ -860,115 +838,6 @@ fn usage_json(reported: Option<&Value>) -> Value {
 
 fn finish_reason(reported: Option<&Value>) -> &str {
     reported.and_then(|r| r.get("finish_reason")).and_then(Value::as_str).unwrap_or("stop")
-}
-
-/// The `data:` payloads of [`chat_sse`], in order.
-fn chat_sse_payloads(
-    base: OutStream,
-    request_id: String,
-    created: i64,
-    model: String,
-    include_usage: bool,
-) -> impl futures::Stream<Item = String> {
-    // Set if a terminal error is emitted mid-stream, so the tail below does NOT
-    // append a clean finish + `[DONE]` — a failed request must
-    // not look cleanly completed to the client.
-    let errored = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    let role_sent = Arc::new(std::sync::atomic::AtomicBool::new(false));
-    // One decoder for the whole stream; the tail flushes what it held back.
-    let text = Arc::new(std::sync::Mutex::new(Utf8Stream::default()));
-    // The closing `usage` chunk's metadata, for the tail.
-    let usage: Arc<std::sync::Mutex<Option<Value>>> = Arc::default();
-    let body = {
-        let model = model.clone();
-        let id = request_id.clone();
-        let errored = errored.clone();
-        let role_sent = role_sent.clone();
-        let text = text.clone();
-        let usage = usage.clone();
-        base.filter_map(move |item| futures::future::ready(match item {
-            Out::Chunk(c) if c.modality == "usage" => {
-                *usage.lock().unwrap() = Some(c.metadata);
-                None
-            }
-            Out::Chunk(c) => chat_delta(&c, &mut text.lock().unwrap()).map(|mut delta| {
-                if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    delta["role"] = json!("assistant");
-                }
-                chunk_json(&id, created, &model, delta, None)
-            }),
-            // Terminal mid-stream failure: an OpenAI error event, and suppress
-            // the normal stop/[DONE] tail (mstar's generator exception drops the
-            // connection; the explicit error event is strictly more informative).
-            Out::Error { status, message, .. } => {
-                errored.store(true, std::sync::atomic::Ordering::SeqCst);
-                Some(sse_error_json(status, &message))
-            }
-        }))
-    };
-    let tail = futures::stream::once(async move {
-        let mut out = Vec::new();
-        if !errored.load(std::sync::atomic::Ordering::SeqCst) {
-            let with_role = |mut delta: Value| {
-                if !role_sent.swap(true, std::sync::atomic::Ordering::SeqCst) {
-                    delta["role"] = json!("assistant");
-                }
-                delta
-            };
-            let rest = text.lock().unwrap().flush();
-            if !rest.is_empty() {
-                out.push(chunk_json(&request_id, created, &model, with_role(json!({"content": rest})), None));
-            }
-            let usage = usage.lock().unwrap().take();
-            out.push(chunk_json(
-                &request_id, created, &model, with_role(json!({})), Some(finish_reason(usage.as_ref())),
-            ));
-            if include_usage {
-                out.push(json!({
-                    "id": request_id,
-                    "object": "chat.completion.chunk",
-                    "created": created,
-                    "model": model,
-                    "choices": [],
-                    "usage": usage_json(usage.as_ref()),
-                }).to_string());
-            }
-            out.push("[DONE]".to_string());
-        }
-        futures::stream::iter(out)
-    })
-    .flatten();
-    body.chain(tail)
-}
-
-/// One streaming chunk -> its OpenAI delta object. Text goes through the
-/// stream's decoder, so a delta never ends mid-character; a token that
-/// completes no character (or an end token) sends no delta.
-fn chat_delta(c: &ResultChunk, text: &mut Utf8Stream) -> Option<Value> {
-    Some(match c.modality.as_str() {
-        "text" => {
-            let content = text.feed(&c.data);
-            if content.is_empty() {
-                return None;
-            }
-            json!({"content": content})
-        }
-        // Streaming audio deltas are base64 16-bit PCM at the model rate.
-        "audio" => json!({"audio": {"id": rid("audio"), "data": media::b64(&c.data)}}),
-        "image" => json!({"content": media::png_to_data_url(&c.data)}),
-        _ => json!({}),
-    })
-}
-
-fn chunk_json(id: &str, created: i64, model: &str, delta: Value, finish: Option<&str>) -> String {
-    json!({
-        "id": id,
-        "object": "chat.completion.chunk",
-        "created": created,
-        "model": model,
-        "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
-    })
-    .to_string()
 }
 
 /// The container `message.audio` is sent in, from OpenAI's `audio.format`, as
@@ -2415,8 +2284,9 @@ mod tests {
                 ..SubmitArgs::default()
             };
             let st = state(None);
-            let base = result_stream(&st, &args, "r", true);
-            let (status, _, data) = body(chat_sse(base, "r".into(), st.model_name.clone(), false).into_response()).await;
+            let format = reply::chat::ChatReply::new("r".into(), st.model_name.clone(), false);
+            let resp = reply::serve(&st, args, "r", true, None, Vec::new(), format).await;
+            let (status, _, data) = body(resp).await;
             assert_eq!(status, StatusCode::OK);
             let text = String::from_utf8(data).unwrap();
             let events: Vec<&str> = text
@@ -2734,11 +2604,17 @@ mod tests {
             .collect()
     }
 
+    /// The `data:` payloads a plain chat streams for `items`, through the reply writer every stream takes.
     fn streamed_payloads(items: Vec<Out>, include_usage: bool) -> Vec<String> {
+        use reply::WireFormat;
         let base: serving::OutStream = Box::pin(futures::stream::iter(items));
-        futures::executor::block_on(
-            chat_sse_payloads(base, "r".to_string(), 0, "m".to_string(), include_usage).collect::<Vec<_>>(),
-        )
+        let batches: Vec<Vec<reply::Event>> = futures::executor::block_on(
+            reply::events(base, serving::Outcome::default(), None, Vec::new()).collect(),
+        );
+        let mut format = reply::chat::ChatReply::new("r".to_string(), "m".to_string(), include_usage);
+        let mut out: Vec<String> = batches.iter().flat_map(|b| format.stream(b)).map(|e| e.data).collect();
+        out.extend(format.end().into_iter().map(|e| e.data));
+        out
     }
 
     fn streamed_content(items: Vec<Out>) -> (String, Vec<Value>) {
@@ -2788,9 +2664,9 @@ mod tests {
         chunks.last_mut().unwrap().data.pop(); // the stream ends inside the emoji
         let (content, events) = streamed_content(chunks.into_iter().map(Out::Chunk).collect());
         assert_eq!(content, "中文 \u{FFFD}");
-        let n = events.len();
-        assert_eq!(events[n - 2]["choices"][0]["delta"]["content"], "\u{FFFD}");
-        assert_eq!(events[n - 1]["choices"][0]["finish_reason"], "stop");
+        // what the end of the reply flushes rides on the finish chunk
+        let last = &events.last().unwrap()["choices"][0];
+        assert_eq!((&last["delta"]["content"], &last["finish_reason"]), (&json!("\u{FFFD}"), &json!("stop")));
     }
 
     // ---- stream_format (OpenAI's switch on /v1/audio/speech) --------------
@@ -2994,7 +2870,7 @@ mod tests {
             assert_eq!(events.iter().filter(|e| e.get("usage").is_some()).count(), usage.iter().count());
             if let Some(usage) = usage {
                 assert_eq!(*usage, json!({
-                    "id": "r", "object": "chat.completion.chunk", "created": 0, "model": "m",
+                    "id": "r", "object": "chat.completion.chunk", "created": finish["created"], "model": "m",
                     "choices": [],
                     "usage": {"prompt_tokens": 7, "completion_tokens": 4, "total_tokens": 11},
                 }));

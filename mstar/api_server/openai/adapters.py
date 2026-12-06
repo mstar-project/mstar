@@ -52,6 +52,7 @@ if TYPE_CHECKING:  # for type checkers / IDEs only (annotations are lazy via __f
         TranscriptionRequest,
         VideoGenerationRequest,
     )
+    from mstar.api_server.openai.reply import OutputParser
 
 
 @dataclass
@@ -64,6 +65,23 @@ class SubmitArgs:
     # Ordered text/attachment sequence. None from entrypoints with no ordering
     # to preserve, which keep the legacy attachments-then-text layout.
     prompt_parts: list[PromptPart] | None = None
+
+
+@dataclass(frozen=True)
+class ChatLimits:
+    """What the served model bounds a chat by, which ``chat_to_request`` takes from the route.
+
+    ``max_items`` is the model's prompt limit (``prompt_limit``): every message, tool, content part and past call
+    renders to at least one prompt token, so a chat listing more could never fit, and is refused before the work of
+    rendering it. A lower bound, not a tuning knob. None where the model names no limit.
+    """
+
+    max_items: int | None = None
+
+    @classmethod
+    def of(cls, model) -> ChatLimits:
+        """``model``'s limits; none without a model."""
+        return cls(None if model is None else model.prompt_limit())
 
 
 @dataclass
@@ -370,12 +388,16 @@ class OpenAIAdapter:
         """The sentence chunks of a ``/v1/audio/speech`` input that chunking applies to."""
         return split_sentences(text, max_chars=self.speech_chunk_max_chars)
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:  # noqa: ARG002
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:  # noqa: ARG002
+        """``req`` as a submission. ``limits`` are the served model's (`ChatLimits`), which an adapter that bounds
+        what a chat lists reads; None where the caller has no model."""
         # Output modalities vary by model: e.g. Qwen3-Omni speech output also
         # emits text, whereas BAGEL chat is text-only.
         raise NotImplementedError("chat is not supported by this model")
 
-    def make_output_parser(self, req: ChatCompletionRequest):  # noqa: ARG002
+    def make_output_parser(self, req: ChatCompletionRequest) -> OutputParser | None:  # noqa: ARG002
         """A parser for a chat reply with structure inside its text (reasoning,
         tool calls), or None to return the text as ``content``."""
         return None
@@ -461,7 +483,9 @@ class BagelAdapter(OpenAIAdapter):
     supports_chat = True
     supports_images = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
@@ -523,7 +547,9 @@ class Qwen3OmniAdapter(OpenAIAdapter):
             return audio_cfg["voice"]
         return getattr(req, "voice", None)
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         text, file_paths, in_mods, parts = flatten_messages(req.messages, upload_dir)
@@ -582,7 +608,9 @@ class Qwen3_5Adapter(OpenAIAdapter):
 
     supports_chat = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         _apply_sampling(req, mk)
@@ -1135,7 +1163,9 @@ class Cosmos3EdgeAdapter(Cosmos3Adapter):
 
     supports_chat = True
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk)
         _apply_sampling(req, mk)
@@ -1710,7 +1740,9 @@ class TextChatAdapter(OpenAIAdapter):
     # set by a subclass whose replies the chat handler ends at a stop string
     serves_stop_strings = False
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
         mk = _passthrough(req)
         _refuse_unserved_chat(req, mk, serves_tool_calls=self.serves_tool_calls,
                               serves_stop_strings=self.serves_stop_strings)
@@ -1762,6 +1794,12 @@ class TextChatAdapter(OpenAIAdapter):
         return stops
 
 
+# Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
+# model made up would come back as text with a 200, to a request that required a call.
+_REQUIRED_OVER_SEVERAL = ("tool_choice 'required' takes one tool, since the model would name the function and "
+                          "could name one not offered; name it in tool_choice, or use 'auto'")
+
+
 class GlmChatAdapter(TextChatAdapter):
     """GLM-5.2 / GLM-5.3: the messages with their roles, and ``tools``, go to
     the checkpoint's chat template; the reply comes back with
@@ -1770,17 +1808,19 @@ class GlmChatAdapter(TextChatAdapter):
     onto this chat.
 
     ``tool_choice`` is ``"auto"`` (default), ``"none"`` (the tools stay out of
-    the prompt), ``"required"`` or a named function. With no grammar, the
-    prompt forces the call: it ends in ``<tool_call>`` and the name, which
-    ``"required"`` over several tools leaves to the model (a name it makes up
-    stays text). The call opens the reply, so a forced call does not reason,
-    and ``enable_thinking`` with it is a 400.
-    ``parallel_tool_calls: false`` ends the request at the end of its first call.
+    the prompt), ``"required"`` over one tool or a named function. With no
+    grammar, the prompt forces the call: it ends in ``<tool_call>`` and the
+    name. ``"required"`` over several tools is a 400, since the model would
+    name the function and could name one not offered. The call opens the
+    reply, so a forced call does not reason, and ``enable_thinking`` with it
+    is a 400. ``parallel_tool_calls: false`` ends the request at the end of
+    its first call.
 
     ``enable_thinking`` (GLM-5.2 only: GLM-5.3 always reasons, and turning it
     off is a 400), ``reasoning_effort`` and ``clear_thinking`` reach the
-    template, flat in ``extra_body`` or under ``chat_template_kwargs``; other
-    template keys are dropped, as vLLM drops the ones a template does not read.
+    template, flat in ``extra_body`` or under ``chat_template_kwargs``, a flat
+    key winning as on every chat (`_flatten_template_kwargs`); any other key
+    reaches the model flat, which logs it as ignored.
     """
 
     supports_messages = True
@@ -1793,14 +1833,16 @@ class GlmChatAdapter(TextChatAdapter):
         # the template's reasoning_effort levels, least first; it reads any other as the last
         self.reasoning_efforts = reasoning_efforts
 
-    def chat_to_request(self, req: ChatCompletionRequest, upload_dir: Path) -> SubmitArgs:
-        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"))
+    def chat_to_request(
+        self, req: ChatCompletionRequest, upload_dir: Path, limits: ChatLimits | None = None,
+    ) -> SubmitArgs:
+        glm_chat.check_counts(req.messages, (req.model_extra or {}).get("tools"), (limits or ChatLimits()).max_items)
         # flatten_messages refuses a tool turn; the template takes each turn's role
         # from template_messages below, so the base checks read a tool result as user text
         checked = req.model_copy(update={"messages": [
             m.model_copy(update={"role": "user"}) if m.role == "tool" else m for m in req.messages
         ]})
-        args = super().chat_to_request(checked, upload_dir)
+        args = super().chat_to_request(checked, upload_dir, limits)
         mk = args.model_kwargs
         tools, template_kwargs, forced = self._options(mk)
         thinking = template_kwargs.get("enable_thinking")
@@ -1818,7 +1860,7 @@ class GlmChatAdapter(TextChatAdapter):
         mk["chat_template_kwargs"] = template_kwargs
         return args
 
-    def make_output_parser(self, req: ChatCompletionRequest):
+    def make_output_parser(self, req: ChatCompletionRequest) -> glm_chat.GlmReplyParser:
         # normalized as chat_to_request's are, so the parser and the prompt agree
         # (a flat null switch is unset in both)
         mk = normalize_generation_kwargs(_passthrough(req))
@@ -1827,7 +1869,7 @@ class GlmChatAdapter(TextChatAdapter):
         # truthiness, as the GLM-5.2 template reads it
         thinking = self.always_thinks or bool(template_kwargs.get("enable_thinking", True))
         params = glm_chat.tool_parameters(tools) if tools else None
-        if forced:
+        if forced is not None:
             # the prompt opened a call to this function: a name the model goes on to write
             # (get_weather -> get_weather_hourly) is not another tool's call
             params = {forced: params[forced]}
@@ -1837,8 +1879,8 @@ class GlmChatAdapter(TextChatAdapter):
 
     def _options(self, mk: dict) -> tuple[list | None, dict, str | None]:
         """Takes ``tools``, ``tool_choice`` and the template's keys out of ``mk``.
-        The third is the call a forced ``tool_choice`` opens the reply with:
-        the function's name, or ``""`` for the model to name one."""
+        The third is the function a forced ``tool_choice`` opens the reply's
+        call to."""
         if "reply_prefix" in mk:
             raise ValueError("reply_prefix is not a request field; tool_choice sets it")
         # the deprecated names of tools and tool_choice: an off value drops
@@ -1852,13 +1894,8 @@ class GlmChatAdapter(TextChatAdapter):
         tools = mk.pop("tools", None) or None
         choice = mk.pop("tool_choice", None)
         names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
-        template_kwargs = mk.pop("chat_template_kwargs", None) or {}
-        if not isinstance(template_kwargs, dict):
-            raise ValueError("chat_template_kwargs must be an object")
-        template_kwargs = {k: v for k, v in template_kwargs.items() if k in GLM_TEMPLATE_KWARGS}
-        for key in GLM_TEMPLATE_KWARGS:
-            if key in mk:
-                template_kwargs.setdefault(key, mk.pop(key))
+        _flatten_template_kwargs(mk)
+        template_kwargs = {key: mk.pop(key) for key in GLM_TEMPLATE_KWARGS if key in mk}
         forced = None
         if choice == "none":
             tools = None
@@ -1866,7 +1903,9 @@ class GlmChatAdapter(TextChatAdapter):
             if not names:
                 raise ValueError(f"tool_choice {choice!r} needs tools")
             if choice == "required":
-                forced = names[0] if len(names) == 1 else ""
+                if len(names) > 1:
+                    raise ValueError(_REQUIRED_OVER_SEVERAL)
+                forced = names[0]
             else:
                 fn = choice.get("function")
                 forced = fn.get("name") if choice.get("type") == "function" and isinstance(fn, dict) else None

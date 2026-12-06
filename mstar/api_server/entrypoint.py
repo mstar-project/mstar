@@ -3380,7 +3380,7 @@ def main(argv: list[str] | None = None):
                 ws_max_bytes=_ws_max_size(config),
                 client_streams=api_server.client_streams,
                 realtime=realtime_facts(api_server, get_adapter(model_name), bridge_dir),
-                chat_template=chat_template_facts(get_adapter(model_name)))
+                chat_template=chat_template_facts(get_adapter(model_name), model))
             logger.info("Starting mstar API server (mstar-server) on port %s",
                         args.port)
             bridge = RustFrontendBridge(api_server, bridge_dir)

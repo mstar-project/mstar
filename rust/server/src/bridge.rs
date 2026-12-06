@@ -28,7 +28,7 @@
 //!   conductor -> frontend: {t:"chunk", rid, sub, modality, data(bin), metadata,
 //!                           num_tokens, prompt_tokens}
 //!                        | {t:"chunks", subs, modalities, payloads(bin), metadatas,
-//!                           token_counts, prompt_counts}
+//!                           token_counts, prompt_counts?}
 //!                        | {t:"done",  rid, sub}
 //!                        | {t:"pong",  rid, sub}
 //!                        | {t:"metrics", rid, sub, data(bin), metadata}
@@ -81,9 +81,9 @@ pub struct ResultChunk {
     pub modality: String,
     pub data: Vec<u8>,
     pub metadata: Value,
-    /// A text chunk's token count, and the prompt's (`ResultChunk.num_tokens`
-    /// and `prompt_tokens`): a reply ended before the closing `usage` chunk
-    /// counts its usage from them.
+    /// A text chunk's token count, and on a request's first one the prompt's
+    /// (`ResultChunk.num_tokens` and `prompt_tokens`): a reply ended before the
+    /// closing `usage` chunk counts its usage from them.
     pub num_tokens: u64,
     pub prompt_tokens: Option<u64>,
 }
@@ -203,7 +203,8 @@ struct Inbound {
     #[serde(default)]
     adapters: Option<Vec<String>>,
     // t == "chunk": a text chunk's token counts; t == "chunks": one entry per
-    // chunk, or none from a backend that sends no counts
+    // chunk, or none from a backend that sends no counts, and no prompt counts
+    // on a message whose chunks open no request's text
     #[serde(default)]
     num_tokens: u64,
     #[serde(default)]
@@ -722,13 +723,13 @@ fn deliver_batch(routes: &Routes, msg: Inbound) {
         eprintln!("mstar-server bridge: dropping a chunks message with ragged lists");
         return;
     }
-    let counted = msg.token_counts.len() == n && msg.prompt_counts.len() == n;
+    let (counted, prompted) = (msg.token_counts.len() == n, msg.prompt_counts.len() == n);
     let (mut tokens, mut prompts) = (msg.token_counts.into_iter(), msg.prompt_counts.into_iter());
     let table = routes.lock().expect("routes lock");
     let items = msg.subs.into_iter().zip(msg.modalities).zip(msg.payloads).zip(msg.metadatas);
     for (((sub, modality), data), metadata) in items {
-        let (num_tokens, prompt_tokens) =
-            if counted { (tokens.next().unwrap_or(0), prompts.next().flatten()) } else { (0, None) };
+        let num_tokens = if counted { tokens.next().unwrap_or(0) } else { 0 };
+        let prompt_tokens = if prompted { prompts.next().flatten() } else { None };
         if let Some(route) = table.routes.get(&sub) {
             let chunk = ResultChunk { modality, data: data.into_vec(), metadata, num_tokens, prompt_tokens };
             let _ = route.tx.send(StreamItem::Chunk(chunk));
@@ -914,6 +915,26 @@ mod tests {
         assert_eq!(data(&mut rx2), [b"b1".to_vec()]);
         let table = routes.lock().unwrap();
         assert!(table.routes.contains_key(&1) && table.routes.contains_key(&2));
+    }
+
+    #[test]
+    fn a_chunks_message_without_prompt_counts_keeps_its_token_counts() {
+        // only a request's first text chunk carries its prompt's count, so most messages send none
+        let routes: Routes = Mutex::new(Table::default());
+        let (tx, mut rx) = unbounded_channel();
+        routes.lock().unwrap().claim("A", 1, tx).unwrap();
+        let mut msg = chunks_msg(vec![1, 1], vec![b"a", b"b"]);
+        msg.token_counts = vec![1, 2];
+        deliver(&routes, msg);
+        let mut opening = chunks_msg(vec![1], vec![b"c"]);
+        (opening.token_counts, opening.prompt_counts) = (vec![1], vec![Some(11)]);
+        deliver(&routes, opening);
+        let counts: Vec<(u64, Option<u64>)> = std::iter::from_fn(|| match rx.try_recv() {
+            Ok(StreamItem::Chunk(c)) => Some((c.num_tokens, c.prompt_tokens)),
+            _ => None,
+        })
+        .collect();
+        assert_eq!(counts, [(1, None), (2, None), (1, Some(11))]);
     }
 
     #[test]

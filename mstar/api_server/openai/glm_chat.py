@@ -23,26 +23,32 @@ _CALL_TAGS = {"name": (ARG_KEY, CALL_END), "text": (CALL_END,), "args": (ARG_KEY
               "key": (ARG_KEY_END, CALL_END), "value": (ARG_VALUE_END, CALL_END)}
 
 
-# What one chat may list, the same on both frontends (glm.rs): the work before
-# the prompt's token limit (copying, flattening, the template's render, which
-# goes over each message, tool and past call) is bounded by more than the
-# body's size.
+# What one chat may list, the same on both frontends (glm.rs), where the model
+# names no prompt limit (`check_counts`): the work before the prompt's token
+# limit (copying, flattening, the template's render, which goes over each
+# message, tool and past call) is bounded by more than the body's size.
 MAX_MESSAGES, MAX_TOOLS, MAX_PARTS = 10_000, 1_000, 100_000
 
 
-def check_counts(messages, tools) -> None:
+def check_counts(messages, tools, max_items: int | None = None) -> None:
     """Refuses a chat past the caps: ``messages`` (``ChatMessage``), its content
-    parts and past calls in all, and ``tools``."""
-    if len(messages) > MAX_MESSAGES:
-        raise ValueError(f"a chat takes at most {MAX_MESSAGES} messages; got {len(messages)}")
-    if isinstance(tools, list) and len(tools) > MAX_TOOLS:
-        raise ValueError(f"a chat takes at most {MAX_TOOLS} tools; got {len(tools)}")
+    parts and past calls in all, and ``tools``. Each cap is ``max_items``, the
+    model's prompt limit (`ChatLimits`), where it names one: every item renders
+    to at least one token. Without one, the constants above."""
+    if max_items is None:
+        caps, why = (MAX_MESSAGES, MAX_TOOLS, MAX_PARTS), ""
+    else:
+        caps, why = (max_items,) * 3, f", as each takes a token of the model's {max_items}-token prompt"
+    if len(messages) > caps[0]:
+        raise ValueError(f"a chat takes at most {caps[0]} messages{why}; got {len(messages)}")
+    if isinstance(tools, list) and len(tools) > caps[1]:
+        raise ValueError(f"a chat takes at most {caps[1]} tools{why}; got {len(tools)}")
     parts = 0
     for m in messages:
         calls = (m.model_extra or {}).get("tool_calls")
         parts += (len(m.content) if isinstance(m.content, list) else 0) + (len(calls) if isinstance(calls, list) else 0)
-    if parts > MAX_PARTS:
-        raise ValueError(f"a chat takes at most {MAX_PARTS} content parts and past calls in all; got {parts}")
+    if parts > caps[2]:
+        raise ValueError(f"a chat takes at most {caps[2]} content parts and past calls in all{why}; got {parts}")
 
 
 def template_messages(messages) -> list[dict]:
@@ -204,7 +210,7 @@ class GlmReplyParser:
     call may end the reasoning without ``</think>``, and a call to a function the
     request did not offer stays text.
     Content is stripped at both ends, as the template strips it on the way back.
-    ``forced_call`` says the prompt opened a call, and named it unless empty.
+    ``forced_call`` is the function the prompt opened a call to.
     ``single_call`` ends the reply at the end of its first call: ``done``
     turns true, and what follows drops.
 

@@ -2,6 +2,7 @@
 back split into reasoning, content and tool calls, streamed or whole."""
 
 import json
+from pathlib import Path
 
 import pytest
 
@@ -9,7 +10,7 @@ pytest.importorskip("pydantic")
 
 from mstar.api_server.openai import adapters, glm_chat, serving_chat  # noqa: E402
 from mstar.api_server.openai.protocol import ChatCompletionRequest  # noqa: E402
-from mstar.api_server.openai.reply import Finish, Usage  # noqa: E402
+from mstar.api_server.openai.reply import Finish, OutputParser, Usage  # noqa: E402
 
 WEATHER = {"type": "function", "function": {"name": "get_weather", "parameters": {
     "type": "object",
@@ -134,6 +135,13 @@ def test_a_call_streams_as_it_is_written():
     assert p.feed("a <") == [{"tool_calls": [{"index": 0, "function": {"arguments": "a "}}]}]
     assert p.feed("b> </arg_v") == [{"tool_calls": [{"index": 0, "function": {"arguments": "<b> "}}]}]
     assert p.feed("alue></tool_call>") == [{"tool_calls": [{"index": 0, "function": {"arguments": '"}'}}]}]
+
+
+def test_the_glm_parser_is_the_output_parser_the_reply_reads():
+    """`reply.OutputParser` names every member `reply_events` reads, and GLM's adapter returns one."""
+    parser = adapters.get_adapter("glm52").make_output_parser(_chat(tools=[WEATHER]))
+    assert isinstance(parser, OutputParser)
+    assert not isinstance(object(), OutputParser)
 
 
 def test_a_single_call_parser_is_done_at_the_end_of_its_call():
@@ -304,9 +312,43 @@ def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
     ({"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
         {"function": {"name": "f", "arguments": "{}"}}] * (glm_chat.MAX_PARTS + 1)}]}, "past calls in all"),
 ])
-def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, tmp_path):
+@pytest.mark.parametrize("limits", [None, adapters.ChatLimits(), adapters.ChatLimits.of(None)])
+def test_a_chat_past_a_cap_is_refused_before_it_is_copied(body, message, limits, tmp_path):
+    """Where the model names no prompt limit, or the caller has no model, the caps are the constants."""
     with pytest.raises(ValueError, match=message):
-        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path)
+        adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, limits)
+
+
+class _Limited:
+    """A served model whose prompt is at most ``limit`` tokens."""
+
+    def __init__(self, limit):
+        self.limit = limit
+
+    def prompt_limit(self):
+        return self.limit
+
+
+@pytest.mark.parametrize("kind", ["messages", "tools", "parts", "calls"])
+def test_each_cap_is_the_models_prompt_limit(kind, tmp_path):
+    """Each message, tool, content part and past call renders to at least one token, so a chat listing more of
+    one than the prompt limit (`ChatLimits.of`) could never fit: refused, naming the limit. One at it goes on."""
+    limits = adapters.ChatLimits.of(_Limited(8))
+
+    def chat(n):
+        if kind == "messages":
+            return _chat(messages=[{"role": "user", "content": "hi"}] * n)
+        if kind == "tools":
+            return _chat(tools=[WEATHER] * n)
+        if kind == "parts":
+            return _chat(messages=[{"role": "user", "content": [{"type": "text", "text": "x"}] * n}])
+        return _chat(messages=[{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+            {"function": {"name": "get_weather", "arguments": "{}"}}] * n}])
+
+    glm = adapters.get_adapter("glm52")
+    glm.chat_to_request(chat(8), tmp_path, limits)
+    with pytest.raises(ValueError, match="at most 8 .*the model's 8-token prompt; got 9"):
+        glm.chat_to_request(chat(9), tmp_path, limits)
 
 
 def test_a_long_run_of_one_roles_messages_flattens_in_linear_time(tmp_path):
@@ -353,8 +395,21 @@ def test_adapter_sends_messages_tools_and_template_switches(tmp_path):
     assert mk["tools"] == [WEATHER] and "tool_choice" not in mk
     assert mk["chat_template_kwargs"] == {"reasoning_effort": "high", "enable_thinking": False}
     assert "enable_thinking" not in mk
+    # a key the template doesn't read reaches the model flat, as on every chat, which logs it as ignored
+    assert (mk["thinking"], mk["tokenize"]) == (False, False)
     p = adapter.make_output_parser(req)
     assert _message(p, "Hi") == {"role": "assistant", "content": "Hi"}  # thinking off
+
+
+def test_a_flat_switch_wins_over_a_nested_one_as_on_every_chat(tmp_path):
+    """`_flatten_template_kwargs`'s rule: GLM-5.2 reasons with a flat ``enable_thinking: true`` beside a nested
+    false, as Qwen3.5 does, and the reply is split as one that reasons."""
+    adapter = adapters.get_adapter("glm52")
+    req = _chat(enable_thinking=True, chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"})
+    assert adapter.chat_to_request(req, tmp_path).model_kwargs["chat_template_kwargs"] == {
+        "enable_thinking": True, "reasoning_effort": "high"}
+    message = _message(adapter.make_output_parser(req), "Two plus two.</think>\n\nIt is 4.")
+    assert (message["reasoning_content"], message["content"]) == ("Two plus two.", "It is 4.")
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])
@@ -464,12 +519,11 @@ ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 
 
 @pytest.mark.parametrize("model, choice, tools, prefix, thinking, reply", [
-    # one tool: it is named, and the reply starts at the arguments
+    # the function is named, and the reply starts at the arguments
     ("glm52", "required", [WEATHER], "<tool_call>get_weather", False, ARGS),
-    ("glm52", "required", [WEATHER, TIME], "<tool_call>", False, "get_weather" + ARGS),
     ("glm52", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "<tool_call>get_weather", False, ARGS),
-    ("glm5_next", "required", [WEATHER, TIME], "</think><tool_call>", None, "get_weather" + ARGS),
+    ("glm5_next", "required", [WEATHER], "</think><tool_call>get_weather", None, ARGS),
     ("glm5_next", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "</think><tool_call>get_weather", None, ARGS),
 ])
@@ -499,10 +553,15 @@ def test_a_forced_function_is_the_only_one_its_call_can_name(model):
     assert msg["content"].startswith("<tool_call>get_weather_hourly")
 
 
-def test_a_forced_call_to_a_made_up_function_stays_text():
-    p = glm_chat.GlmReplyParser(thinking=False, tools=TOOLS, forced_call="")
-    msg = _message(p, "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>")
-    assert msg["content"].startswith("<tool_call>rm_rf<arg_key>") and p.finish_reason == "stop"
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_required_over_several_tools_is_refused(model, tmp_path):
+    """The prompt can open a call but not hold its name to the tools offered: a name the model made up would be
+    text with a 200, to a request that required a call."""
+    adapter = adapters.get_adapter(model)
+    req = _chat(tools=[WEATHER, TIME], tool_choice="required")
+    for build in (lambda: adapter.chat_to_request(req, tmp_path), lambda: adapter.make_output_parser(req)):
+        with pytest.raises(ValueError, match="'required' takes one tool"):
+            build()
 
 
 class _RecordingTokenizer:
@@ -631,6 +690,41 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
     assert ids[-len("get_weather") - 1] == tok.convert_tokens_to_ids("<tool_call>")
     with pytest.raises(ValueError, match="the chat template refused the chat: a tool turn follows a call"):
         render_chat_template(tok, "", None, {"messages": [{"role": "tool", "content": "x"}]}, GLM_TEMPLATE_KWARGS)
+
+
+REFERENCE_GENERATOR = Path(__file__).resolve().parents[2] / "scripts/gen_glm_reply_reference.py"
+
+
+def _reference_generator() -> dict:
+    """``scripts/gen_glm_reply_reference.py``'s globals; its templates render through transformers."""
+    import runpy
+
+    pytest.importorskip("transformers")
+    return runpy.run_path(str(REFERENCE_GENERATOR))
+
+
+@pytest.mark.parametrize("model, thinking", [("glm52", True), ("glm52", False), ("glm5_next", True)])
+def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_messages(model, thinking):
+    """Each assistant turn of a tool loop as the checkpoint's own chat template writes it (vendored beside the
+    reply reference), after the prompt the chat route renders before it: the route's parser for that request
+    reads it as the turn's reasoning, content and calls. GLM's format, not the parser's own record of itself; the
+    reference holds the same turns for the Rust parser."""
+    gen = _reference_generator()
+    turns = list(gen["loop_turns"](model, thinking))
+    assert [m.get("tool_calls") is not None for _, _, m in turns] == [True, False]
+    for body, reply, message in turns:
+        got = _message(adapters.get_adapter(model).make_output_parser(ChatCompletionRequest(**body)), reply)
+        want = gen["expected"](message)
+        assert (got.get("reasoning_content") or "", got["content"] or "") == (want["reasoning"], want["content"])
+        assert [[c["function"]["name"], json.loads(c["function"]["arguments"])] for c in got.get("tool_calls") or []] \
+            == [[name, json.loads(arguments)] for name, arguments in want["calls"]]
+
+
+def test_the_reply_reference_is_what_its_generator_writes():
+    """The cases the Rust parser replays (glm_reply.rs) are regenerated, not edited: what the Python parser and the
+    vendored templates make of them now. A change to either regenerates the file, which the Rust test then reads."""
+    gen = _reference_generator()
+    assert gen["REFERENCE"].read_text() == gen["reference"](), "run scripts/gen_glm_reply_reference.py"
 
 
 class _NoTemplateTokenizer(_RecordingTokenizer):

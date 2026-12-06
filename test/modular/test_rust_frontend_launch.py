@@ -93,15 +93,19 @@ def test_the_chat_template_facts_are_the_launchers_and_never_inherited(launched,
 
 
 def test_the_chat_template_facts_are_the_glm_adapters():
+    from types import SimpleNamespace
+
     from mstar.api_server.openai.adapters import get_adapter
     from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
 
     keys = list(GLM_TEMPLATE_KWARGS)
     facts = rust_frontend.chat_template_facts
+    limited = SimpleNamespace(prompt_limit=lambda: 2048)
     assert facts(get_adapter("glm52")) == {"always_thinks": False, "template_kwargs": keys,
-                                           "reasoning_efforts": ["high", "max"]}
-    assert facts(get_adapter("glm5_next")) == {"always_thinks": True, "template_kwargs": keys,
-                                               "reasoning_efforts": ["low", "high", "max"]}
+                                           "reasoning_efforts": ["high", "max"], "max_items": None}
+    assert facts(get_adapter("glm5_next"), limited) == {"always_thinks": True, "template_kwargs": keys,
+                                                        "reasoning_efforts": ["low", "high", "max"],
+                                                        "max_items": 2048}
     assert facts(get_adapter("ripple_65b")) is None
     assert facts(None) is None
 

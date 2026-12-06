@@ -317,11 +317,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
         input_ids = self._prompt_ids(prompt, kwargs.get("prompt_parts"), kwargs)
 
-        # Decode runs at least one step, and one more may already be scheduled
-        # when it stops, so the prompt leaves two steps' tokens of the context
-        # free (an MTP step keeps k + 1). A ValueError here reaches the client
-        # as a 400.
-        limit = self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
+        # a ValueError here reaches the client as a 400
+        limit = self.prompt_limit()
         if input_ids.numel() > limit:
             raise ValueError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.3-Flash is served "
@@ -349,6 +346,12 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         return ProcessPromptOutput(
             {"text_inputs": [input_ids.to(torch.long)]}, {"state_layout": layouts, PROMPT_LEN: n},
         )
+
+    def prompt_limit(self) -> int:
+        """The longest prompt ``process_prompt`` takes. Decode runs at least one step, and one more may already
+        be scheduled when it stops, so the prompt leaves two steps' tokens of the context free (an MTP step keeps
+        k + 1)."""
+        return self.config.context_limit - 2 * (self.config.mtp_num_draft_tokens + 1)
 
     def count_prompt_tokens(
         self,

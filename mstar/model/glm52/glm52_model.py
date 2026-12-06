@@ -357,10 +357,10 @@ class Glm52Model(ByteLevelTextOutput, Model):
         input_ids = self._prompt_ids(prompt, prompt_parts, kwargs)
 
         # here, in the data worker, a ValueError reaches the client as a 400
-        if input_ids.numel() > self.config.max_prompt_tokens:
+        if input_ids.numel() > self.prompt_limit():
             raise ValueError(
                 f"prompt is {input_ids.numel()} tokens; GLM-5.2 is served with "
-                f"at most {self.config.max_prompt_tokens}"
+                f"at most {self.prompt_limit()}"
             )
         n = input_ids.numel()
         kv = Layout(spans=(Span("ids", "prefill", n, n, "text_inputs"),), growth=(("decode_loop", 1),))
@@ -408,6 +408,10 @@ class Glm52Model(ByteLevelTextOutput, Model):
 
     def request_kwargs(self) -> frozenset[str]:
         return frozenset({"max_output_tokens", *SAMPLING_KEYS})
+
+    def prompt_limit(self) -> int:
+        """The config's ``max_prompt_tokens``, which ``process_prompt`` refuses a prompt past."""
+        return self.config.max_prompt_tokens
 
     def context_limit(self) -> int:
         """The bound the submodule's preprocess holds every context to:

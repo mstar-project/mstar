@@ -111,6 +111,7 @@ class _GlmServer:
         self.upload_dir = upload_dir
         self.served_models = ServedModels.of(self.model_name, None)
         self.model = types.SimpleNamespace(
+            prompt_limit=lambda: None,
             get_output_sample_rate=lambda modality="audio": 24000,
             count_prompt_tokens=lambda *a, **kw: 3)
 

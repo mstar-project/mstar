@@ -624,8 +624,9 @@ class RequestOutputState:
     # A video_frame chunk can carry several frames, so this advances by
     # frame_count rather than chunks.
     frame_index: int = 0
-    # the prompt's token count, stamped on the request's text chunks
-    prompt_tokens: int = 0
+    # the prompt's token count, until the request's first text chunk carries it
+    # (its readers keep the count they last saw)
+    prompt_tokens: int | None = None
 
 
 class EncodedOutput(NamedTuple):
@@ -1878,8 +1879,8 @@ class PreprocessWorkerThread:
             if ready.modality == "video_frame":
                 ready.metadata["frame_index"] = state.frame_index
                 state.frame_index += ready.metadata["frame_count"]
-            elif ready.num_tokens:
-                ready.prompt_tokens = state.prompt_tokens
+            elif ready.num_tokens and state.prompt_tokens is not None:
+                ready.prompt_tokens, state.prompt_tokens = state.prompt_tokens, None
             self.out_queue.put(ready)
             state.next_emit += 1
 

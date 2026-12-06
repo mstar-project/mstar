@@ -247,6 +247,7 @@ class _DynamoServer:
     def __init__(self, chunks, upload_dir):
         self.chunks = chunks
         self.upload_dir = upload_dir
+        self.model = None
 
     def submit_request(self, **kwargs):
         pass
