@@ -113,9 +113,6 @@ class Glm52ModelConfig:
     # --- tokens / generation defaults ---
     eos_token_ids: tuple[int, ...] = (154820, 154827, 154829)
     pad_token_id: int = 154820
-    # None: a request that names no max_tokens may run to the end of the window,
-    # as in vLLM; the submodule caps each request at what its prompt leaves.
-    max_output_tokens: int | None = None
 
     # --- quantization / serving knobs ---
     # The official checkpoint is FP8 e4m3 with [128, 128] block scales

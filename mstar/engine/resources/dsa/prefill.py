@@ -32,8 +32,9 @@ class _Chunk(Protocol):
 
 
 def prefill_capture_key(rows: Iterable[_Chunk], *, mid_prompt_eager: bool = False) -> str | None:
-    """The capture key of a prefill step over ``rows``: `EAGER_PREFILL_KEY` when a row's chunk starts past 0, or, with
-    ``mid_prompt_eager`` (MTP), stops short of its prompt's end, and None, every capture's, otherwise."""
+    """The capture key of a prefill step over ``rows``. A step whose rows all start their prompts, and with
+    ``mid_prompt_eager`` (MTP) also end them, gets None, the key every capture is taken under; any other gets
+    `EAGER_PREFILL_KEY`."""
     for row in rows:
         if row.chunk_start > 0 or (mid_prompt_eager and not row.is_final_chunk):
             return EAGER_PREFILL_KEY

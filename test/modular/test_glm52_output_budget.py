@@ -28,7 +28,6 @@ def _guard(cfg: Glm52ModelConfig) -> int:
 def test_request_budget_above_the_default_is_honored(k):
     m = _model(mtp_num_draft_tokens=k)
     # a request that names none may run to the end of the window
-    assert m.config.max_output_tokens is None
     assert m.get_max_output_tokens() == _guard(m.config)
     budget = m.get_max_output_tokens(max_output_tokens=2000)
     assert budget == 2000

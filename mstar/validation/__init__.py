@@ -108,11 +108,12 @@ def validate_deployment(
             f"unpausable_outputs must be a list of output modalities from {sorted(SUPPORTED_MODALITIES)}, "
             f"got {unpausable!r}"
         )
-    if (workers := config.get("preprocess_workers")) is not None:
-        try:
-            positive_int("preprocess_workers", workers)
-        except ValueError as e:
-            problems.append(str(e))
+    for key in ("preprocess_workers", "max_output_tokens"):
+        if (value := config.get(key)) is not None:
+            try:
+                positive_int(key, value)
+            except ValueError as e:
+                problems.append(str(e))
     # model hooks read `resources:` as a mapping; check_resources reports a bad one
     resources_readable = resources_shape_problem(config) is None
     if resources_readable:

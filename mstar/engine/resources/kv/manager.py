@@ -620,16 +620,16 @@ class KVManager(AttentionResource):
             # a retrieve from another instance moves the KV tensor's pages alone, so refuse here
             # rather than on the first request's retrieve
             raise ValueError(
-                f"KV {name}: a node on another instance reads this pool (replicas, or walks placed "
-                f"on other ranks), and a retrieve can't move its aux_planes {sorted(cfg.aux_planes)}; "
-                "serve its nodes from one TP group"
+                f"KV {name}: a request's walks can read this pool from another instance (its nodes "
+                f"are placed apart, as prefill and decode), and a retrieve can't move its aux_planes "
+                f"{sorted(cfg.aux_planes)}; serve its walks from the same ranks (replicas are fine)"
             )
         self._host_allowance = host_allowance
         if len(cfg.groups) > 1 and needs_remote_transfer:
             raise ValueError(
-                f"KV {name}: a node on another instance reads this pool (replicas, or walks "
-                "placed on other ranks), and this pool keeps only a window of some layers; serve "
-                "its nodes from one TP group"
+                f"KV {name}: a request's walks can read this pool from another instance (its nodes "
+                "are placed apart, as prefill and decode), and this pool keeps only a window of some "
+                "layers; serve its walks from the same ranks (replicas are fine)"
             )
         tp_cache = False
         # the cache is sized off the placement, and off the head counts `build` sharded
@@ -645,10 +645,10 @@ class KVManager(AttentionResource):
                 )
             if tp_cache and needs_remote_transfer:
                 raise ValueError(
-                    f"KV {name}: prefix_cache_tp needs this pool's nodes on one TP group. With more "
-                    "than one (replicas, or walks placed on other ranks) the pool counts as shared, "
-                    "and a read from another group would take pages outside rank 0's order. Serve "
-                    "the nodes from one group or set prefix_cache_tp to false."
+                    f"KV {name}: prefix_cache_tp needs a request's walks on one instance. With this "
+                    "pool's nodes placed apart (as prefill and decode) a read from another instance "
+                    "would take pages outside rank 0's order. Serve its walks from the same ranks "
+                    "(replicas are fine) or set prefix_cache_tp to false."
                 )
         self.kv_cache = KVCache(cfg, device, dtype, placement)
         self.name = name

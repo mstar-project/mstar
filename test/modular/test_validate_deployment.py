@@ -140,6 +140,11 @@ def test_mps_that_is_not_a_bool_is_refused(tmp_path):
     _refused(_Model(), _cfg(tmp_path, mps="yes"), r"mps must be true or false, got 'yes'")
 
 
+@pytest.mark.parametrize("budget", [0, "4096", True])
+def test_a_max_output_tokens_that_is_not_a_positive_int_is_refused(tmp_path, budget):
+    _refused(_Model(), _cfg(tmp_path, max_output_tokens=budget), r"max_output_tokens must be a positive integer")
+
+
 def test_unpausable_outputs_that_are_not_a_list_are_refused(tmp_path):
     _refused(
         _Model(), _cfg(tmp_path, unpausable_outputs="audio"),
