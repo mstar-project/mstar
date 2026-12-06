@@ -794,9 +794,12 @@ Messages stream has no ``message_stop``, and a Responses stream ends in ``respon
   of it), and a past turn's thinking is read whatever its signature; ``thinking.display:
   "omitted"`` sends them empty, ``summarized`` and ``updates`` the reasoning whole. A
   Responses reply carries its reasoning as a ``reasoning`` item's text.
-- **Responses.** A reply cut inside a call's arguments, by ``max_output_tokens`` or by the
-  model, is ``incomplete``, and so is that call; ``incomplete_details`` names
-  ``max_output_tokens`` only for the budget. ``usage.input_tokens_details.cached_tokens`` is 0.
+- **Cut calls.** A reply cut inside a call's arguments, by the token budget or by the model,
+  does not hand that call to a client to run: Messages leaves it out of the message and the
+  stream, which holds a ``tool_use`` block until its call is whole; on Responses the reply is
+  ``incomplete``, and so is that call, and ``incomplete_details`` names
+  ``max_output_tokens`` only for the budget.
+- **Responses.** ``usage.input_tokens_details.cached_tokens`` is 0.
 - **Refused, not dropped.** On ``/v1/messages`` and ``/v1/responses``: fields the route does
   not know, images and documents (the model reads text), server tools, a reply prefilled with
   a final assistant turn, what needs stored state (``previous_response_id``,

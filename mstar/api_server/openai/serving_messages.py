@@ -23,8 +23,9 @@ Where the APIs differ:
   turn's thinking is read whatever its signature. ``thinking.display``
   ``omitted`` sends the blocks empty; ``summarized`` and ``updates`` send the
   reasoning whole, as nothing summarizes it.
-* A call cut off by ``max_tokens`` has no ``input``: the message leaves it
-  out, and the stream ends inside its ``input_json_delta`` pieces.
+* A call the reply ended inside, by ``max_tokens`` or the model, is left out
+  of the message and the stream, which holds a ``tool_use`` block until its
+  call is whole: a client would run what it has of it.
 * Stop sequences match the answer's text, not the thinking or a call's input.
   One that ends the reply is its ``stop_reason``, after a whole call too.
 """
@@ -431,17 +432,21 @@ def _stop(finish: reply.Finish) -> dict:
 
 def _message(model_name, request_id, events, omit_thinking=False) -> dict:
     finish = events[-1]
+    runs = reply.runs(events)
+    calls = [run for run in runs if run.kind == "call"]
+    # the reply ended inside its last call (Finish.cut_call): a client would run what it has of it
+    cut = calls[-1] if finish.cut_call and calls else None
     content = []
-    for run in reply.runs(events):
+    for run in runs:
         if run.kind == "reasoning":
             content.append({"type": "thinking", "thinking": "" if omit_thinking else run.text, "signature": ""})
         elif run.kind == "content":
             content.append({"type": "text", "text": run.text})
-        else:
+        elif run is not cut:
             try:
                 arguments = json.loads(run.call["arguments"])
             except json.JSONDecodeError:
-                continue  # cut off by max_tokens: there is no input to give
+                continue  # arguments that do not parse give no input
             content.append({"type": "tool_use", "id": run.call["id"], "name": run.call["name"], "input": arguments})
     return {
         "id": request_id,
@@ -458,10 +463,14 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
     """The Messages stream. ``message_start`` goes out with the first block,
     not before it, as clients time the first token from the first event. A
     thinking block ends in a ``signature_delta``, as Anthropic's do, of an empty
-    signature; with ``omit_thinking`` it has no ``thinking_delta``."""
+    signature; with ``omit_thinking`` it has no ``thinking_delta``. A
+    ``tool_use`` block is held until its call is whole, the next block or a
+    finish that did not cut it (``Finish.cut_call``): a cut call never goes out,
+    as a client would run what it has of it."""
     started = False
     block = None  # the open block's kind: "thinking", "text" or "tool_use"
     index = -1
+    held: list[str] = []  # the open tool_use block's events, until its call is whole
 
     def start() -> str:
         nonlocal started
@@ -475,15 +484,18 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
         nonlocal block, index
         out = close_block()
         block, index = kind, index + 1
-        out.append(sse({"type": "content_block_start", "index": index, "content_block": content_block},
-                       "content_block_start"))
+        start_block = sse({"type": "content_block_start", "index": index, "content_block": content_block},
+                          "content_block_start")
+        (held if kind == "tool_use" else out).append(start_block)
         return out
 
     def close_block() -> list[str]:
+        """The open block's end, after its held events: the next block, or a finish, makes its call whole."""
         nonlocal block
         if block is None:
             return []
-        out = [delta({"type": "signature_delta", "signature": ""})] if block == "thinking" else []
+        out = [*held, *([delta({"type": "signature_delta", "signature": ""})] if block == "thinking" else [])]
+        held.clear()
         block = None
         return [*out, sse({"type": "content_block_stop", "index": index}, "content_block_stop")]
 
@@ -500,6 +512,9 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
             if not started:
                 out.append(start())
             if isinstance(e, reply.Finish):
+                if e.cut_call and block == "tool_use":
+                    held.clear()  # the reply ended inside the call: it never went out
+                    block = None
                 out += close_block()
                 out.append(sse({"type": "message_delta", "delta": _stop(e),
                                 "usage": {"output_tokens": e.usage.completion}}, "message_delta"))
@@ -520,6 +535,6 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
                     out += open_block("tool_use", {"type": "tool_use", "id": call["id"], "name": fn["name"],
                                                    "input": {}})
                 if fn.get("arguments"):
-                    out.append(delta({"type": "input_json_delta", "partial_json": fn["arguments"]}))
+                    held.append(delta({"type": "input_json_delta", "partial_json": fn["arguments"]}))
         if out:
             yield "".join(out)

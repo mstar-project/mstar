@@ -17,8 +17,9 @@
 //!   thinking is read whatever its signature. `thinking.display` `omitted` sends
 //!   the blocks empty; `summarized` and `updates` send the reasoning whole, as
 //!   nothing summarizes it.
-//! * A call cut off by `max_tokens` has no `input`: the message leaves it out,
-//!   and the stream ends inside its `input_json_delta` pieces.
+//! * A call the reply ended inside, by `max_tokens` or the model, is left out
+//!   of the message and the stream, which holds a `tool_use` block until its
+//!   call is whole: a client would run what it has of it.
 //! * Stop sequences match the answer's text, not the thinking or a call's input.
 //!   One that ends the reply is its `stop_reason`, after a whole call too.
 

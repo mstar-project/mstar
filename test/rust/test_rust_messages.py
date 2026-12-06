@@ -562,6 +562,10 @@ REPLY_CASES = {
     "thinking-omitted": ("glm52", {"thinking": {"type": "adaptive", "display": "omitted"}},
                          "Let me think.</think>\n\nHello, Paris.", "stop", False),
     "cut-call": ("glm52", {"tools": [TOOL], "max_tokens": 10}, "x</think>" + CALL[:60], "length", False),
+    "cut-between-arguments": ("glm52", {"tools": [TOOL]}, "x</think>" + CALL[:CALL.index("<arg_key>days")],
+                              "length", False),
+    "model-ends-inside-a-call": ("glm5_next", {"tools": [TOOL]}, "x</think>" + CALL[:60], "stop", False),
+    "cut-after-a-whole-call": ("glm52", {"tools": [TOOL]}, "x</think>" + CALL + CALL[:60], "length", False),
     "single-call": ("glm52", {"tools": [TOOL], "tool_choice": {"type": "auto", "disable_parallel_tool_use": True}},
                     "go</think>" + CALL + CALL, "stop", True),
     "forced-tool": ("glm5_next", {"tools": [TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}},
@@ -588,6 +592,36 @@ def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
                 whole[stream] = (_folded(answer), outcomes)
             else:
                 assert (_folded(answer), outcomes) == whole[stream], (size, stream)
+
+
+def _tool_uses(answer):
+    """The tool_use blocks a Messages answer, whole or streamed, hands a client."""
+    _status, body = answer
+    if isinstance(body, dict):
+        return [block for block in body["content"] if block["type"] == "tool_use"]
+    return [data["content_block"] for name, data in body
+            if name == "content_block_start" and data["content_block"]["type"] == "tool_use"]
+
+
+@pytest.mark.parametrize("reply, finish, whole_calls", [
+    ("x</think>" + CALL[:60], "length", 0),  # inside a value
+    ("x</think>" + CALL[:CALL.index("<arg_key>days")], "length", 0),  # between two arguments
+    ("x</think>" + CALL[:60], "stop", 0),  # the model's own end
+    ("x</think>" + CALL + CALL[:60], "length", 1),  # after a whole call
+])
+def test_a_call_the_reply_ended_inside_goes_out_in_neither_form(reply, finish, whole_calls, servers):
+    """A client would run what it has of a cut call (the SDK reads ``{}`` or the arguments so far): neither the
+    message nor the stream holds one, on either frontend, in any chunking, while a whole call before it goes
+    out (``Finish.cut_call``, as Responses reads it)."""
+    body = _body(tools=[TOOL])
+    port, stub = servers["glm52"]
+    for size in (None, 3):
+        for stream in (False, True):
+            stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(reply, size), finish, False, None
+            answer, _, _ = _rust_answer(port, stub, "/v1/messages", {**body, "stream": stream}, stream)
+            status, data, _ = _python_side("/v1/messages", {**body, "stream": stream}, stub.reply, finish)
+            for got in (answer, _answer(status, data, stream)):
+                assert got[0] == 200 and len(_tool_uses(got)) == whole_calls, (size, stream)
 
 
 def test_a_reply_that_fails_is_an_anthropic_error(servers):

@@ -25,6 +25,10 @@ pub struct MessageReply {
     open: Option<Block>,
     /// The open block's index; `-1` before the first.
     index: i64,
+    /// The open `tool_use` block's events, held until its call is whole: the next
+    /// block, or a finish that did not cut it (`Finish::cut_call`). A client would
+    /// run what it has of a cut call, so one never goes out.
+    held: Vec<SseEvent>,
 }
 
 impl MessageReply {
@@ -35,10 +39,13 @@ impl MessageReply {
             omit_thinking,
             open: None,
             index: -1,
+            held: Vec::new(),
         }
     }
 
+    /// The open block's end, after its held events.
     fn close(&mut self, out: &mut Vec<SseEvent>) {
+        out.append(&mut self.held);
         if let Some(block) = self.open.take() {
             if block == Block::Thinking {
                 out.push(self.delta(json!({"type": "signature_delta", "signature": ""})));
@@ -60,7 +67,12 @@ impl MessageReply {
         self.index += 1;
         let start =
             json!({"type": "content_block_start", "index": self.index, "content_block": block});
-        out.push(event("content_block_start", start));
+        let start = event("content_block_start", start);
+        if kind == Block::ToolUse {
+            self.held.push(start);
+        } else {
+            out.push(start);
+        }
     }
 
     fn delta(&self, delta: Value) -> SseEvent {
@@ -92,8 +104,16 @@ fn stop(finish: &Finish) -> (&'static str, Value) {
 
 impl WireFormat for MessageReply {
     fn body(&mut self, events: &[Event]) -> Value {
+        let runs = runs(events);
+        // the reply ended inside its last call (`Finish::cut_call`): a client would run what it has of it
+        let cut = matches!(events.last(), Some(Event::Finish(f)) if f.cut_call)
+            .then(|| runs.iter().rposition(|run| matches!(run, Run::Call { .. })))
+            .flatten();
         let mut content = Vec::new();
-        for run in runs(events) {
+        for (i, run) in runs.into_iter().enumerate() {
+            if Some(i) == cut {
+                continue;
+            }
             match run {
                 Run::Reasoning(t) => {
                     let t = if self.omit_thinking { String::new() } else { t };
@@ -105,7 +125,7 @@ impl WireFormat for MessageReply {
                     name,
                     arguments,
                 } => {
-                    // a call cut off by max_tokens has no input to give
+                    // arguments that do not parse give no input
                     if let Ok(input) = serde_json::from_str::<Value>(&arguments) {
                         content.push(
                             json!({"type": "tool_use", "id": id, "name": name, "input": input}),
@@ -139,6 +159,11 @@ impl WireFormat for MessageReply {
                 }}))),
                 Event::Failure { status, message } => out.push(event("error", super::error_body(*status, message))),
                 Event::Finish(f) => {
+                    if f.cut_call && self.open == Some(Block::ToolUse) {
+                        // the reply ended inside the call: it never goes out
+                        self.held.clear();
+                        self.open = None;
+                    }
                     self.close(&mut out);
                     let (reason, sequence) = stop(f);
                     out.push(event("message_delta", json!({"type": "message_delta",
@@ -162,7 +187,8 @@ impl WireFormat for MessageReply {
                         self.open(&mut out, Block::ToolUse, block);
                     }
                     if !arguments.is_empty() {
-                        out.push(self.delta(json!({"type": "input_json_delta", "partial_json": arguments})));
+                        let piece = self.delta(json!({"type": "input_json_delta", "partial_json": arguments}));
+                        self.held.push(piece);
                     }
                 }
                 // `passed` takes it before any writer
