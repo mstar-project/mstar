@@ -618,6 +618,12 @@ class ResidentPlanner:
                     f"resident walk {bucket.graph_walk!r} on {self.node}: resource {key!r} declares "
                     f"{refusal}, which a resident step can't carry"
                 )
+        eager = sorted(name for name, declared in step.state.items() if getattr(declared, "eager_add", False))
+        if eager:
+            raise ValueError(
+                f"resident walk {bucket.graph_walk!r} on {self.node}: the step sets eager_add on {', '.join(eager)}, "
+                "whose calls outside the graph read the host's plan, which a resident step doesn't make"
+            )
         self._streams[bucket] = streams
         buffers = self.buffers(bucket, slot)
         self.captured_steps[bucket.graph_walk] = step
