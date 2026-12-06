@@ -443,10 +443,8 @@ def _message(model_name, request_id, events, omit_thinking=False) -> dict:
         elif run.kind == "content":
             content.append({"type": "text", "text": run.text})
         elif run is not cut:
-            try:
-                arguments = json.loads(run.call["arguments"])
-            except json.JSONDecodeError:
-                continue  # arguments that do not parse give no input
+            # a whole call's arguments are the JSON the parser wrote (glm_chat._arg_json)
+            arguments = json.loads(run.call["arguments"])
             content.append({"type": "tool_use", "id": run.call["id"], "name": run.call["name"], "input": arguments})
     return {
         "id": request_id,

@@ -125,12 +125,10 @@ impl WireFormat for MessageReply {
                     name,
                     arguments,
                 } => {
-                    // arguments that do not parse give no input
-                    if let Ok(input) = serde_json::from_str::<Value>(&arguments) {
-                        content.push(
-                            json!({"type": "tool_use", "id": id, "name": name, "input": input}),
-                        );
-                    }
+                    // a whole call's arguments are the JSON the parser wrote (`arg_json`)
+                    let input: Value = serde_json::from_str(&arguments)
+                        .expect("a whole call's arguments are JSON");
+                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
                 }
             }
         }
@@ -224,6 +222,14 @@ mod tests {
         })
     }
 
+    /// A finish inside the last call, as `Reader::finish` sends one after a cut.
+    fn cut(reason: FinishReason) -> Event {
+        match finish(reason) {
+            Event::Finish(f) => Event::Finish(Finish { cut_call: true, ..f }),
+            _ => unreachable!(),
+        }
+    }
+
     fn call(arguments: &str) -> Event {
         let head = CallHead {
             id: "call_1".into(),
@@ -245,12 +251,12 @@ mod tests {
     }
 
     #[test]
-    fn a_call_cut_off_streams_its_input_so_far_and_the_message_leaves_it_out() {
+    fn a_call_cut_off_goes_out_in_neither_the_stream_nor_the_message() {
         let events = [
             Event::Start { prompt_tokens: 11 },
             Event::Delta(Delta::Reasoning("x".into())),
             call(r#"{"a": "#),
-            finish(FinishReason::Length),
+            cut(FinishReason::Length),
         ];
         let stream = reply().stream(&events);
         assert_eq!(
@@ -261,17 +267,14 @@ mod tests {
                 "content_block_delta",
                 "content_block_delta",
                 "content_block_stop",
-                "content_block_start",
-                "content_block_delta",
-                "content_block_stop",
                 "message_delta",
                 "message_stop"
             ]
         );
         // the thinking block ends in its (empty) signature
         assert!(stream[3].data.contains(r#""delta":{"type":"signature_delta","signature":""}"#));
-        assert!(stream[6].data.contains(r#""partial_json":"{\"a\": ""#));
-        assert!(stream[8].data.contains(r#""stop_reason":"max_tokens""#));
+        assert!(stream.iter().all(|e| !e.data.contains("tool_use") && !e.data.contains("input_json_delta")));
+        assert!(stream[5].data.contains(r#""stop_reason":"max_tokens""#));
         let body = reply().body(&events);
         assert_eq!(
             body["content"],
