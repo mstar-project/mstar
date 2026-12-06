@@ -543,6 +543,8 @@ def test_a_chat_that_asks_for_an_unserved_field_is_a_400_with_the_adapters_messa
     Dynamo's worker sends the client the ``code`` and ``message`` it finds on the exception.
     """
     server = _FakeRealtimeServer([_chunk("text", b"hi")], tmp_path)
+    # the worker's APIServer refuses at startup a GLM that names no prompt limit (GlmChatAdapter.check_model)
+    server.model = SimpleNamespace(prompt_limit=lambda: 4096)
     with pytest.raises(ValueError) as refused:
         _chat_through_bridge(server, fields, ADAPTER_REGISTRY[model])
     assert (refused.value.code, refused.value.message) == (400, message), (
