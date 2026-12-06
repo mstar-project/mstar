@@ -70,8 +70,10 @@ GLM_CASES = {
     "tools-and-switches": _chat("glm52", tools=[WEATHER, TIME], tool_choice="auto", enable_thinking=False,
                                 chat_template_kwargs={"reasoning_effort": "high", "thinking": False,
                                                       "tokenize": False}),
-    "nested-switches-win-over-flat": _chat("glm5_next", reasoning_effort="low",
+    "flat-switches-win-over-nested": _chat("glm5_next", reasoning_effort="low",
                                            chat_template_kwargs={"reasoning_effort": "max", "clear_thinking": False}),
+    "flat-thinking-wins-over-nested": _chat("glm52", enable_thinking=True, chat_template_kwargs={
+        "enable_thinking": False, "reasoning_strength": "low"}),
     "agent-turn": {"model": "glm5_next", "messages": AGENT_TURN, "tools": [WEATHER, TIME]},
     "agent-turn-glm52": {"model": "glm52", "messages": AGENT_TURN, "tools": [TIME, WEATHER],
                          "parallel_tool_calls": True},
@@ -220,6 +222,21 @@ def test_a_glm_chat_reaches_the_backend_as_the_python_route_submits_it(case, glm
     assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == \
         _python_submission(py.submitted[-1])
     assert not sub["files"]
+
+
+@pytest.mark.parametrize("case, key, flat", [
+    ("flat-switches-win-over-nested", "reasoning_effort", "low"),
+    ("flat-thinking-wins-over-nested", "enable_thinking", True),
+])
+def test_a_flat_template_switch_wins_over_a_nested_one(case, key, flat, glm_servers):
+    """Every chat's rule (`flatten_template_kwargs`, `_flatten_template_kwargs`): sent both ways, the flat value
+    reaches the template. The parity test above holds both routes to one rule; this one says which."""
+    body = GLM_CASES[case]
+    assert body[key] == flat and body["chat_template_kwargs"][key] != flat
+    port, _upload, stub = glm_servers[body["model"]]
+    status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+    assert status == 200, data
+    assert stub.submitted[-1]["mk"]["chat_template_kwargs"][key] == flat
 
 
 # ── the reply comes back as the Python chat route split it ──────────────────

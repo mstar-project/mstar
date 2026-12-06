@@ -353,8 +353,21 @@ def test_adapter_sends_messages_tools_and_template_switches(tmp_path):
     assert mk["tools"] == [WEATHER] and "tool_choice" not in mk
     assert mk["chat_template_kwargs"] == {"reasoning_effort": "high", "enable_thinking": False}
     assert "enable_thinking" not in mk
+    # a key the template doesn't read reaches the model flat, as on every chat, which logs it as ignored
+    assert (mk["thinking"], mk["tokenize"]) == (False, False)
     p = adapter.make_output_parser(req)
     assert _message(p, "Hi") == {"role": "assistant", "content": "Hi"}  # thinking off
+
+
+def test_a_flat_switch_wins_over_a_nested_one_as_on_every_chat(tmp_path):
+    """`_flatten_template_kwargs`'s rule: GLM-5.2 reasons with a flat ``enable_thinking: true`` beside a nested
+    false, as Qwen3.5 does, and the reply is split as one that reasons."""
+    adapter = adapters.get_adapter("glm52")
+    req = _chat(enable_thinking=True, chat_template_kwargs={"enable_thinking": False, "reasoning_effort": "high"})
+    assert adapter.chat_to_request(req, tmp_path).model_kwargs["chat_template_kwargs"] == {
+        "enable_thinking": True, "reasoning_effort": "high"}
+    message = _message(adapter.make_output_parser(req), "Two plus two.</think>\n\nIt is 4.")
+    assert (message["reasoning_content"], message["content"]) == ("Two plus two.", "It is 4.")
 
 
 @pytest.mark.parametrize("model", ["glm52", "glm5_next"])

@@ -277,18 +277,16 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
         Some(tools) => tool_parameters(tools)?.names,
         None => Vec::new(),
     };
+    // each chat_template_kwargs key onto a flat one, by every chat's rule; the template's keys
+    // then leave the top level, and any other reaches the model flat
+    let nested = template_kwargs_object(mk.shift_remove("chat_template_kwargs"))?;
+    flatten_template_kwargs(mk, nested);
     let facts = template_facts();
-    let reads = |key: &str| facts.template_kwargs.iter().any(|k| k == key);
-    let mut template_kwargs = match mk.shift_remove("chat_template_kwargs").filter(truthy) {
-        None => Map::new(),
-        Some(Value::Object(m)) => m.into_iter().filter(|(k, _)| reads(k)).collect(),
-        Some(_) => return Err("chat_template_kwargs must be an object".to_string()),
-    };
-    for key in &facts.template_kwargs {
-        if let Some(v) = mk.shift_remove(key.as_str()) {
-            template_kwargs.entry(key.clone()).or_insert(v);
-        }
-    }
+    let mut template_kwargs: Map<String, Value> = facts
+        .template_kwargs
+        .iter()
+        .filter_map(|key| mk.shift_remove(key.as_str()).map(|v| (key.clone(), v)))
+        .collect();
     let mut forced = None;
     let required = choice == "required";
     if choice == "none" {

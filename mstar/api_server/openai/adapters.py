@@ -1778,8 +1778,9 @@ class GlmChatAdapter(TextChatAdapter):
 
     ``enable_thinking`` (GLM-5.2 only: GLM-5.3 always reasons, and turning it
     off is a 400), ``reasoning_effort`` and ``clear_thinking`` reach the
-    template, flat in ``extra_body`` or under ``chat_template_kwargs``; other
-    template keys are dropped, as vLLM drops the ones a template does not read.
+    template, flat in ``extra_body`` or under ``chat_template_kwargs``, a flat
+    key winning as on every chat (`_flatten_template_kwargs`); any other key
+    reaches the model flat, which logs it as ignored.
     """
 
     serves_tool_calls = True
@@ -1847,13 +1848,8 @@ class GlmChatAdapter(TextChatAdapter):
         tools = mk.pop("tools", None) or None
         choice = mk.pop("tool_choice", None)
         names = list(glm_chat.tool_parameters(tools)) if tools is not None else []
-        template_kwargs = mk.pop("chat_template_kwargs", None) or {}
-        if not isinstance(template_kwargs, dict):
-            raise ValueError("chat_template_kwargs must be an object")
-        template_kwargs = {k: v for k, v in template_kwargs.items() if k in GLM_TEMPLATE_KWARGS}
-        for key in GLM_TEMPLATE_KWARGS:
-            if key in mk:
-                template_kwargs.setdefault(key, mk.pop(key))
+        _flatten_template_kwargs(mk)
+        template_kwargs = {key: mk.pop(key) for key in GLM_TEMPLATE_KWARGS if key in mk}
         forced = None
         if choice == "none":
             tools = None
