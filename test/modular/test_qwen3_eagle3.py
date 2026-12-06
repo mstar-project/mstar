@@ -269,6 +269,15 @@ def test_a_variant_no_supported_checkpoint_uses_is_refused(layer, top, why):
         Eagle3Config.from_hf({**EAGLE3, "draft_vocab_size": 128})
 
 
+@pytest.mark.parametrize("value", [True, False])
+def test_a_config_must_say_whether_the_drafter_norms_before_its_residual(value):
+    """Readers default an unset ``norm_before_residual`` differently, so a config that doesn't say is refused."""
+    unset = {key: setting for key, setting in EAGLE3.items() if key != "norm_before_residual"}
+    with pytest.raises(ValueError, match="no norm_before_residual"):
+        Eagle3Config.from_hf(unset)
+    assert Eagle3Config.from_hf({**unset, "norm_before_residual": value}).norm_before_residual is value
+
+
 def test_k_past_the_trained_depth_warns_and_drafts(caplog):
     config = Eagle3Config.from_hf(EAGLE3)
     with caplog.at_level(logging.WARNING):

@@ -97,6 +97,11 @@ class Eagle3Config:
         problems += [flag for flag in _REFUSED_FLAGS if flags.get(flag)]
         if layer.get("attention_bias") or layer.get("mlp_bias"):
             problems.append("attention or MLP biases")
+        if "norm_before_residual" not in hf:
+            # Readers default it differently (vLLM's speculators loader to true, its EAGLE-3 layer to false), and the
+            # wrong one keeps the drafter's weights but drafts little that's accepted (tau 2.11 against 1.13 on
+            # RedHatAI/Qwen3-8B-speculator.eagle3, which sets it true).
+            problems.append("no norm_before_residual, which the drafter was trained with or without")
         if layer.get("hidden_act", "silu") != "silu":
             problems.append(f"hidden_act {layer['hidden_act']!r}")
         for key in ("rope_scaling", "rope_parameters"):
@@ -115,8 +120,7 @@ class Eagle3Config:
             rope_theta=float(rope.get("rope_theta", layer.get("rope_theta", 10_000.0))),
             vocab_size=layer["vocab_size"], draft_vocab_size=hf.get("draft_vocab_size") or layer["vocab_size"],
             target_hidden_size=hf.get("target_hidden_size") or hidden,
-            # the speculators library's default
-            norm_before_residual=bool(hf.get("norm_before_residual", True)),
+            norm_before_residual=bool(hf["norm_before_residual"]),
             taps=None if taps is None else tuple(int(t) for t in taps),
             trained_depth=max(depths) if depths else None,
         )
