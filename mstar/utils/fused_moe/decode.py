@@ -298,12 +298,14 @@ def _down_kernel(
         tl.store(out + t * H + n, tl.sum(acc, 1).to(out.dtype.element_ty))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _router_logits_kernel(x, w, part, T, E: tl.constexpr, H: tl.constexpr, TB: tl.constexpr,
                           BE: tl.constexpr, S: tl.constexpr, BK: tl.constexpr,
                           IEEE: tl.constexpr, PDL: tl.constexpr):
     """Program (expert block, K split): fp32 partial router logits ``x @ w.T`` for all
-    tokens. IEEE: an fp32 operand, so the dot runs in fp32 instead of bf16."""
+    tokens. IEEE: an fp32 operand, so the dot runs in fp32 instead of bf16. T isn't
+    specialized on, so TB (T's power of two) is the compile key, as the grouped kernels'
+    is: 33 tokens reuse 64's kernel instead of compiling mid-request."""
     if PDL:
         gdc_launch_dependents()
     pid = tl.program_id(0)
@@ -324,7 +326,7 @@ def _router_logits_kernel(x, w, part, T, E: tl.constexpr, H: tl.constexpr, TB: t
              mask=(t[:, None] < T) & (e[None, :] < E))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _router_topk_kernel(part, bias, w_out, id_out, T, scale,
                         E: tl.constexpr, EP: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
                         S: tl.constexpr, NORM: tl.constexpr, SOFTMAX: tl.constexpr,
