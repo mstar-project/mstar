@@ -33,6 +33,15 @@ export const modelCards = [
     outputs: ["text"],
   },
   {
+    name: "DeepSeek-OCR",
+    vendor: "DeepSeek",
+    logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6538815d1bdb3c40db94fbfa/xMBly9PUMphrFVMxLX4kq.png",
+    href: "/models/deepseek-ocr",
+    blurb: "Reads page images as plain text or markdown on one GPU.",
+    inputs: ["text", "image"],
+    outputs: ["text"],
+  },
+  {
     name: "Ripple-65B",
     vendor: "ricursiveAI",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/6a050582fa92afcd53714245/NsbOPEPpqLuSzDIpl5Xm7.png",
