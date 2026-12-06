@@ -32,6 +32,7 @@ from mstar.engine.state import (
     sample,
     settle,
 )
+from mstar.model.components.mtp_prefill import next_ids
 from mstar.model.glm5_next.config import (
     COUNT,
     INDEX_KEYS,
@@ -76,20 +77,6 @@ def prefill_token_buckets(config: Glm5NextModelConfig, batch_sizes: Sequence[int
 
 # a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
 MTP_NEXT = "mtp_next"
-
-
-def _real_row_values(last: torch.Tensor, values: torch.Tensor) -> torch.Tensor:
-    """``values`` with each padding row's entry replaced by that of the row it repeats.
-
-    A padding row repeats the previous row's last index (``_last_rows``), so a scatter at
-    ``last`` writes two values to one position; this makes them the same one. Device ops
-    only, so a captured replay runs it too.
-    """
-    n = last.shape[0]
-    starts = torch.ones(n, dtype=torch.bool, device=last.device)
-    starts[1:] = last[1:] != last[:-1]
-    rows = torch.where(starts, torch.arange(n, device=last.device), 0)
-    return values.index_select(0, torch.cummax(rows, 0).values)
 
 
 def _shard_best(local: torch.Tensor, first_id: int) -> torch.Tensor:
@@ -519,13 +506,10 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         elsewhere). It fills the MTP layer's KV plane and drafts d1 from each request's last row,
         which the chunk ending the prompt drafts again, and opens the reply's ``budget``."""
         lm = self.language_model
-        # roll, not a shifted copy into empty memory: a captured bucket's last slot is
-        # padding, and every slot must hold a valid id for the embedding
-        nxt = torch.roll(input_ids, -1)
-        paired = _real_row_values(last, new_tokens).to(nxt.dtype)
+        paired = new_tokens.to(input_ids.dtype)
         if mtp_next is not None:
-            paired = torch.where(mtp_next >= 0, mtp_next.to(nxt.dtype), paired)
-        nxt.index_copy_(0, last, paired)
+            paired = torch.where(mtp_next >= 0, mtp_next.to(input_ids.dtype), paired)
+        nxt = next_ids(input_ids, last, paired)
         embeds = lm.model.embed_tokens(nxt) * mtp_keep[:, None]
         self._mtp_seed(lm.mtp(embeds, hidden).index_select(0, last), new_tokens.long(),
                        None if budget is None else budget.view(-1, 2))
