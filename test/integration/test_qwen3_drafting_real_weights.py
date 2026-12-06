@@ -14,6 +14,9 @@ fp32 reference are `test_qwen3_real_weights`'s.
   runs on differs at its end, by its stop token. A drafter that kept a wrong entry, seed or token map drafts what the
   target rejects, so its mean accepted length falls.
 - Each drafter's mean accepted length over the run, tau = (accepted + verify rows) / verify rows, reaches its floor.
+- EAGLE-3 as shipped (``draft.mode: auto``) also serves every prompt sampled, at ``SAMPLING``: each reply has
+  tokens and fits the output length, at most half are plain's greedy ones, and tau reaches ``SAMPLED_TAU``. No
+  parity check: a sampled reply has no one right answer to compare against.
 
 Skips unless CUDA, transformers and prometheus_client are present and the target's and the drafter's checkpoints are
 fully cached; it never downloads.
@@ -69,6 +72,11 @@ DRAFTERS = [
     Drafter("eagle3-async-tp2", "configs/qwen3_8b_eagle3.yaml", _EAGLE3, 2.0, "asynchronous", tp=2),
 ]
 SPEC_COUNTERS = ("mstar_spec_accepted_tokens_total", "mstar_spec_verify_rows_total")
+# EAGLE-3 sampled: one seed for every prompt, the checkpoint's other sampling defaults
+SAMPLING = {"temperature": 0.7, "seed": 1205}
+# the least mean accepted length sampled: about 85% of an H200's 2.34 over these prompts, where a verify that rejects
+# every draft sits at 1
+SAMPLED_TAU = 2.0
 
 
 def _plain_module():
@@ -105,10 +113,10 @@ def _counts(url: str) -> tuple[float, float]:
     return total(SPEC_COUNTERS[0]), total(SPEC_COUNTERS[1])
 
 
-def _reply(url: str, prompt: str) -> list[int]:
-    """One streamed greedy reply's token ids."""
+def _reply(url: str, prompt: str, sampling: dict | None = None) -> list[int]:
+    """One streamed reply's token ids: greedy, or as ``sampling`` sets."""
     kwargs = {"max_output_tokens": plain.TOKENS, "enable_thinking": False, "return_token_ids": True,
-              "temperature": 0}
+              **(sampling or {"temperature": 0})}
     data = {"text": prompt, "output_modalities": "text", "streaming": "true", "model_kwargs": json.dumps(kwargs)}
     r = requests.post(url + "/generate", data=data, stream=True, timeout=900)
     r.raise_for_status()
@@ -122,9 +130,9 @@ def _reply(url: str, prompt: str) -> list[int]:
     return ids
 
 
-def _serve(tmp_path: Path, config: str, mode: str | None = None, tp: int = 1) -> _Run:
+def _serve(tmp_path: Path, config: str, mode: str | None = None, tp: int = 1, sampling: dict | None = None) -> _Run:
     """``config``, as shipped or with its draft ``mode`` replaced and the LLM on ``tp`` tensor-parallel GPUs, each
-    prompt answered on its own, in order."""
+    prompt answered on its own, in order, greedily or as ``sampling`` sets."""
     server = plain._server_module()
     log = tmp_path / f"{Path(config).stem}.log"
     path = REPO / config
@@ -143,7 +151,7 @@ def _serve(tmp_path: Path, config: str, mode: str | None = None, tp: int = 1) ->
     ]
     with server.Server(REPO, path, log, command=command, env={"HF_HUB_OFFLINE": "1"}) as url:
         before = _counts(url)
-        replies = [_reply(url, p) for _, p in plain.ALL_PROMPTS]
+        replies = [_reply(url, p, sampling) for _, p in plain.ALL_PROMPTS]
         after = _counts(url)
     return _Run(replies, (after[0] - before[0], after[1] - before[1]))
 
@@ -218,3 +226,23 @@ def test_drafts_are_accepted(drafted):
     tau = (accepted + rows) / rows
     print(f"{drafter.id}: tau {tau:.3f} over {rows:.0f} verify rows")
     assert tau >= drafter.tau, f"{drafter.id}: mean accepted length {tau:.3f} under {drafter.tau}"
+
+
+def test_eagle3_sampled_serves_and_its_drafts_are_accepted(plain_runs, tmp_path_factory):
+    if not plain._snapshot(_EAGLE3):
+        pytest.skip(f"{_EAGLE3} is not fully cached")
+    pytest.importorskip("prometheus_client")
+    # a short directory: the server's IPC sockets live under it, within the socket path limit
+    run = _serve(tmp_path_factory.mktemp("eagle3-sampled"), "configs/qwen3_8b_eagle3.yaml", sampling=SAMPLING)
+    lengths = [len(reply) for reply in run.replies]
+    assert all(0 < n <= plain.TOKENS for n in lengths), f"reply lengths {lengths}, past 0 to {plain.TOKENS}"
+    greedy = plain_runs(1).replies
+    same = sum(a == b for a, b in zip(run.replies, greedy, strict=True))
+    print(f"eagle3-sampled: {same}/{len(greedy)} replies are plain's greedy ones")
+    # a temperature that never reached the sampler leaves nearly every reply plain's: all but a near tie's
+    assert same <= len(greedy) // 2, f"{same}/{len(greedy)} sampled replies are plain's greedy ones"
+    accepted, rows = run.counts
+    assert rows > 0, "no verify step ran"
+    tau = (accepted + rows) / rows
+    print(f"eagle3-sampled: tau {tau:.3f} over {rows:.0f} verify rows")
+    assert tau >= SAMPLED_TAU, f"sampled mean accepted length {tau:.3f} under {SAMPLED_TAU}"
