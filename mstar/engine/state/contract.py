@@ -132,8 +132,9 @@ class Causal(Mask):
 
 @dataclass(frozen=True)
 class Window(Mask):
-    """Sees {k : q - size < k <= q}. A read through `Attend` may pass ``distance_bias``, (rows, q_heads, T, size), whose
-    entry d is added to the score of the key at distance d before the op's scale."""
+    """Sees {k : q - size < k <= q}. On a bounded array, a read through `Attend` may pass ``distance_bias``, (rows,
+    q_heads, T, size), whose entry d is added to the score of the key at distance d before the op's scale; on a paged
+    array the `Attend` declares a bias instead (`Attend.position_bias`), added after it."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -284,16 +285,33 @@ class Op:
 
 @dataclass(frozen=True)
 class Attend(Op):
+    """Attention with the model's query heads. With ``position_bias=(R, E)``, each read also passes the two factors of
+    a learned relative position: ``bias_query``, (tokens, q_heads, R), and ``bias_table``, (R, E). The score of the key
+    at distance d (the query's position minus the key's) gains ``bias_query[t, h] @ bias_table[:, d]`` after
+    ``scale``, for d < E, and nothing past. With ``sinks``, each read passes ``sinks``, (tokens, q_heads): one more
+    logit per query that joins the softmax and weighs no value. Either one runs only on an array that keeps entries in
+    pages, through `Causal` or `Window`."""
+
     reads = ("k", "v")
     q_heads: int    # a multiple of the heads of the entry's k and v
     _: KW_ONLY
     scale: float | None = None    # the softmax scale; None: head_dim ** -0.5
+    position_bias: tuple[int, int] | None = None    # (rank, distances) of each read's bias; None: no bias
+    sinks: bool = False    # each read passes a sink logit per query and head
 
     def check(self, where: str, entry: Entry) -> None:
         if not _is_positive(self.q_heads):
             raise ValueError(f"{where}.q_heads must be a positive int, got {self.q_heads!r}")
         if self.scale is not None and not (type(self.scale) in (int, float) and self.scale > 0):
             raise ValueError(f"{where}.scale must be None or a positive number, got {self.scale!r}")
+        if self.position_bias is not None and not (
+            type(self.position_bias) is tuple and len(self.position_bias) == 2
+            and all(_is_positive(n) for n in self.position_bias)
+        ):
+            raise ValueError(f"{where}.position_bias must be None or (rank, distances), two positive ints, got "
+                             f"{self.position_bias!r}")
+        if type(self.sinks) is not bool:
+            raise ValueError(f"{where}.sinks must be a bool, got {self.sinks!r}")
         k, v = entry.tensors["k"], entry.tensors["v"]
         if len(k.shape) != 2 or len(v.shape) != 2 or k.shape[0] != v.shape[0]:
             raise ValueError(f"{where}: Attend needs entry fields k (h, d_k) and v (h, d_v)")
@@ -302,6 +320,12 @@ class Attend(Op):
                              f"got {k.dtype}, {v.dtype} and {k.shard}, {v.shard}")
         if self.q_heads % k.shape[0]:
             raise ValueError(f"{where}: q_heads {self.q_heads} is not a multiple of k's {k.shape[0]} heads")
+
+    @property
+    def read_args(self) -> frozenset[str]:
+        """The arguments beyond ``q`` that each read through this op passes."""
+        return frozenset(({"bias_query", "bias_table"} if self.position_bias is not None else set())
+                         | ({"sinks"} if self.sinks else set()))
 
 
 @dataclass(frozen=True, kw_only=True)
