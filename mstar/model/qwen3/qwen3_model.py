@@ -160,7 +160,8 @@ class Qwen3Model(DeclaredDecoderModel):
                 KV_CACHE, nodes=nodes, layers=layers,
                 entry=KVEntry(heads=cfg.num_key_value_heads, head_dim=cfg.head_dim),
                 max_len=cfg.max_position_embeddings, positions=Positions(rope=Rope(theta=cfg.rope_theta)),
-                reads=reads, verify_span=k + 1,
+                # the drafter's context at a position projects the taps there, which read no later token
+                reads=reads, verify_span=k + 1, lookahead=0,
             ),
             # a verify step draws once per row and can't penalize each draft by the ones before it
             Sampler(

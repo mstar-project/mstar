@@ -525,6 +525,12 @@ class Array:
     A Value with ``largest`` is sized: its fields' `Size` axes take each request's sizes from its layout, and the
     engine holds each request's tensors from admission to its end. A request whose fields take more bytes than at
     ``largest`` is refused at intake, whatever each size is.
+    An append-only array whose entry at a position is computed from the tokens up to ``lookahead`` positions past it,
+    as a layer that embeds the next token beside its own position's hidden state is (EAGLE-3, MTP), declares that. Its
+    pool names each cached page by the key through the last token the page's entries read, so a prefix hit takes a
+    page only from a request whose tokens agree that far, and a page whose entries read past its prompt is never
+    shared. Its keys stop at the prompt. An array that verifies and keys its prompt declares it, 0 included, since the
+    layers that read ahead are drafters', which join a verifying array.
     """
 
     name: str
@@ -542,6 +548,7 @@ class Array:
     kept_windows: Mapping[str, "KeptWindow"] = EMPTY   # with max_len None: by read key, each kept window's base
     verify_span: int = 1    # the most entries one verify step adds per row (1: no verify step)
     largest: Mapping[str, int] = EMPTY    # a sized Value: the sizes of the request whose fields take the most bytes
+    lookahead: int | None = None    # how far past its own position an entry reads tokens (None: undeclared, as 0)
 
     def __post_init__(self):
         object.__setattr__(self, "largest", FrozenMap(self.largest))
@@ -566,6 +573,10 @@ class Array:
             raise ValueError(f"{where}.verify_span must be a positive int, got {self.verify_span!r}")
         if self.verify_span > 1 and self.max_len == 0:
             raise ValueError(f"{where}.verify_span: max_len 0 keeps nothing for a verify step to settle")
+        if not (self.lookahead is None or type(self.lookahead) is int and self.lookahead >= 0):
+            raise ValueError(f"{where}.lookahead must be None or an int >= 0, got {self.lookahead!r}")
+        if self.lookahead and (self.rewritable or self.max_len == 0):
+            raise ValueError(f"{where}.lookahead: only an append-only array that keeps its entries has prefix pages")
         self._check_entry()
         self._check_starts()
         for key, read in self.reads.items():

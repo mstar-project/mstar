@@ -51,6 +51,7 @@ SNAPSHOT = {
         ["kept_windows", "KEYWORD_ONLY", '{}'],
         ["verify_span", "KEYWORD_ONLY", '1'],
         ["largest", "KEYWORD_ONLY", '{}'],
+        ["lookahead", "KEYWORD_ONLY", 'None'],
     ],
     "ArrayStep": [
         ["segments", "KEYWORD_ONLY", 'None'],
