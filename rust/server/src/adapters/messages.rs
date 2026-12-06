@@ -185,16 +185,27 @@ pub(super) fn text_chat(
 /// value refuses the request.
 pub(super) fn template_kwargs_chat(req: &ChatCompletionRequest, upload_dir: &Path, allow_remote: bool) -> Result<SubmitArgs, String> {
     let mut req = req.clone();
-    let template_kwargs = match req.extra.remove("chat_template_kwargs") {
-        Some(Value::Object(m)) => m,
-        Some(v) if truthy(&v) => return Err("chat_template_kwargs must be an object".to_string()),
-        _ => Map::new(),
-    };
+    let template_kwargs = template_kwargs_object(req.extra.remove("chat_template_kwargs"))?;
     let mut args = text_chat(&req, upload_dir, allow_remote)?;
-    for (key, value) in template_kwargs {
-        set_default(&mut args.model_kwargs, &key, value);
-    }
+    flatten_template_kwargs(&mut args.model_kwargs, template_kwargs);
     Ok(args)
+}
+
+/// A request's `chat_template_kwargs`: an object, or nothing where it is unset or falsy.
+pub(super) fn template_kwargs_object(value: Option<Value>) -> Result<Map<String, Value>, String> {
+    match value {
+        Some(Value::Object(m)) => Ok(m),
+        Some(v) if truthy(&v) => Err("chat_template_kwargs must be an object".to_string()),
+        _ => Ok(Map::new()),
+    }
+}
+
+/// `_flatten_template_kwargs`: each `chat_template_kwargs` key onto a flat one in `mk`, which
+/// wins. Every chat that reads them goes through here, so all read them by one rule.
+pub(super) fn flatten_template_kwargs(mk: &mut Map<String, Value>, template_kwargs: Map<String, Value>) {
+    for (key, value) in template_kwargs {
+        set_default(mk, &key, value);
+    }
 }
 
 /// `TextChatAdapter.chat_to_request`: text-only LLMs, which refuse what they
@@ -265,12 +276,19 @@ const CHAT_ENVELOPE_FIELDS: [&str; 6] =
 /// call. The rules are `_refuse_unserved_chat` in
 /// `api_server/openai/adapters.py`. `mk` is the request's passthrough; an off
 /// value of one of these fields (`logprobs: false`, `tools: []`) is dropped
-/// from it, before any `chat_template_kwargs` key is merged in.
-pub(super) fn refuse_unserved_chat(req: &ChatCompletionRequest, mk: &mut BTreeMap<String, Value>) -> Result<(), String> {
+/// from it, before any `chat_template_kwargs` key is merged in. An adapter
+/// that serves tool calls keeps the tool fields and `parallel_tool_calls` and
+/// checks them itself; one that serves stop strings takes `stop`.
+pub(super) fn refuse_unserved_chat(
+    req: &ChatCompletionRequest,
+    mk: &mut BTreeMap<String, Value>,
+    serves_tool_calls: bool,
+    serves_stop_strings: bool,
+) -> Result<(), String> {
     if let Some(n) = req.n.filter(|&n| n != 1) {
         return Err(format!("n={n}: this model returns one choice"));
     }
-    if req.stop.as_ref().is_some_and(truthy) {
+    if !serves_stop_strings && req.stop.as_ref().is_some_and(truthy) {
         return Err(
             "stop sequences are not supported; the reply ends at a stop token or max_tokens".to_string(),
         );
@@ -307,16 +325,23 @@ pub(super) fn refuse_unserved_chat(req: &ChatCompletionRequest, mk: &mut BTreeMa
         Some(Value::String(c)) => c != "none" && c != "auto",
         Some(_) => true,
     };
-    if (listed("tools") && !says_none("tool_choice"))
-        || (listed("functions") && !says_none("function_call"))
-        || choice
-        || function_call
+    if !serves_tool_calls
+        && ((listed("tools") && !says_none("tool_choice"))
+            || (listed("functions") && !says_none("function_call"))
+            || choice
+            || function_call)
     {
         return Err("tool calling is not supported for this model".to_string());
     }
-    let off = ["best_of", "response_format", "tools", "tool_choice", "functions", "function_call"];
-    for name in UNSERVED_CHAT_FIELDS.iter().chain(&off).chain(&CHAT_ENVELOPE_FIELDS) {
+    let tool_fields: &[&str] =
+        if serves_tool_calls { &[] } else { &["tools", "tool_choice", "functions", "function_call"] };
+    for name in UNSERVED_CHAT_FIELDS.iter().chain(&["best_of", "response_format"]).chain(tool_fields) {
         mk.remove(*name);
+    }
+    for name in CHAT_ENVELOPE_FIELDS {
+        if !(serves_tool_calls && name == "parallel_tool_calls") {
+            mk.remove(name);
+        }
     }
     Ok(())
 }
