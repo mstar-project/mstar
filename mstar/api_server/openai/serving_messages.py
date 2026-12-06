@@ -434,12 +434,17 @@ def prompt_tokens(model, text, input_modalities, output_modalities, prompt_parts
                                      **(model_kwargs or {}))
 
 
-def _stop(finish: reply.Finish) -> dict:
+def _stop(finish: reply.Finish, called: bool) -> dict:
     """``stop_reason`` and ``stop_sequence``: a stop sequence that ended the reply
     is the reason, after a whole call too, as Anthropic gives a ``stop_sequence``
-    with that reason only."""
+    with that reason only. A model that ended its reply inside a call, which goes
+    out in neither form (``Finish.cut_call``), after a whole one that went out
+    (``called``) stopped for that tool: Anthropic pairs a ``tool_use`` block with
+    that reason only, and a client runs tools on it."""
     if finish.stop_string is not None:
         return {"stop_reason": "stop_sequence", "stop_sequence": finish.stop_string}
+    if finish.cut_call and finish.reason == "stop" and called:
+        return {"stop_reason": "tool_use", "stop_sequence": None}
     return {"stop_reason": _STOP_REASONS.get(finish.reason, "end_turn"), "stop_sequence": None}
 
 
@@ -465,7 +470,7 @@ def _message(model_name, request_id, events, omit_thinking=False) -> dict:
         "role": "assistant",
         "model": model_name,
         "content": content,
-        **_stop(finish),
+        **_stop(finish, any(block["type"] == "tool_use" for block in content)),
         "usage": {"input_tokens": finish.usage.prompt, "output_tokens": finish.usage.completion},
     }
 
@@ -482,6 +487,7 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
     block = None  # the open block's kind: "thinking", "text" or "tool_use"
     index = -1
     held: list[str] = []  # the open tool_use block's events, until its call is whole
+    called = False  # a tool_use block went out
 
     def start() -> str:
         nonlocal started
@@ -502,9 +508,10 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
 
     def close_block() -> list[str]:
         """The open block's end, after its held events: the next block, or a finish, makes its call whole."""
-        nonlocal block
+        nonlocal block, called
         if block is None:
             return []
+        called = called or block == "tool_use"
         out = [*held, *([delta({"type": "signature_delta", "signature": ""})] if block == "thinking" else [])]
         held.clear()
         block = None
@@ -527,7 +534,7 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
                     held.clear()  # the reply ended inside the call: it never went out
                     block = None
                 out += close_block()
-                out.append(sse({"type": "message_delta", "delta": _stop(e),
+                out.append(sse({"type": "message_delta", "delta": _stop(e, called),
                                 "usage": {"output_tokens": e.usage.completion}}, "message_delta"))
                 out.append(sse({"type": "message_stop"}, "message_stop"))
             elif "reasoning_content" in e:

@@ -29,6 +29,8 @@ pub struct MessageReply {
     /// block, or a finish that did not cut it (`Finish::cut_call`). A client would
     /// run what it has of a cut call, so one never goes out.
     held: Vec<SseEvent>,
+    /// A `tool_use` block went out (`stop`).
+    called: bool,
 }
 
 impl MessageReply {
@@ -40,6 +42,7 @@ impl MessageReply {
             open: None,
             index: -1,
             held: Vec::new(),
+            called: false,
         }
     }
 
@@ -47,6 +50,7 @@ impl MessageReply {
     fn close(&mut self, out: &mut Vec<SseEvent>) {
         out.append(&mut self.held);
         if let Some(block) = self.open.take() {
+            self.called |= block == Block::ToolUse;
             if block == Block::Thinking {
                 out.push(self.delta(json!({"type": "signature_delta", "signature": ""})));
             }
@@ -89,13 +93,18 @@ fn event(name: &'static str, data: Value) -> SseEvent {
 
 /// `stop_reason` and `stop_sequence`: a stop sequence that ended the reply is
 /// the reason, after a whole call too, as Anthropic gives a `stop_sequence`
-/// with that reason only.
-fn stop(finish: &Finish) -> (&'static str, Value) {
+/// with that reason only. A model that ended its reply inside a call, which
+/// goes out in neither form (`Finish::cut_call`), after a whole one that went
+/// out (`called`) stopped for that tool: Anthropic pairs a `tool_use` block
+/// with that reason only, and a client runs tools on it. `_stop` in
+/// `serving_messages.py`.
+fn stop(finish: &Finish, called: bool) -> (&'static str, Value) {
     if let Some(sequence) = &finish.stop_string {
         return ("stop_sequence", Value::from(sequence.as_str()));
     }
     let reason = match finish.reason {
         FinishReason::ToolCalls => "tool_use",
+        FinishReason::Stop if finish.cut_call && called => "tool_use",
         FinishReason::Length => "max_tokens",
         FinishReason::Stop => "end_turn",
     };
@@ -132,9 +141,10 @@ impl WireFormat for MessageReply {
                 }
             }
         }
+        let called = content.iter().any(|block| block["type"] == "tool_use");
         let (reason, sequence, usage) = match events.last() {
             Some(Event::Finish(f)) => {
-                let (reason, sequence) = stop(f);
+                let (reason, sequence) = stop(f, called);
                 (reason, sequence, f.usage)
             }
             _ => ("end_turn", Value::Null, Default::default()),
@@ -163,7 +173,7 @@ impl WireFormat for MessageReply {
                         self.open = None;
                     }
                     self.close(&mut out);
-                    let (reason, sequence) = stop(f);
+                    let (reason, sequence) = stop(f, self.called);
                     out.push(event("message_delta", json!({"type": "message_delta",
                         "delta": {"stop_reason": reason, "stop_sequence": sequence},
                         "usage": {"output_tokens": f.usage.completion}})));
@@ -284,6 +294,20 @@ mod tests {
             body["usage"],
             json!({"input_tokens": 11, "output_tokens": 3})
         );
+    }
+
+    #[test]
+    fn a_model_that_ends_inside_a_call_after_a_whole_one_stopped_for_the_tool() {
+        // the whole call goes out, the cut one in neither form; the reason pairs with the tool_use block
+        for (calls, reason) in [(2, "tool_use"), (1, "end_turn")] {
+            let mut events = vec![Event::Start { prompt_tokens: 11 }];
+            events.extend((0..calls).map(|_| call(r#"{"a": 1}"#)));
+            events.push(cut(FinishReason::Stop));
+            let stream = reply().stream(&events);
+            let delta = stream.iter().find(|e| e.name == Some("message_delta")).unwrap();
+            assert!(delta.data.contains(&format!(r#""stop_reason":"{reason}""#)), "{calls}: {}", delta.data);
+            assert_eq!(reply().body(&events)["stop_reason"], reason, "{calls}");
+        }
     }
 
     #[test]
