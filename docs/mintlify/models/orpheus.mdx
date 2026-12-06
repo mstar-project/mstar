@@ -1,0 +1,91 @@
+---
+title: "Orpheus"
+description: "Choose a preset speaker and size the one- or two-GPU deployment."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/orpheus" />
+
+Choose Orpheus for English speech in one of eight preset voices. The service streams audio as the language model produces codec tokens.
+
+Orpheus is a Llama 3.2 3B LLM that writes audio tokens, seven per audio frame, and a SNAC codec decoder that turns them into 24 kHz audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token" }] },
+    { name: "snac_decoder", role: "dec",
+      walks: [{ name: "snac_chunk", note: "once per window", out: "audio" }] },
+  ]}
+  edges={[{ from: "LLM", to: "snac_decoder", kind: "stream" }]}
+/>
+
+## Deploy {#serve}
+
+Request access to both Hugging Face repositories, [the fine-tuned weights](https://huggingface.co/canopylabs/orpheus-3b-0.1-ft) and [the pretrained tokenizer](https://huggingface.co/canopylabs/orpheus-3b-0.1-pretrained).
+
+<a id="run-orpheus"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="orpheus" request="synthesize" checkpoints={[
+  {"key": "orpheus", "label": "orpheus-3b-0.1-ft", "anchor": "run-orpheus", "weights": "https://huggingface.co/canopylabs/orpheus-3b-0.1-ft",
+   "configs": [
+     {"file": "orpheus_colocated.yaml", "gpus": 1, "name": "Default", "layout": "LLM and SNAC on one GPU"},
+     {"file": "orpheus.yaml", "gpus": 2, "name": "Decoder apart", "layout": "LLM on GPU 0, SNAC on GPU 1", "use": "The decoder runs off the LLM's GPU."},
+     {"file": "orpheus_pd_disaggregated.yaml", "gpus": 2, "name": "Prefill and decode apart", "layout": "Prefill on GPU 0, decode on GPU 1"},
+     {"file": "orpheus_tp2.yaml", "gpus": 2, "name": "TP2", "layout": "LLM at TP2"}]}
+]} />
+
+`mstar serve orpheus` loads `orpheus_colocated.yaml`, not `orpheus.yaml`. Start a two-GPU config with `mstar serve orpheus --config configs/orpheus_tp2.yaml --gpus 0,1`.
+
+## Send a request {#request}
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='tara',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "tara"}' -o reply.wav
+```
+
+## Settings and defaults {#options}
+
+Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature` and `top_p` go in `extra_body`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voice` | `tara` | One of the eight voices. |
+| `temperature`, `top_p`, `top_k` | 0.6, 0.8, 0 (off) | Sampling. The checkpoint's `generation_config.json` is Llama's chat preset, so only its `do_sample` is read. |
+| `repetition_penalty`, `penalize_prompt` | 1.3, `true` | With `penalize_prompt: false` the penalty counts generated tokens only. |
+| `max_output_tokens` | 2048 | Audio tokens. 2048 are about 25 s of speech. |
+| `sentence_chunking` | on from 250 characters | `/v1/audio/speech` synthesizes longer input as sentence chunks of about 200 characters. `false` sends it whole. |
+
+Deployment `model_kwargs`: `snac_chunk_schedule` (default `[4, 2, 2, 2]`) and `snac_chunk_frames` (4) set how many 7-token frames each streamed SNAC chunk takes.
+
+## Limits {#limits}
+
+- Text input only.
+- An unknown `voice` gets a 400 that lists the voices.
+- `/v1/audio/speech` input that splits into more than 32 sentence chunks, about 6,400 characters, gets a 400.
+- The LM head computes only the audio-token rows, so sampling renormalizes over them, and sampled output is not identical to the reference's.

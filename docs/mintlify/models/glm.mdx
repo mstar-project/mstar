@@ -1,0 +1,112 @@
+---
+title: "GLM-5.2 and GLM-5.3-Flash"
+description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/glm" />
+
+Both GLM checkpoints serve text-only chat on eight GPUs. Pick `glm52` for GLM-5.2 FP8 or `glm5_next` for GLM-5.3-Flash. The latter combines multi-head latent attention (MLA) with recurrent Kimi Delta Attention (KDA), so its concurrency depends on both KV pages and KDA slots. The default `glm5_next_tp8.yaml` caps concurrent requests at 64 to fit its recurrent-state pool.
+
+GLM-5.2 uses MLA, which caches one compressed KV head per token, with DSA, a sparse attention whose indexer picks at most `index_topk` (2048) earlier tokens for each query. Both checkpoints include a multi-token prediction (MTP) layer, which the `_mtp` configs use to draft tokens.
+
+<Warning>
+The default configs hold a request's prompt and output to 2048 tokens together. `glm52_tp8_longctx.yaml` decodes up to 8192 tokens, but its prompt must still fit in 2048. `glm5_next` has no long-context config.
+</Warning>
+
+<ModelGraphFigure
+  caption="GLM-5.2"
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+/>
+
+<ModelGraphFigure
+  caption="GLM-5.3-Flash"
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The GLM-5.2 default is sized for eight 141 GB GPUs and roughly 750 GB of weights. The GLM-5.3-Flash default is sized for eight 80 GB GPUs and roughly 306 GB of weights. For local weights set `model_kwargs.checkpoint_path`.
+
+<a id="run-glm52"></a>
+<a id="run-glm5-next"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="glm" request="reply" checkpoints={[
+  {"key": "glm52", "label": "GLM-5.2-FP8", "anchor": "run-glm52", "weights": "https://huggingface.co/zai-org/GLM-5.2-FP8",
+   "configs": [
+     {"file": "glm52_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens, with captured decode."},
+     {"file": "glm52_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step. It serves greedy requests only."},
+     {"file": "glm52_tp8_longctx.yaml", "gpus": 8, "name": "Long context", "layout": "TP8", "use": "Eager DSA decode to 8192 tokens, with at most 24 concurrent requests."}]},
+  {"key": "glm5_next", "label": "GLM-5.3-Flash", "anchor": "run-glm5-next", "weights": "https://huggingface.co/zai-org/GLM-5.3-Flash",
+   "configs": [
+     {"file": "glm5_next_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Contexts up to 2048 tokens."},
+     {"file": "glm5_next_tp8_mtp.yaml", "gpus": 8, "name": "MTP drafting", "layout": "TP8", "use": "The MTP layer drafts 3 tokens per step. It serves greedy requests only."}]}
+]} />
+
+## Send a request {#request}
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+print(client.generate(
+    text='Write a short explanation of a solar eclipse.',
+    output_modalities=('text',),
+).text)
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=Write a short explanation of a solar eclipse.' \
+  --form-string output_modalities=text \
+  --form-string streaming=false \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+text = b"".join(base64.b64decode(chunk["data"]) for chunk in outputs["text"])
+print(text.decode())
+'
+```
+
+## Settings and defaults {#options}
+
+Deployment knobs under `model_kwargs`:
+
+| Knob | Model | Default | Effect |
+|---|---|---|---|
+| `kernels` | `glm52` | `auto` | `auto` runs the tuned kernels, among them the fused fp8 MoE that lets decode capture. `reference` runs the slower reference kernels without graph capture, for checking numerics. |
+| `moe_quant_kernel` | `glm5_next` | `reference`, or `auto` in the shipped configs | The same choice for GLM-5.3-Flash's MoE. |
+| `mtp_num_draft_tokens` | both | 0 | Draft tokens per decode step from the checkpoint's MTP layer. |
+| `dsa_long_context` | `glm52` | `false` | Serve past `index_topk` (2048) up to `model_kwargs.max_seq_len`. `glm5_next` refuses it. |
+| `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
+| `checkpoint_path` | both | | A local checkpoint directory. |
+
+Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.
+
+## Limits {#limits}
+
+- Contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` above 2048 gets a 400, and under MTP so does one past the room the prompt leaves.
+- With `dsa_long_context`, a prompt must still fit in 2048 tokens, and decode runs past it. The path is eager, and it cannot be combined with MTP.
+- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- A `min_p` above 0 is refused, since neither checkpoint sets one.
+- Neither model reports logprobs, so a request that sets `return_logprobs` is refused.

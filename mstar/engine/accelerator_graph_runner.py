@@ -28,11 +28,11 @@ from mstar.engine.accelerator_graph_config import (
     PiecewiseConfigType,
     apply_token_ladders,
 )
-from mstar.engine.node_dtype import node_scope
-from mstar.engine.resources import BucketKey, CGSlotSpec, Resource, SlotLease, StepContext, StepRunner
+from mstar.engine.resources import BucketKey, CGSlotSpec, KVStep, Resource, SlotLease, StepContext, StepRunner
 from mstar.engine.resources.resident import ResidentPlanner
 from mstar.engine.resources.step import PIECEWISE_WALK, lean_subsets
-from mstar.engine.state.adapters import state_steps
+from mstar.engine.state.adapters import check_capture, state_steps
+from mstar.engine.state.calls import ShardHandle
 from mstar.engine.state.contract import EMPTY
 from mstar.model.submodule_base import (
     BatchedModelOutput,
@@ -114,18 +114,28 @@ def blocked_capture_resources(step, resources: Mapping[str, Resource]) -> list[s
     """Return resource keys that prevent capture of the declared step."""
     if step is None:
         return []
-    return sorted(key for key in step.steps if not resources[key].can_capture())
+    return sorted(key for key, part in step.steps.items() if not resources[key].can_capture_step(part))
 
 
-@contextmanager
-def autocast_scope(dtype: torch.dtype | None, device_type: str, node_name: str | None = None):
-    """A forward's autocast scope; ``None`` (``disable_autocast``) runs the
-    submodule in its own dtype and shuts out any ambient autocast.
-    ``node_name`` names the node in implicit-downcast warnings."""
-    with node_scope(node_name, dtype), torch.amp.autocast(
+def placed_combined_pools(step, resources: Mapping[str, Resource]) -> list[str]:
+    """The context-parallel KV pools the declared step combines labels over. A combined plan is
+    label-major, so a replay's padding rows sit between real ones, and attention over a placed pool
+    plans them only after the real rows."""
+    if step is None:
+        return []
+    return sorted(
+        key for key, resource_step in step.steps.items()
+        if isinstance(resource_step, KVStep) and resource_step.combined_labels
+        and resources[key].placement is not None
+    )
+
+
+def autocast_scope(dtype: torch.dtype | None, device_type: str):
+    """A forward's autocast scope; ``None`` (a node whose policy has autocast
+    off) runs the submodule in its own dtypes and shuts out any ambient autocast."""
+    return torch.amp.autocast(
         device_type, enabled=dtype is not None, dtype=dtype or torch.bfloat16
-    ):
-        yield
+    )
 
 
 #: Handles for padding rows. Real handles are >= 0 (they index the worker's rid
@@ -171,7 +181,6 @@ def dummy_metadata(
 
 def capture_into_graph(
     run, pool: AcceleratorGraphPool, device, autocast_dtype, keep_graph: bool = False,
-    node_name: str | None = None,
     stream: Any = None,
 ):
     """Capture ``run`` into a new CUDA graph allocated from ``pool``.
@@ -202,7 +211,7 @@ def capture_into_graph(
     torch.backends.cudnn.benchmark = False
     try:
         with torch.compiler.set_stance("fail_on_recompile"), \
-                autocast_scope(autocast_dtype, backend.device_type, node_name):
+                autocast_scope(autocast_dtype, backend.device_type):
             with backend.capture(graph, pool=pool, stream=stream):
                 output = run()
     except BaseException:
@@ -218,7 +227,7 @@ def capture_into_graph(
 
 def capture_with_static_outputs(
     run, warm_outputs, pool: AcceleratorGraphPool, device, autocast_dtype, keep_graph: bool = False,
-    node_name: str | None = None, stream: Any = None,
+    stream: Any = None,
 ):
     """Capture ``run`` so its outputs land in buffers allocated OUTSIDE ``pool``.
 
@@ -248,7 +257,7 @@ def capture_with_static_outputs(
         return static_outputs
 
     graph, _ = capture_into_graph(
-        captured, pool, device, autocast_dtype, keep_graph, node_name=node_name, stream=stream,
+        captured, pool, device, autocast_dtype, keep_graph, stream=stream,
     )
     return graph, static_outputs
 
@@ -669,6 +678,15 @@ class DummyRowPool:
             self.reset(rids, free=True)
 
 
+def _carried(outputs: BatchedModelOutput, name: str) -> torch.Tensor | None:
+    """The buffer a replay leaves ``name`` in: a stop buffer, else a row output."""
+    for buffers in (outputs.check_stop_buffers, outputs.row_outputs):
+        value = (buffers or {}).get(name)
+        if isinstance(value, torch.Tensor):
+            return value
+    return None
+
+
 @dataclass
 class AcceleratorGraphSlot:
     """One captured graph + the buffers its replay reads and writes.
@@ -726,13 +744,16 @@ class AcceleratorGraphRunner:
         autocast_dtype: torch.dtype | None,
         joint_comm_group: JointGroups,
         num_slots: int,
+        *,
+        head_shards: int,
         enable_nvtx: bool=False,
         device_capability: DeviceCapability | None = None,
         capture_stream: Any = None,
         token_ladders: Mapping[str, Any] | None = None,
         step_tokens: Callable[[str, int], int | None] = lambda walk, max_rows: None,
     ):
-        """``token_ladders``: the serving config's ``prefill_token_buckets``
+        """``head_shards`` is the node's `EngineResourceInfo.head_shards`.
+        ``token_ladders``: the serving config's ``prefill_token_buckets``
         for this node, applied to its packed captures under ``step_tokens``
         ((walk, the capture's widest batch) -> the most tokens the scheduler
         gives such a step, None for no budget; `apply_token_ladders`)."""
@@ -743,10 +764,12 @@ class AcceleratorGraphRunner:
         self._resident: ResidentPlanner | None = None
 
         self._capture_configs: list[AcceleratorGraphConfig] = (
-            submodule.get_accelerator_graph_configs(
-                device, joint_comm_group.world_size
-            )
+            submodule.get_accelerator_graph_configs(device, head_shards)
         )
+        for config in self._capture_configs:
+            check_capture(
+                getattr(submodule, "state_handles", {}), {config.capture_graph_walk, *config.replay_graph_walks},
+            )
         if token_ladders:
             apply_token_ladders(
                 submodule_name, self._capture_configs, token_ladders, step_tokens, self._batch_sizes,
@@ -772,6 +795,8 @@ class AcceleratorGraphRunner:
         # buckets that failed to capture (here or on a peer rank) and run eagerly
         self.dropped_buckets: list[BucketKey] = []
         self._blocked_buckets: list[BucketKey] = []
+        # the configs a resource blocked, which capture nothing, so they neither replay a walk nor cap its batch
+        self._blocked_configs: frozenset[int] = frozenset()
         # set by prepare_for_capture; capture reuses it rather than re-deriving
         self._prepared_slot_specs: list[CGSlotSpec] | None = None
         # bucket -> what it costs, from size_captures
@@ -806,6 +831,9 @@ class AcceleratorGraphRunner:
         # config_idx -> its compiled forward, shared by every bucket of that
         # config so shapes captured twice (once per slot) compile once
         self._compiled_forwards: dict[int, Any] = {}
+        # walk -> how a step of it that repeats carries each loop-back signal
+        # (output -> static input), once ``accept_repeats`` has said it may
+        self._repeat_carries: dict[str, Mapping[str, str]] = {}
 
         # Plan-overlap stream. Lazily created the first time pre_plan
         # is called from StepExecutor's plan thread.
@@ -937,10 +965,19 @@ class AcceleratorGraphRunner:
                         spec.config_idx, self._submodule_name, blocked,
                     )
                     blocked_configs.add(spec.config_idx)
+                # the config's widest capture, as the specs run widest first; one row never pads
+                elif spec.bs > 1 and (pools := placed_combined_pools(step, self._resources)):
+                    raise ValueError(
+                        f"{self._submodule_name}: the capture of {spec.bucket.graph_walk!r} at batch size "
+                        f"{spec.bs} combines labels into one plan, whose padding rows attention over "
+                        f"context-parallel KV pools {pools} can't plan: capture it at batch size 1 only, "
+                        "or turn context_parallel off"
+                    )
             self._blocked_buckets = list(dict.fromkeys(
                 spec.bucket for spec in slot_specs if spec.config_idx in blocked_configs and not spec.bucket.lean
             ))
             self.dropped_buckets = list(self._blocked_buckets)
+            self._blocked_configs = frozenset(blocked_configs)
             slot_specs = [
                 spec for spec in slot_specs
                 if spec.config_idx not in blocked_configs and spec.bucket.lean <= driven[spec.config_idx]
@@ -984,7 +1021,7 @@ class AcceleratorGraphRunner:
                             CaptureCost(warmed.peak, None, warmed.returned, self._num_slots), True,
                             partial(
                                 capture_into_graph, warmed.run, device=self._device,
-                                autocast_dtype=self._autocast_dtype, node_name=self._submodule_name,
+                                autocast_dtype=self._autocast_dtype,
                                 stream=self._capture_stream,
                             ),
                             f"{self._submodule_name} {spec}", self._executables.setdefault(walk, ExecutableMemory()),
@@ -1021,7 +1058,7 @@ class AcceleratorGraphRunner:
                     memory = _capture_thrown_away(
                         partial(
                             capture_into_graph, warmed.run, device=self._device,
-                            autocast_dtype=self._autocast_dtype, node_name=self._submodule_name,
+                            autocast_dtype=self._autocast_dtype,
                             stream=self._capture_stream,
                         ),
                         f"{self._submodule_name} {spec}",
@@ -1223,7 +1260,7 @@ class AcceleratorGraphRunner:
             torch.accelerator.empty_cache()
             graph, output = capture_into_graph(
                 warmed.run, self._memory_pool, self._device, self._autocast_dtype,
-                node_name=self._submodule_name, stream=self._capture_stream,
+                stream=self._capture_stream,
             )
             return self._build_slot_from_capture(
                 output=BatchedModelOutput.coerce(output),
@@ -1340,7 +1377,7 @@ class AcceleratorGraphRunner:
                 # the last forward's peak, not the first's: that one may compile and autotune
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
-                with autocast_scope(self._autocast_dtype, self._device.type, self._submodule_name):
+                with autocast_scope(self._autocast_dtype, self._device.type):
                     returned = _tensor_bytes(run_forward())
                 peak = torch.accelerator.max_memory_allocated(self._device) - live
                 # back to a clean stream state so the re-plan below (and the
@@ -1531,7 +1568,7 @@ class AcceleratorGraphRunner:
         """Whether any capture replays this walk."""
         return any(
             graph_walk in config.replay_graph_walks
-            for config in self._capture_configs
+            for i, config in enumerate(self._capture_configs) if i not in self._blocked_configs
         )
 
     def max_batch_size_for(self, graph_walk: str) -> int | None:
@@ -1540,11 +1577,12 @@ class AcceleratorGraphRunner:
         A config that opts out of capping captures only an acceleration subset
         of batch sizes — larger batches run eager rather than being split — so
         it does not constrain the batch. With every config for the walk opting
-        out, nothing here caps it.
+        out, nothing here caps it. A config a resource blocked captured nothing,
+        and caps nothing either.
         """
         capped = [
-            max(self._batch_sizes(config)) for config in self._capture_configs
-            if graph_walk in config.replay_graph_walks
+            max(self._batch_sizes(config)) for i, config in enumerate(self._capture_configs)
+            if i not in self._blocked_configs and graph_walk in config.replay_graph_walks
             and config.caps_eager_batch_size and self._batch_sizes(config)
         ]
         return max(capped) if capped else None
@@ -1612,6 +1650,10 @@ class AcceleratorGraphRunner:
 
     def slot_for(self, lease: SlotLease) -> AcceleratorGraphSlot:
         return self._buckets[lease.bucket].slots[lease.slot]
+
+    @property
+    def capture_configs(self) -> list[AcceleratorGraphConfig]:
+        return self._capture_configs
 
     def config_for(self, lease: SlotLease) -> AcceleratorGraphConfig:
         return self._buckets[lease.bucket].config
@@ -1717,6 +1759,59 @@ class AcceleratorGraphRunner:
             profiler.range_pop()
         return slot.static_outputs
 
+    def accept_repeats(self, walk: str, carries: Mapping[str, str]) -> None:
+        """A step of ``walk`` may repeat, carrying its signals as ``carries``."""
+        self._repeat_carries[walk] = carries
+
+    def repeat(self, lease: SlotLease, out: BatchedModelOutput, repeats: int) -> BatchedModelOutput:
+        """``out``, the step's first launch, with the rest of its iterations:
+        its stop buffers gain a column per iteration. The graph replays,
+        copying every loop-back signal's output into the static input it feeds
+        before each replay, and each column out on the stream before the next
+        replay overwrites it. A walk that can't repeat returns ``out`` as it is
+        for one iteration, and refuses more: every resource would commit them."""
+        slot = self.slot_for(lease)
+        walk = lease.bucket.graph_walk
+        carries = self._repeat_carries.get(walk)
+        if carries is None:
+            if repeats > 1:
+                raise ValueError(
+                    f"a step of {walk!r} asks for {repeats} iterations, but the walk never accepted repeats"
+                )
+            return out
+        profiler.phase_record(f"repeats.{walk}#", repeats)
+        if repeats == 1:
+            return out
+        buffers = slot.static_outputs.check_stop_buffers
+        copies = [
+            (_carried(slot.static_outputs, output), slot.static_inputs[target]) for output, target in carries.items()
+        ]
+        unique = {id(t): t for t in buffers.values()}
+        columns = {key: t.new_empty(t.shape[0], repeats) for key, t in unique.items()}
+        for i in range(repeats):
+            if i:
+                for source, target in copies:
+                    target.copy_(source.reshape(target.shape))
+                slot.graph.replay()
+            for key, tensor in unique.items():
+                columns[key][:, i].copy_(tensor.reshape(-1))
+        return replace(out, check_stop_buffers={name: columns[id(tensor)] for name, tensor in buffers.items()})
+
+    def carry_refusal(self, walk: str, carries: Mapping[str, str]) -> str | None:
+        """Why a capture of ``walk`` can't carry each loop-back output into the
+        static input it feeds, or None: both must be buffers it holds, one size."""
+        for bucket in self._buckets.values():
+            if bucket.config.capture_graph_walk != walk:
+                continue
+            for slot in bucket.slots:
+                for output, target in sorted(carries.items()):
+                    source, into = _carried(slot.static_outputs, output), slot.static_inputs.get(target)
+                    if source is None or not isinstance(into, torch.Tensor):
+                        return f"its capture holds no {output!r} -> {target!r} to carry between replays"
+                    if source.numel() != into.numel():
+                        return f"its capture's {output!r} and {target!r} differ in size"
+        return None
+
     def run_forward(
         self, lease: SlotLease, preprocessed: dict[str, Any],
         plan_done_event: Any | None = None,
@@ -1772,10 +1867,11 @@ class AcceleratorGraphRunner:
 
 
 # Piecewise buckets share the resources' (bucket, slot, label) buffer space
-# with the full-forward captures. They never coexist on one node — a forward
-# either replays whole or runs eager around captured regions — so the walk name
-# (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label is
-# enough to keep the keys apart.
+# with the full-forward captures. A forward either replays whole or runs eager
+# around captured regions, and a region replayed after a whole replay, from
+# `after_forward`, declares no step and so takes none of that space. The walk
+# name (`PIECEWISE_WALK`, defined beside `StepContext`) plus the region's label
+# is enough to keep the keys apart.
 
 
 @dataclass
@@ -1948,7 +2044,7 @@ class PiecewiseAcceleratorGraphRunner:
             # ingesting here would run before the buffers are built
             step = self._region_step(
                 self._dummy_rows.handles(self._dummy_key(shape, 0), shape.bs),
-                list(shape.seq_lens),
+                list(shape.seq_lens), leased=True,
             )
             if step is not None and any(
                 self._resources[key].force_double_buffer for key in step.steps
@@ -1998,7 +2094,7 @@ class PiecewiseAcceleratorGraphRunner:
                 shape = shapes[0]
                 step = self._region_step(
                     self._dummy_rows.handles(self._dummy_key(shape, 0), shape.bs),
-                    list(shape.seq_lens),
+                    list(shape.seq_lens), leased=True,
                 )
                 blocked = blocked_capture_resources(step, self._resources)
                 if blocked:
@@ -2053,7 +2149,6 @@ class PiecewiseAcceleratorGraphRunner:
                                 partial(
                                     capture_with_static_outputs, warmed.run, warmed.warm_outputs,
                                     device=self._device, autocast_dtype=self._autocast_dtype,
-                                    node_name=self._node_name,
                                 ),
                                 f"{self._label} bs={shape.bs} total_tokens={shape.total_tokens}", self._executable,
                             )
@@ -2088,7 +2183,6 @@ class PiecewiseAcceleratorGraphRunner:
                         partial(
                             capture_with_static_outputs, warmed.run, self._outputs_like(bucket),
                             device=self._device, autocast_dtype=self._autocast_dtype,
-                            node_name=self._node_name,
                         ),
                         f"{self._label} bs={shape.bs} total_tokens={shape.total_tokens}", self._executable,
                     )
@@ -2212,7 +2306,7 @@ class PiecewiseAcceleratorGraphRunner:
             graph, static_outputs = capture_with_static_outputs(
                 warmed.run, warmed.warm_outputs if forwards else self._outputs_like(self._bucket(shape)),
                 self._memory_pool, self._device, self._autocast_dtype,
-                node_name=self._node_name, stream=self._capture_stream,
+                stream=self._capture_stream,
             )
 
         self._graphs[PiecewiseGraphKey(
@@ -2267,7 +2361,7 @@ class PiecewiseAcceleratorGraphRunner:
                 # as in `AcceleratorGraphRunner._warmed`
                 live = torch.accelerator.memory_allocated(self._device)
                 torch.accelerator.reset_peak_memory_stats(self._device)
-                with autocast_scope(self._autocast_dtype, self._device.type, self._node_name):
+                with autocast_scope(self._autocast_dtype, self._device.type):
                     warm_outputs = run_fn()
                 peak = torch.accelerator.max_memory_allocated(self._device) - live
                 # back to a clean stream state so the re-plan below (and the
@@ -2326,7 +2420,7 @@ class PiecewiseAcceleratorGraphRunner:
         ``ctx.request_ids``: counting the tail there makes it scatter padding
         rows back over real state.
         """
-        step = self._region_step(request_ids, seq_lens, label_seq_lens)
+        step = self._region_step(request_ids, seq_lens, label_seq_lens, leased=bucket is not None)
         if step is None:
             return None
         n = len(request_ids) if real_bs is None else real_bs
@@ -2345,16 +2439,18 @@ class PiecewiseAcceleratorGraphRunner:
 
     def _region_step(
         self, request_ids: list[int], seq_lens: list[int],
-        label_seq_lens: dict[str, list[int]] | None = None,
+        label_seq_lens: dict[str, list[int]] | None = None, leased: bool = False,
     ):
         """The config's step for the region, with a step of its own segments under each of
         the node's resources that takes them (``with_segment_steps``), and what it declares
-        about its state expanded (``state_steps``)."""
+        about its state expanded (``state_steps``). The node's shard handle stays out: the region runs inside the node's
+        step, which holds it open, and a region's step would close it at its end."""
         step = with_segment_steps(
             self._config.region_step(list(request_ids), list(seq_lens), label_seq_lens),
             self._segment_keys,
         )
-        return state_steps(step, self._state_handles)
+        handles = {name: h for name, h in self._state_handles.items() if not isinstance(h, ShardHandle)}
+        return state_steps(step, handles, leased=leased)
 
     def _plan(self, step, shape: PiecewiseCaptureShape) -> None:
         if step is None:
@@ -2377,7 +2473,10 @@ class PiecewiseAcceleratorGraphRunner:
         label_seq_lens: dict[str, list[int]] | None = None,
     ) -> PiecewiseOutput:
         """The region's callable run eagerly, through the same step a replay
-        declares (``_declare``), so its resources hold a plan for exactly these rows."""
+        declares (``_declare``), so its resources hold a plan for exactly these rows.
+        A handle that sets the open step's calls aside answers for that step while
+        it runs (``StepHandle.begin_region``), so two regions in one step each
+        answer for their own calls, as two replays would."""
         is_packed = self._config.get_config_type() == PiecewiseConfigType.PACKED
         step = None
         if request_ids is not None:
@@ -2393,14 +2492,23 @@ class PiecewiseAcceleratorGraphRunner:
                 raise RuntimeError(f"piecewise {self._label!r} eager admit failed: {outcome.reason}")
             self._step_runner.plan(step)
         ids = list(request_ids) if request_ids is not None else []
-        out = self._normalize_output(self._config.capture_fn(PiecewiseCallInputs(
-            static_inputs=static_inputs,
-            engine_inputs=ModelInputsFromEngine(
-                request_ids=ids, per_request_info=dummy_metadata(ids, PIECEWISE_WALK),
-                resources=dict(self._resources),
-            ),
-            kwargs=self._config.forward_kwargs,
-        )))
+        ran = False
+        try:
+            if step is not None:
+                # inside the try: a handle that refuses the region's step hands the open step back with the rest
+                step.begin_region_calls()
+            out = self._normalize_output(self._config.capture_fn(PiecewiseCallInputs(
+                static_inputs=static_inputs,
+                engine_inputs=ModelInputsFromEngine(
+                    request_ids=ids, per_request_info=dummy_metadata(ids, PIECEWISE_WALK),
+                    resources=dict(self._resources),
+                ),
+                kwargs=self._config.forward_kwargs,
+            )))
+            ran = True
+        finally:
+            if step is not None:
+                step.end_region_calls(ran)
         if step is not None:
             self._step_runner.commit(step)
         return PiecewiseOutput(out, real_total_tokens if is_packed else real_bs)
@@ -2609,6 +2717,7 @@ class PiecewiseAcceleratorGraphRunner:
             data.graph.replay()
             if step is not None:
                 self._step_runner.commit(step)
+                step.commit_calls()
         finally:
             self._dummy_rows.reset(data.dummy_rids[real_bs:data.shape.bs])
 

@@ -27,6 +27,7 @@ MODEL_REGISTRY: dict[str, tuple[str, str]] = {
     "glm5_next": ("mstar.model.glm5_next.glm5_next_model", "Glm5NextModel"),
     "higgs_audio": ("mstar.model.higgs_audio.higgs_audio_model", "HiggsAudioModel"),
     "minicpm_o": ("mstar.model.minicpm_o.minicpm_o_model", "MiniCPMOModel"),
+    "phi4mm": ("mstar.model.phi4mm.phi4mm_model", "Phi4MMModel"),
     "nemotron_duplex": ("mstar.model.nemotron_duplex.nemotron_duplex_model", "NemotronDuplexModel"),
     "omnilingual_asr_ctc_300m": ("mstar.model.omnilingual_asr.omnilingual_asr_model", "OmnilingualASRModel"),
     "omnilingual_asr_ctc_1b": ("mstar.model.omnilingual_asr.omnilingual_asr_model", "OmnilingualASRModel"),
@@ -139,6 +140,7 @@ HF_MODELS: dict[str, dict] = {
     # Higgs-Audio v3 STT: Whisper-style audio tower + Qwen3-1.7B LLM.
     # (The v2 checkpoints are TTS/generation models, not ASR.)
     "higgs_audio": {"model_path_hf": "bosonai/higgs-audio-v3-stt"},
+    "phi4mm": {"model_path_hf": "microsoft/Phi-4-multimodal-instruct"},
     # NVIDIA NemotronLabs VoiceChat-11B: full-duplex S2S -- Fast-Conformer STT
     # encoder + Nemotron-H hybrid Mamba-2/attn/MLP backbone (9B) + EarTTS
     # (Gemma3 talker + RVQ codec). Single composite ``model.safetensors``.
@@ -231,6 +233,9 @@ HF_MODELS.update({
     f"qwen3_5_{size}b": {"model_path_hf": f"Qwen/Qwen3.5-{size}B"} \
         for size in qwen_3_5_dense_sizes
 })
+# dense Qwen3, 8B only (the size with a shipped config and a parity run): text only
+MODEL_REGISTRY["qwen3_8b"] = ("mstar.model.qwen3.qwen3_model", "Qwen3Model")
+HF_MODELS["qwen3_8b"] = {"model_path_hf": "Qwen/Qwen3-8B"}
 # Qwen3.8-27B is the Qwen3.5 architecture (same config.json geometry)
 MODEL_REGISTRY["qwen3_8_27b"] = ("mstar.model.qwen3_5.qwen3_5_model", "Qwen3_5DenseModel")
 HF_MODELS["qwen3_8_27b"] = {"model_path_hf": "Qwen/Qwen3.8-27B"}

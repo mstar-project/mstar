@@ -6,16 +6,19 @@ without pulling FlashInfer in behind it.
 
 import logging
 from collections.abc import Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from enum import Enum
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
+
+import torch
 
 from mstar.engine.resources.kv.config import KVConfig, KVLayout, PagedKVConfig
-from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, ResourceReqConfig
+from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec, ResourceReqConfig, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
     from mstar.engine.resources.base import Resource
+    from mstar.engine.resources.sequence_shard import SeqShardSpec
 
 logger = logging.getLogger(__name__)
 
@@ -30,6 +33,8 @@ class AttnBackend(Enum):
     # Multi-head Latent Attention over a ``KVLayout.MLA`` cache (FlashInfer's
     # ``BatchMLAPagedAttentionWrapper``); queries are the absorbed latent form
     FLASHINFER_MLA = "flashinfer_mla"
+    # ROCm: AITER's Triton unified attention over the paged cache
+    AITER = "aiter"
 
 
 @dataclass
@@ -44,7 +49,8 @@ class AttentionConfig:
     # FlashInfer only: combined walks whose captured steps run their leading
     # one-token rows on a decode half and their prompt rows on a prefill
     # wrapper sized to them (`FlashInferMixedWrapper`); the engine orders
-    # every step of those walks decode first
+    # every step of those walks decode first. AITER runs such a step in one
+    # launch and ignores them.
     splits: tuple[CombinedSplit, ...] = ()
     # FlashInfer only: run one-token decode rows on the tensor-core kernel.
     # False picks the CUDA-core decode kernel, which can win for MHA and
@@ -69,6 +75,8 @@ class AttentionConfig:
     # keeps every token, and the backend runs the window and the part of the prompt behind it
     # as two passes merged on their log-sum-exp. FlashInfer only.
     prompt_sink: bool = False
+    # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
+    dtype: torch.dtype | None = None
 
     def __post_init__(self) -> None:
         if self.sliding_window is not None and (
@@ -87,14 +95,66 @@ class AttentionConfig:
                 raise ValueError(f"layers must be distinct layers, at least one; got {self.layers}")
 
 
+# how a split step's tokens reach an attention (`sequence_shard`); "kv_gather" is what one over
+# layers every SP rank stores whole takes wherever its node splits, never a deployment's choice
+SpExchange = Literal["none", "ulysses", "all_gather", "ring", "kv_gather"]
+# the values a sequence shard's ``exchange`` takes besides ``auto``
+SP_EXCHANGES: tuple[SpExchange, ...] = ("none", "ulysses", "all_gather", "ring")
+
+
 @dataclass
 class AttentionSpec(NodeResourceSpec):
     config: AttentionConfig
+    # the sequence shard over its nodes, if any (`derive`)
+    shard_key: str | None = field(default=None, init=False, repr=False)
 
     def depends_on(self) -> set[str]:
         # the wrappers are planned against the cache's geometry, and it has to
         # be the same KVConfig the KV resource holds
-        return {self.config.kv_cache}
+        keys = {self.config.kv_cache}
+        if self.shard_key is not None:
+            keys.add(self.shard_key)
+        return keys
+
+    def derive(self, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
+        from mstar.engine.resources.sequence_shard import take_shard_edge
+
+        return take_shard_edge(self, specs)
+
+    def resolve_exchange(self, specs: Mapping[str, NodeResourceSpec]) -> SpExchange:
+        """Its node's sequence shard's ``exchange`` over its pool's storage; over KV every rank
+        stores whole (``stores_whole``), ``kv_gather`` wherever the node splits."""
+        from mstar.engine.resources.sequence_shard import shard_exchange
+
+        exchange = shard_exchange(self, specs)
+        if exchange != "none" and self.stores_whole(specs[self.config.kv_cache]):
+            return "kv_gather"
+        return exchange
+
+    def splits_eagerly(self, specs: Mapping[str, NodeResourceSpec]) -> bool:
+        # the ring's partner plans and kv_gather's own-query plans differ by rank
+        return self.resolve_exchange(specs) in ("ring", "kv_gather")
+
+    def stores_whole(self, kv: NodeResourceSpec) -> bool:
+        """Whether every rank holds this attention's KV whole: its window layers of a pool placed
+        by position, which keeps them whole on every partner so a decode step reads them with no
+        collective (`PagedKVConfig.placed_groups`). From raw fields."""
+        window = getattr(self.config, "sliding_window", None)
+        return kv.storage == "by_position" and window is not None and window < kv.config.max_seq_len
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # kv_gather plans each rank's contiguous pieces of a row (`SeqRange.row_pieces`), which a
+        # ring's striped step doesn't give it; an axis-1 split the pool stored by position refuses
+        if shard.stripe_pool is None or self.resolve_exchange(specs) != "kv_gather":
+            return []
+        return [
+            f"attention {self.resource_key!r} gathers a split step's keys into KV {self.config.kv_cache!r}, which "
+            f"every rank stores whole (kv_gather), planning each rank's contiguous pieces of a row, and node "
+            f"{node!r}'s sequence shard stripes its steps by KV {shard.stripe_pool!r}'s stored positions (its "
+            "exchange ring): split it by all_gather"
+        ]
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
@@ -146,6 +206,7 @@ class AttentionSpec(NodeResourceSpec):
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
         decode_fmha: bool | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the
         model's — an image that cannot build FA3 pins FA2 here.
@@ -161,6 +222,8 @@ class AttentionSpec(NodeResourceSpec):
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
         if decode_fmha is not None:
             self.config.decode_fmha = _yaml_bool("decode_fmha", decode_fmha)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 @dataclass
@@ -276,6 +339,8 @@ class CrossAttentionConfig:
     # kernel; this picks its tensor-core or CUDA-core variant (see
     # ``AttentionConfig``)
     decode_tensor_cores: bool = True
+    # dtype the kernel is planned in; None takes the context cache's, then the nodes'
+    dtype: torch.dtype | None = None
 
 
 @dataclass
@@ -295,11 +360,18 @@ class CrossAttentionSpec(NodeResourceSpec):
 
         return CrossAttentionManager
 
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        return [f"cross attention {self.resource_key!r} takes no split steps, so node {node!r} can't split them: run "
+                "it on TP ranks alone"]
+
     def apply_yaml_overrides(
         self,
         backend: str | AttnBackend | None = None,
         flashinfer_backend: str | None = None,
         decode_tensor_cores: bool | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run against the context cache; see ``AttentionSpec``."""
         if backend is not None:
@@ -308,6 +380,8 @@ class CrossAttentionSpec(NodeResourceSpec):
             self.config.flashinfer_backend = flashinfer_backend
         if decode_tensor_cores is not None:
             self.config.decode_tensor_cores = _yaml_bool("decode_tensor_cores", decode_tensor_cores)
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 def _yaml_bool(name: str, value) -> bool:
@@ -363,6 +437,16 @@ class BlockCausalAttentionSpec(AttentionSpec):
             raise ValueError(f"block_size must be positive, got {self.block_size}")
         if self.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
             raise ValueError(f"block-causal attention runs on flashinfer, not {self.config.backend!r}")
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
+    ) -> list[str]:
+        # FlashInferBlockCausalManager sets no supports_split_steps, which the engine refuses at build; this says so
+        # from the spec, at validation
+        return [
+            f"block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no sequence "
+            f"shard, so node {node!r} can't split them: run it on TP ranks alone"
+        ]
 
     @property
     def resource_class(self) -> "type[Resource]":

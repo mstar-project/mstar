@@ -19,6 +19,7 @@ from mstar.api_server.request_types import (
     ResultChunk,
     ResultTensors,
     ResultTokens,
+    WorkersReady,
 )
 from mstar.communication.wire import _set_polymorphic, register
 from mstar.conductor.request_info import CurrentForwardPassInfo
@@ -36,6 +37,7 @@ from mstar.engine.resources.kv.transfer import (
 from mstar.engine.resources.lora.config import LoraReqConfig
 from mstar.engine.resources.position.manager import PublishedPositionInfo
 from mstar.engine.resources.sampler.config import SamplingReqConfig
+from mstar.engine.resources.sized.config import SizedValueReqConfig
 from mstar.engine.resources.spec import ResourceReqConfig
 from mstar.utils.ipc_format import (
     AbortRequest,
@@ -105,6 +107,7 @@ _TYPES: dict[str, type] = {
     "request_failed": RequestFailed,
     "conductor_status": ConductorStatus,
     "lora_adapter_result": LoraAdapterResult,
+    "workers_ready": WorkersReady,
     "result_chunk": ResultChunk,
     "preprocess_input": PreprocessInput,
     "data_worker_profile": DataWorkerProfile,
@@ -121,6 +124,7 @@ _TYPES: dict[str, type] = {
     "lora_req_config": LoraReqConfig,
     "rolling_kv_req_config": RollingKVReqConfig,
     "prompt_sink_req_config": PromptSinkReqConfig,
+    "sized_value_req_config": SizedValueReqConfig,
 }
 
 for _tag, _cls in _TYPES.items():

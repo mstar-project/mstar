@@ -1,38 +1,34 @@
-"""DeepSeek-OCR and Unlimited-OCR: page images in, text out, on the shared VLM scaffold.
+"""DeepSeek-OCR and Unlimited-OCR: page images in, text out, on the shared VLM scaffold and the state contract.
 
 Two nodes: ``vision_encoder`` (DeepEncoder: SAM-B + CLIP-L + projector) turns
 a request's image views into the rows of its ``<image>`` tokens, and ``LLM``
-(a DeepSeek-V2 MoE decoder with plain attention, a `SampledTokenDecoder`)
+(a DeepSeek-V2 MoE decoder with plain attention, a `DeclaredTokenDecoder`)
 splices them in and prefills the prompt as one row, then decodes. The views
 are cut on the API server, as the model card's ``infer`` cuts them; see
-``preprocessing``.
+``preprocessing``. The decoder's KV cache and sampler are declared in
+`declare_state`; DeepEncoder keeps nothing between steps.
 
 Unlimited-OCR (``baidu/Unlimited-OCR``) is the same network trained further,
 whose decoder attends with R-SWA: a generated token sees the whole prompt and
-the last ``sliding_window`` tokens (the attention's ``prompt_sink``). Its
+the last ``sliding_window`` tokens (its read's `Window` with ``prompt``). Its
 prompts put no newline after ``<image>``, a page takes up to 32 tiles, and a
 request of several pages is its ``infer_multi``: one 1024 px view a page.
 """
 
 import dataclasses
 from itertools import chain
+from typing import Any
 
 import torch
 
-from mstar.engine.resources import (
-    AttentionConfig,
-    AttentionSpec,
-    KVSpec,
-    PagedKVConfig,
-    PositionConfig,
-    PositionSpec,
-)
+from mstar.engine.precision import NodePrecision, materialize
+from mstar.engine.state import Array, Attend, Causal, KVEntry, Positions, Read, Rope, Sampler, Window
 from mstar.model.base import ProcessPromptOutput, TensorAndMetadata
 from mstar.model.deepseek_ocr.config import ATTN, IMAGE_TOKEN, MODES, DeepseekOCRConfig
 from mstar.model.deepseek_ocr.preprocessing import image_views, num_image_tokens, to_pil
-from mstar.model.keys import KV_CACHE, ROPE
+from mstar.model.keys import KV_CACHE, SAMPLER
 from mstar.model.multimodal import MediaEncoder, PromptPart
-from mstar.model.multimodal_decoder import MIXED_SPLIT, MediaIntake, MultimodalDecoderModel, PreparedMedia
+from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel, MediaIntake, PreparedMedia
 from mstar.model.submodule_base import NodeSubmodule
 
 TEXT_WEIGHTS = ("model.embed_tokens.", "model.layers.", "model.norm.", "lm_head.")
@@ -48,7 +44,7 @@ UNLIMITED_MAX_CROPS = 32
 _PAGE_OF_MANY = "deepseek_ocr.page_of_many"
 
 
-class DeepseekOCRModel(MultimodalDecoderModel):
+class DeepseekOCRModel(DeclaredDecoderModel):
     NAME = "DeepSeek-OCR"
     METADATA_FILES = ("config.json", "tokenizer.json", "tokenizer_config.json", "special_tokens_map.json")
     # The API server cuts a page's views with PIL (~100 ms a page, the GIL released);
@@ -104,37 +100,40 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         self.sampling_defaults = {"temperature": 0.0, **self.sampling_defaults}
 
     # ------------------------------------------------------------------
-    # resources
+    # state
 
-    def get_node_resources(self):
-        config = self.config
+    def declare_state(self) -> list[Array | Sampler]:
+        config, nodes = self.config, {"LLM"}
+        # Unlimited-OCR's R-SWA: a token sees the prompt beside its window
+        mask = Causal() if config.sliding_window is None else Window(config.sliding_window, prompt=True)
         return [
-            KVSpec(resource_key=KV_CACHE, nodes={"LLM"}, config=PagedKVConfig(
-                num_layers=config.num_hidden_layers, num_qo_heads=config.num_attention_heads,
-                num_kv_heads=config.num_key_value_heads, head_dim=config.head_dim,
-                max_seq_len=self.max_seq_len,
-            )),
-            # Unlimited-OCR's R-SWA: a token sees the prompt and its window
-            AttentionSpec(resource_key=ATTN, nodes={"LLM"}, config=AttentionConfig(
-                kv_cache=KV_CACHE, splits=(MIXED_SPLIT,),
-                sliding_window=config.sliding_window, prompt_sink=config.sliding_window is not None,
-            )),
-            # The reference rotates with a bf16 cos/sin table (Llama's rotary
-            # embedding casts it to the activations' dtype).
-            PositionSpec(resource_key=ROPE, nodes={"LLM"}, config=PositionConfig(
-                kv_cache=KV_CACHE, rotary_dim=config.head_dim, interleave=False,
-                rope_theta=config.rope_theta, rope_table_dtype=torch.bfloat16,
-            )),
-            self._sampler_spec(config.vocab_size),
+            Array(
+                KV_CACHE, nodes=nodes, layers=frozenset(range(config.num_hidden_layers)),
+                entry=KVEntry(heads=config.num_key_value_heads, head_dim=config.head_dim),
+                max_len=self.max_seq_len,
+                # Llama's rotate-half RoPE over the whole head, unscaled. The reference rotates with a bf16
+                # cos/sin table (its rotary embedding casts it to the activations' dtype).
+                positions=Positions(rope=Rope(
+                    theta=config.rope_theta, rotary_dim=config.head_dim, table_dtype=torch.bfloat16,
+                )),
+                reads={ATTN: Read(mask=mask, op=Attend(q_heads=config.num_attention_heads))},
+            ),
+            Sampler(
+                SAMPLER, nodes=nodes, vocab_size=config.vocab_size, penalty=True,
+                min_p=self._sampler_spec(config.vocab_size).enable_min_p,
+            ),
         ]
+
+    def kernel_settings(self) -> dict[str, dict[str, Any]]:
+        return {ATTN: {"splits": (MIXED_SPLIT,)}}
 
     def get_max_output_tokens(self, **model_kwargs):
         # Unlimited-OCR reads documents of many pages in one reply
         return model_kwargs.get("max_output_tokens", 8192 if self.unlimited else 4096)
 
     def rebuild_policies(self):
-        # A prompt sink's prompt pass can't mask a rebuild's prefill of the replies
-        # (`AttentionConfig.prompt_sink`), so Unlimited-OCR never drops a request.
+        # A prompt window can't run a rebuild's prefill of the replies, several queries
+        # past the prompt (`Window.prompt`), so Unlimited-OCR never drops a request.
         return {} if self.unlimited else super().rebuild_policies()
 
     # ------------------------------------------------------------------
@@ -173,7 +172,15 @@ class DeepseekOCRModel(MultimodalDecoderModel):
             allow_patterns=[*self.METADATA_FILES, index, *shards],
         )
 
-    def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype, tp_group) -> NodeSubmodule | None:
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """Both nodes in bf16 under bf16 autocast, as the model card's ``infer``
+        runs and as the parity rows were measured: DeepEncoder's op order and
+        its LayerNorms' dtypes follow the reference under autocast."""
+        return NodePrecision(torch.bfloat16, autocast=True)
+
+    def _create_submodule(
+        self, node_name: str, device: str, precision: NodePrecision, tp_group,
+    ) -> NodeSubmodule | None:
         if node_name not in ("LLM", "vision_encoder"):
             return None
         from mstar.model.deepseek_ocr.components.deepencoder import DeepEncoder
@@ -191,14 +198,14 @@ class DeepseekOCRModel(MultimodalDecoderModel):
         if node_name == "vision_encoder":
             with torch.device("meta"):
                 encoder = DeepEncoder(self.full_config.projector_input_dim, self.full_config.projector_dim)
-            encoder = encoder.to(dtype=dtype).to_empty(device=device)
+            encoder = materialize(encoder, precision, device, at="encoder")
             _load_strict(encoder, weights, "DeepEncoder")
             return DeepseekOCRVisionSubmodule(
                 encoder, self.encoder(node_name).output, view_sizes=self.view_sizes(),
             ).eval()
         with torch.device("meta"):
             language_model = DeepseekOCRLanguageModel(self.config, tp_group)
-        language_model = language_model.to(dtype=dtype).to_empty(device=device)
+        language_model = materialize(language_model, precision, device, at="model")
         language_model.load_weights(weights)
         return DeepseekOCRLLMSubmodule(
             language_model.eval(), self.config, self.encoders, max_prompt_tokens=self.max_prompt_tokens(),

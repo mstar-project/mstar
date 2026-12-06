@@ -151,7 +151,7 @@ class ReferenceTests(unittest.TestCase):
         apply_yaml_overrides(list(specs.values()), {"resources": {KV_CACHE: {"page_size": 6, "max_num_pages": 16}}})
         transfer = TransferEngineInfo("reference", "reference", LocalTransferEngine("localhost"))
         resources = {key: build_resource(spec, EngineResourceInfo(
-            device=torch.device("cuda"), kv_dtype=torch.bfloat16,
+            device=torch.device("cuda"), compute_dtype=torch.bfloat16,
             transfer_engine_info=transfer, needs_remote_transfer=False,
             joint_comm_group=JointGroups(group, CommGroup.trivial(), group) if group else None,
             dependencies={dependency: specs[dependency] for dependency in spec.depends_on()},
@@ -243,7 +243,7 @@ class OfficialTokenizerTests(unittest.TestCase):
                     [{"role": "user", "content": prompt}], tokenize=True,
                     add_generation_prompt=True, return_dict=False,
                 )
-                tensors, _ = model.process_prompt(prompt, ["text"], ["text"])
+                tensors = model.process_prompt(prompt, ["text"], ["text"]).new_input_tensors
                 self.assertEqual(tensors["text_inputs"][0].tolist(), expected)
                 tokens = tokenizer.encode(prompt, add_special_tokens=False)
                 streamed = b"".join(model.postprocess(torch.tensor([i]), "text") for i in tokens)

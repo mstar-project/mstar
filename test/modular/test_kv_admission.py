@@ -50,7 +50,7 @@ from mstar.engine.resources.kv.config import (
     StreamLayout,
 )
 from mstar.engine.resources.kv.keys import chain, fingerprint
-from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PublishedKVInfo
+from mstar.engine.resources.kv.manager import KVManager, KVSequenceInfo, PassMark, PublishedKVInfo
 from mstar.engine.resources.kv.prefix_index import PrefixIndex
 from mstar.engine.resources.recurrent.config import (
     RecurrentBlockConfig,
@@ -238,7 +238,8 @@ def test_a_filed_page_tries_no_guaranteed_request_whose_footprint_cant_fit_besid
                 (PrefixSpan(len(tokens), len(tokens), WALK),), (("decode_loop", 1),), keyed_spans=1,
             )},
         ))
-        assert not _ready(kv, f"w{n}")
+        # w0's room counts what moving r and fill would free, and no other footprint fits beside w0's
+        assert _ready(kv, f"w{n}") is (n == 0)
     tried, past = [], KVManager.reserve_past
     monkeypatch.setattr(KVManager, "reserve_past", lambda kv, rid, *args: tried.append(rid) or past(kv, rid, *args))
     kv._index.filed += 1
@@ -246,6 +247,21 @@ def test_a_filed_page_tries_no_guaranteed_request_whose_footprint_cant_fit_besid
     _runner(kv).admit_waiting(lambda rid, node: None)
 
     assert not tried, f"one filed page tried {len(tried)} guaranteed requests, whose hit takes nothing off"
+
+
+def test_a_pass_that_changed_nothing_asks_once_about_the_passers_refused_against_one_room(monkeypatch):
+    """Each passer's mark named the passer, so the runner asked the pool about every refused passer on every pass."""
+    kv = _passing(free=3, head=5)
+    for n in range(16):
+        _short_chat(kv, f"w{n}", [7000 + n] * 8, cap=512)
+        assert not _ready(kv, f"w{n}")
+    asked, grew = [], KVManager.grew_since
+    monkeypatch.setattr(KVManager, "grew_since", lambda kv, mark: asked.append(mark) or grew(kv, mark))
+
+    _runner(kv).admit_waiting(lambda rid, node: None)
+
+    passers = [mark for mark in asked if isinstance(mark, PassMark)]
+    assert len(passers) == 1, f"one pass asked the pool {len(passers)} times about passers refused against one room"
 
 
 def test_a_request_that_asks_while_the_heads_mark_is_out_of_date_passes_once_the_head_is_refused_again():
@@ -874,7 +890,7 @@ def _cfg_parallel_pool(node: str, world_size: int = 1, rank: int = 0) -> KVManag
     tp = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=list(range(world_size)))
     group = None if world_size == 1 else JointGroups(tp_group=tp, sp_group=CommGroup.trivial(), instance=tp)
     return KVManager.build(spec, EngineResourceInfo(
-        device=torch.device("cpu"), kv_dtype=torch.float32, nodes=frozenset({node}), joint_comm_group=group,
+        device=torch.device("cpu"), compute_dtype=torch.float32, nodes=frozenset({node}), joint_comm_group=group,
     ))
 
 
@@ -902,13 +918,12 @@ def test_an_allotment_covers_only_the_labels_its_workers_nodes_open():
     assert _ready(kv, "a") and kv._allotments["a"].pages == 3, "the leader counted a label only another worker opens"
 
 
-def _run(kv, rng, rid: str, span: int, walk: str, policy: RetentionPolicy | None, preplan: bool = False) -> str:
+def _run(kv, rng, rid: str, span: int, walk: str, preplan: bool = False) -> str:
     """Admit one step of ``rid``, then commit the step, roll it back as a later resource's refusal
     would, or drop the step if it was staged ahead."""
     step = KVStep(
         segments=(Segment(rid, "main", span),),
         post_forks=(("main", "fork"),) if rng.random() < 0.2 else (),
-        retention={(rid, "main"): policy} if policy else {},
     )
     ctx = StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False, is_preplan=preplan)
     if not kv.admit(step, ctx).ok:
@@ -970,10 +985,10 @@ def _drive(kv, rng: random.Random, ops: int) -> list[str]:
             if prefix and prefix.tokens >= PAGE_SIZE and not kv._streams[rid]["main"].stored_len and rng.random() < 0.3:
                 prefix = CachedPrefix("main", PAGE_SIZE, PAGE_SIZE)
             kv.apply_cached_prefix(rid, NODE, WALK, inputs, prefix)
-            op = _run(kv, rng, rid, n - (0 if prefix is None else prefix.tokens), WALK, policy)
+            op = _run(kv, rng, rid, n - (0 if prefix is None else prefix.tokens), WALK)
             live[rid][0] = "running" if op == "committed" else state
         elif op in ("decode", "preplan") and decoded < 40:
-            op = _run(kv, rng, rid, 1, "decode", policy, preplan=op == "preplan")
+            op = _run(kv, rng, rid, 1, "decode", preplan=op == "preplan")
             live[rid][3] += op == "committed"
         elif op == "reset":
             kv.reset_request(rid, free=rng.random() < 0.5)

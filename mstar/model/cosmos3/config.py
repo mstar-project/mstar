@@ -57,6 +57,12 @@ class Cosmos3VAEConfig:
     z_dim: int = 48
     scale_factor_spatial: int = 16
     scale_factor_temporal: int = 4
+    # The decoder's shape, which sizes each causal conv's cache (``wan_vae.stream_cache_fields``).
+    decoder_base_dim: int = 256
+    dim_mult: list[int] = field(default_factory=lambda: [1, 2, 4, 4])
+    num_res_blocks: int = 2
+    temperal_downsample: list[bool] = field(default_factory=lambda: [False, True, True])
+    is_residual: bool = True
     # Per-channel latent normalization (length == z_dim). The pipeline maps
     # raw VAE latents x -> (x - mean) / std before denoising and inverts it
     # before decode.
@@ -361,7 +367,9 @@ class Cosmos3Config:
     # mid-stream latent is not a clip start.
     chained_head_context_latents: int = 2
     # Keep each live stream's VAE decoder cache (the last frames every causal
-    # conv saw) in its request state, so a window decodes only its new latents.
+    # conv saw) from one window to the next, so a window decodes only its new
+    # latents. The cache is a sized Value (``DECODE_CACHE``): the engine admits
+    # a stream's decode by the cache's bytes at its latent size.
     # Without compile, at windowed_decode_latents_per_call=1 and the contiguous
     # layout, the frames are bit-identical to one decode of the whole stream
     # (the CPU tests assert it); under compile, channels-last or =0 they match
@@ -372,13 +380,11 @@ class Cosmos3Config:
     # Sessions still store only latents. False re-decodes the context ahead
     # of every window.
     windowed_decode_warm_cache: bool = True
-    # At most this many streams per decoder copy hold a warm cache (0: no cap).
-    # A stream that starts while the cap is reached takes the stateless
-    # re-decode for its whole life. The cap counts streams, not bytes: size it
-    # from the per-stream cache at the served resolution and decode dtype. The caches sit outside any engine resource
-    # pool, and the shipped configs set no max_concurrent_requests, so with no
-    # cap their total is bounded only by how many streams are admitted.
-    windowed_decode_max_warm_streams: int = 0
+    # The largest latent area (height x width in latent pixels) a windowed
+    # request may decode with the warm cache, 1280x720's by default. The
+    # caches' budget holds one stream at this size unless the deployment sets
+    # ``resources: decode_cache: max_bytes``; smaller streams share it.
+    windowed_decode_max_latent_area: int = 3600
     # Latent frames per VAE decoder call in the streaming decode. 1 issues the
     # same decoder calls as ``vae.decode`` (bit-exact against it in fp32 and
     # eagerly in the default layout). N > 1 groups N latents per call and 0
@@ -524,6 +530,11 @@ class Cosmos3Config:
     # Empty = no video capture. COSMOS3_GEN_CAPTURE_VIDEO ("480x832x29,...",
     # height x width x frames) overrides.
     gen_capture_video: tuple[tuple[int, int, int], ...] = ()
+    # Image denoise steps to capture, as (height, width) pixel tiers. None
+    # keeps the submodule's defaults (192x320, 480x832, 720x1280); a tier
+    # above graph_max_latent_area is still skipped. COSMOS3_GEN_CAPTURE_RES
+    # ("1024x1024,...", height x width) overrides.
+    gen_capture_image: tuple[tuple[int, int], ...] | None = None
     # torch.compile the denoise compute (the generation-layer stack around the
     # attention op). Always a win in serving; the parity tests set False to keep
     # their bit-exact bounds on the eager step.
@@ -540,11 +551,23 @@ class Cosmos3Config:
     # forward) too, with the same mode: the video, image, sound and action
     # steps share one compiled layer stack. Eager, the norms, rotary and
     # residuals cost about 80 ms of GPU per extra row at
-    # 832x480x121 on a B300. Only its layer stack compiles, once, at startup,
-    # with the pack length dynamic, so no batch size or mix of resolutions
+    # 832x480x121 on a B300. Only its layer stack compiles, at startup, with
+    # only the pack length dynamic, so no batch size or mix of resolutions
     # compiles mid-traffic; the per-request patchify, rotary tables and
     # unpatchify run eager.
     compile_denoise_batched: bool = True
+    # torch.compile the captured understanding-tower prefill (one compile per
+    # token bucket), in ``denoise_compile_mode``. Its eager norms, rotary and
+    # copies are about a third of the prefill's GPU time on Super; off by
+    # default, since it changes the prefix K/V's low bits.
+    compile_prefill: bool = False
+    # [width, height] of the one-frame conditioning encode the vae_encoder node
+    # compiles, in Inductor's deterministic mode on channels-last encoder
+    # weights: a policy server's observation size, warmed at startup (a 736x544
+    # one encodes in 4.6 ms instead of 9.3 ms on an H200). Every other encode
+    # runs eager, so no request compiles mid-traffic; eager on channels-last
+    # weights is ~9% slower than stock. None (the default) keeps them all eager.
+    compile_vae_encode_size: tuple[int, int] | None = None
     # Which attention backends the DiT node declares (see
     # Cosmos3Model.get_node_resources). "dense_gen" (the default) declares the
     # paged FlashInfer backend the understanding prefill and the captured
@@ -574,18 +597,20 @@ class Cosmos3Config:
     def check_streaming_decode(self) -> None:
         """Reject streaming-decoder settings the decoder would otherwise
         reinterpret silently: a non-boolean switch (a yaml ``"false"`` is
-        truthy), a negative warm-stream cap (read as no cap), or more latents
-        per call than the default window holds (read as one call per window)."""
+        truthy), a negative count, or more latents per call than the default
+        window holds (read as one call per window)."""
         for name in ("windowed_decode_warm_cache", "vae_decode_channels_last", "vae_decode_cudnn_benchmark",
                      "vae_decode_fast"):
             value = getattr(self, name)
             if not isinstance(value, bool):
                 raise ValueError(f"Cosmos3 {name} must be true or false, got {value!r}.")
-        for name in ("windowed_decode_max_warm_streams", "windowed_decode_latents_per_call",
-                     "chained_head_context_latents"):
+        for name in ("windowed_decode_latents_per_call", "chained_head_context_latents"):
             value = getattr(self, name)
             if isinstance(value, bool) or not isinstance(value, int) or value < 0:
                 raise ValueError(f"Cosmos3 {name} must be an integer >= 0, got {value!r}.")
+        area = self.windowed_decode_max_latent_area
+        if isinstance(area, bool) or not isinstance(area, int) or area < 1:
+            raise ValueError(f"Cosmos3 windowed_decode_max_latent_area must be an integer >= 1, got {area!r}.")
         default_frames = min(self.window_frames_default, self.kv_window_frames_default)
         window = 1 + (default_frames - 1) // self.vae.scale_factor_temporal
         if self.windowed_decode_latents_per_call > window:
@@ -598,10 +623,16 @@ class Cosmos3Config:
     def check_compile(self) -> None:
         """Reject compile settings that would be read as something else: a
         non-boolean switch (a yaml ``"false"`` is truthy) or an unknown mode."""
-        for name in ("compile_denoise", "compile_denoise_batched"):
+        for name in ("compile_denoise", "compile_denoise_batched", "compile_prefill"):
             value = getattr(self, name)
             if not isinstance(value, bool):
                 raise ValueError(f"Cosmos3 {name} must be true or false, got {value!r}.")
+        size = self.compile_vae_encode_size
+        if size is not None and not (
+            isinstance(size, (list, tuple)) and len(size) == 2
+            and all(isinstance(x, int) and not isinstance(x, bool) and x > 0 for x in size)
+        ):
+            raise ValueError(f"Cosmos3 compile_vae_encode_size must be [width, height] or null, got {size!r}.")
         if self.denoise_compile_mode not in DENOISE_COMPILE_MODES:
             raise ValueError(
                 f"Cosmos3 denoise_compile_mode must be one of {DENOISE_COMPILE_MODES}, "

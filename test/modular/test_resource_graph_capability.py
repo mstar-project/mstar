@@ -12,6 +12,7 @@ from mstar.engine.accelerator_graph_config import (
 from mstar.engine.accelerator_graph_runner import (
     AcceleratorGraphRunner,
     PiecewiseAcceleratorGraphRunner,
+    blocked_capture_resources,
     fail_if_graphs_required,
 )
 from mstar.model.submodule_base import NodeInputs
@@ -71,7 +72,7 @@ def test_resource_capability_filters_recipes_and_preserves_strict_mode(
         runner = AcceleratorGraphRunner(
             submodule_name="llm", submodule=submodule, resources={"attention": resource},
             step_runner=step_runner, device=torch.device("cpu"), autocast_dtype=None,
-            joint_comm_group=SimpleNamespace(world_size=1), num_slots=2,
+            joint_comm_group=SimpleNamespace(world_size=1), num_slots=2, head_shards=1,
         )
 
     specs = runner.prepare_for_capture()
@@ -91,6 +92,27 @@ def test_resource_capability_filters_recipes_and_preserves_strict_mode(
         monkeypatch.setenv("MSTAR_REQUIRE_ACCELERATOR_GRAPHS", "1")
         with pytest.raises(RuntimeError, match="accelerator graphs are required"):
             fail_if_graphs_required([str(bucket) for bucket in missing])
+
+
+def test_a_config_a_resource_blocks_neither_replays_its_walk_nor_caps_its_batch():
+    config = BatchedAcceleratorGraphConfig(
+        capture_graph_walk="decode", capture_batch_sizes=[1, 2],
+        single_request_inputs=NodeInputs(tensor_inputs={}, input_seq_len=1),
+    )
+    submodule = SimpleNamespace(
+        get_accelerator_graph_configs=lambda *args: [config], compiled_entries_per_shape=1,
+        declare_step=Mock(return_value=SimpleNamespace(steps={"attention": object()}, state={})),
+    )
+    runner = AcceleratorGraphRunner(
+        submodule_name="llm", submodule=submodule, resources={"attention": make_resource(can_capture=lambda: False)},
+        step_runner=Mock(), device=torch.device("cpu"), autocast_dtype=None,
+        joint_comm_group=SimpleNamespace(world_size=1), num_slots=2, head_shards=1,
+    )
+    assert runner.max_batch_size_for("decode") == 2 and runner.captures_walk("decode")
+    runner.prepare_for_capture()
+    assert runner.max_batch_size_for("decode") is None and not runner.captures_walk("decode"), (
+        "the scheduler would split an eager walk at a batch size nothing was captured for"
+    )
 
 
 @pytest.mark.parametrize("piecewise", [False, True])
@@ -120,8 +142,23 @@ def test_empty_capture_batch_sizes_capture_nothing(piecewise):
                 compiled_entries_per_shape=1,
             ),
             resources={"attention": resource}, step_runner=Mock(), device=torch.device("cpu"),
-            autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1), num_slots=2,
+            autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1), num_slots=2, head_shards=1,
         )
         assert runner.max_batch_size_for("decode") is None and runner.max_capture_bs({"decode"}) == 0
     assert not runner.prepare_for_capture()
     declare.assert_not_called()
+
+
+def test_a_resource_that_overrides_can_capture_alone_still_blocks_each_step():
+    """A resource written before `can_capture_step` answers for every step through `can_capture`."""
+    step = SimpleNamespace(steps={"attention": object()})
+    blocked = blocked_capture_resources(step, {"attention": make_resource(can_capture=lambda: False)})
+    assert blocked == ["attention"], "an override of can_capture alone no longer reaches the runner"
+
+
+def test_a_resource_can_block_one_kind_of_step_and_not_another():
+    kda = make_resource(can_capture_step=lambda step: step == "decode")
+    assert blocked_capture_resources(SimpleNamespace(steps={"kda": "prefill"}), {"kda": kda}) == ["kda"]
+    assert blocked_capture_resources(SimpleNamespace(steps={"kda": "decode"}), {"kda": kda}) == [], (
+        "the step's own answer should decide, not can_capture's"
+    )

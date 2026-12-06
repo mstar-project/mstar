@@ -192,14 +192,23 @@ def test_decoder_refuses_a_checkpoint_missing_one_expert():
 
 
 def test_graph_and_resources(tmp_path):
+    from mstar.engine.state.adapters import node_resources
+
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
     assert isinstance(model, Model)
     assert set(model.get_graph_walk_graphs()) == {"prefill_text", "prefill_vision", "decode"}
-    resources = {spec.resource_key: spec for spec in model.get_node_resources()}
+    # the declarations build what the decoder's hand-written specs held before the port
+    resources = {spec.resource_key: spec for spec in node_resources(model)}
     assert set(resources) == {"kv_cache", "attn", "rope", "sampler"}
     assert all(spec.nodes == {"LLM"} for spec in resources.values())
     kv = resources["kv_cache"].config
-    assert (kv.num_layers, kv.num_kv_heads, kv.head_dim, kv.max_seq_len) == (12, 10, 128, 8192)
+    assert (kv.num_layers, kv.num_qo_heads, kv.num_kv_heads, kv.head_dim, kv.max_seq_len) == (12, 10, 10, 128, 8192)
+    rope = resources["rope"].config
+    assert (rope.rotary_dim, rope.interleave, rope.rope_scale, rope.rope_theta, rope.rope_table_dtype) == (
+        128, False, 1.0, 10000.0, torch.bfloat16,
+    )
+    attn = resources["attn"].config
+    assert attn.sliding_window is None and len(attn.splits) == 1
     assert model.get_loop_caps(max_output_tokens=100) == {"decode_loop": 99}
     # decode's one signal loops back and reaches the client off the host copy
     # (DeviceLoopback); a second signal would send every row's token through Python
@@ -261,9 +270,14 @@ def test_request_with_neither_image_nor_text_is_refused(tmp_path, prompt):
 
 def test_min_p_reaches_the_samplers_refusal(tmp_path):
     # Qwen3_5Adapter documents min_p as refused; dropped here, a request would run without it
+    from mstar.engine.state import Sampler
+    from mstar.engine.state.adapters import build_specs, sampling_configs
+
     model = DeepseekOCRModel(str(_checkpoint_dir(tmp_path)))
-    (spec,) = [s for s in model.get_node_resources() if s.resource_key == "sampler"]
-    config = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})["sampler"]
+    declared = model.declare_state()
+    (spec,) = build_specs([d for d in declared if isinstance(d, Sampler)])
+    settings = model.get_request_resource_configs(["text"], ["text"], {"min_p": 0.1})
+    config = sampling_configs(settings, declared)["sampler"]
     with pytest.raises(ValueError, match="min_p"):
         config.validate(spec)
 
@@ -279,11 +293,18 @@ def _unlimited_dir(tmp_path, **top):
 
 
 def test_unlimited_ocr_attends_with_a_prompt_sink_and_never_drops(tmp_path):
-    """R-SWA: the attention keeps each request's prompt beside a 128-token window,
-    which a rebuild's prefill of the replies can't run under, so no rebuild policy."""
+    """R-SWA: the read keeps each request's prompt beside a 128-token window, which a
+    rebuild's prefill of the replies can't run under, so no rebuild policy."""
+    from mstar.engine.state import Window
+    from mstar.engine.state.adapters import node_resources
+    from mstar.engine.state.analysis import state_declaration_problems
+
     model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)))
     assert model.unlimited and model.NAME == "Unlimited-OCR"
-    resources = {spec.resource_key: spec for spec in model.get_node_resources()}
+    (kv,) = [d for d in model.declare_state() if d.name == "kv_cache"]
+    assert kv.reads["attn"].mask == Window(128, prompt=True)
+    assert state_declaration_problems(model) == []
+    resources = {spec.resource_key: spec for spec in node_resources(model)}
     attn = resources["attn"].config
     assert (attn.sliding_window, attn.prompt_sink, attn.layers) == (128, True, None)
     assert resources["kv_cache"].config.max_seq_len == 32768
@@ -291,22 +312,23 @@ def test_unlimited_ocr_attends_with_a_prompt_sink_and_never_drops(tmp_path):
     # DeepSeek-OCR keeps plain attention and its rebuild policy
     (tmp_path / "plain").mkdir()
     plain = DeepseekOCRModel(str(_checkpoint_dir(tmp_path / "plain")))
-    plain_attn = {s.resource_key: s for s in plain.get_node_resources()}["attn"].config
+    plain_attn = {s.resource_key: s for s in node_resources(plain)}["attn"].config
     assert (plain_attn.sliding_window, plain_attn.prompt_sink) == (None, False)
     assert plain.rebuild_policies()
 
 
 def test_unlimited_ocr_request_carries_its_prompt_length_to_the_attention(tmp_path):
-    """The conductor builds the attention's request config from the request's KV layout:
-    the prompt the decoder's later tokens attend beside their window."""
+    """The conductor builds the attention's request config from the request's KV layout,
+    as the data worker converts the model's state layout: the prompt the decoder's later
+    tokens attend beside their window."""
+    from mstar.engine.state.adapters import kv_layouts, node_resources
+
     model = DeepseekOCRModel(str(_unlimited_dir(tmp_path)))
-    (attn,) = [s for s in model.get_node_resources() if s.resource_key == "attn"]
+    (attn,) = [s for s in node_resources(model) if s.resource_key == "attn"]
     page = torch.full((3, 2200, 1700), 255, dtype=torch.uint8)
     out = model.process_prompt("document parsing.", ["image", "text"], ["text"], tensors={"image_inputs": [page]})
-    from mstar.model.base import LabelLayout
-
-    rows = {key: {label: layout.row() if isinstance(layout, LabelLayout) else layout
-                  for label, layout in labels.items()} for key, labels in out.metadata["kv_layout"].items()}
+    layouts = kv_layouts(model.declare_state(), out.metadata["state_layout"], out.metadata.get("keyed_spans", {}))
+    rows = {key: {label: layout.row() for label, layout in labels.items()} for key, labels in layouts.items()}
     config = attn.request_config({"kv_layout": rows})
     assert config.prompt_lens == {"main": out.new_input_tensors["text_inputs"][0].numel()}
 
@@ -477,9 +499,10 @@ def test_concurrent_prompts_match_one_at_a_time(tmp_path):
     serial = [prepare(image) for image in images]
     with ThreadPoolExecutor(4) as pool:
         parallel = list(pool.map(prepare, images))
-    for (a, meta_a), (b, meta_b) in zip(serial, parallel, strict=True):
+    for one, other in zip(serial, parallel, strict=True):
+        a, b = one.new_input_tensors, other.new_input_tensors
         assert torch.equal(a["text_inputs"][0], b["text_inputs"][0])
         for name in ("global_views", "tiles"):
             assert len(a.get(name, [])) == len(b.get(name, []))
             assert all(torch.equal(x, y) for x, y in zip(a.get(name, []), b.get(name, []), strict=True))
-        assert meta_a == meta_b
+        assert one.metadata == other.metadata

@@ -300,7 +300,8 @@ def run_reference(args) -> None:
 
 class LLMDriver:
     """Steps the ``LLM`` node one request at a time on resources built from
-    the model's own declaration, as ``Engine`` steps it, minus the worker."""
+    the model's own declarations, with its state handles bound, as ``Engine``
+    steps it, minus the worker."""
 
     def __init__(self, model, llm, device: torch.device, max_num_pages: int = 1024):
         from mstar.communication.tensors import LocalTransferEngine
@@ -308,8 +309,9 @@ class LLMDriver:
         from mstar.engine.resources import StepRunner, resolve_spec_dependencies
         from mstar.engine.resources.base import EngineResourceInfo, build_resource
         from mstar.engine.resources.kv.transfer import TransferEngineInfo
+        from mstar.engine.state.adapters import node_handles, node_resources
 
-        specs = [s for s in model.get_node_resources() if "LLM" in s.nodes]
+        specs = [s for s in node_resources(model) if "LLM" in s.nodes]
         by_key = resolve_spec_dependencies(specs)
         for spec in specs:
             config = getattr(spec, "config", None)
@@ -319,24 +321,30 @@ class LLMDriver:
         transfer = TransferEngineInfo("h", "h", LocalTransferEngine("h"))
         self.resources = {
             spec.resource_key: build_resource(spec, EngineResourceInfo(
-                device=device, joint_comm_group=groups, transfer_engine_info=transfer, kv_dtype=torch.bfloat16,
+                device=device, joint_comm_group=groups, transfer_engine_info=transfer, compute_dtype=torch.bfloat16,
                 dependencies={key: by_key[key] for key in spec.depends_on()},
             ))
             for spec in specs
         }
         llm.bind_node_resources(self.resources)
+        llm.bind_node_state(node_handles(model, "LLM", self.resources))
         self.model, self.llm, self.specs = model, llm, specs
         self.runner = StepRunner(self.resources)
 
-    def open(self, rid: int, name: str, step_metadata: dict, kv_layout: dict | None = None):
+    def open(self, rid: int, name: str, step_metadata: dict, state_layout: dict | None = None,
+             keyed_spans: dict | None = None):
         """``rid`` is the request's worker handle, as the engine keys resources.
-        ``kv_layout`` is `process_prompt`'s, from which a resource builds its own
-        request config as the conductor has it do (an attention's prompt sink)."""
+        ``state_layout`` and ``keyed_spans`` are `process_prompt`'s, which the data worker
+        turns into the wire's ``kv_layout``, from which a resource builds its own request
+        config as the conductor has it do (an attention's prompt sink)."""
         from mstar.conductor.request_info import CurrentForwardPassInfo
+        from mstar.engine.state.adapters import kv_layouts, sampling_configs
 
-        configs = self.model.get_request_resource_configs(["image", "text"], ["text"], {})
-        rows = {key: {label: layout.row() for label, layout in labels.items()}
-                for key, labels in (kv_layout or {}).items()}
+        declared = self.model.declare_state()
+        # the request's `SampleSettings`, as the conductor converts them
+        configs = sampling_configs(self.model.get_request_resource_configs(["image", "text"], ["text"], {}), declared)
+        layouts = kv_layouts(declared, state_layout or {}, keyed_spans or {})
+        rows = {key: {label: layout.row() for label, layout in labels.items()} for key, labels in layouts.items()}
         for spec in self.specs:
             config = spec.request_config({"kv_layout": rows})
             if config is not None:
@@ -349,26 +357,34 @@ class LLMDriver:
 
     def step(self, walk: str, fwd, inputs: dict) -> torch.Tensor:
         from mstar.engine.resources import StepContext
-        from mstar.model.submodule_base import ModelInputsFromEngine
+        from mstar.model.submodule_base import ModelInputsFromEngine, engine_step
 
         rid = fwd.rid_handle
         fwd.graph_walk = walk
         prepared = self.llm.prepare_inputs(walk, fwd, inputs)
-        step = self.llm.declare_step(walk, [rid], [prepared])
+        # the node's declared step, its state's steps expanded, as the engine asks for it
+        step = engine_step(self.llm, graph_walk=walk, request_ids=[rid], inputs=[prepared])
         step.set_ctx(StepContext(request_ids=(rid,), graph_walk=walk, slot=0, capture=False))
         outcome = self.runner.admit(step)
         assert outcome.ok, f"admit failed: {outcome.reason}"
         self.runner.plan(step)
         engine_inputs = ModelInputsFromEngine(request_ids=[rid], per_request_info={rid: fwd},
                                               resources=dict(self.resources), step=step)
-        tensors = self.llm.preprocess(walk, engine_inputs, [prepared])
-        with torch.autocast("cuda", dtype=torch.bfloat16):
-            token = self.llm.forward(walk, engine_inputs, **tensors)["new_token"][0]
-        self.runner.commit(step)
+        try:
+            step.begin_calls()
+            tensors = self.llm.preprocess(walk, engine_inputs, [prepared])
+            with torch.autocast("cuda", dtype=torch.bfloat16):
+                token = self.llm.forward(walk, engine_inputs, **tensors)["new_token"][0]
+            step.check_calls()
+            self.runner.commit(step)
+            step.commit_calls()
+        finally:
+            step.end_calls()
         return token.view(-1)
 
     def close(self, rid: int) -> None:
         self.runner.remove_request(rid)
+        self.llm.cleanup_request(rid)
 
 
 @torch.no_grad()
@@ -387,8 +403,8 @@ def run_mstar(args, snapshot: str, forced: dict | None = None, full_attention: b
         import dataclasses
 
         model.config = dataclasses.replace(model.config, sliding_window=None)
-    vision = model.get_submodule("vision_encoder", device="cuda", autocast_dtype=torch.bfloat16)
-    llm = model.get_submodule("LLM", device="cuda", autocast_dtype=torch.bfloat16)
+    vision = model.get_submodule("vision_encoder", device="cuda", precision=model.get_node_precision("vision_encoder"))
+    llm = model.get_submodule("LLM", device="cuda", precision=model.get_node_precision("LLM"))
     driver = LLMDriver(model, llm, device)
     stop = set(model.text_output().stop_token_ids)
     # the logits of each step, as the node's forward hands them to the sampler
@@ -408,7 +424,8 @@ def run_mstar(args, snapshot: str, forced: dict | None = None, full_attention: b
         )
         signals, metadata = prompt.new_input_tensors, prompt.metadata
         ids = signals["text_inputs"][0]
-        fwd = driver.open(rid, name, {MEDIA_LAYOUT: metadata[MEDIA_LAYOUT]}, metadata.get("kv_layout"))
+        fwd = driver.open(rid, name, {MEDIA_LAYOUT: metadata[MEDIA_LAYOUT]},
+                          metadata.get("state_layout"), metadata.get("keyed_spans"))
         engine_inputs = ModelInputsFromEngine(request_ids=[rid], per_request_info={rid: fwd})
         views = {key: signals.get(key, []) for key in ("global_views", "tiles")}
         node_inputs = vision.prepare_inputs("prefill_vision", fwd, views)

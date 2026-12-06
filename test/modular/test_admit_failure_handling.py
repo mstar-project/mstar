@@ -42,7 +42,7 @@ from mstar.engine.resources import (
     StepContext,
     SubmoduleStep,
 )
-from mstar.model.submodule_base import NodeSubmodule, StepOrder
+from mstar.model.submodule_base import StepOrder
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.worker import bound, make_worker
 from mstar.utils.device import DeviceCapability
@@ -672,7 +672,9 @@ class _FakeMgmt(SubmoduleManagement):
         self, submodule, num_slots: int, next_slot: int, seen: list,
         slot_raise_at: int | None = None,
     ):
-        super().__init__(submodule=submodule, forward=None, forward_batched=None, joint_comm_group=None, resources={})
+        super().__init__(
+            submodule=submodule, forward=None, forward_batched=None, joint_comm_group=None, resources={}, head_shards=1,
+        )
         self._slots.num_slots = num_slots
         self._slots.next_slot = next_slot
         self._seen = seen
@@ -1002,8 +1004,6 @@ def test_per_request_drains_and_releases_when_the_loop_itself_raises(monkeypatch
 
 
 class _TailSubmodule:
-    batch_postprocess = NodeSubmodule.batch_postprocess
-
     def __init__(self):
         self.postprocessed: list[str] = []
 

@@ -68,7 +68,7 @@ def loaded(request):
     if snapshot is None:
         pytest.skip(f"{VARIANTS[variant]} is not in the local Hugging Face cache")
     model = Qwen3TTSModel(model_path_hf=str(snapshot))
-    talker = model.get_submodule("Talker", device="cuda:0", autocast_dtype=torch.bfloat16)
+    talker = model.get_submodule("Talker", device="cuda:0", precision=model.get_node_precision("Talker"))
     codec = model.get_submodule("Codec", device="cuda:0")
     yield variant, model, talker, codec
     del talker, codec
@@ -172,7 +172,7 @@ def test_base_reference_clip_becomes_xvector_frames_and_clone_prefill(loaded):
     )
     assert result.metadata[PROMPT_LAYOUT_KEY][4] == frames
 
-    ref_encoder = model.get_submodule("RefEncoder", device="cuda:0", autocast_dtype=torch.bfloat16)
+    ref_encoder = model.get_submodule("RefEncoder", device="cuda:0", precision=model.get_node_precision("RefEncoder"))
     prepared = ref_encoder.prepare_inputs(
         "talker_prefill_clone", _prefill_info("clone", result.metadata), {"audio_inputs": [clip.data]},
     )
@@ -182,6 +182,8 @@ def test_base_reference_clip_becomes_xvector_frames_and_clone_prefill(loaded):
             "talker_prefill_clone", engine_inputs,
             **ref_encoder.preprocess("talker_prefill_clone", engine_inputs, [prepared]),
         )
+        # postprocess cuts the codes to the clip's frames, as it does after an engine step
+        ref_encoder.postprocess("clone", None, encoded, prepared)
     torch.cuda.synchronize()
     xvec, codes = encoded["speaker_embed"][0], encoded["ref_codes"][0]
     assert xvec.shape == (model.config.talker.hidden_size,) and torch.isfinite(xvec.float()).all()
@@ -195,8 +197,7 @@ def test_base_reference_clip_becomes_xvector_frames_and_clone_prefill(loaded):
     # role(3) + [think, think_bos, lang?, think_eos, x-vector, pad] + in-context span (streaming text default)
     assert prefill.input_embeds.shape[1] == model.config.talker.hidden_size
     assert prefill.input_seq_len > 3 + 5 + frames
-    state = talker.request_state("clone-prefill")
-    assert torch.equal(state["reference_frames"], codes)
+    assert torch.equal(prefill.kwargs["lead_frames"], codes[-model.config.codec.clone_lead_frames:])
     model._submodule_cache.pop("RefEncoder", None)
     del ref_encoder
     torch.cuda.empty_cache()
