@@ -98,6 +98,12 @@ def test_offload_refuses_aux_planes():
         _manager(cpu_offload_pages=4)
 
 
+def test_a_pool_another_instance_reads_refuses_aux_planes_at_startup():
+    """A P/D or replica placement would otherwise start and fail on its first retrieve."""
+    with pytest.raises(ValueError, match="aux_planes"):
+        _manager(needs_remote_transfer=True)
+
+
 def test_a_retrieve_refuses_aux_planes():
     """Moving pages from another instance would leave the aux planes behind."""
     from mstar.communication.tensors import LocalTransferEngine

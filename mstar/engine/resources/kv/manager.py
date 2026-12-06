@@ -616,6 +616,14 @@ class KVManager(AttentionResource):
         if cfg.aux_planes and cfg.cpu_offload_pages > 0:
             # offload moves the KV tensor's pages alone (a KV retrieve refuses them too)
             raise ValueError(f"KV {name}: aux_planes need cpu_offload_pages: 0")
+        if cfg.aux_planes and needs_remote_transfer:
+            # a retrieve from another instance moves the KV tensor's pages alone, so refuse here
+            # rather than on the first request's retrieve
+            raise ValueError(
+                f"KV {name}: a node on another instance reads this pool (replicas, or walks placed "
+                f"on other ranks), and a retrieve can't move its aux_planes {sorted(cfg.aux_planes)}; "
+                "serve its nodes from one TP group"
+            )
         self._host_allowance = host_allowance
         if len(cfg.groups) > 1 and needs_remote_transfer:
             raise ValueError(
