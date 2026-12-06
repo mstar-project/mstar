@@ -414,9 +414,9 @@ async def on_counting_threads(fn, *args):
 
 def prompt_tokens(model, text, input_modalities, output_modalities, prompt_parts, model_kwargs) -> int:
     """The tokens ``model`` renders a submission's prompt to, as the data worker
-    would, but past its serving limit too (``Model.count_prompt_tokens``): a
-    client counts to learn whether a conversation still fits. Both frontends'
-    ``count_tokens`` count with this."""
+    would, but past its serving limit too (``GlmPrompt.count_prompt_tokens``,
+    as only the GLMs serve these routes): a client counts to learn whether a
+    conversation still fits. Both frontends' ``count_tokens`` count with this."""
     return model.count_prompt_tokens(text, input_modalities, output_modalities, prompt_parts=prompt_parts,
                                      **(model_kwargs or {}))
 

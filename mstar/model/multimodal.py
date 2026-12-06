@@ -178,6 +178,34 @@ def render_chat_template(
     return input_ids
 
 
+class GlmPrompt:
+    """The prompt GLM-5.2 and GLM-5.3 render, for ``process_prompt`` (`glm_prompt_ids`) and for the agent
+    routes' ``count_tokens`` (`count_prompt_tokens`), on a model with ``tokenizer``, ``_tokenizer_mode`` and
+    ``config.vocab_size``."""
+
+    def glm_prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict) -> torch.Tensor:
+        """The chat template's ids (`render_chat_template`, with `GLM_TEMPLATE_KWARGS`); in the reduced byte
+        mode, which avoids the tokenizer's IO, the prompt's UTF-8 bytes as ids, then the reply prefix's (a
+        forced tool call)."""
+        if self._tokenizer_mode == "byte":
+            vocab = self.config.vocab_size
+            text = (prompt.encode("utf-8") or b"\0") + (request_kwargs.get("reply_prefix") or "").encode("utf-8")
+            return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
+        return render_chat_template(self.tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+
+    def count_prompt_tokens(
+        self,
+        prompt: str | None,
+        input_modalities: list[str],  # noqa: ARG002
+        output_modalities: list[str],  # noqa: ARG002
+        prompt_parts: list[PromptPart] | None = None,
+        **kwargs,
+    ) -> int:
+        """The tokens ``process_prompt`` renders a prompt to, past the serving limit too: a client counts to
+        learn whether a conversation still fits."""
+        return 0 if prompt is None else self.glm_prompt_ids(prompt, prompt_parts, kwargs).numel()
+
+
 def _apply_chat_template(
     tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict, switches: tuple[str, ...],
 ) -> torch.Tensor:
