@@ -22,7 +22,7 @@ from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state.adapters import node_handles, node_resources
 from mstar.engine.state.state_op import bind_state_ops
-from mstar.model.glm52.config import KV, Glm52ModelConfig
+from mstar.model.glm52.config import KV, SAMPLER, Glm52ModelConfig
 from mstar.model.glm52.tests.testing import close_step, open_step, per_request_outputs
 from mstar.model.submodule_base import ModelInputsFromEngine, engine_step
 
@@ -135,9 +135,15 @@ class _Node:
         bind_state_ops(handles)
         submodule.bind_node_state(handles)
         self.inputs = []
-        self.overrides = model.get_request_resource_configs(
-            [], [], model_kwargs={"temperature": temperature, "ignore_eos": True},
-        )
+        # each request's configs, its sampler seeded as the conductor seeds it, one seed a request: a replay that read
+        # another row's seed would draw apart
+        self.overrides = {}
+        for seed, rid in enumerate(prompts, start=1):
+            configs = model.get_request_resource_configs(
+                [], [], model_kwargs={"temperature": temperature, "ignore_eos": True},
+            )
+            configs[SAMPLER].apply_conductor_config(seed=seed, resource_key=SAMPLER)
+            self.overrides[rid] = configs
         self.cg = None
         if capture:
             self.cg = AcceleratorGraphRunner(
@@ -153,7 +159,7 @@ class _Node:
     def info(self, rid: str) -> CurrentForwardPassInfo:
         return CurrentForwardPassInfo(
             request_id=rid, graph_walk="prefill", fwd_index=0, random_seed=0,
-            max_tokens=MAX_TOKENS, resource_configs=self.overrides,
+            max_tokens=MAX_TOKENS, resource_configs=self.overrides[rid],
         )
 
     def step(self, walk: str, batch: dict[str, tuple[CurrentForwardPassInfo, dict]]):
@@ -201,7 +207,7 @@ class _Node:
         """Each prompt prefilled on its own, then decoded as one batch."""
         infos = {rid: self.info(rid) for rid in self.prompts}
         for rid in self.prompts:
-            self.runner.ingest_request(rid, self.overrides)
+            self.runner.ingest_request(rid, self.overrides[rid])
         streams: dict[str, list[int]] = {rid: [] for rid in self.prompts}
         texts = {}
         for rid, prompt in self.prompts.items():
