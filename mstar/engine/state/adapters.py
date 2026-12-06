@@ -1382,6 +1382,12 @@ class Rewind(OpBinding):
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
+        # `check` sees only the array's own reads, and a sliding-window attention the node declares beside them groups
+        # the pool too
+        groups = len(run.config.groups)
+        if groups > 1:
+            raise _no_layout(handle.array, f"verify_span {handle.array.verify_span} over pool {key!r}, which keeps "
+                                           f"{groups} KV groups, and `KVManager.correct_len` moves no grouped stream")
         handle.verify = RewindRun(handle, run)
 
 
@@ -4314,6 +4320,14 @@ BINDINGS: dict[tuple[Storage, type[Op | Positions | Verify | None]], OpBinding] 
     (VALUE, KimiDelta): KDA(),
     (VALUE, Verify): UpdateSettle(),
 }
+
+
+def rewinds(array: Array) -> bool:
+    """Whether ``array``'s verify steps move its streams back by what each row didn't keep (`Rewind`), which its pool
+    publishes at the length the step wrote until the next admit."""
+    return array.verify_span > 1 and isinstance(BINDINGS.get((storage_of(array), Verify)), Rewind)
+
+
 # What `backend: sdpa` binds in place of the default, for each storage and op type SDPA can run.
 SDPA: dict[tuple[Storage, type[Op]], OpBinding] = {(WITHIN_STEP, Attend): SdpaAttend()}
 # What `eager_backend: dense` binds in place of each default, by the default's type: the paged kernel on leased steps,

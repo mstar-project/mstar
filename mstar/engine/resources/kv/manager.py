@@ -3254,18 +3254,12 @@ class KVManager(AttentionResource):
                 stream.step_in_flight = False
                 span = segment.span * repeats
                 if step.commit and span > 0:
-                    # an offload beat the mark (claimed before this step's
-                    # admit). the host copy predates the span, so writing the
-                    # length here would be lost on reload
-                    if stream.offloaded:
-                        logger.warning(
-                            "KV %s: dropping %d committed tokens for %s label "
-                            "%s; the stream was offloaded mid-step",
-                            self.name, span,
-                            segment.request_id, segment.label,
-                        )
-                        self._readonly_epoch += 1
-                        continue
+                    # a host copy taken mid-step would predate the span, and the reload would lose it; but an offload
+                    # claims no stream a step is admitted on, and admit takes no offloaded one (`_claim_for_offload`)
+                    assert not stream.offloaded, (
+                        f"KV {self.name}: a step commits {span} tokens to {segment.request_id}/{segment.label}, which "
+                        "was offloaded mid-step"
+                    )
                     stream.stored_len += span
                     if stream.converted and self._world_size > 1 and stream.chain is not None:
                         # Above one rank a hit is stamped at commit, which every rank runs in step order,

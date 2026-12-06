@@ -193,6 +193,19 @@ def test_a_rewind_above_the_sealed_pages_keeps_them():
     assert _stream(mgr).page_indices == pages
 
 
+def test_a_commit_to_a_stream_offloaded_mid_step_is_refused():
+    """An offload claims no stream a step is admitted on, and a host copy taken under the step would predate it."""
+    mgr = _make_manager()
+    _step(mgr, 4)
+    step = KVStep(segments=(Segment("r", "main", 2),))
+    assert mgr.admit(step, _ctx()).ok
+    mgr.plan(step, _ctx())
+    _stream(mgr).offloaded = True
+
+    with pytest.raises(AssertionError, match="offloaded mid-step"):
+        mgr.commit(step, _ctx())
+
+
 def test_the_position_rewinds_beside_the_kv_length():
     """A verify step's rejected rows come back from the position too, never below zero."""
     from mstar.engine.resources.position.config import PositionConfig
