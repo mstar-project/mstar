@@ -3,7 +3,7 @@ with the latents.
 
 The keys are an array of their own, read by `KPoolTopK`, and the latent array reads through `Selected(of=...)`. The
 storage gives the latent pool aux planes, a plane per layer of the key array, and builds the paged DSA resource over
-that pool. A layer hands its handle the learned prior each pool's gates add (`pool_prior`), adds its keys and gates, and
+that pool. A layer adds its keys and gates with the learned prior each pool's gates add (`add`'s ``prior``), and
 reads each row's picks, which the latent read attends at its own scale. These tests drive the handles over the real
 resource on a stand-in for the pool's pages, against the reference indexer.
 """
@@ -36,7 +36,6 @@ from mstar.engine.state import (
     Read,
     Selected,
     TensorType,
-    pool_prior,
     selects,
 )
 from mstar.engine.state.adapters import LATENT, PAGED_KEYS, StateSetup, _resolve, build_handle, build_specs, storage_of
@@ -305,18 +304,15 @@ def test_a_rejected_block_s_keys_never_reach_the_next_step_s_picks():
     dsa = _dsa(pages)
     _plan(dsa, pages, table, 0, prompt)
     _, keys = _handles(dsa, pages, prompt)
-    pool_prior(keys, layer, prior)
-    keys.add(layer, k=k[:prompt], gate=gate[:prompt])
+    keys.add(layer, k=k[:prompt], gate=gate[:prompt], prior=prior)
     _plan(dsa, pages, table, prompt, seq)  # the verify block, rows prompt .. prompt + 2
     _, keys = _handles(dsa, pages, 3)
-    pool_prior(keys, layer, prior)
-    keys.add(layer, k=k[prompt:], gate=gate[prompt:])
+    keys.add(layer, k=k[prompt:], gate=gate[prompt:], prior=prior)
     # the latent's settle keeps 1 of 3, so the next step starts at prompt + 1 with its own key there
     fresh = -50 * aligned[None]
     _plan(dsa, pages, table, prompt + 1, prompt + 2)
     _, keys = _handles(dsa, pages, 1)
-    pool_prior(keys, layer, prior)
-    keys.add(layer, k=fresh, gate=gate[prompt + 1:prompt + 2])
+    keys.add(layer, k=fresh, gate=gate[prompt + 1:prompt + 2], prior=prior)
     picks = keys.read(layer, q[prompt + 1:prompt + 2], weights=w[prompt + 1:prompt + 2])
     kept = torch.cat([k[:prompt + 1], fresh])
     want = _ref_picks(q[prompt + 1:prompt + 2], w[prompt + 1:prompt + 2], kept, gate[:prompt + 2], prior, [prompt + 1])
@@ -407,7 +403,7 @@ def test_the_box_tunes_the_dsa_resource_through_the_key_array():
 @pytest.mark.parametrize("chunks", [[150], [100, 1, 49], [67], [65, 3]])
 def test_the_handles_pick_as_the_reference_indexer_with_the_layer_s_prior(chunks):
     """Steps that each add their tokens' keys and gates, then read: a pool whose members span two steps pools once its
-    last member lands, with the prior its layer handed over."""
+    last member lands, with the prior its layer adds with."""
     torch.manual_seed(sum(chunks))
     seq, layer = sum(chunks), 1
     k, gate, prior = torch.randn(seq, DIM), torch.randn(seq, DIM), torch.randn(KPOOL, DIM)
@@ -420,8 +416,7 @@ def test_the_handles_pick_as_the_reference_indexer_with_the_layer_s_prior(chunks
         end = start + chunk
         _plan(dsa, pages, table, start, end)
         _, keys = _handles(dsa, pages, chunk)
-        pool_prior(keys, layer, prior)
-        keys.add(layer, k=k[start:end], gate=gate[start:end])
+        keys.add(layer, k=k[start:end], gate=gate[start:end], prior=prior)
         picks = keys.read(layer, q[start:end], weights=w[start:end])
         got += [_positions(row, table) for row in picks]
         start = end
@@ -436,8 +431,7 @@ def test_a_selected_read_attends_the_picks_through_the_resource_at_its_scale():
     dsa = _dsa(pages)
     _plan(dsa, pages, table, 0, seq)
     latent, keys = _handles(dsa, pages, seq)
-    pool_prior(keys, 0, torch.randn(KPOOL, DIM))
-    keys.add(0, k=torch.randn(seq, DIM), gate=torch.randn(seq, DIM))
+    keys.add(0, k=torch.randn(seq, DIM), gate=torch.randn(seq, DIM), prior=torch.randn(KPOOL, DIM))
     picks = keys.read(0, torch.randn(seq, HEADS, DIM), weights=torch.randn(seq, HEADS))
     q = torch.randn(seq, HEADS, RANK)
     expected = dsa.attend(picks, q, q.new_empty(seq, HEADS, 0), pages.layer_view(0), SCALE)
@@ -446,33 +440,22 @@ def test_a_selected_read_attends_the_picks_through_the_resource_at_its_scale():
         dsa.attend(picks, q, q.new_empty(seq, HEADS, 0), pages.layer_view(0), 2 * SCALE)
 
 
-def test_an_add_pools_only_with_a_prior_its_layer_handed_over():
-    pages = _Pages(3 * DIM)
-    dsa = _dsa(pages)
-    _plan(dsa, pages, [0], 0, 4)
-    _, keys = _handles(dsa, pages, 4)
-    with pytest.raises(ValueError, match="handed over no prior"):
-        keys.add(0, k=torch.randn(4, DIM), gate=torch.randn(4, DIM))
-    with pytest.raises(ValueError, match=r"a prior of shape \(4, 17\)"):
-        pool_prior(keys, 0, torch.randn(KPOOL, DIM + 1))
-    with pytest.raises(ValueError, match="isn't one of its layers"):
-        pool_prior(keys, LAYERS, torch.randn(KPOOL, DIM))
-    pool_prior(keys, 0, torch.randn(KPOOL, DIM))
-    with pytest.raises(ValueError, match=r"the key entry holds \['gate', 'k'\]"):
-        keys.add(0, k=torch.randn(4, DIM))
-
-
-def test_the_prior_an_add_pools_with_is_the_layer_s_tensor_as_it_stands():
-    """A weight loaded into the prior after the layer handed it over is the one the next add pools with."""
+def test_an_add_pools_only_with_a_prior_of_the_pool_s_shape():
+    """A refused add writes nothing, so the step's one kept add of the layer is still to come."""
     torch.manual_seed(4)
-    k, gate, prior = torch.randn(4, DIM), torch.randn(4, DIM), torch.zeros(KPOOL, DIM)
+    k, gate, prior = torch.randn(4, DIM), torch.randn(4, DIM), torch.randn(KPOOL, DIM)
     pages = _Pages(3 * DIM)
     dsa = _dsa(pages)
     _plan(dsa, pages, [0], 0, 4)
     _, keys = _handles(dsa, pages, 4)
-    pool_prior(keys, 0, prior)
-    prior.copy_(torch.randn(KPOOL, DIM))
-    keys.add(0, k=k, gate=gate)
+    with pytest.raises(ValueError, match=r"an add of \['gate', 'k'\], .* and its KPoolTopK read takes \['prior'\]"):
+        keys.add(0, k=k, gate=gate)
+    with pytest.raises(ValueError, match=r"a prior of shape \(4, 17\)"):
+        keys.add(0, k=k, gate=gate, prior=torch.randn(KPOOL, DIM + 1))
+    with pytest.raises(ValueError, match=r"the key entry holds \['gate', 'k'\]"):
+        keys.add(0, k=k, prior=prior)
+    assert not pages.aux[0].any()
+    keys.add(0, k=k, gate=gate, prior=prior)
     want, _ = _ref_pools(k, gate, prior, KPOOL)
     assert torch.allclose(pages.aux[0][0, KPOOL - 1, 2 * DIM:], want[0])
 

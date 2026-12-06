@@ -40,7 +40,6 @@ from mstar.engine.state import (
     TensorType,
     TopK,
     Window,
-    pool_prior,
     selects,
 )
 from mstar.engine.state.adapters import LATENT, PAGED_KEYS, StateSetup, _resolve, build_handle, build_specs, storage_of
@@ -276,8 +275,8 @@ def test_a_topk_array_takes_no_prior():
     dsa = _dsa(pages)
     _plan(dsa, pages, [0], 0, 2)
     _, keys = _handles(dsa, pages, 2)
-    with pytest.raises(ValueError, match="TopK read pools nothing"):
-        pool_prior(keys, 0, torch.zeros(1, DIM))
+    with pytest.raises(ValueError, match=r"an add of \['k', 'prior'\], and the key entry holds \['k'\]"):
+        keys.add(0, k=torch.randn(2, DIM), prior=torch.zeros(1, DIM))
 
 
 def test_the_dsa_resource_can_capture():

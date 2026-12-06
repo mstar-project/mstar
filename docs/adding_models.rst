@@ -836,9 +836,8 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   indexer (GLM-5.3's) over an entry of an unsharded ``k`` and a ``gate`` of its shape: entries
   pool ``pool`` at a time from position 0, a complete pool's key is its members' ``k`` weighted
   per channel by the softmax over the members of ``gate`` plus the layer's learned prior, and a
-  row picks its ``count // pool`` best complete pools and the incomplete pool it ends in. A
-  layer hands its handle that ``(pool, head_dim)`` prior once as it binds,
-  ``pool_prior(handle, layer, prior)``, so ``add`` takes the entry's fields alone. Every step
+  row picks its ``count // pool`` best complete pools and the incomplete pool it ends in.
+  ``add`` takes that ``(pool, head_dim)`` prior as ``prior=`` beside the entry's fields. Every step
   picks, so ``selects`` is refused. The keys sit on the latent array's pages
   (``PagedKVConfig.aux_planes``), so they admit, page and free with the latents; those pages
   hold one key array, laid out over the latents' rows.

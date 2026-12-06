@@ -362,11 +362,12 @@ class TopK(Op):
 class KPoolTopK(Op):
     """GLM-5.3's k-pool indexer, which scores pools of ``pool`` consecutive entries from position 0. A complete pool's
     key is the sum of its members' ``k`` weighted, per channel, by the softmax over the members of their ``gate`` plus
-    the layer's prior, a learned (pool, head_dim) tensor its layer hands the handle once (`pool_prior`), the softmax in
-    fp32. Query row t scores each complete pool it reaches by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
-    key)``, in fp32, keeps its ``count // pool`` best, ties to the earlier pool, and picks their members, then the
-    entries of the incomplete pool it ends in, which it always picks. A row that reaches no more than ``count // pool``
-    complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
+    the layer's ``prior``, a learned (pool, head_dim) tensor `add` takes beside the entry's fields, as `read` takes
+    ``weights``, the softmax in fp32. Query row t scores each complete pool it reaches by the sum over heads h of
+    ``weights[t, h] * relu(q[t, h] . key)``, in fp32, keeps its ``count // pool`` best, ties to the earlier pool, and
+    picks their members, then the entries of the incomplete pool it ends in, which it always picks. A row that reaches
+    no more than ``count // pool`` complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim),
+    ``weights`` (tokens, heads).
 
     The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, opaque like `TopK`'s: the input of the
     `Selected` read that names this array."""

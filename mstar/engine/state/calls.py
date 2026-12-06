@@ -469,9 +469,6 @@ class ArrayHandle(StepHandle):
     def _selects(self) -> bool:
         raise self._unsupported("selects")
 
-    def _pool_prior(self, layer: int, prior: torch.Tensor) -> None:
-        raise self._unsupported("pool_prior")
-
 
 class SamplerHandle(StepHandle):
     """The calls on one declared sampler. Its rows are the step's, padding included."""
@@ -696,13 +693,6 @@ def selects(h: ArrayHandle) -> bool:
     since a replay can't skip a read its capture ran."""
     h._check_open("selects")
     return h._selects()
-
-
-def pool_prior(h: ArrayHandle, layer: int | torch.Tensor, prior: torch.Tensor) -> None:
-    """Hand ``h`` the learned prior its `KPoolTopK` read adds to the gates of each pool's members at ``layer``, (pool,
-    head_dim), once, outside any step: a layer calls it as it binds. The handle keeps ``prior`` itself, so a weight
-    loaded into it later is the one every add pools with."""
-    h._pool_prior(h._layer_id(layer), prior)
 
 
 @torch.compiler.disable
