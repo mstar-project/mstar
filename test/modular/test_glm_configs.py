@@ -4,6 +4,7 @@ requests."""
 import json
 import logging
 import re
+import textwrap
 from pathlib import Path
 
 import pytest
@@ -80,6 +81,17 @@ def test_the_picker_lists_every_glm_config():
     assert set(OVERRIDES) == {"glm5_next", "glm52"}
     for model in OVERRIDES.values():
         assert set(model) == {GREEDY, LONG}
+
+
+def test_models_rst_gives_the_same_overrides():
+    """docs/models.rst writes the override blocks out again, and only glm.mdx's are served by the tests above."""
+    rst = (ROOT / "docs" / "models.rst").read_text()
+    found: dict[str, dict[str, dict]] = {}
+    for body in re.findall(r"^\.\. code-block:: yaml\n\n((?: {3}.*\n|\n)+)", rst, re.M):
+        body = textwrap.dedent(body)
+        if m := re.match(r"# (glm\w+): (.+)\n", body):
+            found.setdefault(m[1], {})[m[2]] = yaml.safe_load(body)
+    assert found == OVERRIDES
 
 
 @pytest.mark.parametrize("name", sorted(PICKER))
