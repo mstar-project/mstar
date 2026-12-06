@@ -1060,6 +1060,13 @@ class GraphRuntime(PhasedPostprocess, ABC):
         pass
 
     @abstractmethod
+    def schedules_tp_serially(self, node_name: str) -> bool:
+        """``node_name`` is a parallel node outside TP async scheduling
+        (``set_node_metadata``'s ``tp_async_nodes``, ``tp_async_sched``): its
+        leader never plans a step while the one before it runs."""
+        pass
+
+    @abstractmethod
     def get_output_signals(self, node_name: str, graph_walk: str) -> list[str]:
         """The node's output signal names. Structural: the edge objects are
         per-request copies, but their names are not."""

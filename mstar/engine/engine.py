@@ -1027,7 +1027,8 @@ class Engine:
         """After capture: a node whose verify walk is scheduled asynchronously plans each verify step while the one
         before it runs, before that step's counts reach the host. So its arrays' corrections fall due a commit later
         (`RewindRun.set_lag`), and each verify step must place its block off the lengths on the device: refused
-        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device.
+        unless every one replays on resident tables with no host plan, its rows reading their anchor off the device,
+        and refused where tensor parallel runs without TP async scheduling, whose leader never plans a step early.
         A node whose verify ahead is optional (`ARNodeSubmodule.verify_ahead_optional`) is scheduled synchronously
         where it would be refused, each step planned once the last one is cut, and the startup log says why."""
         for node_name in sorted(self._verify_ahead):
@@ -1062,6 +1063,11 @@ class Engine:
                 # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
                 problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
                                 "lengths")
+            if self._graph_runtime is not None and self._graph_runtime.schedules_tp_serially(node_name):
+                # a parallel node's next step is planned during this one only by a leader under TP async scheduling
+                # (`Speculator.can_speculate`); at lag 2 each correction would wait a commit for nothing
+                problems.append("tp_async_sched is off for it, so its TP leader never plans a step while the last "
+                                "one runs (turn tp_async_sched on, or use synchronous verify)")
             # every rank of the lockstep instance sets the lag, or every one refuses or falls back, so none waits in a
             # collective for a peer that raised or plans ahead alone
             ahead, wired = mgmt.joint_comm_group.agree([int(not problems), int(wired)])

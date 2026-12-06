@@ -662,7 +662,8 @@ synchronous`` (the default) the next step is planned once this one's tokens are 
 ``mode: asynchronous`` it is planned while this one runs, reading its first token and each
 row's length on the device, and a request gets ``2k + 1`` fewer tokens of room instead of
 ``k``. Asynchronous needs CUDA graphs and resident planning on the verify walk, with FA3
-verify, and startup says why if not. ``mode: auto`` (the shipped configs') is asynchronous
+verify, and under tensor parallel ``tp_async_sched`` (on by default); startup says why if
+not. ``mode: auto`` (the shipped configs') is asynchronous
 where those checks pass, as on Hopper with FA3, and synchronous elsewhere, with the choice
 and its reason in the startup log; a request gets ``2k + 1`` fewer tokens of room either
 way. A sampled reply is distributed
