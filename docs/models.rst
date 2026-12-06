@@ -733,10 +733,9 @@ pools from free memory yet):
   arithmetic is above). More pages hold nothing at 2048 tokens: under TP the prefix cache is
   off. At TP4 GLM-5.3 leaves ~50 GB/rank unused (53.7 GB free after capture, 4096 ladder).
 
-**Prefill graphs.** A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch),
-so its ladder runs to 4 x 2048 = 8192 tokens and no step runs eager; with long context a
-prompt's first chunk of up to 8192 tokens replays a capture, and 8192 is also the most a
-captured DSA prefill plans. GLM-5.2 captures one prompt's prefill every 64 tokens to 2048 and
+**Prefill graphs.** A GLM-5.3 prefill step takes up to 4 prompts (the largest capture batch).
+Its ladder runs to 4096 tokens; a longer step (4 prompts of 2048 tokens, or a long prompt's
+8192-token chunk) runs eager, where its kernels, not their launches, set its time. GLM-5.2 captures one prompt's prefill every 64 tokens to 2048 and
 a batch's (up to 16 prompts) to 4096; a longer step runs the compiled eager forward.
 
 - Sampling defaults come from the checkpoint's ``generation_config.json`` (temperature

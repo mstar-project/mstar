@@ -124,20 +124,17 @@ def test_pools_hold_every_request(name, overrides, caplog):
 
 
 @pytest.mark.parametrize("name, overrides", [d for d in DEPLOYMENTS if d.values[0].startswith("glm5_next")])
-def test_glm53_prefill_ladder_takes_every_step(name, overrides):
-    """A prefill step takes up to the largest capture batch of prompts: within 2048 tokens the
-    model's ladder covers the largest such step, and with long context a prompt's first chunk,
-    which a captured DSA prefill plans whole."""
+def test_glm53_captures_the_models_prefill_ladder(name, overrides):
+    """Every GLM-5.3 deployment captures the model's prefill ladder, to 4096 tokens, which a
+    config's list would replace. A bucket past 4096 adds captures to boot and memory to every
+    GPU for a step whose kernels, not their launches, set its time; such a step runs eager. With
+    long context the ladder also stays within what a captured DSA prefill plans."""
     from mstar.engine.resources.dsa import sparse_mla
     from mstar.model.glm5_next.submodules import PREFILL_CAPTURE_BATCH_SIZES, prefill_token_buckets
 
     cfg = _config(name, overrides)
-    # the model's own ladder, which a config's list would replace
     assert "prefill_token_buckets" not in cfg
     model = _model(cfg)
     batch_sizes = model.config.prefill_capture_batch_sizes or PREFILL_CAPTURE_BATCH_SIZES
-    top = max(prefill_token_buckets(model.config, batch_sizes))
-    if model.config.dsa_long_context:
-        assert top == sparse_mla.MAX_ROWS
-    else:
-        assert top == max(PREFILL_CAPTURE_BATCH_SIZES) * model.config.context_limit
+    ladder = prefill_token_buckets(model.config, batch_sizes)
+    assert max(ladder) == 4096 <= sparse_mla.MAX_ROWS

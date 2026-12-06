@@ -16,9 +16,8 @@ tp_allreduce_max_kb: 32768
 model_kwargs:
   # the fused fp8 MoE kernel, which is what lets decode capture
   moe_quant_kernel: "auto"
-  # One graph per (rows, token bucket). A prefill step takes up to 4 prompts (the largest
-  # capture batch) of up to 2048 tokens, and the model's ladder runs to 4 x 2048, so no step
-  # runs eager.
+  # One graph per (rows, token bucket), on the model's ladder to 4096 tokens. A prefill step of
+  # up to 4 prompts (the largest capture batch) past that runs eager, as fast as a graph would.
   prefill_graphs: true
 resources:
   kv_cache:
