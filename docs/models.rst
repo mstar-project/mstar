@@ -501,7 +501,7 @@ Ripple-65B (``ripple_65b``)
 - Text in, text out, on ``/generate`` and ``/v1/chat/completions``. A reply's reasoning stays
   inline as ``<think>...</think>``, and a chat that asks for tool calls is refused.
 - Not supported yet: the NVFP4 checkpoint, prefix caching (a pool that keeps a sliding window
-  doesn't prefix cache) and DP replicas (a window pool can't span instances).
+  doesn't prefix cache) and DP replicas (not tested).
 - The GPU parity scripts live in ``test/ripple/``: ``run_parity.py`` drives a server and gates
   the result, and ``record_oracle.py`` teacher-forces its replies through the checkpoint's own
   ``modeling_ricursive.py``, in its own venv, with the attention gate and the value residual
