@@ -31,6 +31,7 @@ from mstar.engine.state import (
     sample,
     settle,
 )
+from mstar.model.components.mtp_prefill import next_ids
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.submodule_base import (
     ARNodeInputs,
@@ -479,13 +480,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         hidden = self._hidden(input_ids, position_ids)
         last = self._last_row_index(input_ids.shape[0], input_ids.device)
         new_tokens = sample(self.sampler, self.lm_head(hidden.index_select(0, last)))
-        # roll, not a shifted copy into empty memory: a captured bucket's tail is padding,
-        # and every row must hold a valid id for the embedding
-        nxt = torch.roll(input_ids, -1)
-        paired = new_tokens.to(nxt.dtype)
+        paired = new_tokens.to(input_ids.dtype)
         if mtp_next is not None:
-            paired = torch.where(mtp_next >= 0, mtp_next.to(nxt.dtype), paired)
-        nxt.index_copy_(0, last, paired)
+            paired = torch.where(mtp_next >= 0, mtp_next.to(input_ids.dtype), paired)
+        nxt = next_ids(input_ids, last, paired)
         # the MTP plane pairs the trunk's post-final-norm state, as the reference does
         h_head, _ = lm.mtp(lm.model.embed_tokens(nxt), hidden, position_ids + 1)
         self._write_seed(h_head.index_select(0, last), new_tokens.long())
