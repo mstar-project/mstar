@@ -52,9 +52,13 @@ def test_a_config_whose_keys_are_each_named_once_loads_as_yaml_reads_it(tmp_path
     assert _load(tmp_path, "") == {}
 
 
-def test_a_merge_may_still_override_what_it_merges(tmp_path):
-    text = "base: &base {a: 1, b: 2}\nderived:\n  <<: *base\n  b: 3\n"
-    assert _load(tmp_path, text)["derived"] == {"a": 1, "b": 3}
+@pytest.mark.parametrize(("text", "key", "want"), [
+    ("base: &base {a: 1, b: 2}\nderived:\n  <<: *base\n  b: 3\n", "derived", {"a": 1, "b": 3}),
+    # a merged mapping that itself overrides what it merges, merged again by a shallower one
+    ("a: &a {x: 1}\nnodes: {LLM: &b {<<: *a, x: 2}}\nother: {<<: *b}\n", "other", {"x": 2}),
+], ids=["merge", "nested-merge"])
+def test_a_merge_may_still_override_what_it_merges(tmp_path, text, key, want):
+    assert _load(tmp_path, text)[key] == want
 
 
 @pytest.mark.parametrize("path", sorted((ROOT / "configs").rglob("*.yaml")), ids=lambda p: str(p.relative_to(ROOT)))
@@ -67,8 +71,9 @@ NOT_CONFIGS = {"mstar/model/waypoint/checkpoint.py"}
 
 
 def test_the_server_reads_its_configs_through_the_loader():
-    """Every YAML load in the serving code goes through `load_config`, so none skips the refusal."""
-    loads = re.compile(r"\byaml\.(safe_)?load\(")
+    """No serving module but the loader imports YAML, under any name, so every load goes through `load_config` and
+    none skips the refusal."""
+    loads = re.compile(r"^\s*(import\s+yaml\b|from\s+yaml\b)", re.MULTILINE)
     found = [
         str(path.relative_to(ROOT)) for path in sorted((ROOT / "mstar").rglob("*.py"))
         if "tests" not in path.parts and path.name != "config_yaml.py" and loads.search(path.read_text())

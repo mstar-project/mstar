@@ -75,7 +75,7 @@ model_kwargs:
   mtp_num_draft_tokens: 3
 resources:
   kv:
-    # 64 x ceil((2048 + 4) / 128) + 1. 79 latent planes of 576: ~12.7 GB/rank
+    # 64 x ceil((2048 + 2 x 4 - 1) / 128) + 1. 79 latent planes of 576: ~12.7 GB/rank
     max_num_pages: 1089
 ```
 </Accordion>
