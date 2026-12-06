@@ -98,9 +98,9 @@ class Eagle3Config:
         if layer.get("attention_bias") or layer.get("mlp_bias"):
             problems.append("attention or MLP biases")
         if "norm_before_residual" not in hf:
-            # Readers default it differently (vLLM's speculators loader to true, its EAGLE-3 layer to false), and the
-            # wrong one keeps the drafter's weights but drafts little that's accepted (tau 2.11 against 1.13 on
-            # RedHatAI/Qwen3-8B-speculator.eagle3, which sets it true).
+            # Readers default it differently: the speculators library and vLLM's EAGLE-3 layer to false, vLLM's
+            # speculators loader to true. The wrong value loads the same weights and drafts little that's accepted:
+            # RedHatAI/Qwen3-8B-speculator.eagle3 sets it true and drafts at tau 2.21 here, and read as false at 1.13.
             problems.append("no norm_before_residual, which the drafter was trained with or without")
         if layer.get("hidden_act", "silu") != "silu":
             problems.append(f"hidden_act {layer['hidden_act']!r}")
