@@ -35,10 +35,13 @@ from test_rust_glm_chat import (
 )
 
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
+from mstar.api_server.openai.glm_chat import MAX_ARG_DEPTH
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
 TOOL = {"name": "get_weather", "description": "Weather by city", "input_schema": WEATHER["function"]["parameters"]}
+# a tool whose argument takes any JSON
+ANY_TOOL = {"name": "nest", "input_schema": {"type": "object", "properties": {"v": {}}}}
 KEY = "s3cret-key"
 # why a request past a cap (the served prompt limit, LIMIT) is refused
 WHY = f", as each takes a token of the model's {LIMIT}-token prompt"
@@ -605,6 +608,12 @@ REPLY_CASES = {
     "forced-tool": ("glm5_next", {"tools": [TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}},
                     "<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>", "stop", True),
     "max-tokens": ("glm5_next", {"max_tokens": 4}, "still reasoning", "length", False),
+    # 127 levels parse alone but not inside the input object, as mstar-server reads JSON: the value is a string
+    "value-too-deep": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key><arg_value>"
+                       + "[" * 127 + "]" * 127 + "</arg_value></tool_call>", "stop", False),
+    "value-at-the-depth-cap": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
+                               "<arg_value>" + "[" * MAX_ARG_DEPTH + "]" * MAX_ARG_DEPTH + "</arg_value></tool_call>",
+                               "stop", False),
 }
 
 
