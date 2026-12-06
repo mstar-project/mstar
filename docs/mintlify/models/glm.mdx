@@ -110,7 +110,7 @@ Deployment knobs under `resources.index_keys`, with `dsa_long_context`:
 |---|---|---|
 | `workspace_mb` | 128 | MiB each FlashInfer workspace of the sparse plans starts at. There is one per walk and capture slot, and one for eager steps. |
 | `prefill_score_bytes` | 268435456 (256 MiB) | Bytes of fp32 scores an eager prefill's selection holds per launch. |
-| `shard_prefill` | `false`, or `true` in `glm5_next_tp8_longctx.yaml` | Under TP, each rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
+| `shard_prefill` | `false`, or `true` in the `longctx` configs | Under TP, each rank selects a block of a long prefill's rows, instead of every rank selecting every row. |
 | `shard_min_rows` | 64 | Rows per rank from which a prefill's selection splits across the TP ranks. |
 
 Request knobs: `temperature`, `top_p`, `top_k`, `repetition_penalty`, `penalize_prompt` and `ignore_eos`. Sampling defaults to the checkpoints' temperature 1.0 and top_p 0.95, read from `generation_config.json` when it is cached.

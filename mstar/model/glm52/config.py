@@ -81,8 +81,6 @@ class Glm52ModelConfig:
     # top index_topk latents (the key array on the latents' pages, and the paged
     # DSA resource, mstar/engine/resources/dsa); a long prompt prefills in chunks.
     dsa_long_context: bool = False
-    # under TP, each rank selects a block of a long prefill's rows, all-gathered after
-    dsa_shard_prefill: bool = False
 
     # --- MoE ---
     first_k_dense_replace: int = 3  # layers 0..2 are dense

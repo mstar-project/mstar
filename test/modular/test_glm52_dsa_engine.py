@@ -35,6 +35,7 @@ from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports  # noqa: E402
 from mstar.engine.resources.dsa.config import INDEX_PLANES  # noqa: E402
 from mstar.engine.resources.dsa.manager import DSAManager  # noqa: E402
+from mstar.engine.resources.dsa.prefill import EAGER_PREFILL_KEY, PREFILL_CHUNK_TOKENS  # noqa: E402
 from mstar.engine.state import sample  # noqa: E402
 from mstar.engine.state.analysis import state_declaration_problems  # noqa: E402
 from mstar.model.glm52.components.attention import Glm52MLAAttention  # noqa: E402
@@ -57,7 +58,12 @@ from mstar.model.glm52.tests.testing import (  # noqa: E402
     install_cpu_rope,
     open_step,
 )
-from mstar.model.submodule_base import ARNodeInputs, ModelInputsFromEngine, engine_step  # noqa: E402
+from mstar.model.submodule_base import (  # noqa: E402
+    EMPTY_INPUT_METADATA,
+    ARNodeInputs,
+    ModelInputsFromEngine,
+    engine_step,
+)
 from mstar.model.utils import process_weights_after_loading  # noqa: E402
 
 # ---------------------------------------------------------------------------
@@ -170,7 +176,7 @@ def test_reduced_variant_grows_trunk_for_mtp():
 def test_long_context_offers_its_captures_which_the_dsa_resource_can_take():
     """Long context offers the decode and prefill captures the short context does: the DSA resource keeps the index
     keys on the latents' pages and plans a captured step into its slot's buffers, so it answers that it can capture.
-    A prefill step past its prompt's first chunk takes a key no capture has (`_cg_key`)."""
+    A prefill step past its prompt's first chunk takes a key no capture has (`prefill_capture_key`)."""
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
     walks = {config.capture_graph_walk for config in sub.get_accelerator_graph_configs(torch.device("cpu"))}
@@ -403,7 +409,7 @@ def test_decode_past_topk_matches_an_independent_reference(monkeypatch):
         if self.indexer is not None and picks is not None:
             dsa = self.index._dsa
             ctx = dsa.current(self.index.label)
-            n, page = ctx.host_pos[0] + 1, ctx.page_size
+            n, page = ctx.host.pos[0] + 1, ctx.page_size
             pos = torch.arange(n)
             plane_idx = self.index._pool_layer[self.index._layer_id(self.layer)]
             plane = dsa._need_kv().aux_view(INDEX_PLANES, plane_idx)
@@ -417,7 +423,7 @@ def test_decode_past_topk_matches_an_independent_reference(monkeypatch):
     def checked_attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label=None):
         out = attend(self, slots, q_nope, q_pe, latent_layer, sm_scale, label)
         ctx = self.current(label)
-        n, page = ctx.host_pos[0] + 1, ctx.page_size
+        n, page = ctx.host.pos[0] + 1, ctx.page_size
         picked = _slot_positions(slots[0, :ctx.topk], ctx.pages, page)
         assert len(picked) == ctx.topk < n  # a strict subset of the keys the row sees
         query = torch.cat([q_nope, q_pe], dim=-1)[0]
@@ -490,18 +496,15 @@ def test_a_prefill_past_topk_equals_its_chunks_and_a_decode_of_its_tail():
 
 
 def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
-    """A long prompt prefills in chunks. A captured prefill selects within its bucket's rows, so a step with a row
-    past its prompt's first chunk takes a capture key no capture has, read from where the chunk starts."""
+    """A long prompt prefills in chunks of the most rows one sparse plan takes. A captured prefill selects within its
+    bucket's rows, so a step with a row past its prompt's first chunk takes a capture key no capture has, read from
+    where the engine says each row's chunk starts."""
     cfg = _longctx_reduced_cfg(topk=4)
     (policy,) = Glm52Model(model_path_hf="", dsa_long_context=True).get_chunking_policies()["LLM"]
-    assert policy.chunkable and policy.walks == ("prefill",)
+    assert policy.chunkable and policy.walks == ("prefill",) and policy.max_batch_tokens == PREFILL_CHUNK_TOKENS
     assert Glm52Model(model_path_hf="").get_chunking_policies() == {}
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
-    whole = ARNodeInputs(input_ids=torch.arange(20), input_seq_len=20)
-    sub.split_inputs("prefill", SimpleNamespace(rid_handle=7), whole, 0, 8)
-    assert sub.cg_key_info("prefill", {7: None}) is None
-    sub.split_inputs("prefill", SimpleNamespace(rid_handle=7), whole, 8, 20)
-    assert sub.cg_key_info("prefill", {7: None, 8: None}) == "eager"
-    assert sub.cg_key_info("decode", {7: None}) is None
-    sub.cleanup_request(7)
-    assert sub.cg_key_info("prefill", {7: None}) is None
+    first, later = (EMPTY_INPUT_METADATA._replace(chunk_start=start) for start in (0, 8))
+    assert sub.cg_key_info("prefill", {7: None}, {7: first}) is None
+    assert sub.cg_key_info("prefill", {7: None, 8: None}, {7: later, 8: first}) == EAGER_PREFILL_KEY
+    assert sub.cg_key_info("decode", {7: None}, {7: later}) is None

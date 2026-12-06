@@ -27,6 +27,7 @@ from mstar.engine.state import (
     at_last_token,
     position,
     positions,
+    prefill_capture_key,
     sample,
     settle,
 )
@@ -36,6 +37,7 @@ from mstar.model.submodule_base import (
     ARNodeSubmodule,
     BatchedModelOutput,
     HostRows,
+    InputMetadata,
     InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
@@ -49,11 +51,6 @@ _MAIN = "main"
 _VERDICT_DEADLINE_S = 300.0
 # the MTP seed's one layer
 _SEED = 0
-# dsa_long_context: the tokens a prefill step runs, the chunks a longer prompt prefills in, unless the serving config's
-# max_batch_tokens sets them; it bounds a step's activations however long the prompt
-LONG_PREFILL_CHUNK_TOKENS = 8192
-# the capture key of a prefill step with a row past its prompt's first chunk, which no capture has
-EAGER_PREFILL_KEY = "eager"
 
 
 class _Count(NamedTuple):
@@ -105,8 +102,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self._mtp_stat_steps = 0
         self._mtp_stat_logged = 0
         self._mtp_stat_acc_hist = [0] * (config.mtp_num_draft_tokens + 1)
-        # dsa_long_context: requests whose prefill has run a chunk past its first
-        self._past_first_chunk: set[int] = set()
 
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
@@ -164,7 +159,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
                 for rid, inp in zip(request_ids, inputs, strict=True)
             ],
             state=state,
-            cg_key_info=self._cg_key(graph_walk, per_request_info),
+            cg_key_info=(
+                prefill_capture_key(inp.chunk_start for inp in inputs)
+                if self.config.dsa_long_context and graph_walk == "prefill" else None
+            ),
         )
 
     def get_input_sequence_len(
@@ -175,32 +173,14 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             return None
         return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
 
-    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
-        if self.config.dsa_long_context and graph_walk == "prefill" and start > 0:
-            # where the chunk starts, which the step's capture key reads (`_cg_key`): the engine cuts a chunk before it
-            # leases the step's slot, and a speculated chunk's loop counter lags its start
-            self._past_first_chunk.add(fwd_info.rid_handle)
-        return super().split_inputs(graph_walk, fwd_info, inputs, start, end)
-
-    def cleanup_request(self, request_id) -> None:
-        super().cleanup_request(request_id)
-        self._past_first_chunk.discard(request_id)
-
     def cg_key_info(
         self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
-        per_request_input_metadata=None, **kwargs,
+        per_request_input_metadata: Mapping[int, InputMetadata] | None = None, **kwargs,
     ) -> str | None:
-        return self._cg_key(graph_walk, per_request_info)
-
-    def _cg_key(self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo] | None) -> str | None:
-        """The step's capture key, which ``declare_step`` stamps too: every capture's (None), or, for a prefill step
-        with a row past its prompt's first chunk, one no capture has. A captured prefill selects within its bucket's
-        rows, and a later chunk's rows reach the chunks before it."""
+        # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
         if not (self.config.dsa_long_context and graph_walk == "prefill"):
             return None
-        if not self._past_first_chunk.isdisjoint(per_request_info or {}):
-            return EAGER_PREFILL_KEY
-        return None
+        return prefill_capture_key(meta.chunk_start for meta in (per_request_input_metadata or {}).values())
 
     def step_is_input_free(self, graph_walk: str) -> bool:
         # every decode row spans one block, as the capture's template row does, and declares nothing else
@@ -281,8 +261,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
-        # under dsa_long_context the paged DSA resource captures: it plans a captured step into its slot's buffers, and
-        # the runner drops a config whose step one of its resources can't capture
         if self._moe_capture_blocked(tp_world_size):
             return []
         prefill_batch_sizes = (

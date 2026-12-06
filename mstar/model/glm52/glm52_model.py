@@ -14,6 +14,7 @@ from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.engine.precision import NodePrecision
 from mstar.engine.state import (
+    PREFILL_CHUNK_TOKENS,
     Array,
     Attend,
     Causal,
@@ -125,7 +126,6 @@ class Glm52Model(ByteLevelTextOutput, Model):
                     "gathers selected latents from the paged MLA cache"
                 )
             self.config.dsa_long_context = True
-            self.config.dsa_shard_prefill = kwargs.get("dsa_shard_prefill", False)
             # Guard + KV sizing move from index_topk to the serving window.
             self.config.max_seq_len = int(kwargs.get("max_seq_len", 8192))
         retired = sorted(k for k in _RETIRED_KWARGS if k in kwargs)
@@ -255,18 +255,14 @@ class Glm52Model(ByteLevelTextOutput, Model):
         if self.config.mtp_num_draft_tokens:
             # each request's draft seed sits beside its KV, so the seed pool admits every request the KV pool can
             settings[MTP_SEED] = {"max_slots_of": KV}
-        if self.config.dsa_shard_prefill:
-            settings[INDEX_KEYS] = {"shard_prefill": True}
         return settings
 
     def get_chunking_policies(self) -> dict[str, tuple[ChunkingPolicy, ...]]:
         if not self.config.dsa_long_context:
             # within index_topk a prompt is one step
             return {}
-        from mstar.model.glm52.submodules import LONG_PREFILL_CHUNK_TOKENS
-
         # a longer prompt prefills in chunks, its latents and index keys landing before the next reads them
-        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=LONG_PREFILL_CHUNK_TOKENS)
+        policy = ChunkingPolicy(walks=("prefill",), chunkable=True, max_batch_tokens=PREFILL_CHUNK_TOKENS)
         return {"LLM": (policy,)}
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:

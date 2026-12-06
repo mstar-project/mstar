@@ -7,9 +7,9 @@ model: "glm52"
 # ~= 93 KB. Beside ~96 GB/rank of weights, 141 GB GPUs hold about 300k tokens: a 256k
 # window (the model's own is 1M).
 max_seq_len: 262144
-# The pool below holds about one full window. Requests are admitted by their prompts' pages;
-# once the live contexts outgrow it, decode waits until requests time out (aux planes rule
-# out cpu_offload_pages, so nothing is evicted).
+# The pool below holds about one full window. A request reserves its prompt and max_tokens in
+# it when it is admitted, and one with no max_tokens reserves the whole window, so a request
+# the pool has no room for waits at admission.
 max_concurrent_requests: 64
 # A 750 GB load outruns PyTorch's default process-group timeout.
 dist_timeout_s: 7200
@@ -22,14 +22,9 @@ model_kwargs:
   dsa_long_context: true
   # the context guard and the KV sizing input: the pages below, less the sink, must hold it
   max_seq_len: 262144
-  # TP ranks split a long prompt's selection (the indexer's cost grows as the prompt squared)
-  dsa_shard_prefill: true
   prefill_capture_batch_sizes: [1, 4, 16]
-# A longer prompt prefills in chunks of this many tokens, the model's default, which bounds a
-# step's activations; a prompt's first chunk replays a graph where one fits, the rest run eager.
-max_batch_tokens:
-  LLM: 8192
-# glm52_tp8.yaml's prefill graphs, to 4096 tokens; a longer prompt prefills eager
+# glm52_tp8.yaml's prefill graphs, to 4096 tokens. A prompt's first chunk replays one where it
+# fits; a longer chunk, and every chunk after a prompt's first, runs eager.
 prefill_token_buckets:
   LLM:
     prefill:
@@ -38,6 +33,9 @@ prefill_token_buckets:
           1600, 1664, 1728, 1792, 1856, 1920, 1984, 2048]
       2: [256, 512, 1024, 1536, 2048, 2304, 2560, 3072, 3584, 4096]
 resources:
+  index_keys:
+    # each rank selects a block of a long prompt's rows (the indexer grows as the prompt squared)
+    shard_prefill: true
   kv:
     # 2304 x 128-token pages = 295k tokens/rank: one full window and change
     max_num_pages: 2304
