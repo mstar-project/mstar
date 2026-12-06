@@ -719,11 +719,10 @@ def check_kv_pools_fit(
     """Refuse a ``max_concurrent_requests`` a resource the model builds cannot hold, as its
     spec's `capacity_problem` answers: the first problem raises.
 
-    A request keeps its pages from prefill to its last token. A paged pool's
-    admission decides by `KVReqConfig.reserves_footprint` whether a request
-    reserves its whole footprint. Where no node of the pool can rebuild a request
-    and the pool has no host pages (``cpu_offload_pages``), every request does,
-    and waits at admission until it fits, so the pool needs to hold only one
+    A request keeps its pages from prefill to its last token. Where every request
+    reserves its whole footprint at admission (the spec's `reserves_footprint`: on
+    a paged pool none of whose nodes can rebuild a request and with no host pages),
+    it waits there until it fits, so the pool needs to hold only one
     request at full length next to its sink page. Elsewhere a request admitted on
     its prompt may run short, and a drop, an offload to the host or a wait until
     requests time out costs far more than queueing would, so the cap's requests at
@@ -765,13 +764,14 @@ def check_kv_pools_fit(
         requests[key] = KVReqConfig(needed_labels=list(rows))
         requests[key].apply_conductor_config(kv_layout=rows, loop_caps=loop_caps)
     node_groups = config.get("node_groups") or ()
+    rebuilding = model.rebuild_policies().keys()
     for spec in specs:
         axis_sizes = [
             node_group_axis_sizes(group) for group in node_groups if spec.nodes & set(group.get("node_names", ()))
         ]
         request = requests.get(spec.resource_key)
         problem = spec.capacity_problem(cap, request, axis_sizes)
-        if problem is not None and _reserves_footprint(model, spec):
+        if problem is not None and spec.reserves_footprint(rebuilds=bool(spec.nodes & rebuilding)):
             problem = spec.capacity_problem(1, request, axis_sizes)
             if problem is None:
                 log.info(
@@ -781,17 +781,3 @@ def check_kv_pools_fit(
                 )
         if problem is not None:
             raise ValueError(f"{config_path}: {problem}")
-
-
-def _reserves_footprint(model, spec) -> bool:
-    """Whether every request reserves its whole footprint on ``spec``'s pool at admission, as `KVManager._ask`
-    decides it. A drop can free a request's pages only where a node of the pool rebuilds. Unpausable output only adds
-    to what reserves, so this asks about a request that streams none."""
-    from mstar.engine.resources import KVReqConfig
-    from mstar.engine.resources.kv.config import PagedKVConfig
-
-    pool = getattr(spec, "config", None)
-    if not isinstance(pool, PagedKVConfig):
-        return False
-    sized = KVReqConfig(rebuildable=bool(spec.nodes & model.rebuild_policies().keys()))
-    return sized.reserves_footprint(host_pages=pool.cpu_offload_pages > 0)
