@@ -214,9 +214,10 @@ class LabelLayout(NamedTuple):
     ``spans`` are the committed writes known at intake, in walk order. Each
     ``(loop, slots)`` in ``growth`` writes ``slots`` per iteration of the named
     loop, and ``max_growth``, when set, is the most slots ``growth`` writes in all,
-    for loops that end before their caps. ``scratch`` is the most one
-    non-committing step writes past the committed length, and ``retention`` the
-    policy the label's committing steps declare.
+    for loops that end before their caps. ``scratch`` is the most a stream holds
+    past those: what one non-committing step writes past the committed length,
+    or the rejected entries of verify blocks, which the next admit takes back.
+    ``retention`` is the policy the label's committing steps declare.
     """
     spans: tuple[Span, ...] = ()
     growth: tuple[tuple[str, int], ...] = ()
