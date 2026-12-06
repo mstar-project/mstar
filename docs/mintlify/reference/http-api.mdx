@@ -19,6 +19,9 @@ Start with `GET /v1/models` to identify the deployed base model and any LoRA ada
 | `POST /v1/load_lora_adapter` | Load a LoRA adapter while serving, when the config allows it. | [LoRA adapters](/models/lora#runtime-updates) |
 | `POST /v1/unload_lora_adapter` | Unload a LoRA adapter. | [LoRA adapters](/models/lora#runtime-updates) |
 | `POST /v1/chat/completions` | OpenAI chat. | [Chat](/clients#chat) |
+| `POST /v1/messages` | Anthropic's Messages API, for Claude Code. GLM-5.2 and GLM-5.3-Flash. | [Coding agents](/models/glm#coding-agents) |
+| `POST /v1/messages/count_tokens` | A Messages request's prompt tokens, as the model would render it. GLMs. | [Coding agents](/models/glm#coding-agents) |
+| `POST /v1/responses` | OpenAI's Responses API, stateless, for Codex. GLMs. | [Coding agents](/models/glm#coding-agents) |
 | `POST /v1/audio/speech` | OpenAI text-to-speech. | [Speech](/clients#speech) |
 | `GET /v1/audio/voices` | The `voice` ids a speech model accepts, and its default. | [Speech](/clients#speech) |
 | `POST /v1/audio/transcriptions` | OpenAI speech-to-text, multipart upload. | [Transcription](/clients#transcription) |

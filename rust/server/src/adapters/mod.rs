@@ -44,7 +44,7 @@ mod video;
 
 pub use asr::*;
 pub use chat::*;
-pub use glm::GlmChat;
+pub use glm::{chat_caps, GlmChat};
 pub use images::*;
 pub use messages::flatten_messages;
 use messages::*;
@@ -212,6 +212,21 @@ pub trait OpenAIAdapter: Send + Sync {
 
     fn supports_transcriptions(&self) -> bool {
         false
+    }
+
+    /// `/v1/messages` (Anthropic) and `/v1/responses`, translated onto chat.
+    fn supports_messages(&self) -> bool {
+        false
+    }
+
+    fn supports_responses(&self) -> bool {
+        false
+    }
+
+    /// The chat template's `reasoning_effort` levels, least first, which the
+    /// agent routes map an effort onto; none for a template without them.
+    fn reasoning_efforts(&self) -> Vec<String> {
+        Vec::new()
     }
 
     /// `/v1/realtime`: the model can continue a hypothesis it is handed.

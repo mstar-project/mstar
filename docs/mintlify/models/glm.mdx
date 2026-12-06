@@ -97,6 +97,56 @@ print(text.decode())
 - `stop` takes up to 4 strings of up to 256 characters, matched on the answer.
 - `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, which drops any other key. GLM-5.3-Flash always reasons, so `enable_thinking: false` gets a 400 there.
 
+### Connect a coding agent {#coding-agents}
+
+<Warning>
+No shipped config serves these agents yet. Every GLM config takes a prompt of at most 2,048 tokens (`index_topk`), and Claude Code's or Codex's system prompt and tools alone outgrow that. `glm52_tp8_longctx.yaml` lets GLM-5.2 decode on to `max_seq_len`, but it still prefills within `index_topk` ([Limits](#limits)). The routes wait on [#391](https://github.com/mstar-project/mstar/pull/391) (GLM-5.3, 1M tokens) and [#392](https://github.com/mstar-project/mstar/pull/392) (GLM-5.2, 256k tokens) for a window that holds an agent's prompt.
+</Warning>
+
+Both GLMs serve the three APIs coding agents use: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` for Claude Code, and OpenAI's `POST /v1/responses` for Codex. All three run one chat path, on `mstar-server` and the Python frontend alike. The messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole. Claude Code asks for 32,000 output tokens, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
+
+**Claude Code** sends the key as `x-api-key`, which the Anthropic routes take ([API key](/serving#api-key)):
+
+```bash
+export ANTHROPIC_BASE_URL=http://localhost:8000
+export ANTHROPIC_API_KEY=<the server's --api-key, or anything without one>
+export ANTHROPIC_MODEL=glm-5.3   # any name: the server answers with the model it loaded
+claude                           # or headless: claude -p "fix the failing test"
+```
+
+**Codex** reads `~/.codex/config.toml`. Its web search runs on OpenAI's side, and its sub-agent tools come as a `namespace` tool. `/v1/responses` takes function tools only and refuses both, so turn them off:
+
+```toml
+model = "glm-5.3"                # any name, as for Claude Code
+model_provider = "mstar"
+model_context_window = 2048      # the served prompt limit, which Codex's own prompt outgrows
+web_search = "disabled"
+
+[features]
+multi_agent = false
+
+[model_providers.mstar]
+name = "M-star"
+base_url = "http://localhost:8000/v1"
+env_key = "MSTAR_API_KEY"        # read from the environment as the bearer token
+wire_api = "responses"
+```
+
+Then run `codex`, or `codex exec "fix the failing test"`.
+
+<Accordion title="What the agent routes accept and refuse">
+Any `model` name gets the loaded model. With LoRA adapters served, `model` picks one, as on chat completions, and names no other, in counting too. `count_tokens` counts the prompt as the same request would render it, past the serving limit too, and responses are stateless. Each route answers a refusal in its API's error shape. That includes a body over `MSTAR_MAX_BODY_MB`, a method other than `POST`, and `mstar-server`'s concurrency cap. A stream that fails after it started ends with an error event in its API's shape. Chat completions then sends `[DONE]`, a Messages stream has no `message_stop`, and a Responses stream ends in `response.failed`.
+
+- **Stop strings.** `stop` (chat completions) and `stop_sequences` (Messages, which go through chat's `stop`) take at most 4 of at most 256 characters, and match the answer only, not the reasoning or a call's arguments. The first to appear ends the reply before it (`finish_reason: "stop"`, `stop_reason: "stop_sequence"`, after a whole call too) and stops the request in the engine.
+- **Forced calls.** `tool_choice` `"required"` or a named function (Messages: `any` or `tool`) ends the prompt with the opening of the call, so the reply is that call, without reasoning. Asking for thinking as well gets a 400. With several tools, `"required"` leaves the name to the model. Nothing constrains the arguments, and a `strict` tool gets a 400.
+- **One call.** `parallel_tool_calls: false` (Messages: `tool_choice` with `disable_parallel_tool_use`) ends the reply, and the request, at the end of its first call.
+- **Reasoning.** GLM-5.3 always reasons, so turning it off (`enable_thinking: false`, `thinking: {"type": "disabled"}`, `reasoning.effort: "none"`) gets a 400. A Messages request without `thinking` gets the model's default, and `thinking.budget_tokens` is checked as Anthropic checks it but not enforced. `output_config.effort` (Messages) and `reasoning.effort` (Responses) pick the template's level by name. `high`, Claude Code's default, and `medium` are GLM's `high`, and `max` and `xhigh` are its `max`. `context_management` is served for keeping every thinking block, and other edits get a 400. Claude Code's deferred tools (`defer_loading`) and its tool search's `tool_reference` results go to the template, which lists a deferred tool once a result references it, beside text too. Thinking blocks carry an empty `signature`, and a streamed one ends in a `signature_delta` of it. A past turn's thinking is read whatever its signature. `thinking.display: "omitted"` sends thinking blocks empty, and `summarized` and `updates` send the reasoning whole. A Responses reply carries its reasoning as a `reasoning` item's text.
+- **Cut calls.** A reply cut inside a call's arguments, by the token budget or by the model, does not hand that call to a client to run. Messages leaves it out of the message and the stream, which holds a `tool_use` block until its call is whole. On Responses the reply is `incomplete`, and so is that call; `incomplete_details` names `max_output_tokens` only for the budget.
+- **Responses.** `usage.input_tokens_details.cached_tokens` is 0.
+- **Refused, not dropped.** On `/v1/messages` and `/v1/responses`, these get a 400: fields the route does not know, images and documents (the model reads text), server tools, a reply prefilled with a final assistant turn, what needs stored state (`previous_response_id`, `store: true`, `background`), a boolean where a number goes, and an integer past 64 bits. As a chat, a request lists no more messages or input items, content blocks or parts in all, or tools and tool references than the served prompt limit has tokens, and a `count_tokens` request too; the 400 names the limit. `/v1/messages` drops `metadata` and a block's `cache_control`, and a top-level `cache_control` is a field it does not know. `/v1/responses` echoes `metadata` in the response and drops `prompt_cache_key`, `client_metadata`, `user`, `safety_identifier` and `stream_options`.
+- **MTP** (`mtp_num_draft_tokens` above 0) verifies greedily. A `temperature` above 0 gets a 400, and a request that sets none runs greedy.
+</Accordion>
+
 ## Settings and defaults {#options}
 
 Deployment knobs under `model_kwargs`:

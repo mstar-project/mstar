@@ -11,6 +11,7 @@ import json
 import os
 import re
 
+from mstar.api_server.auth import ANTHROPIC_PATHS
 from mstar.api_server.openai.serving_transcriptions import MAX_UPLOAD_BYTES as TRANSCRIPTIONS_MAX_UPLOAD_BYTES
 
 DEFAULT_MAX_BODY_MB = 128
@@ -116,7 +117,10 @@ class BodyLimitMiddleware:
 
 async def _reject(send, path: str, limit: int) -> None:
     message = BodyTooLargeError(limit).detail
-    if path.startswith("/v1/"):
+    if path in ANTHROPIC_PATHS:
+        # Anthropic's shape, as these routes answer every other refusal, and as mstar-server answers this one
+        payload = {"type": "error", "error": {"type": "request_too_large", "message": message}}
+    elif path.startswith("/v1/"):
         payload = {"error": {"message": message, "type": "invalid_request_error", "code": 413}}
     else:
         payload = {"detail": message}

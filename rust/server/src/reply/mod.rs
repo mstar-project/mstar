@@ -1,5 +1,6 @@
-//! A reply as events, which an API writes in its own shape: OpenAI chat
-//! ([`chat`]). [`events`] reads a submission's result stream once:
+//! A reply as events, which each API writes in its own shape: OpenAI chat
+//! ([`chat`]), Anthropic Messages (`crate::anthropic`) and OpenAI Responses
+//! (`crate::responses`). [`events`] reads a submission's result stream once:
 //! the adapter's [`OutputParser`] splits the text into reasoning, answer and
 //! tool calls, the request's stop strings end the answer, and other modalities
 //! pass as [`Event::Media`]. [`serve`] answers with a [`WireFormat`], whole or
@@ -60,6 +61,8 @@ pub trait OutputParser: Send {
     fn done(&self) -> bool;
     /// The reply made tool calls, every one of them whole.
     fn made_calls(&self) -> bool;
+    /// The reply ended inside a call, whose arguments are not whole.
+    fn cut_call(&self) -> bool;
 }
 
 /// A reply's token counts. Text chunks add up `completion` and carry `prompt`
@@ -92,10 +95,18 @@ pub struct Finish {
     pub usage: Usage,
     /// The stop string that ended the reply.
     pub stop_string: Option<String>,
+    /// The reply ended inside its last call's arguments, which are not whole,
+    /// whatever ended it.
+    pub cut_call: bool,
 }
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
+    /// Before the first delta or finish: the prompt's token count, which
+    /// Messages reports up front.
+    Start {
+        prompt_tokens: u64,
+    },
     Delta(Delta),
     /// A chunk of another modality than text (audio, an image), in a batch of its own.
     Media { modality: String, data: Vec<u8> },
@@ -171,6 +182,7 @@ struct Reader {
     /// The finish of a reply a stop string or a single call ended, which goes
     /// out in a batch of its own after that chunk's deltas.
     finish_next: Option<Event>,
+    started: bool,
 }
 
 impl Reader {
@@ -203,7 +215,22 @@ impl Reader {
             reason,
             usage: self.usage,
             stop_string,
+            cut_call: self.calls_out && self.parser.as_ref().is_some_and(|p| p.cut_call()),
         })
+    }
+
+    /// `events`, with [`Event::Start`] ahead of the reply's first.
+    fn started(&mut self, mut events: Vec<Event>) -> Vec<Event> {
+        if !self.started && !events.is_empty() {
+            self.started = true;
+            events.insert(
+                0,
+                Event::Start {
+                    prompt_tokens: self.usage.prompt,
+                },
+            );
+        }
+        events
     }
 
     /// The events of the next chunk that makes any; `None` once the reply is told.
@@ -222,7 +249,8 @@ impl Reader {
                 }
                 None => {
                     self.stream = None;
-                    return Some(self.tail());
+                    let tail = self.tail();
+                    return Some(self.started(tail));
                 }
             };
             match chunk.modality.as_str() {
@@ -268,13 +296,13 @@ impl Reader {
                 // flushes rides on a chat's finish chunk
                 let finish = self.finish(stop);
                 if events.is_empty() {
-                    return Some(vec![finish]);
+                    return Some(self.started(vec![finish]));
                 }
                 self.finish_next = Some(finish);
-                return Some(events);
+                return Some(self.started(events));
             }
             if !events.is_empty() {
-                return Some(events);
+                return Some(self.started(events));
             }
         }
     }
@@ -322,6 +350,7 @@ pub fn events(
         usage: Usage::default(),
         calls_out: false,
         finish_next: None,
+        started: false,
     };
     futures::stream::unfold(reader, |mut r| async move {
         r.next().await.map(|events| (events, r))
@@ -406,6 +435,13 @@ impl SseEvent {
         Self {
             name: None,
             data: data.into(),
+        }
+    }
+
+    pub fn named(name: &'static str, data: &Value) -> Self {
+        Self {
+            name: Some(name),
+            data: data.to_string(),
         }
     }
 }
@@ -535,6 +571,7 @@ mod tests {
             usage(4, "length"),
         ];
         let (events, served) = read(chunks, Some(parser), &[]);
+        assert_eq!(events[0], Event::Start { prompt_tokens: 11 });
         // the chunk that closes the reasoning began inside it, so it counts
         let want = Usage {
             prompt: 11,
@@ -642,19 +679,25 @@ mod tests {
     }
 
     #[test]
-    fn an_empty_reply_still_finishes() {
+    fn an_empty_reply_still_starts_and_finishes() {
         let (events, _) = read(vec![text("", 1), usage(1, "stop")], None, &["END"]);
         let want = Usage {
             prompt: 11,
             completion: 1,
             ..Usage::default()
         };
-        let finish = Finish {
-            reason: FinishReason::Stop,
-            usage: want,
-            stop_string: None,
-        };
-        assert_eq!(events, vec![Event::Finish(finish)]);
+        assert_eq!(
+            events,
+            vec![
+                Event::Start { prompt_tokens: 11 },
+                Event::Finish(Finish {
+                    reason: FinishReason::Stop,
+                    usage: want,
+                    stop_string: None,
+                    cut_call: false,
+                })
+            ]
+        );
     }
 
     /// The chat stream's events for `items` and `stops`: each data line's
