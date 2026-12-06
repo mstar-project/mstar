@@ -12,9 +12,7 @@ its worker graphs share workers. The sweep at the bottom builds every shipped co
 through ``Conductor.__init__`` (workers and sockets stubbed, no weights) so
 none of them trips the new checks.
 """
-import importlib.util
 import json
-import sys
 import types
 import urllib.error
 from pathlib import Path
@@ -842,10 +840,6 @@ def _ripple(name, model_kwargs, tmp_path, monkeypatch):
 
 
 def _qwen3_omni(name, model_kwargs, tmp_path, monkeypatch):
-    # The talker imports flashinfer at module level; none of it runs here.
-    if importlib.util.find_spec("flashinfer") is None:
-        monkeypatch.setitem(sys.modules, "flashinfer", types.ModuleType("flashinfer"))
-        _STUBBED_IMPORTS.append(set(sys.modules))
     from mstar.model.qwen3_omni.config import Qwen3OmniModelConfig
     from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel
     return _bare(Qwen3OmniModel, config=Qwen3OmniModelConfig())
@@ -987,20 +981,7 @@ _FACTORIES = {
     # VJepa2Model, VJepa2ACModel, Wan22Model, WaypointModel
 }
 
-_STUBBED_IMPORTS: list[set[str]] = []
-
 SHIPPED_CONFIGS = sorted((ROOT / "configs").glob("*.yaml"))
-
-
-@pytest.fixture
-def _drop_stubbed_imports():
-    """Modules imported against the flashinfer stub must not outlive it."""
-    yield
-    while _STUBBED_IMPORTS:
-        before = _STUBBED_IMPORTS.pop()
-        for mod in set(sys.modules) - before:
-            if mod.startswith("mstar.model.qwen3_omni"):
-                del sys.modules[mod]
 
 
 def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeypatch):
@@ -1021,7 +1002,7 @@ def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeyp
 
 
 @pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch):
     config = yaml.safe_load(config_path.read_text())
     name = config["model"]
     if name not in MODEL_REGISTRY:
