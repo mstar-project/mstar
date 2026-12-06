@@ -378,7 +378,8 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
                 )
         prompt = Span("ids", "prefill", n, n, "text_inputs")
         layouts = {
-            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", block),))},
+            # an entry kept a decode step; the latents' storage adds what a verify block writes past it
+            KV_CACHE: {"main": Layout(spans=(prompt,), growth=(("decode_loop", 1),))},
             KDA_STATE: {"main": Layout()},
         }
         if self.config.mtp_num_draft_tokens:

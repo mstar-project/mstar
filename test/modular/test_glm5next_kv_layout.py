@@ -14,6 +14,7 @@ from test_kv_layout_intake import _Comm, _preprocess, _ScriptDoneError
 
 import mstar.conductor.conductor as conductor_mod
 from mstar.conductor.conductor import Conductor
+from mstar.engine.state.adapters import kv_layouts
 from mstar.model.base import serving_resources
 from mstar.model.glm5_next.config import KV_CACHE
 from mstar.model.glm5_next.glm5_next_model import Glm5NextModel
@@ -78,9 +79,12 @@ def test_the_label_is_declared_and_grows_by_the_block(k):
 
     assert list(_undeclared_pools(serving_resources(model, {}), model)) == []
     assert list(_unknown_prefix_walks(model)) == []
-    layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"][KV_CACHE]["main"]
+    state_layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"]
+    layout = state_layout[KV_CACHE]["main"]
     assert [(span.walk, span.length) for span in layout.spans] == [("prefill", PROMPT)]
-    assert layout.growth == (("decode_loop", k + 1),)
+    # the model counts the entry a step keeps; the holed latents' storage makes it the whole block
+    assert layout.growth == (("decode_loop", 1),)
+    assert kv_layouts(model.declare_state(), state_layout, {})[KV_CACHE]["main"].growth == (("decode_loop", k + 1),)
 
 
 @_K
