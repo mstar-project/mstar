@@ -614,6 +614,9 @@ REPLY_CASES = {
     "value-at-the-depth-cap": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
                                "<arg_value>" + "[" * MAX_ARG_DEPTH + "]" * MAX_ARG_DEPTH + "</arg_value></tool_call>",
                                "stop", False),
+    # a number past 64-bit integers, which the chat refuses when the call comes back: a string
+    "number-past-64-bits": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
+                            "<arg_value>[1, 6.02e23]</arg_value></tool_call>", "stop", False),
 }
 
 
@@ -635,6 +638,26 @@ def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
                 whole[stream] = (_folded(answer), outcomes)
             else:
                 assert (_folded(answer), outcomes) == whole[stream], (size, stream)
+
+
+@pytest.mark.parametrize("value", ["6.02e23", "123456789012345678901234567890", "-9223372036854775809"])
+def test_a_call_with_a_number_past_64_bits_comes_back_through_the_chat(value, servers):
+    """The chat refuses a number past 64-bit integers in history, so a call the model wrote one into carries it as a
+    string: the client's next turn, which sends the call back, is served on both frontends."""
+    port, stub = servers["glm52"]
+    body = _body(tools=[ANY_TOOL])
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(
+        f"x</think><tool_call>nest<arg_key>v</arg_key><arg_value>{value}</arg_value></tool_call>", None), "stop", \
+        False, None
+    (status, message), _, _ = _rust_answer(port, stub, "/v1/messages", body)
+    [call] = [block for block in message["content"] if block["type"] == "tool_use"]
+    assert (status, call["input"]) == (200, {"v": value})
+    turn = {**body, "messages": [*body["messages"], {"role": "assistant", "content": message["content"]}, {
+        "role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "done"}]}]}
+    stub.reply = _pieces("x</think>Done.", None)
+    (status, _), _, _ = _rust_answer(port, stub, "/v1/messages", turn)
+    py_status, _, _ = _python_side("/v1/messages", turn, stub.reply, "stop")
+    assert (status, py_status) == (200, 200)
 
 
 def _tool_uses(answer):
