@@ -52,7 +52,7 @@ The GLM-5.2 config is sized for eight 141 GB GPUs and roughly 750 GB of weights.
      {"file": "glm5_next_tp4.yaml", "gpus": 4, "name": "Four GPUs", "layout": "TP4", "use": "The same deployment on four 141 GB GPUs."}]}
 ]} />
 
-Each config is one deployment, and MTP and long context are overrides of it. To apply one, copy the config as [Use your own config](/serving#custom-configs) shows, set the override's keys in the copy, and pass the copy with `--config`. With both overrides, apply the MTP one first.
+Each config is one deployment, and MTP and long context are overrides of it. To apply one, copy the config as [Use your own config](/serving#custom-configs) shows, set the override's keys in the copy, and pass the copy with `--config`. Put each key into the copy's own block (an override's `model_kwargs` into the config's `model_kwargs`), since the server refuses a config that names a key twice. With both overrides, apply the MTP one first.
 
 <a id="mtp"></a>
 
@@ -104,9 +104,11 @@ resources:
     # others, ~22.6 GB/rank (24.7 with MTP). A request reserves its prompt and max_tokens here
     # when it is admitted, and one with no room waits at admission.
     max_num_pages: 8960
-# A prompt's first chunk replays a captured bucket. A later chunk runs eager and compiles its
-# kernels on first use, so two- and three-chunk prompts take those compiles before the server binds.
+# A prompt's first chunk up to 4096 tokens replays a captured bucket. A longer chunk, and every
+# later one, runs eager and compiles its kernels on first use, so prompts of 6k, 12.5k and 20k
+# tokens take those compiles before the server binds.
 warmup_requests:
+  - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 600, model_kwargs: {max_output_tokens: 4}}
   - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 1250, model_kwargs: {max_output_tokens: 4}}
   - {text: "The quick brown fox jumps over the lazy dog. ", repeat: 2000, model_kwargs: {max_output_tokens: 4}}
 ```
@@ -190,7 +192,7 @@ Deployment knobs under `model_kwargs`:
 | `prefill_graphs` | `glm5_next` | `false`, or `true` in the shipped configs | Capture prefill per batch size and token bucket. `false` keeps it eager. |
 | `checkpoint_path` | both | | A local checkpoint directory. |
 
-With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk replays a captured bucket where one fits, and every later chunk runs eager.
+With `dsa_long_context`, both models prefill a long prompt in chunks of the serving config's `max_batch_tokens` for `LLM` (8192 by default). A prompt's first chunk up to 4096 tokens replays a captured bucket, and a longer chunk and every later one run eager.
 
 Deployment knobs under `resources.index_keys`, with `dsa_long_context`:
 
