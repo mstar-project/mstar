@@ -60,6 +60,7 @@
               "models/deepseek-ocr",
               "models/ripple",
               "models/command-a-plus",
+              "models/inkling2",
               "models/glm",
               "models/qwen3-omni",
               "models/minicpm-o",
