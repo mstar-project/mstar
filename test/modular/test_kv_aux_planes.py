@@ -100,7 +100,7 @@ def test_offload_refuses_aux_planes():
 
 
 def test_a_pool_another_instance_reads_refuses_aux_planes_at_startup():
-    """A P/D or replica placement would otherwise start and fail on its first retrieve."""
+    """A P/D placement would otherwise start and fail on its first retrieve."""
     with pytest.raises(ValueError, match="aux_planes"):
         _manager(needs_remote_transfer=True)
 
@@ -110,14 +110,19 @@ PREFILL_DECODE = [
     {"node_names": ["LLM"], "ranks": list(range(8)), "tp_size": 8, "graph_walks": ["prefill"]},
     {"node_names": ["LLM"], "ranks": list(range(8, 16)), "tp_size": 8, "graph_walks": ["decode"]},
 ]
+# two replicas of eight ranks, each serving a request's every walk
+REPLICAS = [{"node_names": ["LLM"], "ranks": list(range(16)), "tp_size": 8, "graph_walks": ["prefill", "decode"]}]
 
 
-@pytest.mark.parametrize("node_groups", [None, PREFILL_DECODE], ids=["as_shipped", "prefill_decode"])
+@pytest.mark.parametrize(
+    "node_groups", [None, REPLICAS, PREFILL_DECODE], ids=["as_shipped", "replicas", "prefill_decode"],
+)
 def test_the_long_context_glm_pool_is_refused_only_where_another_instance_reads_it(node_groups, tmp_path):
-    """GLM-5.2's long-context deployment, placed as shipped on one TP group, builds its KV pool with the index keys
-    on its pages: the parallel config the conductor hands its workers tells the engine no other instance reads it.
-    Prefill and decode on two instances would retrieve a request's KV across them, and a retrieve can't move the
-    index keys, so that placement is refused when the pool is built."""
+    """GLM-5.2's long-context deployment, placed as shipped on one TP group or on two replicas, builds its KV pool
+    with the index keys on its pages: the parallel config the conductor hands its workers tells the engine no other
+    instance reads it, since a request runs on one replica. Prefill and decode on two instances would retrieve a
+    request's KV across them, and a retrieve can't move the index keys, so that placement is refused when the pool
+    is built."""
     from test_glm_configs import LONG
     from test_glm_configs import _config as glm_config
 
@@ -150,7 +155,7 @@ def test_the_long_context_glm_pool_is_refused_only_where_another_instance_reads_
         device=torch.device("cpu"), compute_dtype=torch.float32, needs_remote_transfer=remote,
         nodes=frozenset(spec.nodes & local),
     )
-    if node_groups is None:
+    if node_groups is not PREFILL_DECODE:
         assert not remote
         assert build_resource(spec, info).config.aux_planes == spec.config.aux_planes
     else:
