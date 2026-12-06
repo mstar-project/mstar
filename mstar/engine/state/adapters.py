@@ -1581,6 +1581,8 @@ class RewindRun(VerifyRun):
         # in a resident capture, the graph's commit advances each row's device length by what it kept
         self._kv.resident_settle(kept)
         self._table.staging[:rows].copy_(kept[:rows])
+        # Redundant at lag 2, where the correction reads the landed copy the commit makes, but a capture records it
+        # before the engine sets the lag, which capture's results decide (`Engine._plan_verify_ahead`).
         self._table.host[1:rows + 1].copy_(self._table.staging[:rows], non_blocking=True)
         if self._ranks:
             # on the forward's stream, where every rank reaches it between the model's own collectives

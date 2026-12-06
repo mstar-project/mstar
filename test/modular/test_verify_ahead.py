@@ -23,15 +23,19 @@ from mstar.engine.state.adapters import RewindRun  # noqa: E402
 NODE, WALK = "LLM", "decode"
 
 
-def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropped=(), inputs=("text_inputs",)):
+def _engine(reads=True, resident=True, hosted=(), capped=True, ahead=True, dropped=(), inputs=("text_inputs",),
+            peer=True):
     """The engine state `_plan_verify_ahead` reads, for one verify node whose verify walk is ``WALK``, whose captures
-    of ``dropped`` (walk, batch size) pairs failed, and whose steps take ``inputs`` off the node's last step."""
+    of ``dropped`` (walk, batch size) pairs failed, whose steps take ``inputs`` off the node's last step, and whose
+    lockstep instance has a ``peer`` rank that can (or can't) plan ahead."""
     kv = _StubKV()
     run = RewindRun(_handle(kv=kv), kv)
     planner = SimpleNamespace(walks=frozenset({WALK}), host_planned=lambda walk: list(hosted)) if resident else None
     mgmt = SimpleNamespace(
         submodule=SimpleNamespace(reads_loopback=lambda walk: reads and walk == WALK,
                                   device_loopback=SimpleNamespace(signal="text_inputs")),
+        # the flags ANDed with the peer's, as `JointGroups.agree` reduces them over the instance
+        joint_comm_group=SimpleNamespace(agree=lambda values: [min(values[0], int(peer))]),
         resident=planner,
         accelerator_graph_runner=SimpleNamespace(
             max_batch_size_for=lambda walk: 8 if capped else None,
@@ -68,6 +72,8 @@ def test_a_verify_walk_planned_once_the_last_step_is_cut_keeps_lag_one():
     (dict(resident=False), "doesn't run on resident tables"),
     (dict(hosted=("bucket-8",)), r"captures \['bucket-8'\] still plan a resource on the host"),
     (dict(capped=False), "a batch past its captures runs eager"),
+    # every rank refuses with it, rather than set the lag and wait in a collective for the rank that raised
+    (dict(peer=False), "another rank of its lockstep instance can't"),
     # the scheduler admits up to the sizes configured, and a batch of 5 to 8 rows would find no capture
     (dict(dropped=[(WALK, 8)]), r"its captures \[.*bs=8.*\] failed, so a batch of their size runs eager"),
 ])

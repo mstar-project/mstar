@@ -1058,6 +1058,10 @@ class Engine:
                 # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
                 problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
                                 "lengths")
+            # every rank of the lockstep instance sets the lag or refuses, so none waits in a collective for a peer
+            # that raised
+            if not mgmt.joint_comm_group.agree([int(not problems)])[0] and not problems:
+                problems.append("another rank of its lockstep instance can't (that rank's error says why)")
             if problems:
                 raise RuntimeError(f"{node_name}: asynchronous verify on walk {walk!r} plans each step before the last "
                                    f"one's counts are on the host, and " + "; ".join(problems))
