@@ -87,7 +87,7 @@ def _main_specs(model: Glm52Model) -> list:
         kv.aux_planes = {INDEX_PLANES: AuxPlanes(num_layers=len(full), width=cfg.index_head_dim)}
         specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(
             kv_cache="kv", topk=cfg.index_topk, sm_scale=cfg.softmax_scale, dense_below_topk=True,
-            index_head_dim=cfg.index_head_dim)))
+            index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads)))
     return specs
 
 
