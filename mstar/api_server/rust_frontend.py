@@ -20,7 +20,7 @@ protocol are untouched):
                        | {t:"end_of_turn", rid, sub, audio(bin)}
                        | {t:"lora", rid, sub, op, lora_name, lora_path?}
     bridge -> frontend:  {t:"chunk", rid, sub, modality, data(bin), metadata, num_tokens, prompt_tokens}
-                       | {t:"chunks", subs, modalities, payloads(bin), metadatas, token_counts, prompt_counts}
+                       | {t:"chunks", subs, modalities, payloads(bin), metadatas, token_counts, prompt_counts?}
                        | {t:"err", rid, sub, msg} | {t:"done", rid, sub}
                        | {t:"pong", rid, sub}
                        | {t:"metrics", rid, sub, data(bin), metadata}
@@ -63,9 +63,11 @@ end, always goes out as ``chunk``.
 A submit that sets ``report_usage`` (a chat) gets a last ``chunk`` of
 modality ``usage`` before ``done``: its token counts and finish reason in
 ``metadata`` (``APIServer.submit_request``'s ``report_usage``). Every chunk also
-carries ``ResultChunk.num_tokens`` and ``prompt_tokens``, so a reply the
-frontend ends before that chunk (at a stop string) still has its usage; that
-abort carries ``outcome: "success"``, as the reply was whole.
+carries ``ResultChunk.num_tokens``, and a request's first text chunk its
+``prompt_tokens`` (``prompt_counts`` only on a ``chunks`` message holding
+one), so a reply the frontend ends before that chunk (at a stop string) still
+has its usage; that abort carries ``outcome: "success"``, as the reply was
+whole.
 
 ``sub`` names one submission and is never reused. A client may resubmit its
 ``rid`` as soon as it drops a stream, and that stream's ``done`` or late
@@ -545,7 +547,9 @@ class RustFrontendBridge:
             "payloads": [bytes(c.data) for c in chunks],
             "metadatas": [c.metadata for c in chunks],
             "token_counts": [c.num_tokens for c in chunks],
-            "prompt_counts": [c.prompt_tokens for c in chunks],
+            # only a request's first text chunk carries its prompt's count: most passes have none
+            **({"prompt_counts": [c.prompt_tokens for c in chunks]}
+               if any(c.prompt_tokens is not None for c in chunks) else {}),
         })
 
     # -- request lifecycle ---------------------------------------------------

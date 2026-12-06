@@ -239,6 +239,21 @@ def test_each_text_chunk_carries_its_token_count():
     ]
 
 
+def test_only_a_requests_first_text_chunk_carries_its_prompt_count():
+    """The count is the request's, sent once: each reader keeps the last it saw (``reply``'s usage, the Rust
+    bridge's route), so a later chunk carries none, and a batch of such chunks sends no ``prompt_counts``."""
+    worker = _data_worker()
+    worker.request_output_state["r"] = RequestOutputState(prompt_tokens=7)
+    worker.request_output_state["s"] = RequestOutputState(prompt_tokens=9)
+    worker._emit_inline_tokens(InlineTokens(["r"], [13], "audio"))
+    worker._emit_inline_tokens(InlineTokens(["r", "s"], [11, 12], "text"))
+    worker._emit_inline_tokens(InlineTokens(["r", "s"], [14, 15], "text"))
+    chunks = [worker.out_queue.get_nowait() for _ in range(5)]
+    assert [(c.request_id, c.modality, c.prompt_tokens) for c in chunks] == [
+        ("r", "audio", None), ("r", "text", 7), ("s", "text", 9), ("r", "text", None), ("s", "text", None),
+    ]
+
+
 # -- the conductor ------------------------------------------------------------
 
 
