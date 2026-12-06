@@ -24,7 +24,7 @@ from typing import NamedTuple
 import torch
 
 from mstar.engine.resources.dsa import sparse_mla
-from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig
+from mstar.engine.resources.dsa.config import INDEX_PLANES, DSAConfig, IndexRow
 from mstar.utils.h2d import PinnedStager
 
 
@@ -123,16 +123,17 @@ def write_index(kv, plane: int, label: str | None, k: torch.Tensor, ctx: DSACont
         kv.write_aux(INDEX_PLANES, k, layer_idx=plane, label=label)
         return
     view = kv.aux_view(INDEX_PLANES, plane)
-    d = k.shape[-1]
-    rows = torch.cat([k, gate.to(k.dtype), k.new_zeros(k.shape[0], view.shape[-1] - 2 * d)],
-                     dim=-1)
+    row = IndexRow(k.shape[-1], ctx.kpool)
+    rows = k.new_zeros(k.shape[0], row.width)
+    rows[:, :row.head_dim] = k
+    rows[:, row.gate:row.gate + row.head_dim] = gate
     kv.write_aux(INDEX_PLANES, rows, layer_idx=plane, label=label)
     if view.is_cuda and view.dtype == torch.bfloat16:
         from mstar.engine.resources.dsa.kernels import pool_keys
 
-        pool_keys(view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ape, d)
+        pool_keys(view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ape, row)
         return
-    _pool_keys_torch(view, ctx, ape, d)
+    _pool_keys_torch(view, ctx, ape, row)
 
 
 def _token_slots(ctx: DSAContext, req: torch.Tensor, positions: torch.Tensor,
@@ -143,8 +144,8 @@ def _token_slots(ctx: DSAContext, req: torch.Tensor, positions: torch.Tensor,
 
 
 def _pool_keys_torch(view: torch.Tensor, ctx: DSAContext, ape: torch.Tensor,
-                     d: int) -> None:
-    kp, flat = ape.shape[0], view.view(-1, view.shape[-1])
+                     row: IndexRow) -> None:
+    kp, flat, d = ape.shape[0], view.view(-1, view.shape[-1]), row.head_dim
     done = (ctx.pos % kp) == kp - 1
     if not bool(done.any()):
         return
@@ -152,10 +153,10 @@ def _pool_keys_torch(view: torch.Tensor, ctx: DSAContext, ape: torch.Tensor,
     members = last[:, None] - (kp - 1) + torch.arange(kp, device=last.device)
     slots = _token_slots(ctx, req[:, None], members, view.shape[1])          # (pools, KP)
     rows = flat[slots]                                                        # (pools, KP, W)
-    keys, gates = rows[..., :d], rows[..., d:2 * d]
+    keys, gates = rows[..., :d], rows[..., row.gate:row.gate + d]
     # the reference's arithmetic: softmax in fp32, then bf16 probabilities x bf16 keys
     prob = (gates.float() + ape.float()[None]).softmax(dim=1).to(keys.dtype)
-    flat[slots[:, -1], 2 * d:3 * d] = (prob * keys).sum(dim=1)
+    flat[slots[:, -1], row.pool_key:row.pool_key + d] = (prob * keys).sum(dim=1)
 
 
 # -- selection ---------------------------------------------------------------------------------
@@ -247,7 +248,7 @@ def _prefill_scores(q, w, view, ctx, req, c0, c1, pools):
 def _scores_torch(q, w, view, ctx, req, pos, pools):
     """The indexer's score math on gathered pool keys, -inf past each row's pools."""
     d = q.shape[-1]
-    key = 0 if ctx.kpool == 1 else 2 * d  # where a pool's key sits in its row (kernels.py too)
+    key = IndexRow(d, ctx.kpool).pool_key
     j = torch.arange(pools, device=q.device)
     last = j * ctx.kpool + ctx.kpool - 1
     visible = j[None, :] < ((pos.long() + 1) // ctx.kpool)[:, None]

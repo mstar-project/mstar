@@ -16,6 +16,31 @@ if TYPE_CHECKING:
 INDEX_PLANES = "dsa_index"
 
 
+@dataclass(frozen=True)
+class IndexRow:
+    """A row of the cache's ``INDEX_PLANES``, one per token at its latent's slot. With ``kpool`` 1 it is the token's
+    key. With ``kpool > 1`` it is ``[key | gate | key of the pool ending at the token]``, ``head_dim`` columns each,
+    and a pool's key sits in its last token's row. The key storage, the torch paths and the kernels all take the
+    layout from here."""
+
+    head_dim: int
+    kpool: int = 1
+
+    @property
+    def width(self) -> int:
+        return self.head_dim if self.kpool == 1 else 3 * self.head_dim
+
+    @property
+    def gate(self) -> int:
+        """The gate's first column, with ``kpool > 1``."""
+        return self.head_dim
+
+    @property
+    def pool_key(self) -> int:
+        """The first column of a pool's key, in the row of its last token: the token's own key with ``kpool`` 1."""
+        return 0 if self.kpool == 1 else 2 * self.head_dim
+
+
 @dataclass
 class DSAConfig:
     # the paged MLA cache: the step's rows come from its plan; its pages hold the latents and,
@@ -30,8 +55,7 @@ class DSAConfig:
     # attend densely while no row sees more than topk keys (there, the same computation): such
     # a step plans no sparse attention
     dense_below_topk: bool = False
-    # the indexer's key width: an INDEX_PLANES row is one key wide, or with kpool > 1 three
-    # (key, gate, the key of the pool ending there)
+    # the indexer's key width, from which `row` lays out an INDEX_PLANES row
     index_head_dim: int | None = None
     # bytes of fp32 scores an eager prefill's selection holds per launch: a chunk of rows is
     # as wide as its last row's pools
@@ -44,6 +68,13 @@ class DSAConfig:
     # MiB each FlashInfer workspace of its sparse plans starts at (one per walk and capture
     # slot, one for eager steps); a plan that needs more grows it until captures are sealed
     workspace_mb: int = 128
+
+    @property
+    def row(self) -> IndexRow:
+        """The layout of an ``INDEX_PLANES`` row."""
+        if self.index_head_dim is None:
+            raise ValueError("DSA lays out its index rows from index_head_dim: declare it")
+        return IndexRow(self.index_head_dim, self.kpool)
 
 
 @dataclass

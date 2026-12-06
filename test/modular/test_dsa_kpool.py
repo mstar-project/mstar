@@ -99,7 +99,7 @@ def test_selection_matches_reference(seq, chunks):
     q = torch.randn(seq, nh, d)
     w = torch.randn(seq, nh)
     pages = torch.randperm(40)[: -(-seq // page)].tolist()
-    planes = _Planes(1, 40, page, 3 * d + 5)
+    planes = _Planes(1, 40, page, 3 * d)
     got = []
     start = 0
     for c in chunks:  # prefill steps that each write their tokens, then select

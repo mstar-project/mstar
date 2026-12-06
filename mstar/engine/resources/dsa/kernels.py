@@ -1,10 +1,9 @@
 """DSA indexer kernels over the index planes on the paged MLA cache's pages.
 
 Pools are ``KP`` consecutive tokens from position 0: pool ``j`` covers ``[KP*j, KP*j + KP)`` and
-its key lives in the row of its last token, at column ``KEY``. With ``KP == 1`` a plane row is
-the token's key (``KEY == 0``). With ``KP > 1`` (GLM-5.3-Flash's k-pool indexer) row ``t``
-holds ``[k_t | gate_t | key of the pool ending at t]`` (``D`` = index_head_dim each, ``KEY ==
-2 * D``). Pages hold a multiple of ``KP`` tokens, so a pool never straddles a page.
+its key lives in the row of its last token. A row is laid out as ``config.IndexRow`` says: the
+kernels take its gate's and its pool key's columns as ``GATE`` and ``KEY``. Pages hold a
+multiple of ``KP`` tokens, so a pool never straddles a page.
 
 ``pool_keys`` writes the key of every pool a step's row completes: per channel, a softmax over
 the members of ``gate + ape`` (fp32, rounded to bf16), times the member keys (each product
@@ -20,10 +19,13 @@ import torch
 import triton
 import triton.language as tl
 
+from mstar.engine.resources.dsa.config import IndexRow
+
 
 @triton.jit
 def _pool_keys_kernel(plane, pages, page_start, row_req, pos, ape,
-                      W: tl.constexpr, D: tl.constexpr, KP: tl.constexpr, PAGE: tl.constexpr):
+                      W: tl.constexpr, D: tl.constexpr, GATE: tl.constexpr, KEY: tl.constexpr,
+                      KP: tl.constexpr, PAGE: tl.constexpr):
     """Program per step row; a row at the last position of a pool writes that pool's key."""
     r = tl.program_id(0)
     p = tl.load(pos + r)
@@ -36,11 +38,11 @@ def _pool_keys_kernel(plane, pages, page_start, row_req, pos, ape,
     d = tl.arange(0, D)
     base = (page * PAGE + t0 % PAGE + m)[:, None] * W + d[None, :]           # (KP, D)
     k = tl.load(plane + base).to(tl.float32)
-    logits = tl.load(plane + base + D).to(tl.float32) + tl.load(ape + m[:, None] * D + d[None, :])
+    logits = tl.load(plane + base + GATE).to(tl.float32) + tl.load(ape + m[:, None] * D + d[None, :])
     e = tl.exp(logits - tl.max(logits, 0)[None, :])
     prob = (e / tl.sum(e, 0)[None, :]).to(tl.bfloat16).to(tl.float32)
     key = tl.sum((prob * k).to(tl.bfloat16).to(tl.float32), 0)
-    tl.store(plane + (page * PAGE + p % PAGE) * W + 2 * D + d, key.to(tl.bfloat16))
+    tl.store(plane + (page * PAGE + p % PAGE) * W + KEY + d, key.to(tl.bfloat16))
 
 
 @triton.jit(do_not_specialize=["splits"])
@@ -134,26 +136,23 @@ def expand_slots(first: torch.Tensor, pos: torch.Tensor, row_req: torch.Tensor,
     return out
 
 
-def key_column(d: int, kp: int) -> int:
-    """Where a pool's key starts in its plane row."""
-    return 0 if kp == 1 else 2 * d
-
-
-def _check_plane(plane: torch.Tensor, d: int, kp: int) -> None:
+def _check_plane(plane: torch.Tensor, row: IndexRow) -> None:
     assert plane.dtype == torch.bfloat16 and plane.is_contiguous()
-    assert plane.shape[-1] >= key_column(d, kp) + d and plane.shape[1] % kp == 0
+    assert plane.shape[-1] == row.width and plane.shape[1] % row.kpool == 0
 
 
 def pool_keys(plane: torch.Tensor, pages: torch.Tensor, page_start: torch.Tensor,
-              row_req: torch.Tensor, pos: torch.Tensor, ape: torch.Tensor, d: int) -> None:
+              row_req: torch.Tensor, pos: torch.Tensor, ape: torch.Tensor, row: IndexRow) -> None:
     """Write the key of every pool a row of ``pos`` completes into ``plane`` (in place).
-    ``plane (P, page, W)`` bf16; ``pages`` int32 flat page list, ``page_start`` int32 per
-    request, ``row_req`` / ``pos`` int32 per row; ``ape (KP, D)`` fp32."""
-    kp = ape.shape[0]
-    _check_plane(plane, d, kp)
+    ``plane (P, page, W)`` bf16 in ``row``'s layout; ``pages`` int32 flat page list,
+    ``page_start`` int32 per request, ``row_req`` / ``pos`` int32 per row; ``ape (KP, D)``
+    fp32."""
+    assert ape.shape[0] == row.kpool
+    _check_plane(plane, row)
     _pool_keys_kernel[(pos.shape[0],)](
         plane, pages, page_start, row_req, pos, ape.float().contiguous(),
-        W=plane.shape[-1], D=d, KP=kp, PAGE=plane.shape[1], num_warps=4)
+        W=row.width, D=row.head_dim, GATE=row.gate, KEY=row.pool_key, KP=row.kpool,
+        PAGE=plane.shape[1], num_warps=4)
 
 
 def decode_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages: torch.Tensor,
@@ -162,7 +161,8 @@ def decode_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages: 
     """``[rows, max_pools]`` fp32 pool scores, rows independent. ``q (rows, NH, D)`` bf16,
     ``w (rows, NH)`` fp32."""
     rows, nh, d = q.shape
-    _check_plane(plane, d, kp)
+    row = IndexRow(d, kp)
+    _check_plane(plane, row)
     assert nh >= 16 and d >= 16 and q.is_contiguous() and w.is_contiguous()
     out = torch.empty(rows, max_pools, dtype=torch.float32, device=q.device)
     bp = 64
@@ -171,7 +171,7 @@ def decode_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages: 
     splits = max(1, min(triton.cdiv(max_pools, bp), triton.cdiv(2048, rows)))
     _decode_scores_kernel[(rows, splits)](
         q, w, plane, pages, page_start, row_req, pos, out, max_pools, splits,
-        NH=nh, D=d, W=plane.shape[-1], KEY=key_column(d, kp), KP=kp, PAGE=plane.shape[1],
+        NH=nh, D=d, W=row.width, KEY=row.pool_key, KP=kp, PAGE=plane.shape[1],
         BP=bp, num_warps=4, num_stages=2)
     return out
 
@@ -181,7 +181,8 @@ def prefill_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages:
     """``[rows, max_pools]`` fp32 pool scores for rows of one request whose pages begin at
     ``pages[start]``."""
     rows, nh, d = q.shape
-    _check_plane(plane, d, kp)
+    row = IndexRow(d, kp)
+    _check_plane(plane, row)
     assert nh >= 16 and d >= 16 and q.is_contiguous() and w.is_contiguous()
     out = torch.empty(rows, max_pools, dtype=torch.float32, device=q.device)
     br, bp = 4, 64
@@ -190,6 +191,6 @@ def prefill_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages:
     splits = max(1, min(triton.cdiv(max_pools, bp), triton.cdiv(1024, blocks)))
     _prefill_scores_kernel[(blocks, splits)](
         q, w, plane, pages, start, pos, out, rows, max_pools, splits,
-        NH=nh, D=d, W=plane.shape[-1], KEY=key_column(d, kp), KP=kp, PAGE=plane.shape[1],
+        NH=nh, D=d, W=row.width, KEY=row.pool_key, KP=kp, PAGE=plane.shape[1],
         BR=br, BP=bp, num_warps=4, num_stages=2)
     return out

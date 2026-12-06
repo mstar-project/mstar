@@ -37,9 +37,8 @@ class DSAManager(Resource):
                 f"DSA keeps its index keys on {spec.config.kv_cache}'s pages: declare its "
                 f"aux_planes[{INDEX_PLANES!r}]")
         d = spec.config.index_head_dim
-        width = None if d is None else (d if spec.config.kpool == 1 else 3 * d)
+        width = None if d is None else spec.config.row.width
         if planes.width != width:
-            # a row is the key, or with kpool > 1 [key | gate | key of the pool ending there]
             raise ValueError(f"DSA's {INDEX_PLANES} rows are {width} wide (index_head_dim "
                              f"{d}, kpool {spec.config.kpool}); {spec.config.kv_cache} "
                              f"declares {planes.width}")

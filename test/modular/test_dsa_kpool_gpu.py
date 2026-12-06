@@ -13,10 +13,12 @@ import torch
 from mstar.engine.resources.attn.workspace import WorkspacePool
 from mstar.engine.resources.dsa import paged as dsa
 from mstar.engine.resources.dsa import sparse_mla
+from mstar.engine.resources.dsa.config import IndexRow
 
 pytestmark = pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA")
 
 NH, D, KP, TOPK, PAGE, W, HEADS = 32, 128, 4, 2048, 128, 512, 8
+ROW = IndexRow(D, KP)
 DEV = "cuda"
 
 
@@ -31,11 +33,11 @@ def _store(lens, seed=0, pages_total=None):
     for n in need:
         tables.append(perm[at:at + n])
         at += n
-    plane = torch.zeros(total, PAGE, W, dtype=torch.bfloat16)
+    plane = torch.zeros(total, PAGE, ROW.width, dtype=torch.bfloat16)
     ape = torch.randn(KP, D, generator=g)
     for table, n in zip(tables, lens, strict=True):
-        for t in range(n):
-            plane[table[t // PAGE], t % PAGE, :2 * D] = torch.randn(2 * D, generator=g).bfloat16()
+        for t in range(n):  # the key and its gate
+            plane[table[t // PAGE], t % PAGE, :ROW.pool_key] = torch.randn(ROW.pool_key, generator=g).bfloat16()
     return plane, tables, ape
 
 
@@ -61,11 +63,11 @@ def _write_pools(plane, tables, lens, ape, device):
     ctx = _ctx(tables, rows_req, rows_pos, device)
     view = plane.to(device)
     if device == "cpu":
-        dsa._pool_keys_torch(view, ctx, ape, D)
+        dsa._pool_keys_torch(view, ctx, ape, ROW)
     else:
         from mstar.engine.resources.dsa.kernels import pool_keys
 
-        pool_keys(view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ape.to(device), D)
+        pool_keys(view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ape.to(device), ROW)
     return view
 
 
@@ -74,7 +76,8 @@ def test_pool_keys_kernel_matches_torch():
     plane, tables, ape = _store(lens)
     ref = _write_pools(plane.clone(), tables, lens, ape, "cpu")
     got = _write_pools(plane.clone(), tables, lens, ape, DEV).cpu()
-    a, b = ref[..., 2 * D:3 * D].float(), got[..., 2 * D:3 * D].float()
+    keys = slice(ROW.pool_key, ROW.pool_key + D)
+    a, b = ref[..., keys].float(), got[..., keys].float()
     # exp/divide rounding and the 4-term sum's order may move a bf16 value by an ulp or two
     assert ((a - b).abs() <= a.abs() * 2 ** -6 + 2 ** -10).all()
     assert (a == b).float().mean() > 0.999
