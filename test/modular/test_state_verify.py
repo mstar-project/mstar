@@ -102,6 +102,9 @@ class _StubKV:
     def defer_correct_len(self, correction):
         self.corrections.append(correction)
 
+    def resident_settle(self, kept):
+        """No resident tables here."""
+
     @property
     def deferred(self):
         """Each request's rid, label and count, in the order the steps deferred them."""

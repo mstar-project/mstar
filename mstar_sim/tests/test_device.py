@@ -2902,7 +2902,7 @@ def test_a_resident_decode_step_is_priced_at_its_rows_kv_lengths(cells, priced):
             resident.scatter_cells(store, cells)
             resident.gather_column(store, slots, 16, 1, kv_len)
             _gather_write_slots_kernel[(1,)](slots, kv_len, store, page, offset,
-                                             STRIDE=16, BLOCK=8, PAGE=64, num_warps=1)
+                                             STRIDE=16, BLOCK=8, PAGE=64, SPAN=1, num_warps=1)
             wrapper.gather_resident(store, slots, kv_len, 16, 8)
             wrapper.run(q, kv)
             resident.advance_column(store, slots, 16, 1)
@@ -2916,6 +2916,36 @@ def test_a_resident_decode_step_is_priced_at_its_rows_kv_lengths(cells, priced):
     lengths, addresses = out.strip().split("\n")
     assert lengths == str(priced), out
     assert cells != 64 or addresses == "[77] [45]", out  # where the second step's token goes
+
+
+def test_a_verify_steps_resident_writes_on_the_emulated_gpu_match_the_host_path():
+    """A verify step's resident kernels write a block of ``span`` entries a row and advance each row by what it
+    kept: on the emulated GPU (the Triton launches' stand-ins) as the same launchers do on the CPU."""
+    out = run_sim("""
+        import torch
+        from mstar.engine.resources import resident
+        from mstar.engine.resources.kv.resident import _gather_write_slots_kernel
+
+        def run(device):
+            store = torch.arange(40, dtype=torch.long, device=device) % 7  # 5 slots of stride 8
+            slots = torch.tensor([3, 0, 1], device=device)  # slot 0 is the trash row
+            lens = torch.zeros(9, dtype=torch.long, device=device)
+            resident.gather_column(store, slots, 8, 1, lens, torch.tensor([1, 2, 3], device=device), span=3)
+            resident.advance_column(store, slots, 8, 1, torch.tensor([2, 3, 1], device=device))
+            resident.advance_column(store, slots, 8, 0)
+            return lens.tolist(), store.tolist()
+
+        print(run("cuda") == run("cpu"), run("cuda")[0])
+        store = torch.arange(40, dtype=torch.long, device="cuda")
+        page, offset = (torch.full((6,), -1, dtype=torch.long, device="cuda") for _ in range(2))
+        _gather_write_slots_kernel[(6,)](torch.tensor([3, 1], device="cuda"), torch.tensor([5, 2], device="cuda"),
+                                         store, page, offset, STRIDE=8, BLOCK=2, PAGE=4, SPAN=3, num_warps=1)
+        print(page.tolist(), offset.tolist())
+    """)
+    same, writes = out.strip().split("\n", 1)
+    assert same.startswith("True [5, 6, 7, 3, 4, 5, 5, 6, 7]"), out
+    # row 0 (slot 3) appends at 5, 6, 7: page column 1; row 1 (slot 1) at 2, 3, 4: columns 0, 0, 1
+    assert writes == "[27, 27, 27, 10, 10, 11] [1, 2, 3, 2, 3, 0]", out
 
 
 def test_a_gluon_kernel_launch_is_emulated():

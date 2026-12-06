@@ -1,0 +1,388 @@
+"""Resident planning of verify steps: a captured step appends a block of ``SPAN`` entries a row and keeps the first
+ones its settle names, and its graph advances each row's KV length by those, while the host's stream holds the whole
+block until the step's correction falls due at a later admit.
+
+The resources are the real KV pool and position counter on the CPU, and ``gather``, the settle and ``commit_in_graph``
+run the ops a capture records, so each step is what a replay does. The truth is each request's length as a host plan
+of the step would see it once every correction applied: every entry a step writes, and every position, is checked
+against it, at lag 1 (the next admit applies a step's correction) and at lag 2 (the admit after that does).
+"""
+from __future__ import annotations
+
+import random
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, ".")
+
+from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper  # noqa: E402
+from mstar.engine.resources.base import CGSlotKey  # noqa: E402
+from mstar.engine.resources.kv import manager as manager_mod  # noqa: E402
+from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig  # noqa: E402
+from mstar.engine.resources.kv.manager import KVManager  # noqa: E402
+from mstar.engine.resources.position.config import PositionConfig, PositionStep  # noqa: E402
+from mstar.engine.resources.position.manager import RopeManager  # noqa: E402
+from mstar.engine.resources.resident import (  # noqa: E402
+    TRASH_SLOT,
+    ResidentPlanner,
+    ResidentStream,
+    advance_column,
+    gather_column,
+)
+from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep  # noqa: E402
+
+PAGE = 4
+SPAN = 4
+WALK = "decode"
+CPU = torch.device("cpu")
+
+
+class _StubTransfer:
+    def __init__(self, transfer_engine_info, kv_cache, **kwargs):
+        del transfer_engine_info, kv_cache, kwargs
+
+    def get_kv_transfer_info(self, **kwargs):
+        del kwargs
+
+    def remove_request(self, request_id):
+        del request_id
+
+    def cleanup(self):
+        pass
+
+
+@pytest.fixture(autouse=True)
+def _stub_transfer(monkeypatch):
+    monkeypatch.setattr(manager_mod, "KVTransferManager", _StubTransfer)
+
+
+class _Clock:
+    """The array's commits, which `RewindRun.commits` counts."""
+
+    def __init__(self):
+        self.commits = 0
+
+
+class _Counts:
+    """A verify step's correction as `RewindRun` hands it over: due ``lag`` commits after its own, and each row moving
+    back by what it didn't keep of its block."""
+
+    label = "main"
+
+    def __init__(self, clock: _Clock, lag: int, kept: dict[int, int]):
+        self._clock, self._due_at, self._kept = clock, clock.commits + lag, kept
+        self.rids = kept.keys()
+
+    def due(self) -> bool:
+        return self._clock.commits >= self._due_at
+
+    def delta(self, rid: int) -> int:
+        return self._kept[rid] - SPAN
+
+
+class _Node:
+    """One node's KV pool, position counter and planner, verifying every decode step at ``lag``."""
+
+    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE):
+        self.page = page
+        self.kv = KVManager(
+            cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                              max_num_pages=max_num_pages, page_size=page),
+            name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
+        )
+        self.kv._cg_max_seq_len = 64
+        self.rope = RopeManager(PositionConfig(kv_cache="kv"), CPU, max_seq_len=256, head_dim=8)
+        # page-locked memory needs a GPU, and nothing here copies out of it asynchronously
+        self.rope._pinned_pos_ids_buffer = lambda key, n: torch.empty(n, dtype=torch.long)
+        self.planner = ResidentPlanner("n", {WALK}, {"kv": self.kv, "rope": self.rope}, CPU, max_bs=max_bs,
+                                       max_span=SPAN)
+        self.clock, self.lag = _Clock(), lag
+        # each request's length once every correction applied: what a host plan would address from
+        self.truth: dict[int, int] = {}
+        self._captured: set = set()
+
+    def prefill(self, rid: int, n: int) -> None:
+        self.kv.ingest_request(rid, KVReqConfig())
+        self.rope.ingest_request(rid, None)
+        segments = (Segment(rid, "main", n),)
+        ctx = StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False)
+        kv, rope = KVStep(segments=segments), PositionStep(segments=segments)
+        assert self.kv.admit(kv, ctx).ok
+        assert self.rope.admit(rope, ctx).ok
+        ctx.plan_results["kv"] = self.kv.plan(kv, ctx)
+        self.rope.plan(rope, ctx)
+        self.kv.commit(kv, ctx)
+        self.rope.commit(rope, ctx)
+        self.planner.commit(SubmoduleStep(steps={"kv": kv}, segments=list(segments)), ctx)
+        self.clock.commits += 1
+        self.truth[rid] = n
+
+    def abandon(self, rids, bs: int | None = None, slot: int | None = None) -> None:
+        """A verify step of ``rids`` pre-planned and thrown away: the next plan hands its rows back."""
+        p = self.plan(rids, bs, slot, preplan=True)
+        p.ctx.plan_results["kv"] = self.kv.plan(p.kv, p.ctx)
+        self.rope.plan(p.rope, p.ctx)
+        p.ctx.is_preplan = False
+        self.kv.clear_preplan()
+        self.rope.clear_preplan()
+
+    def plan(self, rids, bs: int | None = None, slot: int | None = None, preplan: bool = False):
+        """Admit a verify step of ``rids`` on a bucket of ``bs`` rows and plan its resident rows, ahead of the step
+        that runs them with ``preplan``."""
+        bs = bs or len(rids)
+        slot = self.clock.commits % 2 if slot is None else slot
+        padded = tuple(rids) + tuple(-(i + 1) for i in range(bs - len(rids)))
+        bucket = BucketKey(graph_walk=WALK, bs=bs, num_tokens=bs * SPAN)
+        lease = SlotLease(slot=slot, bucket=bucket)
+        ctx = StepContext(request_ids=tuple(rids), graph_walk=WALK, slot=slot, capture=False, slot_lease=lease)
+        ctx.set_padded_rids(padded)
+        segments = tuple(Segment(r, "main", SPAN) for r in padded)
+        kv, rope = KVStep(segments=segments), PositionStep(segments=segments)
+        step = SubmoduleStep(steps={"kv": kv}, segments=list(segments))
+        assert self.kv.admit(kv, ctx).ok
+        assert self.rope.admit(rope, ctx).ok
+        if (bucket, slot) not in self._captured:
+            # a capture's first plan builds the static buffers on the host
+            self._captured.add((bucket, slot))
+            first = StepContext(request_ids=padded, graph_walk=WALK, slot=slot, capture=True, slot_lease=lease)
+            first.plan_results["kv"] = self.kv.plan(kv, first)
+            self.rope.plan(rope, first)
+        captured = self.planner.capture_step(bucket, slot, step)
+        ctx.resident = self.planner
+        ctx.is_preplan = preplan
+        self.planner.plan(step, ctx)
+        return SimpleNamespace(step=step, ctx=ctx, kv=kv, rope=rope, captured=captured, padded=padded,
+                               bucket=bucket, slot=slot)
+
+    def step(self, rids, kept: dict[int, int], bs: int | None = None, slot: int | None = None, settle: bool = True):
+        """One verify step of ``rids`` on a bucket of ``bs`` rows, its graph's addressing checked against the truth,
+        each row keeping ``kept[rid]`` of its block."""
+        p = self.plan(rids, bs, slot)
+        step, ctx, kv, rope, captured, padded, bucket, slot = (
+            p.step, p.ctx, p.kv, p.rope, p.captured, p.padded, p.bucket, p.slot,
+        )
+        ctx.plan_results["kv"] = self.kv.plan(kv, ctx)
+        self.rope.plan(rope, ctx)
+        self.planner.flush(ctx.resident_plan)
+        self.planner.gather(captured)
+        self._check_addressing(rids, bucket, slot)
+        if settle:
+            row_kept = torch.tensor([kept.get(r, 1) for r in padded])
+            self.kv.resident_settle(row_kept)
+        self.planner.commit_in_graph(captured)
+        # the handles first, as the engine commits them: the correction is held before the pool's commit
+        self.kv.defer_correct_len(counts := _Counts(self.clock, self.lag, {r: kept[r] for r in rids}))
+        self.rope.defer_correct_len(counts)
+        self.kv.commit(kv, ctx)
+        self.rope.commit(rope, ctx)
+        self.planner.commit(step, ctx)
+        self.clock.commits += 1
+        for r in rids:
+            self.truth[r] += kept[r]
+
+    def _check_addressing(self, rids, bucket: BucketKey, slot: int) -> None:
+        state = self.kv._static_plan_state(slot, ("main", 0), bucket.num_tokens)
+        pages = state.token_to_page[: bucket.num_tokens].view(bucket.bs, SPAN)
+        offsets = state.token_to_cache[: bucket.num_tokens].view(bucket.bs, SPAN)
+        positions = self.rope._static_pos_ids[CGSlotKey(bucket=bucket, slot=slot, label="main")]
+        positions = positions[: bucket.num_tokens].view(bucket.bs, SPAN)
+        for i, rid in enumerate(rids):
+            at = [self.truth[rid] + j for j in range(SPAN)]
+            stream = self.kv._streams[rid]["main"].page_indices
+            assert pages[i].tolist() == [stream[a // self.page] for a in at], f"row {rid}'s write pages"
+            assert offsets[i].tolist() == [a % self.page for a in at], f"row {rid}'s write offsets"
+            assert positions[i].tolist() == at, f"row {rid}'s positions"
+
+    def device_len(self, rid: int) -> int:
+        tables = self.kv._resident
+        return int(tables.kv_len.view[self.planner.slot_of(rid), 0])
+
+    def check_lengths(self) -> None:
+        """Each row's device length is the truth, and the host's runs ahead by the blocks not settled yet."""
+        tables = self.kv._resident
+        for rid, true in self.truth.items():
+            slot = self.planner.slot_of(rid)
+            stored = self.kv._streams[rid]["main"].stored_len
+            assert stored >= true
+            if slot is not None:
+                assert self.device_len(rid) == true
+                assert int(tables.host_len[slot]) == stored
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+@pytest.mark.parametrize("seed", range(3))
+@pytest.mark.parametrize("page", [PAGE, SPAN // 2], ids=["page4", "page2"])
+def test_random_acceptance_addresses_every_entry_from_the_device_length(lag, seed, page):
+    """Rows keeping 1 to SPAN entries a step, across page crossings, a block over two pages at the smaller page:
+    every write slot and position of the next step's block follows the device's length, which the host's catches up
+    with at the admit each correction falls due at."""
+    rng = random.Random(seed)
+    node = _Node(lag, max_num_pages=512, page=page)
+    for rid, n in ((1, 3), (2, 7), (3, 1)):
+        node.prefill(rid, n)
+    rids = [1, 2, 3]
+    for i in range(30):
+        node.step(rids, {r: rng.randint(1, SPAN) for r in rids}, bs=4)
+        node.check_lengths()
+        # the last `lag` steps' corrections are held, none older
+        assert len(node.kv._deferred._held) == min(i + 1, lag)
+
+
+def test_a_rewrite_of_a_row_holding_a_correction_keeps_its_device_length():
+    """At lag 2 a row runs a step while the last one's correction is held: a rewrite of it then (its pages moved,
+    say) writes everything but its length, which only the device holds."""
+    node = _Node(lag=2)
+    node.prefill(1, 5)
+    node.step([1], {1: 1})
+    node.step([1], {1: 2})
+    assert node.kv.resident_held() == {1}
+    node.planner.mark_stale(1)
+    node.step([1], {1: 3})
+    node.check_lengths()
+    node.step([1], {1: 4})
+    node.check_lengths()
+
+
+def test_a_row_holding_a_correction_keeps_its_slot():
+    """A request whose length only its row holds is never displaced, however long ago its row was read."""
+    node = _Node(lag=2, max_bs=1)
+    for rid in (1, 2):
+        node.prefill(rid, 2)
+    node.step([1], {1: 2})
+    node.step([2], {2: 2})
+    one, two = node.planner.slot_of(1), node.planner.slot_of(2)
+    with node.planner._lock:
+        assert node.planner._displace(1, settled=10**9, held_rids=frozenset({1})) == [two]
+        with pytest.raises(RuntimeError, match="found no slot"):
+            node.planner._displace(1, settled=10**9, held_rids=frozenset({1}))
+    assert node.planner.slot_of(1) == one
+
+
+def test_a_row_holding_a_correction_with_no_slot_raises():
+    """Its length is gone with its row, so planning it into a new one raises rather than write the host's."""
+    node = _Node(lag=2)
+    node.prefill(1, 2)
+    node.step([1], {1: 2})
+    assert node.kv.resident_held() == {1}
+    node.planner.release(1)
+    with pytest.raises(RuntimeError, match=r"requests \[1\] hold verify corrections"):
+        node.step([1], {1: 1})
+
+
+def test_a_step_finds_slots_beside_a_held_step_and_an_abandoned_plan():
+    """At lag 2 the rows of the step before keep their slots until its correction applies, after this step's commit,
+    and a plan between them that never ran keeps its rows' slots too, since it might still commit: three batches."""
+    node = _Node(lag=2, max_bs=2)
+    for rid in range(1, 7):
+        node.prefill(rid, 2)
+    node.step([1, 2], {1: 2, 2: 3})
+    node.abandon([3, 4])
+    node.step([5, 6], {5: 1, 6: 4})
+    assert {1, 2, 3, 4, 5, 6} <= set(node.planner._slot_of)
+    # the rows the abandoned plan took are written whole by the step that runs them
+    node.step([3, 4], {3: 3, 4: 1})
+    node.check_lengths()
+
+
+def test_flashinfer_runs_a_resident_verify_step_only_on_fa3():
+    """Its host plans of a verify block, or of a draft block's hidden keys, plan one query a row; FA3's verify kernel
+    reads the whole block off the tables."""
+    from mstar.engine.resources.attn.flashinfer import FlashInferManager
+
+    manager = FlashInferManager.__new__(FlashInferManager)
+    manager._window_left, manager._verify_span = -1, SPAN
+    for hide_last, fa3, refused in ((0, False, "verify steps of 4"), (1, False, "verify steps of 4"),
+                                    (0, True, None), (1, True, None)):
+        manager._hide_last, manager._verify_fa3 = hide_last, fa3
+        refusal = manager.resident_refusal()
+        assert (refusal is None) if refused is None else refused in refusal
+    assert manager.resident_span() == SPAN
+    manager._verify_span = 1
+    manager._hide_last, manager._verify_fa3 = 1, False
+    assert "hide_last" in manager.resident_refusal()
+
+    bucket = BucketKey(graph_walk=WALK, bs=2, num_tokens=2 * SPAN)
+    step = SimpleNamespace(bucket=bucket, slot=0, streams={"kv": ResidentStream("main", reads=False, span=SPAN)})
+    manager._kv_cache_name, manager._hide_last = "kv", 0
+    for wrapper in (None, SimpleNamespace(plans_in_graph=True, span=SPAN, supports_gather_resident=False),
+                    FA3PagedWrapper(page_size=PAGE, table_width=4, device=CPU, span=SPAN - 1, batch_size=2,
+                                    accelerator_graph=True)):
+        manager._cg_plan_states = {CGSlotKey(bucket=bucket, slot=0, label="main"): wrapper}
+        with pytest.raises(ValueError, match="only FA3's verify kernel"):
+            manager.resident_gather(step)
+
+
+def test_a_correction_moves_the_rows_host_length_with_the_stream():
+    node = _Node(lag=1)
+    node.prefill(1, 6)
+    node.step([1], {1: 1})
+    slot = node.planner.slot_of(1)
+    tables = node.kv._resident
+    assert int(tables.host_len[slot]) == 6 + SPAN
+    # the next admit applies it
+    node.step([1], {1: 3})
+    assert int(tables.host_len[slot]) == 6 + 1 + SPAN
+    assert node.kv._streams[1]["main"].stored_len == 6 + 1 + SPAN
+
+
+def test_a_resident_step_of_a_block_that_never_settles_is_refused():
+    """Only a verify step appends a block a row, and its settle says what the lengths advance by."""
+    node = _Node(lag=1)
+    node.prefill(1, 6)
+    with pytest.raises(ValueError, match="commits with no settle"):
+        node.step([1], {1: 2}, settle=False)
+
+
+def test_the_span_ops_match_the_one_token_ops_entry_by_entry():
+    store = torch.arange(100, 130, dtype=torch.long)
+    slots = torch.tensor([2, 0, 1])
+    out = torch.zeros(3 * SPAN, dtype=torch.long)
+    gather_column(store, slots, 10, 3, out, plus=torch.tensor([5, 6, 7]), span=SPAN)
+    assert out.view(3, SPAN).tolist() == [[123 + 5 + j for j in range(SPAN)], [103 + 6 + j for j in range(SPAN)],
+                                          [113 + 7 + j for j in range(SPAN)]]
+    advance_column(store, torch.tensor([2, TRASH_SLOT, 1]), 10, 3, by=torch.tensor([3, 4, 2]))
+    assert store[[23, 3, 13]].tolist() == [126, 103, 115]
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="the kernels run on CUDA")
+def test_the_span_kernels_match_the_torch_ops():
+    from mstar.engine.resources.kv.resident import KVResidentTables
+
+    def run(device):
+        stride = 9
+        store = torch.arange(1000, 1000 + 6 * stride, device=device, dtype=torch.long)
+        slots = torch.tensor([3, 1, 4, TRASH_SLOT], device=device)
+        # stored lengths straddling page boundaries (page 4): 3, 6, 11, and the trash row's
+        store[slots * stride + 1] = torch.tensor([3, 6, 11, 0], device=device)
+        positions = torch.zeros(4 * SPAN, dtype=torch.long, device=device)
+        gather_column(store, slots, stride, 1, positions, plus=torch.tensor([10, 20, 30, 0], device=device), span=SPAN)
+        tables = SimpleNamespace(
+            planner=SimpleNamespace(store=store), page_size=4, key="kv",
+            block_table=SimpleNamespace(stride=stride, col=3), kv_len=SimpleNamespace(stride=stride, col=1),
+        )
+        kv_len = torch.zeros(4, dtype=torch.long, device=device)
+        pages = torch.zeros(4 * SPAN, dtype=torch.long, device=device)
+        offsets = torch.zeros(4 * SPAN, dtype=torch.long, device=device)
+        step = SimpleNamespace(
+            slots=slots, bucket=SimpleNamespace(bs=4), buffers=SimpleNamespace(kv_len={"kv": kv_len}),
+            streams={"kv": SimpleNamespace(reads=False, span=SPAN)}, block_tables={},
+        )
+        KVResidentTables.gather(tables, step, pages, offsets)
+        advance_column(store, slots, stride, 1, by=torch.tensor([2, SPAN, 1, 5], device=device))
+        return [t.tolist() for t in (store, positions, kv_len, pages, offsets)]
+
+    assert run(torch.device("cuda")) == run(CPU)
+
+
+def test_fa3s_resident_gather_cuts_the_hidden_keys_of_each_rows_block():
+    """A draft block read (`hide_last`) attends to its row's length plus its block less the hidden keys, as the host
+    plan's cut does."""
+    store = torch.zeros(3 * 6, dtype=torch.long)
+    for hidden, want in ((0, [5 + SPAN, 9 + SPAN]), (1, [5 + SPAN - 1, 9 + SPAN - 1])):
+        wrapper = FA3PagedWrapper(page_size=PAGE, table_width=4, device=CPU, span=SPAN, causal=not hidden,
+                                  batch_size=2, accelerator_graph=True, hidden=hidden)
+        wrapper.gather_resident(store, torch.tensor([1, 2]), torch.tensor([5, 9]), 6, 2)
+        assert wrapper._seqused.tolist() == want

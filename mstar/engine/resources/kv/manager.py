@@ -3157,10 +3157,15 @@ class KVManager(AttentionResource):
             )
             if delta == 0:
                 return
-            stream.stored_len = max(0, stream.stored_len + delta)
+            before = stream.stored_len
+            stream.stored_len = max(0, before + delta)
             stream.generation += 1
-            # the read-only plans no longer describe the stream
-            self._touch_plan_cache(rid)
+            # The read-only plans no longer describe the stream. Its resident row does, but for the host's copy of its
+            # length: a resident verify step advanced the row's length on the device by what it kept, and a
+            # host-planned one left the row to be written whole (`ResidentPlanner._note_host_step`).
+            self._touch_plan_cache(rid, row=False)
+            if self._resident is not None:
+                self._resident.correct(rid, stream.stored_len - before)
             if delta < 0:
                 self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
@@ -3190,6 +3195,9 @@ class KVManager(AttentionResource):
         # its keys and cursor name pages this stream no longer holds
         stream.chain = None
         self._recount(rid)
+        if self._resident is not None:
+            # its block table row names the pages it gave back
+            self._resident.planner.mark_stale(rid)
 
     def commit(self, step: KVStep, ctx: StepContext):
         streams = self._streams
@@ -5760,7 +5768,19 @@ class KVManager(AttentionResource):
                 f"KV {self.name}: {rid}/{label} released {stream.released} tokens, "
                 "which a block table row can't address"
             )
-        tables.row(stream.stored_len, stream.page_indices, slot, row, writes)
+        tables.row(stream.stored_len, stream.page_indices, slot, row, writes, keep_len=rid in writes.held)
+
+    def resident_held(self) -> frozenset[int]:
+        if not self._deferred:
+            return frozenset()
+        with self._lock:
+            return self._deferred.rids()
+
+    def resident_settle(self, kept: torch.Tensor) -> None:
+        """A verify step's entries each row keeps, from its settle in the graph: a resident capture's commit
+        advances each row's device length by them (`KVResidentTables.settle`)."""
+        if self._resident is not None:
+            self._resident.settle(kept)
 
     def resident_stage(self, plan: "ResidentPlan") -> None:
         tables, streams = self._resident, self._streams

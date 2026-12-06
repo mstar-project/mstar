@@ -566,7 +566,7 @@ class RopeManager(PositionManager):
 
     def _resident_label(self, step: "CapturedResidentStep") -> str:
         own, pool = step.streams[self._resident_key], step.streams[self._kv_cache_name]
-        if own.label != pool.label or own.reads or pool.reads:
+        if own.label != pool.label or own.reads or pool.reads or own.span != pool.span:
             # the offset holds only while both advance a token a step, as one stream
             raise ValueError(
                 f"positions on stream {own.label!r} over {self._kv_cache_name!r}'s {pool.label!r}: "
@@ -575,10 +575,11 @@ class RopeManager(PositionManager):
         return own.label
 
     def _gather_offset(self, step: "CapturedResidentStep", table, out: torch.Tensor) -> None:
-        """``out[i]``: row ``i``'s cell of ``table`` plus its stored length."""
+        """``out[i * span + j]``: row ``i``'s cell of ``table`` plus its stored length plus ``j``, for each of the
+        ``span`` entries the row appends."""
         gather_column(
             self._resident_store.store, step.slots, table.stride, table.col,
-            out, plus=step.buffers.kv_len[self._kv_cache_name],
+            out, plus=step.buffers.kv_len[self._kv_cache_name], span=step.streams[self._resident_key].span,
         )
 
     def commit(self, step: PositionStep, ctx: StepContext):

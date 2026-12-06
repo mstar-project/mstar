@@ -1528,6 +1528,8 @@ class RewindRun(VerifyRun):
                     raise refusal(f"settle keeps {count} entries of row {segment.request_id}, whose verify block "
                                   f"holds {segment.span}")
         self._settled = True
+        # in a resident capture, the graph's commit advances each row's device length by what it kept
+        self._kv.resident_settle(kept)
         self._table.staging[:rows].copy_(kept[:rows])
         self._table.host[1:rows + 1].copy_(self._table.staging[:rows], non_blocking=True)
         if self._ranks:

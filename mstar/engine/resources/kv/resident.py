@@ -22,12 +22,13 @@ _NO_INDICES = torch.empty(0, dtype=torch.int32)
 @triton.jit
 def _gather_write_slots_kernel(
     slots_ptr, kv_len_ptr, store_ptr, page_ptr, offset_ptr,
-    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr,
+    STRIDE: tl.constexpr, BLOCK: tl.constexpr, PAGE: tl.constexpr, SPAN: tl.constexpr,
 ):
-    i = tl.program_id(0)
-    n = tl.load(kv_len_ptr + i)
-    tl.store(page_ptr + i, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + n // PAGE))
-    tl.store(offset_ptr + i, n % PAGE)
+    t = tl.program_id(0)
+    i = t // SPAN
+    n = tl.load(kv_len_ptr + i) + t % SPAN
+    tl.store(page_ptr + t, tl.load(store_ptr + tl.load(slots_ptr + i) * STRIDE + BLOCK + n // PAGE))
+    tl.store(offset_ptr + t, n % PAGE)
 
 
 class KVResidentTables:
@@ -42,6 +43,14 @@ class KVResidentTables:
     The stream stays the truth. ``host_len`` advances by the rule the graph
     does, so nothing comes back from the device, and ``host_cols`` counts the
     columns a row holds, which is how the host sees a crossing.
+
+    A verify step appends a block of ``span`` entries a row and its settle
+    keeps the first ones (`KVManager.resident_settle`): the graph advances
+    ``kv_len`` by those, and ``host_len`` by the span, as the stream does.
+    Its correction lowers both host lengths at the admit it falls due at
+    (`correct`). Until then ``host_len`` runs ahead of the device's, so the
+    columns it stages cover every entry the device writes, and a rewrite of
+    the row keeps the device's length cell (`ResidentWrites.held`).
     """
 
     def __init__(self, planner: ResidentPlanner, key: str, page_size: int, max_pages: int):
@@ -49,22 +58,35 @@ class KVResidentTables:
         self.key = key
         self.page_size = page_size
         self.block_table = planner.table(max_pages)
-        self.kv_len = planner.length_table(key)
+        # a row's entries of one step reach at most this many columns past the one it holds last
+        self.new_cols = (planner.max_span + page_size - 2) // page_size + 1
+        self.kv_len = planner.length_table(key, self.new_cols)
         self.host_len = np.zeros(planner.max_slots, dtype=np.int64)
         self.host_cols = np.zeros(planner.max_slots, dtype=np.int64)
         self._qo_indptr: dict[int, torch.Tensor] = {}
+        # the capture being recorded, whose verify settle writes `ResidentBuffers.advance`, and whether it has
+        self._capturing: CapturedResidentStep | None = None
+        self._settled = False
 
-    def row(self, stored_len: int, pages: list[int], slot: int, row: list[int], writes: ResidentWrites) -> None:
-        """The cells of a stream about to append one token, or to be read. Its
-        host mirrors move here, not at the flush: a plan that never runs leaves
-        the row stale."""
+    def row(
+        self, stored_len: int, pages: list[int], slot: int, row: list[int], writes: ResidentWrites,
+        keep_len: bool = False,
+    ) -> None:
+        """The cells of a stream about to append its step's span a row, or to
+        be read. Its host mirrors move here, not at the flush: a plan that never
+        runs leaves the row stale. With ``keep_len`` the device's length cell
+        stays as it is: a row holding a verify correction, which only it holds
+        the length after."""
         if len(pages) > self.block_table.width:
             raise ValueError(f"{len(pages)} pages of a stream don't fit a block table row of {self.block_table.width}")
         page = self.page_size
-        # a stream that appends holds the pages its next tokens go to, too
-        reads = writes.streams[self.key].reads
-        cols = -(-stored_len // page) if reads else (stored_len + writes.repeats - 1) // page + 1
-        row[self.kv_len.col] = stored_len
+        stream = writes.streams[self.key]
+        # a stream that appends holds the pages its next entries go to, too: its span each replay
+        cols = -(-stored_len // page) if stream.reads else (stored_len + stream.span * writes.repeats - 1) // page + 1
+        if keep_len:
+            writes.kept.append(self.kv_len.col)
+        else:
+            row[self.kv_len.col] = stored_len
         writes.kv_len[self.key] = stored_len
         if cols:
             writes.run(slot, self.block_table.col, pages[:cols])
@@ -80,6 +102,18 @@ class KVResidentTables:
         else:
             writes.run(slot, self.kv_len.col, [stored_len])
         self.host_len[slot] = stored_len
+
+    def correct(self, rid: int, delta: int) -> None:
+        """A verify step's correction of ``rid``'s stream applied: the host's
+        length of its row moves with the stream's. The device's length cell
+        already holds it, and the columns stay, since the stream keeps its
+        pages; a correction that gives pages back marks the row stale instead.
+        Under the planner's lock, as a plan reads the mirrors, and taken after
+        the pool's, as `ResidentPlanner.mark_stale` is."""
+        with self.planner._lock:
+            slot = self.planner.slot_of(rid)
+            if slot is not None:
+                self.host_len[slot] += delta
 
     def stage_step(self, plan: ResidentPlan, stream_len, stream_pages, rewrite) -> None:
         """Bring each row's columns up to this step. The usual case, one new
@@ -101,21 +135,24 @@ class KVResidentTables:
             return
         slots = plan.slots
         cols = self.host_cols[slots]
-        # a step that repeats needs the page of its last replay's token
-        tail = self.host_len[slots] if plan.repeats == 1 else self.host_len[slots] + (plan.repeats - 1)
-        need = tail // self.page_size + 1
+        # The page of the last entry the step writes, over every replay of a step that repeats. A row's host length
+        # is at least its device one, so these columns cover what the device writes.
+        span = plan.writes.streams[self.key].span
+        need = (self.host_len[slots] + span * plan.repeats - 1) // self.page_size + 1
         rows = np.flatnonzero(need > cols)
         if not rows.size:
             return
         for i in rows.tolist():
-            rid, slot, last = plan.rids[i], int(slots[i]), int(need[i]) - 1
+            rid, slot, first, last = plan.rids[i], int(slots[i]), int(cols[i]), int(need[i]) - 1
             if last >= self.block_table.width:
                 raise ValueError(f"page {last} of a stream doesn't fit a block table row of {self.block_table.width}")
-            if last > cols[i]:
+            if last - first >= self.new_cols:
                 plan.taken.add(rid)
                 rewrite(rid, slot, plan.writes)
             else:
-                plan.writes.put(self.block_table.cell(slot, last), stream_pages(rid)[last])
+                pages = stream_pages(rid)
+                for col in range(first, last + 1):
+                    plan.writes.put(self.block_table.cell(slot, col), pages[col])
         plan.crossed[self.key] = (rows, need[rows])
 
     def decode_indptrs(self, plan: ResidentPlan, bs: int) -> PagedIndptrs:
@@ -125,9 +162,14 @@ class KVResidentTables:
         padding row on the trash row, reads one sink page token, as the graph
         does. No page indices. A step that repeats plans its last replay: the
         graph fills each replay's own arrays, and a shorter row fits the plan."""
+        stream = plan.writes.streams[self.key]
+        if stream.span > 1:
+            # one query a row; a verify step's attention reads its pages and lengths in the graph alone
+            raise ValueError(f"KV {self.key!r}: a host plan of lengths for a resident step of {stream.span} entries a "
+                             "row, whose attention reads one query a row")
         stored = self.host_len[plan.slots]
         n = stored.shape[0]
-        appends = not plan.writes.streams[self.key].reads
+        appends = not stream.reads
         lens = np.ones(bs, dtype=np.int32)
         lens[:n] = np.maximum(stored + appends * plan.repeats, 1)
         pages = (lens - 1) // self.page_size + 1
@@ -145,9 +187,10 @@ class KVResidentTables:
         )
 
     def advance(self, plan: ResidentPlan) -> None:
-        if plan.writes.streams[self.key].reads:
+        stream = plan.writes.streams[self.key]
+        if stream.reads:
             return
-        self.host_len[plan.slots] += plan.repeats
+        self.host_len[plan.slots] += stream.span * plan.repeats
         crossed = plan.crossed.get(self.key)
         if crossed is not None:
             rows, need = crossed
@@ -156,26 +199,56 @@ class KVResidentTables:
     def gather(
         self, step: CapturedResidentStep, token_to_page: torch.Tensor | None, token_to_cache: torch.Tensor | None,
     ) -> None:
-        """The rows' stored lengths, and where each writes unless the step only
-        reads. The planner has scattered the step's single cells already."""
+        """The rows' stored lengths, and where each of their entries goes
+        unless the step only reads. The planner has scattered the step's single
+        cells already."""
         store, table = self.planner.store, self.block_table
         stride, page_size = table.stride, self.page_size
         step.block_tables[self.key] = table
         kv_len = step.buffers.kv_len[self.key]
         gather_column(store, step.slots, stride, self.kv_len.col, kv_len)
-        if step.streams[self.key].reads:
+        stream = step.streams[self.key]
+        self._capturing, self._settled = (step if stream.span > 1 else None), False
+        if stream.reads:
             return
+        span, bs = stream.span, step.bucket.bs
         if store.is_cuda:
-            _gather_write_slots_kernel[(step.bucket.bs,)](
+            _gather_write_slots_kernel[(bs * span,)](
                 step.slots, kv_len, store, token_to_page, token_to_cache,
-                STRIDE=stride, BLOCK=table.col, PAGE=page_size, num_warps=1,
+                STRIDE=stride, BLOCK=table.col, PAGE=page_size, SPAN=span, num_warps=1,
             )
             return
-        col = torch.div(kv_len, page_size, rounding_mode="floor")
+        # entry j of row i goes at the row's length plus j
+        at = (kv_len[:, None] + torch.arange(span, device=kv_len.device)).reshape(-1)
+        col = torch.div(at, page_size, rounding_mode="floor")
+        slots = step.slots.repeat_interleave(span) if span > 1 else step.slots
+        torch.index_select(store, 0, slots * stride + col + table.col, out=token_to_page[: bs * span])
+        token_to_cache[: bs * span].copy_(at - col * page_size)
+
+    def settle(self, kept: torch.Tensor) -> None:
+        """A verify step's entries each row keeps, in the graph of the capture
+        being recorded: its commit advances the lengths by them. A step
+        outside a resident capture leaves its rows to the host."""
+        step = self._capturing
+        if step is None:
+            return
         bs = step.bucket.bs
-        torch.index_select(store, 0, step.slots * stride + col + table.col, out=token_to_page[:bs])
-        token_to_cache[:bs].copy_(kv_len - col * page_size)
+        if kept.shape[0] < bs:
+            raise ValueError(f"KV {self.key!r}: a settle of {kept.shape[0]} rows in a resident capture of {bs}")
+        step.buffers.advance.copy_(kept[:bs])
+        self._settled = True
 
     def commit(self, step: CapturedResidentStep) -> None:
-        if not step.streams[self.key].reads:
+        stream = step.streams[self.key]
+        capturing, settled = self._capturing, self._settled
+        self._capturing, self._settled = None, False
+        if stream.reads:
+            return
+        if stream.span == 1:
             advance_column(self.planner.store, step.slots, self.kv_len.stride, self.kv_len.col)
+            return
+        if capturing is not step or not settled:
+            # the lengths would advance by whatever the buffer last held
+            raise ValueError(f"KV {self.key!r}: a resident step of {stream.span} entries a row on walk "
+                             f"{step.bucket.graph_walk!r} commits with no settle; only a verify step appends a block")
+        advance_column(self.planner.store, step.slots, self.kv_len.stride, self.kv_len.col, step.buffers.advance)

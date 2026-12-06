@@ -216,7 +216,8 @@ def test_drafting_turns_off_mixed_steps_combined_walks_rebuilds_and_async_planni
             node = walk.section if isinstance(walk, Loop) else walk
             assert isinstance(node, GraphNode) and node.enable_async_scheduling is scheduled
     sub = build_node(drafting)
-    assert sub.device_loopback is None and sub.resident_walks() == frozenset()
+    # its verify walk runs on resident tables wherever its attention reads a whole block a row off them
+    assert sub.device_loopback is None and sub.resident_walks() == frozenset({"decode"})
     assert sub.token_stop.verify_walk == "decode" and not sub.token_stop.runtime_check
 
 

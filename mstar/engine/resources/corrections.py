@@ -53,6 +53,10 @@ class HeldCorrections:
                                      "earlier one due at their step's admit applied")
         self._held[correction] = set(correction.rids)
 
+    def rids(self) -> frozenset[str]:
+        """The requests holding a move not applied yet, due or not."""
+        return frozenset().union(*self._held.values())
+
     def settled(self, rid: str) -> bool:
         """Whether every move the request holds is due, so its length reads as it will once they apply."""
         return all(correction.due() for correction, left in self._held.items() if rid in left)
