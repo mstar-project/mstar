@@ -38,7 +38,7 @@ A request can also keep more contexts in the same array, such as guidance branch
 Pick the kind of state that matches how long the model needs its entries:
 
 - **Entries build up over the request**, like an LLM's KV cache: `Array(..., max_len=N)`. This is the usual kind. Entries are only added, never changed, so requests that start with the same tokens can share them, and the engine frees the entries no layer can read anymore.
-- **One value is overwritten each step**, like a recurrent state: `Value(...)`. Each update replaces the old value, so the engine saves a copy first when it needs the old one, for prefix caching or to undo a step.
+- **One value is overwritten each step**, like a recurrent state: `Value(...)`. Each update replaces the old value, so the engine saves a copy first when it needs the old one, for prefix caching or to undo a step. A `Value` stays on the instance that wrote it, so startup refuses a deployment that runs its nodes' walks on more than one instance, as a [prefill/decode split](/serving#disaggregation) would.
 - **Entries last only for the current step**, like attention inside an encoder: `Array(..., max_len=0)`. Nothing is kept between steps, so the engine sets aside no memory for it.
 
 With `max_len=None`, the list has no length limit, and the engine keeps only the entries a layer can still read. See [Bound a stream’s history](#bounded-kv).

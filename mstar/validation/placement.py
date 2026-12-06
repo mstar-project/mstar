@@ -136,6 +136,7 @@ def check_worker_graphs(
         *_sequence_parallel(worker_graphs, specs, moe_parallel or {}),
         *_paged_kv_on_cfg_ranks(worker_graphs, specs or ()),
         *(_rewound_walks_apart(model, worker_graphs) if specs is not None else ()),
+        *(value_placement_problems(model, worker_graphs) if specs is not None else ()),
     ]
 
 
@@ -162,6 +163,32 @@ def _rewound_walks_apart(model: Model, worker_graphs: Sequence[WorkerGraph]) -> 
                     "publishes a verify row's length before the next admit takes back what the row didn't keep, so "
                     "the other ranks would read the rejected entries; place the node's walks on one set of ranks"
                 )
+
+
+def value_placement_problems(model: Model, worker_graphs: Sequence[WorkerGraph]) -> list[str]:
+    """A Value whose nodes' walks a request runs on more than one instance, as a prefill/decode split places them.
+
+    A Value lives in the engine of the instance whose step wrote it, and nothing carries one between instances (a
+    split hands over a request's KV pages alone), so a walk on the other instance would read a Value it never wrote:
+    MTP's and EAGLE-3's draft seed, written by a prompt's last step and read by the first verify step, or a recurrent
+    layer's state. Every walk of every node that touches one runs on the same workers (`_on_same_workers`)."""
+    from mstar.engine.state.contract import Array, is_value
+
+    values: dict[frozenset[str], list[str]] = {}
+    for array in model.declare_state():
+        if isinstance(array, Array) and is_value(array):
+            values.setdefault(array.nodes, []).append(array.name)
+    problems = []
+    for nodes, names in sorted(values.items(), key=lambda item: sorted(item[0])):
+        wgs = [wg for wg in worker_graphs if nodes & wg.section.get_nodes().keys()]
+        if len(wgs) > 1 and not _on_same_workers(wgs):
+            placed = "; ".join(f"walks {sorted(wg.graph_walks)} on ranks {wg.ranks}" for wg in wgs)
+            problems.append(
+                f"the Values {sorted(names)} of nodes {sorted(nodes)} live on one instance, but those nodes' walks "
+                f"run on more than one ({placed}). Nothing carries a Value between instances, so a walk would read "
+                f"one it never wrote; place every walk of {sorted(nodes)} on the same ranks."
+            )
+    return problems
 
 
 def _chunked_streams(
