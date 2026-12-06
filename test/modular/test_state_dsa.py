@@ -188,7 +188,7 @@ def test_a_key_array_sits_on_its_latent_pool_s_pages_and_builds_the_dsa_resource
     assert specs["kv"].config.aux_planes == {INDEX_PLANES: AuxPlanes(num_layers=LAYERS, width=DIM)}, (
         "the keys would have no rows beside the latents")
     assert specs["keys"].config == DSAConfig(
-        kv_cache="kv", topk=COUNT, sm_scale=SCALE, dense_below_topk=True, index_head_dim=DIM,
+        kv_cache="kv", topk=COUNT, sm_scale=SCALE, dense_below_topk=True, index_head_dim=DIM, index_heads=HEADS,
     ), "the DSA resource would plan another pool's rows, attend at another scale or pick below its count"
 
 
@@ -294,19 +294,6 @@ def test_a_query_of_another_dtype_than_the_keys_is_refused_not_rounded():
     keys.add(0, k=torch.randn(6, DIM))
     with pytest.raises(ValueError, match="a torch.bfloat16 query, and the keys it scores are torch.float32"):
         keys.read(0, torch.randn(6, HEADS, DIM).bfloat16(), weights=torch.randn(6, HEADS))
-
-
-@pytest.mark.parametrize("dtype, heads, fits", [
-    (torch.bfloat16, 32, True), (torch.bfloat16, 16, True),
-    (torch.float32, 32, False),  # the kernels score bf16: an fp32 query keeps the torch math
-    (torch.bfloat16, 24, False),  # tl.arange spans the heads, a power of two
-    (torch.bfloat16, 8, False),  # tl.dot takes 16+ rows
-])
-def test_the_score_kernels_take_bf16_queries_of_a_power_of_two_heads(dtype, heads, fits):
-    from mstar.engine.resources.dsa import paged
-
-    q = SimpleNamespace(is_cuda=True, dtype=dtype, shape=(4, heads, 128))
-    assert paged._kernel_fits(q, SimpleNamespace(dtype=torch.bfloat16)) is fits
 
 
 def test_the_debug_check_of_the_picks_reads_no_host_value_in_a_capture(monkeypatch):

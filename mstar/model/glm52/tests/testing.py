@@ -363,7 +363,8 @@ def build_cpu_resources(
     if config.dsa_long_context:
         resources[INDEX_KEYS] = DSAManager(
             DSAConfig(kv_cache=KV, topk=config.index_topk, sm_scale=config.softmax_scale,
-                      dense_below_topk=True, index_head_dim=config.index_head_dim),
+                      dense_below_topk=True, index_head_dim=config.index_head_dim,
+                      index_heads=config.index_n_heads),
             kv_cfg, device,
         )
         resources[INDEX_KEYS].bind_dependencies({KV: kv})

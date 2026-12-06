@@ -271,7 +271,8 @@ class Glm52ModelConfig:
             v_head_dim=16,
             # Indexer at test scale. offset=1 anchors the every-freq series
             # at layer 0, so the 2-layer model is layer 0 FULL / 1 SHARED.
-            index_n_heads=4,
+            # 16 heads, the fewest the paged DSA's score kernels take on CUDA
+            index_n_heads=16,
             index_head_dim=32,
             index_topk=64,
             index_topk_freq=4,

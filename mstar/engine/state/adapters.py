@@ -3908,7 +3908,7 @@ class PagedKeyStorage(Storage):
                 resource_key=array.name, nodes=array.nodes, config=DSAConfig(
                     kv_cache=latent.name, topk=read.op.count, kpool=read.op.pool if pooled else 1,
                     sm_scale=picked.op.scale, dense_below_topk=not pooled,
-                    index_head_dim=array.entry.tensors["k"].shape[0],
+                    index_head_dim=array.entry.tensors["k"].shape[0], index_heads=read.op.heads,
                 ),
             )]
             resolved.resource_of[key] = array.name

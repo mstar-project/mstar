@@ -63,9 +63,13 @@ class DSAManager(Resource):
                 # the kernels take bf16; the torch paths sync with the host and capture nothing
                 raise ValueError(f"DSA serves a bf16 KV cache on CUDA, not {dtype}: declare "
                                  f"{spec.config.kv_cache}'s dtype as bfloat16")
-            if d & (d - 1):
-                # the Triton kernels lay a key out with tl.arange, which takes a power of two
-                raise ValueError(f"DSA's kernels take an index_head_dim that is a power of two, not {d}")
+            heads = spec.config.index_heads
+            for name, n in (("index_head_dim", d), ("index_heads", heads)):
+                # the score kernels lay heads and channels out with tl.arange, which takes a power
+                # of two, and multiply them with tl.dot, which takes 16 or more
+                if n is None or n < 16 or n & (n - 1):
+                    raise ValueError(f"DSA's kernels take an {name} of 16 or more that is a power of "
+                                     f"two, not {n}")
             if not _flashinfer_at_least("0.6.18"):
                 raise ValueError("DSA needs FlashInfer >= 0.6.18, whose "
                                  "top_k_page_table_transform takes a page_size")

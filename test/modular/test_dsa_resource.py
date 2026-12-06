@@ -19,10 +19,12 @@ PAGE, TOPK, HEADS, MAX_SEQ_LEN = 4, 4, 16, 64
 
 
 D = 16  # index_head_dim
+INDEX_HEADS = 16
 
 
 def _spec(topk=TOPK, **config) -> DSASpec:
     config.setdefault("index_head_dim", D)
+    config.setdefault("index_heads", INDEX_HEADS)
     return DSASpec(resource_key="dsa", nodes={"LLM"},
                    config=DSAConfig(kv_cache=KV, topk=topk, **config))
 
@@ -36,15 +38,16 @@ def _kv_spec(index_planes: bool = True, width: int = D, page_size: int = PAGE) -
 
 
 def _manager(world_size: int = 1, kpool: int = 1, topk: int = TOPK, page_size: int = PAGE,
-             device: str = "cpu", kv_dtype: torch.dtype = torch.bfloat16) -> DSAManager:
+             device: str = "cpu", kv_dtype: torch.dtype = torch.bfloat16, **config) -> DSAManager:
     """The resource as the engine builds it, from its spec and its cache's spec."""
     # the cache declares no dtype, so it takes its nodes'
+    d = config.get("index_head_dim", D)
     info = EngineResourceInfo(
         device=torch.device(device), compute_dtype=kv_dtype,
         joint_comm_group=SimpleNamespace(tp_group=SimpleNamespace(world_size=world_size),
                                          sp_group=SimpleNamespace(world_size=1), world_size=world_size),
-        dependencies={KV: _kv_spec(width=D if kpool == 1 else 3 * D, page_size=page_size)})
-    return build_resource(_spec(topk=topk, kpool=kpool, sm_scale=0.1), info)
+        dependencies={KV: _kv_spec(width=d if kpool == 1 else 3 * d, page_size=page_size)})
+    return build_resource(_spec(topk=topk, kpool=kpool, sm_scale=0.1, **config), info)
 
 
 def _step(walk: str, pages, lengths, to_compute, lease=None, is_preplan=False) -> StepContext:
@@ -118,6 +121,21 @@ def test_a_non_bf16_cache_on_cuda_is_refused_at_build():
     with pytest.raises(ValueError, match="bf16"):
         _manager(device="cuda", kv_dtype=torch.float16)
     _manager(kv_dtype=torch.float16)  # CPU runs the torch paths on any dtype
+
+
+@pytest.mark.parametrize("config, refused", [
+    (dict(index_heads=8), "index_heads"),  # tl.dot takes 16 or more
+    (dict(index_heads=24), "index_heads"),  # tl.arange takes a power of two
+    (dict(index_heads=None), "index_heads"),  # undeclared
+    (dict(index_head_dim=8), "index_head_dim"),
+    (dict(index_head_dim=24), "index_head_dim"),
+])
+def test_a_shape_the_score_kernels_cannot_take_is_refused_at_build_on_cuda(config, refused):
+    """On CUDA every step runs the kernels, so a reduced model's 4 index heads are refused at load rather than
+    scored by the torch math. CPU runs the torch math at any shape."""
+    _manager(**config)
+    with pytest.raises(ValueError, match=f"an {refused} of 16 or more"):
+        _manager(device="cuda", **config)
 
 
 @pytest.mark.parametrize("version, refused", [("0.6.17", True), ("0.6.18", False)])

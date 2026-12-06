@@ -135,7 +135,7 @@ def write_index(kv, plane: int, label: str | None, k: torch.Tensor, ctx: DSACont
     rows[:, :row.head_dim] = k
     rows[:, row.gate:row.gate + row.head_dim] = gate
     kv.write_aux(INDEX_PLANES, rows, layer_idx=plane, label=label)
-    if view.is_cuda and view.dtype == torch.bfloat16:
+    if view.is_cuda:
         from mstar.engine.resources.dsa.kernels import pool_keys
 
         pool_keys(view, ctx.pages, ctx.page_start, ctx.row_req, ctx.pos, ape, row)
@@ -226,17 +226,11 @@ def _slots(scores: torch.Tensor, ctx: DSAContext, rows=slice(None)) -> torch.Ten
     return first if ctx.kpool == 1 else expand_slots(first, ctx, rows)
 
 
-def _kernel_fits(q, view) -> bool:
-    """Whether the score kernels take ``q`` over ``view``: bf16 both (the torch math scores any other query as it is),
-    16+ heads and channels, which tl.dot takes (a reduced config's 4 index heads take the torch math), and a
-    power-of-two head count, which tl.arange spans."""
-    nh = q.shape[1]
-    return (q.is_cuda and q.dtype == view.dtype == torch.bfloat16 and nh >= 16 and not nh & (nh - 1)
-            and q.shape[2] >= 16)
-
+# On CUDA the kernels run every step: `DSAManager.build` refuses a cache, a query head count or
+# a key width they can't take. The torch paths are for CPU.
 
 def _decode_scores(q, w, view, ctx, pos, row_req, pools):
-    if _kernel_fits(q, view):
+    if q.is_cuda:
         from mstar.engine.resources.dsa.kernels import decode_scores
 
         return decode_scores(q.contiguous(), w.float().contiguous(), view,
@@ -245,7 +239,7 @@ def _decode_scores(q, w, view, ctx, pos, row_req, pools):
 
 
 def _prefill_scores(q, w, view, ctx, req, c0, c1, pools):
-    if _kernel_fits(q, view):
+    if q.is_cuda:
         from mstar.engine.resources.dsa.kernels import prefill_scores
 
         return prefill_scores(q.contiguous(), w.float().contiguous(), view,

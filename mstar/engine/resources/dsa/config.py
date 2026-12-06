@@ -57,6 +57,8 @@ class DSAConfig:
     dense_below_topk: bool = False
     # the indexer's key width, from which `row` lays out an INDEX_PLANES row
     index_head_dim: int | None = None
+    # the indexer's query heads, every one scoring every key
+    index_heads: int | None = None
     # bytes of fp32 scores an eager prefill's selection holds per launch: a chunk of rows is
     # as wide as its last row's pools
     prefill_score_bytes: int = 256 << 20

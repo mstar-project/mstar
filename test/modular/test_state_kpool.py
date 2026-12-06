@@ -204,7 +204,7 @@ def test_a_key_array_gives_its_latent_pool_aux_planes_and_builds_the_paged_dsa_r
     assert specs["kv"].config.aux_planes == {INDEX_PLANES: AuxPlanes(num_layers=LAYERS, width=3 * DIM)}, (
         "the keys would have no rows beside the latents")
     assert specs["keys"].config == DSAConfig(
-        kv_cache="kv", topk=COUNT, kpool=KPOOL, sm_scale=SCALE, index_head_dim=DIM,
+        kv_cache="kv", topk=COUNT, kpool=KPOOL, sm_scale=SCALE, index_head_dim=DIM, index_heads=HEADS,
     ), "the DSA resource would plan another pool's rows or attend at another scale"
     assert specs["keys"].resource_class is DSAManager
 
