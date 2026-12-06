@@ -13,7 +13,7 @@
     {
       "dtype": "float8_e4m3fn",
       "shape": {"H": 6144, "E": 256, "I": 256, "K": 8},
-      "provenance": {"device": "NVIDIA H200", "date": "2026-10-30", "harness": "#388's per-pair/grouped sweep at this shape, every call's weights read from HBM (cb3c9fbaa, fused_moe: GLM-5.2's decode tiles on the H200)", "note": "GLM-5.2-FP8's experts at TP8 (hidden 6144, 256 experts of 256, top-8); was decode.py's _H200_GLM52 table before the kernel registry (#986). measured: one layer's routed + shared experts, CUDA-graph replay, us a call, default_us the built-in H200 table"},
+      "provenance": {"device": "NVIDIA H200", "date": "2026-10-30", "harness": "#388's per-pair/grouped sweep at this shape, every call's weights read from HBM (cb3c9fbaa, fused_moe: GLM-5.2's decode tiles on the H200)", "swiglu_limit": null, "note": "GLM-5.2-FP8's experts at TP8 (hidden 6144, 256 experts of 256, top-8); was decode.py's _H200_GLM52 table before the kernel registry (#986). measured: one layer's routed + shared experts, CUDA-graph replay, us a call, default_us the built-in H200 table"},
       "rows": {
         "1": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 8, "bk": 512, "bjs": 32, "bks": 256, "warps": 2}, "down": {"bn": 16, "bc": 256, "warps": 8}, "router": {"bk": 256, "splits": 16, "warps": 2}}},
         "2": {"impl": "triton", "config": {"path": "pair", "gate_up": {"bj": 16, "bk": 512, "bjs": 32, "bks": 256, "warps": 4}, "down": {"bn": 32, "bc": 128, "warps": 4}, "router": {"bk": 256, "splits": 16, "warps": 2}}},

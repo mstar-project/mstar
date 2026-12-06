@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import json
 import math
+import re
+from pathlib import Path
 
 import pytest
 import torch
@@ -296,12 +298,15 @@ def _pair(bj):
 
 
 GROUPED = Choice("triton", {"path": "grouped", "router": {"bk": 7}})
+# a model whose experts, split over two ranks, are the fake sweep's shape, with a SwiGLU clamp
+TINY_MODEL = ({"H": 64, "E": 8, "I": 64, "K": 2}, 7.0)
 
 
 @pytest.fixture
 def fake_moe_decode_sweep(on_gpu, monkeypatch):
-    """benchmark.kernels.sweep.sweep over the real moe_decode op and its plugin's row assembly and
-    check, with canned winners in place of the GPU timings."""
+    """benchmark.kernels.sweep.sweep over the real moe_decode op and its plugin's clamp lookup, row
+    assembly and check, with canned winners in place of the GPU timings and TINY_MODEL as the
+    only model."""
     pytest.importorskip("triton")
     from benchmark.kernels import moe_decode as plugin
     from benchmark.kernels import sweep as sweep_mod
@@ -310,12 +315,13 @@ def fake_moe_decode_sweep(on_gpu, monkeypatch):
     winners = {}
 
     class Sweep(plugin.MoeDecodeSweep):
-        def __init__(self, shape, dtype, device, quick=False):
+        def _load(self, device):
             self.builtin = decode._H200
 
         def run_bucket(self, m, current):
             return _won(m, winners[m])
 
+    monkeypatch.setattr(plugin, "model_experts", lambda: {"tiny": TINY_MODEL})
     monkeypatch.setattr(sweep_mod, "_sweeper", lambda op: Sweep)
     monkeypatch.setattr(sweep_mod, "device_key", lambda device: DeviceKey("Test GPU", "sm_00"))
     monkeypatch.setattr(torch.cuda, "current_device", lambda: 0)
@@ -354,6 +360,49 @@ def test_the_moe_decode_sweep_refuses_rows_the_kernels_would_refuse(fake_moe_dec
     assert not run(winners)
     assert match in capsys.readouterr().out
     assert not path.exists()
+
+
+def test_the_moe_decode_sweep_records_the_clamp_of_the_models_with_its_shape(fake_moe_decode_sweep, monkeypatch):
+    """The SwiGLU clamp changes the kernels' arithmetic and speed, so the sweep takes the clamp of
+    the models whose experts have its shape from their configs, and the entry records it. It
+    refuses a shape no listed model runs, and one two models run with different clamps."""
+    from benchmark.kernels import moe_decode as plugin
+
+    run, path, _ = fake_moe_decode_sweep
+    assert run({1: _pair(8), 2: GROUPED})
+    (entry,) = parse_table(json.loads(path.read_text()), "moe_decode", str(path))
+    assert entry.provenance["swiglu_limit"] == 7.0
+    path.unlink()
+    both = {"tiny": TINY_MODEL, "unclamped": (TINY_MODEL[0], None)}
+    for models, match in [({}, "add the model there"), (both, "keying on the clamp")]:
+        monkeypatch.setattr(plugin, "model_experts", lambda models=models: models)
+        with pytest.raises(SystemExit, match=match):
+            run({1: _pair(8), 2: GROUPED})
+        assert not path.exists()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="needs CUDA + triton")
+def test_the_moe_decode_sweep_times_the_kernels_under_the_models_clamp(monkeypatch):
+    """Every call the sweep times, the reference included, runs the clamp of the models with the
+    swept shape, so its tiles and crossover are the ones those models' arithmetic runs at."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_decode as plugin
+    from mstar.utils.fused_moe import decode
+
+    shape = {"H": 4096, "E": 8, "I": 256, "K": 2}
+    monkeypatch.setattr(plugin, "model_experts", lambda: {"tiny": (shape, 7.0)})
+    tiles = (dict(bj=8, bk=512, bjs=32, bks=256, warps=2), dict(bn=16, bc=256, warps=8))  # the H100 table's
+    monkeypatch.setattr(plugin, "candidates", lambda quick=False: [tiles])
+    limits, experts = [], decode.experts
+
+    def recorded(*args, **kw):
+        limits.append(kw.get("swiglu_limit"))
+        return experts(*args, **kw)
+
+    monkeypatch.setattr(decode, "experts", recorded)
+    result = plugin.MoeDecodeSweep(shape, torch.float8_e4m3fn, torch.device("cuda")).run_bucket(2, None)
+    assert (result.timed, result.rejected) == (2, 0)
+    assert limits and set(limits) == {7.0}
 
 
 # --- the shipped tables and the ops that read them ------------------------------------------
@@ -396,6 +445,38 @@ def test_shipped_tables_are_well_formed(path):
             for _, choice in entry.rows:
                 if choice.impl == "w8a16" and choice.config is not None:
                     assert {"DOT", "BN", "BK", "SPLIT", "STAGES", "num_warps"} <= set(choice.config)
+
+
+@pytest.mark.parametrize("path", sorted(TABLE_DIR.glob("moe_decode/*.json")), ids=lambda p: p.name)
+def test_every_fp8_moe_decode_entry_was_swept_under_the_clamp_its_models_run(path):
+    """An entry is right only for the SwiGLU clamp it was swept under (the clamp changes the
+    kernels' arithmetic, speed and per-pair/grouped crossover), and the lookup doesn't read the
+    clamp. So every fp8 entry records it (``swiglu_limit``, null for none), and every model whose
+    experts have the entry's shape runs that clamp. bf16 entries are fused_experts' per-pair path,
+    which has no clamp."""
+    pytest.importorskip("triton")
+    from benchmark.kernels.moe_decode import models_at
+
+    for entry in parse_table(json.loads(path.read_text()), "moe_decode", str(path)):
+        if entry.dtype != "float8_e4m3fn":
+            continue
+        shape = dict(entry.shape)
+        models = models_at(shape)
+        assert models, f"no model in benchmark.kernels.moe_decode.MODELS has experts of {shape}"
+        assert "swiglu_limit" in entry.provenance, f"{shape}: the provenance records no swiglu_limit"
+        assert set(models.values()) == {entry.provenance["swiglu_limit"]}, (shape, models)
+
+
+def test_every_model_that_runs_the_moe_decode_kernels_is_one_the_sweep_knows():
+    """The clamp a sweep times, and the check above, come from benchmark.kernels.moe_decode.MODELS,
+    so a model that calls decode.experts or decode.forward is listed there."""
+    pytest.importorskip("triton")
+    from benchmark.kernels.moe_decode import MODELS
+
+    models = Path(registry.__file__).resolve().parents[1] / "model"
+    callers = {p.relative_to(models).parts[0] for p in models.rglob("*.py")
+               if re.search(r"decode\.(experts|forward)\(", p.read_text())}
+    assert callers and callers <= set(MODELS), callers - set(MODELS)
 
 
 def test_the_moe_decode_sweep_refuses_bf16_experts_and_a_bf16_miss_names_no_sweep(fake_moe_decode_sweep, on_gpu):

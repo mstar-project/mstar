@@ -11,9 +11,15 @@ built-in tiles (the reference), which allows the grouped kernels' other summatio
 An entry runs per-pair kernels up to some token count and grouped ones above it, so its rows are
 the per-pair winners up to the first bucket the grouped kernels win, then the grouped ``"*"``
 row. A sweep whose buckets never reach that crossover writes nothing: extend ``--buckets``.
+
+The kernels run the SwiGLU clamp of the model that calls them (``swiglu_limit``), and the clamp
+changes their arithmetic (the grouped down dot takes fp16 act, not bf16) and so their speed and
+the crossover. A sweep therefore times the clamp of the models whose experts have its shape,
+read from their configs (``MODELS``), and records it in the entry's provenance.
 """
 from __future__ import annotations
 
+import importlib
 import itertools
 import math
 from collections.abc import Mapping
@@ -31,6 +37,49 @@ from mstar.utils.fused_moe.decode import MOE_DECODE
 
 DEFAULT_BUCKETS = tuple(range(1, 17))
 ROTATIONS = 10
+
+# The models whose fp8 experts run decode.experts / decode.forward, by config class. A config's
+# defaults are its checkpoint's geometry, and its swiglu_limit (none: no clamp) is the one its
+# forward passes the kernels.
+MODELS = {
+    "glm52": "mstar.model.glm52.config:Glm52ModelConfig",
+    "glm5_next": "mstar.model.glm5_next.config:Glm5NextModelConfig",
+}
+# the tensor-parallel degrees a model's experts may be split over, one rank holding I / tp
+TP_DEGREES = (1, 2, 4, 8, 16)
+
+
+def model_experts() -> dict[str, tuple[dict[str, int], float | None]]:
+    """Each model's experts before TP (``H, E, I, K``) and its SwiGLU clamp, from its config."""
+    out = {}
+    for model, path in MODELS.items():
+        module, cls = path.split(":")
+        config = getattr(importlib.import_module(module), cls)()
+        experts = {"H": config.hidden_size, "E": config.n_routed_experts, "I": config.moe_intermediate_size,
+                   "K": config.num_experts_per_tok}
+        out[model] = (experts, getattr(config, "swiglu_limit", None))
+    return out
+
+
+def models_at(shape: Mapping[str, int]) -> dict[str, float | None]:
+    """The models whose experts have ``shape`` on one rank of some TP degree, with their clamps."""
+    return {model: limit for model, (experts, limit) in model_experts().items()
+            if all(experts[k] == shape[k] for k in "HEK") and any(experts["I"] == shape["I"] * tp for tp in TP_DEGREES)}
+
+
+def swiglu_limit(shape: Mapping[str, int]) -> float | None:
+    """The SwiGLU clamp the models whose experts have ``shape`` run (None: none), which a sweep of
+    it times. Refused for a shape no model in ``MODELS`` runs, and for one that two models run
+    with different clamps: one entry can't be right for both, so the table would need keying on
+    the clamp."""
+    found = models_at(shape)
+    if not found:
+        raise ValueError(f"no model in benchmark.kernels.moe_decode.MODELS has experts of {dict(shape)}; "
+                         "add the model there, so the sweep times the SwiGLU clamp it runs")
+    if len(set(found.values())) > 1:
+        raise ValueError(f"models {found} have experts of {dict(shape)} with different SwiGLU clamps; one "
+                         "moe_decode entry can't serve both, so the table would need keying on the clamp")
+    return next(iter(found.values()))
 
 
 def _random_fp8(rows: int, cols: int, block=(128, 128)):
@@ -84,6 +133,15 @@ class MoeDecodeSweep:
                  quick: bool = False):
         self.H, self.E, self.I, self.K = (shape[k] for k in ("H", "E", "I", "K"))
         self.device, self.quick = device, quick
+        try:
+            self.swiglu_limit = swiglu_limit(shape)
+        except ValueError as e:
+            raise SystemExit(str(e)) from None
+        self.provenance = {"swiglu_limit": self.swiglu_limit}  # the sweep adds it to the entry's
+        self._load(device)
+
+    def _load(self, device: torch.device) -> None:
+        """Random experts of the shape, ROTATIONS shared experts, and the built-in table."""
         torch.manual_seed(0)
         w13, s13 = zip(*(_random_fp8(2 * self.I, self.H) for _ in range(self.E)), strict=True)
         w2, s2 = zip(*(_random_fp8(self.H, self.I) for _ in range(self.E)), strict=True)
@@ -130,7 +188,7 @@ class MoeDecodeSweep:
             decode._tuning = lambda device, shape=None: tuning
             try:
                 calls = [partial(decode.experts, x, self.w13, self.s13, self.w2, self.s2, self.shared[i][0],
-                                 self.shared[i][1], tw, ids, block_size=(128, 128))
+                                 self.shared[i][1], tw, ids, block_size=(128, 128), swiglu_limit=self.swiglu_limit)
                          for i, (tw, ids) in enumerate(routes)]
                 out = calls[0]().clone()
                 return time_graph(lambda: [c() for c in calls], replays=20) / ROTATIONS, out

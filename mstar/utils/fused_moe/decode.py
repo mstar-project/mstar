@@ -74,7 +74,9 @@ MOE_DECODE = register(KernelOp(
     doc="the small-batch MoE's launch tiles (fused_moe.decode): fp8 experts with a shared expert, or "
         "bf16 / fp16 ones (routed_experts); hidden H, E experts of per-rank intermediate I, top-K; "
         "per-pair rows by token count, then the grouped '*' row",
-    # the sweep times the fp8 kernels; a bf16 / fp16 entry is measured end to end
+    # the sweep times the fp8 kernels; a bf16 / fp16 entry is measured end to end. Rows aren't keyed
+    # by the SwiGLU clamp: an fp8 entry holds for the one its provenance records (swiglu_limit), the
+    # clamp of every model with its shape (benchmark/kernels/moe_decode.py, test_kernel_registry.py)
     sweep_dtypes=("float8_e4m3fn",),
 ))
 
