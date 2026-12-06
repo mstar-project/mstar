@@ -171,7 +171,7 @@ Deployment knobs in the YAML:
 - Qwen3.5 MoE checkpoints are not supported, and Qwen3 serves only the 8B.
 - Qwen3 refuses rope scaling, sliding windows and attention biases at startup rather than ignoring them.
 - A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
-- With `mtp_num_draft_tokens`, Qwen3.5 serves text prompts on one GPU, without LoRA adapters or a prefix cache. A request gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 gets a 400. The node runs no step that mixes prefill and decode.
+- With `mtp_num_draft_tokens`, Qwen3.5 serves text prompts on one GPU, without LoRA adapters or a prefix cache. A request for more than one token gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 or an attached image or video gets a 400. The node runs no step that mixes prefill and decode. Startup refuses a deployment that asks for a prefix cache (a positive `prefix_slots`, or `prefix_cache`, `prefix_cache_tp` or `prefix_cache_salt` on `kv_cache`), a `mixed` bucket ladder or a `vision_encoder` node.
 - With a DSpark drafter, a request gets `k` fewer tokens of room under the context, and a `repetition_penalty` other than 1 gets a 400. The node runs no step that mixes prefill and decode, and it moves a request to host memory instead of dropping it.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.

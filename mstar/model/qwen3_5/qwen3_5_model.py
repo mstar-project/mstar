@@ -480,6 +480,33 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             return {KV_CACHE: {"main": KVLabel(growth=(("decode", "decode_loop"),))}}
         return super().kv_labels()
 
+    def validate_config_yaml(self, config: dict, config_path: str) -> None:
+        """Under MTP, refuse the settings that ask for what a drafting node doesn't run, which would otherwise do
+        nothing: a prefix cache, a mixed step's capture ladder and a vision tower."""
+        super().validate_config_yaml(config, config_path)
+        if not self.mtp_k:
+            return
+        resources = config.get("resources") or {}
+        caches = ((GDN_STATE, ("prefix_slots",)), (MTP_SEED, ("prefix_slots",)),
+                  (KV_CACHE, ("prefix_cache", "prefix_cache_tp", "prefix_cache_salt")))
+        asked = [
+            f"`resources: {key}: {field}`" for key, fields in caches for field in fields
+            if (resources.get(key) or {}).get(field)
+        ]
+        problems = []
+        if asked:
+            problems.append(f"keeps no prefix cache, since a cached page's last MTP row read the token after the page; "
+                            f"drop {' and '.join(asked)}")
+        if MIXED in ((config.get("prefill_token_buckets") or {}).get("LLM") or {}):
+            problems.append("runs no mixed step, whose prompt rows a verify step can't hold; drop "
+                            f"`prefill_token_buckets: LLM: {MIXED}`")
+        groups = config.get("node_groups") or ()
+        if any(isinstance(group, dict) and "vision_encoder" in (group.get("node_names") or ()) for group in groups):
+            problems.append("takes text prompts alone; drop vision_encoder from `node_groups`")
+        if problems:
+            raise ValueError(f"{config_path}: a node drafting with the MTP layer (mtp_num_draft_tokens) "
+                             + "; it ".join(problems))
+
     # ------------------------------------------------------------------
     # Model ABC: submodule loading
     # ------------------------------------------------------------------
