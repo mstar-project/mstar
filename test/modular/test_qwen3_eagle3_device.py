@@ -1,7 +1,8 @@
 """Qwen3 with an EAGLE-3 drafter on CUDA: a tiny random target and drafter on the real `Engine` with the device's own
 kernels (FlashInfer's paged attention, the fused q/k-norm RoPE K/V writes, the position resource's RoPE for the
-drafter's layer, the sampler's verify), eager and captured, in bfloat16 under autocast, and captured planned ahead
-(`mode: asynchronous`). What a served 8B model would otherwise be the first to run: a captured verify step (the seed's
+drafter's layer, the sampler's verify), eager and captured, in bfloat16 under autocast, captured planned ahead
+(`mode: asynchronous`), and `mode: auto` where FA3 verify runs and where it doesn't. What a served 8B model would
+otherwise be the first to run: a captured verify step (the seed's
 read, the chain's scratch passes, the target, verify, settle, the drafter's kept entries and the next seed in one
 graph) on the resident tables, its anchor read off the device when planned ahead.
 
@@ -102,5 +103,21 @@ def test_accepted_blocks_keep_what_the_next_steps_attend(tmp_path, captured, mod
     driver, sub = _run(model, PROMPTS, captured, force=force)
     _check_device_reads(driver, mode)
     _check_resident(driver, captured)
+    _check_tokens(_oracle(model, sub), PROMPTS, driver.out)
+    assert sum(driver.accepted) >= K * len(driver.accepted) // 2, driver.accepted
+
+
+def test_auto_where_fa3_verify_can_t_run_plans_each_step_once_the_last_is_cut(tmp_path, monkeypatch):
+    """``mode: auto``, as the shipped config sets it, where FA3's paged kernel can't run (as off Hopper): the engine
+    plans each verify step once the last is cut, at lag 1, over captures built asynchronous, whose rows read each
+    anchor on the device. With the oracle's continuation as drafts, the tokens follow the margin rule and blocks are
+    mostly accepted whole."""
+    from mstar.engine.resources.attn import fa3_paged
+
+    monkeypatch.setattr(fa3_paged, "fa3_paged_unavailable_reason",
+                        lambda *args, **kwargs: "paged FA3 runs on SM90, not compute capability (8, 0)")
+    model = _model(tmp_path, "auto")
+    driver, sub = _run(model, PROMPTS, True, force=_Force(model), ahead=False)
+    _check_device_reads(driver, "auto")
     _check_tokens(_oracle(model, sub), PROMPTS, driver.out)
     assert sum(driver.accepted) >= K * len(driver.accepted) // 2, driver.accepted
