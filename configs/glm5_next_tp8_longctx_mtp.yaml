@@ -5,10 +5,13 @@ model: "glm5_next"
 # MTP layer selects its tokens with its own indexer, as the trunk's layers do, and its draft
 # passes attend densely.
 max_seq_len: 1048576
-# One request per KDA slot below, as glm5_next_tp8_longctx.yaml. A request reserves its prompt
-# and max_tokens in the KV pool when it is admitted, and one with no max_tokens reserves the whole
-# window, so a request the pool has no room for waits at admission.
+# One request per KDA slot below, as glm5_next_tp8_longctx.yaml. A request reserves its prompt,
+# max_tokens and a verify block's 3 draft rows in the KV pool when it is admitted, so a request
+# the pool has no room for waits at admission.
 max_concurrent_requests: 64
+# The budget of a request with no max_tokens, as glm5_next_tp8_longctx.yaml's: the pool's capacity
+# policy until a running request's pages can be preempted to the host.
+max_output_tokens: 32768
 # FlashInfer's one-kernel all-reduce, as glm5_next_tp8.yaml: 3.2-3.5% faster decode steps
 # than symm_multimem on 4x H200
 tp_allreduce: "flashinfer"
