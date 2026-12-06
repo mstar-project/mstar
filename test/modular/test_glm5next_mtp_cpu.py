@@ -434,22 +434,33 @@ def test_vocab_parallel_argmax_equals_the_full_argmax():
     assert full[0] == 5
 
 
-def test_a_padding_row_writes_its_real_rows_token():
-    """A captured prefill's padding row repeats the previous row's last index: the MTP input
-    there is the real row's sampled token, not the padding row's (sampled at slot 0's
-    temperature)."""
-    from mstar.model.glm5_next.submodules import _real_row_values
+def test_a_padding_row_leaves_each_real_row_its_token():
+    """A captured prefill's padding row repeats the previous row's last index, and its token goes
+    to a sink: each prompt's last MTP row pairs with its own sampled token, or the next chunk's
+    first where its chunk doesn't end the prompt, never the padding row's."""
     from mstar.model.submodule_base import ARNodeInputs
     from mstar.utils.h2d import PinnedStager
 
-    sub = types.SimpleNamespace(lm_head=types.SimpleNamespace(weight=torch.zeros(1)),
-                                _int_stager=PinnedStager(torch.int32))
-    rows = [ARNodeInputs(input_ids=torch.zeros(n, dtype=torch.long), input_seq_len=n)
-            for n in (5, 3, 4, 0)]
-    last = Glm5NextLLMSubmodule._last_rows(sub, rows).long()
-    nxt = torch.arange(12)
-    nxt.index_copy_(0, last, _real_row_values(last, torch.tensor([100, 101, 102, 999])))
-    assert nxt[last].tolist() == [100, 101, 102, 102]
+    stub = types.SimpleNamespace(lm_head=types.SimpleNamespace(weight=torch.zeros(1)),
+                                 _int_stager=PinnedStager(torch.int32))
+    # prompts of 5 and 3 tokens, the second's chunk not ending its prompt, then a padding row
+    rows = [ARNodeInputs(input_ids=torch.zeros(n, dtype=torch.long), input_seq_len=n) for n in (5, 3, 0)]
+    last = Glm5NextLLMSubmodule._last_rows(stub, rows).long()
+    fed = []
+
+    def embed(ids):
+        fed.append(ids.clone())
+        return ids.float()[:, None]
+
+    sub = types.SimpleNamespace(
+        language_model=types.SimpleNamespace(model=types.SimpleNamespace(embed_tokens=embed),
+                                             mtp=lambda embeds, hidden: hidden),
+        _mtp_seed=lambda hidden, token: None,
+    )
+    Glm5NextLLMSubmodule._mtp_prefill(sub, torch.arange(8), torch.zeros(8, 1), last, torch.tensor([100, 101, 999]),
+                                      torch.ones(8), mtp_next=torch.tensor([-1, 55, -1]))
+    (ids,) = fed
+    assert ids.tolist() == [1, 2, 3, 4, 100, 6, 7, 55], "the padding row's token took the second prompt's place"
 
 
 # -- a stop on the prefill walk -----------------------------------------------
