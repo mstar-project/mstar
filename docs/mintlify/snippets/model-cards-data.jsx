@@ -303,4 +303,13 @@ export const modelCards = [
     inputs: ["text", "image", "state"],
     outputs: ["action"],
   },
+  {
+    name: "DeepSeek-V4.1-Flash",
+    vendor: "DeepSeek",
+    logo: "/images/favicon.svg",
+    href: "/models/deepseek-v41#run-deepseek-v41",
+    blurb: "Sparse-attention MoE causal LM with mHC and Engram gating.",
+    inputs: ["text"],
+    outputs: ["text"],
+  },
 ];
