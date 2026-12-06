@@ -99,11 +99,11 @@ print(text.decode())
 
 ### Connect a coding agent {#coding-agents}
 
-Both GLMs serve the three APIs coding agents use: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` for Claude Code, and OpenAI's `POST /v1/responses` for Codex. All three run one chat path, on `mstar-server` and the Python frontend alike. The messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole.
-
 <Warning>
-Every GLM config takes a prompt of at most 2,048 tokens (`index_topk`), and an agent's system prompt and tools alone outgrow that. `glm52_tp8_longctx.yaml` lets GLM-5.2 decode on to `max_seq_len`, but it still prefills within `index_topk` ([Limits](#limits)). Claude Code also asks for 32,000 output tokens, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
+No shipped config serves these agents yet. Every GLM config takes a prompt of at most 2,048 tokens (`index_topk`), and Claude Code's or Codex's system prompt and tools alone outgrow that. `glm52_tp8_longctx.yaml` lets GLM-5.2 decode on to `max_seq_len`, but it still prefills within `index_topk` ([Limits](#limits)). The routes wait on [#391](https://github.com/mstar-project/mstar/pull/391) (GLM-5.3, 1M tokens) and [#392](https://github.com/mstar-project/mstar/pull/392) (GLM-5.2, 256k tokens) for a window that holds an agent's prompt.
 </Warning>
+
+Both GLMs serve the three APIs coding agents use: `POST /v1/chat/completions`, Anthropic's `POST /v1/messages` and `POST /v1/messages/count_tokens` for Claude Code, and OpenAI's `POST /v1/responses` for Codex. All three run one chat path, on `mstar-server` and the Python frontend alike. The messages and `tools` go to the checkpoint's chat template, and the reply comes back with its reasoning and tool calls split out, streamed or whole. Claude Code asks for 32,000 output tokens, and `CLAUDE_CODE_MAX_OUTPUT_TOKENS` lowers that.
 
 **Claude Code** sends the key as `x-api-key`, which the Anthropic routes take ([API key](/serving#api-key)):
 
@@ -119,7 +119,7 @@ claude                           # or headless: claude -p "fix the failing test"
 ```toml
 model = "glm-5.3"                # any name, as for Claude Code
 model_provider = "mstar"
-model_context_window = 2048      # the served window
+model_context_window = 2048      # the served prompt limit, which Codex's own prompt outgrows
 web_search = "disabled"
 
 [features]

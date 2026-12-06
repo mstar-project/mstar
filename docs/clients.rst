@@ -755,6 +755,16 @@ Per-model notes:
 Coding agents
 -------------
 
+.. warning::
+
+   No shipped config serves these agents yet. Every GLM config takes a prompt of at most
+   2,048 tokens (``index_topk``; ``configs/glm52_tp8_longctx.yaml`` lets GLM-5.2 decode on to
+   ``max_seq_len``, but it still prefills within ``index_topk``), and Claude Code's or Codex's
+   system prompt and tools alone outgrow that. The routes wait on
+   `#391 <https://github.com/mstar-project/mstar/pull/391>`_ (GLM-5.3, 1M tokens) and
+   `#392 <https://github.com/mstar-project/mstar/pull/392>`_ (GLM-5.2, 256k tokens) for a
+   window that holds an agent's prompt.
+
 GLM-5.2 (``glm52``) and GLM-5.3 (``glm5_next``) serve the three APIs coding agents speak:
 ``POST /v1/chat/completions``, Anthropic's ``POST /v1/messages`` and
 ``POST /v1/messages/count_tokens`` (Claude Code), and OpenAI's ``POST /v1/responses``
@@ -813,11 +823,7 @@ Messages stream has no ``message_stop``, and a Responses stream ends in ``respon
 - **MTP** (``mtp_num_draft_tokens > 0``) verifies greedily: a ``temperature`` above 0 is a
   ``400``, and a request that sets none runs greedy.
 
-Every GLM config takes a prompt of at most 2,048 tokens (``index_topk``;
-``configs/glm52_tp8_longctx.yaml`` lets GLM-5.2 decode on to ``max_seq_len``, but it still
-prefills within ``index_topk``), and an agent's system prompt and tools alone outgrow that:
-Claude Code and Codex need a longer window than the GLMs serve yet. Claude Code also asks for
-32,000 output tokens; ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` lowers that.
+Claude Code asks for 32,000 output tokens; ``CLAUDE_CODE_MAX_OUTPUT_TOKENS`` lowers that.
 
 **Claude Code** sends the key as ``x-api-key``, which the Anthropic routes take
 (:ref:`api-key`):
@@ -837,7 +843,7 @@ takes function tools), so turn them off:
 
    model = "glm-5.3"                # any name, as for Claude Code
    model_provider = "mstar"
-   model_context_window = 2048      # the served window
+   model_context_window = 2048      # the served prompt limit, which Codex's own prompt outgrows
    web_search = "disabled"
    [features]
    multi_agent = false
