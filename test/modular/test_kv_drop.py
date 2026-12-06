@@ -44,6 +44,7 @@ from mstar.engine.resources.sampler.config import SamplingReqConfig
 from mstar.engine.resources.sampler.resource import SamplerResource
 from mstar.engine.resources.sequence_shard import SequenceShard
 from mstar.engine.resources.step import FULL_ADMIT_NOT_READY, FULL_ADMIT_REBUILD, Segment, StepContext
+from mstar.engine.state.contract import Sampler
 from mstar.model.base import LabelLayout, Span
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import StubModel, make_model
@@ -369,12 +370,16 @@ def _boot_engine(resources: dict, split: frozenset = frozenset()) -> Engine:
     return make_engine(_submodules={NODE: make_mgmt(resources=resources, submodule=submodule)})
 
 
-def _model(combined: dict | None = None) -> StubModel:
-    """Declares a rebuild policy on ``NODE`` and, given ``combined``, batches its walks under a combined walk."""
+def _model(combined: dict | None = None, state: tuple = ()) -> StubModel:
+    """Declares a rebuild policy on ``NODE`` and ``state``, and, given ``combined``, batches its walks under a combined
+    walk."""
     policy = SimpleNamespace(
         walks=frozenset({WALK}), ids_input="text_inputs", sample_output="new_token", loop="decode_loop",
     )
-    return make_model(rebuild_policies=lambda: {NODE: policy}, combined_walk_of=lambda: combined or {})
+    return make_model(
+        rebuild_policies=lambda: {NODE: policy}, combined_walk_of=lambda: combined or {},
+        declare_state=lambda: [*state],
+    )
 
 
 def test_a_resource_supports_no_drop_unless_it_opts_in():
@@ -397,11 +402,13 @@ def test_a_rebuild_policy_on_a_node_that_verifies_drafts_is_refused_at_load():
     """A verify step's runs reach the host as `VERIFY_TOKENS`, not as the one sampled id a step that
     `Rebuilds.keep_samples` logs, so a rebuilt request would reprefill a history missing them."""
     engine = _boot_engine({"kv": _manager()})
-    engine._check_rebuild_policies(_model())
+    sampling = Sampler("sampler", nodes={NODE}, vocab_size=64)
+    engine._check_rebuild_policies(_model(state=(sampling,)))
 
-    engine._verify_cuts = {NODE: SimpleNamespace(walk=WALK)}
-    with pytest.raises(ValueError, match=f"its walk '{WALK}' verifies drafts"):
-        engine._check_rebuild_policies(_model())
+    # GLM-5.2's MTP verifies on its sampler with no `TokenStop.verify_walk`, so the sampler is what says it
+    verifying = Sampler("sampler", nodes={NODE}, vocab_size=64, penalty=False, verify=3)
+    with pytest.raises(ValueError, match="its sampler 'sampler' verifies drafts"):
+        engine._check_rebuild_policies(_model(state=(verifying,)))
 
 
 @pytest.mark.parametrize("split, combined", [({WALK}, None), ({"mixed"}, {(NODE, WALK): "mixed"})])
