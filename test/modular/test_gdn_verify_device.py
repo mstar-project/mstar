@@ -19,6 +19,7 @@ from mstar.engine.resources.linear_attn.config import (
     LinearAttnStep,
     LinearAttnVariant,
 )
+from mstar.engine.resources.linear_attn.wrappers import gdn_kernel
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
     RecurrentStateConfig,
@@ -43,9 +44,9 @@ def _cuda_reason() -> str | None:
     if not torch.cuda.is_available():
         return "needs CUDA"
     try:
-        from flashinfer.gdn_decode import gated_delta_rule_mtp  # noqa: F401
-    except ImportError:
-        return "needs FlashInfer's gated_delta_rule_mtp"
+        gdn_kernel("gated_delta_rule_mtp", torch.device("cuda"))
+    except ImportError as e:
+        return f"needs FlashInfer's gated_delta_rule_mtp ({e})"
     return None
 
 
