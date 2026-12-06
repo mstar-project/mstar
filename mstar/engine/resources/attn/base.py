@@ -488,6 +488,13 @@ class AttentionManager(AttentionResource):
         if backend == AttnBackend.FLASHINFER:
             from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
+            if spec.config.prompt_sink and current_platform.is_rocm():
+                # the prompt pass merges on each pass's log-sum-exp, which AMD's FlashInfer
+                # prefill returns in no base M* can ask for (it takes no lse_base)
+                raise ValueError(
+                    f"attention {spec.resource_key!r} keeps each request's prompt beside its window, "
+                    "which FlashInfer on ROCm can't run yet"
+                )
             return FlashInferManager(
                 kv_cache=spec.config.kv_cache,
                 device=info.device,

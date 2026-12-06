@@ -135,10 +135,10 @@ class Window(Mask):
     """Sees {k : q - size < k <= q}. A read through `Attend` may pass ``distance_bias``, (rows, q_heads, T, size), whose
     entry d is added to the score of the key at distance d before the op's scale.
 
-    With ``prompt``, it also sees {k : k < p}, where p is the length of q's row's prompt: the entries the request's
-    layout lays out on the label, before any it grows by. A query past the window keeps the whole prompt beside it
-    (Unlimited-OCR's R-SWA), so the array frees none of the row's entries and shares none with another request, and a
-    step of several queries past the prompt (a rebuilt reply, a verified draft) is refused."""
+    With ``prompt``, it sees {k : k <= q and (k < p or q - size < k)}, where p is the length of q's row's prompt: the
+    entries the request's layout lays out on the label, before any it grows by. A query past the window keeps the whole
+    prompt beside it (Unlimited-OCR's R-SWA), so the array frees none of the row's entries and shares none with another
+    request, and a step of several queries past the prompt (a rebuilt reply, a verified draft) is refused."""
 
     uses_query_position = True
     sees_step_whole = False

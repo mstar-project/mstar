@@ -590,7 +590,9 @@ def compare_to_fp32(forced: dict, ref: dict, fp32: dict) -> dict:
     """M* (teacher-forced) and the bf16 reference, each against the fp32 reference along the bf16
     reference's reply, at its top ids: their per-step distance, and the steps where each one's top
     token sits more than ``CONFIDENT_MARGIN`` below fp32's top (a token outside the reference's
-    top ids counts as such). The page passes if M* has no more such steps than the bf16 reference."""
+    top ids counts as such). The page passes if M* has no more such steps than the bf16 reference
+    and on average stands no farther from fp32 than it: flips alone would pass logits all off by
+    the same amount."""
     n = min(forced["at_ref_top"].shape[0], ref["top_values"].shape[0], fp32["at_ref_top"].shape[0])
     truth = fp32["at_ref_top"][:n]
 
@@ -604,7 +606,8 @@ def compare_to_fp32(forced: dict, ref: dict, fp32: dict) -> dict:
 
     row = {"steps": n, "reference_bf16": against(ref["top_values"], ref["top_ids"][:, 0]),
            "mstar": against(forced["at_ref_top"], forced["argmax"])}
-    row["ok"] = row["mstar"]["flips"] <= row["reference_bf16"]["flips"]
+    ours, theirs = row["mstar"], row["reference_bf16"]
+    row["ok"] = ours["flips"] <= theirs["flips"] and ours["mean"] <= theirs["mean"]
     return row
 
 

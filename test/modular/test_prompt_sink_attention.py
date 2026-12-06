@@ -27,6 +27,7 @@ from mstar.engine.resources.attn.config import (
     PromptSinkReqConfig,
 )
 from mstar.engine.resources.attn.prompt_sink import prompt_behind_window
+from mstar.engine.resources.attn.wrappers import FlashInferPrefillWrapper
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig
 from mstar.engine.resources.kv.plan import (
@@ -68,7 +69,7 @@ def _build(
     ))
     resolve_spec_dependencies([kv, spec])
     return AttentionManager.build(spec, EngineResourceInfo(
-        device=torch.device(device), dependencies={"kv": kv}, kv_dtype=torch.bfloat16,
+        device=torch.device(device), dependencies={"kv": kv}, compute_dtype=torch.bfloat16,
     ))
 
 
@@ -104,9 +105,14 @@ def test_the_request_brings_its_prompt_length_from_its_kv_layout():
     retained[3] = [64, 5]
     with pytest.raises(ValueError, match="retention"):
         spec.request_config({"kv_layout": {"kv": {"main": retained}}})
-    # a scratch write runs several queries past the prompt in one row, which the prompt pass refuses
+    # a scratch write runs several queries past the prompt in one row, which the prompt pass refuses,
+    # whether the label declares it or one of its spans
     scratched = _layout_row(5)
     scratched[2] = 16
+    with pytest.raises(ValueError, match="scratch"):
+        spec.request_config({"kv_layout": {"kv": {"main": scratched}}})
+    scratched = _layout_row(4)
+    scratched[0][0][3] = 16
     with pytest.raises(ValueError, match="scratch"):
         spec.request_config({"kv_layout": {"kv": {"main": scratched}}})
 
@@ -127,6 +133,16 @@ def test_the_pool_keeps_every_token_for_a_prompt_sink():
     ])
     assert len(sink_pool.groups) == 1 and sink_pool.groups[0].retention is None
     assert len(window_pool.groups) == 2
+    # another attention keeping a window of a layer would free the prompt the sink reads there
+    shared = _pool(num_layers=2)
+    with pytest.raises(ValueError, match="would free"):
+        resolve_spec_dependencies([
+            KVSpec(resource_key="kv", nodes={"LLM"}, config=shared),
+            AttentionSpec(resource_key="attn", nodes={"LLM"},
+                          config=AttentionConfig("kv", sliding_window=WINDOW, prompt_sink=True)),
+            AttentionSpec(resource_key="local", nodes={"LLM"},
+                          config=AttentionConfig("kv", sliding_window=WINDOW, layers=(1,))),
+        ])
     # a reply's K/V under the sink isn't what a prompt holding that reply computes: nothing is shared
     assert sink_pool.prefix_cache is False
     asked = _pool(num_layers=2)
@@ -288,6 +304,34 @@ def test_both_passes_plan_and_a_missing_label_is_refused(fake_flashinfer):
                                                   plan_results={"kv": KVPlanOutputs({"main": plan})}))
 
 
+def test_only_a_capture_or_padding_row_runs_with_no_prompt(fake_flashinfer):
+    """A real request that came in with no prompt length would see its window alone: refused.
+    A capture's rows and a replay's padding keep none, and plan an empty prompt pass."""
+    manager = _build("cpu")
+    views = [SequenceView("r9", "main", [1, 2], 30, 1)]
+    plan = KVPlanOutputs({"main": KVPlanOutput(build_paged_indptrs(views, PAGE), views)})
+    with pytest.raises(ValueError, match="no prompt length"):
+        manager.plan(AttentionStep(), StepContext(("r9",), "decode", 0, False, plan_results={"kv": plan}))
+    padded = StepContext((), "decode", 0, False, plan_results={"kv": plan})
+    padded.set_padded_rids(("r9",))
+    for ctx in (StepContext(("r9",), "decode", 0, True, plan_results={"kv": plan}), padded):
+        manager.plan(AttentionStep(), ctx)
+        assert manager._current_prompt_states["main"].attn_wrapper.plan.call_args.kwargs["seq_lens"].tolist() == [0]
+
+
+def test_a_row_of_no_query_beside_one_of_two_plans_the_prefill_kernel(fake_flashinfer):
+    """Two queries over two rows is one a row on average, not in each: the decode kernel would
+    give the chunk's second query nothing, so both passes plan the prefill kernel."""
+    manager = _build("cpu")
+    for rid in ("r0", "r1"):
+        manager.ingest_request(rid, PromptSinkReqConfig(prompt_lens={"main": 20}))
+    views = [SequenceView("r0", "main", [1, 2], 30, 0), SequenceView("r1", "main", [3, 4], 20, 2)]
+    plan = KVPlanOutputs({"main": KVPlanOutput(build_paged_indptrs(views, PAGE), views)})
+    manager.plan(AttentionStep(), StepContext(("r0", "r1"), "prefill", 0, False, plan_results={"kv": plan}))
+    for states in (manager._current_plan_states, manager._current_prompt_states):
+        assert isinstance(states["main"], FlashInferPrefillWrapper)
+
+
 def test_a_step_runs_both_passes_and_returns_their_merge(fake_flashinfer):
     """On stub kernels: each pass runs on the step's queries and K/V with its log-sum-exp, and
     the output is the two merged, not the window's alone."""
@@ -344,17 +388,20 @@ class _Cache:
             self.layer[page, 0, positions % PAGE] = self.k[r]
             self.layer[page, 1, positions % PAGE] = self.v[r]
 
-    def views(self, rows, rids):
+    def views(self, rows, rids, at=None):
+        """``rows`` over the requests at ``at`` (the first ``len(rows)`` if None)."""
+        at = range(len(rows)) if at is None else at
         return [SequenceView(rid, "main", self.pages[i][: -(-length // PAGE)], length, queries)
-                for i, (rid, (_, length, queries)) in enumerate(zip(rids, rows, strict=True))]
+                for i, rid, (_, length, queries) in zip(at, rids, rows, strict=True)]
 
-    def queries(self, rows):
-        return torch.cat([self.q[i, length - n:length] for i, (_, length, n) in enumerate(rows)])
+    def queries(self, rows, at=None):
+        at = range(len(rows)) if at is None else at
+        return torch.cat([self.q[i, length - n:length] for i, (_, length, n) in zip(at, rows, strict=True)])
 
-    def reference(self, rows, window: int = WINDOW):
+    def reference(self, rows, window: int = WINDOW, at=None):
         """fp32 attention under R-SWA with ``window``; a window as long as the rows is causal."""
         out = []
-        for i, (prompt, length, n) in enumerate(rows):
+        for i, (prompt, length, n) in zip(range(len(rows)) if at is None else at, rows, strict=True):
             q = self.q[i, length - n:length].float().transpose(0, 1)
             k = self.k[i, :length].float().repeat_interleave(HEADS // KV_HEADS, 1).transpose(0, 1)
             v = self.v[i, :length].float().repeat_interleave(HEADS // KV_HEADS, 1).transpose(0, 1)
@@ -364,11 +411,17 @@ class _Cache:
         return torch.cat(out)
 
 
-def _step(manager, cache, rows, rids, walk, lease=None, splits_walk=None):
-    views = cache.views(rows, rids)
+def _step(manager, cache, rows, rids, walk, lease=None, splits_walk=None, *, at=None, capture=False,
+          padding=(), preplan=False):
+    """Plans a step of ``rows``: a capture's (whose rows keep no prompt), or one whose ``padding``
+    rows pad a replay, or a preplan of the next step on its own slot."""
+    views = cache.views(rows, rids, at)
     plan = KVPlanOutput(build_paged_indptrs(views, PAGE), views)
-    ctx = StepContext(tuple(rids), splits_walk or walk, 0, False, slot_lease=lease,
-                      plan_results={"kv": KVPlanOutputs({"main": plan})})
+    real = tuple(rid for rid in rids if rid not in padding)
+    ctx = StepContext(real, splits_walk or walk, 0 if lease is None else lease.slot, capture, slot_lease=lease,
+                      is_preplan=preplan, plan_results={"kv": KVPlanOutputs({"main": plan})})
+    if padding:
+        ctx.set_padded_rids(tuple(rids))
     manager.plan(AttentionStep(), ctx)
 
 
@@ -480,11 +533,11 @@ def test_a_bucket_captured_on_capture_rows_replays_real_rows(walk):
     # the mixed wrapper pads the bucket's tokens past the rows' with a row of its own
     lease = SlotLease(0, BucketKey(walk, len(rids), tokens + (4 if walk == "mixed" else 0)))
     capture = [(-1, n, n) for _, _, n in replays[0] + [pad]]
-    _step(manager, cache, capture, [f"capture{i}" for i in range(len(capture))], walk, lease)
+    _step(manager, cache, capture, [f"capture{i}" for i in range(len(capture))], walk, lease, capture=True)
     q = torch.zeros(lease.bucket.num_tokens, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
     graph, out = _capture(manager, q, cache.layer)
     for rows in replays:
-        _step(manager, cache, rows + [pad], rids, walk, lease)
+        _step(manager, cache, rows + [pad], rids, walk, lease, padding={"pad"})
         q[:tokens].copy_(cache.queries(rows))
         graph.replay()
         torch.testing.assert_close(out[:tokens].float(), cache.reference(rows), atol=0.015, rtol=0.015)
@@ -500,7 +553,7 @@ def test_a_captured_decode_replays_past_the_window_after_replanning():
     _open(manager, rows, rids)
     lease = SlotLease(0, BucketKey("decode", 2, 2))
     # captured on capture rows, which keep no prompt, as the engine captures
-    _step(manager, cache, rows, ["capture0", "capture1"], "decode", lease)
+    _step(manager, cache, rows, ["capture0", "capture1"], "decode", lease, capture=True)
     q = cache.queries(rows)
     graph, out = _capture(manager, q, cache.layer)
     for extra in (0, 5, WINDOW, 40, 60):
@@ -509,3 +562,46 @@ def test_a_captured_decode_replays_past_the_window_after_replanning():
         q.copy_(cache.queries(rows))
         graph.replay()
         torch.testing.assert_close(out.float(), cache.reference(rows), atol=0.015, rtol=0.015)
+
+
+@requires_flashinfer
+def test_a_preplan_runs_once_promoted_and_a_cleared_one_never():
+    """Two slots, as the engine double-buffers: the next step, of other requests with other
+    prompts, preplanned on slot 1 while slot 0's runs. The step in flight reads its own two
+    passes, eagerly and replayed, until the preplan is promoted, and the promoted step its own;
+    a preplan cleared in its place leaves the live plan, and the step after is planned afresh."""
+    steps = [[(30, 40, 1), (5, 47, 1)], [(12, 41, 1), (20, 70, 1)], [(3, 50, 1), (40, 60, 1)]]
+    at = [(0, 1), (2, 3), (4, 5)]
+    rids = [("a0", "a1"), ("b0", "b1"), ("c0", "c1")]
+    with patch.dict(os.environ, {"MSTAR_WORKSPACE_BUFFER_MB": "32"}):
+        manager = _build("cuda")
+    cache = _Cache([row for rows in steps for row in rows])
+    for rows, ids in zip(steps, rids, strict=True):
+        _open(manager, rows, ids)
+    leases = [SlotLease(slot, BucketKey("decode", 2, 2)) for slot in (0, 1)]
+    graphs = []
+    for lease in leases:
+        _step(manager, cache, steps[0], ["capture0", "capture1"], "decode", lease, capture=True)
+        q = torch.zeros(2, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+        graphs.append((q, *_capture(manager, q, cache.layer)))
+
+    def runs(slot, i):
+        """Step ``i`` as the live plan runs it eagerly, and as ``slot``'s graph replays it."""
+        expected = cache.reference(steps[i], at=at[i])
+        q, graph, out = graphs[slot]
+        q.copy_(cache.queries(steps[i], at[i]))
+        eager = manager.run(q.clone(), "main", cache.layer)
+        torch.testing.assert_close(eager.float(), expected, atol=0.015, rtol=0.015)
+        graph.replay()
+        torch.testing.assert_close(out.float(), expected, atol=0.015, rtol=0.015)
+
+    _step(manager, cache, steps[0], rids[0], "decode", leases[0], at=at[0])
+    _step(manager, cache, steps[1], rids[1], "decode", leases[1], at=at[1], preplan=True)
+    runs(0, 0)
+    _step(manager, cache, steps[1], rids[1], "decode", leases[1], at=at[1])
+    runs(1, 1)
+    _step(manager, cache, steps[2], rids[2], "decode", leases[0], at=at[2], preplan=True)
+    manager.clear_preplan()
+    runs(1, 1)
+    _step(manager, cache, steps[2], rids[2], "decode", leases[0], at=at[2])
+    runs(0, 2)

@@ -140,7 +140,9 @@ class AttentionSpec(NodeResourceSpec):
         by position, which keeps them whole on every partner so a decode step reads them with no
         collective (`PagedKVConfig.placed_groups`). From raw fields."""
         window = getattr(self.config, "sliding_window", None)
-        return kv.storage == "by_position" and window is not None and window < kv.config.max_seq_len
+        # a prompt sink's prompt pages are the placed group's (`AttentionConfig.prompt_sink`)
+        return (kv.storage == "by_position" and window is not None and window < kv.config.max_seq_len
+                and not getattr(self.config, "prompt_sink", False))
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, NodeResourceSpec],
@@ -189,7 +191,9 @@ class AttentionSpec(NodeResourceSpec):
         # a stream's scratch is written by steps of several queries past the prompt (a
         # denoised window, a verified draft), which the prompt pass can't mask: refused at
         # admission rather than at the step's plan
-        scratch = sorted(label for label, row in layouts.items() if len(row) > 2 and row[2])
+        scratch = sorted(label for label, row in layouts.items() if (len(row) > 2 and row[2]) or any(
+            len(span) > 3 and span[3] for span in row[0]
+        ))
         if scratch:
             raise ValueError(
                 f"attention {self.resource_key!r} keeps each request's prompt and runs one query a row "
@@ -271,6 +275,13 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
                     problems.append(f"layer {layer} is declared by two attentions")
                 else:
                     window_of[layer] = window
+    sink = next((key for key, reader in readers.items() if getattr(reader.config, "prompt_sink", False)), None)
+    if sink is not None and window_of:
+        # it reads every layer (`AttentionConfig.prompt_sink`), and a kept window frees its prompt
+        problems.append(
+            f"attention {sink!r} keeps each request's prompt on every layer, which a kept window of "
+            f"layers {sorted(window_of)} would free"
+        )
     if window_of:
         windows = sorted(set(window_of.values()))
         if len(windows) > 1:
@@ -303,7 +314,6 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         cfg.prefix_cache = False
     # A reply's K/V under a prompt sink is not what a later prompt holding that reply
     # computes (its tokens see their whole prefix there), so no page is shared.
-    sink = next((key for key, reader in readers.items() if getattr(reader.config, "prompt_sink", False)), None)
     if sink is not None and cfg.prefix_cache:
         if cfg.prefix_cache_given:
             problems.append(f"attention {sink!r} keeps a prompt sink, which doesn't prefix cache; "

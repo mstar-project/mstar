@@ -53,6 +53,8 @@ _LOG2_E = 1.0 / math.log(2.0)
 class FlashInferManager(PlacedAttention):
     supports_split_steps = True
     supports_drop = True
+    # a prompt beside the window (`AttentionConfig.prompt_sink`), which `__init__` sets
+    _prompt_sink: bool = False
 
     def __init__(
         self,
@@ -94,6 +96,9 @@ class FlashInferManager(PlacedAttention):
             # A rebuilt row recomputes its replies in one prefill, several queries past
             # its prompt, which the prompt pass refuses (see `prompt_sink`).
             self.supports_drop = False
+            # the prompt pass plans a row's queries whole, which a split step spreads over
+            # ranks: refused at startup (`Engine`) rather than at a long prompt's plan
+            self.supports_split_steps = False
             # the prompt pass's arrays page-locked, as the KV plan's are under the same knob
             if kv_pinned_indptrs() and torch.cuda.is_available():
                 self._prompt_ring = PinnedIndexRing()
@@ -314,8 +319,10 @@ class FlashInferManager(PlacedAttention):
         call overruns them with a "runtime batch size" mismatch.
 
         ``prompt_pass`` asks for the wrapper of a prompt sink's prompt pass, of the
-        same kind, on workspaces of its own: both are planned for the one step. Its
-        prefill and mixed wrappers hold the rows (and prompt rows) of
+        same kind, on the window's workspaces: a wrapper keeps its plan in an int
+        workspace of its own and this one holds only a run's split-KV partials, and
+        the two passes run one after the other on one stream (`_context_parallel_wrapper`).
+        Its prefill and mixed wrappers hold the rows (and prompt rows) of
         `_prompt_pass_rows`. (A sliding window turns the fmha decode kernel off, and a
         prompt sink refuses a placed pool.)
         """
@@ -326,8 +333,7 @@ class FlashInferManager(PlacedAttention):
             return wrapper
 
         bucket = lease.bucket
-        space = f"{label}#prompt" if prompt_pass else label
-        workspace = self._workspaces.get(space, lease.slot)
+        workspace = self._workspaces.get(label, lease.slot)
         rows = (prompt_pass and self._prompt_pass_rows(bucket, num_rows, force_prefill)) or num_rows
         kv_kwargs = {
             **self._wrapper_kv_kwargs,
@@ -342,10 +348,10 @@ class FlashInferManager(PlacedAttention):
             )
         elif split is not None:
             # its own workspaces: both wrappers are planned for the one step
-            decode_workspace = self._workspaces.get(f"{space}.split_decode", lease.slot)
+            decode_workspace = self._workspaces.get(f"{label}.split_decode", lease.slot)
             wrapper = FlashInferMixedWrapper(
                 decode_workspace=decode_workspace,
-                prefill_workspace=self._workspaces.get(f"{space}.split_prefill", lease.slot),
+                prefill_workspace=self._workspaces.get(f"{label}.split_prefill", lease.slot),
                 batch_size=rows,
                 max_total_tokens=bucket.num_tokens,
                 max_prefill_rows=split.max_prefill_rows(
@@ -436,7 +442,7 @@ class FlashInferManager(PlacedAttention):
             else:
                 cls = FlashInferPrefillWrapper
             wrapper = states[key] = cls(
-                workspace_buffer=self._workspaces.get(f"{label}#prompt" if prompt_pass else label, slot), **kwargs,
+                workspace_buffer=self._workspaces.get(label, slot), **kwargs,
             )
         return wrapper
 
@@ -551,8 +557,11 @@ class FlashInferManager(PlacedAttention):
                 num_rows = indptrs.qo_indptr.shape[0] - 1
                 wrapper = self._cg_wrapper(lease, label, num_rows, ctx.force_prefill)
             else:
-                # every row one token: a zero-span row (read-only) needs the prefill kernel
-                is_decode = not ctx.force_prefill and bool((np.diff(indptrs.qo_indptr.numpy()) == 1).all())
+                is_decode = one_token_rows(len(indptrs.qo_indptr) - 1, int(indptrs.qo_indptr[-1]), ctx.force_prefill)
+                if is_decode and self._prompt_sink:
+                    # one token a row on average is not every row one: a zero-span row beside a
+                    # two-query one needs the prefill kernel, whose prompt pass splits that row
+                    is_decode = kv_out.is_decode
                 wrapper = self._eager_wrapper(label, is_decode, ctx.slot)
 
             if self._placement is not None:
@@ -575,7 +584,7 @@ class FlashInferManager(PlacedAttention):
                 # read now: the arrays may sit in a ring a later plan rewrites. A captured
                 # prefill or mixed wrapper plans its fixed rows; a decode one a row a token.
                 behind = prompt_behind_window(
-                    indptrs, self._row_prompt_lens(kv_out), self._window, self._group.page_size,
+                    indptrs, self._row_prompt_lens(kv_out, ctx), self._window, self._group.page_size,
                     rows=None if lease is None else self._prompt_pass_rows(lease.bucket, num_rows, ctx.force_prefill),
                     make=None if self._prompt_ring is None else self._prompt_ring.take,
                 )
@@ -595,8 +604,9 @@ class FlashInferManager(PlacedAttention):
 
         self._preplanned = ctx.is_preplan
 
-    def _row_prompt_lens(self, kv_out) -> np.ndarray:
-        """Each row's prompt length on its label, -1 for a row that keeps none (a padding row)."""
+    def _row_prompt_lens(self, kv_out, ctx: StepContext) -> np.ndarray:
+        """Each row's prompt length on its label, -1 for a row that keeps none (a capture's
+        rows and a replay's padding)."""
         rows = kv_out.rows
         if rows is None:
             rows = kv_out.views
@@ -604,7 +614,13 @@ class FlashInferManager(PlacedAttention):
         for i, (rid, label, *_) in enumerate(rows):
             prompt = self._prompt_lens.get(rid)
             if prompt is None:
-                continue
+                if ctx.capture or ctx.is_padding_row(rid):
+                    continue
+                # its queries would see the window alone
+                raise ValueError(
+                    f"request {rid!r} runs on KV {self._kv_cache_name!r}, which keeps each request's "
+                    "prompt beside its window, and no prompt length came in with it"
+                )
             if label not in prompt:
                 raise ValueError(
                     f"request {rid!r} runs label {label!r} of KV {self._kv_cache_name!r}, "
