@@ -154,12 +154,14 @@ def _arg_json(raw: str, schema) -> str:
     code), and one that is not JSON or is off its schema goes in as a string."""
     types = _json_types(schema)
     as_string = json.dumps(raw, ensure_ascii=False)
-    if types and types <= {"string", "null"}:
+    if types and types <= {"string", "null"} or _depth(raw) > MAX_ARG_DEPTH:
         return as_string
     try:
         # NaN and Infinity are not JSON: the arguments string must stay parseable
         value = json.loads(raw, parse_constant=_no_constant)
-    except ValueError:
+        # a lone surrogate ("\ud800") is not text, as mstar-server reads JSON
+        json.dumps(value, ensure_ascii=False).encode()
+    except (ValueError, UnicodeEncodeError):
         return as_string
     if not _finite(value):
         return as_string
@@ -173,6 +175,33 @@ def _arg_json(raw: str, schema) -> str:
 
 # the space json.loads takes around a value
 _JSON_SPACE = " \t\n\r"
+
+# The deepest a call's value goes in as JSON; a deeper one goes in as a string.
+# mstar-server reads JSON 128 levels deep, and a client sending the call back
+# wraps it in about 7 more (body, messages, message, content, block, input).
+MAX_ARG_DEPTH = 64
+
+
+def _depth(raw: str) -> int:
+    """How deep the brackets of a JSON text nest, outside its strings."""
+    depth = deepest = 0
+    in_string = escaped = False
+    for c in raw:
+        if in_string:
+            if escaped:
+                escaped = False
+            elif c == "\\":
+                escaped = True
+            elif c == '"':
+                in_string = False
+        elif c == '"':
+            in_string = True
+        elif c in "[{":
+            depth += 1
+            deepest = max(deepest, depth)
+        elif c in "]}":
+            depth = max(depth - 1, 0)
+    return deepest
 
 
 def _json_type(value) -> str:
