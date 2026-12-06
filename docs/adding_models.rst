@@ -2822,8 +2822,9 @@ the signal, so the worker routes it without a tensor and sends the client's copy
 row whose last step did not keep its value on the device (its first decode step, after
 the prefill) still brings it routed, and that read puts it over the slot's.
 ``SampledTokenDecoder`` declares it for Qwen3.5, Muse Glimmer, Higgs Audio, Qwen3-ASR and the Cosmos3 reasoner,
-and a node on it that reads the routed token sets ``device_loopback = None``; Whisper and
-Qwen3-Omni's Thinker declare their own. A node on ``DeclaredTokenDecoder`` and Whisper's decoder
+and a node on it that reads the routed token sets ``device_loopback = None``; Whisper,
+Qwen3-Omni's Thinker and MiniCPM-o's text and TTS decoders declare their own. A node on
+``DeclaredTokenDecoder`` and Whisper's decoder
 read the tokens with ``last_sampled``, and put a row's routed token over its slot's with
 ``splice_loopback_ids``.
 Its ``walk`` may be a ``frozenset`` of walks when several decode walks read the token back; a
