@@ -6,22 +6,15 @@ import torch
 
 from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
-from mstar.distributed.communication import CommGroup, JointGroups
+from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.accelerator_graph_runner import autocast_scope
-from mstar.engine.resources import (
-    AttnBackend,
-    KVLayout,
-    StepContext,
-    StepRunner,
-    apply_yaml_overrides,
-    resolve_spec_dependencies,
-)
-from mstar.engine.resources.base import EngineResourceInfo, build_resource
+from mstar.engine.engine import Engine
+from mstar.engine.resources import AttnBackend, KVLayout, StepContext
 from mstar.engine.resources.dsa.config import INDEX_PLANES
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
 from mstar.engine.state import sample
-from mstar.engine.state.adapters import node_handles, node_resources
-from mstar.engine.state.state_op import bind_state_ops
+from mstar.engine.state.adapters import node_resources
+from mstar.model.base import serving_resources
 from mstar.model.glm52.components.causal_lm import Glm52ForCausalLM
 from mstar.model.glm52.components.moe import Glm52SparseMoeBlock
 from mstar.model.glm52.config import ATTN, INDEX_KEYS, KV, Glm52ModelConfig
@@ -140,38 +133,30 @@ class _Serve:
     """One request's serve loop over the node's real resources — the
     test_glm52_serve_e2e.py harness on the absorbed declaration: the model
     declares a ``KVLayout.MLA`` cache and the MLA attention resource, the
-    YAML block sizes the pages, ``build_resource`` builds them.
+    YAML block sizes the pages, and ``Engine.load_model`` builds the
+    resources, binds their dependencies and the node's state, as a worker's
+    engine does.
     """
 
     def __init__(self, model, submodule: Glm52LLMSubmodule, rid: str = "r0"):
         self.submodule = submodule
         self.rid = rid
-        specs = node_resources(model)
-        apply_yaml_overrides(specs, KV_YAML)
-        by_key = resolve_spec_dependencies(specs)
-        groups = JointGroups(tp_group=CommGroup.trivial(), sp_group=CommGroup.trivial(), instance=CommGroup.trivial())
-        transfer = TransferEngineInfo(
-            my_entity_id="glm52_dsa_serve", my_session_id="glm52_dsa_serve",
-            transfer_engine=LocalTransferEngine("localhost"),
+        engine = Engine(None)
+        engine.load_model(
+            {NODE: submodule}, serving_resources(model, KV_YAML),
+            # one worker: a single instance on one GPU
+            parallel_groups=WorkerParallelGroups(num_workers=1, global_rank=0),
+            device=DEVICE,
+            transfer_engine_info=TransferEngineInfo(
+                my_entity_id="glm52_dsa_serve", my_session_id="glm52_dsa_serve",
+                transfer_engine=LocalTransferEngine("localhost"),
+            ),
+            model=model,
+            # the policy the submodule was built under, as the worker resolves it for every placed node
+            node_precisions={NODE: model.get_node_precision(NODE)},
         )
-        self.resources = {
-            spec.resource_key: build_resource(
-                spec,
-                EngineResourceInfo(
-                    device=DEVICE, joint_comm_group=groups,
-                    transfer_engine_info=transfer, compute_dtype=DTYPE,
-                    # one instance on one GPU, as the engine computes it for the shipped placement
-                    needs_remote_transfer=False,
-                    dependencies={key: by_key[key] for key in spec.depends_on()},
-                ),
-            )
-            for spec in specs
-        }
-        self.runner = StepRunner(self.resources, node_resources={NODE: list(self.resources)})
-        submodule.requires_grad_(False)
-        handles = node_handles(model, NODE, self.resources)
-        bind_state_ops(handles)
-        submodule.bind_node_state(handles)
+        self.resources = engine._resources
+        self.runner = engine._runner
         # ignore_eos: reduced EOS ids live inside the byte vocab; greedy decode
         # on random weights may hit one and break the exact-length assertions.
         self.overrides = model.get_request_resource_configs(
