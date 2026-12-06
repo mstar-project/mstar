@@ -4,8 +4,9 @@ Three numbers decide which of the follow-ups is worth building, and none of them
 can be recovered afterwards: how much of each prompt was already here, whether
 whole inputs recur (which is what would make skipping an encoder worth it), and
 which copy of the node each request landed on (which is what would make routing
-by prefix worth it). They are per request, so they are logged where a request is
-admitted, once, however many times it is admitted.
+by prefix worth it). They are per request, so they are taken where a request is
+admitted, once, however many times it is admitted, and written by the commit
+that follows: the admit runs before its step launches, on every rank.
 
 A request that reaches a declared node with no keys is never reported, so a
 break between the preprocess worker and the node leaves an empty cache and a
@@ -155,6 +156,28 @@ def test_a_hit_reports_how_much_of_the_prompt_was_already_here(caplog):
     assert "matched 3 of its 4 pages" in line, line
     assert "whole prompt already cached False" in line, (
         "three of four pages is not the whole prompt"
+    )
+
+
+def test_the_commit_after_the_launch_writes_what_the_admit_matched(caplog):
+    """Written inside the admit, the line held up its step's launch on every rank, under the lock the plan thread
+    takes too. The admit takes what it matched, and the commit writes it after the commit has indexed the pages."""
+    kv = _manager()
+    tokens = list(range(64))
+    _ingest(kv, "r0", tokens)
+    step = KVStep(segments=(Segment("r0", "main", len(tokens)),))
+    ctx = StepContext(request_ids=("r0",), graph_walk=WALK, slot=0, capture=False)
+
+    with caplog.at_level(logging.INFO, logger=manager_mod.__name__):
+        assert kv.admit(step, ctx).ok
+        kv.plan(step, ctx)
+        before_commit = _lines(caplog)
+        kv.commit(step, ctx)
+
+    assert before_commit == [], f"the admit wrote its line before the step launched: {before_commit}"
+    assert len(_lines(caplog)) == 1, "the commit did not write the admitted request's line"
+    assert "matched 0 of its 4 pages" in _lines(caplog)[0], (
+        f"the line says what the commit indexed, not what the admit matched: {_lines(caplog)[0]}"
     )
 
 
