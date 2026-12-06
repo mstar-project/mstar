@@ -1091,12 +1091,12 @@ class Engine:
             logger.info("%s: verify steps on walk %r planned ahead, each correction due 2 commits after its step",
                         node_name, walk)
 
-    def apply_held_corrections(self, node_name: str) -> bool:
-        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`), and say
-        whether one was held. After an admit refused for room, on every rank alike: planned ahead, every request holds
-        its last step's correction not due yet, so none can be moved to make room, and no step commits to make it
-        due."""
-        return any([run.apply_held() for run in self._verify_runs.get(node_name, ())])
+    def apply_held_corrections(self, node_name: str) -> frozenset:
+        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`), and return
+        the requests that held one. After an admit refused for room, on every rank alike: planned ahead, every request
+        holds its last step's correction not due yet, so none can be moved to make room, and no step commits to make
+        it due."""
+        return frozenset().union(*[run.apply_held() for run in self._verify_runs.get(node_name, ())])
 
     def cut_verify_step(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,

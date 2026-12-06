@@ -78,6 +78,7 @@ class _Engine(SimpleNamespace):
 
     def apply_held_corrections(self, node_name):
         del node_name
+        return frozenset()
 
 
 def _kept(tokens: int) -> KeptIds:

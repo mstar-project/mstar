@@ -3139,14 +3139,15 @@ class KVManager(AttentionResource):
         with self._lock:
             self._deferred.hold(correction)
 
-    def apply_held_corrections(self) -> bool:
-        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`), and say whether one
-        was held."""
+    def apply_held_corrections(self) -> frozenset[str]:
+        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`), and return the
+        requests that held one."""
         if not self._deferred:
-            return False
+            return frozenset()
         with self._lock:
+            held = self._deferred.rids()
             self._deferred.apply_all(self.correct_len)
-        return True
+        return held
 
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
