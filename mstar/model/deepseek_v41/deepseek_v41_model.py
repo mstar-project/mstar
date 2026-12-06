@@ -15,6 +15,7 @@ from jinja2 import TemplateError
 
 from mstar.conductor.request_info import FINAL_PREFILL
 from mstar.distributed.base import ShardingConfig
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Entry, Sampler, TensorType, Value
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
@@ -239,17 +240,26 @@ class DeepSeekV41Model(ByteLevelTextOutput, Model):
             build_compressed_token_map(tok, self.config.engram_compressed_vocab_size)
         )
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        return NodePrecision(None)
+
     def get_submodule(
         self,
         node_name: str,
         device: str = "cpu",
         tp_group: Any = None,
+        precision: NodePrecision = NodePrecision(None),
         autocast_dtype: torch.dtype | None = None,
     ) -> NodeSubmodule | None:
         if node_name != "LLM":
             raise ValueError(f"Unknown DeepSeek-V4.1 node: {node_name!r}")
         if node_name not in self._submodule_cache:
-            dtype = autocast_dtype if autocast_dtype is not None else torch.bfloat16
+            if precision.param_dtype is not None:
+                dtype = precision.param_dtype
+            elif autocast_dtype is not None:
+                dtype = autocast_dtype
+            else:
+                dtype = torch.bfloat16
             token_map = self._resolve_token_map()
             checkpoint_dir = resolve_checkpoint(self.model_path_hf, self.cache_dir)
             with torch.device("meta"):

@@ -60,6 +60,7 @@
               "models/ripple",
               "models/command-a-plus",
               "models/glm",
+              "models/deepseek-v41",
               "models/qwen3-omni",
               "models/minicpm-o",
               "models/bagel"

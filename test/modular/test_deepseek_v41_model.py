@@ -14,6 +14,7 @@ from mstar.communication.tensors import LocalTransferEngine
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.distributed.communication import WorkerParallelGroups
 from mstar.engine.engine import Engine, ExecutingBatch
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import SamplingReqConfig
 from mstar.engine.resources.kv import manager as kv_mod
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
@@ -469,7 +470,7 @@ def test_engine_cpu_interleaved_prefill_decode_parity_and_slot_cleanup(monkeypat
 
     setup = StateSetup()
     specs = declared_resources(model, {}, setup)
-    engine = Engine(None, autocast_dtype=None, state_setup=setup)
+    engine = Engine(None, state_setup=setup)
     engine.load_model(
         {"LLM": sub},
         specs,
@@ -480,7 +481,7 @@ def test_engine_cpu_interleaved_prefill_decode_parity_and_slot_cleanup(monkeypat
             my_session_id="s",
             transfer_engine=LocalTransferEngine("localhost"),
         ),
-        kv_cache_type=torch.float32,
+        node_precisions={"LLM": NodePrecision(torch.float32)},
         model=model,
     )
     greedy = _GreedySampler()
@@ -663,7 +664,7 @@ def test_get_submodule_safetensors_bfloat16_and_engine_lifecycle(tmp_path: Path,
 
     setup = StateSetup()
     specs = declared_resources(model, {}, setup)
-    engine = Engine(None, autocast_dtype=torch.bfloat16, state_setup=setup)
+    engine = Engine(None, state_setup=setup)
     engine.load_model(
         {"LLM": sub},
         specs,
@@ -674,7 +675,7 @@ def test_get_submodule_safetensors_bfloat16_and_engine_lifecycle(tmp_path: Path,
             my_session_id="s",
             transfer_engine=LocalTransferEngine("localhost"),
         ),
-        kv_cache_type=torch.bfloat16,
+        node_precisions={"LLM": NodePrecision(torch.bfloat16)},
         model=model,
     )
     greedy = _GreedySampler()
