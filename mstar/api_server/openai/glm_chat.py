@@ -204,7 +204,7 @@ class GlmReplyParser:
     call may end the reasoning without ``</think>``, and a call to a function the
     request did not offer stays text.
     Content is stripped at both ends, as the template strips it on the way back.
-    ``forced_call`` says the prompt opened a call, and named it unless empty.
+    ``forced_call`` is the function the prompt opened a call to.
     ``single_call`` ends the reply at the end of its first call: ``done``
     turns true, and what follows drops.
 

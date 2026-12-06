@@ -464,12 +464,11 @@ ARGS = "<arg_key>city</arg_key><arg_value>Paris</arg_value></tool_call>"
 
 
 @pytest.mark.parametrize("model, choice, tools, prefix, thinking, reply", [
-    # one tool: it is named, and the reply starts at the arguments
+    # the function is named, and the reply starts at the arguments
     ("glm52", "required", [WEATHER], "<tool_call>get_weather", False, ARGS),
-    ("glm52", "required", [WEATHER, TIME], "<tool_call>", False, "get_weather" + ARGS),
     ("glm52", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "<tool_call>get_weather", False, ARGS),
-    ("glm5_next", "required", [WEATHER, TIME], "</think><tool_call>", None, "get_weather" + ARGS),
+    ("glm5_next", "required", [WEATHER], "</think><tool_call>get_weather", None, ARGS),
     ("glm5_next", {"type": "function", "function": {"name": "get_weather"}}, [WEATHER, TIME],
      "</think><tool_call>get_weather", None, ARGS),
 ])
@@ -499,10 +498,15 @@ def test_a_forced_function_is_the_only_one_its_call_can_name(model):
     assert msg["content"].startswith("<tool_call>get_weather_hourly")
 
 
-def test_a_forced_call_to_a_made_up_function_stays_text():
-    p = glm_chat.GlmReplyParser(thinking=False, tools=TOOLS, forced_call="")
-    msg = _message(p, "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>")
-    assert msg["content"].startswith("<tool_call>rm_rf<arg_key>") and p.finish_reason == "stop"
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_required_over_several_tools_is_refused(model, tmp_path):
+    """The prompt can open a call but not hold its name to the tools offered: a name the model made up would be
+    text with a 200, to a request that required a call."""
+    adapter = adapters.get_adapter(model)
+    req = _chat(tools=[WEATHER, TIME], tool_choice="required")
+    for build in (lambda: adapter.chat_to_request(req, tmp_path), lambda: adapter.make_output_parser(req)):
+        with pytest.raises(ValueError, match="'required' takes one tool"):
+            build()
 
 
 class _RecordingTokenizer:

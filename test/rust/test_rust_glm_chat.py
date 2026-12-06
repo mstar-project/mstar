@@ -279,10 +279,6 @@ REPLY_CASES = {
     "forced-one": ("glm52", {"tools": [WEATHER], "tool_choice": "required"}, ARGS, "stop", False),
     "forced-named": ("glm5_next", {"tools": [WEATHER, TIME], "tool_choice": {
         "type": "function", "function": {"name": "get_weather"}}}, ARGS, "stop", False),
-    "forced-of-two": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": "required"}, "get_weather" + ARGS, "stop",
-                      False),
-    "forced-made-up": ("glm52", {"tools": [WEATHER, TIME], "tool_choice": "required"},
-                       "rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>", "stop", False),
     "unoffered-call": ("glm52", {"tools": [WEATHER]}, UNOFFERED, "stop", False),
     "cut-in-call": ("glm52", {"tools": [WEATHER], "max_tokens": 12}, "ok</think>" + CALL[:70], "length", False),
     "single-call": ("glm52", {"tools": [WEATHER], "parallel_tool_calls": False},

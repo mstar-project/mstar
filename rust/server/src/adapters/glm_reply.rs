@@ -99,17 +99,14 @@ pub struct ReplyParser {
 }
 
 impl ReplyParser {
-    /// `forced_call` says the prompt opened a call, and named it unless empty.
+    /// `forced_call` is the function the prompt opened a call to.
     pub fn new(
         thinking: bool,
         mut tools: Option<Tools>,
         forced_call: Option<String>,
         single_call: bool,
     ) -> Self {
-        if let (Some(name), Some(all)) = (
-            forced_call.as_deref().filter(|n| !n.is_empty()),
-            tools.as_mut(),
-        ) {
+        if let (Some(name), Some(all)) = (forced_call.as_deref(), tools.as_mut()) {
             // the prompt opened a call to this function: a name the model goes on to
             // write (get_weather -> get_weather_hourly) is not another tool's call
             if let Some(props) = all.remove(name) {

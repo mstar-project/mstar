@@ -4,12 +4,12 @@
 //! behind the bridge; the reply comes back through [`glm_reply::ReplyParser`].
 //!
 //! `tool_choice` is `"auto"` (default), `"none"` (the tools stay out of the
-//! prompt), `"required"` or a named function. With no grammar, the prompt
-//! forces the call: it ends in `<tool_call>` and the name, which `"required"`
-//! over several tools leaves to the model (a name it makes up stays text). The
-//! call opens the reply, so a forced call does not reason, and
-//! `enable_thinking` with it is a 400. `parallel_tool_calls: false` ends the
-//! request at the end of its first call.
+//! prompt), `"required"` over one tool or a named function. With no grammar,
+//! the prompt forces the call: it ends in `<tool_call>` and the name.
+//! `"required"` over several tools is a 400, since the model would name the
+//! function and could name one not offered. The call opens the reply, so a
+//! forced call does not reason, and `enable_thinking` with it is a 400.
+//! `parallel_tool_calls: false` ends the request at the end of its first call.
 
 use std::sync::OnceLock;
 
@@ -49,6 +49,12 @@ pub const MAX_MESSAGES: usize = 10_000;
 pub const MAX_TOOLS: usize = 1_000;
 pub const MAX_PARTS: usize = 100_000;
 
+/// Without a grammar the prompt can open a call but not hold its name to the
+/// tools offered: a name the model made up would come back as text with a 200,
+/// to a request that required a call (`_REQUIRED_OVER_SEVERAL`).
+const REQUIRED_OVER_SEVERAL: &str = "tool_choice 'required' takes one tool, since the model would name \
+    the function and could name one not offered; name it in tool_choice, or use 'auto'";
+
 /// GLM-5.2 and GLM-5.3: chat with roles, tools and reasoning.
 pub struct GlmChat;
 
@@ -56,8 +62,7 @@ pub struct GlmChat;
 struct Options {
     tools: Option<Value>,
     template_kwargs: Map<String, Value>,
-    /// The call a forced `tool_choice` opens the reply with: the function's
-    /// name, or `""` for the model to name one.
+    /// The function a forced `tool_choice` opens the reply's call to.
     forced: Option<String>,
 }
 
@@ -296,11 +301,10 @@ fn options(mk: &mut Map<String, Value>) -> Result<Options, String> {
             ));
         }
         let name = if required {
-            if names.len() == 1 {
-                names[0].clone()
-            } else {
-                String::new()
+            if names.len() > 1 {
+                return Err(REQUIRED_OVER_SEVERAL.to_string());
             }
+            names[0].clone()
         } else {
             let function = choice
                 .get("function")
