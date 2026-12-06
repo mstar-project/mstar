@@ -308,13 +308,13 @@ def test_matches_oracle_at_hidden_6144(layer, table, limit, tokens, monkeypatch,
 
 
 @gpu
-# every per-pair row of an entry that runs them to 12 tokens or to 16, a count inside the last, and the grouped path
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 6, 7, 8, 12, 13, 16, 17, 33, 64])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 6, 7, 8, 9, 16, 33, 64])
 def test_glm53_h200_rows_match_oracle(glm53_layer, tokens, monkeypatch, fp32_matmul):
-    """The shipped H200 table's rows for GLM-5.3-Flash's experts at TP4 (every per-pair row,
-    counts inside the last one, and the grouped path past it), held to the fp32 oracle. The rows
+    """The shipped H200 table's rows for GLM-5.3-Flash's experts at TP4 (every per-pair row and
+    the grouped path past them), held to the fp32 oracle under the model's SwiGLU clamp. The rows
     are forced, so this runs on any GPU the fp8 kernels do, not only an H200."""
     tuning = decode._from_entry(_h200_entry({"H": 4096, "E": 288, "I": 512, "K": 8}))
+    assert tuning.pair_max_tokens == 8
     monkeypatch.setattr(decode, "_tuning", lambda device, shape=None: tuning)
     torch.manual_seed(tokens)
     x = torch.randn(tokens, 4096, device="cuda").bfloat16()
