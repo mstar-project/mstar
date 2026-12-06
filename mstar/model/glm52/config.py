@@ -81,7 +81,7 @@ class Glm52ModelConfig:
     # (mstar/engine/resources/dsa), which picks each query's top index_topk,
     # and decode beyond index_topk attends just those latents. Decode-only
     # beyond topk (prefill prompts must still fit index_topk) and eager-only
-    # (the resource selects per request on the host).
+    # (get_accelerator_graph_configs in submodules.py says why).
     dsa_long_context: bool = False
 
     # --- MoE ---

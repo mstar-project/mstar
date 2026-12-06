@@ -232,7 +232,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     ) -> list[AcceleratorGraphConfig]:
         if self.config.dsa_long_context:
             # a captured DSA prefill holds whole prompts (DSAManager.plan), and no key here sends
-            # a prompt's later chunk eager, so long context runs eager
+            # a prompt's later chunk eager, so long context runs eager, decode included
             return []
         if self._moe_capture_blocked(tp_world_size):
             return []

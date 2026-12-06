@@ -1188,8 +1188,8 @@ The spec types are:
        the pool's bytes don't move with the derived page. Such a cache doesn't prefix
        cache yet, so its ``prefix_cache`` goes off (logged at info), and a serving config's
        ``prefix_cache: true`` is refused. With ``context_parallel`` the window's layers stay
-       whole on every partner (Context parallelism, below). It doesn't fork, serve a node on another instance
-       (replicas included) or hand out
+       whole on every partner (Context parallelism, below). It doesn't fork, serve a request's walks
+       on two instances (prefill and decode placed apart; replicas are fine) or hand out
        ``write_slots`` yet either; each of these is refused.
    * - ``DSASpec(config=DSAConfig(kv_cache=..., topk=...))``
      - DeepSeek sparse attention (DSA) over the named ``KVLayout.MLA`` cache: past ``topk``
