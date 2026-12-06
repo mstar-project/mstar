@@ -540,7 +540,7 @@ FastConformer ASR (``canary``, ``canary_qwen``, ``parakeet``, ``nemotron_asr``) 
   can't hold. A decode iteration is 64 greedy steps, and its tokens stream out as it ends. ``compile_step: false`` in
   their ``model_kwargs`` decodes with eager kernels instead of the compiled step.
 - Canary's and Canary-Qwen's YAMLs size the KV caches for ``max_concurrent_requests`` (64),
-  and startup refuses a cap the caches can't hold.
+  and past what they hold, requests wait at admission.
 - Canary-Qwen's default KV cache takes about 15 GB (64 requests at 2048 tokens); on a
   smaller GPU, lower ``max_concurrent_requests`` and ``resources.kv_cache.max_num_pages``
   together.
@@ -1540,9 +1540,9 @@ VoxCPM2 notes
 - A request may hold the whole 8,192-position context, and nothing preempts a
   request once a KV cache is full, so each LM's cache defaults to 2,049 pages
   (32 such requests and the sink page, about 9.7 GB for both) and the YAML sets
-  ``max_concurrent_requests: 32``; the conductor queues the rest. Start-up
-  refuses a cap the caches cannot hold, so raise ``resources.base_kv`` and
-  ``resources.res_kv`` ``max_num_pages`` with it. Text over
+  ``max_concurrent_requests: 32``; the conductor queues the rest. Past what the
+  caches hold, requests wait at admission, so raise ``resources.base_kv`` and
+  ``resources.res_kv`` ``max_num_pages`` with the cap. Text over
   ``max_text_tokens`` (1,365 by default) gets a 400: English speech runs at up
   to about 2.9 patches per token, so longer text may not fit in the
   4,096-patch (655 s) audio budget.

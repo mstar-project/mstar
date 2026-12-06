@@ -607,7 +607,8 @@ def test_two_streams_of_a_request_need_the_pages_of_both(monkeypatch):
                         lambda model, config: [KVSpec(resource_key="t3_kv", nodes={"t3"}, config=pool)])
     array = Array("t3_kv", nodes={"t3"}, layers=frozenset({0, 1}), entry=KVEntry(heads=2, head_dim=8), max_len=256,
                   labels=frozenset(LABELS), reads={"attn": Read(mask=Causal(), op=Attend(q_heads=2))})
-    model = SimpleNamespace(declare_state=lambda: [array])
+    # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
+    model = SimpleNamespace(declare_state=lambda: [array], rebuild_policies=lambda: {"t3": SimpleNamespace()})
     stream = Layout(spans=(Span("ids", "prefill", 192, 192, "text_inputs"),), growth=(("decode_loop", 1),))
     config = {"max_concurrent_requests": 2}
     check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
@@ -632,10 +633,12 @@ def test_a_placed_pool_counts_the_ranks_of_the_node_groups_that_run_its_nodes(mo
                         lambda model, config: [KVSpec(resource_key="kv", nodes={"llm"}, config=pool)])
     split = {"ranks": [0, 1], "sp_size": 2}
     config = {"max_concurrent_requests": 2, "node_groups": [{"node_names": ["llm"]}, {"node_names": ["vae"], **split}]}
-    check_kv_pools_fit(None, config, "cfg.yaml", logging.getLogger(__name__))
+    # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
+    model = SimpleNamespace(rebuild_policies=lambda: {"llm": SimpleNamespace()})
+    check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
     config["node_groups"] = [{"node_names": ["llm"], **split}]
     with pytest.raises(ValueError, match=r"need 25 pages of resources.kv \(12 per request and the sink page\)"):
-        check_kv_pools_fit(None, config, "cfg.yaml", logging.getLogger(__name__))
+        check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
 
 
 def test_at_last_token_over_every_row_of_one_label_takes_a_row_that_pads_the_step():
