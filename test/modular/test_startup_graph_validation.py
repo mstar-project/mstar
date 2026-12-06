@@ -10,10 +10,12 @@ shapes the runtime and conductor can't account for: a self-triggered consumer
 and a consumer walk across worker graphs, unless its consumers are gated and
 its worker graphs share workers. The sweep at the bottom builds every shipped config
 through ``Conductor.__init__`` (workers and sockets stubbed, no weights) so
-none of them trips the new checks.
+none of them trips the new checks, and checks that each config's KV pools
+hold its cap at full length.
 """
 import importlib.util
 import json
+import logging
 import sys
 import types
 import urllib.error
@@ -1020,21 +1022,46 @@ def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeyp
     assert {KV_CACHE, GDN_STATE} <= opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
 
 
-@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
-def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+def _shipped_model(config_path, tmp_path, monkeypatch):
+    """``config_path``'s YAML and its model, built as its factory builds it."""
     config = yaml.safe_load(config_path.read_text())
     name = config["model"]
     if name not in MODEL_REGISTRY:
         pytest.skip(f"model {name!r} is not in MODEL_REGISTRY")
     factory = _FACTORIES.get(MODEL_REGISTRY[name][1], _default)
     try:
-        model = factory(name, config.get("model_kwargs") or {}, tmp_path, monkeypatch)
+        return config, factory(name, config.get("model_kwargs") or {}, tmp_path, monkeypatch)
     except (urllib.error.URLError, ConnectionError, TimeoutError) as e:
         # A model that downloads a small file when built (Omnilingual ASR's tokenizer, from Meta's
         # CDN) can't be checked while that host is down or its certificate has lapsed; that is the
         # host's outage, not this config's.
         pytest.skip(f"model {name!r} could not download what it is built from: {e}")
+
+
+@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeypatch, _drop_stubbed_imports):
+    _, model = _shipped_model(config_path, tmp_path, monkeypatch)
     conductor = _start_conductor(model, str(config_path), tmp_path, monkeypatch)
     assert conductor.worker_graphs
     # the workers the API server places from the config are the ones the walks run on
     assert conductor._sorted_ranks == sorted({rank for wg in conductor.worker_graphs.values() for rank in wg.ranks})
+
+
+# Shipped configs whose KV pools hold fewer than max_concurrent_requests requests at full length, on purpose, each
+# with why. Startup passes them since each request reserves its footprint at admission and the rest wait there.
+OVERSUBSCRIBED: dict[str, str] = {}
+
+
+@pytest.mark.parametrize("config_path", SHIPPED_CONFIGS, ids=lambda p: p.name)
+def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monkeypatch, caplog, _drop_stubbed_imports):
+    """Startup passes a pool that holds one request at full length where admission reserves each request's footprint,
+    so a pool shrunk by accident would still start, with requests waiting at admission. Every shipped config's pools
+    hold its cap at full length, then, unless `OVERSUBSCRIBED` names it with why."""
+    config, model = _shipped_model(config_path, tmp_path, monkeypatch)
+    caplog.set_level(logging.INFO)
+    model.validate_config_yaml(config, str(config_path))
+    waits = [record.getMessage() for record in caplog.records if "wait there for pages" in record.getMessage()]
+    if config_path.name in OVERSUBSCRIBED:
+        assert waits, f"{config_path.name} holds its cap at full length; take it out of OVERSUBSCRIBED"
+    else:
+        assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"

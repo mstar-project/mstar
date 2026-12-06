@@ -66,7 +66,7 @@ Choose `parakeet` to transcribe 25 European languages without naming the languag
    "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
 ]} />
 
-Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
+Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the state pool cannot hold. A Canary request reserves its KV pages when it is admitted, and past what the caches hold, requests wait there. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
 
 ## Send a request {#request}
 
