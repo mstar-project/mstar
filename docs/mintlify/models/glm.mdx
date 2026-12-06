@@ -95,7 +95,7 @@ print(text.decode())
 - `tools` (function tools) and `tool_choice`: `auto` (the default), `none`, which leaves the tools out of the prompt, or `required` or a named function, which the prompt forces by opening the call, so that reply does not reason. `parallel_tool_calls: false` ends the reply at its first call, and a named function's call ends the reply too. A call to a function the request did not offer stays text where it was written, in the reasoning or the answer, and the deprecated `functions` and `function_call` get a 400 unless they are off (`functions: []`, `function_call: "auto"` or `"none"`).
 - A chat lists no more messages, tools, or content parts and past calls in all than the served prompt limit has tokens, since each renders to at least one; a 400 names the limit. A checkpoint whose tokenizer has no chat template refuses a chat.
 - `stop` takes up to 4 strings of up to 256 characters, matched on the answer.
-- `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, whose other keys are read as flat ones; a request field there (`tools`, `tool_choice`) gets a 400. GLM-5.3-Flash always reasons, so `enable_thinking: false` gets a 400 there.
+- `enable_thinking`, `reasoning_effort` and `clear_thinking` reach the template, flat in the body or under `chat_template_kwargs`, whose other keys are read as flat ones; a request field (`tools`, `tool_choice`) or a generation knob (`temperature`) there gets a 400. GLM-5.3-Flash always reasons, so `enable_thinking: false` gets a 400 there.
 
 ## Settings and defaults {#options}
 
