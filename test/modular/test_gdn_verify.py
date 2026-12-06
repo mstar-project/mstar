@@ -448,8 +448,28 @@ def test_a_flashinfer_without_the_multi_token_kernel_is_refused_at_bind(monkeypa
     monkeypatch.setitem(sys.modules, "flashinfer", sys.modules.get("flashinfer") or types.ModuleType("flashinfer"))
     monkeypatch.setitem(sys.modules, "flashinfer.gdn_decode", types.ModuleType("flashinfer.gdn_decode"))
     monkeypatch.setattr(manager, "_warm_verify", lambda block: pytest.fail("warmed a kernel that doesn't import"))
-    with pytest.raises(ValueError, match="gated_delta_rule_mtp on CUDA, doesn't import"):
+    with pytest.raises(ValueError, match="gated_delta_rule_mtp, doesn't import"):
         manager.bind_verify(K + 1)
+
+
+def test_a_flashinfer_exporting_the_multi_token_kernel_whose_kernel_didn_t_import_is_refused_at_bind(monkeypatch):
+    """amd-flashinfer 0.6.18 exports ``gated_delta_rule_mtp`` with the CuTe kernel under it not imported (no cutlass),
+    and a call raises TypeError: the module's ``_MTP_AVAILABLE`` says so, and the bind refuses."""
+    _, manager = _build(verifying=False)
+    manager._device = torch.device("cuda")
+    gdn_decode = types.ModuleType("flashinfer.gdn_decode")
+    gdn_decode._MTP_AVAILABLE = False
+
+    def gated_delta_rule_mtp(**kwargs):
+        raise TypeError("'NoneType' object is not callable")
+
+    gdn_decode.gated_delta_rule_mtp = gated_delta_rule_mtp
+    monkeypatch.setitem(sys.modules, "flashinfer", sys.modules.get("flashinfer") or types.ModuleType("flashinfer"))
+    monkeypatch.setitem(sys.modules, "flashinfer.gdn_decode", gdn_decode)
+    monkeypatch.setattr(manager, "_warm_verify", lambda block: pytest.fail("warmed a kernel that didn't import"))
+    with pytest.raises(ValueError, match="exports gated_delta_rule_mtp, but the kernel under it didn't import"):
+        manager.bind_verify(K + 1)
+    assert manager._verify_span == 1
 
 
 def test_a_node_on_more_than_one_rank_is_refused_at_bind():
