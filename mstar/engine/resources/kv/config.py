@@ -360,6 +360,12 @@ class PagedKVConfig(KVConfig):
         need = 1 + requests * per_request
         if need <= self.num_units:
             return None
+        if requests == 1:
+            return (
+                f"a request at full length and the sink page need {self.pages_of(need, round_up=True)} pages of "
+                f"resources.{spec.resource_key}, which has {self.max_num_pages}; raise "
+                "max_num_pages, or lower the tokens a request may hold"
+            )
         return (
             f"{requests} concurrent requests (max_concurrent_requests) need {self.pages_of(need, round_up=True)} pages "
             f"of resources.{spec.resource_key} ({self.pages_of(per_request, round_up=True)} per request and the sink "
@@ -619,6 +625,13 @@ class KVReqConfig(ResourceReqConfig):
     # no drop can free can still turn guaranteed later, at the first page the host pool has no room for.
     unpausable: bool = False
     rebuildable: bool = True
+
+    def reserves_footprint(self, host_pages: bool) -> bool:
+        """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
+        streams an output that can't pause, or that no drop here can free and no host pool (``host_pages``) can take,
+        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVManager._ask`
+        decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
+        return self.unpausable or not (self.rebuildable or host_pages)
 
     def apply_conductor_config(
         self,

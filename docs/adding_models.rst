@@ -4338,7 +4338,10 @@ Sizing the caches is only half of it: ``configs/whisper_large.yaml`` also sets
 worker offloading decoding requests to admit them. ``WhisperModel.validate_config_yaml``
 refuses at startup a cap that either cache cannot hold after the YAML's ``resources:``
 overrides, through ``mstar.model.utils.check_kv_pools_fit``, which any model with KV caches
-can call the same way. A model on the contract can size a pool by the request it is sized for,
+can call the same way. Whisper's caches have host pages. On a pool with no host pages and no
+node that rebuilds, every request reserves its whole footprint when it is admitted
+(``KVReqConfig.reserves_footprint``), so past what the pool holds requests wait there, and the
+check asks only that one request at full length fit. A model on the contract can size a pool by the request it is sized for,
 ``request_layouts={array: {label: Layout}}`` with its ``loop_caps``, as Chatterbox passes its
 T3 layout on both labels of a guided request with the decode loop at its limit.
 
