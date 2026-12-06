@@ -45,7 +45,7 @@ class _MtpNode(_Node):
     def generate(self) -> dict[str, list[int]]:
         infos = {rid: self.info(rid) for rid in self.prompts}
         for rid in self.prompts:
-            self.runner.ingest_request(rid, self.overrides)
+            self.runner.ingest_request(rid, self.overrides[rid])
         streams: dict[str, list[int]] = {rid: [] for rid in self.prompts}
         texts = {}
         for rid, prompt in self.prompts.items():
@@ -129,26 +129,34 @@ def test_captured_mtp_matches_eager_and_plain_decode(tmp_path, monkeypatch, eage
         assert streams[True][rid] == ref, ("captured", rid, streams[True][rid], ref)
 
 
-def test_a_captured_sampled_verify_draws_what_eager_draws(tmp_path, monkeypatch, eager_capture):
-    """At temperature 1 and one seed, captured == eager MTP: each verify row draws on its filtered
-    probabilities at its request's seed and offset, which a replay reads as an eager step does. The
-    sampled stream isn't the greedy one, so the steps did sample."""
+@pytest.mark.parametrize("temperature", [1.0, 0.05])
+def test_a_captured_sampled_verify_draws_what_eager_draws(tmp_path, monkeypatch, eager_capture, temperature):
+    """At ``temperature``, captured == eager MTP: each verify row draws on its filtered probabilities
+    at its request's seed and offset, which a replay reads as an eager step does, and each request
+    has a seed of its own, so a replay that read another row's would draw apart. At 1 the streams
+    aren't the greedy ones, so the steps did sample. At 0.05 each step's first draft is the greedy
+    stream's next token (the seed oracle), so drafts are kept, and a kept draft's draw is compared too."""
     monkeypatch.setattr(AcceleratorGraphRunner, "CAPTURE_BATCH_SIZES", [1, 2, 4])
     monkeypatch.setattr(Glm52LLMSubmodule, "MTP_CAPTURE_BATCH_SIZES", [1, 2, 4])
-    streams = {}
-    for capture, temperature in ((False, 0.0), (False, 1.0), (True, 1.0)):
-        ckpt = tmp_path / f"t{temperature:g}-{int(capture)}"
+    streams, kept = {}, {}
+    for capture, t in ((False, 0.0), (False, temperature), (True, temperature)):
+        ckpt = tmp_path / f"t{t:g}-{int(capture)}"
         ckpt.mkdir()
         model, submodule = _load(ckpt, monkeypatch, fp8=False, cfg_overrides={**_mtp_cfg(3), **eager_capture})
-        node = _MtpNode(model, submodule, capture=capture, prompts=PROMPTS, temperature=temperature)
+        oracle = streams[False, 0.0] if 0 < t < 1 else None
+        node = _MtpNode(model, submodule, capture=capture, prompts=PROMPTS, temperature=t, seed_oracle=oracle)
         if capture:
             assert node.cg.any_graphs and node.cg.dropped_buckets == []
-        streams[capture, temperature] = node.generate()
+        streams[capture, t] = node.generate()
+        kept[capture, t] = submodule._mtp_stat_emitted - submodule._mtp_stat_steps
         node.close()
-    for rid, eager in streams[False, 1.0].items():
+    for rid, eager in streams[False, temperature].items():
         assert len(eager) == MAX_TOKENS, (rid, eager)
-        assert streams[True, 1.0][rid] == eager, ("captured", rid, streams[True, 1.0][rid], eager)
-    assert streams[False, 1.0] != streams[False, 0.0], "temperature 1 drew the greedy streams"
+        assert streams[True, temperature][rid] == eager, ("captured", rid, streams[True, temperature][rid], eager)
+    if temperature == 1.0:
+        assert streams[False, 1.0] != streams[False, 0.0], "temperature 1 drew the greedy streams"
+    else:
+        assert kept[False, temperature] > 0 and kept[True, temperature] > 0, ("no draft kept", kept)
 
 
 def test_padded_capture_rows_leave_real_seeds_alone(tmp_path, monkeypatch, eager_capture):
