@@ -544,7 +544,7 @@ def test_an_unset_page_size_is_whole_for_both_groups(layers, sliding, pages) -> 
 
 
 def test_window_pool_refusals_and_tp_offload(monkeypatch) -> None:
-    with pytest.raises(ValueError, match="reads this pool"):
+    with pytest.raises(ValueError, match="can read this pool from another instance"):
         _window_manager(needs_remote_transfer=True)
     # a model that keys labels still starts, without a prefix cache (a limitation for now)
     m = _window_manager()
