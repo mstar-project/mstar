@@ -219,7 +219,11 @@ pub fn ended_result_stream(
     let timeout = Some(state.request_timeout);
     let submitted = submitted_stream(state, args, request_id, streaming, timeout, outcome.clone());
     let stream = match submitted {
-        Ok((stream, _)) => stream,
+        // token ids from a frontend-tokenized submit come back as text, as from `try_result_stream`
+        Ok((stream, _)) => match (&args.tokens, &state.tok) {
+            (Some(_), Some(tok)) => detokenize(stream, tok.clone()),
+            _ => stream,
+        },
         Err((status, message)) => {
             let refused = Out::Error { status, message, refused: false };
             Box::pin(futures::stream::once(async move { refused }))

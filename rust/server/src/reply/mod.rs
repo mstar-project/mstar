@@ -1,9 +1,11 @@
-//! A text reply as events, which an API writes in its own shape: OpenAI chat
+//! A reply as events, which an API writes in its own shape: OpenAI chat
 //! ([`chat`]). [`events`] reads a submission's result stream once:
 //! the adapter's [`OutputParser`] splits the text into reasoning, answer and
-//! tool calls, and the request's stop strings end the answer. [`serve`] answers
-//! with a [`WireFormat`], whole or as server-sent events. A chat whose adapter
-//! parses nothing and takes no stop strings keeps the plain chat path.
+//! tool calls, the request's stop strings end the answer, and other modalities
+//! pass as [`Event::Media`]. [`serve`] answers with a [`WireFormat`], whole or
+//! as server-sent events. Every streamed chat goes through here, so a stream
+//! ends one way whatever the model; a whole chat whose adapter parses nothing
+//! and takes no stop strings keeps the plain chat path, as on the Python route.
 
 pub mod chat;
 mod stop;
@@ -95,6 +97,8 @@ pub struct Finish {
 #[derive(Debug, Clone, PartialEq)]
 pub enum Event {
     Delta(Delta),
+    /// A chunk of another modality than text (audio, an image), in a batch of its own.
+    Media { modality: String, data: Vec<u8> },
     /// The request failed after it was submitted; nothing follows.
     Failure {
         status: u16,
@@ -232,8 +236,13 @@ impl Reader {
                         == Some("length");
                     continue;
                 }
-                // a reply this path serves is text alone
-                _ => continue,
+                // its own batch: a client's frame of text tokens stays one write
+                _ => {
+                    return Some(vec![Event::Media {
+                        modality: chunk.modality,
+                        data: chunk.data,
+                    }])
+                }
             }
             self.usage.completion += chunk.num_tokens;
             if let Some(prompt) = chunk.prompt_tokens {

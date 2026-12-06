@@ -397,6 +397,22 @@ def test_a_reply_that_fails_mid_stream_is_an_in_band_error():
             assert ((status, events), outcomes) == want
 
 
+def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
+    """A chat that parses nothing and takes no stop strings streams through the same writer on both routes: a
+    failure is the error, then ``[DONE]``, whatever the model."""
+    model = "qwen3_5_0.8b"
+    body = {"model": model, "messages": [{"role": "user", "content": "weather in Paris?"}]}
+    assert ADAPTER_REGISTRY[model].make_output_parser(None) is None
+    stub = _GlmStub()
+    stub.reply, stub.fail_after = _pieces("It is sunny in Paris today.", 6), 3
+    with _model_stack(model, stub) as (port, _upload):
+        status, data, py_outcomes = _python_side("/v1/chat/completions", {**body, "stream": True}, stub.reply,
+                                                 "stop", stub.fail_after)
+        (status_rs, events), outcomes = _rust_reply(port, stub, body, True)
+    assert events[-1] == "[DONE]" and events[-2]["error"]["code"] == 500
+    assert ((status_rs, events), outcomes) == (_normalized(status, data, True), py_outcomes)
+
+
 def test_a_client_that_leaves_mid_reply_aborts_it():
     """Leaving mid-stream stops the request in the engine as an abort, not as
     a reply the client had whole."""

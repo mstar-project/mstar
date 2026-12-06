@@ -1,5 +1,6 @@
-//! A parsed reply as OpenAI's `chat.completion` and its `chat.completion.chunk`
-//! stream, as `serving_chat.py` wrote them.
+//! A reply as OpenAI's `chat.completion` and its `chat.completion.chunk`
+//! stream, as `serving_chat.py` writes them: every chat's stream, and a whole
+//! reply with structure in its text or stop strings.
 
 use axum::response::Response;
 use serde_json::{json, Map, Value};
@@ -159,6 +160,24 @@ impl WireFormat for ChatReply {
                 Event::Failure { status, message } => {
                     self.failed = true;
                     out.push(SseEvent::data(crate::sse_error_json(*status, message)));
+                }
+                Event::Media { modality, data } => {
+                    let mut delta = Map::new();
+                    match modality.as_str() {
+                        // streaming audio deltas are base64 16-bit PCM at the model rate
+                        "audio" => {
+                            delta.insert(
+                                "audio".into(),
+                                json!({"id": crate::rid("audio"), "data": crate::media::b64(data)}),
+                            );
+                        }
+                        "image" => {
+                            delta.insert("content".into(), Value::from(crate::media::png_to_data_url(data)));
+                        }
+                        // a chat streams no other modality, as on main
+                        _ => continue,
+                    }
+                    out.push(self.chunk(delta, None));
                 }
             }
         }
