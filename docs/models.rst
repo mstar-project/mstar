@@ -617,8 +617,8 @@ GLM-5.2 / GLM-5.3-Flash (``glm52``, ``glm5_next``)
   chat template refuses a chat. ``stop`` takes up to 4
   strings of up to 256 characters, matched on the answer. ``enable_thinking``,
   ``reasoning_effort`` and ``clear_thinking`` reach the template, flat in the body or under
-  ``chat_template_kwargs``, whose other keys are read as flat ones; a request field there
-  (``tools``, ``tool_choice``) is a 400. GLM-5.3-Flash always reasons, so
+  ``chat_template_kwargs``, whose other keys are read as flat ones; a request field
+  (``tools``, ``tool_choice``) or a generation knob (``temperature``) there is a 400. GLM-5.3-Flash always reasons, so
   ``enable_thinking: false`` is a 400 there. See :ref:`coding-agents` for
   ``/v1/messages`` and ``/v1/responses``.
 - GLM-5.2's ``max_tokens`` may run to its serving window (``index_topk``, or
