@@ -1,0 +1,30 @@
+# CPU Core, beside mstar's dev, waypoint and metrics extras.
+-r torch.in
+-r tools.in
+# flex_attention imports torch._inductor, which needs Triton even on CPU; 3.6.0 is the
+# version torch 2.10.0 pins.
+triton==3.6.0
+# BAGEL's CPU graph/KV tests import these model modules without loading weights or
+# requiring the CUDA-only BAGEL extras. transformers 5.25 needs huggingface-hub 2.4 or
+# newer, and diffusers 0.39 below holds huggingface-hub under 2.
+einops
+regex
+transformers==5.24.1
+# LingBot-World's request contract tests clean prompts and resample camera poses the way
+# its reference does (no weights needed).
+ftfy
+scipy
+# Model.load_audio decodes with libsndfile before torchcodec; the tests of that path skip
+# without it.
+soundfile
+# The eval runner (benchmark/asr_eval.py, imported by the WER and DROID dataset tests)
+# needs aiohttp, which datasets 5.2 stopped pulling in.
+aiohttp
+# The Wan VAE decode tests build tiny random AutoencoderKLWan models (no weights); 0.39 is
+# the release the decoder was verified on.
+diffusers==0.39.0
+pytest
+pytest-xdist
+# The AudioSeal watermark streaming tests build its generator with random weights (no
+# download).
+audioseal>=0.2,<0.3

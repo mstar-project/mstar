@@ -1,0 +1,4 @@
+# The build job: Ruff, and what the test/ci checks import.
+ruff
+packaging
+pyyaml

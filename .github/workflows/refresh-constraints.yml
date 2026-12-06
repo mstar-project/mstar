@@ -1,0 +1,67 @@
+name: Refresh CI constraints
+# Every day, move scripts/ci/constraints.txt to every package's newest release
+# (scripts/ci/lock.sh --upgrade) and keep one PR open with it. CI on that PR
+# tests what a fresh install gets. Green: merge it. Red: a release broke mstar,
+# so cap that package in pyproject.toml (users get the cap too) or in its file in
+# scripts/ci/requirements/, and the next run leaves that release out.
+#
+# The PR comes from this job's token, so GitHub holds its CI runs until someone
+# with write access selects "Approve workflows to run" on it. Opening it needs
+# Settings > Actions > General > "Allow GitHub Actions to create and approve
+# pull requests". (A GitHub App token instead would start CI unattended.)
+on:
+  schedule:
+    - cron: "0 12 * * *"
+  workflow_dispatch:
+concurrency: refresh-constraints
+jobs:
+  refresh:
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write  # push the branch
+      pull-requests: write  # open, edit or close the PR
+    env:
+      BRANCH: ci/refresh-constraints
+      LOCK: scripts/ci/constraints.txt
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # always main's files, even when started by hand from another branch
+          ref: ${{ github.event.repository.default_branch }}
+      - uses: astral-sh/setup-uv@v10.3.3
+        with:
+          version: "0.13.5"
+      - run: scripts/ci/lock.sh --upgrade
+      - name: Open, update or close the PR
+        run: |
+          open=$(gh pr list --head "$BRANCH" --state open --json number -q '.[0].number')
+          if git diff --quiet -- "$LOCK"; then
+            echo "Every package is at its newest release already."
+            if [ -n "$open" ]; then
+              gh pr close "$open" --delete-branch --comment "main has these versions now."
+            fi
+            exit 0
+          fi
+          # the same versions as the open PR: pushing again would only reset its CI
+          if [ -n "$open" ] && git fetch -q origin "$BRANCH" \
+              && git show FETCH_HEAD:"$LOCK" | cmp -s - "$LOCK"; then
+            echo "PR #$open already has these versions."
+            exit 0
+          fi
+          moved=$(git diff -U0 -- "$LOCK" | awk -F'==' '
+            /^-[a-z0-9]/ { old[substr($1, 2)] = $2 }
+            /^\+[a-z0-9]/ { n = substr($1, 2); printf "- %s %s → %s\n", n, (n in old ? old[n] : "(new)"), $2 }')
+          body="Moves \`$LOCK\` to every package's newest release (\`scripts/ci/lock.sh --upgrade\`), so CI tests what a fresh install gets. Its CI waits for someone with write access to select **Approve workflows to run**. If CI passes, merge it. If it fails, a release broke mstar: cap that package in \`pyproject.toml\` or in its file in \`scripts/ci/requirements/\`, and the next run leaves that release out.
+
+          $moved"
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          git switch -c "$BRANCH"
+          git commit -qam "ci: move the constraints to the newest releases"
+          git push -f origin "$BRANCH"
+          if [ -n "$open" ]; then
+            gh pr edit "$open" --body "$body"
+          else
+            gh pr create --head "$BRANCH" --title "CI: move the constraints to the newest releases" --body "$body"
+          fi

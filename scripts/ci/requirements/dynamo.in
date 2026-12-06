@@ -1,0 +1,3 @@
+# dynamo-smoke, beside mstar's dynamo extra.
+-r torch.in
+pytest
