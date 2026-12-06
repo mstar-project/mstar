@@ -12,6 +12,8 @@ job=$1
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$repo_root"
 python -c 'import sys; sys.version_info[:2] == (3, 12) or sys.exit("CI requires Python 3.12")'
+# CI's versions, as ci.yml installs through them
+export PIP_CONSTRAINT="$repo_root/scripts/ci/constraints.txt"
 python -m pip install --upgrade pip
 
 case "$job" in
@@ -19,14 +21,13 @@ case "$job" in
         python -m pip install ruff packaging pyyaml
         ;;
     cpu-smoke|dynamo)
-        python -m pip install -r scripts/ci/cpu-torch.txt \
+        python -m pip install torch torchvision torchaudio \
             --index-url https://download.pytorch.org/whl/cpu
         if [[ $job == cpu-smoke ]]; then
-            # flex_attention imports torch._inductor, which needs Triton even
-            # on CPU; 3.6.0 is the version torch 2.10.0 pins.
-            python -m pip install triton==3.6.0
+            # flex_attention imports torch._inductor, which needs Triton even on CPU.
+            python -m pip install triton
             python -m pip install -e '.[dev,waypoint]'
-            python -m pip install pytest==9.2.0
+            python -m pip install pytest
             # BAGEL's CPU graph/KV tests need these without the CUDA extras.
             python -m pip install einops regex transformers
             python -m pip check
@@ -37,19 +38,19 @@ case "$job" in
             python -m pip install --no-deps "$wheel_dir"/*.whl
             rm -rf -- "$wheel_dir"
         else
-            python -m pip install -e '.[dynamo]' pytest==9.2.0
+            python -m pip install -e '.[dynamo]' pytest
         fi
         ;;
     rust)
         python -m pip install maturin
         # pyyaml: runtime tests import mstar.model.base.
-        python -m pip install pytest==9.2.0 msgpack numpy pyyaml
+        python -m pip install pytest msgpack numpy pyyaml
         # The tensor-transport stack imports torch and Triton, and the
-        # transcription parity cases resample with torchaudio: the versions
-        # rust-transport pins, and a minimal mstar installation.
-        python -m pip install torch==2.10.0 torchaudio==2.10.0 \
+        # transcription parity cases resample with torchaudio, plus a minimal
+        # mstar installation.
+        python -m pip install torch torchaudio \
             --index-url https://download.pytorch.org/whl/cpu
-        python -m pip install triton==3.6.0
+        python -m pip install triton
         python -m pip install --no-deps -e .
         ;;
 esac

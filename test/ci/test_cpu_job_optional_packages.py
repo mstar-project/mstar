@@ -6,6 +6,15 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 CI_YML = REPO_ROOT / ".github" / "workflows" / "ci.yml"
+CONSTRAINTS = REPO_ROOT / "scripts" / "ci" / "constraints.txt"
+
+
+def constraint(package):
+    """``package``'s line in CI's constraints file, comment dropped."""
+    lines = [line.split("#")[0].strip() for line in CONSTRAINTS.read_text().splitlines()]
+    found = [line for line in lines if re.match(rf"{re.escape(package)}(?![\w.-])", line)]
+    assert len(found) == 1, f"{package} in {CONSTRAINTS.name}: {found}"
+    return found[0]
 
 
 def install_commands():
@@ -32,12 +41,15 @@ class CpuJobOptionalPackageTests(unittest.TestCase):
     def test_qwen_tts_goes_in_without_its_dependencies_after_pip_check(self):
         # qwen-tts pins transformers==4.57.3, so pip check fails once it is in
         index = self.only_install_of("qwen-tts")
-        self.assertRegex(self.commands[index], r'^uv pip install --no-deps "qwen-tts==[\d.]+"$')
+        self.assertEqual(self.commands[index], "uv pip install --no-deps qwen-tts")
+        # without its dependencies, nothing else holds its version
+        self.assertRegex(constraint("qwen-tts"), r"^qwen-tts==[\d.]+$")
         self.assertGreater(index, self.pip_check)
 
     def test_audioseal_goes_in_before_pip_check(self):
         index = self.only_install_of("audioseal")
-        self.assertEqual(self.commands[index], 'uv pip install "audioseal>=0.2,<0.3"')
+        self.assertEqual(self.commands[index], "uv pip install audioseal")
+        self.assertEqual(constraint("audioseal"), "audioseal>=0.2,<0.3")
         self.assertLess(index, self.pip_check)
 
 
