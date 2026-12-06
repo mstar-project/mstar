@@ -235,7 +235,7 @@ class KVResidentTables:
         bs = step.bucket.bs
         if kept.shape[0] < bs:
             raise ValueError(f"KV {self.key!r}: a settle of {kept.shape[0]} rows in a resident capture of {bs}")
-        step.buffers.advance.copy_(kept[:bs])
+        step.buffers.advance[self.key].copy_(kept[:bs])
         self._settled = True
 
     def commit(self, step: CapturedResidentStep) -> None:
@@ -251,4 +251,6 @@ class KVResidentTables:
             # the lengths would advance by whatever the buffer last held
             raise ValueError(f"KV {self.key!r}: a resident step of {stream.span} entries a row on walk "
                              f"{step.bucket.graph_walk!r} commits with no settle; only a verify step appends a block")
-        advance_column(self.planner.store, step.slots, self.kv_len.stride, self.kv_len.col, step.buffers.advance)
+        advance_column(
+            self.planner.store, step.slots, self.kv_len.stride, self.kv_len.col, step.buffers.advance[self.key],
+        )

@@ -84,49 +84,64 @@ class _Counts:
 
 
 class _Node:
-    """One node's KV pool, position counter and planner, verifying every decode step at ``lag``."""
+    """One node's KV pools (``kv`` and any ``extra`` ones, each an array the step verifies), position counter and
+    planner, verifying every decode step at ``lag``."""
 
-    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE):
+    def __init__(self, lag: int, max_bs: int = 4, max_num_pages: int = 128, page: int = PAGE, extra: tuple = ()):
         self.page = page
-        self.kv = KVManager(
-            cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
-                              max_num_pages=max_num_pages, page_size=page),
-            name="kv", joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
-        )
-        self.kv._cg_max_seq_len = 64
+        self.pools = {
+            name: KVManager(
+                cfg=PagedKVConfig(num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=256,
+                                  max_num_pages=max_num_pages, page_size=page),
+                name=name, joint_comm_group=None, transfer_engine_info=None, device=CPU, dtype=torch.float32,
+            )
+            for name in ("kv", *extra)
+        }
+        for pool in self.pools.values():
+            pool._cg_max_seq_len = 64
+        self.kv = self.pools["kv"]
         self.rope = RopeManager(PositionConfig(kv_cache="kv"), CPU, max_seq_len=256, head_dim=8)
         # page-locked memory needs a GPU, and nothing here copies out of it asynchronously
         self.rope._pinned_pos_ids_buffer = lambda key, n: torch.empty(n, dtype=torch.long)
-        self.planner = ResidentPlanner("n", {WALK}, {"kv": self.kv, "rope": self.rope}, CPU, max_bs=max_bs,
+        self.planner = ResidentPlanner("n", {WALK}, {**self.pools, "rope": self.rope}, CPU, max_bs=max_bs,
                                        max_span=SPAN)
         self.clock, self.lag = _Clock(), lag
         # each request's length once every correction applied: what a host plan would address from
         self.truth: dict[int, int] = {}
+        # the same for each extra pool, which keeps its own counts
+        self.extra_truth: dict[str, dict[int, int]] = {name: {} for name in extra}
         self._captured: set = set()
 
     def prefill(self, rid: int, n: int) -> None:
-        self.kv.ingest_request(rid, KVReqConfig())
         self.rope.ingest_request(rid, None)
         segments = (Segment(rid, "main", n),)
         ctx = StepContext(request_ids=(rid,), graph_walk="prefill", slot=0, capture=False)
-        kv, rope = KVStep(segments=segments), PositionStep(segments=segments)
-        assert self.kv.admit(kv, ctx).ok
+        steps, rope = {name: KVStep(segments=segments) for name in self.pools}, PositionStep(segments=segments)
+        for name, pool in self.pools.items():
+            pool.ingest_request(rid, KVReqConfig())
+            assert pool.admit(steps[name], ctx).ok
         assert self.rope.admit(rope, ctx).ok
-        ctx.plan_results["kv"] = self.kv.plan(kv, ctx)
+        for name, pool in self.pools.items():
+            ctx.plan_results[name] = pool.plan(steps[name], ctx)
         self.rope.plan(rope, ctx)
-        self.kv.commit(kv, ctx)
+        for name, pool in self.pools.items():
+            pool.commit(steps[name], ctx)
         self.rope.commit(rope, ctx)
-        self.planner.commit(SubmoduleStep(steps={"kv": kv}, segments=list(segments)), ctx)
+        self.planner.commit(SubmoduleStep(steps=steps, segments=list(segments)), ctx)
         self.clock.commits += 1
         self.truth[rid] = n
+        for truth in self.extra_truth.values():
+            truth[rid] = n
 
     def abandon(self, rids, bs: int | None = None, slot: int | None = None) -> None:
         """A verify step of ``rids`` pre-planned and thrown away: the next plan hands its rows back."""
         p = self.plan(rids, bs, slot, preplan=True)
-        p.ctx.plan_results["kv"] = self.kv.plan(p.kv, p.ctx)
+        for name, pool in self.pools.items():
+            p.ctx.plan_results[name] = pool.plan(p.steps[name], p.ctx)
         self.rope.plan(p.rope, p.ctx)
         p.ctx.is_preplan = False
-        self.kv.clear_preplan()
+        for pool in self.pools.values():
+            pool.clear_preplan()
         self.rope.clear_preplan()
 
     def plan(self, rids, bs: int | None = None, slot: int | None = None, preplan: bool = False):
@@ -140,48 +155,60 @@ class _Node:
         ctx = StepContext(request_ids=tuple(rids), graph_walk=WALK, slot=slot, capture=False, slot_lease=lease)
         ctx.set_padded_rids(padded)
         segments = tuple(Segment(r, "main", SPAN) for r in padded)
-        kv, rope = KVStep(segments=segments), PositionStep(segments=segments)
-        step = SubmoduleStep(steps={"kv": kv}, segments=list(segments))
-        assert self.kv.admit(kv, ctx).ok
+        steps, rope = {name: KVStep(segments=segments) for name in self.pools}, PositionStep(segments=segments)
+        step = SubmoduleStep(steps=steps, segments=list(segments))
+        for name, pool in self.pools.items():
+            assert pool.admit(steps[name], ctx).ok
         assert self.rope.admit(rope, ctx).ok
         if (bucket, slot) not in self._captured:
             # a capture's first plan builds the static buffers on the host
             self._captured.add((bucket, slot))
             first = StepContext(request_ids=padded, graph_walk=WALK, slot=slot, capture=True, slot_lease=lease)
-            first.plan_results["kv"] = self.kv.plan(kv, first)
+            for name, pool in self.pools.items():
+                first.plan_results[name] = pool.plan(steps[name], first)
             self.rope.plan(rope, first)
         captured = self.planner.capture_step(bucket, slot, step)
         ctx.resident = self.planner
         ctx.is_preplan = preplan
         self.planner.plan(step, ctx)
-        return SimpleNamespace(step=step, ctx=ctx, kv=kv, rope=rope, captured=captured, padded=padded,
-                               bucket=bucket, slot=slot)
+        return SimpleNamespace(step=step, ctx=ctx, steps=steps, kv=steps["kv"], rope=rope, captured=captured,
+                               padded=padded, bucket=bucket, slot=slot)
 
-    def step(self, rids, kept: dict[int, int], bs: int | None = None, slot: int | None = None, settle: bool = True):
+    def step(self, rids, kept: dict[int, int], bs: int | None = None, slot: int | None = None, settle: bool = True,
+             extra_kept: dict[str, dict[int, int]] | None = None):
         """One verify step of ``rids`` on a bucket of ``bs`` rows, its graph's addressing checked against the truth,
-        each row keeping ``kept[rid]`` of its block."""
+        each row keeping ``kept[rid]`` of its block in ``kv`` and ``extra_kept[pool][rid]`` in an extra pool (``kept``
+        by default)."""
         p = self.plan(rids, bs, slot)
-        step, ctx, kv, rope, captured, padded, bucket, slot = (
-            p.step, p.ctx, p.kv, p.rope, p.captured, p.padded, p.bucket, p.slot,
+        step, ctx, steps, rope, captured, padded, bucket, slot = (
+            p.step, p.ctx, p.steps, p.rope, p.captured, p.padded, p.bucket, p.slot,
         )
-        ctx.plan_results["kv"] = self.kv.plan(kv, ctx)
+        kept_in = {name: (extra_kept or {}).get(name, kept) for name in self.pools}
+        for name, pool in self.pools.items():
+            ctx.plan_results[name] = pool.plan(steps[name], ctx)
         self.rope.plan(rope, ctx)
         self.planner.flush(ctx.resident_plan)
         self.planner.gather(captured)
         self._check_addressing(rids, bucket, slot)
         if settle:
-            row_kept = torch.tensor([kept.get(r, 1) for r in padded])
-            self.kv.resident_settle(row_kept)
+            for name, pool in self.pools.items():
+                pool.resident_settle(torch.tensor([kept_in[name].get(r, 1) for r in padded]))
         self.planner.commit_in_graph(captured)
         # the handles first, as the engine commits them: the correction is held before the pool's commit
-        self.kv.defer_correct_len(counts := _Counts(self.clock, self.lag, {r: kept[r] for r in rids}))
-        self.rope.defer_correct_len(counts)
-        self.kv.commit(kv, ctx)
+        for name, pool in self.pools.items():
+            counts = _Counts(self.clock, self.lag, {r: kept_in[name][r] for r in rids})
+            pool.defer_correct_len(counts)
+            if name == "kv":
+                self.rope.defer_correct_len(counts)
+        for name, pool in self.pools.items():
+            pool.commit(steps[name], ctx)
         self.rope.commit(rope, ctx)
         self.planner.commit(step, ctx)
         self.clock.commits += 1
         for r in rids:
             self.truth[r] += kept[r]
+            for name, truth in self.extra_truth.items():
+                truth[r] += kept_in[name][r]
 
     def _check_addressing(self, rids, bucket: BucketKey, slot: int) -> None:
         state = self.kv._static_plan_state(slot, ("main", 0), bucket.num_tokens)
@@ -196,20 +223,22 @@ class _Node:
             assert offsets[i].tolist() == [a % self.page for a in at], f"row {rid}'s write offsets"
             assert positions[i].tolist() == at, f"row {rid}'s positions"
 
-    def device_len(self, rid: int) -> int:
-        tables = self.kv._resident
+    def device_len(self, rid: int, pool: str = "kv") -> int:
+        tables = self.pools[pool]._resident
         return int(tables.kv_len.view[self.planner.slot_of(rid), 0])
 
     def check_lengths(self) -> None:
-        """Each row's device length is the truth, and the host's runs ahead by the blocks not settled yet."""
-        tables = self.kv._resident
-        for rid, true in self.truth.items():
-            slot = self.planner.slot_of(rid)
-            stored = self.kv._streams[rid]["main"].stored_len
-            assert stored >= true
-            if slot is not None:
-                assert self.device_len(rid) == true
-                assert int(tables.host_len[slot]) == stored
+        """Each row's device length in each pool is that pool's truth, and the host's runs ahead by the blocks not
+        settled yet."""
+        for name, truths in (("kv", self.truth), *self.extra_truth.items()):
+            pool = self.pools[name]
+            for rid, true in truths.items():
+                slot = self.planner.slot_of(rid)
+                stored = pool._streams[rid]["main"].stored_len
+                assert stored >= true
+                if slot is not None:
+                    assert self.device_len(rid, name) == true, f"{name}: row {rid}'s device length"
+                    assert int(pool._resident.host_len[slot]) == stored
 
 
 @pytest.mark.parametrize("lag", [1, 2])
@@ -229,6 +258,43 @@ def test_random_acceptance_addresses_every_entry_from_the_device_length(lag, see
         node.check_lengths()
         # the last `lag` steps' corrections are held, none older
         assert len(node.kv._deferred._held) == min(i + 1, lag)
+
+
+@pytest.mark.parametrize("lag", [1, 2])
+def test_two_verifying_pools_each_advance_their_rows_by_what_they_kept(lag):
+    """Two arrays a step verifies, each keeping its own counts: each pool's settle has its own advance buffer, so
+    neither pool's rows move by the other's."""
+    node = _Node(lag, max_num_pages=256, extra=("draft",))
+    for rid, n in ((1, 3), (2, 6)):
+        node.prefill(rid, n)
+    steps = (({1: 1, 2: 4}, {1: 3, 2: 2}), ({1: 4, 2: 1}, {1: 1, 2: 4}), ({1: 2, 2: 2}, {1: 4, 2: 3}))
+    for kv_kept, draft_kept in steps:
+        node.step([1, 2], kv_kept, bs=2, extra_kept={"draft": draft_kept})
+        node.check_lengths()
+    assert (node.device_len(1), node.device_len(1, "draft")) == (3 + 7, 3 + 8)
+
+
+def test_a_rewrite_keeps_a_rows_device_length_only_in_the_pool_holding_its_correction():
+    """At lag 2 a row's correction is held in one pool and applied in another, whose stream a host-planned step then
+    grows: the rewrite that follows keeps the device's length in the first pool and writes the host's in the other."""
+    node = _Node(lag=2, extra=("draft",))
+    node.prefill(1, 5)
+    node.step([1], {1: 2}, extra_kept={"draft": {1: 3}})
+    draft = node.pools["draft"]
+    draft.apply_held_corrections()
+    assert node.planner.held() == {"kv": {1}}
+    # a host-planned step of 3 entries on the draft pool alone
+    segments = (Segment(1, "main", 3),)
+    ctx = StepContext(request_ids=(1,), graph_walk="prefill", slot=0, capture=False)
+    grown = KVStep(segments=segments)
+    assert draft.admit(grown, ctx).ok
+    ctx.plan_results["draft"] = draft.plan(grown, ctx)
+    draft.commit(grown, ctx)
+    node.planner.commit(SubmoduleStep(steps={"draft": grown}, segments=list(segments)), ctx)
+    node.extra_truth["draft"][1] += 3
+    node.step([1], {1: 1}, extra_kept={"draft": {1: 4}})
+    node.check_lengths()
+    assert (node.device_len(1), node.device_len(1, "draft")) == (5 + 2 + 1, 5 + 3 + 3 + 4)
 
 
 def test_a_rewrite_of_a_row_holding_a_correction_keeps_its_device_length():

@@ -1039,6 +1039,14 @@ class Engine:
             if not mgmt.submodule.reads_loopback(walk):
                 problems.append("its rows don't read their anchor off the device (device_loopback, "
                                 "MSTAR_DEVICE_LOOPBACK, a captured sampler)")
+            elif self._graph_runtime is not None:
+                # the worker gives a row that loops back none of the last step's routed outputs (`_verify_loops_back`)
+                read = mgmt.submodule.device_loopback.signal
+                edges = self._graph_runtime.get_consumed_edges(node_name, node_name, walk)
+                routed = sorted({name for name, _ in edges} - {read})
+                if routed:
+                    problems.append(f"its rows read {routed} routed off the last step beside their anchor {read!r}, "
+                                    "and a row that reads its anchor off the device is handed none of them")
             if planner is None or walk not in planner.walks:
                 problems.append("it doesn't run on resident tables (resident_walks, MSTAR_RESIDENT_PLANNING; the "
                                 "startup log says why)")
@@ -1046,6 +1054,10 @@ class Engine:
                 problems.append(f"its captures {hosted} still plan a resource on the host")
             if runner is None or runner.max_batch_size_for(walk) is None:
                 problems.append("a batch past its captures runs eager, on the host's lengths")
+            elif dropped := [key for key in runner.dropped_buckets if key.graph_walk == walk]:
+                # the scheduler still admits up to the sizes configured, and a batch with no capture runs eager
+                problems.append(f"its captures {dropped} failed, so a batch of their size runs eager, on the host's "
+                                "lengths")
             if problems:
                 raise RuntimeError(f"{node_name}: asynchronous verify on walk {walk!r} plans each step before the last "
                                    f"one's counts are on the host, and " + "; ".join(problems))
@@ -1054,12 +1066,12 @@ class Engine:
             logger.info("%s: verify steps on walk %r planned ahead, each correction due 2 commits after its step",
                         node_name, walk)
 
-    def apply_held_corrections(self, node_name: str) -> None:
-        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`). After an
-        admit refused for room, on every rank alike: planned ahead, every request holds its last step's correction not
-        due yet, so none can be moved to make room, and no step commits to make it due."""
-        for run in self._verify_runs.get(node_name, ()):
-            run.apply_held()
+    def apply_held_corrections(self, node_name: str) -> bool:
+        """Apply every verify correction ``node_name``'s arrays hold, due or not (`RewindRun.apply_held`), and say
+        whether one was held. After an admit refused for room, on every rank alike: planned ahead, every request holds
+        its last step's correction not due yet, so none can be moved to make room, and no step commits to make it
+        due."""
+        return any([run.apply_held() for run in self._verify_runs.get(node_name, ())])
 
     def cut_verify_step(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,

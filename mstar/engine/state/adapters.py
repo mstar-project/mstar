@@ -1488,30 +1488,44 @@ class RewindRun(VerifyRun):
         self._ctx = None
         self._settled = False
 
+    # whether a step has handed the resources a correction, after which the lag stays as it is
+    _corrected = False
+
     def set_lag(self, lag: int) -> None:
-        """Let each later step's correction fall due ``lag`` commits after its own. A correction already held keeps
-        its own."""
+        """Let each step's correction fall due ``lag`` commits after its own: set before the first one's (the engine
+        sets it after capture), since a correction held under one lag reads a landed table another lag's ring could
+        give a later step."""
         if lag < 1:
             raise ValueError(f"a verify step's correction falls due at an admit after its commit, and lag is {lag}")
+        if lag != self.lag and self._corrected:
+            raise RuntimeError(f"a verify run's lag moves from {self.lag} to {lag} after its steps' corrections began")
         self.lag = lag
 
-    def apply_held(self) -> None:
+    def apply_held(self) -> bool:
         """Apply every correction the array's resources hold, due or not, on every TP rank alike: after a refused
         admit, where at a lag past 1 the requests holding one not due can't be moved to make room, and no step commits
-        to make it due."""
-        self._kv.apply_held_corrections()
+        to make it due. Says whether the pool held one, which every rank's does alike."""
+        held = self._kv.apply_held_corrections()
         if self.handle.positions is not None:
             self.handle.positions.apply_held_corrections()
+        return held
 
     def begin(self, declared: ArrayStep, segments: Sequence[Segment], ctx) -> None:
         self._table = None
-        if not declared.verify:
-            return
         refusal = self.handle._refusal
+        # Past lag 1 a row's host length still counts the entries the verify steps before it may not keep; only a
+        # resident replay places a block off the device's.
+        on_host = self.lag > 1 and not ctx.capture and ctx.resident is None
+        if not declared.verify:
+            held = on_host and sorted({s.request_id for s in segments if not self._kv.settled(s.request_id)}, key=str)
+            if held:
+                raise refusal(f"a step planned on the host at lag {self.lag} of {held}, whose host lengths still "
+                              "count entries a verify step before it may not keep")
+            return
         if ctx.repeats > 1:
             raise refusal(f"a verify step whose capture replays {ctx.repeats} times, and its count table holds one "
                           "step's counts")
-        if self.lag > 1 and not ctx.capture and ctx.resident is None:
+        if on_host:
             raise refusal(f"a verify step planned on the host at lag {self.lag}: its rows' host lengths still count "
                           "the entries the steps before it may not keep, and only a resident replay places its block "
                           "off the device's")
@@ -1608,6 +1622,7 @@ class RewindRun(VerifyRun):
             # the resources' check that a row holds no correction its step's admit should have applied reads the
             # clock that admit read.
             counts = _Counts(table, self._number, self._segments[0].label, spans, rows, self, self.commits + self.lag)
+            self._corrected = True
             self._kv.defer_correct_len(counts)
             if self.handle.positions is not None:
                 self.handle.positions.defer_correct_len(counts)

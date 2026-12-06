@@ -180,9 +180,11 @@ class Qwen3Model(DeclaredDecoderModel):
         if not self._k:
             return super().get_graph_walk_graphs()
         # synchronous: each step is planned once the last one's runs are cut and routed; asynchronous: while it runs,
-        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`)
-        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
-                           async_scheduling=self.asynchronous)
+        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`). The loop's bound
+        # takes the scratch room a request's cap adds (`get_loop_caps`): the KV pool's room, not this bound, is what
+        # fits a reply under the context.
+        return media_walks(self.config.max_position_embeddings + self._scratch, self.encoders,
+                           text=self.TEXT_PROMPTS, async_scheduling=self.asynchronous)
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if not self._k:
@@ -205,8 +207,14 @@ class Qwen3Model(DeclaredDecoderModel):
         caps = super().get_loop_caps(**model_kwargs)
         if not self._k or self.get_max_output_tokens(**model_kwargs) <= 1:
             return caps
-        past = 2 * self._k + 1 if self.asynchronous else self._k
-        return {loop: cap + past for loop, cap in caps.items()}
+        return {loop: cap + self._scratch for loop, cap in caps.items()}
+
+    @property
+    def _scratch(self) -> int:
+        """Positions a drafting request's verify steps may write past its reply (`get_loop_caps`)."""
+        if not self._k:
+            return 0
+        return 2 * self._k + 1 if self.asynchronous else self._k
 
     def extra_checkpoints(self) -> tuple[str, ...]:
         # a cached prompt page holds the drafter's context too

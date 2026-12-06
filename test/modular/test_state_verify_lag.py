@@ -80,9 +80,10 @@ class _Node:
         self.kv.remove_request(rid)
         self.rope.remove_request(rid)
 
-    def open(self, rows: str = "ab", kept=None) -> SubmoduleStep:
+    def open(self, rows: str = "ab", kept=None, resident: bool = True) -> SubmoduleStep:
         """Admit and run a step of ``rows`` up to its commit: a verify step keeping ``kept[i]`` of row i's block of
-        SPAN, or with no ``kept`` a plain step adding one entry a row."""
+        SPAN, or with no ``kept`` a plain step adding one entry a row. Past lag 1 a step stands for one on resident
+        tables, or with no ``resident`` for one a walk off them plans on the host."""
         verify = kept is not None
         span = SPAN if verify else 1
         segments = tuple(Segment(rid, "main", span) for rid in rows)
@@ -94,7 +95,7 @@ class _Node:
         step.set_ctx(ctx)
         assert self.runner.admit(step).ok
         self.runner.plan(step)
-        if self.h.verify.lag > 1:
+        if self.h.verify.lag > 1 and resident:
             # past lag 1 a verify step places its block off the device's lengths, on resident tables: the pool here
             # plans on the host, and the handle begins as on a resident step
             ctx.resident = _RESIDENT
@@ -349,6 +350,33 @@ def test_past_lag_one_a_verify_step_planned_on_the_host_is_refused():
         h.verify.set_lag(0)
 
 
+def test_a_lag_stays_once_a_step_has_held_a_correction(monkeypatch):
+    """Commit c's landed table comes round again at commit c + lag: a correction held under lag 3 would find its table
+    taken by a step under lag 2."""
+    node = _Node(monkeypatch, lag=1)
+    node.h.verify.set_lag(3)
+    node.step()
+    node.h.verify.set_lag(2)
+    node.step(kept=[1, 2])
+    node.h.verify.set_lag(2)
+    with pytest.raises(RuntimeError, match="lag moves from 2 to 3 after its steps' corrections began"):
+        node.h.verify.set_lag(3)
+
+
+def test_past_lag_one_a_plain_step_planned_on_the_host_waits_for_its_rows_counts_to_fall_due(monkeypatch):
+    """A walk off the resident tables plans on the host, at a length that still counts the entries a verify step
+    before it may not keep, and would write past them: refused while a row's correction isn't due, run once it is."""
+    node = _Node(monkeypatch, lag=2)
+    node.step(kept=[1, 2])
+    with pytest.raises(ValueError, match=r"a step planned on the host at lag 2 of \['a', 'b'\]"):
+        node.open(resident=False)
+    node = _Node(monkeypatch, lag=2)
+    node.step(kept=[1, 2])
+    node.step()
+    node.close(node.open(resident=False))
+    assert (node.length("a"), node.length("b")) == (4 - 3 + 2, 4 - 2 + 2)
+
+
 def test_apply_held_settles_every_request_now_and_its_next_admit_applies_nothing_twice(monkeypatch):
     """A refused admit's way out at lag 2: every request holds its last step's correction not due yet, so none can be
     moved to make room, and no step commits to make it due."""
@@ -356,8 +384,9 @@ def test_apply_held_settles_every_request_now_and_its_next_admit_applies_nothing
     node.step(kept=[1, 3])
     node.step(kept=[2, 2])
     assert node.held() == [{"a", "b"}, {"a", "b"}] and node.kv.in_step("a")
-    node.h.verify.apply_held()
+    assert node.h.verify.apply_held(), "a refused batch asks again once its held corrections apply"
     assert node.held() == [] and not node.rope._deferred and not node.kv.in_step("a")
+    assert not node.h.verify.apply_held(), "nothing was held: the refusal makes room"
     assert (node.length("a"), node.length("b")) == (3, 5)
     node.step()
     node.step()

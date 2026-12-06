@@ -3139,11 +3139,14 @@ class KVManager(AttentionResource):
         with self._lock:
             self._deferred.hold(correction)
 
-    def apply_held_corrections(self) -> None:
-        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`)."""
-        if self._deferred:
-            with self._lock:
-                self._deferred.apply_all(self.correct_len)
+    def apply_held_corrections(self) -> bool:
+        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`), and say whether one
+        was held."""
+        if not self._deferred:
+            return False
+        with self._lock:
+            self._deferred.apply_all(self.correct_len)
+        return True
 
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
@@ -3537,6 +3540,12 @@ class KVManager(AttentionResource):
         if rid in self._dropped:
             return Residency.DROPPED
         return Residency.ON_HOST if self.is_offloaded(rid) else Residency.RESIDENT
+
+    def settled(self, rid: str) -> bool:
+        """Whether every verify correction ``rid`` holds is due (`HeldCorrections.settled`), so its host length reads
+        as it will once they apply."""
+        with self._lock:
+            return self._deferred.settled(rid)
 
     def in_step(self, rid: str) -> bool:
         """Whether a step or a read is in flight on ``rid``'s pages, or a verify step's correction of it waits for a
@@ -5774,7 +5783,8 @@ class KVManager(AttentionResource):
                 f"KV {self.name}: {rid}/{label} released {stream.released} tokens, "
                 "which a block table row can't address"
             )
-        tables.row(stream.stored_len, stream.page_indices, slot, row, writes, keep_len=rid in writes.held)
+        tables.row(stream.stored_len, stream.page_indices, slot, row, writes,
+                   keep_len=rid in writes.held.get(tables.key, ()))
 
     def resident_held(self) -> frozenset[int]:
         if not self._deferred:

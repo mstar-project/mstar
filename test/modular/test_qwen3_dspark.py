@@ -264,6 +264,15 @@ def test_a_verify_step_leaves_k_positions_of_room_under_the_context(ckpt):
     assert ahead.get_loop_caps(max_output_tokens=10) == {
         loop: cap + 7 for loop, cap in plain.get_loop_caps(max_output_tokens=10).items()
     }
+    # A budget of the whole context is in the loop's bound, which the conductor refuses a cap past (a 400) before it
+    # fits an unasked budget to the room the KV pool has: the scratch is room, not a bound on the reply.
+    from mstar.graph.base import Loop
+
+    whole = plain.config.max_position_embeddings
+    for model in (plain, drafting, ahead):
+        loop = model.get_graph_walk_graphs()["decode"]
+        assert isinstance(loop, Loop)
+        assert model.get_loop_caps(max_output_tokens=whole)[loop.name] <= loop.max_iters
 
 
 def test_the_prefix_root_names_the_drafters_checkpoint(ckpt):

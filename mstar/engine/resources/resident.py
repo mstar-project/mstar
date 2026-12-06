@@ -35,6 +35,7 @@ import threading
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from itertools import chain
+from types import MappingProxyType
 
 import numpy as np
 import torch
@@ -169,12 +170,14 @@ class ResidentWrites:
     that `flush` writes whole; ``cells`` and ``values`` are single cells, which
     ride the graph's own scatter. ``streams`` is each resource's stream, by
     resource key. ``held``: the requests whose length only the device knows
-    (`ResidentHooks.resident_held`)."""
+    (`ResidentHooks.resident_held`), by the resource key of the owner holding
+    them: a rewrite keeps a row's length cell only in that owner's tables."""
 
     __slots__ = ("streams", "rows", "cells", "values", "kv_len", "repeats", "held", "kept")
 
     def __init__(
-        self, streams: Mapping[str, ResidentStream], repeats: int = 1, held: frozenset[int] = frozenset(),
+        self, streams: Mapping[str, ResidentStream], repeats: int = 1,
+        held: Mapping[str, frozenset[int]] = MappingProxyType({}),
     ):
         self.repeats = repeats
         self.streams = streams
@@ -215,9 +218,10 @@ class ResidentBuffers:
     # each KV pool's stored lengths of the rows this step, by resource key: the
     # graph writes them, for what reads them after
     kv_len: dict[str, torch.Tensor]
-    # a verify step's entries each row keeps, which its settle writes in the
-    # graph and the KV commit advances the lengths by; None on a step of one entry a row
-    advance: torch.Tensor | None = None
+    # each verifying KV pool's entries each row keeps, by resource key, which the
+    # pool's settle writes in the graph and its commit advances the lengths by;
+    # empty on a step of one entry a row
+    advance: dict[str, torch.Tensor] = field(default_factory=dict)
     # the host row ``slots`` holds: a steady batch keeps one array, so no H2D and no compare
     staged: np.ndarray | None = None
     dirty: bool = False
@@ -529,20 +533,18 @@ class ResidentPlanner:
         if buffers is not None:
             buffers.staged = None
 
-    def held(self) -> frozenset[int]:
-        """The requests whose length only the device knows, over the owners (`ResidentHooks.resident_held`). Asked
-        outside the planner's lock, since an owner takes its own."""
-        held = frozenset()
-        for resource in self._owners:
-            more = resource.resident_held()
-            if more:
-                held = held | more
-        return held
+    def held(self) -> dict[str, frozenset[int]]:
+        """The requests whose length only the device knows, by the resource key of the owner holding them
+        (`ResidentHooks.resident_held`). Asked outside the planner's lock, since an owner takes its own."""
+        return {key: more for key, resource in zip(self._keys, self._owners, strict=True)
+                if (more := resource.resident_held())}
 
     def _build(self, rids: tuple[int, ...], key: tuple, streams: Mapping[str, ResidentStream], ctx) -> ResidentPlan:
         lease = ctx.slot_lease
         laps = PhaseLaps(f"{ctx.plan_phase}.resident.")
-        held = self.held()
+        # a request any owner holds a correction of keeps its slot; a rewrite keeps the length only that owner's has
+        held_by = self.held()
+        held = frozenset().union(*held_by.values()) if held_by else frozenset()
         with self._lock:
             self._plan_seq += 1
             seq = self._plan_seq
@@ -576,7 +578,7 @@ class ResidentPlanner:
             self._last_read[slots] = seq
             rows = [(rid, self._slot_of[rid]) for rid in taken]
         plan = ResidentPlan(
-            key, rids, slots, seq, self._commits, ResidentWrites(streams, ctx.repeats, held), taken, refreshed,
+            key, rids, slots, seq, self._commits, ResidentWrites(streams, ctx.repeats, held_by), taken, refreshed,
             repeats=ctx.repeats,
         )
         laps.lap("rows")
@@ -704,9 +706,12 @@ class ResidentPlanner:
                 )
         self._streams[bucket] = streams
         buffers = self.buffers(bucket, slot)
-        if buffers.advance is None and any(stream.span > 1 for stream in streams.values()):
-            # zero until a settle writes it (`KVManager.resident_settle`), which a verify step's capture must call
-            buffers.advance = torch.zeros(bucket.bs, dtype=torch.long, device=self.device)
+        for key in self._length_keys:
+            stream = streams.get(key)
+            if stream is not None and stream.span > 1 and not stream.reads and key not in buffers.advance:
+                # zero until the pool's settle writes it (`KVManager.resident_settle`), which a verify step's capture
+                # must call; one a pool, since two arrays may keep different counts
+                buffers.advance[key] = torch.zeros(bucket.bs, dtype=torch.long, device=self.device)
         self.captured_steps[bucket.graph_walk] = step
         return CapturedResidentStep(
             bucket, slot, buffers.slots, buffers, self._store, streams,
