@@ -15,7 +15,7 @@ Waypoint is an interactive world model. You give it a first image and controller
 <ModelGraphFigure
   nodes={[
     { name: "vae_encoder", role: "enc", walks: [{ name: "prime" }] },
-    { name: "dit", role: "llm", keeps: ["ring KV cache"],
+    { name: "dit", role: "llm", keeps: ["ring KV cache", "decoder history"],
       walks: [{ name: "prime" }, { name: "rollout", loop: "once per action", out: "video" }] },
   ]}
   edges={[{ from: "vae_encoder", to: "dit" }]}
