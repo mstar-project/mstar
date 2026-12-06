@@ -70,7 +70,7 @@ def test_init_dist_threads_timeout_into_world_and_every_subgroup(monkeypatch):
     # a lockstep instance no axis group spans gets a gloo group of its own,
     # which every warmup capture barrier waits on
     groups.node_to_instance_comm["llm"] = CommGroup(my_global_rank=0, my_group_rank=0, group_members=[0, 1, 2, 3])
-    groups.node_to_instance_groups["llm"] = frozenset({(0, 1, 2, 3)})
+    groups.node_to_routing_units["llm"] = frozenset({((0, 1, 2, 3),)})
     groups.dist_timeout_s = 3600
     groups.init_dist(device=torch.device("cpu"))
 

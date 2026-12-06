@@ -423,6 +423,8 @@ def test_the_startup_pool_check_holds_a_pool_to_what_its_admission_reserves(rebu
     assert kv._asks["r"] == (8 if reserves else 1), "a reserving request asks for its footprint, another its prompt"
 
     spec = KVSpec(resource_key="kv", nodes={NODE}, config=PagedKVConfig(**sizes, cpu_offload_pages=64 * host))
+    # the spec answers as the pool's admission decided
+    assert spec.reserves_footprint(rebuilds) == reserves
     policies = _model().rebuild_policies if rebuilds else dict
     model = make_model(get_node_resources=lambda: [spec], rebuild_policies=policies)
     config = {"max_concurrent_requests": 2}

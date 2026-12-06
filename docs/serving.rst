@@ -264,6 +264,11 @@ A config maps the model's computation-graph nodes to physical GPU ranks. The key
      - *(optional)* How many requests run at once. Requests past the cap wait in the
        conductor's queue, except a live call (open client input), which is refused with
        a 503.
+   * - ``max_output_tokens``
+     - *(optional)* The output budget of a request that sets no length of its own, where it is
+       below the model's default; like that default, it is cut to the context the prompt leaves.
+       A KV pool that reserves each request's footprint at admission reserves the prompt and this
+       budget, so it admits more requests at once than it would at the model's default.
    * - ``unpausable_outputs``
      - *(optional)* The output modalities a pause would break, such as ``[audio]``. A request
        that streams one of them reserves its whole KV footprint and is never preempted once it
@@ -601,8 +606,8 @@ cached pages. A single request opts out by sending ``prefix_cache=False``, which
 travels with its other ``model_kwargs``. Above one rank the cache stays off unless
 ``prefix_cache_tp: true`` is set as well: rank 0 then decides each hit and the other
 ranks adopt it. ``prefix_cache_tp`` can't be combined with ``cpu_offload_pages``, and the
-cache's nodes must run on one TP group, with no replicas and no walks placed on other
-ranks. Loading fails otherwise. A cache that keeps
+cache's walks must run on the same ranks (data-parallel replicas are fine; prefill and
+decode placed apart are not). Loading fails otherwise. A cache that keeps
 a sliding window (``AttentionConfig.sliding_window``) has no prefix cache yet: its
 ``prefix_cache`` goes off (logged at info), and a serving config that sets
 ``prefix_cache: true`` on it is refused.

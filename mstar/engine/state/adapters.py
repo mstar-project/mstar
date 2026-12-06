@@ -1411,6 +1411,12 @@ class Rewind(OpBinding):
     def resource(self, array: Array, key: str) -> str:
         return array.name
 
+    def rows(self, layout: Layout, span: int) -> Layout:
+        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, and a verify
+        block writes ``span`` entries from the kept length before the settle takes the rejected ones back, so a step
+        writes up to ``span - 1`` past them: scratch, which admission reserves."""
+        return replace(layout, scratch=max(layout.scratch, span - 1))
+
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         """Give ``handle`` the run of its verify steps over ``run``, the array's pool."""
         handle.verify = RewindRun(handle, run)
@@ -1577,6 +1583,14 @@ class Holes(OpBinding):
 
     def resource(self, array: Array, key: str) -> str:
         return array.name
+
+    def rows(self, layout: Layout, span: int) -> Layout:
+        """The rows a request's ``layout`` takes in the pool. Its growth counts the entries a row keeps, one a verify
+        step, and the pages keep each step's whole block of ``span``, its rejected entries as holes."""
+        return replace(
+            layout, growth=tuple((loop, slots * span) for loop, slots in layout.growth),
+            max_growth=None if layout.max_growth is None else layout.max_growth * span,
+        )
 
     def attach(self, handle: ArrayHandle, key: str, run: Any) -> None:
         handle.verify = HolesRun(handle, run)
@@ -3655,15 +3669,19 @@ class PagedStorage(Storage):
     ) -> "dict[str, LabelLayout]":
         """Each read's default binding gives the retention its pages keep, since a request has no setup. The
         bindings' checks ran when the specs were built. Under a window that releases, a request's layout is checked
-        to keep the array's other reads inside the window's sink."""
+        to keep the array's other reads inside the window's sink. A verifying array's layout counts the entries a row
+        keeps, and its verify binding gives the rows those take (`Rewind.rows`, `Holes.rows`)."""
         from mstar.model.base import LabelLayout
 
         kept = [
             (key, binding) for key, read in array.reads.items()
             if (binding := _default_binding(self, read)).keeps_window
         ]
+        verify = BINDINGS[self, Verify] if array.verify_span > 1 else None
         layouts = {}
         for label, layout in by_label.items():
+            if verify is not None:
+                layout = verify.rows(layout, array.verify_span)
             retention = None
             if kept or layout.kept_windows:
                 policies = {key: binding.retention(key, layout) for key, binding in kept}
