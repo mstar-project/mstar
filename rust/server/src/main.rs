@@ -261,6 +261,7 @@ async fn main() {
         ))
         .layer(axum::middleware::from_fn_with_state(refusals, refusals::count_refusals))
         .layer(cors)
+        .layer(axum::middleware::from_fn(drain_refused_body))
         .with_state(state);
 
     // Bind host: MSTAR_SERVER_HOST (the launcher forwards --host here);
@@ -480,6 +481,72 @@ async fn blocking<T: Send + 'static>(work: impl FnOnce() -> T + Send + 'static) 
 fn body_too_large() -> String {
     let mb = body_limit_mb();
     format!("request body is larger than the {mb} MiB limit (MSTAR_MAX_BODY_MB)")
+}
+
+/// How long `drain_refused_body` reads and drops a refused body before the 413
+/// goes out; a client still sending after that gets the reset.
+const DRAIN_REFUSED_BODY: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// A request body that goes back to `slot` when the handler drops it unread,
+/// for `drain_refused_body`.
+struct Returnable {
+    body: Option<Body>,
+    slot: Arc<std::sync::Mutex<Option<Body>>>,
+}
+
+impl axum::body::HttpBody for Returnable {
+    type Data = axum::body::Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match self.body.as_mut() {
+            Some(body) => std::pin::Pin::new(body).poll_frame(cx),
+            None => std::task::Poll::Ready(None),
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.body.as_ref().is_none_or(axum::body::HttpBody::is_end_stream)
+    }
+
+    // the declared length, which `DefaultBodyLimit` refuses before reading
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.body.as_ref().map_or_else(|| http_body::SizeHint::with_exact(0), axum::body::HttpBody::size_hint)
+    }
+}
+
+impl Drop for Returnable {
+    fn drop(&mut self) {
+        if let Some(body) = self.body.take().filter(|b| !axum::body::HttpBody::is_end_stream(b)) {
+            if let Ok(mut slot) = self.slot.lock() {
+                *slot = Some(body);
+            }
+        }
+    }
+}
+
+/// Reads and drops the rest of a body the route refused as too large (a 413)
+/// before the refusal goes out, for up to `DRAIN_REFUSED_BODY`. hyper closes a
+/// connection whose request bytes are unread, and a client still sending them,
+/// as most send the whole body before reading, then gets a reset or a broken
+/// pipe in place of the 413. Read to its end, the body leaves the connection
+/// clean. The Python frontend drains the same (`body_limit.py`).
+async fn drain_refused_body(req: Request<Body>, next: axum::middleware::Next) -> Response {
+    let slot = Arc::new(std::sync::Mutex::new(None));
+    let req = req.map(|body| Body::new(Returnable { body: Some(body), slot: slot.clone() }));
+    let resp = next.run(req).await;
+    if resp.status() == StatusCode::PAYLOAD_TOO_LARGE {
+        let unread = slot.lock().ok().and_then(|mut slot| slot.take());
+        if let Some(body) = unread {
+            let mut rest = body.into_data_stream();
+            let _ = tokio::time::timeout(DRAIN_REFUSED_BODY, async { while let Some(Ok(_)) = rest.next().await {} })
+                .await;
+        }
+    }
+    resp
 }
 
 /// A body read that stopped at its limit (`to_bytes` wraps `LengthLimitError`).

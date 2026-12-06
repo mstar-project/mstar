@@ -98,6 +98,35 @@ def test_chunked_body_over_limit_is_413(server):
     assert r.json()["error"]["code"] == 413
 
 
+@pytest.mark.parametrize("declared", [False, True], ids=["chunked", "content-length"])
+def test_a_refused_body_is_read_to_its_end_before_the_413(declared):
+    """The 413 closes the connection, and closed with request bytes unread it is reset: a client still sending its
+    body got a broken pipe in place of the 413. Drained, the connection closes clean (mstar-server's
+    ``drain_refused_body``, test_rust_messages.py over a socket)."""
+    import asyncio
+
+    from mstar.api_server.body_limit import BodyLimitMiddleware
+
+    async def route(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+
+    body = [{"type": "http.request", "body": b"x" * MIB, "more_body": i < 3} for i in range(4)]
+    events = []
+
+    async def receive():
+        events.append("read")
+        return body.pop(0)
+
+    async def send(message):
+        events.append(message.get("status", message["type"]))
+
+    headers = [(b"content-length", str(4 * MIB).encode())] if declared else []
+    scope = {"type": "http", "path": "/v1/chat/completions", "headers": headers}
+    asyncio.run(BodyLimitMiddleware(route, max_bytes=MIB)(scope, receive, send))
+    assert events == ["read"] * 4 + [413, "http.response.body"]
+
+
 def test_body_under_limit_reaches_the_route(server):
     r = server.post("/generate", data={"model_kwargs": "{"})
     assert r.status_code == 400

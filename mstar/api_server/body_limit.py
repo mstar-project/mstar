@@ -7,6 +7,8 @@ enforces the same variable with the same default (``DefaultBodyLimit``).
 """
 from __future__ import annotations
 
+import asyncio
+import contextlib
 import json
 import os
 import re
@@ -19,6 +21,9 @@ DEFAULT_MAX_BODY_MB = 128
 # about 330 MiB, so that route keeps its own larger file cap
 TRANSCRIPTIONS_PATH = "/v1/audio/transcriptions"
 _FORM_FIELDS_SLACK = 2**20
+# how long a refused body is read and dropped before the 413 goes out (`_drain`); a client still sending after that
+# gets the reset, as from mstar-server (``DRAIN_REFUSED_BODY``)
+DRAIN_REFUSED_BODY_S = 10.0
 
 
 def max_body_bytes() -> int:
@@ -78,6 +83,7 @@ class BodyLimitMiddleware:
                 except ValueError:
                     break
                 if declared > limit:
+                    await _drain(receive)
                     await _reject(send, path, limit)
                     return
                 break
@@ -85,13 +91,16 @@ class BodyLimitMiddleware:
         received = 0
         exceeded = False
         started = False
+        # the client has more of the body to send
+        more = True
 
         async def limited_receive():
-            nonlocal received, exceeded
+            nonlocal received, exceeded, more
             if exceeded:
                 raise BodyTooLargeError(limit)
             message = await receive()
             if message["type"] == "http.request":
+                more = message.get("more_body", False)
                 received += len(message.get("body", b""))
                 if received > limit:
                     exceeded = True
@@ -112,7 +121,22 @@ class BodyLimitMiddleware:
             if not exceeded:
                 raise
         if exceeded and not started:
+            if more:
+                await _drain(receive)
             await _reject(send, path, limit)
+
+
+async def _drain(receive) -> None:
+    """Read and drop the rest of a refused body, for up to `DRAIN_REFUSED_BODY_S`, before the 413 goes out. The 413
+    closes the connection, and closed with request bytes unread it is reset: a client still sending them, as most
+    send the whole body before reading, gets a broken pipe in place of the 413. mstar-server drains the same
+    (``drain_refused_body``)."""
+    async def rest():
+        while (message := await receive())["type"] == "http.request" and message.get("more_body", False):
+            pass
+
+    with contextlib.suppress(TimeoutError):
+        await asyncio.wait_for(rest(), DRAIN_REFUSED_BODY_S)
 
 
 async def _reject(send, path: str, limit: int) -> None:
