@@ -399,7 +399,7 @@ def _specs_by_key(model: Glm5NextModel) -> dict:
     return specs
 
 
-@pytest.mark.parametrize("name", ["glm5_next_tp8.yaml", "glm5_next_tp8_mtp.yaml"])
+@pytest.mark.parametrize("name", ["glm5_next_tp8.yaml", "glm5_next_tp8_mtp.yaml", "glm5_next_tp2_vision.yaml"])
 def test_serve_yaml_pages_cover_the_slot_pool(name):
     """Every slot can hold a full-length request without the KV pool refusing it (under MTP
     a request's rejected drafts take cache rows too)."""

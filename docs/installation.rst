@@ -183,9 +183,11 @@ Model families and some output formats need extra packages, exposed as pip *extr
      - V-JEPA 2 runtime: ``safetensors``, ``torchcodec``, ``huggingface-hub``,
        ``mooncake-transfer-engine`` (``vjepa2_ac`` also adds ``flashinfer-python``).
    * - ``.[glm]``
-     - GLM runtime: ``transformers``, ``flashinfer-python``, ``safetensors``,
-       ``huggingface-hub``, ``mooncake-transfer-engine``, and ``ninja``
-       (speeds up the JIT build of the vendored MoE align kernel).
+     - GLM runtime: ``transformers`` (5.17 or later, for GLM-5.3-Flash's image and
+       video processors), ``flashinfer-python``, ``safetensors``, ``huggingface-hub``,
+       ``mooncake-transfer-engine``, ``ninja`` (speeds up the JIT build of the vendored
+       MoE align kernel), ``Pillow`` (decodes uploaded images) and ``torchcodec``
+       (samples uploaded videos, with FFmpeg's shared libraries).
    * - ``.[waypoint]``
      - Index-hosted Waypoint dependencies: ``huggingface-hub``, ``safetensors``,
        and ``tensordict`` for reference validation (left out on Python 3.14, where its

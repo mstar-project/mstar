@@ -28,10 +28,12 @@ from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
 from mstar.model.keys import MIXED, PREFILL_TEXT
+from mstar.utils.h2d import to_device_nonblocking
 
 if TYPE_CHECKING:
     from mstar.communication.tensors import NameToTensorList
     from mstar.graph.base import TensorPointerInfo
+    from mstar.model.submodule_base import ARNodeInputs
 
 TEXT = "text"
 VIDEO = "video"
@@ -345,6 +347,39 @@ def as_uint8_chw(image, truncate: bool = False) -> torch.Tensor:
     return image[:3].contiguous()
 
 
+class BytePatchNormalizer(NamedTuple):
+    """Per-column ``mean`` and ``std`` that turn byte patches, cut by a Qwen-VL-style processor with
+    ``do_rescale=False, do_normalize=False``, into its normalized pixels (`normalize_byte_patches`): its fused
+    rescale and normalize, ``(x - mean / rescale) / (std / rescale)``, element for element. An intake ships the
+    bytes, a quarter of the floats, and the vision node normalizes them on its device."""
+
+    mean: torch.Tensor
+    std: torch.Tensor
+
+    @classmethod
+    def from_processor(cls, processor) -> BytePatchNormalizer:
+        """From the checkpoint's image processor; a patch's columns are channel-major (C x T x P x P)."""
+        scale = 1.0 / processor.rescale_factor
+        per_channel = processor.temporal_patch_size * processor.patch_size ** 2
+        return cls(
+            (torch.tensor(processor.image_mean) * scale).repeat_interleave(per_channel),
+            (torch.tensor(processor.image_std) * scale).repeat_interleave(per_channel),
+        )
+
+    def to(self, device: torch.device | str) -> BytePatchNormalizer:
+        return BytePatchNormalizer(self.mean.to(device), self.std.to(device))
+
+
+def normalize_byte_patches(pixel_values: torch.Tensor, normalizer: BytePatchNormalizer) -> torch.Tensor:
+    """Byte patches to the processor's float pixels, by ``normalizer`` on their device. Eager, not in a compiled
+    embed, so the arithmetic (a subtract, a true divide) is the processor's exactly."""
+    if pixel_values.dtype != torch.uint8:
+        # the intake ships bytes; anything else would skip normalization
+        raise ValueError(f"vision patches must be uint8, got {pixel_values.dtype}")
+    mean, std = normalizer
+    return (pixel_values.to(torch.float32) - mean) / std
+
+
 class MediaRun(NamedTuple):
     """One placeholder's run: ``tokens`` pads, read from encoder ``output``,
     with its ``grid`` (empty without one)."""
@@ -434,6 +469,10 @@ def expand_media_pads(
 
 # the step metadata key of a media walk's layout (`media_layout`)
 MEDIA_LAYOUT = "media_layout"
+# A media row's encoder rows in prompt order, and its tokens' mask of where they go (`prompt_media`), as its
+# ``tensor_inputs`` and its step's packed inputs (`pack_media`) carry them to the splice (`splice_media`)
+MEDIA_EMBEDS = "media_embeds"
+MEDIA_MASK = "media_mask"
 
 
 @dataclass(frozen=True)
@@ -478,6 +517,79 @@ def media_rows(layout: Mapping, length: int) -> tuple[torch.Tensor, list[MediaRu
         mask[offset:offset + tokens] = True
         runs.append(MediaRun(tokens, output, grid))
     return mask, runs
+
+
+def prompt_media(
+    layout: Mapping, length: int, inputs: Mapping[str, Sequence[torch.Tensor]], outputs: Sequence[str],
+) -> dict[str, torch.Tensor]:
+    """A whole media prompt as one row: ``MEDIA_EMBEDS``, the rows of its encoders' ``outputs`` (each the first tensor
+    of ``inputs`` under its name) in prompt order, and ``MEDIA_MASK``, the host mask of its ``length`` tokens they
+    replace, both laid out from its ``MEDIA_LAYOUT`` (`media_rows`): slices at host offsets, so no device sync. Empty
+    when no run takes a row.
+
+    Each output's row count, none when it is missing, is checked against the tokens its runs take, and the runs
+    against the tokens they mark, on host values only. A mismatch raises ``ValueError``, which fails this request
+    alone: a captured replay would otherwise splice in the previous step's rows, and any step the wrong ones."""
+    mask, runs = media_rows(layout, length)
+    unknown = {r.output for r in runs} - set(outputs)
+    if unknown:
+        raise ValueError(f"the prompt's media layout names {sorted(unknown)}, which no encoder of this node sends")
+    rows: dict[str, torch.Tensor] = {}
+    for output in outputs:
+        pads = sum(r.tokens for r in runs if r.output == output)
+        found = inputs[output][0].shape[0] if inputs.get(output) else 0
+        if found != pads:
+            raise ValueError(f"{output} has {found} rows for the prompt's {pads} pads")
+        if found:
+            rows[output] = inputs[output][0]
+    pads, marked = sum(r.tokens for r in runs), int(mask.sum())
+    if marked != pads:
+        # runs that overlap or end past the prompt: the splice would give some pads another run's rows
+        raise ValueError(f"the prompt's media layout places {pads} pads on {marked} of its {length} tokens")
+    if not rows:
+        return {}
+    if len(rows) == 1:
+        # one encoder's runs read its output whole, in order
+        (embeds,) = rows.values()
+    else:
+        # each run takes the next rows of its encoder's output, in prompt order; a run of no tokens takes none
+        # (its encoder may send none)
+        cursor = dict.fromkeys(rows, 0)
+        pieces = []
+        for r in runs:
+            if r.tokens:
+                at = cursor[r.output]
+                pieces.append(rows[r.output][at:at + r.tokens])
+                cursor[r.output] += r.tokens
+        embeds = torch.cat(pieces)
+    return {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
+
+
+def pack_media(inputs: Sequence[ARNodeInputs], device: torch.device) -> dict[str, torch.Tensor]:
+    """A step's ``MEDIA_EMBEDS``, its rows' in row order as `splice_media`'s cumulative mask count reads them, and its
+    ``MEDIA_MASK`` over the step's tokens on ``device``: one host mask and one copy. Each of the step's ``inputs``
+    holds a prompt's `prompt_media` in its ``tensor_inputs``, or a chunk's part of it
+    (`SampledTokenDecoder.split_inputs` cuts the embeds and the mask with the row), or none: a row without media (a
+    decode or text row) masks none of its ``input_seq_len`` tokens. The mask comes back even when no row has media,
+    all False, so a captured replay never splices in the rows a previous step left in its static buffer."""
+    embeds: list[torch.Tensor] = []
+    masks: list[torch.Tensor] = []
+    plain = 0
+    for row in inputs:
+        mask = row.tensor_inputs.get(MEDIA_MASK)
+        if mask is None:
+            plain += row.input_seq_len
+            continue
+        if plain:
+            masks.append(torch.zeros(plain, dtype=torch.bool))
+            plain = 0
+        masks.append(mask)
+        embeds.append(row.tensor_inputs[MEDIA_EMBEDS])
+    if plain or not masks:
+        masks.append(torch.zeros(plain, dtype=torch.bool))
+    out = {MEDIA_EMBEDS: embeds[0] if len(embeds) == 1 else torch.cat(embeds)} if embeds else {}
+    out[MEDIA_MASK] = to_device_nonblocking(masks[0] if len(masks) == 1 else torch.cat(masks), device)
+    return out
 
 
 def vision_encoder() -> MediaEncoder:

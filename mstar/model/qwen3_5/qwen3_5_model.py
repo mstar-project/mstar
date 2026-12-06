@@ -30,6 +30,7 @@ from mstar.model.keys import MIXED, PREFILL_TEXT
 from mstar.model.media_limits import read_image
 from mstar.model.multimodal import (
     VIDEO,
+    BytePatchNormalizer,
     PromptPart,
     as_uint8_chw,
     media_walk_names,
@@ -257,18 +258,11 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
             self._video_processor = video
         return self._video_processor
 
-    def pixel_normalizer(self) -> tuple[torch.Tensor, torch.Tensor]:
+    def pixel_normalizer(self) -> BytePatchNormalizer:
         """Per-column mean and std that turn the intake's byte patches into
-        the processors' normalized pixels: their fused rescale-and-normalize,
-        ``(x - mean / rescale) / (std / rescale)``, element for element. One
-        for images and videos, whose processors share it (`video_processor`)."""
-        processor = self.image_processor
-        scale = 1.0 / processor.rescale_factor
-        mean = torch.tensor(processor.image_mean) * scale
-        std = torch.tensor(processor.image_std) * scale
-        # a patch's columns are channel-major (C x T x P x P)
-        per_channel = processor.temporal_patch_size * processor.patch_size ** 2
-        return mean.repeat_interleave(per_channel), std.repeat_interleave(per_channel)
+        the processors' normalized pixels. One for images and videos, whose
+        processors share it (`video_processor`)."""
+        return BytePatchNormalizer.from_processor(self.image_processor)
 
     def load_image(self, filepath: str, device: str) -> TensorAndMetadata:
         """The decoded RGB image, left uint8 ``(C, H, W)``.

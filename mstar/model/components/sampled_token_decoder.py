@@ -72,7 +72,16 @@ from mstar.engine.resources.step import ResourceStep, Segment, SubmoduleStep
 from mstar.engine.state import ArrayStep, SampleStep, at_last_token, last_sampled, position, sample
 from mstar.model.components.token_step import TokenStepNode
 from mstar.model.keys import KV_CACHE, MIXED, PREFILL_TEXT, ROPE, SAMPLER
-from mstar.model.multimodal import MEDIA_LAYOUT, MediaEncoder, media_rows, media_walk_names, splice_media
+from mstar.model.multimodal import (
+    MEDIA_EMBEDS,
+    MEDIA_LAYOUT,
+    MEDIA_MASK,
+    MediaEncoder,
+    media_walk_names,
+    pack_media,
+    prompt_media,
+    splice_media,
+)
 from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
@@ -85,11 +94,6 @@ from mstar.model.submodule_base import (
 )
 from mstar.utils.h2d import to_device_nonblocking
 from mstar.utils.profiler import PHASE_PERIOD, PhaseLaps, phase_record
-
-# A media row's encoder rows in prompt order, and its tokens' mask of where
-# they go (`SampledTokenDecoder._media_inputs`)
-MEDIA_EMBEDS = "media_embeds"
-MEDIA_MASK = "media_mask"
 
 
 class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
@@ -363,50 +367,17 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         self, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList,
     ) -> ARNodeInputs:
         """A whole multimodal prompt as one row: its ids, and its encoders'
-        rows in prompt order (``MEDIA_EMBEDS``) with the mask of the tokens
-        they replace (``MEDIA_MASK``), both laid out from the row's
-        ``MEDIA_LAYOUT``: slices of the encoders' outputs at host offsets, so
-        no device sync.
-
-        Each medium's row count, none when its output is missing, is checked
-        against the tokens its runs take, on host values only; a mismatch
-        fails this request (a captured replay would otherwise splice in the
-        previous step's rows). A model placing its own positions
-        (`prompt_positions`) hands them over as ``custom_pos_ids``, and its
-        counter advance as the row's ``resource_step_info``; `declare_step`
-        passes that to the position resource, whose default (the token
-        count) would misplace everything after the first image.
+        rows with the mask of the tokens they replace (`prompt_media`, which
+        checks each medium's row count and fails this request on a mismatch).
+        A model placing its own positions (`prompt_positions`) hands them over
+        as ``custom_pos_ids``, and its counter advance as the row's
+        ``resource_step_info``; `declare_step` passes that to the position
+        resource, whose default (the token count) would misplace everything
+        after the first image.
         """
         ids = inputs["text_inputs"][0]
         layout = fwd_info.step_metadata.get(MEDIA_LAYOUT) or {}
-        mask, runs = media_rows(layout, ids.shape[0])
-        unknown = {r.output for r in runs} - {e.output for e in self._encoders}
-        if unknown:
-            raise ValueError(f"the prompt's media layout names {sorted(unknown)}, which no encoder of this node sends")
-        outputs: dict[str, torch.Tensor] = {}
-        for e in self._encoders:
-            pads = sum(r.tokens for r in runs if r.output == e.output)
-            rows = inputs[e.output][0] if inputs.get(e.output) else None
-            found = 0 if rows is None else rows.shape[0]
-            if found != pads:
-                raise ValueError(f"{e.output} has {found} rows for the prompt's {pads} pads")
-            if found:
-                outputs[e.output] = rows
-        if len(outputs) == 1:
-            # one encoder's runs read its output whole, in order
-            (embeds,) = outputs.values()
-        else:
-            # each run takes the next rows of its encoder's output, in prompt
-            # order; a run of no tokens takes none (its encoder may send none)
-            cursor = dict.fromkeys(outputs, 0)
-            pieces = []
-            for r in runs:
-                if r.tokens:
-                    at = cursor[r.output]
-                    pieces.append(outputs[r.output][at:at + r.tokens])
-                    cursor[r.output] += r.tokens
-            embeds = torch.cat(pieces) if pieces else None
-        media = {} if embeds is None else {MEDIA_EMBEDS: embeds, MEDIA_MASK: mask}
+        media = prompt_media(layout, ids.shape[0], inputs, [e.output for e in self._encoders])
         # the stream's counter is keyed by the worker's handle (AGENTS.md invariant 14)
         start = self.next_position(fwd_info.rid_handle)
         pos_ids, advance = self.prompt_positions(start, layout, ids.shape[0])
@@ -531,34 +502,13 @@ class SampledTokenDecoder(TokenStepNode, ARNodeSubmodule):
         return out
 
     def _pack_media(self, out: dict, graph_walk: str, inputs: list[ARNodeInputs]) -> None:
-        """A media step's ``MEDIA_EMBEDS``, its rows' in row order as the
-        forward's cumulative mask count reads them, and its ``MEDIA_MASK``: one
-        host mask and one copy, a row without media (a decode or text row)
-        masking nothing. Every step of a walk a media capture replays brings
-        the mask, zeros when no row has media, so a replay never splices in
-        the rows a previous step left in the static buffer."""
+        """A media step's ``MEDIA_EMBEDS`` and ``MEDIA_MASK`` (`pack_media`).
+        Every step of a walk a media capture replays brings the mask, zeros
+        when no row has media, so a replay never splices in the rows a previous
+        step left in the static buffer."""
         if graph_walk not in self._media_walks and not (graph_walk == MIXED and self._mixes_media):
             return
-        rows: list[torch.Tensor] = []
-        masks: list[torch.Tensor] = []
-        plain = 0
-        for inp in inputs:
-            mask = inp.tensor_inputs.get(MEDIA_MASK)
-            if mask is None:
-                plain += inp.input_seq_len
-                continue
-            if plain:
-                masks.append(torch.zeros(plain, dtype=torch.bool))
-                plain = 0
-            masks.append(mask)
-            rows.append(inp.tensor_inputs[MEDIA_EMBEDS])
-        if plain or not masks:
-            masks.append(torch.zeros(plain, dtype=torch.bool))
-        if rows:
-            out[MEDIA_EMBEDS] = rows[0] if len(rows) == 1 else torch.cat(rows, dim=0)
-        out[MEDIA_MASK] = to_device_nonblocking(
-            masks[0] if len(masks) == 1 else torch.cat(masks), out["input_ids"].device,
-        )
+        out.update(pack_media(inputs, out["input_ids"].device))
 
     def declare_step(
         self,

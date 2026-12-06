@@ -55,8 +55,8 @@ export const modelCards = [
     vendor: "Z.ai",
     logo: "https://cdn-avatars.huggingface.co/v1/production/uploads/62dc173789b4cf157d36ebee/i_pxzM2ZDo3Ub-BEgIkE9.png",
     href: "/models/glm",
-    blurb: "Text models on eight GPUs, with a long-context config for GLM-5.2.",
-    inputs: ["text"],
+    blurb: "Text models on eight GPUs, with a long-context config for GLM-5.2. GLM-5.3-Flash also reads images and video.",
+    inputs: ["text", "image", "video"],
     outputs: ["text"],
   },
   {
