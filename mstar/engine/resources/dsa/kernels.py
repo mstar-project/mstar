@@ -12,14 +12,34 @@ rounded to bf16), summed in fp32 and rounded to bf16, the reference's bf16 arith
 ``decode_scores`` / ``prefill_scores``: ``score[r, j] = sum_h w[r, h] * relu(q[r, h] . key_j)``
 over the pools row ``r`` sees (``(pos[r] + 1) // KP``), bf16 dots with fp32 accumulation.
 Columns past a row's pools are left unwritten: the top-k reads only ``[0, pools)``.
+
+The score kernels' counts (rows, pools, splits, a request's first page entry) change with every
+step and prompt chunk, and Triton would compile again for each new class of an integer (1, a
+multiple of 16, any other) or of a pointer's alignment, mid-request on a fresh cache. So none
+of them is specialized on (``do_not_specialize``); only the model's dims are constexprs.
 """
 from __future__ import annotations
+
+import functools
 
 import torch
 import triton
 import triton.language as tl
 
 from mstar.engine.resources.dsa.config import IndexRow
+
+# How many programs a score launch aims for, in waves of the GPU's SMs, so that few rows still
+# fill it: a row's pool blocks spread over splits until the grid reaches this. Swept on an H200
+# (132 SMs) at GLM-5.2's index sizes from 4 to 32 waves: 8 is within 3% of the fastest for every
+# decode step (1 to 128 rows, 8k to 128k context), where 16, near the former fixed 2048
+# programs, takes up to 23% longer at 1 to 4 rows of a long context, and within 10% for every
+# prefill chunk (64 to 2048 rows), where more waves win on long contexts and lose on short ones.
+_WAVES = 8
+
+
+@functools.cache
+def _num_sms(device_index: int) -> int:
+    return torch.cuda.get_device_properties(device_index).multi_processor_count
 
 
 @triton.jit
@@ -45,7 +65,7 @@ def _pool_keys_kernel(plane, pages, page_start, row_req, pos, ape,
     tl.store(plane + (page * PAGE + p % PAGE) * W + KEY + d, key.to(tl.bfloat16))
 
 
-@triton.jit(do_not_specialize=["splits"])
+@triton.jit(do_not_specialize=["max_pools", "splits"])
 def _decode_scores_kernel(q, w, plane, pages, page_start, row_req, pos, out, max_pools, splits,
                           NH: tl.constexpr, D: tl.constexpr, W: tl.constexpr, KEY: tl.constexpr,
                           KP: tl.constexpr, PAGE: tl.constexpr, BP: tl.constexpr):
@@ -71,7 +91,8 @@ def _decode_scores_kernel(q, w, plane, pages, page_start, row_req, pos, out, max
         tl.store(out + r.to(tl.int64) * max_pools + jj, sc, mask=live)
 
 
-@triton.jit(do_not_specialize=["splits"])
+@triton.jit(do_not_specialize=["start", "R", "max_pools", "splits"],
+            do_not_specialize_on_alignment=["pos"])  # a chunk's slice of the step's positions
 def _prefill_scores_kernel(q, w, plane, pages, start, pos, out, R, max_pools, splits,
                            NH: tl.constexpr, D: tl.constexpr, W: tl.constexpr,
                            KEY: tl.constexpr, KP: tl.constexpr, PAGE: tl.constexpr,
@@ -166,9 +187,8 @@ def decode_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages: 
     assert nh >= 16 and d >= 16 and q.is_contiguous() and w.is_contiguous()
     out = torch.empty(rows, max_pools, dtype=torch.float32, device=q.device)
     bp = 64
-    # enough programs to fill the GPU however few the rows: a long row's blocks spread out.
-    # A runtime argument: as a constexpr, every new count would compile mid-request
-    splits = max(1, min(triton.cdiv(max_pools, bp), triton.cdiv(2048, rows)))
+    splits = max(1, min(triton.cdiv(max_pools, bp),
+                        triton.cdiv(_WAVES * _num_sms(q.device.index), rows)))
     _decode_scores_kernel[(rows, splits)](
         q, w, plane, pages, page_start, row_req, pos, out, max_pools, splits,
         NH=nh, D=d, W=row.width, KEY=row.pool_key, KP=kp, PAGE=plane.shape[1],
@@ -187,8 +207,8 @@ def prefill_scores(q: torch.Tensor, w: torch.Tensor, plane: torch.Tensor, pages:
     out = torch.empty(rows, max_pools, dtype=torch.float32, device=q.device)
     br, bp = 4, 64
     blocks = triton.cdiv(rows, br)
-    # enough programs to fill the GPU, more splits for few rows (a runtime argument, as in decode_scores)
-    splits = max(1, min(triton.cdiv(max_pools, bp), triton.cdiv(1024, blocks)))
+    splits = max(1, min(triton.cdiv(max_pools, bp),
+                        triton.cdiv(_WAVES * _num_sms(q.device.index), blocks)))
     _prefill_scores_kernel[(blocks, splits)](
         q, w, plane, pages, start, pos, out, rows, max_pools, splits,
         NH=nh, D=d, W=row.width, KEY=row.pool_key, KP=kp, PAGE=plane.shape[1],
