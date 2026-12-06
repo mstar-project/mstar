@@ -690,7 +690,7 @@ def parse_args() -> BenchmarkConfig:
     # such argument, so passing it would be a TypeError rather than a no-op.
     extra = (
         {"model_id": args.model_id}
-        if args.model_id and model_type in (ModelType.QWEN3_5, ModelType.QWEN3_8) else {}
+        if args.model_id and model_type in (ModelType.QWEN3_5, ModelType.QWEN3_8, ModelType.QWEN3) else {}
     )
     if model_type == ModelType.BAGEL:
         model = model_type.inst(disable_cfg=args.disable_cfg, image_preprocess=args.bagel_image_preprocess)

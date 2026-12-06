@@ -1,0 +1,595 @@
+/* Model cards on the Supported models page (snippets/model-cards.jsx). */
+
+.mstar-cards {
+  margin: 12px 0 36px;
+}
+
+.mstar-cards-filters {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+  margin-bottom: 14px;
+}
+
+.mstar-cards-filters-label {
+  margin-right: 4px;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.mstar-cards-filter {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 11px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 999px;
+  background: transparent;
+  color: rgb(51, 65, 85);
+  font-size: 0.8rem;
+  font-weight: 600;
+  line-height: 1.5;
+  cursor: pointer;
+  transition: border-color 0.15s ease, background-color 0.15s ease, color 0.15s ease;
+}
+
+.mstar-cards-filter:hover {
+  border-color: #2f5597;
+}
+
+.mstar-cards-filter[aria-pressed="true"] {
+  border-color: #2f5597;
+  background: #2f5597;
+  color: #fff;
+}
+
+.mstar-cards-filter:focus-visible,
+.mstar-card:focus-visible {
+  outline: 2px solid #2f5597;
+  outline-offset: 2px;
+}
+
+.mstar-cards-count {
+  color: rgb(148, 163, 184);
+  font-size: 0.72rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.mstar-cards-filter[aria-pressed="true"] .mstar-cards-count {
+  color: rgba(255, 255, 255, 0.8);
+}
+
+.mstar-cards-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 14.5rem), 1fr));
+  gap: 12px;
+}
+
+.mstar-card {
+  display: flex;
+  min-width: 0;
+  flex-direction: column;
+  gap: 3px;
+  padding: 14px 16px 13px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 12px;
+  color: inherit;
+  text-decoration: none;
+  transition: border-color 0.15s ease, transform 0.15s ease;
+}
+
+.mstar-card:hover {
+  border-color: #2f5597;
+  transform: translateY(-1px);
+}
+
+.mstar-card-vendor {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin-bottom: 3px;
+  color: rgb(100, 116, 139);
+  font-size: 0.72rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.mstar-card-logo {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 22px;
+  overflow: hidden;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 6px;
+  background: #fff;
+}
+
+.mstar-card-logo[data-dark="true"] {
+  background: #14161a;
+}
+
+.mstar-card-logo img {
+  display: block;
+  width: 18px;
+  height: 18px;
+  margin: 0;
+  border-radius: 3px;
+  object-fit: contain;
+}
+
+.mstar-card-out {
+  display: inline-flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+}
+
+.mstar-card-name {
+  color: rgb(15, 23, 42);
+  font-size: 0.95rem;
+  font-weight: 650;
+  line-height: 1.35;
+}
+
+.mstar-card-blurb {
+  display: -webkit-box;
+  overflow: hidden;
+  color: rgb(71, 85, 105);
+  font-size: 0.8rem;
+  line-height: 1.5;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+
+.mstar-card-io {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px;
+  margin-top: auto;
+  padding-top: 9px;
+}
+
+.mstar-card-tag {
+  padding: 0 7px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 999px;
+  color: rgb(100, 116, 139);
+  font-size: 0.68rem;
+  font-weight: 600;
+  line-height: 1.6;
+}
+
+.mstar-card-tag--out {
+  border-color: #c9d7ee;
+  background: #eef3fa;
+  color: #1f3864;
+}
+
+.mstar-card-tag--out[data-current="true"] {
+  border-color: #2f5597;
+  background: #2f5597;
+  color: #fff;
+}
+
+.mstar-card-arrow {
+  color: rgb(148, 163, 184);
+  font-size: 0.75rem;
+}
+
+.dark .mstar-cards-filter,
+.dark .mstar-card,
+.dark .mstar-card-logo,
+.dark .mstar-card-tag {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.dark .mstar-cards-filter {
+  color: rgb(203, 213, 225);
+}
+
+.dark .mstar-cards-filter:hover,
+.dark .mstar-card:hover {
+  border-color: #7fa3dc;
+}
+
+.dark .mstar-cards-filter[aria-pressed="true"] {
+  border-color: #3b6bb8;
+  background: #3b6bb8;
+}
+
+.dark .mstar-card-name {
+  color: rgb(241, 245, 249);
+}
+
+.dark .mstar-card-blurb {
+  color: rgb(148, 163, 184);
+}
+
+.dark .mstar-card-vendor,
+.dark .mstar-card-tag {
+  color: rgb(148, 163, 184);
+}
+
+.dark .mstar-card-tag--out {
+  border-color: rgba(127, 163, 220, 0.35);
+  background: rgba(59, 107, 184, 0.18);
+  color: rgb(191, 210, 240);
+}
+
+.dark .mstar-card-tag--out[data-current="true"] {
+  border-color: #3b6bb8;
+  background: #3b6bb8;
+  color: #fff;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mstar-card,
+  .mstar-cards-filter {
+    transition: none;
+  }
+  .mstar-card:hover {
+    transform: none;
+  }
+}
+
+/* Figures (snippets/fig-*.jsx). Each part of a model has its own hue, drawn as a thin
+   outline over a faint tint of that hue. Connectors are thin blue lines. The tokens
+   switch with the site's dark mode, so one component serves both themes. */
+
+.mfig-wrap {
+  margin: 28px 0;
+}
+
+.mfig {
+  --fig-bg: #ffffff;
+  --fig-ink: #1d2433;
+  --fig-muted: #6b7280;
+  --fig-rule: #e6e8eb;
+  --fig-wire: #3b78bd;
+  --fig-grid: #eef0f2;
+  --fig-enc: #3d8a39;
+  --fig-enc-tint: rgba(61, 138, 57, 0.07);
+  --fig-llm: #23808a;
+  --fig-llm-tint: rgba(35, 128, 138, 0.08);
+  --fig-dec: #b25a41;
+  --fig-dec-tint: rgba(178, 90, 65, 0.07);
+  --fig-ctl: #8b95a3;
+  --fig-ctl-tint: rgba(139, 149, 163, 0.08);
+  --fig-s2: #8f98a3;
+  --fig-s3: #c3c9d0;
+  position: relative;
+  overflow-x: auto;
+  padding: 28px 28px 24px;
+  border: 1px solid var(--fig-rule);
+  border-radius: 16px;
+  background: var(--fig-bg);
+  color: var(--fig-ink);
+  font-size: 14px;
+  line-height: 1.35;
+}
+
+.dark .mfig {
+  --fig-bg: #0c0d0f;
+  --fig-ink: #e6e8eb;
+  --fig-muted: #959ca5;
+  --fig-rule: #24272b;
+  --fig-wire: #82bbe8;
+  --fig-grid: #1b1e21;
+  --fig-enc: #63ae4c;
+  --fig-enc-tint: rgba(99, 174, 76, 0.1);
+  --fig-llm: #3fa1a1;
+  --fig-llm-tint: rgba(63, 161, 161, 0.1);
+  --fig-dec: #c4664b;
+  --fig-dec-tint: rgba(196, 102, 75, 0.1);
+  --fig-ctl: #646b75;
+  --fig-ctl-tint: rgba(120, 128, 140, 0.09);
+  --fig-s2: #7d848d;
+  --fig-s3: #4a5058;
+}
+
+.mfig-caption {
+  margin-top: 10px;
+  color: rgb(100, 116, 139);
+  font-size: 0.85rem;
+  text-align: center;
+}
+
+.mfig-mono {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+.mfig-node {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 6px 12px;
+  border: 1px solid var(--c, var(--fig-ctl));
+  border-radius: 6px;
+  background: var(--t, var(--fig-ctl-tint));
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 12.5px;
+  white-space: nowrap;
+  transition: opacity 0.2s ease;
+}
+
+.mfig-node[data-role="enc"] { --c: var(--fig-enc); --t: var(--fig-enc-tint); }
+.mfig-node[data-role="llm"] { --c: var(--fig-llm); --t: var(--fig-llm-tint); }
+.mfig-node[data-role="dec"] { --c: var(--fig-dec); --t: var(--fig-dec-tint); }
+.mfig-node[data-role="ctl"] { --c: var(--fig-ctl); --t: var(--fig-ctl-tint); }
+
+.mfig-muted {
+  color: var(--fig-muted);
+}
+
+.mfig-wire {
+  color: var(--fig-wire);
+}
+
+.mfig-controls {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-bottom: 22px;
+}
+
+.mfig-button {
+  padding: 4px 11px;
+  border: 1px solid var(--fig-rule);
+  border-radius: 6px;
+  background: transparent;
+  color: var(--fig-muted);
+  font-size: 0.8rem;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color 0.15s ease, color 0.15s ease;
+}
+
+.mfig-button:hover {
+  color: var(--fig-ink);
+}
+
+.mfig-button[aria-pressed="true"] {
+  border-color: var(--fig-wire);
+  color: var(--fig-ink);
+}
+
+.mfig-button:focus-visible {
+  outline: 2px solid var(--fig-wire);
+  outline-offset: 2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .mfig-node, .mfig-button { transition: none; }
+}
+
+/* Mintlify gives every table cell a 150 px minimum, so a one-digit GPUs column takes
+   as much room as a description and four-column tables overflow the page. Let the
+   columns size to their content, break code in a cell only where it can't fit, and give
+   the last column, usually the description, room to read. In a three-column table (a
+   name, a default and a meaning), the name column keeps room for most names on one
+   line. The Deploy box and the figures hold no tables, so these rules miss them. */
+table td {
+  min-width: 0 !important;
+}
+
+table td code {
+  word-break: normal;
+  overflow-wrap: anywhere;
+}
+
+table:not(:has(th:nth-child(4))) td:first-child {
+  min-width: 15rem !important;
+}
+
+table:has(th:nth-child(3)):not(:has(th:nth-child(4))) td:nth-child(2) {
+  min-width: 7rem !important;
+}
+
+table td:last-child {
+  min-width: 11rem !important;
+}
+
+/* A table wider than the page scrolls sideways, and Mintlify shows its scrollbar only
+   on hover. Fade the side that has more columns past it, so the cut reads as more to
+   scroll. The overflow variables come from Mintlify's scroll area. */
+[data-component-part="scroll-area-viewport"]:has(table) {
+  mask-image: linear-gradient(to right, transparent,
+    #000 min(32px, var(--scroll-area-overflow-x-start, 0px)),
+    #000 calc(100% - min(32px, var(--scroll-area-overflow-x-end, 0px))), transparent);
+}
+
+/* The line under a recipe's title (snippets/recipe-summary.jsx). */
+.mstar-recipe-summary {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 16px;
+  margin: -4px 0 20px;
+}
+
+.mstar-recipe-summary .mstar-card-vendor {
+  margin: 0;
+}
+
+.mstar-recipe-summary .mstar-card-io {
+  margin: 0;
+  padding: 0;
+}
+
+/* The checkpoint and config picker on a recipe page (snippets/deploy-command.jsx). */
+.mstar-deploy {
+  margin: 12px 0 24px;
+  padding: 16px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 12px;
+}
+
+.dark .mstar-deploy {
+  border-color: rgba(255, 255, 255, 0.1);
+}
+
+.mstar-deploy-row {
+  display: grid;
+  grid-template-columns: 6.5rem minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+  margin-bottom: 10px;
+}
+
+.mstar-deploy-label {
+  padding-top: 5px;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+  font-weight: 600;
+}
+
+.mstar-deploy-options {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.mstar-deploy-gpus {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.mstar-deploy-gpu-row {
+  display: grid;
+  grid-template-columns: 3.75rem minmax(0, 1fr);
+  align-items: start;
+  gap: 8px;
+}
+
+.mstar-deploy-gpu-count {
+  padding-top: 5px;
+  color: rgb(148, 163, 184);
+  font-size: 0.75rem;
+  font-variant-numeric: tabular-nums;
+}
+
+.mstar-deploy-use {
+  margin: 4px 0 12px;
+  font-size: 0.875rem;
+}
+
+.mstar-deploy-use p {
+  margin: 0;
+}
+
+.mstar-deploy-layout {
+  color: rgb(100, 116, 139);
+}
+
+/* The terminal takes the colors of Mintlify's code blocks: white with a faint border
+   in light mode, near-black in dark mode, and the same text colors. */
+.mstar-deploy-code {
+  border: 1px solid rgba(10, 11, 12, 0.1);
+  border-radius: 10px;
+  background: #fff;
+}
+
+.dark .mstar-deploy-code {
+  border-color: rgba(255, 255, 255, 0.1);
+  background: rgb(11, 12, 14);
+}
+
+.mstar-deploy-code pre {
+  margin: 0;
+  padding: 2px 16px 14px;
+  overflow-x: auto;
+  background: transparent;
+  color: rgb(31, 35, 40);
+  font-size: 0.82rem;
+  line-height: 1.7;
+}
+
+.dark .mstar-deploy-code pre {
+  color: rgb(212, 212, 212);
+}
+
+.mstar-deploy-code-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 8px 10px 4px 16px;
+  color: rgb(100, 116, 139);
+  font-size: 0.72rem;
+}
+
+.dark .mstar-deploy-code-bar {
+  color: rgb(148, 163, 184);
+}
+
+.mstar-deploy-copy {
+  padding: 2px 9px;
+  border: 1px solid rgb(226, 232, 240);
+  border-radius: 6px;
+  background: transparent;
+  color: rgb(71, 85, 105);
+  font-size: 0.72rem;
+  cursor: pointer;
+}
+
+.mstar-deploy-copy:hover {
+  border-color: #2f5597;
+}
+
+.dark .mstar-deploy-copy {
+  border-color: rgba(255, 255, 255, 0.2);
+  color: rgb(203, 213, 225);
+}
+
+.dark .mstar-deploy-copy:hover {
+  border-color: rgba(255, 255, 255, 0.5);
+}
+
+/* The facts under the terminal wrap between items, and only a weights link too long for
+   a phone screen breaks inside. The request link keeps to the right end of its line. */
+.mstar-deploy-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 6px 16px;
+  margin: 10px 0 0;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+}
+
+.mstar-deploy-meta > code,
+.mstar-deploy-meta > span {
+  white-space: nowrap;
+}
+
+.mstar-deploy-meta > a {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.mstar-deploy-meta > :last-child {
+  margin-left: auto;
+}
+
+.mstar-deploy-meta a,
+.mstar-deploy-own a {
+  color: #2f5597;
+  font-weight: 600;
+}
+
+.mstar-deploy-own {
+  margin: 8px 0 0;
+  color: rgb(100, 116, 139);
+  font-size: 0.8rem;
+}
+
+.dark .mstar-deploy-meta a,
+.dark .mstar-deploy-own a {
+  color: #a9bce0;
+}

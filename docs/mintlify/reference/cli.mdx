@@ -3,7 +3,7 @@ title: "Launcher CLI"
 description: "Flags, defaults and exit codes for the model launcher, direct YAML launcher and Dynamo worker."
 ---
 
-Use `mstar serve` for a shipped model key or an edited copy of its config. For an explicit YAML without a launch key, use `mstar-serve`. Their transport and upload-directory defaults differ. Run `--help` on the installed command to check the interface for your version. [Configure a deployment](/serving)
+Use `mstar serve` for a shipped model key or an edited copy of its config. For an explicit YAML without a model key, use `mstar-serve`. Their transport and upload-directory defaults differ. Run `--help` on the installed command to check the interface for your version. [Configure a deployment](/serving)
 
 ## mstar serve {#serve}
 
@@ -13,8 +13,8 @@ mstar serve <model> [options]
 
 | Flag | Default | Meaning |
 |---|---|---|
-| `model` | required | Model key from [Supported models](/models). Required with `--config`. The YAML selects the model and the positional key selects startup examples. |
-| `--host` | `0.0.0.0` | Address to bind. An exported `MSTAR_SERVER_HOST` wins over it on `mstar-server`. |
+| `model` | required | Model key from [Supported models](/models). With `--config`, the YAML's `model` decides what runs, and this key only picks the example commands printed at startup. |
+| `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server`, the default HTTP frontend, binds to it instead. |
 | `--port` | `8000` | HTTP port. |
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
 | `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
@@ -47,7 +47,7 @@ The direct launcher reads the model from the YAML. Set `CUDA_VISIBLE_DEVICES` to
 | Flag | Default | Meaning |
 |---|---|---|
 | `--config` | required | Path to the deployment YAML. |
-| `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA network. On one machine pass `SHM`. |
+| `--tensor-comm-protocol` | `RDMA` | `RDMA` needs Mooncake and an RDMA-capable network card. Pass `SHM` to run without them ([Tensor transport](/serving#tensor-transport)). |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media, shared by every user on the host. |
 | `--mooncake-port` | `8080` | Accepted and ignored. Mooncake picks its own ports. |
 
@@ -87,12 +87,12 @@ The worker loads the deployment as `mstar-serve` does, runs its `warmup_requests
 | `--config` | required | Path to the deployment YAML. |
 | `--model-path` | required | Local Hugging Face snapshot directory that Dynamo's frontend builds the model card from. |
 | `--served-model-name` | the config's `model` | Name the model registers under, which clients send as `model`. |
-| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, realtime and tensor surfaces register on the same name with `_videos`, `_realtime` or `_tensor` appended. |
-| `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. On one machine pass `SHM`. |
+| `--namespace`, `--component`, `--endpoint` | `mstar`, `backend`, `generate` | The Dynamo endpoint, `<namespace>.<component>.<endpoint>`. Video, realtime and tensor endpoints register on the same name with `_videos`, `_realtime` or `_tensor` appended. |
+| `--tensor-comm-protocol` | `RDMA` | As on `mstar-serve`. |
 | `--socket-path-prefix` | a new `/tmp/mstar_<user>_*` directory | ZMQ IPC socket prefix. The default directory is removed at exit. |
 | `--upload-dir` | `/tmp/mstar_uploads` | Temporary directory for uploaded media. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--log-level` | `INFO` | `DEBUG`, `INFO`, `WARNING` or `ERROR`. |
 
-Dynamo registers the routes declared by the model’s OpenAI adapter, or the tensor interface for `pi05` and `vjepa2_ac`. If neither is available, as with `command_a_plus`, the worker exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
+Dynamo registers chat, speech, image, video and realtime routes, or the tensor interface for `pi05` and `vjepa2_ac`. Any other model, such as an ASR model or `command_a_plus`, exits after loading. The Dynamo frontend owns authentication. The openpi policy socket requires the standalone launcher. [Adapter coverage](/reference/http-api#openai-coverage) · [Authentication](/serving#api-key)
