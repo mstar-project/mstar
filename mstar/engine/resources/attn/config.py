@@ -35,6 +35,9 @@ class AttnBackend(Enum):
     FLASHINFER_MLA = "flashinfer_mla"
     # ROCm: AITER's Triton unified attention over the paged cache
     AITER = "aiter"
+    # Triton paged attention with a per-query distance bias and per-query sinks
+    # (`rel_bias.RelBiasAttentionManager`), which AUTO picks for an attention that declares either
+    REL_BIAS = "rel_bias"
 
 
 @dataclass
@@ -71,8 +74,15 @@ class AttentionConfig:
     layers: tuple[int, ...] | None = None
     # dtype the kernel is planned in; None takes the KV cache's, then the nodes'
     dtype: torch.dtype | None = None
+    # Each call passes a bias of this many distances per query and head, entry d added to the
+    # score of the key at distance d before the scale (`Attend.distance_bias`); None passes none.
+    distance_bias: int | None = None
+    # Each call passes one more logit per query and head, which joins the softmax and weighs no value.
+    sinks: bool = False
 
     def __post_init__(self) -> None:
+        if self.distance_bias is not None and (type(self.distance_bias) is not int or self.distance_bias <= 0):
+            raise ValueError("distance_bias must be a positive integer or None")
         if self.sliding_window is not None and (
             type(self.sliding_window) is not int or self.sliding_window <= 0
         ):
@@ -181,6 +191,10 @@ class AttentionSpec(NodeResourceSpec):
             self.config.dtype = parse_yaml_dtype(dtype)
 
 
+# the backends that read the pages of a pool group that keeps a window (`PagedKVConfig.keep_window`)
+WINDOW_POOL_BACKENDS = (AttnBackend.AUTO, AttnBackend.FLASHINFER, AttnBackend.REL_BIAS)
+
+
 def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceSpec]) -> list[str]:
     """Pool ``name``'s groups (`PagedKVConfig.keep_window`), from the attentions over it whose
     ``sliding_window`` is shorter than its ``max_seq_len`` (a longer one keeps every token),
@@ -221,9 +235,9 @@ def derive_kv_groups(name: str, cfg: KVConfig, specs: Mapping[str, NodeResourceS
         for key, reader in readers.items():
             if isinstance(reader, CrossAttentionSpec):
                 problems.append(f"keeps a window, whose pages cross attention {key!r} doesn't read")
-            elif reader.config.backend not in (AttnBackend.AUTO, AttnBackend.FLASHINFER):
+            elif reader.config.backend not in WINDOW_POOL_BACKENDS:
                 problems.append(
-                    f"keeps a window, whose pages only the flashinfer backend reads, "
+                    f"keeps a window, whose pages only the flashinfer and rel_bias backends read, "
                     f"not attention {key!r}'s {reader.config.backend.value}"
                 )
     if not paged:

@@ -40,7 +40,7 @@ PORTED = (
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
     "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
-    "mstar/model/components/mla.py", "mstar/model/qwen3",
+    "mstar/model/components/mla.py", "mstar/model/qwen3", "mstar/model/inkling2",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
@@ -175,6 +175,7 @@ _HOOKS = frozenset({
 # The handle hooks a ported scaffold node still writes itself, by file, class and method.
 OWN_HOOKS = {
     ("mstar/model/qwen3_5/submodules.py", "LLMSubmodule", "node_step"): "the GDN state's step, beside the KV cache's",
+    ("mstar/model/inkling2/submodules.py", "LLMSubmodule", "node_step"): "the conv Value's step, beside the KV cache's",
 }
 
 

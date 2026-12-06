@@ -821,8 +821,15 @@ deployment YAML tunes them under ``resources:`` (see :ref:`Step 6 <config-yaml>`
   tokens see. A keyed walk whose node doesn't take ``PrefixKeys.tensor``, as BAGEL's ``LLM`` on
   ``prefill_vit``, is checked per request instead: an ids span, or a digest span that shares its
   step, on such a walk fails the request.
-  ``Attend(q_heads=, scale=)`` is attention with the model's query heads, a multiple of
-  the entry's heads, at softmax scale ``scale``, ``head_dim ** -0.5`` when None.
+  ``Attend(q_heads=, scale=, distance_bias=, sinks=)`` is attention with the model's query heads, a
+  multiple of the entry's heads, at softmax scale ``scale``, ``head_dim ** -0.5`` when None. With
+  ``distance_bias=E``, each read also passes ``distance_bias``, ``(tokens, q_heads, E)``, whose entry
+  d adds to the score of the key at distance d before ``scale``, as the bounded KV's
+  ``distance_bias`` does, nothing past the last entry; with ``sinks=True``, each read passes
+  ``sinks``, ``(tokens, q_heads)``, one more logit per query that joins the softmax and weighs no
+  value. Either runs only on an array that keeps entries in pages, through ``Causal()`` or
+  ``Window(size)``, on the ``rel_bias`` backend, a Triton kernel over the paged pool (Inkling 2's
+  attention); every other storage refuses them at load.
   ``LatentAttend(q_heads=, scale=)`` is absorbed MLA over a ``LatentEntry``. The model folds
   the key up-projection into ``q``, passes each head's RoPE part as ``q_pe``, and applies the
   value up-projection to what the read returns. ``scale`` is the original query-key head dim's,
