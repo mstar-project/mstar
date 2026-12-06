@@ -20,7 +20,7 @@ from mstar.engine.resources import (
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
-from mstar.engine.state.adapters import node_handles, node_resources
+from mstar.engine.state.adapters import node_handles, node_resources, sampling_configs
 from mstar.engine.state.state_op import bind_state_ops
 from mstar.model.glm52.config import KV, SAMPLER, Glm52ModelConfig
 from mstar.model.glm52.tests.testing import close_step, open_step, per_request_outputs
@@ -135,12 +135,13 @@ class _Node:
         bind_state_ops(handles)
         submodule.bind_node_state(handles)
         self.inputs = []
-        # each request's configs, its sampler seeded as the conductor seeds it, one seed a request: a replay that read
-        # another row's seed would draw apart
+        # each request's configs as the conductor makes them (`sampling_configs`, `apply_conductor_config`), one seed a
+        # request: a replay that read another row's seed would draw apart
         self.overrides = {}
+        kwargs = {"temperature": temperature, "ignore_eos": True}
         for seed, rid in enumerate(prompts, start=1):
-            configs = model.get_request_resource_configs(
-                [], [], model_kwargs={"temperature": temperature, "ignore_eos": True},
+            configs = sampling_configs(
+                model.get_request_resource_configs([], [], model_kwargs=kwargs), model.declare_state(),
             )
             configs[SAMPLER].apply_conductor_config(seed=seed, resource_key=SAMPLER)
             self.overrides[rid] = configs
