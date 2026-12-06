@@ -5,6 +5,7 @@ their addresses, so they are sized to the bucket on first plan and never
 reallocated: a `torch.zeros` firing on a later, larger layout means a replay
 reads freed memory.
 """
+import sys
 from abc import ABC, abstractmethod
 from collections.abc import Sequence
 from dataclasses import dataclass
@@ -125,6 +126,11 @@ def gdn_kernel(name: str, device: torch.device):
     if name == "gated_delta_rule_mtp":
         from flashinfer.gdn_decode import gated_delta_rule_mtp
 
+        # the function is exported whether or not the kernel under it imported, which the module's flag says:
+        # amd-flashinfer 0.6.18 builds no CuTe kernels, and a call raises TypeError
+        if not getattr(sys.modules["flashinfer.gdn_decode"], "_MTP_AVAILABLE", True):
+            raise ImportError("flashinfer.gdn_decode exports gated_delta_rule_mtp, but the kernel under it didn't "
+                              "import (its _MTP_AVAILABLE is False)")
         return gated_delta_rule_mtp
     from flashinfer.gdn_decode import gated_delta_rule_decode_pretranspose
 
