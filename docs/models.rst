@@ -661,7 +661,7 @@ rows back and needs one more page a request:
      mtp_num_draft_tokens: 3
    resources:
      kv:
-       # 64 x ceil((2048 + 4) / 128) + 1; 79 latent planes of 576: ~12.7 GB/rank
+       # 64 x ceil((2048 + 2 x 4 - 1) / 128) + 1; 79 latent planes of 576: ~12.7 GB/rank
        max_num_pages: 1089
 
 **Long context.** The configs hold a request to ``index_topk``, 2048 tokens, where dense MLA
@@ -728,8 +728,8 @@ GLM-5.2 serves 256k (the model's own window is 1M; the pool is what 141 GB GPUs 
 
 With long context the pool holds about one full window and cannot evict or preempt: the
 index planes rule out ``cpu_offload_pages``. So a request is admitted only once the pages it
-can grow into, its prompt and its ``max_tokens`` (with a verify block's draft rows under MTP),
-fit beside the requests running, and the rest wait for those to finish. One with no
+can grow into, its prompt and its ``max_tokens`` (with two verify blocks under MTP, as the next
+step may be running when one stops), fit beside the requests running, and the rest wait for those to finish. One with no
 ``max_tokens`` takes the override's ``max_output_tokens``, where it would otherwise reserve the
 whole window; that is the pool's capacity policy until a running request's pages can be
 preempted to the host. With MTP as well, a verify step's rejected rows, latents and
