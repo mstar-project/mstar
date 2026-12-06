@@ -1430,7 +1430,8 @@ Qwen3-TTS notes
   without the package. The codec marks each request's chunk inside its own step, before
   the step commits, with the stream's own generator state, so a streamed utterance
   carries the same mark as a whole one. A stream's state takes about 63 KiB in the
-  ``watermark_state`` pool, which takes ``codec_state``'s ``max_slots``. The generator marks
+  ``watermark_state`` pool, which takes ``codec_state``'s ``max_slots``, a size ``codec_state``
+  takes from another pool included. The generator marks
   whole 320-sample frames, so a codec whose frame isn't a multiple of 320 samples fails
   startup with the watermark on. Qwen3-TTS's frame is 1,920 samples, six of them.
   At startup the engine captures the generator per chunk length of the codec
