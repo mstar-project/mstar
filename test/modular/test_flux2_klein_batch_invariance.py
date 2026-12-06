@@ -8,11 +8,13 @@ prompts and seeds; the SDPA/eager path is used.
 
 Two contracts. (1) Row independence: the same rows in another order, at the same batch size,
 must reproduce every row bit for bit — the same kernels run, so any difference is a cross-row
-leak (padding rows, spans, stacked scalars). (2) Batch size: a row inside a batch of four vs the
-row alone is reported per stage and per image; cuBLAS / cuDNN may pick other algorithms for
-another M (klein-4B measured bit-exact; Z-Image's dit differs from step 0 and lands near 39 dB
-after 8 steps with no leak: rows measured 39.3 / 30.7 / 37.4 / 33.1 dB), so this one is asserted
-only as a gross-error bound (>= 25 dB) and the printed numbers are the measurement.
+leak (padding rows, spans, stacked scalars). The text encoder and the denoiser are checked this
+way. (2) Batch size: a row inside a batch of four vs the row alone is reported per stage and
+per image; cuBLAS / cuDNN / hipBLASLt may pick other algorithms for another M (klein-4B's text
+encoder measured bit-exact on cuBLAS and up to 128 abs apart on hipBLASLt; Z-Image's dit
+differs from step 0 and lands near 39 dB after 8 steps with no leak: rows measured
+39.3 / 30.7 / 37.4 / 33.1 dB), so for the text encoder and the denoiser this one is asserted
+only as a gross-error bound on the image (>= 25 dB) and the printed numbers are the measurement.
 
 Skips without CUDA or without the checkpoint (``FLUX2_KLEIN_REPO``, default 4B) in the HF cache.
 Run with ``NVIDIA_TF32_OVERRIDE=0 CUBLAS_WORKSPACE_CONFIG=:4096:8`` for repeatable kernels.
@@ -34,7 +36,6 @@ from mstar.model.flux2_klein.config import DENOISE_LOOP, Flux2KleinConfig
 from mstar.model.flux2_klein.flux2_klein_model import IMAGE_EDIT_WALK, IMAGE_GEN_WALK, Flux2KleinModel
 from mstar.model.flux2_klein.submodules import IMAGE_INPUTS, LATENTS, REF_LATENTS, TEXT_EMBEDS
 from mstar.model.submodule_base import ModelInputsFromEngine
-from mstar.platforms import current_platform
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 MODEL_REPO = os.environ.get("FLUX2_KLEIN_REPO", "black-forest-labs/FLUX.2-klein-4B")
@@ -117,10 +118,10 @@ def _psnr(a: torch.Tensor, b: torch.Tensor) -> float:
     return math.inf if mse == 0 else 20 * math.log10(255.0) - 10 * math.log10(mse)
 
 
-def _encode(model, subs, batched: bool) -> list[torch.Tensor]:
+def _encode(model, subs, batched: bool, prompts=PROMPTS) -> list[torch.Tensor]:
     """Per-prompt ``[1, 512, joint_dim]`` embeddings, from one stacked call or one call per prompt."""
     text = subs["text_encoder"]
-    rows = [text.prepare_inputs(IMAGE_GEN_WALK, None, {TEXT_INPUTS: [model.tokenize(p)]}) for p in PROMPTS]
+    rows = [text.prepare_inputs(IMAGE_GEN_WALK, None, {TEXT_INPUTS: [model.tokenize(p)]}) for p in prompts]
     with torch.inference_mode():
         if batched:
             return _encode_rows(text, IMAGE_GEN_WALK, rows)
@@ -190,14 +191,36 @@ def single(model, subs) -> dict:
     return {"embeds": embeds, "steps": steps, "images": _decode(model, subs, steps[-1], batched=False)}
 
 
+def test_text_encoder_rows_are_independent_of_their_neighbours(model, subs):
+    """Same batch size, other neighbours: every row's embedding must come back bit for bit, with the prompts in
+    another order and with the row's own prompt in every row (which also catches a leak no reordering changes, such
+    as a mask or scale shared by the batch). Every prompt pads to the same length, so the same kernels run."""
+    perm = [3, 1, 0, 2]
+    straight = _encode(model, subs, batched=True)
+    shuffled = _encode(model, subs, batched=True, prompts=[PROMPTS[j] for j in perm])
+    worst = max(_max_abs(straight[j], shuffled[perm.index(j)]) for j in range(len(perm)))
+    print(f"text embeds, permuted stack vs stack: max_abs={worst:.3e}")
+    for j in range(len(perm)):
+        assert torch.equal(straight[j], shuffled[perm.index(j)]), f"prompt {j}'s embedding depends on its neighbours"
+    for j, prompt in enumerate(PROMPTS):
+        copies = _encode(model, subs, batched=True, prompts=[prompt] * len(PROMPTS))
+        print(f"text embeds, prompt {j} among copies of itself vs stack: "
+              f"max_abs={_max_abs(straight[j], copies[j]):.3e}")
+        assert torch.equal(straight[j], copies[j]), f"prompt {j}'s embedding depends on the other prompts in its batch"
+
+
 def test_text_encoder_rows_match_single_requests(model, subs, single):
-    if current_platform.is_rocm():
-        pytest.skip("hipBLASLt GEMM rows depend on M, stacked vs alone measured 128 abs on MI300X")
+    """A prompt encoded in a stack of four vs alone, through to the image: each row's denoise and decode run
+    alone on the stacked embedding, so only the encoder's batch size differs."""
     batched = _encode(model, subs, batched=True)
-    worst = max(_max_abs(b, s) for b, s in zip(batched, single["embeds"], strict=True))
-    print(f"text embeds, stacked [{len(PROMPTS)}, 512] vs alone: max_abs={worst:.3e}")
-    for b, s in zip(batched, single["embeds"], strict=True):
-        torch.testing.assert_close(b, s, rtol=1e-2, atol=1e-2)
+    per_row = [f"{_max_abs(b, s):.1e}" for b, s in zip(batched, single["embeds"], strict=True)]
+    print(f"text embeds, stacked [{len(PROMPTS)}, 512] vs alone, max_abs per row: {per_row}")
+    steps = _trajectory(subs, batched, "t", batched=False)
+    images = _decode(model, subs, steps[-1], batched=False)
+    psnrs = [_psnr(img, ref) for img, ref in zip(images, single["images"], strict=True)]
+    for i, psnr in enumerate(psnrs):
+        print(f"row {i} (seed {SEEDS[i]}): image PSNR from stacked-encoder embeds vs alone = {psnr:.2f} dB")
+    assert min(psnrs) >= MIN_BATCH_PSNR_DB, f"encoder batch-size numerics beyond a kernel-selection effect: {psnrs}"
 
 
 def test_denoise_rows_are_independent_of_their_neighbours(subs, single):
