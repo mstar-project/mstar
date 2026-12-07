@@ -271,25 +271,19 @@ async def responses(raw_request: Request):
     return result  # serving_responses builds the streaming response
 
 
-# The agent routes take POST alone; another method is their 405, in each protocol's
-# shape, as mstar-server answers it, rather than the framework's {"detail": ...}.
-_NOT_POST = ["GET", "HEAD", "PUT", "PATCH", "DELETE", "OPTIONS", "TRACE"]
-
-
-def _not_allowed(response: JSONResponse) -> JSONResponse:
+def method_not_allowed(path: str) -> JSONResponse | None:
+    """An agent route's 405 for a method it does not take, in its protocol's shape, as
+    mstar-server answers it, rather than the framework's ``{"detail": ...}``; None off
+    those routes. It answers the framework's 405 (``entrypoint.http_exception``), as a
+    method router's fallback does in mstar-server, so no route serves it."""
+    if path in ("/v1/messages", "/v1/messages/count_tokens"):
+        response = _anthropic_error(405, "Method Not Allowed")
+    elif path == "/v1/responses":
+        response = _error(405, "Method Not Allowed")
+    else:
+        return None
     response.headers["allow"] = "POST"
     return response
-
-
-@router.api_route("/v1/messages", methods=_NOT_POST, include_in_schema=False)
-@router.api_route("/v1/messages/count_tokens", methods=_NOT_POST, include_in_schema=False)
-async def messages_method_not_allowed():
-    return _not_allowed(_anthropic_error(405, "Method Not Allowed"))
-
-
-@router.api_route("/v1/responses", methods=_NOT_POST, include_in_schema=False)
-async def responses_method_not_allowed():
-    return _not_allowed(_error(405, "Method Not Allowed"))
 
 
 @router.post("/v1/audio/speech")
