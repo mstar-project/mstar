@@ -27,11 +27,10 @@ The Python HTTP frontend is being retired in favor of the Rust one (`rust/server
 
 ### Documentation
 
-During the Mintlify migration, `docs/*.rst` remains the canonical source. If a guide
-has a counterpart in `docs/mintlify/`, update its `.rst` and `.mdx` files in the
-same PR, including model, resource, installation, and environment-variable changes.
-See [the Mintlify contributor guide](docs/mintlify/CONTRIBUTING.md) for preview and
-validation commands. The generated Python API reference remains on Sphinx.
+The pages in `docs/mintlify/` are the only documentation source. Update the relevant MDX
+page in the same PR as model, resource, installation, and environment-variable changes.
+See [the Mintlify contributor guide](docs/mintlify/CONTRIBUTING.md) for the writing rules
+and the preview and validation commands. Document public client methods in the [SDK reference](docs/mintlify/api.mdx).
 
 ### Automated review
 

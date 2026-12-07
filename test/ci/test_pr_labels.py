@@ -82,9 +82,9 @@ class TestPrLabels(unittest.TestCase):
         self.assertEqual(labels, {"model/many", "size/XS"})
 
     def test_docs_and_tests_label_only_alone(self):
-        self.assertEqual(labels_for([changed("docs/models.rst", 30)], ALIASES),
+        self.assertEqual(labels_for([changed("docs/mintlify/models.mdx", 30)], ALIASES),
                          {"area/docs", "size/S"})
-        self.assertEqual(labels_for([changed("docs/models.rst", 30), changed("test/modular/test_x.py", 500),
+        self.assertEqual(labels_for([changed("docs/mintlify/models.mdx", 30), changed("test/modular/test_x.py", 500),
                                      changed("mstar/api_server/app.py", 12)], ALIASES),
                          {"area/api", "size/XS"})
 

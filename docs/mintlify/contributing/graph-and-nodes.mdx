@@ -82,6 +82,34 @@ The consumer’s buffer assembles each chunk. An audio codec that needs neighbor
 
 A connection from `CLIENT` declares input that keeps arriving from the caller, such as microphone audio. Tensors that `process_prompt` returns under that edge name are the stream’s first chunk. Implement `process_stream_chunk` to turn each later append into tensor lists by edge name, or declare `ClientAudio` on every client stream to let the data worker decode the appends. A consumer that has already processed its last data can receive an empty final chunk. Its completion path must still finish the partition. [Client streaming interface](https://github.com/mstar-project/mstar/blob/main/mstar/model/base.py) · [Topology](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/topology.py)
 
+### Let the producer choose the consumer’s walk {#producer-triggered-walks}
+
+A consumer’s walk plan, chosen at ingest, normally decides which walk it runs. When the consumer has to keep pace with the producer instead, let the producer choose the walk its streamed items run under. Use this rather than another way of keeping two partitions in step.
+
+Set the same `consumer_walk` function on every connection into the consumer. Those connections must all come from one producer partition and use a `FixedChunkPolicy`, because a chunk runs under one walk. A connection from `CLIENT` can’t set one. The conductor checks these at startup.
+
+The producer’s worker calls the function for each row of a pass that emits on those edges. It passes a `ProducerWalkCtx` with the walk the row ran (`producer_walk`), the node that just finished (`node`), the iteration of each dynamic loop the pass is in (`loop_iters`) and the producer’s `CurrentForwardPassInfo` (`fwd_info`). The items the row streams run under the walk the function returns. The worker reuses one context for every call, so don’t keep a reference to it. Qwen3-Omni’s Talker runs `talker_prefill` for the Thinker’s prefill, `talker_last_prefill` for its first decode iteration and `talker_decode` after that:
+
+```python
+from mstar.streaming.topology import Connection, ProducerWalkCtx
+
+def _talker_walk(ctx: ProducerWalkCtx) -> str:
+    if ctx.producer_walk != "thinker_decode":
+        return "talker_prefill"
+    first = ctx.loop_iters.get("thinker_decode_loop", 0) == 0
+    return "talker_last_prefill" if first else "talker_decode"
+
+# in get_partition_topology, and the same on the thinker_mask connection
+Connection(
+    from_partition="Thinker", to_partition="Talker",
+    edge_name="thinker_states",
+    chunk_policy_factory=_thinker_to_talker_policy,
+    consumer_walk=_talker_walk,
+)
+```
+
+The consumer’s worker switches to a chunk’s walk only when no pass of the partition is under way, and the conductor follows the walk each pass reports. The partition’s walk plan must list every walk the function can return, and a report of a walk the plan doesn’t run fails the request. The conductor moves past a step on its first report when the step is the plan’s last, or when the next step takes inputs the conductor sends. Make such a step report once, as a walk with a `Loop` does when the loop ends. A step that takes inputs from the conductor starts when they arrive. The conductor sends them after the step before it reports, as it sends `talker_decode` its first input after `talker_last_prefill` has run. [Qwen3-Omni](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_omni/qwen3_omni_model.py)
+
 ## Check a port {#check-a-port}
 
 Run the [checklist](/adding_models#checklist), and also exercise an intake error and each output modality the model claims. Test graph declarations before loading a checkpoint, in dummy mode, where `get_submodule` returns `None`. A model serving an OpenAI route needs an adapter class in [`ADAPTER_REGISTRY`](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/openai/adapters.py) and a matching one in the [Rust frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/adapters/mod.rs). Use the [adapter parity suite](https://github.com/mstar-project/mstar/blob/main/test/rust/test_rust_openai_adapters.py) for the routes you added.
