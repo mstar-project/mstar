@@ -338,16 +338,22 @@ def test_mstar_server_refuses_to_start_glm_chat_without_a_prompt_limit(facts):
 
 # ── the reply comes back as the Python chat route split it ──────────────────
 
+# the error chunk a failing engine sends: its text and status
+ENGINE_FAILED = (b"engine failed", 500)
+
+
 class _GlmStub(_StubAPIServer):
     """The data plane answering each submission with ``reply``'s bytes, a
     token a chunk with the prompt's 11, then the ``usage`` chunk; or an
-    ``error`` chunk in place of the rest when ``fail_after`` chunks are out.
-    A reply the frontend should end itself (``ends_early``) waits for its
-    abort instead of a usage chunk, so the abort finds the submission live."""
+    ``error`` chunk in place of the rest when ``fail_after`` chunks are out,
+    its text and status ``error``. A reply the frontend should end itself
+    (``ends_early``) waits for its abort instead of a usage chunk, so the
+    abort finds the submission live."""
 
     def __init__(self):
         super().__init__()
         self.reply, self.finish, self.fail_after, self.ends_early = [b"ok"], "stop", None, False
+        self.error = ENGINE_FAILED
         self.outcomes = {}
         self.finished = set()
 
@@ -363,7 +369,7 @@ class _GlmStub(_StubAPIServer):
 
         for i, data in enumerate(self.reply):
             if i == self.fail_after:
-                yield _Chunk("error", b"engine failed", {"status": 500})
+                yield _Chunk("error", self.error[0], {"status": self.error[1]})
                 return
             yield _Chunk("text", data, num_tokens=1, prompt_tokens=11)
         if self.ends_early:
@@ -701,6 +707,44 @@ def test_a_plain_chat_stream_that_fails_ends_as_a_glm_one():
     assert ((status_rs, events), outcomes) == (_normalized(status, data, True), py_outcomes)
 
 
+def _refused_in_the_data_worker(exc: Exception) -> tuple[bytes, int]:
+    """The text and status of the error chunk the data worker sends for a request it refuses at intake
+    (``PreprocessWorkerThread._fail_request``), without its thread."""
+    import queue
+
+    from mstar.api_server.data_worker import PreprocessWorkerThread
+
+    worker = type("_Intake", (), {"_fail_request": PreprocessWorkerThread._fail_request})()
+    worker.out_queue = queue.Queue()
+    worker._fail_request("r1", exc, "preprocessing", abort=False, intake=True)
+    chunk = worker.out_queue.get_nowait()
+    return chunk.data, chunk.metadata["status"]
+
+
+def test_a_prompt_the_data_worker_refuses_is_a_400_in_its_own_words_on_every_route():
+    """A prompt past the model's limit is refused in the data worker (the GLMs' ``process_prompt``), before any
+    output: chat, Messages and Responses answer a 400 with the refusal as it was raised, alike on both
+    frontends, streamed too."""
+    refusal = "prompt is 70000 tokens; GLM-5.3 is served with at most 65536"
+    question = [{"role": "user", "content": "weather in Paris?"}]
+    routes = {
+        "/v1/chat/completions": _chat("glm5_next"),
+        "/v1/messages": {"model": "glm5_next", "max_tokens": 256, "messages": question},
+        "/v1/responses": {"model": "glm5_next", "input": question},
+    }
+    stub = _GlmStub()
+    stub.reply, stub.fail_after, stub.error = [b"ok"], 0, _refused_in_the_data_worker(ValueError(refusal))
+    with _glm_stack("glm5_next", stub) as (port, _upload):
+        for path, body in routes.items():
+            for stream in (False, True):
+                py = _python_answer(path, {**body, "stream": stream}, stub.reply, "stop", 0, error=stub.error)
+                answer, _outcomes, _sent = _rust_answer(port, stub, path, {**body, "stream": stream}, stream)
+                assert answer == _answer(py.status, py.data, stream), (path, stream)
+                if not stream:
+                    status, data = answer
+                    assert (status, data["error"]["message"]) == (400, refusal), path
+
+
 def test_a_client_that_leaves_mid_reply_aborts_it():
     """Leaving mid-stream stops the request in the engine as an abort, not as
     a reply the client had whole."""
@@ -730,11 +774,13 @@ def _python_side(path, body, reply, finish, fail_after=None):
     return _python_answer(path, body, reply, finish, fail_after)[:3]
 
 
-def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=SERVED) -> PythonAnswer:
+def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=None, model=SERVED,
+                   error=ENGINE_FAILED) -> PythonAnswer:
     """What the Python route answers ``body`` with, over a data plane that hands
-    out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch. ``served``
-    are the served models (none but the GLM by default), and ``model`` the
-    loaded model, whose prompt limit caps a chat, as mstar-server's facts do."""
+    out ``reply``'s chunks as ``_GlmStub`` does, ``batch`` to a batch, its error
+    chunk ``error``. ``served`` are the served models (none but the GLM by
+    default), and ``model`` the loaded model, whose prompt limit caps a chat, as
+    mstar-server's facts do."""
     import tempfile
 
     pytest.importorskip("fastapi")
@@ -772,7 +818,7 @@ def _python_answer(path, body, reply, finish, fail_after=None, batch=1, served=N
             chunks = []
             for i, data in enumerate(reply):
                 if i == fail_after:
-                    chunks.append(_Chunk("error", b"engine failed", {"status": 500}))
+                    chunks.append(_Chunk("error", error[0], {"status": error[1]}))
                     break
                 chunks.append(_Chunk("text", data, num_tokens=1, prompt_tokens=11))
             else:

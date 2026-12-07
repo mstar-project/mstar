@@ -74,6 +74,7 @@ def test_a_decoder_failure_on_an_upload_reaches_the_client_as_an_error_id(tmp_pa
 
 
 def test_a_deliberate_decoder_refusal_keeps_its_message_without_the_path(tmp_path, caplog):
+    caplog.set_level("INFO")
     path = _upload(tmp_path, "3f2a9c_clip.mp4")
     wt = _data_worker()
     wt._fail_request(
@@ -83,9 +84,47 @@ def test_a_deliberate_decoder_refusal_keeps_its_message_without_the_path(tmp_pat
     chunk = wt.out_queue.get_nowait()
     text = chunk.data.decode()
     _assert_clean(text)
-    assert text == "preprocessing failed: ValueError: no video frames decoded from 3f2a9c_clip.mp4"
+    # the refusal's own words, as a route's 400 reads them; the server log keeps the path
+    assert text == "no video frames decoded from 3f2a9c_clip.mp4"
     assert chunk.metadata["status"] == 400
     assert any(path in r.getMessage() for r in caplog.records)
+
+
+def test_a_prompt_past_the_models_limit_is_a_clean_400_logged_in_one_line(caplog):
+    """The GLMs refuse a prompt past their limit in ``process_prompt``, in the data worker: the client reads the
+    refusal as it was raised, and the server logs one INFO line, with no traceback, as nothing failed there."""
+    import queue
+
+    from mstar.api_server.data_worker import PreprocessWorkerThread
+
+    class _Intake:
+        """The data worker's failed-intake path, without its thread."""
+
+        _input_failed = PreprocessWorkerThread._input_failed
+        _fail_request = PreprocessWorkerThread._fail_request
+        upload_dir = None
+
+        def __init__(self):
+            self.out_queue, self.dropped = queue.Queue(), []
+
+        def _cleanup_request_state(self, request_id, force):
+            self.dropped.append(request_id)
+
+        def _removed(self, request_id):
+            pass
+
+    caplog.set_level("INFO")
+    refusal = "prompt is 70000 tokens; GLM-5.3 is served with at most 65536"
+    wt = _Intake()
+    try:
+        raise ValueError(refusal)
+    except ValueError as exc:
+        wt._input_failed(SimpleNamespace(request_id="r1", file_paths=None), None, exc)
+
+    chunk = wt.out_queue.get_nowait()
+    assert (chunk.data.decode(), chunk.metadata["status"], wt.dropped) == (refusal, 400, ["r1"])
+    (record,) = [r for r in caplog.records if refusal in r.getMessage()]
+    assert (record.levelname, record.exc_info) == ("INFO", None)
 
 
 def test_an_arena_io_error_reaches_the_client_as_an_error_id(caplog):
