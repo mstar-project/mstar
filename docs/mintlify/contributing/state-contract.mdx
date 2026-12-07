@@ -154,7 +154,7 @@ return SubmoduleStep(
 ```
 
 <Accordion title="More options on ArrayStep and SampleStep">
-An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
+An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. A resident walk's step and a piecewise region's step can't set it: a resident step leaves the host no plan of its own for those calls to address, and a region's replay would count calls that never ran. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
 </Accordion>
 
 <a id="step-rules"></a>
@@ -198,7 +198,11 @@ The engine builds a resource from each declaration. Tune it under the declaratio
 
 ### Deployment overrides {#resource-notes}
 
-The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration, and how each resource picks its dtype.
+The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration.
+
+<a id="resource-dtype"></a>
+
+[Resource dtypes](/reference/config#resource-dtype) gives how each resource picks its dtype.
 
 ### Pick an attention read {#attention}
 
@@ -290,7 +294,7 @@ Set `penalty`, `min_p`, `repetition_window` and `top_p_first` on the `Sampler` t
 
 <a id="recurrent-state"></a>
 <Accordion title="Recurrent state">
-Use a `Value` for per-request state that each step overwrites, and declare the `GatedDeltaNet`, `Mamba2`, `CausalConv` or `KimiDelta` ops that change it. `KimiDelta(lower_bound=)` needs both a `conv` field of shape `(3 * h * d, kernel - 1)` and a float32 `state` of shape `(h, d, d)`, and a layer runs it as one update through `kimi_delta`, as GLM-5.3-Flash's `ParallelKimiDeltaAttention` does. Layers call the bound op on the current rows, so each request, and each padding row, works on its own slot. A `Value` whose step sets `eager_add` is read and written outside the captured graph, in the node's [`after_forward`](/reference/model-hooks#completion-and-teardown), as Qwen3-TTS's codec does with its watermark caches. A resident walk and a piecewise region's step can't set it, and a node with an `after_forward` repeats no walk. On a recurrent model, a prefix hit also needs the recurrent state saved at that point. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
+Use a `Value` for per-request state that each step overwrites, and declare the `GatedDeltaNet`, `Mamba2`, `CausalConv` or `KimiDelta` ops that change it. `KimiDelta(lower_bound=)` needs both a `conv` field of shape `(3 * h * d, kernel - 1)` and a float32 `state` of shape `(h, d, d)`, and a layer runs it as one update through `kimi_delta`, as GLM-5.3-Flash's `ParallelKimiDeltaAttention` does. Layers call the bound op on the current rows, so each request, and each padding row, works on its own slot. A `Value` whose step sets `eager_add` is read and written outside the captured graph, in the node's [`after_forward`](/reference/model-hooks#completion-and-teardown), as Qwen3-TTS's codec does with its watermark caches. A resident walk and a piecewise region's step can't set it, and a node with an `after_forward` repeats no walk. On a recurrent model, a prefix hit also needs the recurrent state saved at that point: the state's pool keeps snapshots in its `prefix_slots`. Above one rank they need `prefix_cache_tp` on the KV cache. Rank 0 leases a request's snapshot as it sends the step, with its KV pages, and the other ranks restore the same slot. A split step writes no snapshots, so a node whose steps split over SP ranks refuses such a pool at startup (`LinearAttnSpec.split_step_refusals`); copied steps keep them. `KimiDelta`'s kernels store each snapshot themselves at the end of a 64-token chunk, so its pool refuses a KV `page_size` that isn't a multiple of 64. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
 </Accordion>
 
 <a id="sized-value"></a>
