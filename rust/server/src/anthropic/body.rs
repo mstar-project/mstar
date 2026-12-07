@@ -329,6 +329,7 @@ mod tests {
             ("{\"metadata\": {\"user_id\": 1e400, \"user_id\": \"u\"}, \"messages\": []}".into(), None),
             ("{\"metadata\": {\"\\u00e9\": [1e400], \"\\u00E9\": \"u\", \"n\": 18446744073709551617, \"n\": 1}}".into(), None),
             ("{\"messages\": [{\"content\": [{\"cache_control\": {\"t\": -1e999, \"t\": 2}, \"input\": {}}]}]}".into(), None),
+            ("{\"metadata\": {\"a\": [1e400, {\"b\": 2e400, \"b\": 1}, 3e400], \"a\": 1}}".into(), None),
             // an integer serde reads no double of, which Python's int reads
             (format!("{{\"metadata\": {{\"a\": {{\"b\": [-{}], \"b\": 0}}}}, \"messages\": []}}", "9".repeat(310)), None),
             // the first in the body as a dict keeps it, of either kind: a key at its first place
