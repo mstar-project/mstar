@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # Episode state across requests (design, not implemented)
 
 Status: proposed, for agreement on the contract before any code. The motivating case is Praxis-1 (#1460), a robot policy whose next call is conditioned on what the robot did since its last call.
