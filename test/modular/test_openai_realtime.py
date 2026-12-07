@@ -761,7 +761,8 @@ def test_failed_step_quotes_a_bounded_request_error_and_logs_it_once_per_item(cl
     # a model refusing a value it quotes whole (#318's Qwen3-ASR quotes the
     # language): a 400 from the engine
     client, stub = client_and_stub
-    detail = ("preprocessing failed: ValueError: Unsupported language " + repr("x" * 1_000_000)).encode()
+    # as the data worker words an intake refusal (PreprocessWorkerThread._fail_request)
+    detail = ("Unsupported language " + repr("x" * 1_000_000)).encode()
     _failing_steps(stub, detail, status=400)
     caplog.set_level("INFO", logger=serving_realtime.__name__)
     with client.websocket_connect("/v1/realtime") as ws:
@@ -772,7 +773,7 @@ def test_failed_step_quotes_a_bounded_request_error_and_logs_it_once_per_item(cl
             assert error["type"] == "error" and error["error"]["type"] == "invalid_request_error"
             message = error["error"]["message"]
             assert len(message) <= serving_realtime.MAX_ERROR_CHARS
-            assert message.startswith("preprocessing failed: ValueError: Unsupported language 'xxx")
+            assert message.startswith("Unsupported language 'xxx")
         assert len(_step_failure_records(caplog)) == 1
         ws.send_text(json.dumps({"type": "input_audio_buffer.clear"}))
         ws.receive_text()
@@ -847,14 +848,14 @@ def test_alternating_step_failures_are_each_logged_once_per_item(client_and_stub
 
 def test_request_error_from_the_engine_keeps_only_base_names_of_server_paths(client_and_stub):
     client, stub = client_and_stub
-    detail = (b"preprocessing failed: ValueError: cannot decode /tmp/mstar_uploads_alice/3f2a.wav "
+    detail = (b"cannot decode /tmp/mstar_uploads_alice/3f2a.wav "
               b"(see /home/alice/.cache/mstar/codec.json); docs at https://example.com/a/b, lang en/US")
     _failing_steps(stub, detail, status=400)
     with client.websocket_connect("/v1/realtime") as ws:
         ws.receive_text()
         ws.send_text(json.dumps({"type": "input_audio_buffer.append", "audio": _pcm(2.0)}))
         message = json.loads(ws.receive_text())["error"]["message"]
-    assert message == ("preprocessing failed: ValueError: cannot decode 3f2a.wav "
+    assert message == ("cannot decode 3f2a.wav "
                        "(see codec.json); docs at https://example.com/a/b, lang en/US")
 
 

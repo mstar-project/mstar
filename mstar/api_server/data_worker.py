@@ -1702,11 +1702,13 @@ class PreprocessWorkerThread:
         ValueError is a refusal raised on purpose (a prompt past the model's
         limit): its own words reach the client, as a route's 400 reads them
         (`exception_status_text`), and the log has one INFO line, since
-        nothing failed in the server. Past intake one is a server bug like any
-        other error (a 500).
+        nothing failed in the server, with its traceback at DEBUG: a bug in
+        preprocessing can raise a ValueError too. Past intake one is a server
+        bug like any other error (a 500).
         """
         if intake and isinstance(exc, ValueError):
             logger.info("%s refused request %s: %s", stage, request_id, exc)
+            logger.debug("%s refused request %s", stage, request_id, exc_info=exc)
             status, text = 400, scrub_paths(str(exc))
         else:
             status = 400 if intake and isinstance(exc, TypeError) else 500
