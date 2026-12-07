@@ -3,7 +3,7 @@
 //! model's adapter; each answers in its own [`WireFormat`].
 
 use std::borrow::Cow;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
@@ -65,9 +65,10 @@ pub fn grammatical(bytes: &[u8]) -> Option<&str> {
 /// the first such number in it, in a value a key written twice drops too: an
 /// integer past 4300 digits (`int` refuses it), and but in a Messages body
 /// (`inputs`) a number past a double (`1e400`, infinity to Python). Then what
-/// `router._first_wide` refuses in the body as a dict keeps it (`tree`), in
-/// its order: an integer past 64 bits, which serde would read as a float, and
-/// in a Messages body a number past a double, past each message's
+/// `router._first_wide` refuses in the body as a dict keeps it, in its order,
+/// which is the text's (`scan`) but where an object writes a key twice around
+/// such a number (`tree`): an integer past 64 bits, which serde would read as
+/// a float, and in a Messages body a number past a double, past each message's
 /// `content[*].input` object, which is a call's (`anthropic::body`). A number
 /// serde reads no double of (`1e400`, an integer of 310 digits) that a dropped
 /// value holds, which a dict never reads, is a 0 in the copy serde reads,
@@ -79,52 +80,39 @@ pub fn numbers_read(text: &str, inputs: bool) -> Result<Cow<'_, str>, String> {
     if let Some(token) = read {
         return Err(too_long(token).unwrap_or_else(|| format!("{token} is out of range")));
     }
-    // the body as a dict keeps it is read only when it holds a number serde reads otherwise or not at all, and
-    // not past serde's 128 levels, where it refuses the body, which only a call's input may nest past
+    // only a number serde reads otherwise or not at all is refused, or kept from serde in a dropped value
     let unread = |t: &str| !t.parse::<f64>().is_ok_and(f64::is_finite);
-    if first_number(text.as_bytes(), |t| is_wide(t) || unread(t)).is_none() || (!inputs && nests_past(text, 128)) {
+    // a number of 18 characters with no exponent is within 64 bits and a double, read as written
+    let apart = |t: &str| (t.len() > 18 || t.contains(['e', 'E'])) && (is_wide(t) || unread(t));
+    if first_number(text.as_bytes(), apart).is_none() {
+        return Ok(Cow::Borrowed(text));
+    }
+    let refused = |t: &str| is_wide(t) || (inputs && is_past_double(t));
+    let root = if inputs { At::Body } else { At::Other };
+    // the body as a dict keeps it is its text, in order, but in an object that writes a key twice
+    let (first, twice) = scan(text, root, refused, apart);
+    if !twice {
+        return first.map_or(Ok(Cow::Borrowed(text)), |t| Err(format!("{t} is out of range")));
+    }
+    // serde refuses a Responses body past its 128 levels, which only a call's input may nest past in Messages
+    if !inputs && nests_past(text, 128) {
         return Ok(Cow::Borrowed(text));
     }
     let nodes = tree(text);
-    // each value with where it is, as `_first_wide` walks the body: the body, its messages list, a message, its
-    // content list, a block
-    #[derive(Clone, Copy, PartialEq)]
-    enum At {
-        Body,
-        Messages,
-        Message,
-        Content,
-        Block,
-        Other,
-    }
-    let mut stack = vec![(0, if inputs { At::Body } else { At::Other })];
+    let mut stack = vec![(0, root)];
     while let Some((n, at)) = stack.pop() {
         match &nodes[n] {
             Node::Leaf(t) => {
-                let number = t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
-                if number && (is_wide(t) || (inputs && is_past_double(t))) {
+                if t.starts_with(|c: char| c == '-' || c.is_ascii_digit()) && refused(t) {
                     return Err(format!("{t} is out of range"));
                 }
             }
-            Node::Array(items) => {
-                let inner = match at {
-                    At::Messages => At::Message,
-                    At::Content => At::Block,
-                    _ => At::Other,
-                };
-                stack.extend(items.iter().rev().map(|&item| (item, inner)));
-            }
+            Node::Array(items) => stack.extend(items.iter().rev().map(|&item| (item, at.inner(None)))),
             Node::Object(members) => {
                 for (key, item) in members.iter().rev() {
-                    if at == At::Block && key == "\"input\"" && matches!(nodes[*item], Node::Object(_)) {
-                        continue;
+                    if !(at.holds_inputs(key) && matches!(nodes[*item], Node::Object(_))) {
+                        stack.push((*item, at.inner(Some(key))));
                     }
-                    let inner = match (at, key.as_str()) {
-                        (At::Body, "\"messages\"") => At::Messages,
-                        (At::Message, "\"content\"") => At::Content,
-                        _ => At::Other,
-                    };
-                    stack.push((*item, inner));
                 }
             }
         }
@@ -158,6 +146,188 @@ pub fn numbers_read(text: &str, inputs: bool) -> Result<Cow<'_, str>, String> {
     })
 }
 
+/// Where a value is, as `router._first_wide` walks a body: the body, its
+/// messages list, a message, its content list, a block, or anywhere else (all
+/// of a Responses body).
+#[derive(Clone, Copy, PartialEq)]
+enum At {
+    Body,
+    Messages,
+    Message,
+    Content,
+    Block,
+    Other,
+}
+
+impl At {
+    /// Where a container here holds its member under `key` (as `string`
+    /// writes it), or its item.
+    fn inner(self, key: Option<&str>) -> At {
+        match (self, key) {
+            (At::Body, Some("\"messages\"")) => At::Messages,
+            (At::Messages, None) => At::Message,
+            (At::Message, Some("\"content\"")) => At::Content,
+            (At::Content, None) => At::Block,
+            _ => At::Other,
+        }
+    }
+
+    /// Whether an object here holds a call's input under `key`, which
+    /// `_first_wide` passes over when it is an object.
+    fn holds_inputs(self, key: &str) -> bool {
+        self == At::Block && key == "\"input\""
+    }
+}
+
+/// The body `text` (JSON's grammar) read once in its order, its whole at
+/// `root`, but an object a block holds as its input, which `_first_wide`
+/// passes over: the first number `refused` picks, and whether an object that
+/// writes a key twice holds a number `apart` picks. Only there is the body as
+/// a dict keeps it not its text: the value a key written twice drops is not
+/// read, and the one it keeps is read at the key's first place. The reading
+/// stops at such an object's end.
+fn scan<'a>(text: &'a str, root: At, refused: impl Fn(&str) -> bool, apart: impl Fn(&str) -> bool) -> (Option<&'a str>, bool) {
+    const FEW: usize = 8;
+    // in `keys`, where an object opens, and where one that writes a key twice is
+    const OPEN: usize = usize::MAX;
+    const TWICE: usize = usize::MAX - 1;
+    let b = text.as_bytes();
+    let literal = |at: usize| &text[at..string_end(b, at)];
+    let as_read = |literal: &'a str| {
+        if literal.contains('\\') {
+            Cow::Owned(string(literal))
+        } else {
+            Cow::Borrowed(literal)
+        }
+    };
+    let same = |a: &'a str, b: &'a str| if a.contains('\\') || b.contains('\\') { as_read(a) == as_read(b) } else { a == b };
+    // where each open container is: those in the body's frame, then how many within them are elsewhere (all of
+    // whose own are elsewhere too)
+    let (mut ats, mut elsewhere) = (Vec::<At>::new(), 0usize);
+    // each open object's mark, then where its keys are; past a few keys, which object it is (how many are open),
+    // where its first key is and its keys as read, in `many`
+    let (mut keys, mut objects) = (Vec::<usize>::new(), 0usize);
+    let mut many = Vec::<(usize, usize, HashSet<Cow<'a, str>>)>::new();
+    // the key before a value, the first number refused, and where the last number apart is
+    let (mut key, mut first, mut last, mut i) = (None::<&'a str>, None, None::<usize>, 0);
+    while i < b.len() {
+        let start = i;
+        let parent = if elsewhere > 0 { Some(At::Other) } else { ats.last().copied() };
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' => i += 1,
+            b']' | b'}' => {
+                if elsewhere > 0 {
+                    elsewhere -= 1;
+                } else {
+                    ats.pop();
+                }
+                if b[i] == b'}' {
+                    let mark = keys.iter().rposition(|&k| k >= TWICE).expect("an object closes");
+                    let set = many.pop_if(|(object, _, _)| *object == objects);
+                    // the object holds a number apart if one is past its first key
+                    let first_key = set.map_or_else(|| keys.get(mark + 1).copied(), |(_, at, _)| Some(at));
+                    if keys[mark] == TWICE && last > first_key {
+                        return (first, true);
+                    }
+                    keys.truncate(mark);
+                    objects -= 1;
+                }
+                i += 1;
+            }
+            b'"' => {
+                i = string_end(b, i);
+                let j = i + b[i..].iter().take_while(|c| matches!(c, b' ' | b'\t' | b'\n' | b'\r')).count();
+                if b.get(j) != Some(&b':') {
+                    key = None; // a string value
+                    continue;
+                }
+                let k = &text[start..i];
+                let mark = keys.iter().rposition(|&k| k >= TWICE).expect("a key is in an object");
+                let twice = match many.last_mut().filter(|(object, _, _)| *object == objects) {
+                    Some((_, _, set)) => !set.insert(as_read(k)),
+                    None if keys[mark + 1..].iter().any(|&seen| same(literal(seen), k)) => true,
+                    None => {
+                        keys.push(start);
+                        if keys.len() - mark - 1 > FEW {
+                            let first_key = keys[mark + 1];
+                            many.push((objects, first_key, keys.drain(mark + 1..).map(|at| as_read(literal(at))).collect()));
+                        }
+                        false
+                    }
+                };
+                if twice {
+                    keys[mark] = TWICE;
+                }
+                key = Some(k);
+            }
+            b'[' | b'{' => {
+                let k = key.map(as_read);
+                if b[i] == b'{' && parent.zip(k.as_deref()).is_some_and(|(p, k)| p.holds_inputs(k)) {
+                    i = value_end(b, i);
+                } else {
+                    match parent.map_or(root, |p| p.inner(k.as_deref())) {
+                        At::Other => elsewhere += 1,
+                        here => ats.push(here),
+                    }
+                    if b[i] == b'{' {
+                        keys.push(OPEN);
+                        objects += 1;
+                    }
+                    i += 1;
+                }
+                key = None;
+            }
+            b't' | b'n' => (i, key) = (i + 4, None),
+            b'f' => (i, key) = (i + 5, None),
+            _ => {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+                let number = &text[start..i];
+                if apart(number) {
+                    last = Some(start);
+                    if first.is_none() && refused(number) {
+                        first = Some(number);
+                    }
+                }
+                key = None;
+            }
+        }
+    }
+    (first, false)
+}
+
+/// The index past the JSON string literal at `b[start]`.
+fn string_end(b: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while b[i] != b'"' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    i + 1
+}
+
+/// The index past the JSON array or object at `b[start]`.
+fn value_end(b: &[u8], start: usize) -> usize {
+    let (mut depth, mut i) = (0usize, start);
+    loop {
+        match b[i] {
+            b'"' => {
+                i = string_end(b, i);
+                continue;
+            }
+            b'[' | b'{' => depth += 1,
+            b']' | b'}' => {
+                depth -= 1;
+                if depth == 0 {
+                    return i + 1;
+                }
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+}
+
 /// Whether the JSON text `text` nests past `levels` arrays and objects.
 fn nests_past(text: &str, levels: usize) -> bool {
     let b = text.as_bytes();
@@ -165,10 +335,8 @@ fn nests_past(text: &str, levels: usize) -> bool {
     while i < b.len() {
         match b[i] {
             b'"' => {
-                i += 1;
-                while b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
+                i = string_end(b, i);
+                continue;
             }
             b'[' | b'{' => {
                 depth += 1;
@@ -236,11 +404,7 @@ pub fn tree(text: &str) -> Vec<Node<'_>> {
                 continue;
             }
             b'"' => {
-                i += 1;
-                while b[i] != b'"' {
-                    i += if b[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
+                i = string_end(b, i);
                 // an object's string with no key before it is its next key
                 if let Some((top, key @ None, _)) = open.last_mut() {
                     if matches!(nodes[*top], Node::Object(_)) {
@@ -480,5 +644,42 @@ mod tests {
         assert_eq!(found(r#"{"a": "99999999999999999999 \" 99999999999999999999"}"#), None);
         let digits = format!(r#"{{"a": {}}}"#, "9".repeat(5000));
         assert!(found(&digits).unwrap().contains("value has 5000 digits"));
+    }
+
+    #[test]
+    fn a_body_is_read_in_one_pass_but_an_object_that_writes_a_key_twice_around_a_number() {
+        fn scanned(json: &str, root: At) -> (Option<&str>, bool) {
+            let apart = |t: &str| crate::protocol::is_wide(t) || !t.parse::<f64>().is_ok_and(f64::is_finite);
+            scan(json, root, crate::protocol::is_wide, apart)
+        }
+        let w = "18446744073709551617";
+        let at = |json: &str| json.replace('W', w);
+        // the first number refused in the text's order, a wide one next to a large and a deep value
+        assert_eq!(scanned(&at(r#"{"a": [1, -W], "b": W}"#), At::Other), (Some(&*format!("-{w}")), false));
+        let deep = format!(r#"{{"z": [{}], "n": {w}, "o": {}1{}}}"#, "0,".repeat(1 << 16) + "0", r#"{"a":"#.repeat(1 << 16), "}".repeat(1 << 16));
+        assert_eq!(scanned(&deep, At::Other), (Some(w), false));
+        // an object that writes a key twice with no number apart in it is read on, before or after one
+        assert_eq!(scanned(&at(r#"{"x": {"a": 1, "a": 1e400}, "b": W}"#), At::Other).1, true);
+        assert_eq!(scanned(&at(r#"{"x": {"a": 1, "a": 2}, "b": W}"#), At::Other), (Some(w), false));
+        assert_eq!(scanned(&at(r#"{"b": W, "x": {"a": 1, "a": 2}}"#), At::Other), (Some(w), false));
+        // one around a number apart is not: the key written as escapes, past a few keys, the number deeper in
+        let many: String = (0..12).map(|n| format!(r#""k{n}": 0, "#)).collect();
+        for twice in [
+            r#"{"a": W, "a": 1}"#.to_string(),
+            "{\"a\": 1, \"\\u0061\": W}".to_string(),
+            r#"{"a": {"b": [W]}, "a": 1}"#.to_string(),
+            format!(r#"{{{many}"k3": W}}"#),
+            format!("{{{many}\"w\": W, \"k\\u0033\": 1}}"),
+        ] {
+            assert_eq!(scanned(&at(&twice), At::Other).1, true, "{twice}");
+        }
+        assert_eq!(scanned(&at(&format!(r#"{{"b": W, "x": {{{many}"k3": 1}}}}"#)), At::Other), (Some(w), false));
+        // keys of objects apart, one in another or after another, are apart
+        assert_eq!(scanned(&at(r#"{"a": {"a": W}, "b": {"a": 1}, "c": {"a": 2}}"#), At::Other), (Some(w), false));
+        // a call's input is passed over in a Messages body, with its keys
+        let sent = at(r#"{"messages": [{"content": [{"input": {"a": W, "a": 1}}, {"input": [W]}]}]}"#);
+        assert_eq!(scanned(&sent, At::Body), (Some(w), false));
+        assert_eq!(scanned(&sent.replacen(&format!("[{w}]"), "{}", 1), At::Body), (None, false));
+        assert_eq!(scanned(&sent, At::Other), (Some(w), true));
     }
 }

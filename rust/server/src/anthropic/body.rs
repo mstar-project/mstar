@@ -371,10 +371,13 @@ mod tests {
         }
         let text = format!("{{\"temperature\": {}, \"temperature\": 0.5}}", "9".repeat(310));
         assert_eq!(crate::translate::json(text.as_bytes()), Ok(serde_json::json!({"temperature": 0.5})));
-        // past serde's 128 levels serde refuses the body, which is read no further
+        // past serde's 128 levels: with no key written twice the first number refused, read in one pass, as
+        // Python reads it; with one, serde's refusal, for which the body is read no further
         let deep = format!("{{\"a\": 18446744073709551617, \"d\": {}{}}}", "[".repeat(200), "]".repeat(200));
-        let whole = serde_json::from_str::<Value>(&deep).unwrap_err().to_string();
-        assert_eq!(crate::translate::json(deep.as_bytes()).err(), Some(whole));
+        assert_eq!(crate::translate::json(deep.as_bytes()).err().as_deref(), Some("18446744073709551617 is out of range"));
+        let twice = deep.replacen("\"d\"", "\"a\": 1, \"d\"", 1);
+        let whole = serde_json::from_str::<Value>(&twice).unwrap_err().to_string();
+        assert_eq!(crate::translate::json(twice.as_bytes()).err(), Some(whole));
         // a float past 4300 digits is no integer `int` refuses
         let long = format!("1{}.0e400", "1".repeat(5000));
         let text = format!("{{\"a\": {long}}}");
