@@ -11,6 +11,7 @@ from pathlib import Path
 sys.path.insert(0, ".")
 
 import pytest
+import yaml
 from yaml.constructor import ConstructorError
 
 from mstar.utils.config_yaml import load_config
@@ -52,13 +53,15 @@ def test_a_config_whose_keys_are_each_named_once_loads_as_yaml_reads_it(tmp_path
     assert _load(tmp_path, "") == {}
 
 
-@pytest.mark.parametrize(("text", "key", "want"), [
-    ("base: &base {a: 1, b: 2}\nderived:\n  <<: *base\n  b: 3\n", "derived", {"a": 1, "b": 3}),
+@pytest.mark.parametrize("text", [
+    "base: &base {a: 1, b: 2}\nderived:\n  <<: *base\n  b: 3\n",
     # a merged mapping that itself overrides what it merges, merged again by a shallower one
-    ("a: &a {x: 1}\nnodes: {LLM: &b {<<: *a, x: 2}}\nother: {<<: *b}\n", "other", {"x": 2}),
+    "a: &a {x: 1}\nnodes: {LLM: &b {<<: *a, x: 2}}\nother: {<<: *b}\n",
 ], ids=["merge", "nested-merge"])
-def test_a_merge_may_still_override_what_it_merges(tmp_path, text, key, want):
-    assert _load(tmp_path, text)[key] == want
+def test_a_merge_may_still_override_what_it_merges(tmp_path, text):
+    """A merge names no key twice, so the config loads as PyYAML reads it. What a nested merge yields is PyYAML's to
+    say, and its releases differ: 6.0.3 reads ``other`` as ``{x: 2}``, 6.0.4 as ``{x: 1}``."""
+    assert _load(tmp_path, text) == yaml.safe_load(text)
 
 
 @pytest.mark.parametrize("path", sorted((ROOT / "configs").rglob("*.yaml")), ids=lambda p: str(p.relative_to(ROOT)))
