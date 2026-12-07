@@ -425,9 +425,9 @@ def _copy(item: dict) -> dict:
 
 
 async def _stream(response: _Response, events, usage: reply.Usage):
-    """The Responses stream. ``response.created`` goes out with the first
-    output, not before it, as clients time the first token from the first
-    event."""
+    """The Responses stream. ``response.created`` and ``response.in_progress``
+    open it, as OpenAI's does, with the first output, not before it, as
+    clients time the first token from the first event."""
     seq = 0
 
     def write(kind: str, fields: dict) -> str:
@@ -441,7 +441,8 @@ async def _stream(response: _Response, events, usage: reply.Usage):
         for e in batch:
             if not started:
                 started = True
-                out.append(write("response.created", {"response": response.body("in_progress")}))
+                out += [write(kind, {"response": response.body("in_progress")})
+                        for kind in ("response.created", "response.in_progress")]
             out += [write(kind, fields) for kind, fields in response.add(e)]
         if out:
             yield "".join(out)

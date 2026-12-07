@@ -94,8 +94,9 @@ impl Item {
 }
 
 /// A reply in the Responses shape: the response object as its output items add
-/// up, and the stream's events for each step. `response.created` goes out
-/// before the first, as clients time the first token from the first event.
+/// up, and the stream's events for each step. `response.created` and
+/// `response.in_progress` open the stream, as OpenAI's does, with the first
+/// step, as clients time the first token from the first event.
 pub struct ResponseReply {
     id: String,
     model: String,
@@ -351,11 +352,13 @@ impl WireFormat for ResponseReply {
             if !self.started {
                 // before a failure too, as the Python route sent it
                 self.started = true;
-                let created = step(
-                    "response.created",
-                    json!({"response": self.json(Some(Status::InProgress))}),
-                );
-                out.push(self.sse(created));
+                for kind in ["response.created", "response.in_progress"] {
+                    let opening = step(
+                        kind,
+                        json!({"response": self.json(Some(Status::InProgress))}),
+                    );
+                    out.push(self.sse(opening));
+                }
             }
             for step in self.add(e) {
                 out.push(self.sse(step));
@@ -472,8 +475,11 @@ mod tests {
             status: 500,
             message: "boom".into(),
         }]);
-        assert_eq!(names(&stream), ["response.created", "response.failed"]);
-        let failed: Value = serde_json::from_str(&stream[1].data).unwrap();
+        assert_eq!(
+            names(&stream),
+            ["response.created", "response.in_progress", "response.failed"]
+        );
+        let failed: Value = serde_json::from_str(&stream[2].data).unwrap();
         assert_eq!(failed["response"]["status"], "failed");
         assert_eq!(
             failed["response"]["error"],
@@ -487,10 +493,16 @@ mod tests {
             Event::Start { prompt_tokens: 11 },
             finish(FinishReason::Stop),
         ];
+        // OpenAI's opening: created, then in_progress, each with the response in progress
+        let stream = reply().stream(&events);
         assert_eq!(
-            names(&reply().stream(&events)),
-            ["response.created", "response.completed"]
+            names(&stream),
+            ["response.created", "response.in_progress", "response.completed"]
         );
+        for opening in &stream[..2] {
+            let data: Value = serde_json::from_str(&opening.data).unwrap();
+            assert_eq!(data["response"]["status"], "in_progress");
+        }
         let body = reply().body(&events);
         assert_eq!(
             (body["status"].clone(), body["output"].clone()),

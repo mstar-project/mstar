@@ -260,8 +260,9 @@ def test_the_stream_is_the_responses_event_sequence(client_and_stub):
     events = _events(r.text)
     assert [e["sequence_number"] for e in events] == list(range(len(events)))
     kinds = [e["type"] for e in events]
-    assert kinds[0] == "response.created" and kinds[-1] == "response.completed"
-    assert events[0]["response"]["status"] == "in_progress" and events[0]["response"]["output"] == []
+    # OpenAI's opening: created, then in_progress, each with the response in progress
+    assert kinds[:2] == ["response.created", "response.in_progress"] and kinds[-1] == "response.completed"
+    assert all(e["response"]["status"] == "in_progress" and e["response"]["output"] == [] for e in events[:2])
     added = [e for e in events if e["type"] == "response.output_item.added"]
     done = [e for e in events if e["type"] == "response.output_item.done"]
     assert [e["item"]["type"] for e in added] == ["reasoning", "message", "function_call"]
