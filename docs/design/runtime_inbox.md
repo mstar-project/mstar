@@ -1,7 +1,3 @@
----
-orphan: true
----
-
 # A runtime-owned inbox (design note, not implemented)
 
 Status: proposed, parked. Nothing measured today is limited by it; this note records the design and the numbers behind it so the work can start from here when a workload is.
