@@ -76,9 +76,10 @@ from mstar.engine.resources.step import (
 )
 from mstar.engine.state.adapters import StateSetup, node_handles
 from mstar.engine.state.analysis import host_field_holders, split_read_problems
+from mstar.engine.state.calls import SamplerHandle
 from mstar.engine.state.contract import Array, Sampler
 from mstar.engine.state.state_op import bind_state_ops
-from mstar.engine.verify_cut import VerifyCut
+from mstar.engine.verify_cut import SpecCounts, VerifyCut
 from mstar.graph.runtime.base import GraphRuntime
 from mstar.model.base import keyed_labels
 from mstar.model.submodule_base import (
@@ -687,8 +688,9 @@ class Engine:
     # node -> its precision policy, every placed node; set by load_model, read
     # into each prefix-cache root
     _node_precisions: Mapping[str, NodePrecision] = MappingProxyType({})
-    # an engine a test builds by hand cuts no verify step
+    # an engine a test builds by hand cuts no verify step and counts no acceptance
     _verify_cuts: Mapping[str, VerifyCut] = MappingProxyType({})
+    _spec_counts: Mapping[str, SpecCounts] = MappingProxyType({})
 
     @property
     def device_capability(self) -> DeviceCapability:
@@ -915,6 +917,8 @@ class Engine:
         self._loopback_steps: dict[int, tuple[str, str]] = {}
         # node -> the token cut of its verify walk, for each node whose TokenStop names one
         self._verify_cuts: dict[str, VerifyCut] = {}
+        # node -> its verifying sampler's acceptance counts, whoever cuts its verify rows
+        self._spec_counts: dict[str, SpecCounts] = {}
         self._runner = StepRunner(
             self._resources,
             # every node, including one that owns nothing (Code2Wav) — an
@@ -962,6 +966,9 @@ class Engine:
             if handles:
                 bind_state_ops(handles)
                 submodule.bind_node_state(handles)
+            for handle in handles.values():
+                if isinstance(handle, SamplerHandle) and handle.spec is not None:
+                    self._spec_counts[node_name] = handle.spec
             stop = submodule.token_stop if isinstance(submodule, ARNodeSubmodule) else None
             loopback = submodule.device_loopback if isinstance(submodule, ARNodeSubmodule) else None
             if stop is not None and stop.verify_walk is not None:
@@ -985,6 +992,9 @@ class Engine:
         if sampler is None:
             raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} needs the sampler "
                                f"{stop.sampler!r} declared on the state contract (Sampler(verify=k))")
+        if sampler.spec is None:
+            raise RuntimeError(f"{node}: TokenStop.verify_walk {stop.verify_walk!r} with the sampler {stop.sampler!r}, "
+                               "which verifies no drafts; declare Sampler(verify=k)")
         if loopback is not None and loopback.covers(stop.verify_walk):
             # a rows-only step routes one token a row and emits no output for the cut to cut
             raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} loops its token back on the device; a "
@@ -994,11 +1004,16 @@ class Engine:
         if mixed:
             raise RuntimeError(f"{node}: its verify walk {stop.verify_walk!r} is in combined walks {mixed}, whose "
                                "steps the token cut doesn't read")
-        return VerifyCut(node, stop, sampler.sampler.verify)
+        return VerifyCut(node, stop, sampler.spec)
 
     def verify_cuts(self) -> Mapping[str, VerifyCut]:
         """Node -> the token cut of its verify walk (`TokenStop.verify_walk`)."""
         return MappingProxyType(self._verify_cuts)
+
+    def spec_counts(self) -> Mapping[str, SpecCounts]:
+        """Node -> its verifying sampler's acceptance counts (`SamplerHandle.spec`), whether the engine's token cut or
+        the node itself cuts its verify rows."""
+        return MappingProxyType(self._spec_counts)
 
     def cut_verify_step(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput, host_rows: HostRows | None,

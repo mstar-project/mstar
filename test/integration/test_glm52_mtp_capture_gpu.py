@@ -118,7 +118,7 @@ def test_captured_mtp_matches_eager_and_plain_decode(tmp_path, monkeypatch, eage
         if capture:
             assert node.cg.any_graphs and node.cg.dropped_buckets == []
         streams[capture] = node.generate()
-        accepted = submodule._mtp_stat_emitted - submodule._mtp_stat_steps
+        accepted = submodule.sampler.spec.accepted
         node.close()
         if oracle:
             assert accepted > 0, "the seed oracle's d1 never got accepted"
@@ -148,7 +148,7 @@ def test_a_captured_sampled_verify_draws_what_eager_draws(tmp_path, monkeypatch,
         if capture:
             assert node.cg.any_graphs and node.cg.dropped_buckets == []
         streams[capture, t] = node.generate()
-        kept[capture, t] = submodule._mtp_stat_emitted - submodule._mtp_stat_steps
+        kept[capture, t] = submodule.sampler.spec.accepted
         node.close()
     for rid, eager in streams[False, temperature].items():
         assert len(eager) == MAX_TOKENS, (rid, eager)

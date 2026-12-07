@@ -37,7 +37,7 @@ from mstar.utils.ipc_format import WorkerStatus
 
 if TYPE_CHECKING:
     from mstar.engine.engine import Engine
-    from mstar.engine.verify_cut import VerifyCut
+    from mstar.engine.verify_cut import SpecCounts
     from mstar.model.submodule_base import NodeInputs
     from mstar.worker.micro_scheduler import MicroScheduler
     from mstar.worker.rebuild import Rebuilds
@@ -122,10 +122,10 @@ class WorkerMetrics:
         self._rebuild_pages = Counter(catalog.KV_REBUILD_CACHED_PAGES)
         self._host_used = Gauge(catalog.REBUILD_HOST_BYTES_USED)
         self._host_total = Gauge(catalog.REBUILD_HOST_BYTES_TOTAL)
-        # speculative decoding: the token cuts of the verifying nodes this rank leads, and their counts at
+        # speculative decoding: the acceptance counts of the verifying nodes this rank leads, and their values at
         # start_counting()
-        self._cuts = {node: cut for node, cut in engine.verify_cuts().items() if node in components}
-        self._cut_base: dict[str, tuple[int, int, int]] = {}
+        self._specs = {node: spec for node, spec in engine.spec_counts().items() if node in components}
+        self._spec_base: dict[str, tuple[int, int, int]] = {}
         self._spec_counters = [
             Counter(family) for family in (catalog.SPEC_DRAFT_TOKENS, catalog.SPEC_ACCEPTED_TOKENS,
                                            catalog.SPEC_VERIFY_ROWS)
@@ -139,7 +139,7 @@ class WorkerMetrics:
         self._prefix_base = [dict(cache.prefix_tokens) for _, _, cache in self._kv]
         self._preemption_base = {node: astuple(counts) for node, counts in self._preemptions.items()}
         self._rebuild_base = [dict(cache.rebuild_pages) for _, _, cache in self._kv]
-        self._cut_base = {node: _cut_counts(cut) for node, cut in self._cuts.items()}
+        self._spec_base = {node: _spec_values(spec) for node, spec in self._specs.items()}
         self._transfers = self._enable_transfers()
 
     def step_done(
@@ -209,9 +209,10 @@ class WorkerMetrics:
                 for node, pages in list(cache.rebuild_pages.items()):
                     if node in self.components:
                         self._rebuild_pages.set((node,), pages - base.get(node, 0))
-            for node, cut in self._cuts.items():
-                # cumulative on the cut, so set, not added
-                for counter, now, then in zip(self._spec_counters, _cut_counts(cut), self._cut_base[node], strict=True):
+            for node, spec in self._specs.items():
+                # cumulative on the sampler, so set, not added
+                for counter, now, then in zip(self._spec_counters, _spec_values(spec), self._spec_base[node],
+                                              strict=True):
                     counter.set((node,), now - then)
         # a rank leading no node reports only its transfers
         pending = self._scheduler.pending_rows() if self.components else {}
@@ -233,6 +234,6 @@ class WorkerMetrics:
         ]
 
 
-def _cut_counts(cut: VerifyCut) -> tuple[int, int, int]:
-    """A token cut's cumulative drafts, accepted drafts and verify rows, in the order of ``_spec_counters``."""
-    return cut.drafted, cut.accepted, cut.verify_rows
+def _spec_values(spec: SpecCounts) -> tuple[int, int, int]:
+    """A verifying sampler's cumulative drafts, accepted drafts and verify rows, in the order of ``_spec_counters``."""
+    return spec.drafted, spec.accepted, spec.verify_rows
