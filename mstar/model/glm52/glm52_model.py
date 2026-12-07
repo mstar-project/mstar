@@ -432,8 +432,7 @@ class Glm52Model(ByteLevelTextOutput, Model):
         return self.context_limit() - 1
 
     def get_max_output_tokens(self, **model_kwargs):
-        # a request that names none runs to the window, cut to its prompt's room by the conductor, which
-        # also applies a deployment's own budget (`max_output_tokens`)
+        # a request that names none runs to the window, cut to its prompt's room by the conductor
         return normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.context_limit())
 
     # -------------------------------------------------------------------
