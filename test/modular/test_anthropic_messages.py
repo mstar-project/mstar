@@ -565,11 +565,12 @@ def test_the_stream_is_anthropics_event_sequence(client_and_stub):
     assert thinking[-2]["delta"] == {"type": "signature_delta", "signature": ""}
 
 
-def test_a_held_call_pings_each_ping_every_of_silence(monkeypatch):
-    """anthropic/reply.rs's a_held_call_pings_each_ping_every_of_silence has the same stream. While a tool_use is
-    held, each PING_EVERY_S the stream sends nothing is a ping, though no batch arrives (the parser holds a value
-    that is not a string whole); the batch it waited on still comes, a text block never pings, and a client that
-    leaves mid-wait ends the reply."""
+@pytest.mark.parametrize("meanwhile", [None, '"x'], ids=["no-batches", "held-batches"])
+def test_a_held_call_pings_each_ping_every_of_silence(monkeypatch, meanwhile):
+    """anthropic/reply.rs's a_held_call_pings_each_ping_every_of_silence has the same streams. While a tool_use is
+    held, each PING_EVERY_S the stream sends nothing is a ping, whether no batch arrives (the parser holds a value
+    that is not a string whole) or held batches do (a string value streaming); the batch it waited on still comes,
+    a text block never pings, and a client that leaves mid-wait ends the reply."""
     import asyncio
 
     from mstar.api_server.openai import reply, serving_messages
@@ -578,14 +579,18 @@ def test_a_held_call_pings_each_ping_every_of_silence(monkeypatch):
     head = {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": '{"a": '}}]}
     last = [{"tool_calls": [{"function": {"arguments": "[1]}"}}]}, reply.Finish("tool_calls", reply.Usage(11, 4))]
 
-    async def run(first, then, leave=False):
-        """The stream of a reply that sends ``first``, then ``then`` once two pings went out (or 0.25 s passed)."""
+    async def run(first, then, leave=False, after=2.0, meanwhile=None):
+        """The stream of a reply that sends ``first``, then ``meanwhile``'s arguments every 10 ms, then ``then``
+        once two pings went out, or ``after`` seconds passed (far past them, so a stream that never pings ends)."""
         go, ended = asyncio.Event(), []
-        asyncio.get_running_loop().call_later(0.25, go.set)
+        asyncio.get_running_loop().call_later(after, go.set)
 
         async def events():
             try:
                 yield [{"reasoning_content": "x"}, *first]
+                while meanwhile is not None and not go.is_set():
+                    await asyncio.sleep(0.01)
+                    yield [{"tool_calls": [{"function": {"arguments": meanwhile}}]}]
                 await go.wait()
                 yield then
             finally:
@@ -603,16 +608,28 @@ def test_a_held_call_pings_each_ping_every_of_silence(monkeypatch):
         # a copy: asyncio.run's shutdown would end a reply still waiting
         return [e["type"] for e in _events("".join(out))], list(ended)
 
-    kinds, _ = asyncio.run(run([head], last))
+    kinds, _ = asyncio.run(run([head], last, meanwhile=meanwhile))
     # between the thinking block's end and the call's, which goes out whole at the finish
     assert kinds[:5] == ["message_start", "content_block_start", "content_block_delta", "content_block_delta",
                          "content_block_stop"]
-    assert kinds[5:] == ["ping", "ping", "content_block_start", "content_block_delta", "content_block_delta",
-                         "content_block_stop", "message_delta", "message_stop"]
-    kinds, _ = asyncio.run(run([{"content": "a"}], [reply.Finish("stop", reply.Usage(11, 2))]))
+    held = ["content_block_delta"] * (len(kinds) - 13)  # what arrived while the pings went out
+    assert bool(held) == (meanwhile is not None)
+    assert kinds[5:] == ["ping", "ping", "content_block_start", "content_block_delta", *held,
+                         "content_block_delta", "content_block_stop", "message_delta", "message_stop"]
+    kinds, _ = asyncio.run(run([{"content": "a"}], [reply.Finish("stop", reply.Usage(11, 2))], after=0.25))
     assert "ping" not in kinds
-    _, ended = asyncio.run(run([head], last, leave=True))
+    _, ended = asyncio.run(run([head], last, leave=True, meanwhile=meanwhile))
     assert ended == [True]
+
+    # what reading the reply raises while a call is held reaches the stream's reader, which would otherwise wait
+    async def failing():
+        async def events():
+            yield [{"reasoning_content": "x"}, head]
+            raise RuntimeError("the reply broke")
+        return [s async for s in serving_messages._stream("glm52", "msg_1", events(), reply.Usage(11))]
+
+    with pytest.raises(RuntimeError, match="the reply broke"):
+        asyncio.run(asyncio.wait_for(failing(), 5))
 
 
 @pytest.mark.parametrize("display, shown", [("omitted", False), ("summarized", True), ("updates", True)])

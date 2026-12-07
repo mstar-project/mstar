@@ -295,12 +295,26 @@ mod tests {
         })
     }
 
-    /// The stream of a reply that sends `first`, then `then` after 2.5 times
-    /// `PING_EVERY` with no batch at all, as while the parser holds a value that
-    /// is not a string.
-    async fn after_a_silence(first: Vec<Event>, then: Vec<Event>) -> Vec<SseEvent> {
+    /// The stream of a reply that sends `first`, then `then` 2.5 times
+    /// `PING_EVERY` later. Meanwhile it sends nothing, as while the parser holds
+    /// a value that is not a string, or `meanwhile`'s arguments each second, as
+    /// while a string value streams.
+    async fn after_a_silence(
+        first: Vec<Event>,
+        meanwhile: Option<&str>,
+        then: Vec<Event>,
+    ) -> Vec<SseEvent> {
         use futures::StreamExt;
-        let gaps = [(first, Duration::ZERO), (then, PING_EVERY * 5 / 2)];
+        let silence = PING_EVERY * 5 / 2;
+        let mut gaps = vec![(first, Duration::ZERO)];
+        if let Some(arguments) = meanwhile {
+            let each = Duration::from_secs(1);
+            let n = silence.as_secs() - 1;
+            gaps.extend((0..n).map(|_| (vec![more(arguments)], each)));
+            gaps.push((then, each));
+        } else {
+            gaps.push((then, silence));
+        }
         let batches = futures::stream::iter(gaps).then(|(events, gap)| async move {
             tokio::time::sleep(gap).await;
             events
@@ -310,17 +324,19 @@ mod tests {
 
     #[tokio::test(start_paused = true)]
     async fn a_held_call_pings_each_ping_every_of_silence() {
-        // serving_messages.py's test_a_held_call_pings_each_ping_every_of_silence has the same stream
+        // serving_messages.py's test_a_held_call_pings_each_ping_every_of_silence has the same streams
         let start = [
             Event::Start { prompt_tokens: 11 },
             Event::Delta(Delta::Reasoning("x".into())),
         ];
         let first = [start.to_vec(), vec![call(r#"{"a": "#)]].concat();
-        let out = after_a_silence(first, vec![more("[1]}"), finish(FinishReason::ToolCalls)]).await;
-        // the thinking block ends as the call opens; the call goes out whole at the finish
-        assert_eq!(
-            names(&out),
-            [
+        let last = vec![more("[1]}"), finish(FinishReason::ToolCalls)];
+        for meanwhile in [None, Some(r#""x"#)] {
+            let out = after_a_silence(first.clone(), meanwhile, last.clone()).await;
+            // what arrived while the pings went out
+            let held = if meanwhile.is_some() { 24 } else { 0 };
+            // the thinking block ends as the call opens; the call goes out whole at the finish
+            let mut want = vec![
                 "message_start",
                 "content_block_start",
                 "content_block_delta",
@@ -330,20 +346,24 @@ mod tests {
                 "ping",
                 "content_block_start",
                 "content_block_delta",
+            ];
+            want.extend(vec!["content_block_delta"; held]);
+            want.extend([
                 "content_block_delta",
                 "content_block_stop",
                 "message_delta",
-                "message_stop"
-            ]
-        );
-        assert_eq!(out[5].data, r#"{"type":"ping"}"#);
+                "message_stop",
+            ]);
+            assert_eq!(names(&out), want, "meanwhile {meanwhile:?}");
+            assert_eq!(out[5].data, r#"{"type":"ping"}"#);
+        }
         // a text block is never held
         let first = [
             start[..1].to_vec(),
             vec![Event::Delta(Delta::Content("a".into()))],
         ]
         .concat();
-        let out = after_a_silence(first, vec![finish(FinishReason::Stop)]).await;
+        let out = after_a_silence(first, None, vec![finish(FinishReason::Stop)]).await;
         assert!(!names(&out).contains(&"ping"));
     }
 

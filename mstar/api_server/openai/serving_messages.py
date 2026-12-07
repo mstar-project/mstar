@@ -580,26 +580,49 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
 
 async def _pinging(batches, ping_due):
     """``batches``, with a ``None`` each time ``ping_due()`` (a ``time.monotonic``
-    time, or ``None`` for no ping) passes before the next batch arrives. A ping
-    never cancels the batch it waits on: that would close ``batches``, which
-    aborts the request."""
+    time, or ``None`` for no ping) passes before the next batch arrives.
+
+    From the first ping due, a task reads the batches into a queue of one: a
+    wait on the queue can time out without cancelling a read, which would close
+    ``batches`` and so abort the request. It costs a few µs a batch; a task per
+    batch, raced with ``asyncio.wait``, costs about 75."""
     batches = aiter(batches)
-    waiting = None  # the next batch, while a ping is due
+    handed: asyncio.Queue = asyncio.Queue(maxsize=1)  # a batch, None at the end, or what reading raised
+    reader = None
+
+    async def read():
+        try:
+            while (batch := await anext(batches, None)) is not None:
+                await handed.put(batch)
+        except Exception as exc:  # noqa: BLE001 - raised to the stream's reader below
+            await handed.put(exc)
+            return
+        await handed.put(None)
+
     try:
         while True:
             due = ping_due()
-            if due is None and waiting is None:
+            if reader is None and due is None:
                 batch = await anext(batches, None)
             else:
-                waiting = waiting or asyncio.ensure_future(anext(batches, None))
+                reader = reader or asyncio.ensure_future(read())
                 timeout = None if due is None else max(due - time.monotonic(), 0)
-                if not (await asyncio.wait({waiting}, timeout=timeout))[0]:
-                    yield None
-                    continue
-                batch, waiting = waiting.result(), None
+                try:
+                    async with asyncio.timeout(timeout):
+                        batch = await handed.get()
+                except TimeoutError:
+                    batch = _PING
+                if isinstance(batch, Exception):
+                    raise batch
+            if batch is _PING:
+                yield None
+                continue
             if batch is None:
                 return
             yield batch
     finally:
-        if waiting is not None:
-            waiting.cancel()
+        if reader is not None:
+            reader.cancel()
+
+
+_PING = object()  # _pinging's ping, in place of a batch
