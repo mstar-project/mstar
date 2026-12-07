@@ -77,7 +77,7 @@ For model components, start with the [FLUX.2 submodules](https://github.com/msta
 <ModelGraphFigure
   nodes={[
     { name: "vision_encoder", role: "enc", walks: [{ name: "prefill_vision" }] },
-    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
+    { name: "LLM", role: "llm", keeps: ["KV pages", "recurrent state", "sampler", "MTP draft seed"],
       walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
   ]}
   edges={[{ from: "vision_encoder", to: "LLM" }]}
