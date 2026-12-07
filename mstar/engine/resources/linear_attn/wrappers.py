@@ -649,31 +649,32 @@ class GDNDecodeWrapper(GDNWrapper):
 CLOSED_GATE = -1e4
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class ConvRerun:
-    """What `GDNManager.settle` rebuilds one layer's conv windows from, which `GDNVerifyWrapper.run_conv` fills: the
-    pool view the layer was given, the block's conv input, and the rows' slots."""
-    conv: torch.Tensor | None = None
-    x: torch.Tensor | None = None
-    slots: torch.Tensor | None = None
-    null_slot_id: int | None = None
+    """What `GDNManager.settle` rebuilds one layer's conv windows from, which `GDNVerifyWrapper.verify_conv` returns
+    beside the conv's outputs: the pool view the layer was given, the block's conv input, and the rows' slots."""
+    conv: torch.Tensor
+    x: torch.Tensor
+    slots: torch.Tensor
+    null_slot_id: int
 
 
-@dataclass(slots=True)
+@dataclass(frozen=True, slots=True)
 class DeltaRerun:
-    """What `GDNManager.settle` reruns the delta rule over for one layer, which `GDNVerifyWrapper.run` fills: the pool
-    view the layer was given, the block's k, v and raw gates, the kernel's slots, its output buffer and settings."""
-    state: torch.Tensor | None = None
-    k: torch.Tensor | None = None
-    v: torch.Tensor | None = None
-    a: torch.Tensor | None = None
-    b: torch.Tensor | None = None
-    index: torch.Tensor | None = None
-    a_log: torch.Tensor | None = None
-    dt_bias: torch.Tensor | None = None
-    out: torch.Tensor | None = None
-    scale: float | None = None
-    qk_l2norm: bool = False
+    """What `GDNManager.settle` reruns the delta rule over for one layer, which `GDNVerifyWrapper.verify` returns
+    beside the forward's outputs: the pool view the layer was given, the block's k, v and raw gates, the kernel's
+    slots, its output buffer and settings."""
+    state: torch.Tensor
+    k: torch.Tensor
+    v: torch.Tensor
+    a: torch.Tensor
+    b: torch.Tensor
+    index: torch.Tensor
+    a_log: torch.Tensor
+    dt_bias: torch.Tensor
+    out: torch.Tensor
+    scale: float | None
+    qk_l2norm: bool
 
 
 class GDNVerifyWrapper(GDNWrapper):
@@ -738,14 +739,23 @@ class GDNVerifyWrapper(GDNWrapper):
         weight: torch.Tensor,
         bias: torch.Tensor | None = None,
         activation: str | None = "silu",
-        rerun: ConvRerun | None = None,
-    ):
+    ) -> torch.Tensor:
+        """`verify_conv`'s outputs alone."""
+        return self.verify_conv(x, conv_layer, weight, bias, activation)[0]
+
+    def verify_conv(
+        self,
+        x: torch.Tensor,
+        conv_layer: torch.Tensor,
+        weight: torch.Tensor,
+        bias: torch.Tensor | None = None,
+        activation: str | None = "silu",
+    ) -> tuple[torch.Tensor, ConvRerun]:
+        """The conv over each row's block with its window left as it was: the outputs, and what `GDNManager.settle`
+        rebuilds the window from."""
         from mstar.utils.causal_conv1d import causal_conv1d_update
 
         rows, block, dim = self._plan_state.num_rows, self.block, x.shape[-1]
-        if rerun is not None:
-            rerun.conv, rerun.x = conv_layer, x
-            rerun.slots, rerun.null_slot_id = self._plan_state.slots, self._null_slot_id
         # the layer's own: the k and v cut from it are what the rerun reads after the last layer
         out = torch.empty(rows, block, dim, dtype=x.dtype, device=x.device)
         # [rows, dim, block] views, the channel axis innermost as the kernel reads it
@@ -760,12 +770,17 @@ class GDNVerifyWrapper(GDNWrapper):
             out=out.transpose(1, 2),
             update_state=False,
         )
-        return out.reshape(rows * block, dim)
+        rerun = ConvRerun(conv=conv_layer, x=x, slots=self._plan_state.slots, null_slot_id=self._null_slot_id)
+        return out.reshape(rows * block, dim), rerun
 
-    def run(self, q, k, v, a, b, state, a_log, dt_bias, rerun: DeltaRerun | None = None):
-        """The forward over each row's block from its slot, outputs only. ``rerun`` receives what `GDNManager.settle`
-        reads: the block's k, v and raw gates, and the rows' kernel slots. The output is the wrapper's buffer, which
-        the next layer's forward writes over, and so does the settle's rerun."""
+    def run(self, q, k, v, a, b, state, a_log, dt_bias) -> torch.Tensor:
+        """`verify`'s outputs alone."""
+        return self.verify(q, k, v, a, b, state, a_log, dt_bias)[0]
+
+    def verify(self, q, k, v, a, b, state, a_log, dt_bias) -> tuple[torch.Tensor, DeltaRerun]:
+        """The forward over each row's block from its slot, the state left as it was: the outputs, and what
+        `GDNManager.settle` reruns, the block's k, v and raw gates and the rows' kernel slots. The output is the
+        wrapper's buffer, which the next layer's forward writes over, and so does the settle's rerun."""
         rows, block = self._plan_state.num_rows, self.block
 
         def by_row(t: torch.Tensor) -> torch.Tensor:
@@ -781,11 +796,9 @@ class GDNVerifyWrapper(GDNWrapper):
             A_log=a_log, a=a, dt_bias=dt_bias, b=b, scale=self._sm_scale, output=out,
             disable_state_update=True, use_qk_l2norm=self._qk_l2norm,
         )
-        if rerun is not None:
-            rerun.state, rerun.k, rerun.v, rerun.a, rerun.b, rerun.index = state, k, v, a, b, index
-            rerun.a_log, rerun.dt_bias, rerun.out = a_log, dt_bias, out
-            rerun.scale, rerun.qk_l2norm = self._sm_scale, self._qk_l2norm
-        return out.reshape(rows * block, *out.shape[2:])
+        rerun = DeltaRerun(state=state, k=k, v=v, a=a, b=b, index=index, a_log=a_log, dt_bias=dt_bias, out=out,
+                           scale=self._sm_scale, qk_l2norm=self._qk_l2norm)
+        return out.reshape(rows * block, *out.shape[2:]), rerun
 
 
 class _PinnedIndexStage:

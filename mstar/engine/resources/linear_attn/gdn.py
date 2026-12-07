@@ -479,9 +479,9 @@ class GDNManager(LinearAttnManager):
             b = b.contiguous()
         if isinstance(plan, GDNVerifyWrapper):
             # the forward leaves the slots as they were, which is what the rerun starts from
-            rerun = DeltaRerun()
+            out, rerun = plan.verify(q, k, v, a, b, state_layer, a_log, dt_bias)
             self._kept_delta.append(rerun)
-            return plan.run(q, k, v, a, b, state_layer, a_log, dt_bias, rerun=rerun)
+            return out
         if split is None:
             return plan.run(q, k, v, a, b, state_layer, a_log, dt_bias)
         decode, prefill, _ = plan.halves if isinstance(plan, GDNMixedWrapper) else (None, plan, 0)
@@ -600,10 +600,9 @@ class GDNManager(LinearAttnManager):
         plan = self.current_plan(label)
         if isinstance(plan, GDNVerifyWrapper):
             # the verify conv leaves each window as it was; `settle` rebuilds it from these inputs
-            rerun = ConvRerun()
+            out, rerun = plan.verify_conv(x=x, conv_layer=conv_layer, weight=weight, bias=bias, activation=activation)
             self._kept_conv.append(rerun)
-            return plan.run_conv(x=x, conv_layer=conv_layer, weight=weight, bias=bias, activation=activation,
-                                 rerun=rerun)
+            return out
         return plan.run_conv(
             x=x, conv_layer=conv_layer, weight=weight, bias=bias,
             activation=activation,
