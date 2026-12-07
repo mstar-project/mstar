@@ -508,3 +508,13 @@ def test_long_context_chunks_a_long_prompt_and_runs_its_later_chunks_eager():
     assert sub.cg_key_info("prefill", {7: None}, {7: first}) is None
     assert sub.cg_key_info("prefill", {7: None, 8: None}, {7: later, 8: first}) == EAGER_PREFILL_KEY
     assert sub.cg_key_info("decode", {7: None}, {7: later}) is None
+
+    # the step declare_step stamps reads each row's own chunk start, and must name the capture the engine leased
+    def declared(walk, *starts):
+        inputs = [ARNodeInputs(input_ids=torch.tensor([1]), input_seq_len=1, chunk_start=s, chunk_total=s + 9)
+                  for s in starts]
+        return sub.declare_step(walk, [f"r{n}" for n in range(len(starts))], inputs).cg_key_info
+
+    assert declared("prefill", 0, 0) is None
+    assert declared("prefill", 8, 0) == declared("prefill", 0, 8) == EAGER_PREFILL_KEY
+    assert declared("decode", 8) is None

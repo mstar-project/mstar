@@ -1210,10 +1210,8 @@ The spec types are:
        bf16, an ``index_head_dim`` that is not a power of two or a FlashInfer before 0.6.18.
        On the state contract the engine builds it for a key ``Array`` with a ``TopK`` or
        ``KPoolTopK`` read that a latent ``Array``'s ``Selected(of=)`` mask names, and a
-       deployment sizes it under ``resources:`` by the key array's name: ``workspace_mb``
-       (the floor of each FlashInfer workspace), ``prefill_score_bytes`` (an eager prefill's
-       scores per launch), ``shard_prefill`` and ``shard_min_rows`` (the rows per rank from
-       which a prefill's selection splits across TP ranks). Under MTP the key array declares its latent's
+       deployment sizes it under ``resources:`` by the key array's name, with the keys
+       **Tuning resources per deployment** lists. Under MTP the key array declares its latent's
        ``verify_span``: the latent is rewound (never held with holes, which would pool as
        tokens), and its settle takes the rejected rows' keys back with their latents, at one
        host wait per verify step for the count.
