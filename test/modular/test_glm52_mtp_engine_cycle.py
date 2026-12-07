@@ -462,9 +462,35 @@ def test_stream_stops_cleanly_at_the_context_limit(k):
     assert baseline.numel() == fits, "without MTP the conductor sizes the request; nothing caps it"
     assert stored == limit and pages == limit // 8
     stream, stored, pages = _window_stream(model, cfg, k, prompt_len, fits)
-    budget = limit - prompt_len - 2 * (k + 1)
+    # the prefill's token, then tokens while two more blocks fit
+    budget = limit - 2 * (k + 1) + 1 - prompt_len
     assert torch.equal(stream, baseline[:budget]), (stream.tolist(), baseline.tolist())
     assert stored <= limit and pages <= limit // 8, (stored, pages)
+
+
+@pytest.mark.parametrize("prompt_len", [4, 5, 6, 7])
+def test_the_step_built_before_the_stop_fits_the_window_with_every_draft_accepted(prompt_len):
+    """The furthest a request writes: every draft accepted, so each verify step keeps its whole block, the last
+    one too, whose tokens the budget cuts on the host, and the step the worker built before that stop landed writes
+    a block more. Over prompts of every length mod the block, one of which starts its last step a token short of
+    the budget, that step fits the window."""
+    k, limit = 3, 24
+    cfg = _window_cfg(k, limit)
+    model = _model(cfg)
+    baseline, _, _ = _window_stream(model, cfg, 0, prompt_len, limit - prompt_len + 1)
+    sub = Glm52LLMSubmodule(model, cfg)
+    _oracle(sub, {"r0": baseline.tolist()}, 0)
+    driver = _Driver(sub, cfg, ["r0"])
+    info = _fwd_info("r0", limit, True, prompt_len=prompt_len)
+    prompt = torch.arange(prompt_len, dtype=torch.long) + 3
+    out = driver.step("prefill", {"r0": (info, {"text_inputs": [prompt]})})["r0"]
+    stream = out["new_token"][0].tolist()
+    while not sub.check_stop("r0", info, out):
+        out = driver.step("decode", {"r0": (info, _next(out))})["r0"]
+        stream += out["new_token"][0].tolist()
+    assert stream == baseline.tolist()[: limit - 2 * (k + 1) + 1 - prompt_len]
+    driver.step("decode", {"r0": (info, _next(out))})
+    assert driver.resources[KV]._streams["r0"]["main"].stored_len <= limit
 
 
 # ── KV exhaustion ────────────────────────────────────────────────────────

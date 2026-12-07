@@ -178,7 +178,7 @@ def test_the_count_edge_cuts_a_verdict_as_main_did(max_tokens, count, accepted, 
     sub._mailboxes = {None: (torch.tensor([[*target, accepted]]), torch.ones(1, dtype=torch.long))}
     sub._verdicts = None, {"r": 0}
     info = _info("decode", max_tokens, prompt_len, ignore_eos)
-    budget = min(max_tokens, sub._context_limit() - prompt_len - 2 * (k + 1))
+    budget = sub._budget(info)
     inp = ARNodeInputs(input_ids=torch.tensor([11]), input_seq_len=k + 1,
                        kwargs={"emitted": count, "budget": budget, "ignore_eos": ignore_eos})
     out = sub.unpack_packed_outputs(static_output={}, request_ids=["r"], real_seq_lens=[k + 1], inputs=[inp],
@@ -222,18 +222,21 @@ def test_a_speculated_step_takes_the_count_its_verify_step_unpacked():
     assert [int(t[0]) for t in threaded.get("count", [])] == [5 + 3], "the speculated step would cut by a stale count"
 
 
-@pytest.mark.parametrize("room", [0, 1, 2])
+@pytest.mark.parametrize("room", [1, 2, 3])
 def test_an_mtp_prefill_at_the_context_limit_stops_after_its_token(room):
-    """``main`` clamped the budget in the prefill's preprocess and stopped the prefill row at a budget of 1."""
+    """``main`` clamped the budget in the prefill's preprocess and stopped the prefill row at a budget of 1. The
+    prefill's token needs no verify block, so the longest prompt served, two blocks under the limit, has room for
+    it alone."""
     k = 3
     sub = _submodule(k)
-    prompt_len = sub._context_limit() - 2 * (k + 1) - room
+    prompt_len = sub._context_limit() - 2 * (k + 1) + 1 - room
+    assert room > 1 or prompt_len == sub.config.max_prompt_tokens
     info = _info("prefill", 64, prompt_len)
     out = {"new_token": [torch.tensor([42])], **sub.unpack_packed_outputs(
         static_output={}, request_ids=["r"], real_seq_lens=[prompt_len], inputs=[], per_request_info={"r": info},
     )["r"]}
     assert out["count"][0].tolist() == [1, -1, room, True], "the prefill reads the budget once for the request"
-    assert sub.check_stop("r", info, out) == ({END_PARTITION} if room <= 1 else set())
+    assert sub.check_stop("r", info, out) == ({END_PARTITION} if room == 1 else set())
 
 
 class _Reads(dict):

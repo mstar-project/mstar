@@ -593,8 +593,8 @@ def test_a_recurrent_pool_holds_a_slot_for_each_label_of_each_request(monkeypatc
                                  max_slots=1 + 2 * 2, labels=("main", "uncond"))
     monkeypatch.setattr("mstar.model.base.serving_resources",
                         lambda model, config: [RecurrentStateSpec(resource_key="state", nodes={"t3"}, config=state)])
-    # the check asks the model which nodes rebuild; this one has none
-    model = SimpleNamespace(rebuild_policies=dict)
+    # the check asks the model what it declares and which nodes rebuild; this one has neither
+    model = SimpleNamespace(rebuild_policies=dict, declare_state=list)
     check_kv_pools_fit(model, {"max_concurrent_requests": 2}, "cfg.yaml", logging.getLogger(__name__))
     with pytest.raises(ValueError, match=r"3 concurrent requests \(max_concurrent_requests\) need 6 slots of "
                                          r"resources.state \(2 per request\), which leaves 4 of its 5"):
@@ -636,7 +636,7 @@ def test_a_placed_pool_counts_the_ranks_of_the_node_groups_that_run_its_nodes(mo
     split = {"ranks": [0, 1], "sp_size": 2}
     config = {"max_concurrent_requests": 2, "node_groups": [{"node_names": ["llm"]}, {"node_names": ["vae"], **split}]}
     # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
-    model = SimpleNamespace(rebuild_policies=lambda: {"llm": SimpleNamespace()})
+    model = SimpleNamespace(rebuild_policies=lambda: {"llm": SimpleNamespace()}, declare_state=list)
     check_kv_pools_fit(model, config, "cfg.yaml", logging.getLogger(__name__))
     config["node_groups"] = [{"node_names": ["llm"], **split}]
     with pytest.raises(ValueError, match=r"need 25 pages of resources.kv \(12 per request and the sink page\)"):
