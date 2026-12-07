@@ -15,6 +15,7 @@ import torch
 from mstar.engine.engine import Engine
 from mstar.engine.state import ArrayStep, SampleStep
 from mstar.engine.state.analysis import state_declaration_problems
+from mstar.engine.state.calls import SamplerHandle
 from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
 from mstar.graph.base import GraphNode, Loop
 from mstar.model.keys import MIXED, PREFILL_TEXT
@@ -243,7 +244,8 @@ def test_a_drafting_nodes_decode_walk_is_the_engines_token_cuts():
     """A verify row's run is cut by the engine (`TokenStop.verify_walk`), which takes the node: its token comes back
     routed, its sampler is the contract's, and no combined walk holds its decode rows."""
     model, sub = _model(K), _sub()
-    sampler = {SAMPLER: SimpleNamespace(sampler=SimpleNamespace(verify=K))}
+    declared = {each.name: each for each in model.declare_state()}
+    sampler = {SAMPLER: SamplerHandle(declared[SAMPLER], resource=None)}
 
     assert sub.token_stop.verify_walk == "decode" and not sub.token_stop.runtime_check
     assert sub.device_loopback is None and sub.resident_walks() == frozenset()
