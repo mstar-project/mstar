@@ -848,9 +848,9 @@ class OpBinding:
         Triton kernels replay the kept prefix at the next step, so its settle writes counts alone, but part of the
         entry lives in those blocks between steps and the Value is never read whole. GDN keeps nothing: its settle
         reruns the kept tokens inside the step through the forward's kernel, since FlashInfer has no kernel that
-        replays a kept GDN block on Hopper (`GDNManager.settle`). A new op reruns in the step as GDN does, which costs
-        one more pass over the block and leaves the Value whole for every reader, unless its own kernels replay a
-        kept block, as KDA's do."""
+        replays a kept GDN block outside SM100 and SM103 (`GDNManager.settle`). A new op reruns in the step as GDN
+        does, which costs one more pass over the block and leaves the Value whole for every reader, unless its own
+        kernels replay a kept block, as KDA's do."""
         return bool(self.verify_blocks(array))
 
     def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:

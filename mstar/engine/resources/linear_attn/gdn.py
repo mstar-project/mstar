@@ -679,9 +679,9 @@ class GDNManager(LinearAttnManager):
     # replay keeps each slot's last block in the pool between steps, and needs a kernel that reads it back. KDA's own
     # Triton kernels do. FlashInfer 0.7.2 has one for GDN only on SM100 and SM103, for a float32 state with K = V = 128
     # and blocks of 3 or more tokens (`gated_delta_rule_mtp(cache_replayssm=True)`, then
-    # `gated_delta_rule_replayssm_commit`); on Hopper, and for shorter blocks or other head dims, GDN would need a
-    # kernel of its own. Second, the rerun keeps nothing between steps, so the Value stays readable whole, and it runs
-    # the kernel the forward already runs.
+    # `gated_delta_rule_replayssm_commit`); on any other GPU, and for shorter blocks or other head dims, GDN would
+    # need a kernel of its own. Second, the rerun keeps nothing between steps, so the Value stays readable whole, and
+    # it runs the kernel the forward already runs.
     @torch.compiler.disable
     def settle(self, kept: torch.Tensor) -> None:
         """Each layer reruns the delta rule over the block with the rejected tokens' gates closed, so its state ends
