@@ -5,6 +5,7 @@ the holed pool keeps."""
 from __future__ import annotations
 
 import sys
+from pathlib import Path
 
 sys.path.insert(0, ".")
 
@@ -35,10 +36,11 @@ def _rows(model: Glm5NextModel) -> int:
     return pool.config.max_seq_len
 
 
-def _conduct(model: Glm5NextModel, model_kwargs: dict, tmp_path, monkeypatch) -> list:
-    """What the real conductor sends for one request: a NEW_REQUEST, or its refusal."""
+def _conduct(model: Glm5NextModel, model_kwargs: dict, tmp_path, monkeypatch, config: dict | None = None) -> list:
+    """What the real conductor sends for one request: a NEW_REQUEST, or its refusal. ``config`` is the serving
+    config, by default the model's window on one rank."""
     path = tmp_path / "cfg.yaml"
-    path.write_text(yaml.safe_dump({
+    path.write_text(yaml.safe_dump(config or {
         "max_seq_len": model.config.max_seq_len, "node_groups": [{"node_names": ["LLM"], "ranks": [0]}],
     }))
     comm = _Comm()
@@ -95,6 +97,26 @@ def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatc
     assert PROMPT + block * cap <= rows < PROMPT + block * (cap + 1)
     assert cap <= model.max_decode_steps()
     assert new_request.request_info.max_tokens == cap + 1
+
+
+def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):
+    """On the shipped 1M deployment a request that names no max_tokens may run to the end of the window, and the
+    pages its pool reserves at admission are the whole window's. No deployment budget cuts it short."""
+    config = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / "glm5_next_tp8_longctx.yaml").read_text())
+    model = _model(**config["model_kwargs"])
+    rows = _rows(model)
+    assert rows == config["max_seq_len"] == 1 << 20
+
+    sent = _conduct(model, _preprocess(model, {}), tmp_path, monkeypatch, config)
+
+    # one for each of the 8 ranks
+    new_requests = [msg.body for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"]
+    assert len(new_requests) == 8
+    for new_request in new_requests:
+        # the prefill emits the first token, and each decode step stores one row
+        assert new_request.request_info.max_tokens == rows - PROMPT + 1
+        kv = new_request.request_info.resource_configs[KV_CACHE]
+        assert {label: layout.positions(kv.loop_caps) for label, layout in kv.kv_layout.items()} == {"main": rows}
 
 
 @_K

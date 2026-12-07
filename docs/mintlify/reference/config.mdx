@@ -61,7 +61,6 @@ When a running request needs KV pages that other requests hold, M\* preempts one
 | Key | Default | Meaning |
 |---|---|---|
 | `max_concurrent_requests` | no cap | Set a positive limit on admitted requests. Past it, requests wait in the conductor's queue, and a live call with open client input gets a 503. |
-| `max_output_tokens` | the model's | The output budget of a request that sets no length, where it is below the model's default. It is cut to the context the prompt leaves, as that default is. A pool that reserves each request's footprint at admission reserves the prompt and this budget. |
 | `unpausable_outputs` | `[audio]` | Output modalities that must not stop mid-stream. A request that streams one of them reserves its whole KV footprint and is never preempted once it starts. `[]` gives a faster first chunk under KV pressure, but such a stream stops while its request is preempted. |
 | `rebuild_host_mb` | `64`, or `1024` where a node copies media | Pinned host MiB per worker that holds the prompts of dropped requests, to rebuild them from. `0` turns dropping off on that node. |
 | `routing_weights` | `{load: 1.0, prefix: 8.0}` | Weights of the data-parallel replica pick ([Data parallelism](/serving#data-parallelism)). Each is from 0 to 1e6, and `load: 0` with `prefix` above 0 is refused. |
