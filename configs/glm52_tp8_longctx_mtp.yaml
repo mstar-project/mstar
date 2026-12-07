@@ -9,9 +9,9 @@ model: "glm52"
 # KV per token per rank: 79 MLA layers x (512 + 64) x 2 B + 22 index layers x 128 x 2 B
 # ~= 96 KB, so the pool below holds about one full window, as glm52_tp8_longctx.yaml's.
 max_seq_len: 262144
-# A request reserves its prompt, max_tokens and a verify block's 3 draft rows in the pool when
-# it is admitted, and one with no max_tokens reserves the whole window, so a request the pool
-# has no room for waits at admission.
+# A request reserves its prompt, max_tokens and two verify blocks in the pool when it is admitted
+# (the next step may be running when one stops), and one with no max_tokens reserves the whole
+# window, so a request the pool has no room for waits at admission.
 max_concurrent_requests: 64
 dist_timeout_s: 7200
 tp_allreduce: "symm_multimem"

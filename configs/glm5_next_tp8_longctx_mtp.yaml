@@ -6,8 +6,9 @@ model: "glm5_next"
 # passes attend densely.
 max_seq_len: 1048576
 # One request per KDA slot below, as glm5_next_tp8_longctx.yaml. A request reserves its prompt,
-# max_tokens and a verify block's 3 draft rows in the KV pool when it is admitted, and one with no
-# max_tokens reserves the whole window, so a request the pool has no room for waits at admission.
+# max_tokens and two verify blocks in the KV pool when it is admitted (the next step may be running
+# when one stops), and one with no max_tokens reserves the whole window, so a request the pool has
+# no room for waits at admission.
 max_concurrent_requests: 64
 # FlashInfer's one-kernel all-reduce, as glm5_next_tp8.yaml: 3.2-3.5% faster decode steps
 # than symm_multimem on 4x H200
