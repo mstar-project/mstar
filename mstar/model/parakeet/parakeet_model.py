@@ -26,6 +26,7 @@ from typing import Any
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.precision import NodePrecision
 from mstar.engine.state import Array, Value
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
@@ -57,7 +58,7 @@ class ParakeetModel(Model):
     MAX_AUDIO_SECONDS = 610.0
     # requests the default state pool holds; the YAMLs cap max_concurrent_requests here
     MAX_CONCURRENT_REQUESTS = 128
-    # a few tiny ops per upload; see "Preprocessing threads" in docs/adding_models.rst
+    # a few tiny ops per upload; see docs/mintlify/adding_models.mdx#preprocessing-threads
     PREPROCESS_TORCH_THREADS = 1
     # Requests prepare at once: the loaders and process_prompt keep no shared
     # state, and the decode releases the GIL. Inline at c=32, a request queued
@@ -208,12 +209,20 @@ class ParakeetModel(Model):
     # submodules
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """The FastConformer encoder: bf16 params under bf16 autocast, which it
+        leaves its precision to. The transducer keeps the fp32 it is built in and
+        runs without autocast: its argmax decides every token."""
+        if node_name == "transducer":
+            return NodePrecision(None)
+        return NodePrecision(torch.bfloat16, autocast=True)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device, autocast_dtype)
+            self._submodule_cache[node_name] = self._create_submodule(node_name, device, precision.param_dtype)
         return self._submodule_cache[node_name]
 
     def _weights(self, device: str, prefix: str):
@@ -221,21 +230,21 @@ class ParakeetModel(Model):
 
         return iter_safetensors_shards(self.local_dir, device=device, prefix=prefix)
 
-    def _create_submodule(self, node_name: str, device: str, autocast_dtype: torch.dtype | None):
+    def _create_submodule(self, node_name: str, device: str, dtype: torch.dtype | None):
         if node_name == "audio_encoder":
             from mstar.model.components.fastconformer import FastConformerEncoder
             from mstar.model.components.fastconformer_submodule import FastConformerEncoderSubmodule
 
             encoder = FastConformerEncoder.load(
                 self.config.encoder, ((k.removeprefix("encoder."), v) for k, v in self._weights(device, "encoder.")),
-                device=device, dtype=autocast_dtype,
+                device=device, dtype=dtype,
             )
             return FastConformerEncoderSubmodule(encoder, normalize_features=self.config.normalize_features)
         if node_name == "transducer":
             from mstar.model.components.transducer import TransducerHead
             from mstar.model.parakeet.submodules import TransducerSubmodule
 
-            # fp32: the submodule opts out of the engine's cast
+            # fp32, kept as built (``get_node_precision``)
             head = TransducerHead(self.config.transducer).to(device)
             state = {
                 k: v for prefix in ("encoder_projector.", "decoder.", "joint.", "prompt_projector.")
@@ -245,6 +254,9 @@ class ParakeetModel(Model):
             if missing or unexpected:
                 raise KeyError(f"transducer weights: missing {missing[:4]}, unexpected {unexpected[:4]}")
             return TransducerSubmodule(
-                head.eval(), compile_step=self.compile_step, encoder_dtype=autocast_dtype or torch.float32,
+                head.eval(), compile_step=self.compile_step,
+                # the encoder node's output dtype; a YAML override of its
+                # param dtype is not visible here
+                encoder_dtype=self.get_node_precision("audio_encoder").param_dtype,
             )
         return None

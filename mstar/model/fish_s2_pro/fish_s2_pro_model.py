@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+from dataclasses import replace
 from pathlib import Path
 from typing import Any
 
@@ -38,6 +39,7 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -131,7 +133,8 @@ class FishS2ProModel(Model):
         # Server-init knob: decode the codec with TF32 off (the reference's fp32).
         # Off by default: TF32 speeds up the codec's conv stack, most of the GPU
         # time once requests overlap, for a small SNR cost (measured on the
-        # earlier windowed codec; see the Fish S2-Pro notes in docs/models.rst).
+        # earlier windowed codec in #1140; the knob is documented in
+        # docs/mintlify/models/fish-s2-pro.mdx#options).
         self.codec_exact_fp32 = bool(kwargs.get("codec_exact_fp32", False))
         self.local_dir = _resolve_snapshot(model_path_hf, cache_dir, list(METADATA_FILES))
         logger.info(LICENSE_NOTICE)
@@ -464,12 +467,19 @@ class FishS2ProModel(Model):
     # Lazy worker-side submodule and weight loading
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """The AR runs in bf16 under autocast; the codec's decoder and encoder
+        keep the fp32 they are built in and run without autocast."""
+        if node_name == "AR":
+            return NodePrecision(torch.bfloat16, autocast=True)
+        return NodePrecision(None)
+
     def get_submodule(
         self,
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in ("AR", "Codec", "RefEncoder"):
             raise ValueError(f"Unknown Fish S2-Pro node: {node_name!r}")
@@ -479,7 +489,9 @@ class FishS2ProModel(Model):
             return self._submodule_cache[node_name]
         self._ensure_full_snapshot()
         if node_name == "AR":
-            submodule = self._create_ar_submodule(device, autocast_dtype or torch.bfloat16)
+            submodule = self._create_ar_submodule(
+                device, replace(precision, param_dtype=precision.param_dtype or torch.bfloat16),
+            )
         elif node_name == "Codec":
             submodule = self._create_codec_submodule(device)
         else:
@@ -487,7 +499,7 @@ class FishS2ProModel(Model):
         self._submodule_cache[node_name] = submodule
         return submodule
 
-    def _create_ar_submodule(self, device: str, dtype: torch.dtype) -> NodeSubmodule:
+    def _create_ar_submodule(self, device: str, precision: NodePrecision) -> NodeSubmodule:
         from mstar.model.fish_s2_pro.components.fast_ar import FishFastAR
         from mstar.model.fish_s2_pro.components.slow_ar import FishSlowAR
         from mstar.model.fish_s2_pro.submodules import ARSubmodule
@@ -496,8 +508,8 @@ class FishS2ProModel(Model):
         with torch.device("meta"):
             slow_ar = FishSlowAR(self.config)
             fast_ar = FishFastAR(self.config.fast_ar)
-        slow_ar = slow_ar.to(dtype).to_empty(device=device)
-        fast_ar = fast_ar.to(dtype).to_empty(device=device)
+        slow_ar = materialize(slow_ar, precision, device, at="slow_ar")
+        fast_ar = materialize(fast_ar, precision, device, at="fast_ar")
         slow_ar.load_weights(iter_safetensors_shards(self.local_dir, device=device, prefix="text_model."))
         load_fast_ar_weights(
             fast_ar,

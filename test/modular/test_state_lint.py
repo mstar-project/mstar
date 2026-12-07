@@ -33,15 +33,17 @@ PORTED = (
     "mstar/model/canary_qwen", "mstar/model/qwen3_asr", "mstar/model/parakeet", "mstar/model/fish_s2_pro",
     "mstar/model/qwen3_tts",
     "mstar/model/pi05", "mstar/model/vjepa2", "mstar/model/canary", "mstar/model/components/encoder_decoder.py",
+    "mstar/model/components/wan_vae.py",
     "mstar/model/bagel", "mstar/model/chatterbox", "mstar/model/whisper", "mstar/model/phi4mm",
     "mstar/model/nemotron_duplex", "mstar/model/components/fastconformer.py",
-    "mstar/model/components/fastconformer_stream.py",
+    "mstar/model/components/fastconformer_stream.py", "mstar/model/components/token2wav",
+    "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
+    "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
+    "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
+    "mstar/model/components/mla.py", "mstar/model/qwen3",
 )
 # The list only shrinks: a package leaves it when its port lands, and nothing is added to it.
 UNPORTED = (
-    "mstar/model/cosmos3", "mstar/model/cosyvoice3", "mstar/model/glm52", "mstar/model/glm5_next",
-    "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/muse", "mstar/model/ripple",
-    "mstar/model/waypoint",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -58,20 +60,22 @@ _CAPTURE = "a capture's buckets and compile mode, which the engine doesn't pick 
 ALLOWED = {
     ("mstar.engine.accelerator_graph_config", name): _CAPTURE
     for name in (
-        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DETERMINISTIC_COMPILE_MODE",
-        "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig", "PiecewiseBatchedConfig",
-        "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig", "decode_rows_then_prompt",
-        "check_inductor_options", "geometric_batch_sizes",
+        "AcceleratorGraphConfig", "BatchedAcceleratorGraphConfig", "DEFAULT_CAPTURE_BATCH_SIZES",
+        "DETERMINISTIC_COMPILE_MODE", "PackedAcceleratorGraphConfig", "PiecewiseAcceleratorGraphConfig",
+        "PiecewiseBatchedConfig", "PiecewiseCallInputs", "PiecewiseCaptureShape", "PiecewisePackedConfig",
+        "decode_rows_then_prompt", "check_inductor_options", "distribute_tokens", "geometric_batch_sizes",
     )
 } | {
+    ("mstar.engine.accelerator_graph_runner", "compile_kwargs"): _CAPTURE,
     ("mstar.engine.engine", "ExecutingBatch"): "the annotation of `NodeSubmodule.can_batch`, a base class's hook",
     ("mstar.engine.resources.lora.checkpoint", "LoraFile"): "a model's static LoRA merge at load, which holds no state",
     ("mstar.engine.resources.kv.config", "DEFAULT_PAGE_SIZE"):
         "the page size a model's default pool sizes count in, until the pool sizes itself",
-    ("mstar.engine.resources", "SeqShardSpec"): (
-        "MiniMax-H3's video decoder's sequence shard, written by hand: a contract SeqShard brackets a label an array "
-        "opens, and the decoder has no arrays"
-    ),
+    ("mstar.engine.windowing", "WindowSchedule"): "a windowed rollout's window arithmetic, which holds no state",
+} | {
+    ("mstar.engine.precision", name): "the node's precision policy, which the model declares and builds its weights "
+    "in; it holds no state"
+    for name in ("NodePrecision", "apply_precision", "materialize")
 }
 _LORA = (
     "per-request LoRA, outside the contract for good: adapters are weights the bridge builds from `lora_roots` and "
@@ -81,12 +85,16 @@ _LORA = (
 # package and nothing else from it, by any form of import: the rest of the package is the bridge's.
 LORA_PACKAGE = "mstar.model.components.lora"
 OUTSIDE = {("mstar.model.components.lora.modules", name): _LORA for name in ("AdapterRoot", "LoraRoot", "PER_SEGMENT")}
-# Where an allowed import may stand: the one file whose text says why. Any other ported file importing it fails.
-ALLOWED_ONLY_IN = {("mstar.engine.resources", "SeqShardSpec"): "mstar/model/minimax_h3/minimax_h3_model.py"}
 # Exceptions for one file, by file, module and name, which a later port of the same kind mustn't inherit.
 ALLOWED_IN: dict[tuple[str, str, str], str] = {
     ("mstar/model/bagel/bagel_model.py", "mstar.engine.resources", "KVReqConfig"):
         "per-node and publish labels under CFG parallel and P/D, until P/D labels",
+    ("mstar/model/cosmos3/cosmos3_model.py", "mstar.engine.resources.attn.ragged.config", "RaggedAttnBackend"):
+        "the vision tower's FA3 kernel among its kernel settings, which goes when the engine picks kernels itself",
+    ("mstar/model/cosmos3/cosmos3_model.py", "mstar.engine.resources.spec", "CombinedSplit"):
+        "the reasoner's mixed-step split among its kernel settings, which the contract doesn't type yet",
+    ("mstar/model/cosmos3/submodules.py", "mstar.engine.fp32_precision", "cudnn_benchmark"):
+        "the VAE decode's cuDNN autotune switch, which holds no state",
 } | {
     ("mstar/model/chatterbox/components/s3gen_graphs.py", module, name):
         "S3Gen's own captures per shape, which hold no state"
@@ -94,28 +102,40 @@ ALLOWED_IN: dict[tuple[str, str, str], str] = {
         ("mstar.engine.accelerator_graph_backend", "CapturedGraph"),
         ("mstar.engine.accelerator_graph_runner", "capture_into_graph"),
     )
+} | {
+    ("mstar/model/components/kda.py", "mstar.engine.resources.linear_attn.kda_torch", name):
+        "the layer's torch oracle (`prefill`, `decode_step`), which the KDA tests compare `kimi_delta` against"
+    for name in (
+        "causal_conv1d_prefill", "causal_conv1d_update", "chunk_kda", "forget_gate", "gated_rms_norm",
+        "recurrent_kda_step",
+    )
 }
 # Exceptions each scoped to one function and one attribute, by file, the function's qualified name in that file, and
-# the attribute: a graph break (`disable`), a forbidden read the function may keep, or `def` for a hook it may define.
+# the attribute: a graph break (`disable`) or a forbidden read the function may keep.
 ALLOWED_IN_FUNCTION = {
-    ("mstar/model/minimax_h3/minimax_h3_model.py", "H3Model.get_node_resources", "def"):
-        "the video decoder's hand-written sequence shard, as its SeqShardSpec import says",
-    ("mstar/model/minimax_h3/submodules.py", "H3VideoDecoderSubmodule.declare_step", "sequence_shard"):
-        "the video decoder's hand-written sequence shard, which a contract SeqShard can't declare (no arrays)",
-    ("mstar/model/minimax_h3/submodules.py", "H3VideoDecoderSubmodule.run_batch", "sequence_shard"):
-        "the same hand-written shard",
     ("mstar/model/qwen3_omni/components/code2wav.py", "Qwen3OmniMoeCode2WavTransformerModel.forward", "disable"):
         "the vocoder's transformer, which keeps no state",
     ("mstar/model/qwen3_tts/components/depth_frame/frame.py", "DepthFrame.run", "disable"):
         "the depth kernel's Gluon launch, which a compiled decode can't trace; no state call sits behind it",
-    ("mstar/model/qwen3_tts/submodules.py", "CodecSubmodule.batch_postprocess", "request_state"):
-        "the opt-in watermark's per-stream state, until it moves to a watermark node's plain Value (issue #1447)",
     ("mstar/model/wan22/components/dit.py", "_token_runs", "disable"):
         "the timestep runs of a rank's share of the tokens, read off the shard's range outside the DiT's guards",
     ("mstar/model/bagel/components/vit_encoder.py", "BagelViTAttention.attend", "disable"):
         "the ViT's eager varlen attention, flash-attn or a masked SDPA, which keeps no state",
     ("mstar/model/bagel/submodules.py", "ViTEncoderSubmodule._replay_block_loop", "disable"):
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
+    ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):
+        "the audio block loop's replay, which runs its captured graph; no state call sits behind it",
+    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._broadcast", "disable"):
+        "the TP broadcast of the verdict, which dynamo can't trace in place; no state call sits behind it",
+    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._stage_verdict", "disable"):
+        "the model's own verdict mailbox, whose pinned table a captured replay keeps; no state call sits behind it",
+    ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._forward_decode", "disable"):
+        "the fused fp8 MoE decode's Triton launches with PDL, which keep no state",
+    ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._dispatch_prefill", "disable"):
+        "the fused fp8 MoE prefill's Triton launches, which keep no state",
+    ("mstar/model/glm52/components/attention.py", "Glm52MLAAttention._index_pass", "disable"):
+        "the key array's add and top-k read, with the branch on `selects` and the indexer's query between them, "
+        "which stay out of the compiled frame as DSA steps run eager",
 }
 # what a module defines to be handed the node's built resources, rather than its handles (`bind_state`)
 RESOURCE_BINDS = {"bind_resources", "bind_node_resources"}
@@ -191,7 +211,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
                 continue
             for alias in node.names:
                 key = (node.module, alias.name)
-                if key in ALLOWED and ALLOWED_ONLY_IN.get(key, path) == path:
+                if key in ALLOWED:
                     used.add(key)
                 elif (path, *key) in ALLOWED_IN:
                     used.add((path, *key))
@@ -210,10 +230,7 @@ def _violations(source: str, path: str = "") -> tuple[list[str], set[tuple[str, 
         elif isinstance(node, ast.FunctionDef) and node.name in RESOURCE_BINDS:
             found.append(f"def {node.name} at line {node.lineno}, which takes the built resources")
         elif isinstance(node, ast.FunctionDef) and node.name in HAND_WRITTEN_SPECS:
-            if (path, function, "def") in ALLOWED_IN_FUNCTION:
-                used.add((path, function, "def"))
-            else:
-                found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
+            found.append(f"def {node.name} at line {node.lineno}, which writes resource specs by hand")
         elif isinstance(node, ast.Attribute) and node.attr in FORBIDDEN_ATTRIBUTES:
             found.append(f".{node.attr} at line {node.lineno}")
         elif breaks:
@@ -418,12 +435,6 @@ def test_the_lint_catches_each_way_past_the_contract(source, expected):
     assert len(found) == 1 and expected in found[0], found
 
 
-def test_an_allowed_import_stands_only_in_the_file_that_needs_it():
-    source = "from mstar.engine.resources import SeqShardSpec"
-    assert _violations(source, "mstar/model/minimax_h3/minimax_h3_model.py")[0] == []
-    assert len(_violations(source, "mstar/model/wan22/wan22_model.py")[0]) == 1
-
-
 def test_the_lint_passes_the_contract_itself():
     assert _violations("from mstar.engine.state import Array, sample") == ([], set())
 
@@ -432,18 +443,6 @@ def test_the_lint_lets_a_ported_file_declare_lora_roots():
     source = "from mstar.model.components.lora.modules import PER_SEGMENT, LoraRoot"
     modules = "mstar.model.components.lora.modules"
     assert _violations(source) == ([], {(modules, "PER_SEGMENT"), (modules, "LoraRoot")})
-
-
-def test_minimax_h3s_entry_covers_only_its_own_get_node_resources():
-    path = "mstar/model/minimax_h3/minimax_h3_model.py"
-    source = (
-        "class H3Model:\n    def get_node_resources(self): return []\n"
-        "class H3Other:\n    def get_node_resources(self): return []\n"
-    )
-    found, used = _violations(source, path)
-    assert used == {(path, "H3Model.get_node_resources", "def")}
-    expected = ["def get_node_resources at line 4, which writes resource specs by hand"]
-    assert found == expected, "the entry covers another class's get_node_resources"
 
 
 def test_no_model_builds_a_lora_spec_by_hand():
@@ -470,26 +469,26 @@ def test_the_lint_lets_a_named_function_keep_its_break_and_no_other():
     assert len(found) == 1 and "at line 4" in found[0]
 
 
-_TTS = "mstar/model/qwen3_tts/submodules.py"
-_WATERMARK = (_TTS, "CodecSubmodule.batch_postprocess", "request_state")
+_NODE = "mstar/model/m/submodules.py"
+_KEPT = (_NODE, "Node.hook", "request_state")
 
 
 @pytest.mark.parametrize("path, source, found, used", [
-    (_TTS, "class CodecSubmodule:\n    def batch_postprocess(self, rid):\n        return self.request_state(rid)\n",
-     [], {_WATERMARK}),
-    (_TTS, "class CodecSubmodule:\n    def postprocess(self, rid):\n        return self.request_state(rid)\n",
+    (_NODE, "class Node:\n    def hook(self, rid):\n        return self.request_state(rid)\n", [], {_KEPT}),
+    (_NODE, "class Node:\n    def other(self, rid):\n        return self.request_state(rid)\n",
      [".request_state at line 3"], set()),
-    (_TTS, "class TalkerSubmodule:\n    def batch_postprocess(self, rid):\n        return self.request_state(rid)\n",
+    (_NODE, "class Other:\n    def hook(self, rid):\n        return self.request_state(rid)\n",
      [".request_state at line 3"], set()),
-    (_TTS, "class CodecSubmodule:\n    def batch_postprocess(self, rid):\n        return rid\n", [], set()),
-    (_TTS, "class CodecSubmodule:\n    def batch_postprocess(self, rid):\n        self.request_state(rid)\n"
-     "        return self.node_resources\n", [".node_resources at line 4"], {_WATERMARK}),
+    (_NODE, "class Node:\n    def hook(self, rid):\n        return rid\n", [], set()),
+    (_NODE, "class Node:\n    def hook(self, rid):\n        self.request_state(rid)\n"
+     "        return self.node_resources\n", [".node_resources at line 4"], {_KEPT}),
     ("mstar/model/qwen3_omni/components/code2wav.py",
      "class Qwen3OmniMoeCode2WavTransformerModel:\n    def forward(self): pass\n", [], set()),
 ], ids=["the hook", "another function", "another class's hook", "the hook without it", "the hook reading more",
         "an undecorated forward"])
-def test_an_exception_covers_only_its_own_functions_attribute(path, source, found, used):
+def test_an_exception_covers_only_its_own_functions_attribute(path, source, found, used, monkeypatch):
     """A key skips only its attribute, anywhere in its function, and is used only when it skips one."""
+    monkeypatch.setitem(ALLOWED_IN_FUNCTION, _KEPT, "a forbidden read one function keeps")
     assert _violations(source, path) == (found, used)
 
 
@@ -507,8 +506,9 @@ def test_the_lint_reads_all_five_reference_packages():
 def test_a_model_package_is_ported_or_on_the_frozen_list(package):
     assert package in PORTED + UNPORTED, (
         f"{package} is a new model package that is not on the state contract. Declare its state in `declare_state`, "
-        "reach the engine only through `mstar.engine.state`, and add it to PORTED. Step 2a of docs/adding_models.rst "
-        "shows how. UNPORTED only shrinks, as section 2 of AGENTS.md says."
+        "reach the engine only through `mstar.engine.state`, and add it to PORTED. "
+        "See docs/mintlify/adding_models.mdx#step-2a-declare-your-state. "
+        "UNPORTED only shrinks, as section 2 of AGENTS.md says."
     )
 
 

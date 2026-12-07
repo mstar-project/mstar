@@ -1,0 +1,120 @@
+---
+title: "CosyVoice3"
+description: "Clone a speaker from a clip and transcript or serve a directory of preset voices."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/cosyvoice3" />
+
+CosyVoice3 needs either a reference clip or a voice preset supplied by the deployment. Use a transcript of the clip for zero-shot prompting.
+
+CosyVoice3 has three stages. A language model (LM) writes speech tokens at 25 a second, a flow-matching model turns them into mel frames, and a HiFT vocoder turns those into audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "speaker_encoder", role: "enc", walks: [{ name: "prefill_voice" }] },
+    { name: "llm", role: "llm", keeps: ["KV pages", "sampling history"],
+      walks: [{ name: "prefill" }, { name: "prefill_voice" }, { name: "decode", loop: "once per token" }] },
+    { name: "flow", role: "dec", keeps: ["KV pages", "convolution tails"],
+      walks: [{ name: "token2wav", note: "once per hop" }] },
+    { name: "hift", role: "dec", keeps: ["mel tail", "phase carry"],
+      walks: [{ name: "token2wav", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "speaker_encoder", to: "llm" },
+    { from: "llm", to: "flow", kind: "stream" },
+    { from: "flow", to: "hift" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The default runs the language model, flow model and vocoder on one GPU. The optional split layout runs the flow model and vocoder on a second worker on the same GPU under NVIDIA MPS and needs about 67 GB.
+
+<a id="run-cosyvoice3"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="cosyvoice3" request="synthesize" checkpoints={[
+  {"key": "cosyvoice3", "label": "Fun-CosyVoice3-0.5B-2512", "anchor": "run-cosyvoice3", "weights": "https://huggingface.co/FunAudioLLM/Fun-CosyVoice3-0.5B-2512",
+   "configs": [
+     {"file": "cosyvoice3.yaml", "gpus": 1, "name": "One worker", "layout": "LM, flow and vocoder on one worker, at most 32 requests"},
+     {"file": "cosyvoice3_split.yaml", "gpus": 1, "name": "Flow and vocoder apart", "layout": "Flow and vocoder on a second worker on the same GPU, batches of 16, mps: true", "use": "More throughput, at about 67 GB of GPU memory."}]}
+]} />
+
+## Send a request {#request}
+
+### Synthesize a sentence {#synthesize}
+
+Record “Welcome aboard.” in `speaker.wav`, or substitute a clip of a few seconds and its exact transcript. The SDK writes a WAV. curl saves raw mono 16-bit PCM at 24 kHz.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    reference_audio="speaker.wav",
+    ref_text='Welcome aboard.',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=The next stop is Central.' \
+  -F files=@speaker.wav \
+  --form-string input_modalities=audio,text \
+  --form-string output_modalities=audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"ref_text":"Welcome aboard."}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs (on `/v1/audio/speech`, all but `voice`, `instructions`, `temperature`, `top_p` and `seed` go in `extra_body`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voice` | none | A preset in `voices_dir`. |
+| `ref_audio`, `ref_text` | none | A clip to clone (a data URL or bare base64, or an http(s) URL with `MSTAR_ALLOW_REMOTE=1`) and its transcript. The SDK uploads a local file with `reference_audio="ref.wav"`. |
+| `instructions` | none | A style instruction (`instruct` on `/generate`). |
+| `temperature`, `top_p`, `top_k`, `ras_window`, `ras_tau` | 1.0, 0.8, 25, 10, 0.1 | Speech-token sampling. `top_k` is 1 to 128. |
+| `n_cfm_timesteps` | 10 | Flow Euler steps. |
+| `max_new_tokens` | 20 per text token, at most 2048 | Speech tokens at 25 Hz. A value above the deployment's limit is refused. |
+| `seed` | unset | Fixes the LM's sampling. The flow and vocoder noise is already fixed. |
+| `sentence_chunking` | on from 81 characters | Long text is synthesized as ordered sentence pieces of about 80 tokens, or 60 to 80 characters for text with Chinese, as the reference frontend does. `false` sends it whole. |
+
+Deployment `model_kwargs` (listed in `configs/cosyvoice3.yaml`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voices_dir` | none | Preset clips. |
+| `flow_cache_frames` | 768 | Frames whose flow K/V a streamed row keeps in `resources.flow_kv` (about 41 GiB for 32 requests). `0` re-solves every frame each hop and frees it. |
+| `flow_estimator_dtype` | `bfloat16` | `float32` runs the flow estimator at the reference's precision, with lower throughput. |
+| `flow_capture_frame_buckets`, `hift_capture_frame_buckets` | captured | `[]` captures no flow or vocoder graphs: faster startup, less memory, eager steps. |
+| `stream_hop_tokens` | 25 | Speech tokens in the first flow hop. Later hops double, up to 100. `0` decodes once at the end with full attention. |
+| `llm_weights` | `llm.pt` | `llm.rl.pt` loads the checkpoint's RL-tuned LM. |
+
+## Limits {#limits}
+
+- A request with neither `ref_audio` nor a preset `voice` gets a 400, and so does a reference clip over 30 s.
+- One request's prompt (transcript or instruction) and text may hold at most 512 tokens. `/v1/audio/speech` cuts long text into pieces under it. On `/generate`, split it yourself.
+- Request knobs are strictly typed: `ras_window` and `n_cfm_timesteps` take a number, not a string or boolean, and an out-of-range value gets a 400. `voice`, `instruct` and `ref_text` must be strings.
+- `lm_dtype: float32` cannot be served, since the paged attention runs in bfloat16 or float16.
+- Japanese written in kana only, with spaces between words, is read poorly, as it is by the official model.

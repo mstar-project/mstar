@@ -16,7 +16,7 @@ python -m pip install --upgrade pip
 
 case "$job" in
     lint)
-        python -m pip install ruff
+        python -m pip install -r scripts/ci/lint-requirements.txt
         ;;
     cpu-smoke|dynamo)
         python -m pip install -r scripts/ci/cpu-torch.txt \

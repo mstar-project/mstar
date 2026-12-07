@@ -1,0 +1,115 @@
+---
+title: "Implement nodes and walks"
+description: "Connect a model’s intake, GPU forwards, and outputs with graph edges."
+---
+
+import { AsyncFigure } from "/snippets/fig-async.jsx";
+
+Before loading weights, trace one example from input to output on paper. At each boundary, write down the tensor names, shapes, and which node consumes them. Those names become the graph’s edges.
+
+## Build the walks {#graph-walks}
+
+`get_graph_walk_graphs()` returns a mapping from [walk](/adding_models#overview) names to graph sections. Use `GraphNode` for one submodule, `Sequential` or `Parallel` to compose nodes, and `Loop` for repeated work. If the same node name appears in several walks, those walks use the same submodule and its state.
+
+In [Orpheus](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py), the LLM’s decode node has two outputs on each iteration. One edge routes the sampled token to the LLM as the next input. A streaming edge sends the token to the SNAC audio decoder. The decoder’s output targets `EMIT_TO_CLIENT` with `output_modality="audio"`. An ordinary `GraphEdge` describes a possible output. A forward may produce a subset, as BAGEL does when a prefill updates its cache without sampling text. [Graph primitives](https://github.com/mstar-project/mstar/blob/main/mstar/graph/base.py)
+
+`walk_plan()` chooses the sequence of walks for a particular request. Between walks, the conductor keeps each output whose edge sets `persist=True`, called a signal, and feeds each input of a walk the signal with the same name. An input with no signal gets an empty edge. A `WalkStep`'s `bind` maps an input to a signal with another name, as when a decode loop’s `text_inputs` takes the prefill’s `new_token`. Orpheus’s prefill keeps that token with an edge to `EMPTY_DESTINATION`, which goes to no node, and `persist=True`.
+
+Set `step_metadata={FINAL_PREFILL: True}` on the step that samples the reply’s first token, the last prefill before decode. `DeclaredTokenDecoder` treats only that step’s token as the reply’s, so a stop token or a one-token budget ends the partition there. When a loop's length is known up front, such as an output budget or a denoising step count, return it from `get_loop_caps()` as the loop's cap. For an end that depends on the data, such as a sampled EOS, the submodule reports it in `check_stop`. [Model interface](https://github.com/mstar-project/mstar/blob/main/mstar/model/base.py) · [WalkStep](https://github.com/mstar-project/mstar/blob/main/mstar/conductor/request_info.py)
+
+## Prepare a request {#request-intake}
+
+The API server holds its own instance of the model, which loads the config and tokenizer but no weights. `process_prompt` validates the request, prepares tensors, and supplies the metadata used when scheduling. The weights for a node belong in `get_submodule`, which only the workers hosting that node call. Load just that node.
+
+Keep small host values that are already known at ingest in metadata. Put audio, image tensors, embeddings, and other bulk data on named tensor edges. List the model-specific request settings it reads in `request_kwargs()`. A request key outside that list is served and logged as ignored. For sampling and output budgets, use the [shared request settings](/clients) and refuse values the model can’t honor. Raise `ValueError` in `process_prompt` or `walk_plan` to refuse an invalid request with a 400.
+
+For a new multimodal decoder, let the shared scaffold handle prompt intake. `DeclaredDecoderModel` chooses the walk for the available media encoders. The scaffold builds the `media_layout` metadata entry from `PreparedMedia`, which records which encoder rows fill which media placeholders in the prompt. Test two attachments separated by text so reversing the embeddings cannot pass unnoticed. [Scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/multimodal_decoder.py) · [Prompt-order tests](https://github.com/mstar-project/mstar/blob/main/test/modular/test_qwen3_5_prompt_interleave.py)
+
+## Run a node {#node-lifecycle}
+
+| Hook | What it owns |
+| --- | --- |
+| `prepare_inputs` | Read a row’s incoming tensors and host metadata, set its input sequence length, and prepare model-specific inputs. |
+| `declare_step` | Describe the ordered row segments, reads, writes, and samples for this step. The engine uses it for admission and planning. |
+| `preprocess` | Arrange the selected batch into model input tensors. Keep their row order consistent with the step’s segments. |
+| `forward` / `forward_batched` | Run tensor computation. Layers access state through handles bound by the engine. |
+| `postprocess` | On the submodule, map forward results back to named outputs. On the `Model`, encode a request’s outgoing data in the format expected by the client. |
+| `check_stop` | Inspect host copies of the step’s outputs and report which loops finish. |
+
+A step runs the submodule’s hooks in this order, and its `postprocess` runs on the GPU thread right after the forward. While step N runs, the worker already builds step N+1, assuming each loop continues. This is called speculation. The worker launches step N+1, then runs `check_stop` on host copies of step N’s outputs. A loop with a known cap ends on its last iteration and never speculates past it. If a node cannot tolerate speculation, set `enable_async_scheduling=False` on its graph node. [Submodule signatures](https://github.com/mstar-project/mstar/blob/main/mstar/model/submodule_base.py) · [Speculative step](https://github.com/mstar-project/mstar/blob/main/mstar/worker/speculation.py)
+
+<AsyncFigure caption="With .item() in preparation, the GPU idles until step N+1 is prepared." />
+
+<Warning>
+Calling `.item()` on a GPU tensor in preparation, or copying it to the CPU in a forward, makes the host wait for the GPU and stalls that overlap. `check_stop` receives host copies of the outputs, so a stop decision there adds no wait.
+</Warning>
+
+## Stream between partitions {#streaming}
+
+Use a second partition when a consumer has its own walk schedule. A partition is a set of walks with its own walk plan. `get_partitions` lists them, and `get_partition_topology` connects them with a `Connection` that names the streamed edge and a chunk policy. The producer sends on a `StreamingGraphEdge` with `target_partition` set. Orpheus streams the LLM’s `new_token` to its SNAC partition:
+
+```python
+from mstar.conductor.request_info import PartitionDefinition
+from mstar.streaming.topology import (
+    Connection, PartitionTopology, StreamingGraphEdge,
+)
+
+def get_partitions(self):
+    return [
+        PartitionDefinition(
+            name="LLM", graph_walks={"prefill", "decode"},
+        ),
+        PartitionDefinition(name="SNAC", graph_walks={"snac_chunk"}),
+    ]
+
+def get_partition_topology(self):
+    return PartitionTopology(
+        partitions=["LLM", "SNAC"],
+        connections=[Connection(
+            from_partition="LLM", to_partition="SNAC",
+            edge_name="new_token",
+            chunk_policy_factory=self.config.snac_chunk_policy,
+        )],
+    )
+
+# on the LLM node, beside its other outputs
+StreamingGraphEdge(
+    next_node="snac_decoder", name="new_token", target_partition="SNAC",
+)
+```
+
+The consumer’s buffer assembles each chunk. An audio codec that needs neighboring frames may read overlapping windows while emitting each frame once. Test a boundary in the middle of the stream and the final flush. [Orpheus example](/contributing/worked-examples#worked-example-orpheus) · [Stream buffer](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/stream_buffer.py)
+
+A connection from `CLIENT` declares input that keeps arriving from the caller, such as microphone audio. Tensors that `process_prompt` returns under that edge name are the stream’s first chunk. Implement `process_stream_chunk` to turn each later append into tensor lists by edge name, or declare `ClientAudio` on every client stream to let the data worker decode the appends. A consumer that has already processed its last data can receive an empty final chunk. Its completion path must still finish the partition. [Client streaming interface](https://github.com/mstar-project/mstar/blob/main/mstar/model/base.py) · [Topology](https://github.com/mstar-project/mstar/blob/main/mstar/streaming/topology.py)
+
+### Let the producer choose the consumer’s walk {#producer-triggered-walks}
+
+A consumer’s walk plan, chosen at ingest, normally decides which walk it runs. When the consumer has to keep pace with the producer instead, let the producer choose the walk its streamed items run under. Use this rather than another way of keeping two partitions in step.
+
+Set the same `consumer_walk` function on every connection into the consumer. Those connections must all come from one producer partition and use a `FixedChunkPolicy`, because a chunk runs under one walk. A connection from `CLIENT` can’t set one. The conductor checks these at startup.
+
+The producer’s worker calls the function for each row of a pass that emits on those edges. It passes a `ProducerWalkCtx` with the walk the row ran (`producer_walk`), the node that just finished (`node`), the iteration of each dynamic loop the pass is in (`loop_iters`) and the producer’s `CurrentForwardPassInfo` (`fwd_info`). The items the row streams run under the walk the function returns. The worker reuses one context for every call, so don’t keep a reference to it. Qwen3-Omni’s Talker runs `talker_prefill` for the Thinker’s prefill, `talker_last_prefill` for its first decode iteration and `talker_decode` after that:
+
+```python
+from mstar.streaming.topology import Connection, ProducerWalkCtx
+
+def _talker_walk(ctx: ProducerWalkCtx) -> str:
+    if ctx.producer_walk != "thinker_decode":
+        return "talker_prefill"
+    first = ctx.loop_iters.get("thinker_decode_loop", 0) == 0
+    return "talker_last_prefill" if first else "talker_decode"
+
+# in get_partition_topology, and the same on the thinker_mask connection
+Connection(
+    from_partition="Thinker", to_partition="Talker",
+    edge_name="thinker_states",
+    chunk_policy_factory=_thinker_to_talker_policy,
+    consumer_walk=_talker_walk,
+)
+```
+
+The consumer’s worker switches to a chunk’s walk only when no pass of the partition is under way, and the conductor follows the walk each pass reports. The partition’s walk plan must list every walk the function can return, and a report of a walk the plan doesn’t run fails the request. The conductor moves past a step on its first report when the step is the plan’s last, or when the next step takes inputs the conductor sends. Make such a step report once, as a walk with a `Loop` does when the loop ends. A step that takes inputs from the conductor starts when they arrive. The conductor sends them after the step before it reports, as it sends `talker_decode` its first input after `talker_last_prefill` has run. [Qwen3-Omni](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_omni/qwen3_omni_model.py)
+
+## Check a port {#check-a-port}
+
+Run the [checklist](/adding_models#checklist), and also exercise an intake error and each output modality the model claims. Test graph declarations before loading a checkpoint, in dummy mode, where `get_submodule` returns `None`. A model serving an OpenAI route needs an adapter class in [`ADAPTER_REGISTRY`](https://github.com/mstar-project/mstar/blob/main/mstar/api_server/openai/adapters.py) and a matching one in the [Rust frontend](https://github.com/mstar-project/mstar/blob/main/rust/server/src/adapters/mod.rs). Use the [adapter parity suite](https://github.com/mstar-project/mstar/blob/main/test/rust/test_rust_openai_adapters.py) for the routes you added.

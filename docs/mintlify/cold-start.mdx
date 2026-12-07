@@ -1,0 +1,75 @@
+---
+title: "Server startup"
+description: "Recognize readiness, reuse compilation caches and diagnose a server that has not opened its port."
+sidebarTitle: "Speed up startup"
+---
+
+`mstar serve` prints its banner before the server accepts requests. To check readiness, run this in another terminal. It prints `{"status":"healthy"}` once the deployment is ready.
+
+```bash
+curl -fsS http://localhost:8000/health
+```
+
+## Follow startup in the logs {#startup-sequence}
+
+1. The launcher resolves the deployment YAML and checks for a usable `mstar-server` binary.
+2. The conductor validates the deployment and starts one worker per rank.
+3. Workers load model weights, compile forwards and capture graphs for the configured shapes. The log line `All workers ready` means worker setup is done.
+4. The server runs any `warmup_requests`, then starts the HTTP frontend. Look for its listening address.
+
+Until the frontend is listening, a refused connection is normal. After that, a 503 from `/health` means the serving process or its backend has a problem. Check the launcher and worker logs. [Health](/reference/http-api#health) has the response details.
+
+## Estimate startup time {#first-start-time}
+
+On one H200, BAGEL at `-O1` took 516 seconds from launch to the first successful `/health` with downloaded weights and an empty compile cache. A restart with the compile cache warm took 68 seconds. Slow storage or few CPUs make startup longer, so allow for them when you set a startup timeout.
+
+## Choose a compile level {#compile-levels}
+
+For a development restart, use `mstar serve qwen3_5_0.8b -O0`. `-O0` uses the default compiler mode, `-O1` enables coordinate-descent tuning, and `-O2` adds GEMM autotuning. A model can select its own compile mode for specific forwards. Each level has separate cache entries. With `mstar-serve`, set `MSTAR_COMPILE_LEVEL` instead. The [CLI reference](/reference/cli#serve) has the flag.
+
+## Warm the request shapes clients will use {#warmup-requests}
+
+List representative requests under `warmup_requests` in the YAML. A request can set `text`, `files` (local or `hf://` paths), `output_modalities`, `model_kwargs` and `repeat`. A failed warmup logs an error and is skipped. Read the log and send one request for your actual workload before timing it.
+
+```yaml
+warmup_requests:
+  - text: Hello
+    output_modalities: [text]
+```
+
+## Reuse compiled kernels {#compile-cache}
+
+Keep these directories on writable persistent storage. The conductor logs the resolved Inductor and Triton paths at startup.
+
+| Cache | Default location | Variable |
+|----|----|----|
+| Inductor graphs and autotune picks | `$XDG_CACHE_HOME/mstar/torchinductor` | `TORCHINDUCTOR_CACHE_DIR` |
+| Triton kernels | `<Inductor cache>/triton` | `TRITON_CACHE_DIR` |
+| FlashInfer JIT builds | `~/.cache/flashinfer` | `FLASHINFER_WORKSPACE_BASE` (default: home) |
+| Weights | `$XDG_CACHE_HOME/huggingface` | `HF_HOME` |
+
+`XDG_CACHE_HOME` defaults to `~/.cache`. In a container with a persistent `/cache` mount, set the paths before starting the server:
+
+```bash
+export TORCHINDUCTOR_CACHE_DIR=/cache/torchinductor
+export FLASHINFER_WORKSPACE_BASE=/cache
+export HF_HOME=/cache/huggingface
+mstar serve qwen3_5_0.8b
+```
+
+Use a separate compile cache for each GPU model and software stack. After a driver or `ptxas` change, choose a fresh cache or change `TORCH_COMPILE_CACHE_KEY_TAG`. On a shared filesystem, copy a matching warm cache to node-local storage at job start. Changing `HF_HOME` alone moves the weights, not the compiled kernels.
+
+## Diagnose a failed start {#startup-errors}
+
+| Symptom | Check |
+| --- | --- |
+| Unknown launch key, missing config, or deployment validation error | Use the exact catalog key and its [default YAML](/models#matrix). Match node names and rank count to the visible GPUs. |
+| `mstar-server binary not found` or stale Rust extension | Check the active environment. A supported Linux wheel includes the binary and extension. In a checkout, build both from its current source. [Rust installation](/installation#rust) |
+| Worker exits during setup | Read the preceding worker error. Check available GPU memory and `--gpus` against the configuration. |
+| Snapshot or model file missing | Use the server’s `HF_HOME` and checkpoint access to complete the download before going offline. |
+| HTTP bind failure or deployment lock held | Give each server its own port. M\* derives the socket directory from the port unless `--socket-path-prefix` sets one. A bind error can occur after the workers have loaded. |
+| Startup goes quiet during compilation | First runs may spend minutes in compiler and kernel builds. Look for a fatal worker error or process exit before restarting. |
+
+## Interpret compiler warnings {#harmless-log-lines}
+
+Autotuning can drop a candidate kernel that needs too much shared memory and try the next one, and an optional attention backend can log that it fell back to another. These lines are harmless if the worker goes on to report ready. If a feature the model needs is missing, or the model runs slower than expected, check the backend in the startup log against the model's recipe.

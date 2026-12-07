@@ -229,7 +229,7 @@ class MStarTalkerDriver:
                     device=self.device,
                     joint_comm_group=groups,
                     transfer_engine_info=transfer,
-                    kv_dtype=torch.bfloat16,
+                    compute_dtype=torch.bfloat16,
                     dependencies={key: by_key[key] for key in spec.depends_on()},
                 ),
             )
@@ -529,7 +529,7 @@ def main(argv: list[str] | None = None) -> None:
     print(f"reference loaded in {time.perf_counter() - t0:.1f}s", file=sys.stderr)
 
     model = Qwen3TTSModel(model_path_hf=snapshot)
-    talker = model.get_submodule("Talker", device=args.device, autocast_dtype=torch.bfloat16)
+    talker = model.get_submodule("Talker", device=args.device, precision=model.get_node_precision("Talker"))
     codec = model.get_submodule("Codec", device=args.device)
     deployment = args.config or default_deployment(model.config)
     print(f"resource overrides from {deployment}", file=sys.stderr)
@@ -558,7 +558,9 @@ def main(argv: list[str] | None = None) -> None:
         )
     tensors, prompt = dict(result.new_input_tensors), result.metadata
     if clone is not None:
-        ref_encoder = model.get_submodule("RefEncoder", device=args.device, autocast_dtype=torch.bfloat16)
+        ref_encoder = model.get_submodule(
+            "RefEncoder", device=args.device, precision=model.get_node_precision("RefEncoder"),
+        )
         prepared = ref_encoder.prepare_inputs(
             "talker_prefill_clone", CurrentForwardPassInfo(
                 request_id="clone", graph_walk="talker_prefill_clone", fwd_index=0, random_seed=0, max_tokens=0,

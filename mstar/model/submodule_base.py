@@ -863,11 +863,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
     # (`AcceleratorGraphRunner.recompile_limit`).
     compiled_entries_per_shape: int = 1
 
-    # Set True on a submodule that must run in its own parameter dtype — e.g. a
-    # numerically sensitive fp32 vocoder. The engine then neither casts its
-    # params to the autocast dtype nor wraps its forward (or capture) in
-    # autocast, and explicitly disables any ambient one.
-    disable_autocast: bool = False
     # Walks whose steps may run beside the worker's main chain, on a second
     # stream (``StepPipeline._launch_side``); they do where the node's group in
     # the serving config sets ``side_stream: true``. For a stream-fed walk that
@@ -1260,8 +1255,8 @@ class NodeSubmodule(torch.nn.Module, ABC):
         The cut is a view, and a row whose span covers its whole output is left
         as it is.
 
-        The engine-side ``postprocess`` and ``batch_postprocess`` see the
-        uncut output. A spanned output must not feed a node this worker
+        ``after_forward`` and the engine-side ``postprocess`` see the uncut
+        output. A spanned output must not feed a node this worker
         speculates into, which would read it before the cut; startup refuses
         that unless one of the two nodes sets ``enable_async_scheduling=False``.
         Not for a signal kept on the device or sent inline, which have no
@@ -1344,17 +1339,6 @@ class NodeSubmodule(torch.nn.Module, ABC):
         del graph_walk
         return StepOrder.ARRIVAL
 
-    def get_autocast_dtype(self) -> torch.dtype | None:
-        """This node's dtype in place of the model's: the engine manager casts
-        the node's params to it, and every forward, warm-up and capture runs
-        under autocast in it. Read once at load (``resolve_node_dtype``).
-
-        Default: ``None`` (inherit the model's dtype). Ignored when
-        ``disable_autocast`` is set; to run a node without autocast, in the
-        dtype it was built in, set that instead.
-        """
-        return None
-
     # Note: do not import CudaGraphConfig; it causes a circular import situation
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1
@@ -1366,11 +1350,11 @@ class NodeSubmodule(torch.nn.Module, ABC):
     ) -> dict[str, PiecewiseAcceleratorGraphConfig]:
         """Return the piecewise CUDA graph configs this submodule opts into.
 
-        ``autocast_dtype`` is this node's resolved dtype, float32 for a node with
-        ``disable_autocast``, passed so a config's ``make_static_inputs`` can
-        allocate each input buffer in the dtype the eager path hands the region,
-        often that one. The replay copies into the buffer and refuses a value the
-        buffer may round.
+        ``autocast_dtype`` is this node's param dtype (``NodePrecision``),
+        float32 for a node that keeps its build dtype, passed so a config's
+        ``make_static_inputs`` can allocate each input buffer in the dtype the
+        eager path hands the region, often that one. The replay copies into the
+        buffer and refuses a value the buffer may round.
 
         A piecewise CUDA graph captures ONE inner callable of this submodule's
         forward (e.g. a transformer block loop) as a CUDA graph while the
@@ -1481,24 +1465,39 @@ class NodeSubmodule(torch.nn.Module, ABC):
         """
         return
 
-    def batch_postprocess(
+    def after_forward(
         self, outputs: BatchedModelOutput,
         request_infos: dict[int, CurrentForwardPassInfo],
         inputs: list[NodeInputs],
         piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None = None,
     ) -> None:
         """Once per step, for work that batches across the step's requests
-        (e.g. watermarking the audio chunks ``postprocess`` trimmed). Works on
-        ``outputs`` in place: its rows on a rows-only step, which has no
-        per-request outputs, and otherwise the per-request outputs after
-        every request's ``postprocess``, for the requests whose
-        ``postprocess`` succeeded (``request_infos``' keys, in the order of
-        ``inputs``); a raise then fails every one of them. Optional; only
-        called when overridden.
+        (e.g. watermarking each row's audio). It runs inside the step, after
+        the forward and before the step's state is checked and committed, and
+        before any request's ``postprocess``. Optional; only called when
+        overridden.
+
+        ``outputs`` is the forward's own output, padding rows included. Under a
+        replay it is the captured graph's static output, so change its tensors
+        in place and never rebind or drop an entry. Its per-request entries are
+        keyed by the step's ids, which under a replay are the capture's.
+        ``request_infos`` and ``inputs`` are the real rows, in step order.
+
+        The step's state handles are open, and a Value written here is declared
+        ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.
+        Its reads and writes cover the padded rows, at the host's plan of the
+        step, so a resident walk, whose steps the host doesn't plan, can't
+        declare one, and neither can a region's step, whose replay would count
+        calls that never ran. A node with this hook repeats no walk, since a
+        repeat runs no host work between replays. A raise fails the step as a
+        raise in the forward does, so under TP it must raise on every rank or
+        on none. It runs under the node's autocast scope, and once per request
+        on the per-request path.
 
         ``piecewise_runners`` are this node's captured regions
         (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands
-        them to the forward, so this work can replay a capture too."""
+        them to the forward, so this work can replay a capture too. A region
+        replayed here declares no step."""
 
     def check_stop(
         self, request_id: str,
@@ -1609,7 +1608,10 @@ def engine_step(submodule, *args, **kwargs) -> SubmoduleStep | None:
     # Imported here because the adapters load the resources' Triton kernels, which importing mstar.model must not need.
     from mstar.engine.state.adapters import state_steps
 
-    return state_steps(step, getattr(submodule, "state_handles", {}), graph_walk=kwargs.get("graph_walk"))
+    return state_steps(
+        step, getattr(submodule, "state_handles", {}), graph_walk=kwargs.get("graph_walk"),
+        leased=kwargs.get("slot_lease") is not None,
+    )
 
 
 def splice_loopback_ids(ids: torch.Tensor, inputs: list[ARNodeInputs], decode: bool) -> torch.Tensor:

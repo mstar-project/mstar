@@ -11,7 +11,7 @@ from typing import TYPE_CHECKING, Literal
 
 import torch
 
-from mstar.engine.resources.spec import NodeResourceSpec
+from mstar.engine.resources.spec import NodeResourceSpec, parse_yaml_dtype
 from mstar.engine.resources.step import ResourceStep
 
 if TYPE_CHECKING:
@@ -29,6 +29,8 @@ class RaggedAttnBackend(Enum):
     # the platform's default, decided when the resource is built
     AUTO = "auto"
     FLASHINFER = "flashinfer"
+    # ROCm: AITER's varlen flash attention
+    AITER = "aiter"
     # FA3 (AITER on ROCm) varlen; YAML name matches AttnBackend.DENSE
     DENSE = "dense"
     # torch's cuDNN SDPA over equal-length segments, FlashInfer for any other
@@ -107,9 +109,8 @@ class RaggedAttentionConfig:
     compile_op: bool = False
 
     # Activation dtype of the q / k / v the node hands the kernel (and of its
-    # output). A cacheless attention doesn't need to adhere to the dtype of its
-    # KV cache, so it is free to declare a separate dtype here; when None, the
-    # engine's KV dtype (which is actually a misnamed autocast dtype) is used.
+    # output). There is no KV cache to inherit one from; when None, the nodes'
+    # resolved dtype is used.
     dtype: torch.dtype | None = None
 
     # Where each label's FlashInfer workspace starts, per slot; None takes
@@ -171,6 +172,7 @@ class _RaggedSpecBase(NodeResourceSpec):
         max_segments_per_request: int | None = None,
         max_segments_per_step: int | None = None,
         max_tokens_per_request: int | None = None,
+        dtype: str | torch.dtype | None = None,
     ):
         """Which kernel to run is the deployment's call as much as the model's —
         an image that cannot build FA3 pins FA2 here.
@@ -196,6 +198,8 @@ class _RaggedSpecBase(NodeResourceSpec):
             self.config.max_segments_per_step = max_segments_per_step
         if max_tokens_per_request is not None:
             self.config.max_tokens_per_request = max_tokens_per_request
+        if dtype is not None:
+            self.config.dtype = parse_yaml_dtype(dtype)
 
 
 @dataclass
@@ -289,7 +293,7 @@ class RaggedCrossAttentionSpec(_RaggedSpecBase):
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, "NodeResourceSpec"],
     ) -> list[str]:
         if shard.axis == 0 or not shard.exchanges:
-            how = "splits packed tokens (axis 0)" if shard.axis == 0 else "declares exchanges=False"
+            how = "splits packed tokens (axis 0)" if shard.axis == 0 else "is independent (exchanges=False)"
             return [
                 f"ragged cross-attention {self.resource_key!r} on node {node!r}, whose sequence shard "
                 f"{shard.resource_key!r} {how}, which can leave a rank no tokens of a row to attend: split "
@@ -316,6 +320,16 @@ class RaggedBlockCausalAttentionSpec(_RaggedSpecBase):
     """
 
     block_size: int
+
+    def split_step_refusals(
+        self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, "NodeResourceSpec"],
+    ) -> list[str]:
+        # RaggedBlockCausalAttnManager sets no supports_split_steps, which the engine refuses at build; this says so
+        # from the spec, at validation
+        return [
+            f"ragged block-causal attention {self.resource_key!r} takes no split steps, since its builder sets no "
+            f"sequence shard, so node {node!r} can't split them: run it on TP ranks alone"
+        ]
 
     @property
     def resource_class(self) -> "type[Resource]":

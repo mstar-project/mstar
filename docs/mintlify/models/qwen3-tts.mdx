@@ -1,0 +1,218 @@
+---
+title: "Qwen3-TTS"
+description: "Choose a built-in voice, design a voice from a description, or clone a speaker."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/qwen3-tts" />
+
+Choose a checkpoint by how you specify the speaker. `qwen3_tts` and `qwen3_tts_1p7b` use built-in voices. `qwen3_tts_voicedesign` requires a description of a voice. `qwen3_tts_base` clones a speaker from a recording.
+
+Every checkpoint has a Talker, an LLM that writes the first codebook of each 12 Hz codec frame, and a code predictor that fills in the frame's other 15 codebooks. The codec decoder turns the frames into 24 kHz audio. Base adds a RefEncoder, which encodes the reference clip.
+
+<ModelGraphFigure
+  caption="CustomVoice and VoiceDesign"
+  nodes={[
+    { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_decode", loop: "once per frame" }] },
+    { name: "Codec", role: "dec", keeps: ["decoder state", "watermark state, when on"],
+      walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
+  ]}
+  edges={[{ from: "Talker", to: "Codec", kind: "stream" }]}
+/>
+
+<ModelGraphFigure
+  caption="Base"
+  nodes={[
+    { name: "RefEncoder", role: "enc", walks: [{ name: "talker_prefill_clone" }] },
+    { name: "Talker", role: "llm", keeps: ["KV pages", "two samplers", "end-of-text flag"],
+      walks: [{ name: "talker_prefill" }, { name: "talker_prefill_clone" }, { name: "talker_decode", loop: "once per frame" }] },
+    { name: "Codec", role: "dec", keeps: ["decoder state", "watermark state, when on"],
+      walks: [{ name: "codec_chunk", note: "once per chunk", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "RefEncoder", to: "Talker" },
+    { from: "Talker", to: "Codec", kind: "stream" },
+  ]}
+/>
+
+## Deploy {#serve}
+
+Every checkpoint also needs `qwen-tts`. The commands install it with `--no-deps`, which keeps the serving environment's Transformers version.
+
+<a id="run-qwen3-tts"></a>
+<a id="run-qwen3-tts-1p7b"></a>
+<a id="run-qwen3-tts-voicedesign"></a>
+<a id="run-qwen3-tts-base"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="qwen3_tts" request="custom-voice" checkpoints={[
+  {"key": "qwen3_tts", "label": "Qwen3-TTS-12Hz-0.6B-CustomVoice", "anchor": "run-qwen3-tts", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-0.6B-CustomVoice", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""],
+   "configs": [
+     {"file": "qwen3tts.yaml", "gpus": 1, "name": "One worker", "layout": "Talker and codec on one worker"},
+     {"file": "qwen3tts_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec on a second worker on GPU 0, mps: true", "use": "More throughput at high concurrency, and slower at concurrency 1."}]},
+  {"key": "qwen3_tts_1p7b", "label": "Qwen3-TTS-12Hz-1.7B-CustomVoice", "anchor": "run-qwen3-tts-1p7b", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-CustomVoice", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""],
+   "configs": [
+     {"file": "qwen3tts_1p7b.yaml", "gpus": 1, "name": "One worker", "layout": "A bf16 codec, a first chunk of 4 frames and 511 codec streams", "tested": "H200, Nov 2026"},
+     {"file": "qwen3tts_1p7b_split.yaml", "gpus": 1, "name": "Codec apart", "layout": "Codec on a second worker on GPU 0, no MPS", "use": "Lower first-audio latency at high concurrency."}]},
+  {"key": "qwen3_tts_voicedesign", "label": "Qwen3-TTS-12Hz-1.7B-VoiceDesign", "anchor": "run-qwen3-tts-voicedesign", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-VoiceDesign", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""], "request": "design-voice",
+   "configs": [
+     {"file": "qwen3tts_voicedesign.yaml", "gpus": 1, "name": "One worker"}]},
+  {"key": "qwen3_tts_base", "label": "Qwen3-TTS-12Hz-1.7B-Base", "anchor": "run-qwen3-tts-base", "weights": "https://huggingface.co/Qwen/Qwen3-TTS-12Hz-1.7B-Base", "setup": ["uv pip install --torch-backend=auto --no-deps \"qwen-tts==0.1.1\""], "request": "clone-voice",
+   "configs": [
+     {"file": "qwen3tts_base.yaml", "gpus": 1, "name": "One worker", "layout": "RefEncoder, Talker and codec on one worker, 2304 KV pages", "use": "Sized for an 80 GB GPU."},
+     {"file": "qwen3tts_base_split.yaml", "gpus": 1, "name": "Three workers", "layout": "Talker, codec and RefEncoder on three workers on GPU 0, mps: true", "use": "More throughput from concurrency 8 up."}]}
+]} />
+
+Every shipped config pins `resources.talker_attn.flashinfer_backend: fa2`. [Share a GPU between workers](/serving#shared-gpu) explains `mps: true`.
+
+## Send a request {#request}
+
+### Use a built-in speaker {#custom-voice}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='vivian',
+    language='English',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "vivian", "language": "English"}' -o reply.wav
+```
+
+### Describe a voice {#design-voice}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    instruct='Speak in a low, warm voice.',
+    language='English',
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "instructions": "Speak in a low, warm voice.", "language": "English"}' -o reply.wav
+```
+
+### Clone a reference voice {#clone-voice}
+
+Supply a clean reference in `speaker.wav`. With `x_vector_only_mode`, Base clones from the clip's speaker embedding alone and needs no transcript. Without it, also send the clip's transcript as `ref_text`. The SDK writes a WAV file. curl saves raw mono 16-bit PCM at 24 kHz.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    reference_audio="speaker.wav",
+    x_vector_only_mode=True,
+)
+reply.to_wav("reply.wav")
+```
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/generate \
+  --form-string 'text=The next stop is Central.' \
+  -F files=@speaker.wav \
+  --form-string input_modalities=audio,text \
+  --form-string output_modalities=audio \
+  --form-string streaming=false \
+  --form-string 'model_kwargs={"x_vector_only_mode":true}' \
+  | python3 -c '
+import base64, json, sys
+
+outputs = json.load(sys.stdin)["outputs"]
+with open("reply.pcm", "wb") as file:
+    for chunk in outputs["audio"]:
+        file.write(base64.b64decode(chunk["data"]))
+'
+```
+
+## Settings and defaults {#options}
+
+Request knobs (on `/v1/audio/speech`, all but `voice`, `instructions`, `temperature`, `top_p` and `seed` go in `extra_body`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voice` | `vivian` | A CustomVoice speaker, case-insensitive. An unknown one gets a 400 that lists them. Refused on VoiceDesign and Base. |
+| `language` | automatic | For example `English`. |
+| `instructions` | none | Style on the 1.7B CustomVoice, the voice description on VoiceDesign (required there). `instruct` on `/generate`. |
+| `ref_audio`, `ref_text`, `x_vector_only_mode` | none | Base cloning takes one 1 to 30 s clip. On `/v1/audio/speech`, send a data URL, bare base64 audio or an HTTP(S) URL with `MSTAR_ALLOW_REMOTE=1`. The server refuses server-side paths. The SDK uploads a local file with `reference_audio="ref.wav"`. |
+| `non_streaming_mode` | per variant | CustomVoice and VoiceDesign put the whole text in the prefill, and Base feeds it one token per frame. |
+| `temperature`, `top_p`, `top_k`, `repetition_penalty` | checkpoint | Talker sampling. `talker_<knob>` wins over a plain `<knob>`, and `code_predictor_<knob>` sets the residual code predictor. |
+| `max_output_tokens` | the checkpoint's default, and clones also stop within a text-based budget | Codec frames. |
+| `sentence_chunking` | on from 600 characters | Ordered sentence chunks of about 400 characters. |
+
+<AccordionGroup>
+
+<Accordion title="Deployment knobs">
+
+| Knob | Default | Effect |
+|---|---|---|
+| `model_kwargs.codec_dtype` | `float32` | `bfloat16` runs the codec decoder in bf16 (RMSNorm and RoPE stay float32). `qwen3tts_1p7b.yaml` and the Base configs set it. On a B300, measure before switching, since it last measured slower there. |
+| `model_kwargs.codec_chunk_schedule`, `codec_chunk_frames` | `[1, 3, 8, 16]`, 25 | The ramp of first chunks and the steady chunk, in frames. |
+| `model_kwargs.depth_kernel` | `false` | Runs the code predictor's loop as one persistent kernel on a Hopper GPU with 128 or more SMs and Triton 3.7 or later, outside MPS. Otherwise startup logs the reason and runs the loop. Codes can differ from the loop's at near-ties. |
+| `model_kwargs.audio_watermark` | off | `{enabled: true, message: 0xBEEF, alpha: 1.0}` marks the output with AudioSeal. The codec marks each chunk inside its own step, and a stream's state takes about 63 KiB in the `watermark_state` pool, whose `max_slots` follows `codec_state`'s, a size `codec_state` takes from another pool included. Needs the `audioseal` extra. Check files with `python -m mstar.model.audio_watermark detect --message 0xBEEF out.wav` (needs the `audio` extra). |
+| `resources.talker_attn.decode_tensor_cores` | `false` | Decode rows use FlashInfer's CUDA-core kernel, since every checkpoint has two query heads per KV head. `true` selects the tensor-core kernel. |
+| `resources.codec_state.max_slots` | 257 | Codec streams plus one spare. A new stream past it waits for a slot. |
+| `resources.talker_kv.max_num_pages` | model default | Talker KV pool in pages of 128 tokens. |
+
+</Accordion>
+
+<Accordion title="Benchmark the OpenAI route">
+
+Run the shared streaming client from the root of a checkout with the `eval` extra:
+
+```bash
+python -m benchmark.tts_speech_bench --engine mstar --url http://127.0.0.1:8000 \
+    --model qwen3_tts_1p7b --sentences benchmark/assets/t2s.txt --voice vivian \
+    --language English --concurrency 8 --repeats 3 --out results/mstar_c8.json \
+    --save-audio-dir results/mstar_c8_wav
+```
+
+</Accordion>
+
+</AccordionGroup>
+
+## Limits {#limits}
+
+- `instructions` on the 0.6B CustomVoice are refused, since it was not trained with them. VoiceDesign without `instructions` gets a 400.
+- Base needs exactly one reference clip and `ref_text`, unless `x_vector_only_mode` is set.
+- A live `/generate/ws` opening gets a 400 in `non_streaming_mode` and for an in-context clone, so send those one-shot.
+- Every request reserves its prompt plus its length cap at admission. A request for the checkpoint's 8192 frames takes about 66 pages, so `qwen3tts_base.yaml` admits 34 of those at once, and the rest wait.
+- A clone without `max_output_tokens` stops within a budget set by its text length, so a runaway clone does not decode to the 8192-frame cap. Live text has no budget.
+- In a one-worker config, the Talker's decode steps wait behind each codec chunk, since the codec cannot run on a second CUDA stream (`side_stream`). The `_split` configs put the codec on its own worker.

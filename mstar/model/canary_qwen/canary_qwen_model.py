@@ -29,6 +29,7 @@ import torch
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import FINAL_PREFILL
+from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -124,7 +125,7 @@ class CanaryQwenModel(Model):
     # slack covers containers that decode longer than their header said, and
     # stays inside the largest encoder graph (4096 mel frames, 512 audio tokens)
     MAX_AUDIO_SECONDS = 40.96
-    # a few tiny ops per upload; see "Preprocessing threads" in docs/adding_models.rst
+    # a few tiny ops per upload; see docs/mintlify/adding_models.mdx#preprocessing-threads
     PREPROCESS_TORCH_THREADS = 1
     MAX_SEQ_LEN = 2048
     # the requests the default cache holds at full length; configs/canary_qwen.yaml
@@ -328,12 +329,18 @@ class CanaryQwenModel(Model):
     # submodules
     # -------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        """bf16 params under bf16 autocast for every node: the shared
+        FastConformer encoder leaves its precision to autocast."""
+        del node_name
+        return NodePrecision(torch.bfloat16, autocast=True)
+
     def get_submodule(
         self, node_name: str, device: str = "cpu", tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         if node_name not in self._submodule_cache:
-            self._submodule_cache[node_name] = self._create_submodule(node_name, device, autocast_dtype)
+            self._submodule_cache[node_name] = self._create_submodule(node_name, device, precision)
         return self._submodule_cache[node_name]
 
     def _weights(self, device: str, prefix: str, strip: bool = True) -> Iterator[tuple[str, torch.Tensor]]:
@@ -347,14 +354,14 @@ class CanaryQwenModel(Model):
         yield from self._weights(device, "embed_tokens.", strip=False)
         yield from merge_lora(self._weights(device, "llm.base_model.model.model."), self.config.lora_scale)
 
-    def _create_submodule(self, node_name: str, device: str, autocast_dtype: torch.dtype | None):
+    def _create_submodule(self, node_name: str, device: str, precision: NodePrecision):
         if node_name == "audio_encoder":
             from mstar.model.components.fastconformer import load_nemo_perception
             from mstar.model.components.fastconformer_submodule import FastConformerEncoderSubmodule
 
             encoder, proj, log_mel = load_nemo_perception(
                 self.config.encoder, self.config.llm.hidden_size, self._weights(device, "perception."),
-                device=device, dtype=autocast_dtype,
+                device=device, dtype=precision.param_dtype,
             )
             return FastConformerEncoderSubmodule(encoder, projection=proj, log_mel=log_mel)
         if node_name == "llm":
@@ -363,9 +370,7 @@ class CanaryQwenModel(Model):
 
             with torch.device("meta"):
                 llm = Qwen3DenseLM(self.config.llm, array=KV_CACHE)
-            if autocast_dtype is not None:
-                llm = llm.to(autocast_dtype)
-            llm = llm.to_empty(device=device)
+            llm = materialize(llm, precision, device, at="model")
             llm.load_weights(self._llm_weights(device))
             return CanaryQwenLLMSubmodule(llm.eval(), self.config, (self.audio_encoder,), text_prompts=False)
         return None

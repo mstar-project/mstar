@@ -39,6 +39,7 @@ import numpy as np
 import torch
 
 from mstar.communication.tensors import NameToTensorList
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources.lora.checkpoint import LoraFile
 from mstar.engine.state import Array, Attend, Block, Read
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Sequential, TensorPointerInfo
@@ -53,6 +54,7 @@ from mstar.model.components.diffusion.qwen3.submodule import (
     Qwen3TextEncoderSubmodule,
 )
 from mstar.model.components.quant_linear import (
+    BF16,
     check_linear_dtype,
     check_linear_dtype_steps,
     check_linear_keep,
@@ -88,6 +90,9 @@ ENCODE_IMAGE_WALK = "encode_image"
 IMAGE_GEN_WALK = "image_gen"
 IMAGE_EDIT_WALK = "image_edit"
 
+
+
+_PRECISION = NodePrecision(torch.bfloat16, autocast=False)
 
 
 class Flux2KleinModel(Model):
@@ -153,7 +158,7 @@ class Flux2KleinModel(Model):
         self.loras = [LoraFile.parse(item) for item in (lora or [])]
         # The transformer's block linears in a low-precision format (mxfp8, nvfp4), with this deployment's extra
         # bf16 patterns on top of the model's declaration, and optionally some denoise steps in bf16 on a twin.
-        # Trades image fidelity for speed; see docs/models.rst.
+        # Trades image fidelity for speed; see docs/mintlify/models/flux-z-image.mdx#options.
         self.linear_dtype = check_linear_dtype(linear_dtype)
         self.linear_keep_bf16 = check_linear_keep(linear_keep_bf16)
         self.step_dtypes = check_linear_dtype_steps(linear_dtype_steps, self.linear_dtype)
@@ -375,10 +380,15 @@ class Flux2KleinModel(Model):
         return encode_image(output, request_kwargs)
 
     # ------------------------------------------------------------- loading
-    def get_autocast_dtype(self):
-        # None: the engine neither autocasts nor casts modules; numerics follow the
-        # checkpoint dtypes, which is what the parity tests pin.
-        return None
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        # bf16 throughout with no autocast: numerics follow the load-time dtypes,
+        # which is what the parity tests pin (vae_encoder and vae_decoder share
+        # one VAE, so they must agree)
+        if node_name == "dit" and self.linear_dtype != BF16:
+            # the transformer is built bf16, and its QuantLinears hold fp32
+            # tensor scales a bf16 cast would break
+            return NodePrecision(None)
+        return _PRECISION
 
     def capture_buckets(self) -> list[tuple[str, Hashable]]:
         if not self.accelerator_graph:
@@ -397,7 +407,7 @@ class Flux2KleinModel(Model):
         """Output sizes whose VAE decode is warmed at load: the generation and edit capture sizes."""
         return list(dict.fromkeys([*self.capture_sizes, *self.capture_edit_sizes]))
 
-    def get_submodule(self, node_name: str, device="cpu", tp_group=None, autocast_dtype=None):
+    def get_submodule(self, node_name: str, device="cpu", tp_group=None, precision=NodePrecision(None)):
         if node_name in self._submodule_cache:
             return self._submodule_cache[node_name]
         submodule = self._create_submodule(node_name, device)
@@ -410,7 +420,7 @@ class Flux2KleinModel(Model):
         if self._vae is None:
             from mstar.model.flux2_klein.weight_loader import build_vae
 
-            self._vae = build_vae(self.config, self.snapshot, device)
+            self._vae = build_vae(self.config, self.snapshot, device, dtype=_PRECISION.param_dtype)
         return self._vae
 
     def _create_submodule(self, node_name: str, device) -> NodeSubmodule | None:
@@ -419,7 +429,7 @@ class Flux2KleinModel(Model):
         from mstar.model.flux2_klein.weight_loader import build_text_encoder, build_transformer
 
         if node_name == "text_encoder":
-            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device)
+            encoder = build_text_encoder(self.config.text_encoder, self.snapshot, device, dtype=_PRECISION.param_dtype)
             return Qwen3TextEncoderSubmodule(
                 encoder, self.config.text_encoder, max_batch_size=self.max_batch_size,
                 capture_walk=ENCODE_TEXT_WALK if self.accelerator_graph else None,
@@ -433,6 +443,7 @@ class Flux2KleinModel(Model):
                 warmup_grids=[self.config.latent_grid(h, w) for h, w in self.warmup_sizes()],
             )
         if node_name == "dit":
+            # bf16 whatever the dit's policy: a quantized dit keeps its build dtypes
             transformer = build_transformer(self.config, self.snapshot, device)
             if self.loras:
                 from mstar.model.flux2_klein.weight_loader import apply_transformer_loras

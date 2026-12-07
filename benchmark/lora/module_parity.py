@@ -190,6 +190,9 @@ class _Unread:
     def opens_label(self, rid, label):
         return True
 
+    def write_kv(self, k, v, layer_idx=None, label=None, tokens=None):
+        """Nothing: a kept add reaches the pages whatever kernel reads it, and the stubbed read never reads them."""
+
 
 @contextmanager
 def _step_over(sub, lengths, array: str):
@@ -634,7 +637,9 @@ def _submodule(model, node: str):
 
     from mstar.distributed.communication import CommGroup
 
-    sub = model.get_submodule(node, device="cuda", tp_group=CommGroup.trivial(), autocast_dtype=torch.bfloat16)
+    sub = model.get_submodule(
+        node, device="cuda", tp_group=CommGroup.trivial(), precision=model.get_node_precision(node),
+    )
     return sub.to(torch.bfloat16).requires_grad_(False).eval()
 
 

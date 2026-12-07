@@ -12,6 +12,7 @@ from dataclasses import dataclass, field
 from functools import partial
 from itertools import repeat
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, Callable, Collection, Iterator, Mapping, NamedTuple, Protocol, Sequence
 
 import torch
@@ -32,7 +33,7 @@ from mstar.engine.accelerator_graph_runner import (
 )
 from mstar.engine.chunking import DEFAULT_MIN_CHUNK_TOKENS, ChunkingManagement, ChunkRange
 from mstar.engine.fp32_precision import Fp32Precision, cudnn_benchmark, fp32_precision_scope, node_fp32_precision
-from mstar.engine.node_dtype import resolve_node_dtype
+from mstar.engine.precision import NodePrecision
 from mstar.engine.resources import (
     AdmitFailedReason,
     AllocationFailed,
@@ -179,6 +180,13 @@ def _outside_steps(submodule_mgmt) -> Iterator[None]:
         yield
 
 
+def _common_dtype(dtypes: Iterable[torch.dtype | None]) -> torch.dtype | None:
+    """The one dtype a resource's nodes compute in (``NodePrecision.compute_dtype``),
+    or None if they differ or one has none."""
+    distinct = set(dtypes)
+    return distinct.pop() if len(distinct) == 1 else None
+
+
 def checkpoint_identity(path: str | Path) -> bytes:
     """Name the weights a cached page was produced under, without reading them.
 
@@ -231,6 +239,11 @@ class SlotRotation:
             return slot
 
 
+def after_forward_of(submodule: NodeSubmodule) -> Callable | None:
+    """``submodule``'s `NodeSubmodule.after_forward`, None where it keeps the base's, which does nothing."""
+    return None if type(submodule).after_forward is NodeSubmodule.after_forward else submodule.after_forward
+
+
 @dataclass
 class SubmoduleManagement:
     submodule: NodeSubmodule
@@ -238,14 +251,16 @@ class SubmoduleManagement:
     forward_batched: Callable
     joint_comm_group: JointGroups
     resources: dict[str, Resource]
-    # cast and autocast dtype, None if the node opted out; resolved once at load
-    node_dtype: torch.dtype | None = None
+    # param dtype, fp32 modules and autocast; resolved once at load
+    precision: NodePrecision = field(default_factory=lambda: NodePrecision(None))
     accelerator_graph_runner: AcceleratorGraphRunner | None = None
     # the runner capture ran with, graphs or none: a bucket it didn't capture
     # runs eager, and the floor covers eager steps only up to its largest
     capture_runner: AcceleratorGraphRunner | None = None
     # the submodule's declared float32 settings; None keeps the process default
     fp32_precision: Fp32Precision | None = None
+    # the submodule's `after_forward`, None where it keeps the base's, which does nothing
+    after_forward: Callable | None = None
     # see `EngineResourceInfo.head_shards`
     head_shards: int = field(kw_only=True)
     # the node's request slots and device tables, where it runs on them
@@ -667,6 +682,10 @@ class ExecutingBatch:
 
 
 class Engine:
+    # node -> its precision policy, every placed node; set by load_model, read
+    # into each prefix-cache root
+    _node_precisions: Mapping[str, NodePrecision] = MappingProxyType({})
+
     @property
     def device_capability(self) -> DeviceCapability:
         capability = getattr(self, "_device_capability", None)
@@ -676,7 +695,6 @@ class Engine:
 
     def __init__(
         self, graph_runtime: GraphRuntime,
-        autocast_dtype=torch.bfloat16,
         enable_nvtx: bool = False,
         enable_profile: bool=False,
         gpu_memory_fraction: float | None = None,
@@ -695,7 +713,6 @@ class Engine:
         self._side_stream_nodes = frozenset(side_stream_nodes)
         # the deployment's bindings and its host fields, which the handles of every node share
         self._state_setup = state_setup or StateSetup()
-        self._autocast_dtype = autocast_dtype
         # the share of the device this worker's allocations may hold once
         # capture is done, None for whatever is free
         self._gpu_memory_fraction = gpu_memory_fraction
@@ -744,25 +761,38 @@ class Engine:
         parallel_groups: WorkerParallelGroups,
         device: torch.device,
         transfer_engine_info: TransferEngineInfo,
-        kv_cache_type=None,
         model: "Model | None" = None,
         token_ladders: Mapping[str, Any] | None = None,
         region_ladders: Mapping[str, Any] | None = None,
         moe_parallel: "Mapping[str, MoeParallelConfig] | None" = None,
+        node_precisions: Mapping[str, NodePrecision] | None = None,
     ):
         """``token_ladders`` and ``region_ladders``: the serving config's
         ``prefill_token_buckets``, node -> capture walk -> ladder and node ->
         piecewise region label -> ladder, which the node's captures take at warmup.
         ``moe_parallel``: each node's ``ep_config``, which a node splitting its steps over SP
-        ranks can't take."""
+        ranks can't take.
+
+        ``node_precisions`` is each node's resolved policy, as the engine
+        manager cast it, for every node the deployment places (a prefix-cache
+        root names the policies of all of a cache's nodes, local or not); a
+        local node missing from it keeps its dtypes and runs without autocast.
+        A resource's dtype is its spec's, else the common dtype of every placed
+        node it serves, on this worker or another."""
         self._device = device
         if self._device_capability is None or self._device_capability.device != device:
             self._device_capability = DeviceCapability.of(device)
         self._enable_nvtx = nvtx_enabled(self._enable_nvtx, device)
-        if kv_cache_type is None:
-            kv_cache_type = self._autocast_dtype
 
         node_names = set(submodules.keys())
+        precisions = {
+            name: (
+                node_precisions[name] if node_precisions is not None and name in node_precisions
+                else NodePrecision(None)
+            )
+            for name in submodules
+        }
+        self._node_precisions = {**(node_precisions or {}), **precisions}
         node_to_resources = {}
         # resource -> every node declaring it, on this worker or another
         declared_by: dict[str, frozenset[str]] = {}
@@ -820,6 +850,11 @@ class Engine:
                     "positions over its SP ranks and another keeps KV by head over them"
                 )
             joint_comm_group = parallel_groups.get_joint_group_for_node(first_node)
+            # Every placed node of the spec, not only this worker's, so its replicas on other
+            # workers resolve the same dtype.
+            node_dtypes = {
+                node: self._node_precisions[node].compute_dtype for node in spec.nodes if node in self._node_precisions
+            }
             # heads over TP alone on a node whose pools place positions, and for a pool every SP rank
             # stores whole or a resource over such pools alone (`NodeResourceSpec.storage`)
             storages = (
@@ -833,8 +868,8 @@ class Engine:
                     device=device,
                     joint_comm_group=joint_comm_group,
                     transfer_engine_info=transfer_engine_info,
-                    kv_dtype=kv_cache_type,
-                    compute_dtype=self._compute_dtype(submodules, relevant_nodes),
+                    compute_dtype=_common_dtype(node_dtypes.values()),
+                    node_dtypes=node_dtypes,
                     needs_remote_transfer=(
                         parallel_groups.resource_needs_remote_transfer(
                             spec.nodes, relevant_nodes
@@ -903,10 +938,10 @@ class Engine:
                 submodule=submodule,
                 forward=submodule.forward,
                 forward_batched=submodule.forward_batched,
+                after_forward=after_forward_of(submodule),
                 joint_comm_group=parallel_groups.get_joint_group_for_node(node_name),
                 resources=resources,
-                # the dtype the engine manager cast this node to
-                node_dtype=resolve_node_dtype(submodule, self._autocast_dtype),
+                precision=precisions[node_name],
                 fp32_precision=node_fp32_precision(node_name, submodule),
                 # the count its resources shard heads by
                 head_shards=shards[node_name],
@@ -915,7 +950,8 @@ class Engine:
             )
             submodule.bind_node_resources(resources)
             handles = {} if model is None else node_handles(
-                model, node_name, resources, setup=self._state_setup, built=shared,
+                # the engine's: a node shares the handle another built, and can hold a resource that one doesn't
+                model, node_name, self._resources, setup=self._state_setup, built=shared,
             )
             if handles:
                 bind_state_ops(handles)
@@ -975,8 +1011,8 @@ class Engine:
                 )
 
     def node_dtype(self, node_name: str) -> torch.dtype | None:
-        """The dtype ``node_name`` was cast to and runs in, or None if it keeps its own (``disable_autocast``)."""
-        return resolve_node_dtype(self._submodules[node_name].submodule, self._autocast_dtype)
+        """The dtype ``node_name`` computes in (``NodePrecision.compute_dtype``), or None."""
+        return self._submodules[node_name].precision.compute_dtype
 
     def _build_resident_planner(self, node_name: str, runner: AcceleratorGraphRunner) -> None:
         """Put ``node_name`` on resident tables if it can and the deployment
@@ -1081,14 +1117,6 @@ class Engine:
                     node_name, exc_info=True
                 )
 
-    def _compute_dtype(
-        self, submodules: Mapping[str, NodeSubmodule], nodes: Collection[str],
-    ) -> torch.dtype | None:
-        """The dtype ``nodes`` were cast to and run in, or None if they differ or one keeps
-        its own (``disable_autocast``)."""
-        dtypes = {resolve_node_dtype(submodules[n], self._autocast_dtype) for n in nodes}
-        return dtypes.pop() if len(dtypes) == 1 else None
-
     def _compile_regions(self) -> None:
         """Compile and warm each node's ``compile_regions`` with dynamic=True
         (a whole-forward compile uses dynamic=None) in torch.compile's default
@@ -1115,15 +1143,15 @@ class Engine:
                 # an instance attribute shadows the method for every caller
                 setattr(owner, name, with_inductor_overrides(torch.compile(target, dynamic=True)))
                 with torch.no_grad(), fp32_precision_scope(submodule_mgmt.fp32_precision), autocast_scope(
-                    self._autocast_dtype_for(node_name), self._device.type, node_name,
+                    self._autocast_dtype_for(node_name), self._device.type,
                 ), _outside_steps(submodule_mgmt):
                     for args in examples:
                         getattr(owner, name)(*args)
                 logger.info("Engine: torch.compile applied to %s.%s", node_name, path)
 
     def _autocast_dtype_for(self, node_name: str) -> torch.dtype | None:
-        """This node's resolved dtype, or None for one that opted out."""
-        return self._submodules[node_name].node_dtype
+        """The dtype this node's forward autocasts in, None for none."""
+        return self._submodules[node_name].precision.autocast_dtype
 
     def warmup(self) -> None:
         # before capture: a region inside a captured graph compiles in its warm-up
@@ -1231,6 +1259,26 @@ class Engine:
 
         for resource in self._resources.values():
             resource.post_warmup_validate()
+        self._check_deferred_room()
+
+    def _check_deferred_room(self) -> None:
+        """Raise when the resources defer more of the device's memory together than load left free.
+
+        Each can fit by its own budget while their sum doesn't, and a forward would then run out of memory.
+        """
+        deferred = {key: resource.deferred_bytes for key, resource in self._resources.items()}
+        deferred = {key: nbytes for key, nbytes in deferred.items() if nbytes}
+        if not deferred or self._device is None or self._device.type != "cuda":
+            return
+        # the tensors come from the caching allocator, so what it holds free counts as room
+        free = torch.cuda.mem_get_info(self._device)[0]
+        room = free + torch.cuda.memory_reserved(self._device) - torch.cuda.memory_allocated(self._device)
+        if sum(deferred.values()) > room:
+            kept = ", ".join(f"{key} {nbytes / 2**20:.0f} MiB" for key, nbytes in deferred.items())
+            raise RuntimeError(
+                f"resources keep {sum(deferred.values()) / 2**20:.0f} MiB of {self._device} for tensors they hold "
+                f"none of at load ({kept}), and it has {room / 2**20:.0f} MiB left after load; lower one of them "
+                "under the deployment's resources:, as a sized Value's max_bytes")
 
     def _plan_captures(
         self, ag_runners: dict[str, AcceleratorGraphRunner],
@@ -1271,6 +1319,7 @@ class Engine:
                 # doesn't, so the plan counts graphs as reusing that memory only up to the gap between them.
                 reusable = max(capped - free, 0)
                 free = min(free, capped)
+            free = max(free - sum(resource.deferred_bytes for resource in self._resources.values()), 0)
             return pools, free, plan_captures(pools, free, reusable)
 
         pools, free, plan = planned(lambda runner: runner.size_captures())
@@ -1343,11 +1392,12 @@ class Engine:
         The caller captures them, and drops a region whose capture failed so
         its forward takes the eager path for that label.
         """
-        node_dtype = self._autocast_dtype_for(node_name)
+        compute_dtype = submodule_mgmt.precision.compute_dtype
         configs = submodule_mgmt.submodule.get_piecewise_accelerator_graph_configs(
             self._device,
-            # the dtype the region runs in; an opted-out node keeps its params'
-            node_dtype or torch.float32,
+            # the dtype the region's activations run in; a node that keeps its
+            # build dtypes without autocast declares none, and gets float32
+            compute_dtype or torch.float32,
             submodule_mgmt.head_shards,
         )
         apply_region_ladders(
@@ -1370,7 +1420,7 @@ class Engine:
                 resources=submodule_mgmt.resources,
                 step_runner=self._runner,
                 device=self._device,
-                autocast_dtype=node_dtype,
+                autocast_dtype=submodule_mgmt.precision.autocast_dtype,
                 joint_comm_group=submodule_mgmt.joint_comm_group,
                 num_slots=submodule_mgmt.num_slots,
                 node_name=node_name,
@@ -1414,8 +1464,13 @@ class Engine:
                 resource.close_prefix_cache()
                 continue
             # its own, then its dependents' in key order, so the root does not
-            # move with the order the engine happened to build them in
-            parts = [resource.fingerprint()]
+            # move with the order the engine happened to build them in; then the
+            # precision of every node writing it, since a cast or quantized
+            # weight changes what lands in the pages
+            writers = specs_by_key[key].nodes if key in specs_by_key else ()
+            parts = [resource.fingerprint(), fingerprint(*(
+                f"{node}={self._node_precisions.get(node)!r}" for node in sorted(writers)
+            ))]
             for other in sorted(specs_by_key):
                 if key in specs_by_key[other].depends_on():
                     built = self._resources.get(other)
@@ -1923,7 +1978,6 @@ class Engine:
             with torch.no_grad(), autocast_scope(
                 self._autocast_dtype_for(batch.node_name),
                 device_type=self._device.type,
-                node_name=batch.node_name,
             ):
                 laps = PhaseLaps("engine.exec.")
                 # a caller that pre-planned already reserved one; otherwise take it here
@@ -2415,7 +2469,7 @@ class Engine:
         step: SubmoduleStep | None,
         set_launch: bool,
     ) -> tuple[dict | None, SubmoduleStep | None]:
-        """preprocess → forward → commit, with the step's handles open."""
+        """preprocess → forward → after_forward → commit, with the step's handles open."""
         nvtx = self._enable_nvtx
         cg_runner = submodule_mgmt.accelerator_graph_runner
         submodule = submodule_mgmt.submodule
@@ -2472,6 +2526,24 @@ class Engine:
             phase_end("engine.forward", t0)
             if nvtx:
                 range_pop()
+
+        if submodule_mgmt.after_forward is not None:
+            # Before the step's checks and commit, with its handles open, and before `commit_done`, which lets the
+            # plan thread pre-plan the next step and replace the addressing these state calls read.
+            if nvtx:
+                range_push("engine.after_forward")
+            t0 = phase_start()
+            try:
+                submodule_mgmt.after_forward(
+                    raw,
+                    {rid: req_info[rid] for rid in request_ids},
+                    list(inputs[:len(request_ids)]),
+                    piecewise_runners=submodule_mgmt.piecewise_runners,
+                )
+            finally:
+                phase_end("engine.after_forward", t0)
+                if nvtx:
+                    range_pop()
 
         if step is not None:
             step.check_calls()
@@ -2562,8 +2634,7 @@ class Engine:
     def _postprocess_batch(
         self, batch: ExecutingBatch, outputs: BatchedModelOutput,
     ) -> None:
-        submodule_mgmt = self._submodules[batch.node_name]
-        submodule = submodule_mgmt.submodule
+        submodule = self._submodules[batch.node_name].submodule
         failed = batch.failed_requests
         for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True):
             if failed and rid in failed:
@@ -2579,29 +2650,6 @@ class Engine:
                 )
             except Exception as error:
                 batch.register_failure(rid, error)
-        if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-            live = [
-                (rid, node_inputs)
-                for rid, node_inputs in zip(batch.request_ids, batch.inputs, strict=True)
-                if rid not in batch.failed_requests
-            ]
-            if not live:
-                return
-            rids = [rid for rid, _ in live]
-            try:
-                submodule.batch_postprocess(
-                    outputs,
-                    {rid: batch.per_request_info_wrapped[rid] for rid in rids},
-                    [node_inputs for _, node_inputs in live],
-                    piecewise_runners=submodule_mgmt.piecewise_runners,
-                )
-            except Exception as error:
-                logger.exception(
-                    "batch_postprocess failed for requests %s (node=%s, walk=%s)",
-                    rids, batch.node_name, batch.step_context.graph_walk,
-                )
-                for rid in rids:
-                    batch.register_failure(rid, error)
 
     def exec_and_postprocess(
         self, batch: ExecutingBatch
@@ -2616,18 +2664,10 @@ class Engine:
         laps = PhaseLaps("engine.")
         # A failed admit means no forward ran and every rid's outputs are empty,
         # so the tail has nothing to consume; the worker re-drives the step.
-        # A rows-only step has no per-request outputs; only a batch tail runs.
+        # A rows-only step has no per-request outputs to finish.
         if batch.admit_error is None:
             if not batch.rows_only:
                 self.postprocess_batch(batch, outputs)
-            else:
-                submodule_mgmt = self._submodules[batch.node_name]
-                submodule = submodule_mgmt.submodule
-                if type(submodule).batch_postprocess is not NodeSubmodule.batch_postprocess:
-                    submodule.batch_postprocess(
-                        outputs, batch.per_request_info_wrapped, batch.inputs,
-                        piecewise_runners=submodule_mgmt.piecewise_runners,
-                    )
             for rid in batch.cached_rids:
                 self._runner.complete_cached_walk(rid, batch.node_name, batch.step_context.walk_of(rid))
         laps.lap("tail")
@@ -3140,9 +3180,12 @@ class Engine:
 
     def repeat_refusal(self, node_name: str, graph_walk: str, loop_back: Collection[str]) -> str | None:
         """Why no step of this walk can replay with no host work between, or
-        None. After capture: its node must run the walk on resident tables,
-        carry every loop-back signal, and every resource must allow it."""
+        None. After capture: its node must have no ``after_forward``, run the
+        walk on resident tables, carry every loop-back signal, and every
+        resource must allow it."""
         mgmt = self._submodules[node_name]
+        if mgmt.after_forward is not None:
+            return "node: its after_forward runs on the host after every forward"
         if mgmt.resident is None or graph_walk not in mgmt.resident.walks:
             return "it doesn't run on resident tables (resident_walks, resident_planning)"
         carries = mgmt.submodule.repeat_carry(graph_walk, loop_back)

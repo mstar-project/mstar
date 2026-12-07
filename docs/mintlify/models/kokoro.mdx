@@ -1,0 +1,100 @@
+---
+title: "Kokoro"
+description: "Install the spaCy tagger for English, choose a voice and save a WAV."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/kokoro" />
+
+Choose Kokoro for a small, single-GPU speech service with preset voices. The checkpoint synthesizes text or precomputed phonemes and returns 24 kHz audio.
+
+The `misaki` G2P (grapheme-to-phoneme) package turns text into phonemes. One GPU model then predicts their timing and pitch, and its vocoder renders the audio.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "kokoro", role: "dec", walks: [{ name: "synth", loop: "once per chunk", out: "audio" }] },
+  ]}
+/>
+
+## Deploy {#serve}
+
+Text input needs Python 3.12 for the `misaki` pronunciation packages. On Python 3.13 or later, send precomputed `phonemes`. The commands also download the spaCy tagger that English text needs.
+
+Install `misaki[ja]>=0.9.4` for the Japanese voices and `misaki[zh]>=0.9.4` for the Mandarin ones. The Spanish, French, Hindi, Italian and Portuguese voices get their phonemes from espeak-ng, and English falls back to it for words outside its dictionary. `misaki[en]>=0.9.4` bundles espeak-ng (GPL), so install it for either. Without it, `/v1/audio/voices` leaves out those five languages' voices and a text request for one gets a 400. English text still works but skips the words its dictionary lacks.
+
+<a id="run-kokoro"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="kokoro" request="synthesize" checkpoints={[
+  {"key": "kokoro", "label": "Kokoro-82M", "anchor": "run-kokoro", "weights": "https://huggingface.co/hexgrad/Kokoro-82M", "setup": ["python -m spacy download en_core_web_sm"],
+   "configs": [
+     {"file": "kokoro.yaml", "gpus": 1, "name": "float32", "layout": "One worker, all in float32", "tested": "H200, Nov 2026"},
+     {"file": "kokoro_bf16.yaml", "gpus": 1, "name": "bfloat16 vocoder", "layout": "One worker, vocoder trunk in bfloat16", "use": "More throughput. The float32 default is the parity-tested path."}]}
+]} />
+
+## Send a request {#request}
+
+### Synthesize a sentence {#synthesize}
+
+Save the synthesized speech as `reply.wav`.
+
+**Python SDK**
+
+```python
+from mstar import MStarClient
+
+client = MStarClient("http://localhost:8000")
+reply = client.tts(
+    'The next stop is Central.',
+    voice='af_heart',
+)
+reply.to_wav("reply.wav")
+```
+
+Use `client.voices()` to list names, or mix two with `voice="af_bella+af_sky"`. For voice applications, the [LiveKit Agents example](https://github.com/mstar-project/mstar/blob/main/examples/livekit_kokoro.py) and [Pipecat example](https://github.com/mstar-project/mstar/blob/main/examples/pipecat_kokoro.py) stream PCM from the server through their OpenAI TTS plugins.
+
+**curl**
+
+```bash
+curl -fsS http://localhost:8000/v1/audio/speech \
+  -H 'Content-Type: application/json' \
+  -d '{"input": "The next stop is Central.", "response_format": "wav", "voice": "af_heart"}' -o reply.wav
+```
+
+## Settings and defaults {#options}
+
+Request knobs (on `/v1/audio/speech` the non-OpenAI ones go in `extra_body`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `voice` | `af_heart` | A bundled voice, or a blend such as `af_bella+af_sky` or `af_bella(2)+af_sky(1)`. |
+| `speed` | 1.0 | 0.25 to 4.0. |
+| `lang_code` | the voice's prefix | G2P language: `a` American English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Portuguese, `j` Japanese, `z` Mandarin. |
+| `phonemes` | none | Skip G2P and synthesize this phoneme string. |
+
+Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
+
+| Knob | Default | Effect |
+|---|---|---|
+| `lang_code` | per voice | Fixes the G2P language for every request. |
+| `espeak_fallback` | `true` | `false` turns off the English espeak-ng fallback even when it is installed. The other espeak-ng languages still use it. |
+| `default_voice` | `af_heart` | The voice when a request names none. |
+| `chunk_target_phonemes`, `first_chunk_target_phonemes` | 200, 80 | Sentence packing. A short first chunk gives early first audio. |
+| `text_buckets` | 8 sizes, 32 to 512 phonemes | Phoneme counts captured as CUDA graphs at startup. |
+| `frame_buckets` | 11 sizes, 48 to 1536 frames | Frame counts captured for the decoder. Use fewer on a smaller GPU. |
+| `capture_batch_sizes` | 1, 2, 4, 8, 16, 32 | Batch sizes captured for each bucket. |
+| `max_batch_frames` | 16384 | The most batch × frames one decoder graph takes. |
+| `compile_decoder` | `true` | `false` skips `torch.compile` of the vocoder: startup in seconds, lower throughput. |
+| `decoder_dtype` | `float32` | `bfloat16` runs the vocoder trunk in bf16. |
+
+## Limits {#limits}
+
+- Text input only. An empty `voice` or `lang_code`, or a `speed` outside 0.25 to 4.0, gets a 400.
+- Text synthesis with a missing G2P package returns HTTP 400.
+- Text is cut at sentence boundaries into chunks of at most 510 phonemes, the PL-BERT window.
+- `temperature` and `top_p` are ignored: Kokoro does not sample.
+- With the default `compile_decoder: true`, the first start on a GPU compiles the vocoder ([Server startup](/cold-start#compile-cache)).

@@ -22,8 +22,10 @@ from mstar.engine.resources.attn.wrappers import (
 from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.sampler.config import SamplerSpec
+from mstar.engine.state import Entry, TensorType
 from mstar.engine.state.adapters import StateSetup, _resolve, build_handle, node_resources, sampling_configs
 from mstar.engine.state.host_fields import HostFields
+from mstar.model.audio_watermark import AudioWatermarkConfig
 from mstar.model.base import ClientChunk
 from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
 from mstar.model.qwen3_tts import qwen3_tts_model
@@ -41,6 +43,7 @@ from mstar.model.qwen3_tts.config import (
     TALKER_MIXED,
     TALKER_SAMPLER,
     TALKER_TEXT,
+    WATERMARK_STATE,
     Qwen3TTSCodecConfig,
     Qwen3TTSCodePredictorConfig,
     Qwen3TTSModelConfig,
@@ -1803,21 +1806,26 @@ def _tiny_decoder(config, seed: int = 0) -> torch.nn.Module:
     return decoder
 
 
-def _tiny_codec(config=None, watermarker=None) -> CodecSubmodule:
+def _tiny_codec(config=None) -> CodecSubmodule:
     config = config or _tiny_model_config()
-    return CodecSubmodule(_tiny_decoder(config), config, watermarker=watermarker)
+    return CodecSubmodule(_tiny_decoder(config), config)
 
 
 class _CodecDriver:
-    """The codec node with its state pool, driven as the engine drives a step:
-    declare, admit, plan, preprocess, forward, commit, postprocess. ``captured``
-    runs a step as a replay does: padded to a batch bucket, the padding rows
-    on the pool's sink. A stream is ingested once, on its first step, and
-    ``remove`` ends it, as the worker does."""
+    """The codec node with its state pools, driven as the engine drives a step:
+    declare, admit, plan, preprocess, forward, ``after_forward``, commit,
+    postprocess. ``captured`` runs a step as a replay does: padded to the
+    smallest of ``buckets`` that fits it, the padding rows on the pools' sinks.
+    A stream is ingested once, on its first step, and ``remove`` ends it, as the
+    worker does. With the watermark on, ``runners`` are its captures, and
+    ``watermark`` replaces the declared Value of its caches."""
 
     BUCKETS = (1, 2, 4, 8)
 
-    def __init__(self, submodule: CodecSubmodule, max_slots: int = 8):
+    def __init__(
+        self, submodule: CodecSubmodule, max_slots: int = 8, runners=None, watermark=None,
+        buckets: tuple[int, ...] = BUCKETS,
+    ):
         from mstar.engine.resources.base import EngineResourceInfo
         from mstar.engine.resources.recurrent.pool import RecurrentStatePool
         from mstar.engine.resources.runner import StepRunner
@@ -1827,16 +1835,26 @@ class _CodecDriver:
 
         self.node = submodule
         entry = codec_state_entry(submodule.config.codec, torch.float32)
-        array = Value(CODEC_STATE, nodes={"Codec"}, layers={0}, entry=entry)
-        (spec,) = build_specs([array], kernel_settings={CODEC_STATE: {"max_slots": max_slots}})
-        self.pool = RecurrentStatePool.build(spec, EngineResourceInfo(device=torch.device("cpu")))
-        self.runner = StepRunner({CODEC_STATE: self.pool})
-        resolved = _resolve([array], StateSetup())
-        self.node.bind_node_state({CODEC_STATE: build_handle(array, {CODEC_STATE: self.pool}, resolved)})
+        arrays = [Value(CODEC_STATE, nodes={"Codec"}, layers={0}, entry=entry)]
+        if submodule.watermarker is not None:
+            caches = Entry({"caches": TensorType((submodule.watermarker.cache_size,), dtype=torch.float32)})
+            arrays.append(watermark or Value(WATERMARK_STATE, nodes={"Codec"}, layers={0}, entry=caches))
+        info = EngineResourceInfo(device=torch.device("cpu"))
+        self.pools, handles = {}, {}
+        for array in arrays:
+            (spec,) = build_specs([array], kernel_settings={array.name: {"max_slots": max_slots}})
+            pool = self.pools[array.name] = RecurrentStatePool.build(spec, info)
+            handles[array.name] = build_handle(array, {array.name: pool}, _resolve([array], StateSetup()))
+        self.pool = self.pools[CODEC_STATE]
+        self.runner = StepRunner(self.pools)
+        self.node.bind_node_state(handles)
+        self.runners = runners or {}
         self.streams: set[str] = set()
+        self.buckets = buckets
 
     def remove(self, rid: str) -> None:
-        self.pool.remove_request(rid)
+        for pool in self.pools.values():
+            pool.remove_request(rid)
         self.streams.discard(rid)
 
     def step(
@@ -1848,7 +1866,7 @@ class _CodecDriver:
         ctx = StepContext(request_ids=tuple(rids), graph_walk="codec_chunk", slot=0, capture=False)
         rows = list(rids)
         if captured:
-            bs = next(b for b in self.BUCKETS if b >= len(rids))
+            bs = next(b for b in self.buckets if b >= len(rids))
             rows += [f"pad{i}" for i in range(bs - len(rids))]
             width = max(self.node._row_bucket(item) for item in inputs)
             ctx.slot_lease = SlotLease(slot=0, bucket=BucketKey("codec_chunk", bs, bs, width))
@@ -1856,7 +1874,8 @@ class _CodecDriver:
             inputs = inputs + [inputs[0]] * (bs - len(rids))
         for rid in rids:
             if rid not in self.streams:
-                self.pool.ingest_request(rid)
+                for pool in self.pools.values():
+                    pool.ingest_request(rid)
                 self.streams.add(rid)
         step = engine_step(self.node, "codec_chunk", rows, inputs)
         step.set_ctx(ctx)
@@ -1866,13 +1885,13 @@ class _CodecDriver:
         packed = self.node.preprocess("codec_chunk", engine_inputs, inputs)
         step.begin_calls()
         with torch.no_grad():
-            if single:
-                audio = self.node.forward("codec_chunk", engine_inputs, **packed)["audio_chunk"][0][None]
-            else:
-                audio = self.node.forward_batched("codec_chunk", engine_inputs, **packed).row_outputs["audio_chunk"]
+            forward = self.node.forward if single else self.node.forward_batched
+            raw = forward("codec_chunk", engine_inputs, **packed)
+            self.node.after_forward(raw, {rid: None for rid in rids}, inputs[:len(rids)], self.runners)
         step.check_calls()
         step.end_calls()
         self.runner.commit(step)
+        audio = raw.row_outputs["audio_chunk"]
         out = {}
         for i, rid in enumerate(rids):
             out[rid] = {"audio_chunk": [audio[i]]}   # the engine's per-row views
@@ -1937,126 +1956,180 @@ def test_qwen3_tts_codec_postprocess_uses_its_own_pass_geometry():
     assert out_second["audio_chunk"][0].tolist() == [0, 1, 2, 3]
 
 
-def _codec_tail_step(submodule, chunks: dict[str, torch.Tensor], final: bool = False):
-    outputs = {rid: {"audio_chunk": [chunk]} for rid, chunk in chunks.items()}
-    inputs = [ARNodeInputs(kwargs={"is_final": final}) for _ in chunks]
-    submodule.batch_postprocess(outputs, dict.fromkeys(chunks), inputs)
-    return {rid: out["audio_chunk"][0] for rid, out in outputs.items()}
+def _watermarked_model() -> Qwen3TTSModel:
+    pytest.importorskip("audioseal")
+    from mstar.model.audio_watermark import watermark_geometry
+
+    model = _make_model()
+    model.audio_watermark = AudioWatermarkConfig(enabled=True, message=0xBEEF)
+    model.watermark_geometry = watermark_geometry(model.audio_watermark)
+    return model
 
 
-def test_qwen3_tts_codec_without_watermark_leaves_audio_untouched():
-    submodule = _tiny_codec()
-    assert submodule.watermarker is None
-    chunk = torch.arange(-640, 640, dtype=torch.int16)
-    before = chunk.clone()
-    out = _codec_tail_step(submodule, {"a": chunk}, final=True)
-    assert out["a"] is chunk and torch.equal(out["a"], before)
-    assert "watermark_stream" not in submodule.request_state("a")
-
-
-def test_qwen3_tts_codec_without_watermark_emits_the_same_bytes_through_the_engine():
-    """Watermark off, the engine's postprocess (batch tail included) emits byte
-    for byte what per-request ``postprocess`` alone does, which is all the
-    engine ran before the tail existed: two batched streams, ramp to final."""
-    from mstar.testing_utils.engine import make_engine, make_mgmt
-
+def _watermark_codec_config() -> Qwen3TTSModelConfig:
+    """The tiny model with a codec of 320 samples a frame, whole generator frames as Qwen3-TTS's 1,920 are: a ramp
+    of 1 and 3 frames, then 4."""
     config = _tiny_model_config()
-    config.codec = _tiny_codec_config(chunk_schedule=(1, 3, 8, 20, 5), chunk_frames=6)
-    submodule = _tiny_codec(config)
-    driver = _CodecDriver(submodule)
-    assert submodule.watermarker is None
-    codec = config.codec
-    rids = ["a", "b"]
-    streams = {}
-    for rid in rids:
-        stream = StreamBuffer(request_id=rid, edge_name="codec_tokens", from_partition="Talker",
-                              policy=ScheduledLeftContextChunkPolicy(codec.chunk_schedule, codec.chunk_frames, 0))
-        frames = torch.randint(0, 32, (48, 4))   # below the tiny talker's codec EOS (35)
-        for i in range(frames.shape[0]):
-            stream.pre_read_register(f"t{i}")
-            stream.put(f"t{i}", frames[i])
-        stream.signal_done()
-        streams[rid] = stream
-    engine = make_engine(_submodules={"Codec": make_mgmt(submodule)})
-    finals = 0
-    with torch.no_grad():
-        while all(stream.has_chunk_ready() for stream in streams.values()):
-            chunks = {rid: stream.pop_chunk() for rid, stream in streams.items()}
-            if any(chunk.data["data"] is None for chunk in chunks.values()):
-                break
-            items = [
-                submodule.prepare_inputs(
-                    "codec_chunk", SimpleNamespace(request_id=rid, rid_handle=rid),
-                    {"codec_tokens": [chunks[rid].data["data"].reshape(-1, 4)]},
-                    input_metadata=InputMetadata(stream_chunks={"codec_tokens": chunks[rid].info}),
-                )
-                for rid in rids
-            ]
-            finals += sum(item.kwargs["is_final"] for item in items)
-            out = driver.step(dict(zip(rids, items, strict=True)), postprocess=False)   # the engine's row views
-            alone = {rid: {"audio_chunk": [out[rid]["audio_chunk"][0].clone()]} for rid in rids}
-            for rid, item in zip(rids, items, strict=True):
-                submodule.postprocess(rid, None, alone[rid], inputs=item)
-            failures = {}
-            batch = SimpleNamespace(
-                node_name="Codec", request_ids=rids, inputs=items,
-                per_request_info_wrapped={rid: None for rid in rids}, failed_requests=failures,
-                register_failure=failures.__setitem__, step_context=SimpleNamespace(graph_walk="codec_chunk"),
-            )
-            engine._postprocess_batch(batch, out)
-            assert not failures
-            for rid in rids:
-                got, want = out[rid]["audio_chunk"][0], alone[rid]["audio_chunk"][0]
-                assert got.dtype == want.dtype == torch.int16 and want.numel() > 0
-                assert got.numpy().tobytes() == want.numpy().tobytes()
-    assert finals == len(rids)
-    assert all("watermark_stream" not in submodule.request_state(rid) for rid in rids)
+    config.codec = _tiny_codec_config(
+        upsample_rates=(8, 10), upsampling_ratios=(2, 2), decode_upsample_rate=320,
+        chunk_schedule=(1, 3), chunk_frames=4,
+    )
+    return config
 
 
-def test_qwen3_tts_codec_watermark_streams_like_the_whole_utterance():
-    """Two requests through the codec tail, chunk by chunk, against each
-    request's offline watermark; the stream state goes with the request."""
-    from test_audio_watermark import _speechlike, _watermarker
-
-    watermarker = _watermarker(message=0xBEEF)
-    submodule = _tiny_codec(watermarker=watermarker)
-    pcm = {
-        rid: (_speechlike(4000, seed=s).clamp(-1, 1) * 32767).to(torch.int16)
-        for rid, s in (("a", 1), ("b", 2))
-    }
-    # chunk edges in samples (the tiny codec's 4-sample frames: ragged against 320)
-    edges = [0, 1280, 1300, 2560, 4000]
-    marked = {rid: [] for rid in pcm}
-    for i in range(len(edges) - 1):
-        step = {rid: audio[edges[i]:edges[i + 1]] for rid, audio in pcm.items()}
-        for rid, piece in _codec_tail_step(submodule, step, final=i == len(edges) - 2).items():
-            marked[rid].append(piece)
-    for rid, audio in pcm.items():
-        expected = (watermarker.offline(audio.float() / 32767).clamp(-1, 1) * 32767).to(torch.int16)
-        got = torch.cat(marked[rid])
-        assert got.shape == audio.shape and not torch.equal(got, audio)
-        assert (got.int() - expected.int()).abs().max() <= 1
-    submodule.cleanup_request("a")
-    assert "a" not in submodule.request_states
-
-
-def test_qwen3_tts_codec_declares_a_watermark_capture_per_schedule_length():
-    """Watermark on, the codec asks the engine to capture the generator per
-    chunk length of its schedule and batch bucket; off, nothing. Lengths that
-    are not whole 320-sample watermark frames (the tiny codec's) stay eager."""
+def _watermark_codec(config, watermark: bool = True) -> CodecSubmodule:
     from test_audio_watermark import _watermarker
 
-    # The engine looks up only this name; a misnamed override inherits the base's {}.
-    assert "get_piecewise_accelerator_graph_configs" in CodecSubmodule.__dict__
-    config = _tiny_model_config()
-    assert _tiny_codec(config).get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32) == {}
-    submodule = _tiny_codec(config, watermarker=_watermarker())
-    assert submodule.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32) == {}
-    submodule.total_upsample = 1920   # the real 12 Hz codec's samples per frame
-    configs = submodule.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32, 1)
-    frames = sorted({*config.codec.chunk_schedule, config.codec.chunk_frames})
-    assert sorted(configs) == sorted(f"watermark_{f * 1920}" for f in frames)
+    watermarker = _watermarker(message=0xBEEF) if watermark else None
+    return CodecSubmodule(_tiny_decoder(config), config, watermarker=watermarker)
+
+
+def _stream_codec(driver: _CodecDriver, frames: dict[str, torch.Tensor], captured: bool = False) -> dict[str, list]:
+    """Each stream's frames through the codec chunk by chunk, as the Talker streams them: the emitted chunks."""
+    codec = driver.node.config.codec
+    streams = {}
+    for rid, items in frames.items():
+        stream = StreamBuffer(request_id=rid, edge_name="codec_tokens", from_partition="Talker",
+                              policy=ScheduledLeftContextChunkPolicy(codec.chunk_schedule, codec.chunk_frames, 0))
+        for i in range(items.shape[0]):
+            stream.pre_read_register(f"t{i}")
+            stream.put(f"t{i}", items[i])
+        stream.signal_done(items.shape[0])
+        streams[rid] = stream
+    audio = {rid: [] for rid in frames}
+    while streams:
+        items = {}
+        for rid, stream in list(streams.items()):
+            if not stream.has_chunk_ready():
+                del streams[rid]
+                continue
+            chunk = stream.pop_chunk()
+            data = chunk.data["data"]
+            item = driver.node.prepare_inputs(
+                "codec_chunk", SimpleNamespace(request_id=rid, rid_handle=rid),
+                {"codec_tokens": [] if data is None else [data.reshape(-1, 4)]},
+                input_metadata=InputMetadata(stream_chunks={"codec_tokens": chunk.info}),
+            )
+            if item is not None:
+                items[rid] = item
+            if chunk.is_final:
+                del streams[rid]
+        if items:
+            for rid, out in driver.step(items, captured=captured).items():
+                audio[rid].append(out["audio_chunk"][0].clone())
+    return audio
+
+
+def test_qwen3_tts_watermark_runs_inside_the_codec_step():
+    """With the watermark on, the graph and the partitions are the watermark-off ones, and the stream state is a Value
+    of the generator's size on the Codec, which its step reads and writes after the forward. The stock config
+    validates as it is."""
+    from mstar.engine.state import ArrayStep, Value
+    from mstar.graph.base import GraphEdge
+    from mstar.graph.special_destinations import EMIT_TO_CLIENT
+    from mstar.validation import validate_deployment
+
+    model = _watermarked_model()
+    (emit,) = model.get_graph_walk_graphs()["codec_chunk"].outputs
+    assert type(emit) is GraphEdge and emit.next_node == EMIT_TO_CLIENT
+    assert [part.name for part in model.get_partitions()] == ["Talker", "Codec"]
+    (state,) = [a for a in model.declare_state() if a.name == WATERMARK_STATE]
+    assert state == Value(
+        WATERMARK_STATE, nodes={"Codec"}, layers={0},
+        entry=Entry({"caches": TensorType((model.watermark_geometry.cache_size,), dtype=torch.float32)}),
+    )
+    assert model.kernel_settings()[WATERMARK_STATE] == {"max_slots_of": CODEC_STATE}
+    config = yaml.safe_load(CONFIG_PATH.read_text(encoding="utf-8"))
+    validate_deployment(model, config, str(CONFIG_PATH))
+
+    codec_config = _watermark_codec_config()
+    for watermark in (True, False):
+        codec = _watermark_codec(codec_config, watermark)
+        item = ARNodeInputs(tensor_inputs={"codec_tokens": torch.zeros(1, 4, dtype=torch.long)}, kwargs={"bucket": 1})
+        state = codec.declare_step("codec_chunk", ["a"], [item]).state
+        assert state.get(WATERMARK_STATE) == (ArrayStep(eager_add=True) if watermark else None)
+
+
+_FROM_PAGES = {"max_slots_of": "talker_kv"}
+
+
+@pytest.mark.parametrize("resources, slots", [
+    ({}, Qwen3TTSModel.MAX_CODEC_STREAMS + 1),
+    ({CODEC_STATE: {"max_slots": 65}}, 65),
+    ({"talker_kv": {"max_num_pages": 64}, CODEC_STATE: _FROM_PAGES}, 65),
+], ids=["default", "the_codec_s", "another_pool_s"])
+def test_qwen3_tts_watermark_pool_takes_the_codec_pools_size(resources, slots):
+    """Every codec step reads and writes both pools for each row, so a config that sizes the codec's sizes both, from
+    another pool too."""
+    specs = {spec.resource_key: spec for spec in node_resources(_watermarked_model())}
+    apply_yaml_overrides(list(specs.values()), {"resources": resources})
+    assert specs[WATERMARK_STATE].config.max_slots == specs[CODEC_STATE].config.max_slots == slots
+
+
+def test_qwen3_tts_watermark_refuses_a_codec_frame_it_would_split(monkeypatch):
+    """The tiny codec's 4-sample frames aren't whole 320-sample generator frames, so a stream would carry a partial
+    frame from one chunk to the next, which its caches don't hold: refused when the model is built."""
+    pytest.importorskip("audioseal")
+    monkeypatch.setattr(qwen3_tts_model, "_resolve_model_metadata", lambda *args: "unused")
+    monkeypatch.setattr(Qwen3TTSModelConfig, "from_pretrained", classmethod(lambda cls, path: _tiny_model_config()))
+    with pytest.raises(ValueError, match="320 samples, which don't divide the codec's 4 samples per frame"):
+        Qwen3TTSModel("tiny", audio_watermark={"enabled": True})
+
+
+@pytest.mark.parametrize("captured", [False, True])
+def test_qwen3_tts_codec_watermarks_each_stream_like_the_whole_utterance(captured):
+    """Two streams through the codec chunk by chunk, starting together and ending on remainders, each against the
+    offline watermark of its unmarked audio: the marking inside the step, with the caches in the Value, gives one
+    stream's mark per stream. ``captured`` pads every step to a bucket of 4, whose padding rows keep their caches."""
+    config = _watermark_codec_config()
+    frames = {rid: torch.randint(0, 32, (n, 4), generator=torch.Generator().manual_seed(n)) for rid, n in
+              (("a", 11), ("b", 6))}
+    plain = _stream_codec(_CodecDriver(_watermark_codec(config, watermark=False), buckets=(4,)), frames, captured)
+    codec = _watermark_codec(config)
+    marked = _stream_codec(_CodecDriver(codec, buckets=(4,)), frames, captured)
+    for rid in frames:
+        unmarked, got = torch.cat(plain[rid]), torch.cat(marked[rid])
+        assert unmarked.float().std() > 1000, "a real signal, not silence or clipping"
+        expected = (codec.watermarker.offline(unmarked.float() / 32767).clamp(-1, 1) * 32767).to(torch.int16)
+        assert not torch.equal(got, unmarked), "the stream went out unmarked"
+        assert got.shape == expected.shape and (got.int() - expected.int()).abs().max() <= 1, rid
+
+
+def test_qwen3_tts_codec_watermark_replays_its_captures_like_the_eager_calls():
+    """With the captures, each step's chunks of one length replay one capture, and the samples are the eager ones."""
+    from test_audio_watermark import _ReplayingRunner
+
+    config = _watermark_codec_config()
+    frames = {rid: torch.randint(0, 32, (n, 4), generator=torch.Generator().manual_seed(n)) for rid, n in
+              (("a", 11), ("b", 6))}
+    eager = _stream_codec(_CodecDriver(_watermark_codec(config)), frames)
+    codec = _watermark_codec(config)
+    configs = codec.get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+    runners = {label: _ReplayingRunner(c, [1, 2, 4]) for label, c in configs.items()}
+    replayed = _stream_codec(_CodecDriver(codec, runners=runners), frames)
+    for rid in frames:
+        want, got = torch.cat(eager[rid]), torch.cat(replayed[rid])
+        assert got.shape == want.shape and (got.int() - want.int()).abs().max() <= 1, rid
+    assert runners[codec.watermarker.capture_label(320)].calls == [(2, 2)], "both streams' first chunks in one replay"
+
+
+def test_qwen3_tts_codec_captures_each_watermark_chunk_length():
+    config = _watermark_codec_config()
+    configs = _watermark_codec(config).get_piecewise_accelerator_graph_configs(torch.device("cpu"), torch.float32)
+    assert sorted(configs) == sorted(f"watermark_{f * 320}" for f in (1, 3, 4))
     assert all(c.capture_batch_sizes == CodecSubmodule.WATERMARK_BATCH_SIZES for c in configs.values())
+
+
+def test_qwen3_tts_watermark_state_of_another_size_is_refused_at_load():
+    """The declaration sizes the caches from the generator's card, and the codec's start is the built generator's
+    fresh caches: a size that differs fails the bind."""
+    from mstar.engine.state import Value
+
+    codec = _watermark_codec(_watermark_codec_config())
+    caches = TensorType((codec.watermarker.cache_size + 1,), dtype=torch.float32)
+    array = Value(WATERMARK_STATE, nodes={"Codec"}, layers={0}, entry=Entry({"caches": caches}))
+    with pytest.raises(ValueError, match="start of field 'caches'"):
+        _CodecDriver(codec, watermark=array)
 
 
 def test_qwen3_tts_clone_reference_tail_is_the_first_windows_context():
@@ -2773,6 +2846,44 @@ def test_qwen3_tts_ref_encoder_replay_gives_the_eager_conditioning():
         torch.testing.assert_close(embed, eager_embed, rtol=0, atol=1e-5)
     # the replay memoised the clips too
     assert submodule.cg_key_info(walk, {"x": infos["x"]}) is None
+
+
+def test_qwen3_tts_node_precision_keeps_ref_encoder_islands_fp32():
+    """The engine casts each node by its policy at load. RefEncoder's speaker
+    encoder runs in bf16, its mel front end and codec encoder stay fp32 (and
+    the globs name real modules: one that matched nothing would fail the
+    load)."""
+    from mstar.engine.precision import apply_precision
+    from mstar.model.qwen3_tts.components.speaker_encoder import (
+        Qwen3TTSSpeakerEncoder,
+        speaker_mel,
+    )
+    from mstar.model.qwen3_tts.config import Qwen3TTSSpeakerEncoderConfig
+    from mstar.model.qwen3_tts.submodules import RefEncoderSubmodule
+
+    model = Qwen3TTSModel.__new__(Qwen3TTSModel)
+    config = _tiny_model_config()
+    speaker_config = Qwen3TTSSpeakerEncoderConfig(
+        enc_dim=config.talker.hidden_size, enc_channels=(16, 16, 16, 16, 48),
+        enc_se_channels=8, enc_attention_channels=8,
+    )
+    submodule = apply_precision(RefEncoderSubmodule(
+        Qwen3TTSSpeakerEncoder(speaker_config), speaker_mel(speaker_config),
+        _tiny_mimi(), config,
+    ), model.get_node_precision("RefEncoder"))
+    assert {t.dtype for t in submodule.speaker_encoder.state_dict().values()} == {torch.bfloat16}
+    for island in (submodule.mel_front_end, submodule.codec_encoder):
+        tensors = [t for t in (*island.parameters(), *island.buffers()) if t.is_floating_point()]
+        assert tensors and {t.dtype for t in tensors} == {torch.float32}
+
+    clip = torch.randn(4000) * 0.1
+    engine_inputs = ModelInputsFromEngine(request_ids=["clone"], per_request_info={})
+    prepared = submodule.prepare_inputs(
+        "talker_prefill_clone", _ref_info("clone", clip, [0, 2, 1, 5, 7]), {"audio_inputs": [clip]},
+    )
+    out = submodule.forward("talker_prefill_clone", engine_inputs, **submodule.preprocess(
+        "talker_prefill_clone", engine_inputs, [prepared]))
+    assert out["speaker_embed"][0].dtype == torch.bfloat16
 
 
 def test_qwen3_tts_codec_dtype_option():

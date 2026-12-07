@@ -44,6 +44,7 @@ from transformers import AutoTokenizer
 
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import PartitionDefinition
+from mstar.engine.precision import NodePrecision, apply_precision, materialize
 from mstar.engine.state import (
     Array,
     Attend,
@@ -57,6 +58,7 @@ from mstar.engine.state import (
     Sampler,
     SampleSettings,
     Span,
+    TensorType,
     Value,
 )
 from mstar.graph.base import (
@@ -68,7 +70,12 @@ from mstar.graph.base import (
     TensorPointerInfo,
 )
 from mstar.graph.special_destinations import EMIT_TO_CLIENT, EMPTY_DESTINATION
-from mstar.model.audio_watermark import AudioSealWatermarker, AudioWatermarkConfig, import_audioseal
+from mstar.model.audio_watermark import (
+    AudioSealWatermarker,
+    AudioWatermarkConfig,
+    import_audioseal,
+    watermark_geometry,
+)
 from mstar.model.base import (
     ClientChunk,
     KVLabel,
@@ -97,6 +104,7 @@ from mstar.model.qwen3_tts.config import (
     TALKER_MIXED,
     TALKER_SAMPLER,
     TALKER_TEXT,
+    WATERMARK_STATE,
     Qwen3TTSModelConfig,
     mono_samples,
 )
@@ -266,7 +274,7 @@ def _load_qwen3_tts_codec_classes() -> tuple[type, type, type]:
         raise ImportError(
             "Qwen3-TTS Codec requires the 'qwen-tts' package, installed "
             f"without its dependencies: {QWEN_TTS_INSTALL} (see "
-            "docs/installation.rst)"
+            "docs/mintlify/installation.mdx#qwen-tts-qwen3-tts)"
         ) from exc
 
     source_root = Path(distribution.locate_file(
@@ -447,6 +455,8 @@ class Qwen3TTSModel(Model):
     """
 
     DECODE_LOOP = "talker_decode_loop"
+    # the opt-in watermark, off unless ``model_kwargs`` turns it on (``__init__``)
+    audio_watermark = AudioWatermarkConfig()
     # Streams the codec state pool holds (about 5 MiB each in float32); a
     # deployment sizes it with ``resources: {codec_state: {max_slots: ...}}``.
     MAX_CODEC_STREAMS = 256
@@ -465,11 +475,13 @@ class Qwen3TTSModel(Model):
         # several of its convs on a kernel without tensor cores.
         self.codec_dtype = codec_dtype(kwargs.get("codec_dtype", "float32"))
         # Server-init knob: opt-in AudioSeal watermark on the codec's output
-        # (``mstar.model.audio_watermark``). Checked here so a missing package
-        # fails the server at startup, not at the first request.
+        # (``mstar.model.audio_watermark``), marked inside the codec's step.
+        # Checked here so a missing package fails the server at startup, not at
+        # the first request. The stream state it declares is sized by its generator.
         self.audio_watermark = AudioWatermarkConfig.parse(kwargs.get("audio_watermark"))
         if self.audio_watermark.enabled:
             import_audioseal()
+            self.watermark_geometry = watermark_geometry(self.audio_watermark)
         # Server-init knob: the 1.7B CodePredictor's depth loop as one persistent kernel on Hopper
         # (``mstar.model.qwen3_tts.components.depth_frame``). Its codes can differ from the loop's in the last bits.
         self.depth_kernel = bool(kwargs.get("depth_kernel", False))
@@ -491,6 +503,12 @@ class Qwen3TTSModel(Model):
             raise ValueError(
                 f"codec_chunk_schedule {codec.chunk_schedule} and codec_chunk_frames {codec.chunk_frames} "
                 "must be positive frame counts"
+            )
+        if self.audio_watermark.enabled and codec.samples_per_frame % self.watermark_geometry.hop:
+            raise ValueError(
+                f"audio_watermark marks whole frames of {self.watermark_geometry.hop} samples, which don't divide "
+                f"the codec's {codec.samples_per_frame} samples per frame, so a stream would hold a partial frame "
+                "between chunks"
             )
 
         self.tokenizer = AutoTokenizer.from_pretrained(
@@ -524,8 +542,8 @@ class Qwen3TTSModel(Model):
     # -----------------------------------------------------------------------
 
     def declare_state(self) -> list[Array | Sampler]:
-        """Talker paged KV with its read and positions, whether TTS EOS was fed, its two samplers, and the Codec's
-        per-stream decoder state.
+        """Talker paged KV with its read and positions, whether TTS EOS was fed, its two samplers, the Codec's
+        per-stream decoder state, and with the watermark on, its per-stream generator caches.
 
         The CodePredictor's frame-local KV scratch is its ``DepthKV``'s (overwritten every step)."""
         from mstar.model.qwen3_tts.components.incremental_codec import codec_state_entry
@@ -533,7 +551,7 @@ class Qwen3TTSModel(Model):
         talker = self.config.talker
         # min_p is on where the checkpoint defaults it on, so that default is not refused
         defaults = self._generation_defaults()
-        return [
+        states = [
             Array(
                 TALKER_KV, nodes={"Talker"}, layers=frozenset(range(talker.num_hidden_layers)),
                 entry=KVEntry(heads=talker.num_key_value_heads, head_dim=talker.head_dim),
@@ -556,6 +574,10 @@ class Qwen3TTSModel(Model):
                 entry=codec_state_entry(self.config.codec, self.codec_dtype),
             ),
         ]
+        if self.audio_watermark.enabled:
+            caches = Entry({"caches": TensorType((self.watermark_geometry.cache_size,), dtype=torch.float32)})
+            states.append(Value(WATERMARK_STATE, nodes={"Codec"}, layers=frozenset({0}), entry=caches))
+        return states
 
     def lora_roots(self) -> tuple[LoraRoot, ...]:
         """Per-request adapters on the Talker: every linear of its stack and the
@@ -571,13 +593,17 @@ class Qwen3TTSModel(Model):
         ),)
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
-        return {
+        settings = {
             # Every checkpoint has two query heads per KV head: the CUDA-core
             # decode kernel wins, since the tensor-core one pads them to a tile
             TALKER_ATTN: {"decode_tensor_cores": False},
             # streams being decoded at once, + 1 for the pool's sink slot
             CODEC_STATE: {"max_slots": self.MAX_CODEC_STREAMS + 1},
         }
+        if self.audio_watermark.enabled:
+            # every codec step reads and writes both pools for each row, so a stream holds a slot in each
+            settings[WATERMARK_STATE] = {"max_slots_of": CODEC_STATE}
+        return settings
 
     # -----------------------------------------------------------------------
     # Model ABC: walk graph declaration
@@ -1180,12 +1206,26 @@ class Qwen3TTSModel(Model):
     # Lazy worker-side submodule and weight loading
     # -----------------------------------------------------------------------
 
+    def get_node_precision(self, node_name: str) -> NodePrecision:
+        if node_name == "Talker":
+            return NodePrecision(torch.bfloat16, autocast=False)
+        if node_name == "RefEncoder":
+            # the speaker encoder runs in the Talker's dtype, as the reference
+            # does; the mel front end and the codec encoder stay fp32
+            return NodePrecision(
+                torch.bfloat16, fp32_modules=("mel_front_end", "codec_encoder"), autocast=False,
+            )
+        if node_name == "Codec":
+            # the loader sets the decoder to codec_dtype; nothing else casts it
+            return NodePrecision(None, autocast=False)
+        raise ValueError(f"Unknown Qwen3-TTS node: {node_name!r}")
+
     def get_submodule(
         self,
         node_name: str,
         device: str = "cpu",
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule | None:
         """Build only the node assigned to this worker and cache the wrapper."""
         if node_name not in ("Talker", "Codec", "RefEncoder"):
@@ -1195,15 +1235,9 @@ class Qwen3TTSModel(Model):
 
         self._ensure_full_snapshot()
         if node_name == "Talker":
-            submodule = self._create_talker_submodule(
-                device=device,
-                tp_group=tp_group,
-                autocast_dtype=autocast_dtype,
-            )
+            submodule = self._create_talker_submodule(device=device, tp_group=tp_group, precision=precision)
         elif node_name == "RefEncoder":
-            submodule = self._create_ref_encoder_submodule(
-                device=device, autocast_dtype=autocast_dtype
-            )
+            submodule = self._create_ref_encoder_submodule(device=device, precision=precision)
         else:
             submodule = self._create_codec_submodule(device=device)
         self._submodule_cache[node_name] = submodule
@@ -1213,7 +1247,7 @@ class Qwen3TTSModel(Model):
         self,
         device: str,
         tp_group=None,
-        autocast_dtype: torch.dtype | None = None,
+        precision: NodePrecision = NodePrecision(None),
         ) -> NodeSubmodule:
         from mstar.model.components.code_predictor_kernels import ResidualCodePredictor
         from mstar.model.loader import LLAMA_STACKED_PARAMS, load_hf_weights
@@ -1225,9 +1259,7 @@ class Qwen3TTSModel(Model):
         # initialization and checkpoint tensors in device memory.
         with torch.device("meta"):
             talker = Qwen3TTSTalkerModel(self.config, comm_group=tp_group)
-        if autocast_dtype is not None:
-            talker = talker.to(autocast_dtype)
-        talker.to_empty(device=device)
+        talker = materialize(talker, precision, device, at="model")
 
         # The top-level checkpoint interleaves Talker and CodePredictor under
         # ``talker.*``; the Talker's rules drop the CodePredictor's keys.
@@ -1251,9 +1283,7 @@ class Qwen3TTSModel(Model):
                 self.config.code_predictor, self.config.talker.hidden_size, TalkerSubmodule.MAX_BATCH_SIZE,
                 embed_sum_dtype=None,
             )
-        if autocast_dtype is not None:
-            code_predictor = code_predictor.to(autocast_dtype)
-        code_predictor.to_empty(device=device)
+        code_predictor = materialize(code_predictor, precision, device, at="code_predictor")
         cp_weights = (
             (name.removeprefix(cp_prefix), tensor)
             for name, tensor in iter_safetensors_shards(
@@ -1312,12 +1342,12 @@ class Qwen3TTSModel(Model):
         decoder.eval()
         if self.codec_dtype != torch.float32:
             decoder.to(dtype=self.codec_dtype)
-        watermark = getattr(self, "audio_watermark", AudioWatermarkConfig())
+        watermark = self.audio_watermark
         watermarker = AudioSealWatermarker.build(watermark, device) if watermark.enabled else None
         return CodecSubmodule(decoder, self.config, watermarker=watermarker)
 
     def _create_ref_encoder_submodule(
-        self, device: str, autocast_dtype: torch.dtype | None = None,
+        self, device: str, precision: NodePrecision = NodePrecision(None),
     ) -> NodeSubmodule:
         """Speaker encoder (main checkpoint) + codec encoder (speech tokenizer) for Base."""
         if not self.config.supports_reference_audio or self.config.speaker_encoder is None:
@@ -1333,8 +1363,7 @@ class Qwen3TTSModel(Model):
 
         # The x-vector is computed in the Talker's dtype, as the reference does.
         speaker_encoder = Qwen3TTSSpeakerEncoder(self.config.speaker_encoder)
-        if autocast_dtype is not None:
-            speaker_encoder = speaker_encoder.to(autocast_dtype)
+        speaker_encoder = apply_precision(speaker_encoder, precision, at="speaker_encoder")
         speaker_encoder = speaker_encoder.to(device=device)
         prefix = "speaker_encoder."
 
