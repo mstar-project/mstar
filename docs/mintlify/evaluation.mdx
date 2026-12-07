@@ -4,6 +4,8 @@ description: "Measure a served model's latency, throughput and output quality wi
 sidebarTitle: "Run an evaluation"
 ---
 
+<a id="base-vs-head-compare"></a>
+
 `python -m benchmark.eval` measures a served model's latency, throughput and output quality from the same requests. Each results file records the commit, hardware, versions, load and judge settings, so another run can be compared on the same terms. The client can drive M\*, vLLM-Omni and SGLang-Omni. Two more pages cover [comparing a change with its base](/evaluation/compare) and [evaluating a full-duplex model](/evaluation/full-duplex).
 
 The runner lives in `benchmark/eval/` and is not installed as a package, even by an editable install, so run it from the root of a checkout ([Install from source](/installation#install-from-source)). From any other directory, Python can't find `benchmark`. Install its dependencies in the client environment:
@@ -95,12 +97,12 @@ The request kinds `compare` needs beyond speech (`--kind`): greedy chat with tex
 </Accordion>
 
 <a id="fdb"></a>
+<a id="full-duplex-bench"></a>
+<a id="judges-and-agreement"></a>
 <Accordion title="fdb: Full-Duplex-Bench v1.5">
 [Full-Duplex-Bench](https://github.com/DanielLin94144/Full-Duplex-Bench) v1.5 on the same streamed `/generate` client: stop and response latency, LLM-judged behavior labels, semantic quality, and agreement between judges. Its data is for non-commercial use only. See [Evaluate a full-duplex model](/evaluation/full-duplex).
 </Accordion>
 </AccordionGroup>
-
-<a id="judges-and-agreement"></a>
 
 ## Datasets {#datasets}
 
@@ -159,6 +161,3 @@ Each prints its flags with `--help`.
 ## Adding a suite {#adding-a-suite}
 
 Subclass `benchmark.eval.suites.base.Suite`: declare its CLI flags in `add_args`, send one request in `request` (return a row dict, where keys starting with `_` stay in memory, for example decoded audio for scoring), compute one number per metric in `score`, list it in `benchmark/eval/suites/__init__.py`, and add its default table columns to `benchmark/eval/report.py`. `test/modular/test_eval_framework.py` runs every suite against a stdlib fake server on CPU, so add a case there.
-
-<a id="base-vs-head-compare"></a>
-<a id="full-duplex-bench"></a>

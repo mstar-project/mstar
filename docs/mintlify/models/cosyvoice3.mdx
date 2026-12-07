@@ -17,7 +17,7 @@ CosyVoice3 has three stages. A language model (LM) writes speech tokens at 25 a 
 <ModelGraphFigure
   nodes={[
     { name: "speaker_encoder", role: "enc", walks: [{ name: "prefill_voice" }] },
-    { name: "llm", role: "llm", keeps: ["KV pages"],
+    { name: "llm", role: "llm", keeps: ["KV pages", "sampling history"],
       walks: [{ name: "prefill" }, { name: "prefill_voice" }, { name: "decode", loop: "once per token" }] },
     { name: "flow", role: "dec", keeps: ["KV pages", "convolution tails"],
       walks: [{ name: "token2wav", note: "once per hop" }] },

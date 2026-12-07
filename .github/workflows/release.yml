@@ -167,7 +167,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - name: Check that the tag and the alias packages match the version
+      - name: Check that the tag, the alias packages and the frozen docs match the version
         run: |
           v=$(grep -m1 '^version = ' pyproject.toml)
           tag="${GITHUB_REF_NAME#v}"
@@ -175,6 +175,7 @@ jobs:
           for f in packaging/aliases/*/pyproject.toml; do
             grep -q -x -F "$v" "$f" || { echo "$f does not carry $v"; exit 1; }
           done
+          python scripts/freeze_docs.py --check "$tag"
       - run: pip install build
       - name: Build mstar-ai
         run: python -m build
