@@ -74,9 +74,22 @@ class SavedUpload:
         self._remove.detach()
         return self.path
 
+    def discard(self) -> None:
+        """Remove the saved file now if ``claim`` has not taken it."""
+        if self._remove.alive:
+            _unlink(self.claim())
+
     def __reduce__(self):
         # The pool sends it back as a path; the server makes the owning object.
         return SavedUpload, (self.path,)
+
+
+def discard_saved(message) -> None:
+    """Remove every unclaimed ``SavedUpload`` ``message`` carries immediately."""
+    for entry in _files(message):
+        data = entry.get("data")
+        if isinstance(data, SavedUpload):
+            data.discard()
 
 
 def _unlink(path: str) -> None:

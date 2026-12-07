@@ -733,3 +733,46 @@ def test_an_append_is_not_held_up_by_another_message_waiting_its_turn(monkeypatc
     assert not any(r.get("error") for r in replies)
     assert log.index(("append", "early")) < log.index(("submit", "upload"))
     assert [e for e in log if e[1] == "late"] == [("submit", "late"), ("append", "late"), ("append", "late")]
+
+
+def test_refused_pool_saved_uploads_are_removed_before_reply_even_if_message_retained(
+    monkeypatch, tmp_path, frame_pool,
+):
+    """#1512: pool-saved files on refused messages must be unlinked before the
+    refusal is sent, without waiting for ``SavedUpload``'s weakref finalizer."""
+    fake = _FakeServer(tmp_path, chunks_per_request=1)
+    retained: list[dict] = []
+    parse_frame = ws_frames.parse_frame
+
+    async def parse_and_retain(payload, upload_dir):
+        msg = await parse_frame(payload, upload_dir)
+        # Keep the parsed message alive so SavedUpload's weakref.finalize cannot fire.
+        retained.append(msg)
+        return msg
+
+    _every_frame_off_the_loop(monkeypatch)
+    monkeypatch.setattr(ws_frames, "parse_frame", parse_and_retain)
+    monkeypatch.setattr(entrypoint, "api_server", fake)
+
+    with TestClient(entrypoint.app).websocket_connect("/generate/ws") as ws:
+        # 1. Refused in the receive loop (non-string request_id).
+        ws.send_bytes(msgpack.packb({"files": [{"name": "bad_id.png", "data": b"A"}], "request_id": 5}))
+        refused_id = msgpack.unpackb(ws.receive_bytes(), raw=False)
+        assert refused_id["error"] == "request_id must be a string"
+        assert list(tmp_path.iterdir()) == []
+
+        # 2. Refused in the receive loop (append to unknown call).
+        ws.send_bytes(msgpack.packb({"append": {"files": [{"name": "late.png", "data": b"B"}]}, "request_id": "nope"}))
+        refused_append = msgpack.unpackb(ws.receive_bytes(), raw=False)
+        assert "not taking input" in refused_append["error"]
+        assert list(tmp_path.iterdir()) == []
+
+        # 3. Refused in serve_one before _decode_ws_files (non-string text).
+        ws.send_bytes(msgpack.packb({"files": [{"name": "bad_txt.png", "data": b"C"}], "text": 123, "request_id": "r"}))
+        refused_text = msgpack.unpackb(ws.receive_bytes(), raw=False)
+        assert "text must be a string" in refused_text["error"]
+        assert list(tmp_path.iterdir()) == []
+
+    # Sanity check: the messages (and their SavedUploads) were still referenced the whole time.
+    assert len(retained) == 3
+    assert all(isinstance(e["data"], ws_frames.SavedUpload) for msg in retained for e in ws_frames._files(msg))
