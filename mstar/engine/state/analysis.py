@@ -61,9 +61,10 @@ def state_declaration_problems(model: "Model") -> list[str]:
     problems += _selected_problems(arrays)
     problems += _regrouping_problems(model, arrays, graphs)
     problems += _value_problems(arrays, model.kv_labels())
+    rebuilt = model.rebuild_policies().keys()
     for declared in declarations:
         if isinstance(declared, Sampler):
-            problems += _sampler_problems(declared, arrays)
+            problems += _sampler_problems(declared, arrays, rebuilt)
         elif isinstance(declared, SeqShard):
             problems += _shard_problems(declared, arrays, walks, combined)
     return problems
@@ -346,9 +347,11 @@ def _value_problems(arrays: Sequence[Array], kv_labels: Mapping[str, Mapping[str
     return problems
 
 
-def _sampler_problems(sampler: Sampler, arrays: Sequence[Array]) -> list[str]:
+def _sampler_problems(sampler: Sampler, arrays: Sequence[Array], rebuilt: Collection[str]) -> list[str]:
     """A sampler that verifies ``k`` drafts sits on nodes each with an array whose verify steps hold ``k + 1``
-    entries: the array a verify step settles by the count `verify` returns."""
+    entries: the array a verify step settles by the count `verify` returns. None of its nodes is in ``rebuilt``, the
+    nodes with a rebuild policy: `Rebuilds.keep_samples` logs one sampled id a step, and a verify step emits a run of
+    tokens a row, so a rebuild would reprefill a history missing them."""
     where = f"Sampler {sampler.name!r}"
     problems = []
     if sampler.vocab_size < 1:
@@ -361,6 +364,11 @@ def _sampler_problems(sampler: Sampler, arrays: Sequence[Array]) -> list[str]:
             f"{sampler.verify + 1} or more"
             for node in sorted(sampler.nodes)
             if not any(node in array.nodes and array.verify_span > sampler.verify for array in arrays)
+        ]
+        problems += [
+            f"{where}.verify: {sampler.verify}, and {node!r} declares a rebuild policy, whose log of one sampled id "
+            "a step doesn't keep the runs of tokens a verify step emits"
+            for node in sorted(sampler.nodes) if node in rebuilt
         ]
     return problems
 
