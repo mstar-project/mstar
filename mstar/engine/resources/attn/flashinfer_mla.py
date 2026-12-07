@@ -91,6 +91,10 @@ class FlashInferMLAWrapper:
         self.kv_dtype = None
         self._qo_indptr_buf: torch.Tensor | None = None
         self._kv_len_buf: torch.Tensor | None = None  # the rows' planned kv lengths, on device
+        # a captured wrapper's query tokens and FlashInfer's grid for them, from its first plan,
+        # the capture's (`_with_tail_row`, `_check_grid`)
+        self._captured_tokens: int | None = None
+        self._captured_grid: tuple[int, ...] | None = None
         on_gpu = torch.device(device).type == "cuda"
         self.fallback = not on_gpu or not flashinfer_mla_supports(kv_lora_rank, qk_rope_head_dim)
         if self.fallback:
@@ -106,17 +110,21 @@ class FlashInferMLAWrapper:
         self._workspace = workspace_buffer
         if use_cuda_graph:
             assert batch_size is not None and max_num_pages is not None
-            self._qo_indptr_buf = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
-            self._kv_indptr_buf = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+            # FlashInfer plans the rows and a tail row after them (`_with_tail_row`); the views
+            # here hold the rows'
+            qo_indptr = torch.zeros(batch_size + 2, dtype=torch.int32, device=device)
+            kv_len = torch.zeros(batch_size + 1, dtype=torch.int32, device=device)
+            self._qo_indptr_buf = qo_indptr[: batch_size + 1]
+            self._kv_len_buf = kv_len[:batch_size]
+            self._kv_indptr_buf = torch.zeros(batch_size + 2, dtype=torch.int32, device=device)
             # every page a request can hold, plus the sink page each padding row repeats
             self._kv_indices_buf = torch.zeros(
                 max_num_pages + batch_size, dtype=torch.int32, device=device,
             )
-            self._kv_len_buf = torch.zeros(batch_size, dtype=torch.int32, device=device)
             self.attn_wrapper = flashinfer.mla.BatchMLAPagedAttentionWrapper(
                 self._workspace.tensor, use_cuda_graph=True,
-                qo_indptr=self._qo_indptr_buf, kv_indptr=self._kv_indptr_buf,
-                kv_indices=self._kv_indices_buf, kv_len_arr=self._kv_len_buf,
+                qo_indptr=qo_indptr, kv_indptr=self._kv_indptr_buf,
+                kv_indices=self._kv_indices_buf, kv_len_arr=kv_len,
                 backend=backend,
             )
         else:
@@ -153,10 +161,13 @@ class FlashInferMLAWrapper:
                 kv_len_arr.tolist(), bool(causal),
             )
             return
+        qo_indptr, paged_kv_indptr = qo_indptr.to(torch.int32), paged_kv_indptr.to(torch.int32)
+        if self.use_cuda_graph:
+            qo_indptr, paged_kv_indptr, kv_len_arr = self._with_tail_row(qo_indptr, paged_kv_indptr, kv_len_arr)
         self._workspace.plan(
             self.attn_wrapper.plan,
-            qo_indptr=qo_indptr.to(torch.int32),
-            kv_indptr=paged_kv_indptr.to(torch.int32),
+            qo_indptr=qo_indptr,
+            kv_indptr=paged_kv_indptr,
             kv_indices=paged_kv_indices.to(torch.int32),
             kv_len_arr=kv_len_arr,
             num_heads=self.num_qo_heads,
@@ -168,8 +179,47 @@ class FlashInferMLAWrapper:
             q_data_type=dtype,
             kv_data_type=kv_dtype or dtype,
         )
+        if self.use_cuda_graph:
+            self._check_grid()
         self.dtype = dtype
         self.kv_dtype = kv_dtype or dtype
+
+    def _with_tail_row(
+        self, qo_indptr: torch.Tensor, kv_indptr: torch.Tensor, kv_len_arr: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+        """A captured wrapper's plan: the rows, then a tail row of the queries past theirs up to
+        the capture's, over no keys.
+
+        FlashInfer's MLA planner picks the kernel's grid from the queries a row averages: pairs
+        of CTAs past 64 (tokens x heads), single CTAs up to it. A replay launches the grid its
+        graph was captured on, so a plan for fewer tokens laid its work out for the other grid
+        and left rows unwritten (8 heads a rank: 128 tokens or fewer in a 16-row bucket). Planned
+        on the capture's tokens and rows, each plan gets the capture's grid.
+        """
+        tokens = int(qo_indptr[-1])
+        if self._captured_tokens is None:
+            self._captured_tokens = tokens
+        elif tokens > self._captured_tokens:
+            raise ValueError(f"a plan of {tokens} query tokens on a wrapper captured on {self._captured_tokens}")
+        return (
+            torch.cat([qo_indptr, qo_indptr.new_tensor([self._captured_tokens])]),
+            torch.cat([kv_indptr, kv_indptr[-1:]]),
+            torch.cat([kv_len_arr, kv_len_arr.new_zeros(1)]),
+        )
+
+    def _check_grid(self) -> None:
+        """Refuse a plan whose grid isn't the capture's, which a replay would launch over it.
+        FlashInfer's FA planners (fa2, fa3) report the grid first in their plan info."""
+        if self.attn_wrapper._backend not in ("fa2", "fa3"):
+            return
+        grid = tuple(self.attn_wrapper._plan_info[:2])
+        if self._captured_grid is None:
+            self._captured_grid = grid
+        elif grid != self._captured_grid:
+            raise RuntimeError(
+                f"FlashInfer planned an MLA grid of {grid} blocks on a wrapper captured on "
+                f"{self._captured_grid}; a replay would run the captured grid over this plan"
+            )
 
     @torch.compiler.disable
     def run(self, q_nope: torch.Tensor, q_pe: torch.Tensor, kv_cache_layer: torch.Tensor, return_lse: bool = False):
@@ -180,6 +230,9 @@ class FlashInferMLAWrapper:
         kpe = kv_cache_layer[..., self.kv_lora_rank :]
         if self.fallback:
             return self._run_fallback(q_nope, q_pe, kv_cache_layer, return_lse)
+        # the plan's tail row reads and writes query rows up to the capture's tokens
+        assert not self.use_cuda_graph or q_nope.shape[0] >= self._captured_tokens, (
+            f"{q_nope.shape[0]} query rows on a plan of {self._captured_tokens}")
         return self.attn_wrapper.run(q_nope.to(self.dtype), q_pe.to(self.dtype), ckv, kpe,
                                      return_lse=return_lse, return_lse_base_on_e=return_lse)
 
