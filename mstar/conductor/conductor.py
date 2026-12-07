@@ -473,10 +473,6 @@ class Conductor:
     # Metrics are off unless __init__ gets an interval; class-level so an
     # object built without __init__ reads them as off too.
     _status_interval_s: float | None = None
-    # The serving config's ``max_output_tokens``: the output budget of a request that names no
-    # length, in place of the model's own where smaller (validate_deployment checked it). None for
-    # the model's own, here also for an object built without __init__.
-    _output_budget: int | None = None
     # The INFO summary that stands in for the per-request lines, which are
     # DEBUG: every SUMMARY_PERIOD_S while anything ran, waited or finished, so a
     # default log shows a server serving, and one that stopped finishing.
@@ -566,7 +562,6 @@ class Conductor:
         self.max_concurrent_requests: int = self.model_config.get(
             "max_concurrent_requests", None
         )
-        self._output_budget = self.model_config.get("max_output_tokens")
         self._unpausable_outputs = frozenset(self.model_config.get("unpausable_outputs", model.UNPAUSABLE_OUTPUTS))
         # Optional ``mps: true``: workers run as clients of a CUDA MPS daemon the
         # conductor owns, so workers sharing a GPU overlap their kernels instead
@@ -696,9 +691,7 @@ class Conductor:
     def _max_output_tokens(self, model_kwargs: dict) -> int:
         """The request's output cap: an int >= 1, else ``ValueError`` (a 400).
         Checked here because the cap is compared inside the run loop, where a
-        non-int would raise and the request would hang. A request that names no
-        length takes the deployment's ``max_output_tokens`` where it is below the
-        model's default, and is then cut to its context like that default."""
+        non-int would raise and the request would hang."""
         requested = model_kwargs.get("max_output_tokens")
         if requested is not None and (
             isinstance(requested, bool) or not isinstance(requested, int) or requested < 1
@@ -707,13 +700,7 @@ class Conductor:
         cap = self.model.get_max_output_tokens(**model_kwargs)
         if isinstance(cap, bool) or not isinstance(cap, int) or cap < 1:
             raise ValueError(f"max_output_tokens must be an integer >= 1; got {cap!r}")
-        if self._output_budget is not None and not self._names_length(model_kwargs):
-            cap = min(cap, self._output_budget)
         return cap
-
-    def _names_length(self, model_kwargs: dict) -> bool:
-        """Whether the request sets its own length, under any of the model's ``LENGTH_KWARGS``."""
-        return any(model_kwargs.get(key) is not None for key in self.model.LENGTH_KWARGS)
 
     def _loop_caps(self, model_kwargs: dict) -> dict[str, int]:
         """Each named loop's cap for the request. A cap past its loop's ``max_iters``
@@ -1497,7 +1484,7 @@ class Conductor:
                 kv_layout=kv_layout.get(key),
                 loop_caps=loop_caps,
             )
-        if not self._names_length(model_kwargs):
+        if not any(model_kwargs.get(key) is not None for key in self.model.LENGTH_KWARGS):
             max_output_tokens, loop_caps = self._fit_loop_caps(
                 model_kwargs, resource_configs, max_output_tokens,
             )
