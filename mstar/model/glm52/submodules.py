@@ -95,11 +95,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self._mailboxes: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
         self._verdicts: tuple[Any, dict] | None = None
         self._one: torch.Tensor | None = None
-        # acceptance stats for the periodic log line, before the max_tokens and stop cuts
-        self._mtp_stat_emitted = 0
-        self._mtp_stat_steps = 0
-        self._mtp_stat_logged = 0
-        self._mtp_stat_acc_hist = [0] * (config.mtp_num_draft_tokens + 1)
 
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
@@ -561,10 +556,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             return {rid: {"count": [count]} for rid, count in zip(request_ids, self._count_rows(counts), strict=True)}
         eos_ids = self.config.eos_token_ids
         tokens, lengths = [], []
-        for inp, (target, accepted) in zip(inputs, self._read_verdicts(request_ids), strict=True):
-            self._mtp_stat_steps += 1
-            self._mtp_stat_emitted += accepted + 1
-            self._mtp_stat_acc_hist[accepted] += 1
+        verdicts = self._read_verdicts(request_ids)
+        # the sampler's acceptance counts, before the budget and stop cuts, as the engine's token cut counts its rows
+        self.sampler.spec.count([accepted for _, accepted in verdicts])
+        for inp, (target, accepted) in zip(inputs, verdicts, strict=True):
             row = inp.kwargs
             emitted = target[: min(accepted + 1, max(row["budget"] - row["emitted"], 1))]
             if not row["ignore_eos"]:
@@ -575,7 +570,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             tokens += emitted
             lengths.append(len(emitted))
             counts += _Count(row["emitted"] + len(emitted), emitted[-1], row["budget"], row["ignore_eos"])
-        self._maybe_log_mtp_acceptance()
         # one tensor a step for the tokens and one for the counts, and a view of each per row
         tokens = torch.tensor(tokens, dtype=torch.long).split(lengths)
         return {
@@ -587,33 +581,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def _count_rows(counts: list[int]) -> tuple[torch.Tensor, ...]:
         """The requests' `_Count` rows, flat in ``counts``, as the rows of one tensor."""
         return torch.tensor(counts, dtype=torch.long).view(-1, len(_Count._fields)).unbind(0)
-
-    _MTP_STAT_LOG_EVERY = 512  # request-steps between acceptance log lines
-
-    def _maybe_log_mtp_acceptance(self) -> None:
-        if self._mtp_stat_steps - self._mtp_stat_logged < self._MTP_STAT_LOG_EVERY:
-            return
-        self._mtp_stat_logged = self._mtp_stat_steps
-        k = self.config.mtp_num_draft_tokens
-        mean_emitted = self._mtp_stat_emitted / self._mtp_stat_steps
-        logger.info(
-            "MTP acceptance: %.2f emitted/step (ceiling %d, plain decode would be "
-            "1.00) — draft acceptance rate %.2f over %d request-steps.",
-            mean_emitted, k + 1, (mean_emitted - 1.0) / k if k else 0.0,
-            self._mtp_stat_steps,
-        )
-        # conditional per-position profile: p_i = P(draft i accepted |
-        # drafts 1..i-1 accepted); a falling profile means the chain degrades
-        reached = [sum(self._mtp_stat_acc_hist[i:]) for i in range(k + 1)]
-        cond = [
-            f"{reached[i] / reached[i - 1]:.2f}" if reached[i - 1] else "-"
-            for i in range(1, k + 1)
-        ]
-        logger.info(
-            "MTP acceptance by position: n_acc histogram %s, conditional accept "
-            "per position %s",
-            self._mtp_stat_acc_hist, " ".join(cond),
-        )
 
     def postprocess(
         self, request_id: str,
