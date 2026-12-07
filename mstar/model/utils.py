@@ -723,6 +723,24 @@ def long_context_kwargs(kwargs: Mapping[str, Any]) -> bool:
     return on
 
 
+def mtp_output_room(context_limit: int, block: int, prompt_len: int) -> int:
+    """The most tokens a request emits after a ``prompt_len``-token prompt when each decode step verifies a block of
+    ``block`` tokens (MTP): the prefill's token, then tokens while two more blocks fit in ``context_limit``. Every
+    verify step writes its whole block, and the next may already be built when a stop lands."""
+    return context_limit - 2 * block + 1 - prompt_len
+
+
+def refuse_past_mtp_room(model: str, max_tokens: int | None, context_limit: int, block: int, prompt_len: int) -> None:
+    """Raise ``ValueError``, a 400 from ``process_prompt``, for a ``max_tokens`` past `mtp_output_room`, which decode
+    would cut short of what the request asked for."""
+    room = mtp_output_room(context_limit, block, prompt_len)
+    if max_tokens is not None and max_tokens > room:
+        raise ValueError(
+            f"max_tokens={max_tokens} after a {prompt_len}-token prompt: {model} with MTP emits at most {room} "
+            "tokens after it"
+        )
+
+
 def kv_pages(tokens: int, page_size: int, requests: int) -> int:
     """Pages for ``requests`` sequences of ``tokens`` each, plus the sink page
     every KV cache keeps out of circulation."""
