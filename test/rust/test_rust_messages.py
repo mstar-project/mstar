@@ -425,6 +425,9 @@ REQUEST_CASES = {
     "past-a-double-a-nested-key-drops": (_sent_back('{"a": 1}').replace(
         b'"max_tokens"', b'"metadata": {"user_id": [1e400], "user_id": "u"}, "max_tokens"'),
         _chat(messages=_called('{"a": 1}'))),
+    "an-integer-past-a-double-a-key-drops": (_sent_back('{"a": 1}').replace(
+        b'"max_tokens"', b'"metadata": {"user_id": [-' + b"9" * 310 + b'], "user_id": "u"}, "max_tokens"'),
+        _chat(messages=_called('{"a": 1}'))),
     # the first number refused in the body as a dict keeps it, of either kind
     "wide-before-past-a-double": (
         json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', '18446744073709551617, "x": 1e400').encode(),

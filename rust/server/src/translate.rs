@@ -2,6 +2,7 @@
 //! (`crate::responses`) share in translating their requests onto a chat for the
 //! model's adapter; each answers in its own [`WireFormat`].
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 
 use axum::body::Bytes;
@@ -46,10 +47,10 @@ pub fn read<F: WireFormat, B>(
 /// serde would read as a float.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
     // in JSON's grammar (a RawValue reads no number), what the Python route refuses in its words
-    if let Some(refusal) = grammatical(bytes).and_then(|text| numbers_refused(text, false)) {
-        return Err(refusal);
-    }
-    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+    let Some(text) = grammatical(bytes) else {
+        return serde_json::from_slice(bytes).map_err(|e| e.to_string());
+    };
+    serde_json::from_str(&numbers_read(text, false)?).map_err(|e| e.to_string())
 }
 
 /// `bytes` as text, if they are JSON's grammar.
@@ -58,27 +59,33 @@ pub fn grammatical(bytes: &[u8]) -> Option<&str> {
     serde_json::from_str::<&serde_json::value::RawValue>(text).ok().map(|_| text)
 }
 
-/// `router._json_body`'s refusal of a number in the body `text`, JSON's
-/// grammar, in its words and order. First what Python's json refuses as it
-/// reads the text, at the first such number in it, in a value a key written
-/// twice drops too: an integer past 4300 digits (`int` refuses it), and but in
-/// a Messages body (`inputs`) a number past a double (`1e400`, infinity to
-/// Python). Then what `router._first_wide` refuses in the body as a dict keeps
-/// it (`tree`), in its order: an integer past 64 bits, which serde would read
-/// as a float, and in a Messages body a number past a double, past each
-/// message's `content[*].input` object, which is a call's (`anthropic::body`).
-pub fn numbers_refused(text: &str, inputs: bool) -> Option<String> {
-    numbers_refused_in(text, &tree(text), inputs)
-}
-
-/// `numbers_refused`, `text` read as `nodes` (`tree`).
-pub fn numbers_refused_in(text: &str, nodes: &[Node], inputs: bool) -> Option<String> {
+/// The body `text`, JSON's grammar, as serde is to read it to read what
+/// `router._json_body` reads, or its refusal of a number in the body, in its
+/// words and order. First what Python's json refuses as it reads the text, at
+/// the first such number in it, in a value a key written twice drops too: an
+/// integer past 4300 digits (`int` refuses it), and but in a Messages body
+/// (`inputs`) a number past a double (`1e400`, infinity to Python). Then what
+/// `router._first_wide` refuses in the body as a dict keeps it (`tree`), in
+/// its order: an integer past 64 bits, which serde would read as a float, and
+/// in a Messages body a number past a double, past each message's
+/// `content[*].input` object, which is a call's (`anthropic::body`). A number
+/// serde reads no double of (`1e400`, an integer of 310 digits) that a dropped
+/// value holds, which a dict never reads, is a 0 in the copy serde reads,
+/// padded to its length so that serde places an error where it is in the body.
+pub fn numbers_read(text: &str, inputs: bool) -> Result<Cow<'_, str>, String> {
     use crate::protocol::{first_number, is_integer, is_past_double, is_wide};
     let too_long = |t: &str| too_many_digits(t).filter(|_| is_integer(t));
     let read = first_number(text.as_bytes(), |t| too_long(t).is_some() || (!inputs && is_past_double(t)));
     if let Some(token) = read {
-        return Some(too_long(token).unwrap_or_else(|| format!("{token} is out of range")));
+        return Err(too_long(token).unwrap_or_else(|| format!("{token} is out of range")));
     }
+    // the body as a dict keeps it is read only when it holds a number serde reads otherwise or not at all, and
+    // not past serde's 128 levels, where it refuses the body, which only a call's input may nest past
+    let unread = |t: &str| !t.parse::<f64>().is_ok_and(f64::is_finite);
+    if first_number(text.as_bytes(), |t| is_wide(t) || unread(t)).is_none() || (!inputs && nests_past(text, 128)) {
+        return Ok(Cow::Borrowed(text));
+    }
+    let nodes = tree(text);
     // each value with where it is, as `_first_wide` walks the body: the body, its messages list, a message, its
     // content list, a block
     #[derive(Clone, Copy, PartialEq)]
@@ -96,7 +103,7 @@ pub fn numbers_refused_in(text: &str, nodes: &[Node], inputs: bool) -> Option<St
             Node::Leaf(t) => {
                 let number = t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
                 if number && (is_wide(t) || (inputs && is_past_double(t))) {
-                    return Some(format!("{t} is out of range"));
+                    return Err(format!("{t} is out of range"));
                 }
             }
             Node::Array(items) => {
@@ -122,13 +129,7 @@ pub fn numbers_refused_in(text: &str, nodes: &[Node], inputs: bool) -> Option<St
             }
         }
     }
-    None
-}
-
-/// Each number literal past a double in `nodes` (`tree`) that the body does
-/// not hold: in a value a key written twice drops, which Python's json reads
-/// as infinity and its dict never keeps.
-pub fn dropped_past_doubles<'a>(nodes: &[Node<'a>]) -> Vec<&'a str> {
+    // the nodes the body holds; any other a value a key written twice drops
     let mut held = vec![false; nodes.len()];
     let mut stack = vec![0];
     while let Some(n) = stack.pop() {
@@ -140,14 +141,47 @@ pub fn dropped_past_doubles<'a>(nodes: &[Node<'a>]) -> Vec<&'a str> {
         }
     }
     let number = |t: &str| t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
-    nodes
-        .iter()
-        .zip(held)
-        .filter_map(|(node, held)| match node {
-            Node::Leaf(t) if !held && number(t) && crate::protocol::is_past_double(t) => Some(*t),
-            _ => None,
-        })
-        .collect()
+    let mut copy: Option<Vec<u8>> = None;
+    for (node, held) in nodes.iter().zip(held) {
+        if let Node::Leaf(t) = node {
+            if !held && number(t) && unread(t) {
+                let b = copy.get_or_insert_with(|| text.as_bytes().to_vec());
+                let at = t.as_ptr() as usize - text.as_ptr() as usize;
+                b[at..at + t.len()].fill(b' ');
+                b[at] = b'0';
+            }
+        }
+    }
+    Ok(match copy {
+        None => Cow::Borrowed(text),
+        Some(b) => Cow::Owned(String::from_utf8(b).expect("ASCII written over an ASCII number")),
+    })
+}
+
+/// Whether the JSON text `text` nests past `levels` arrays and objects.
+fn nests_past(text: &str, levels: usize) -> bool {
+    let b = text.as_bytes();
+    let (mut depth, mut i) = (0usize, 0);
+    while i < b.len() {
+        match b[i] {
+            b'"' => {
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+            }
+            b'[' | b'{' => {
+                depth += 1;
+                if depth > levels {
+                    return true;
+                }
+            }
+            b']' | b'}' => depth -= 1,
+            _ => {}
+        }
+        i += 1;
+    }
+    false
 }
 
 /// Python's `int` refusal of the integer literal `token` past its 4300 digits.
@@ -180,7 +214,7 @@ pub fn tree(text: &str) -> Vec<Node<'_>> {
     let b = text.as_bytes();
     let mut nodes = Vec::new();
     // each open container: its node, the key read for its next member, and where each of its keys is
-    let mut open = Vec::<(usize, Option<String>, HashMap<String, usize>)>::new();
+    let mut open = Vec::<Open>::new();
     let mut i = 0;
     while i < b.len() {
         let start = i;
@@ -197,7 +231,7 @@ pub fn tree(text: &str) -> Vec<Node<'_>> {
             b'[' | b'{' => {
                 nodes.push(if b[i] == b'[' { Node::Array(Vec::new()) } else { Node::Object(Vec::new()) });
                 attach(&mut nodes, &mut open);
-                open.push((nodes.len() - 1, None, HashMap::new()));
+                open.push((nodes.len() - 1, None, None));
                 i += 1;
                 continue;
             }
@@ -229,19 +263,33 @@ pub fn tree(text: &str) -> Vec<Node<'_>> {
     nodes
 }
 
+/// An open container in `tree`: its node, the key read for its next member,
+/// and past a few members where each of its keys is.
+type Open = (usize, Option<String>, Option<Box<HashMap<String, usize>>>);
+
 /// The last node into the open container, under its pending key in an object.
-fn attach(nodes: &mut [Node], open: &mut [(usize, Option<String>, HashMap<String, usize>)]) {
+fn attach(nodes: &mut [Node], open: &mut [Open]) {
+    const FEW: usize = 8;
     let id = nodes.len() - 1;
     let Some((parent, key, at)) = open.last_mut() else { return };
     match &mut nodes[*parent] {
         Node::Array(items) => items.push(id),
         Node::Object(members) => {
             let key = key.take().unwrap_or_default();
-            match at.get(&key) {
-                Some(&k) => members[k].1 = id,
+            let found = match at {
+                Some(at) => at.get(&key).copied(),
+                None => members.iter().position(|(k, _)| *k == key),
+            };
+            match found {
+                Some(k) => members[k].1 = id,
                 None => {
-                    at.insert(key.clone(), members.len());
+                    if let Some(at) = at {
+                        at.insert(key.clone(), members.len());
+                    }
                     members.push((key, id));
+                    if at.is_none() && members.len() > FEW {
+                        *at = Some(Box::new(members.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect()));
+                    }
                 }
             }
         }

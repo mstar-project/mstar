@@ -3,6 +3,7 @@
 //! wrote, sent back, and as a `Value` a number past 64 bits in it would read as
 //! a float, and a value nested past serde's 128 levels not at all.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -25,33 +26,18 @@ pub struct Body {
 /// The body `bytes` as JSON, or what is wrong with it, in the Python route's
 /// words where they are not serde's: an integer past 64 bits or a number past
 /// a double is refused but in a `content[*].input` object, which
-/// `router._first_wide` passes over too (`translate::numbers_refused`).
+/// `router._first_wide` passes over too (`translate::numbers_read`).
 pub fn parse(bytes: &[u8]) -> Result<Body, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| crate::translate::json(bytes).err().unwrap_or_default())?;
     let raw: &RawValue = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    let nodes = crate::translate::tree(text);
-    if let Some(refusal) = crate::translate::numbers_refused_in(text, &nodes, true) {
-        return Err(refusal);
-    }
-    // a number past a double, which serde reads not (a RawValue reads no number), is now only in a tool_use
-    // input, read from its own text, and in a value a key written twice drops, which a dict never reads: there
-    // serde reads a copy of the body with a 0 in its place, padded to its length so that an error stays where
-    // serde places it in the body
-    let dropped = crate::translate::dropped_past_doubles(&nodes);
-    let copy: String;
-    let (text, raw) = if dropped.is_empty() {
-        (text, raw)
-    } else {
-        let mut b = text.as_bytes().to_vec();
-        for token in dropped {
-            let at = token.as_ptr() as usize - text.as_ptr() as usize;
-            b[at..at + token.len()].fill(b' ');
-            b[at] = b'0';
-        }
-        copy = String::from_utf8(b).expect("ASCII written over an ASCII number");
-        (copy.as_str(), serde_json::from_str(&copy).map_err(|e| e.to_string())?)
+    // a number serde reads no double of is now only in a tool_use input, read from its own text (a RawValue
+    // reads no number), or in a value a key written twice drops, which serde reads a 0 for
+    let read_text = crate::translate::numbers_read(text, true)?;
+    let raw = match &read_text {
+        Cow::Borrowed(_) => raw,
+        Cow::Owned(copy) => serde_json::from_str(copy).map_err(|e| e.to_string())?,
     };
-    let read = Read(text);
+    let read = Read(&read_text);
     let mut inputs = HashMap::new();
     let Some(top) = read.members(raw)? else {
         return Ok(Body { json: read.value(raw)?, inputs });
@@ -182,7 +168,7 @@ impl<'a> Deserialize<'a> for Members<'a> {
 /// wrote may hold escaped) and a number past a double as written (Python
 /// reads it as infinity). A key written twice is read as a dict reads it
 /// (`translate::tree`); an integer past Python's 4300 digits is refused
-/// before (`translate::numbers_refused`). Read without recursion, as deep as
+/// before (`translate::numbers_read`). Read without recursion, as deep as
 /// the text goes.
 pub fn canonical(text: &str) -> String {
     written(&crate::translate::tree(text))
@@ -268,6 +254,16 @@ mod tests {
         }
         let text = format!(r#"{{"deep": {deep}}}"#);
         assert_eq!(canonical(&text), format!(r#"{{"deep": {deep}}}"#));
+        // keys written twice before and after an object has many
+        let many: Vec<String> = (0..12).map(|i| format!(r#""k{i}": {i}"#)).collect();
+        let text = format!(r#"{{{}, "k0": "a", "k11": "b", "k5": "c"}}"#, many.join(", "));
+        let back = many.iter().enumerate().map(|(i, m)| match i {
+            0 => r#""k0": "a""#.to_string(),
+            5 => r#""k5": "c""#.to_string(),
+            11 => r#""k11": "b""#.to_string(),
+            _ => m.clone(),
+        });
+        assert_eq!(canonical(&text), format!("{{{}}}", back.collect::<Vec<_>>().join(", ")));
         // what Python's json can't write back as written: a lone surrogate as its escape, a number past a
         // double as written; keys equal as read are one key
         for (text, back) in [
@@ -333,6 +329,8 @@ mod tests {
             ("{\"metadata\": {\"user_id\": 1e400, \"user_id\": \"u\"}, \"messages\": []}".into(), None),
             ("{\"metadata\": {\"\\u00e9\": [1e400], \"\\u00E9\": \"u\", \"n\": 18446744073709551617, \"n\": 1}}".into(), None),
             ("{\"messages\": [{\"content\": [{\"cache_control\": {\"t\": -1e999, \"t\": 2}, \"input\": {}}]}]}".into(), None),
+            // an integer serde reads no double of, which Python's int reads
+            (format!("{{\"metadata\": {{\"a\": {{\"b\": [-{}], \"b\": 0}}}}, \"messages\": []}}", "9".repeat(310)), None),
             // the first in the body as a dict keeps it, of either kind: a key at its first place
             ("{\"metadata\": {\"a\": 18446744073709551617, \"b\": 1e400}}".into(), Some("18446744073709551617 is out of range")),
             ("{\"metadata\": {\"b\": 1e400, \"a\": 18446744073709551617}}".into(), Some("1e400 is out of range")),
@@ -371,6 +369,12 @@ mod tests {
         ] {
             assert_eq!(crate::translate::json(text.as_bytes()).err().as_deref(), want, "{text}");
         }
+        let text = format!("{{\"temperature\": {}, \"temperature\": 0.5}}", "9".repeat(310));
+        assert_eq!(crate::translate::json(text.as_bytes()), Ok(serde_json::json!({"temperature": 0.5})));
+        // past serde's 128 levels serde refuses the body, which is read no further
+        let deep = format!("{{\"a\": 18446744073709551617, \"d\": {}{}}}", "[".repeat(200), "]".repeat(200));
+        let whole = serde_json::from_str::<Value>(&deep).unwrap_err().to_string();
+        assert_eq!(crate::translate::json(deep.as_bytes()).err(), Some(whole));
         // a float past 4300 digits is no integer `int` refuses
         let long = format!("1{}.0e400", "1".repeat(5000));
         let text = format!("{{\"a\": {long}}}");
