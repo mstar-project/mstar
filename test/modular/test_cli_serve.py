@@ -44,7 +44,8 @@ def test_serve_passes_its_flags_to_the_server(launched, flags):
 
 def test_serve_leaves_the_server_defaults_alone(launched):
     cli._serve(cli.build_parser().parse_args(["serve", "kokoro"]))
-    assert not {"--enable-nvtx", "--timeout", "--tcp-transfer-device"} & set(launched[0])
+    assert not {"--enable-nvtx", "--timeout", "--tcp-transfer-device",
+                "--otlp-traces-endpoint"} & set(launched[0])
 
 
 def _no_metadata(name):
