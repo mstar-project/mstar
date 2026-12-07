@@ -504,134 +504,177 @@ fn string_only(types: &BTreeSet<String>) -> bool {
     !types.is_empty() && types.iter().all(|t| t == "string" || t == "null")
 }
 
-/// A value's JSON in the arguments (`glm_chat._arg_json`). A string value
-/// arrives bare and any other as JSON, which goes in as the model wrote it, so a
-/// number keeps its digits; a value the schema allows only as a string stays one
-/// ("94110" for a zip code), and one that is not JSON or is off its schema goes
-/// in as a string.
+/// A value's JSON in the arguments, from its text in the call
+/// (`glm_chat._arg_json`). The template writes a string bare and any other
+/// value as its JSON, so text that is such JSON ([`json_text`]) goes in as the
+/// model wrote it, digits and all, whatever the schema says of its type. Any
+/// other text is a string: text that is not JSON or not JSON both frontends
+/// read (`NaN`, `1e400`, a lone surrogate), a JSON string (the template would
+/// have written its text bare, so the quotes are the model's), and any text
+/// the schema allows only as a string ("94110" for a zip code). Either way the
+/// template writes it back as the model wrote it.
 pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
-    let types = json_types(schema);
-    let as_string = || dumps(&Value::from(raw));
-    if string_only(&types) || depth(raw) > MAX_ARG_DEPTH {
-        return as_string();
-    }
-    // NaN, Infinity and 1e400 are not JSON, which the arguments must stay; a
-    // number past 64-bit integers would end the session when the call comes back
-    let Ok(value) = serde_json::from_str::<Value>(raw) else {
-        return as_string();
-    };
-    if !numbers_fit(raw) {
-        return as_string();
-    }
-    let text = raw.trim_matches([' ', '\t', '\n', '\r']);
-    // the literal's own kind, as Python reads it: serde reads an integer past
-    // 64 bits as a float
-    let kind = match &value {
-        Value::Number(_) if !text.contains(['.', 'e', 'E']) => "integer",
-        v => json_type(v),
-    };
-    if kind == "number" && types.contains("integer") {
-        // an integer the model wrote as 3.0 is still one; written out exactly,
-        // as Python's int() of the float, -0.0 as 0
-        if let Some(f) = text.parse::<f64>().ok().filter(|f| f.fract() == 0.0) {
-            return format!("{:.0}", f + 0.0);
+    if !string_only(&json_types(schema)) {
+        if let Some(text) = json_text(raw).filter(|t| !t.starts_with('"')) {
+            return text.to_string();
         }
     }
-    if !types.is_empty()
-        && !types.contains(kind)
-        && !(kind == "integer" && types.contains("number"))
-    {
-        return as_string();
-    }
-    text.to_string()
+    dumps(&Value::from(raw))
 }
 
-/// The deepest a call's value goes in as JSON; a deeper one goes in as a string.
-/// serde_json reads 128 levels deep, and a client sending the call back wraps it
-/// in about 7 more (body, messages, message, content, block, input).
-pub const MAX_ARG_DEPTH: usize = 64;
+/// `text` as one JSON value, without the space around it, or None when it is
+/// not one both frontends read as the same value (`glm_chat.json_text`, which
+/// reads every text the same way): JSON as RFC 8259 writes it, nested to any
+/// depth, with no lone surrogate (not text, which serde refuses) and no number
+/// with a fraction or exponent past a double (`1e400`, which Python reads as
+/// infinity and serde refuses). Read without recursion, so no depth is a cap.
+pub fn json_text(text: &str) -> Option<&str> {
+    let b = text.as_bytes();
+    let space = |i| json_space(b, i);
+    let start = space(0);
+    let mut i = start;
+    // what closes each bracket open around i
+    let mut closers = Vec::new();
+    loop {
+        // a value starts at i
+        match b.get(i) {
+            Some(&open @ (b'{' | b'[')) => {
+                i = space(i + 1);
+                let closer = if open == b'{' { b'}' } else { b']' };
+                if b.get(i) == Some(&closer) {
+                    i += 1;
+                } else {
+                    closers.push(closer);
+                    if closer == b'}' {
+                        i = key(b, i)?;
+                    }
+                    continue;
+                }
+            }
+            Some(b'"') => i = string_end(b, i)?,
+            Some(b'-' | b'0'..=b'9') => i = number_end(text, i)?,
+            _ if b[i..].starts_with(b"true") || b[i..].starts_with(b"null") => i += 4,
+            _ if b[i..].starts_with(b"false") => i += 5,
+            _ => return None,
+        }
+        // the value ends at i, and with it each bracket it closes
+        loop {
+            let Some(&closer) = closers.last() else {
+                return (space(i) == b.len()).then(|| &text[start..i]);
+            };
+            i = space(i);
+            match b.get(i) {
+                Some(b',') => {
+                    i = space(i + 1);
+                    if closer == b'}' {
+                        i = key(b, i)?;
+                    }
+                    break;
+                }
+                Some(&c) if c == closer => {
+                    closers.pop();
+                    i += 1;
+                }
+                _ => return None,
+            }
+        }
+    }
+}
 
-/// Whether every number in a JSON text is within 64-bit integers, as
-/// `glm::check_numbers` (and `glm_chat.check_numbers`) take them when a client
-/// sends the call back. Read from the literals, as Python reads them: serde
-/// reads an integer past 64 bits as a float, which can round into the range.
-fn numbers_fit(raw: &str) -> bool {
-    const LOW: f64 = -9_223_372_036_854_775_808.0;
-    const HIGH: f64 = 18_446_744_073_709_551_616.0;
-    let fits = |literal: &str| {
-        if literal.contains(['.', 'e', 'E']) {
-            literal
-                .parse::<f64>()
-                .is_ok_and(|f| (LOW..HIGH).contains(&f))
+/// Where JSON's space from `i` ends.
+fn json_space(b: &[u8], mut i: usize) -> usize {
+    while matches!(b.get(i), Some(b' ' | b'\t' | b'\n' | b'\r')) {
+        i += 1;
+    }
+    i
+}
+
+/// Where the value of the object member whose key starts at `i` starts.
+fn key(b: &[u8], i: usize) -> Option<usize> {
+    if b.get(i) != Some(&b'"') {
+        return None;
+    }
+    let i = json_space(b, string_end(b, i)?);
+    (b.get(i) == Some(&b':')).then(|| json_space(b, i + 1))
+}
+
+/// The end of the JSON string that opens at `i`, if it holds text: each
+/// escaped surrogate in a pair.
+fn string_end(b: &[u8], mut i: usize) -> Option<usize> {
+    let hex = |at: usize| {
+        let digits = std::str::from_utf8(b.get(at..at + 4)?).ok()?;
+        u32::from_str_radix(digits, 16)
+            .ok()
+            .filter(|_| digits.bytes().all(|d| d.is_ascii_hexdigit()))
+    };
+    // where an escaped high surrogate ended, its low half due there
+    let mut high_end = None;
+    i += 1;
+    loop {
+        let c = *b.get(i)?;
+        let escaped = if c == b'\\' {
+            let code = match *b.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => None,
+                b'u' => Some(hex(i + 2)?),
+                _ => return None,
+            };
+            Some((code, i + if code.is_some() { 6 } else { 2 }))
         } else {
-            literal
-                .parse::<i128>()
-                .is_ok_and(|n| (-(1i128 << 63)..(1i128 << 64)).contains(&n))
+            None
+        };
+        if let Some(due) = high_end.take() {
+            match escaped {
+                Some((Some(0xDC00..=0xDFFF), _)) if i == due => {}
+                _ => return None,
+            }
+        } else if let Some((Some(code), end)) = escaped {
+            match code {
+                0xD800..=0xDBFF => high_end = Some(end),
+                0xDC00..=0xDFFF => return None,
+                _ => {}
+            }
         }
+        match (c, escaped) {
+            (_, Some((_, end))) => i = end,
+            (b'"', None) => return Some(i + 1),
+            (0..=0x1F, None) => return None,
+            _ => i += 1,
+        }
+    }
+}
+
+/// The end of the JSON number that starts at `i`; one with a fraction or an
+/// exponent must be finite as a double.
+fn number_end(text: &str, start: usize) -> Option<usize> {
+    let b = text.as_bytes();
+    let digits = |mut i: usize| {
+        let from = i;
+        while b.get(i).is_some_and(u8::is_ascii_digit) {
+            i += 1;
+        }
+        (i > from).then_some(i)
     };
-    let (mut in_string, mut escaped) = (false, false);
-    let mut literal = String::new();
-    for c in raw.chars().chain([' ']) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c.is_ascii_digit()
-            || c == '-'
-            || (!literal.is_empty() && matches!(c, '+' | '.' | 'e' | 'E'))
-        {
-            // a number starts at a digit or a minus; the e in true and false starts none
-            literal.push(c);
-        } else {
-            if !literal.is_empty() && !fits(&literal) {
-                return false;
-            }
-            literal.clear();
-            in_string = c == '"';
+    let mut i = start + usize::from(b[start] == b'-');
+    i = if b.get(i) == Some(&b'0') {
+        i + 1
+    } else {
+        digits(i)?
+    };
+    let integer = i;
+    if b.get(i) == Some(&b'.') {
+        i = digits(i + 1)?;
+    }
+    if matches!(b.get(i), Some(b'e' | b'E')) {
+        i += 1;
+        if matches!(b.get(i), Some(b'+' | b'-')) {
+            i += 1;
         }
+        i = digits(i)?;
     }
-    true
-}
-
-/// How deep the brackets of a JSON text nest, outside its strings.
-fn depth(raw: &str) -> usize {
-    let (mut depth, mut deepest) = (0usize, 0usize);
-    let (mut in_string, mut escaped) = (false, false);
-    for c in raw.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c == '[' || c == '{' {
-            depth += 1;
-            deepest = deepest.max(depth);
-        } else if c == ']' || c == '}' {
-            depth = depth.saturating_sub(1);
-        }
+    if i > integer && !text[start..i].parse::<f64>().is_ok_and(f64::is_finite) {
+        return None;
     }
-    deepest
-}
-
-fn json_type(value: &Value) -> &'static str {
-    match value {
-        Value::Null => "null",
-        Value::Bool(_) => "boolean",
-        Value::Number(n) if n.is_f64() => "number",
-        Value::Number(_) => "integer",
-        Value::String(_) => "string",
-        Value::Array(_) => "array",
-        Value::Object(_) => "object",
-    }
+    Some(i)
 }
 
 /// `json.dumps`'s separators, `", "` and `": "`, as the arguments vLLM and the
@@ -974,35 +1017,10 @@ mod tests {
     }
 
     #[test]
-    fn a_value_too_deep_or_not_text_goes_in_as_a_string() {
-        // one past MAX_ARG_DEPTH would sit 128 deep once a client wraps the call
-        // to send it back; a lone surrogate isn't text
-        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        let call = |raw: &str| {
-            let t =
-                tools(json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]));
-            let msg = message(parser(true, Some(t)), &format!("x</think><tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"));
-            let args = msg["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            serde_json::from_str::<Value>(&args).unwrap()["a"].clone()
-        };
-        for raw in [deep(MAX_ARG_DEPTH + 1), deep(2000), r#""\ud800""#.into(), r#"{"k": ["\udc00"]}"#.into()] {
-            assert_eq!(call(&raw), json!(raw), "{raw:.40}");
-        }
-        for raw in [deep(MAX_ARG_DEPTH), r#"["[[[", "]"]"#.into()] {
-            assert_eq!(
-                call(&raw),
-                serde_json::from_str::<Value>(&raw).unwrap(),
-                "{raw:.40}"
-            );
-        }
-    }
-
-    #[test]
-    fn arguments_take_the_schema_type() {
+    fn an_argument_is_its_json_unless_its_text_is_a_string() {
+        // the same cases as test_glm_chat.py's
         for (schema, raw, want) in [
+            // the schema allows only a string: the text is one, though it reads as JSON
             (
                 json!({"anyOf": [{"type": "string"}, {"type": "null"}]}),
                 "94110",
@@ -1016,20 +1034,26 @@ mod tests {
                 json!(5),
             ),
             (json!({"type": "number"}), "3", json!(3)),
-            (json!({"type": "integer"}), "3.5", json!("3.5")), // off the schema: left as the model wrote it
-            (json!({"type": "integer"}), "3.0", json!(3)),
+            // JSON off its schema is still the model's value, its type as written
+            (json!({"type": "integer"}), "3.5", json!(3.5)),
+            (json!({"type": "integer"}), "3.0", json!(3.0)),
             (
                 json!({"anyOf": [{"type": "integer"}, {"type": "null"}]}),
                 "2e1",
-                json!(20),
+                json!(20.0),
             ),
-            (json!({"type": "number"}), "NaN", json!("NaN")), // not JSON: arguments must stay parseable
+            (json!({"type": "integer"}), "[1, 2]", json!([1, 2])),
+            // not JSON both frontends read: a string, which the template writes back bare
+            (json!({"type": "number"}), "NaN", json!("NaN")),
             (json!({}), "Infinity", json!("Infinity")),
+            (json!({"type": "number"}), "1e400", json!("1e400")),
+            (json!({}), r#""\ud800""#, json!(r#""\ud800""#)),
+            // a JSON string: the template writes a string bare, so its quotes are the model's
+            (json!({}), r#""quoted""#, json!(r#""quoted""#)),
+            (json!({"type": "integer"}), r#""5""#, json!(r#""5""#)),
             (json!({"type": "array"}), r#"["a", 1]"#, json!(["a", 1])),
             (json!({"anyOf": {"type": "string"}}), "3", json!(3)), // a malformed schema admits anything
             (json!({"enum": 5}), "3", json!(3)),
-            (json!({}), "1e400", json!("1e400")),
-            (json!({}), r#"{"x": 1e400}"#, json!(r#"{"x": 1e400}"#)),
         ] {
             let t = tools(
                 json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}]),
@@ -1047,40 +1071,101 @@ mod tests {
 
     #[test]
     fn a_value_goes_into_the_arguments_as_the_model_wrote_it() {
-        // the same cases as test_glm_chat.py's: a number keeps its digits, and
-        // one past 64-bit integers, which the chat refuses when the call comes
-        // back, goes in as a string
+        // the same cases as test_glm_chat.py's WRITTEN: every digit and level of
+        // it, with no cap of our own; only what JSON both frontends read can't
+        // carry is a string
+        let deep = format!("{}{}", "[".repeat(20000), "]".repeat(20000));
         for (schema, raw, want) in [
-            (json!({}), "18446744073709551615", "18446744073709551615"),
-            (json!({"type": "integer"}), " 12345678901234567891 ", "12345678901234567891"),
-            (json!({}), "-9223372036854775808", "-9223372036854775808"),
+            (json!({}), "18446744073709551617", "18446744073709551617"),
+            (json!({}), "-9223372036854775809", "-9223372036854775809"),
+            (
+                json!({}),
+                "123456789012345678901234567890",
+                "123456789012345678901234567890",
+            ),
+            (json!({"type": "number"}), "6.02e23", "6.02e23"),
+            (
+                json!({"type": "integer"}),
+                " 12345678901234567891 ",
+                "12345678901234567891",
+            ),
             (json!({}), "[1,2.50]", "[1,2.50]"),
             (json!({"type": "number"}), "1e5", "1e5"),
-            (json!({"type": "integer"}), "1.8e19", "18000000000000000000"),
-            (json!({"type": "integer"}), "-0.0", "0"),
-            (json!({"type": "integer"}), "7.5e-1", r#""7.5e-1""#),
-            (json!({"type": "object"}), r#"{"k":"é"}"#, r#"{"k":"é"}"#),
-            (json!({}), "[true, false, -1e-5]", "[true, false, -1e-5]"),
-            (json!({}), "18446744073709551616", r#""18446744073709551616""#),
-            (json!({}), "-9223372036854775809", r#""-9223372036854775809""#),
-            (json!({"type": "integer"}), "1e20", r#""1e20""#),
-            (json!({"type": "number"}), "6.02e23", r#""6.02e23""#),
+            (json!({"type": "integer"}), "1e20", "1e20"),
+            (json!({"type": "integer"}), "-0.0", "-0.0"),
+            (json!({"type": "integer"}), "7.5e-1", "7.5e-1"),
+            (
+                json!({"type": "object"}),
+                r#"{"k":"\u00e9"}"#,
+                r#"{"k":"\u00e9"}"#,
+            ),
             (
                 json!({}),
                 r#"{"ids": [1, 123456789012345678901234567890]}"#,
-                r#""{\"ids\": [1, 123456789012345678901234567890]}""#,
+                r#"{"ids": [1, 123456789012345678901234567890]}"#,
             ),
+            (
+                json!({}),
+                r#"["\ud83d\ude00", "中文"]"#,
+                r#"["\ud83d\ude00", "中文"]"#,
+            ),
+            (json!({}), &deep, &deep),
+            (json!({}), r#"["\ud800"]"#, r#""[\"\\ud800\"]""#),
+            (json!({}), "[1e400]", r#""[1e400]""#),
         ] {
             let t = tools(
                 json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}]),
             );
             let msg = message(parser(true, Some(t)), &format!("x</think><tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"));
-            let arguments = &msg["tool_calls"][0]["function"]["arguments"];
-            assert_eq!(arguments, &format!(r#"{{"a": {want}}}"#), "{raw}");
-            // the call comes back through the chat when the client sends it back
-            let sent_back = serde_json::from_str(arguments.as_str().unwrap()).unwrap();
-            assert_eq!(super::super::glm::check_numbers(&sent_back), Ok(()), "{raw}");
+            assert_eq!(
+                msg["tool_calls"][0]["function"]["arguments"],
+                format!(r#"{{"a": {want}}}"#),
+                "{}",
+                &raw[..raw.len().min(80)]
+            );
         }
+    }
+
+    /// `json_text` reads each of the reference's `json_texts` as
+    /// `glm_chat.json_text` does, and random texts from JSON's pieces as JSON
+    /// exactly when serde reads them to finite numbers and text (serde's own
+    /// 128-level limit aside: its verdict is taken at depths it reads).
+    #[test]
+    fn json_text_reads_as_pythons_and_as_serde() {
+        let reference: Value =
+            serde_json::from_str(include_str!("testdata/glm_reply_reference.json")).unwrap();
+        for pair in reference["json_texts"].as_array().unwrap() {
+            let text = pair[0].as_str().unwrap();
+            assert_eq!(json_text(text), pair[1].as_str(), "{text:?}");
+        }
+        let frags = [
+            "{", "}", "[", "]", ",", ":", " ", "\"", "\"a\"", "1", "-", "0", ".", "e", "+", "5",
+            "true", "null", "fals", "\\", "u", "d800", "dc00", "\\ud83d", "\\ude00", "\\n", "\n",
+            "x", "é", "1e400", "NaN", "\"\"",
+        ];
+        // a fixed xorshift, so a failure repeats
+        let mut state = 0x2545_F491_4F6C_DD1D_u64;
+        let mut next = |n: usize| {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            (state % n as u64) as usize
+        };
+        let mut read = 0;
+        for _ in 0..20000 {
+            let text: String = (0..next(13)).map(|_| frags[next(frags.len())]).collect();
+            // serde refuses a lone surrogate and a number past a double; Python
+            // reads both, and json_text neither
+            let want = serde_json::from_str::<Value>(&text)
+                .ok()
+                .map(|_| text.trim_matches([' ', '\t', '\n', '\r']));
+            assert_eq!(json_text(&text), want, "{text:?}");
+            read += usize::from(want.is_some());
+        }
+        assert!(read > 300, "{read}");
+        let deep = format!("{}{}", "[".repeat(100000), "]".repeat(100000));
+        assert_eq!(json_text(&deep), Some(deep.as_str()));
+        assert_eq!(json_text(&format!("{deep}]")), None);
     }
 
     #[test]

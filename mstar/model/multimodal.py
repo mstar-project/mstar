@@ -151,6 +151,44 @@ def messages_from_parts(
 GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
 
 
+def render_glm_chat(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
+) -> torch.Tensor:
+    """`render_chat_template` for GLM-5.2 and GLM-5.3: their switches (`GLM_TEMPLATE_KWARGS`), and each past
+    call's ``arguments`` as the object their template iterates (`glm_messages`)."""
+    if request_kwargs.get("messages"):
+        request_kwargs = {**request_kwargs, "messages": glm_messages(request_kwargs["messages"])}
+    return render_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+
+
+def glm_messages(messages):
+    """``messages`` with each past call's ``arguments`` as the object GLM's template iterates. Both chat
+    frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), read here
+    for both by ``glm_chat.arguments_values``: each value as the template writes the model's own text back, so a
+    call sent back as it came renders as the model wrote it, every digit, level and space of each value."""
+    from mstar.api_server.openai.glm_chat import arguments_values, json_text
+
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        if isinstance(calls, list):
+            m = {**m, "tool_calls": [_read_call(c, arguments_values, json_text) for c in calls]}
+        out.append(m)
+    return out
+
+
+def _read_call(call, arguments_values, json_text):
+    fn = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return call
+    text = json_text(fn["arguments"])
+    if text is None or not text.startswith("{"):
+        raise ValueError(f"tool call arguments must be a JSON object, got {fn['arguments']!r}")
+    return {**call, "function": {**fn, "arguments": arguments_values(text)}}
+
+
 def render_chat_template(
     tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
     switches: tuple[str, ...] = (),
@@ -184,14 +222,13 @@ class GlmPrompt:
     ``config.vocab_size``."""
 
     def glm_prompt_ids(self, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict) -> torch.Tensor:
-        """The chat template's ids (`render_chat_template`, with `GLM_TEMPLATE_KWARGS`); in the reduced byte
-        mode, which avoids the tokenizer's IO, the prompt's UTF-8 bytes as ids, then the reply prefix's (a
-        forced tool call)."""
+        """The chat template's ids (`render_glm_chat`); in the reduced byte mode, which avoids the tokenizer's
+        IO, the prompt's UTF-8 bytes as ids, then the reply prefix's (a forced tool call)."""
         if self._tokenizer_mode == "byte":
             vocab = self.config.vocab_size
             text = (prompt.encode("utf-8") or b"\0") + (request_kwargs.get("reply_prefix") or "").encode("utf-8")
             return torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
-        return render_chat_template(self.tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+        return render_glm_chat(self.tokenizer, prompt, prompt_parts, request_kwargs)
 
     def count_prompt_tokens(
         self,
@@ -233,6 +270,9 @@ def _apply_chat_template(
         )
     except TemplateError as exc:
         raise ValueError(f"the chat template refused the chat: {exc}") from exc
+    except RecursionError:
+        # tojson on a value a client sent nested past Python's recursion: the client's to fix, as a 400
+        raise ValueError("the chat template could not render the chat: a value nests too deeply") from None
     return input_ids[0]
 
 

@@ -19,7 +19,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "signa
 tokenizers = { version = "0.20", default-features = false, features = ["onig"] }
 serde = { version = "1", features = ["derive"] }
 # preserve_order: tool schemas and call arguments reach the chat template in the client's key order.
-serde_json = { version = "1", features = ["preserve_order"] }
+# float_roundtrip: a float reads as the double Python's json reads (correctly rounded), so both frontends
+# render it alike. raw_value: a chat body's literals are read where serde would read a wide integer as a float.
+serde_json = { version = "1", features = ["preserve_order", "float_roundtrip", "raw_value"] }
 rmp-serde = "1.3"
 futures = "0.3"
 base64 = "0.22"

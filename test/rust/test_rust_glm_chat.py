@@ -159,6 +159,26 @@ GLM_CASES = {
         {"role": "user", "content": "hi"},
         {"role": "assistant", "tool_calls": [
             {"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
+    # arguments text reaches the renderer as the client sent it, past serde's 128 levels too
+    "arguments-as-written": {"model": "glm5_next", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"id": "c1", "function": {"name": "f", "arguments": (
+            ' {"ids": [-9223372036854775809, 123456789012345678901234567890], "x": 6.02e23,'
+            ' "s": "\\u00e9 中文 \\ud83d\\ude00", "deep": ' + "[" * 300 + "]" * 300 + "}\n")}}]},
+        {"role": "tool", "tool_call_id": "c1", "content": "ok"}]},
+    "arguments-lone-surrogate": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"x": "\\ud800"}'}}]}]},
+    "arguments-past-a-double": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"x": [1e400]}'}}]}]},
+    "arguments-a-json-string": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '"{}"'}}]}]},
+    "arguments-object-past-64-bits": {"model": "glm52", "messages": [
+        {"role": "user", "content": "hi"},
+        {"role": "assistant", "tool_calls": [
+            {"function": {"name": "f", "arguments": {"id": 18446744073709551617}}}]}]},
     "arguments-u64-max": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "tool_calls": [
@@ -166,6 +186,10 @@ GLM_CASES = {
         {"role": "tool", "content": "ok"}]},
     "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
+    # a float is a float on both, however large; its digits read as the same double
+    "schema-float-bounds": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"n": {"type": "number", "maximum": 1e30, "minimum": -2e19,
+                                               "multipleOf": 0.1, "default": 2.2250738585072014e-308}}}}}]),
     # the caps, the served model's prompt limit, refused before the chat is copied
     "messages-past-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * (LIMIT + 1)},
     "tools-past-the-cap": _chat("glm52", tools=[WEATHER] * (LIMIT + 1)),
@@ -469,7 +493,20 @@ def _translated_alike(path, request, answer, submitted, want, model, tmp_path):
 
 
 TIME_CALL = "<tool_call>get_time</tool_call>"
-UNOFFERED = "ok</think><tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"
+# a call whose values JSON both frontends read go in as written, past 64 bits and serde's 128 levels; the
+# rest (a lone surrogate, 1e400, NaN, a JSON string) and a string-only value go in as text
+PUT = {"type": "function", "function": {"name": "put", "parameters": {"type": "object", "properties": {
+    "v": {}, "n": {"type": "number"}, "zip": {"type": "string"}, "s": {"type": "string"}, "u": {}, "big": {},
+    "nan": {"type": "number"}, "q": {}, "w": {}, "e": {"type": "number"}, "z": {}, "long": {}}}}}
+PUT_VALUES = {
+    "v": ('{"ids": [18446744073709551617, -9223372036854775809, 123456789012345678901234567890], "deep": '
+          + "[" * 300 + "]" * 300 + ', "s": "é 中文 😀 \\" \\\\ \\n \\u00e9"}'),
+    "n": "6.02e23", "zip": "94110", "s": 'a < b and "q"\n\tdone', "u": '["\\ud800"]', "big": "[1e400]",
+    "nan": "NaN", "q": '"quoted"', "w": '{"k":[1,2.50]}', "e": "1e5", "z": "-0", "long": "9" * 5000,
+}
+PUT_CALL = "<tool_call>put" + "".join(
+    f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in PUT_VALUES.items()) + "</tool_call>"
+UNOFFERED ="ok</think><tool_call>rm_rf<arg_key>path</arg_key><arg_value>/</arg_value></tool_call>"
 # name: (model, request fields, the model's reply, its finish reason, whether the frontend ends it)
 REPLY_CASES = {
     "reasoning": ("glm52", {}, "Two plus two.</think>\n\nIt is 4.", "stop", False),
@@ -502,6 +539,7 @@ REPLY_CASES = {
     "null-switch": ("glm52", {"enable_thinking": None}, "Two plus two.</think>\n\nIt is 4.", "stop", False),
     "include-usage": ("glm52", {"stream_options": {"include_usage": True}}, "r</think>Hi", "stop", False),
     "split-characters": ("glm52", {"enable_thinking": False}, "中文 😀 é", "stop", False),
+    "values-as-written": ("glm5_next", {"tools": [PUT]}, "Saving.</think>" + PUT_CALL, "stop", False),
 }
 # how the reply's bytes are cut into chunks; the first is compared with Python's
 CHUNKINGS = {"whole": None, "bytes-1": 1, "bytes-5": 5}
@@ -591,6 +629,44 @@ def test_both_frontends_split_a_glm_reply_alike(case):
                                         batch=batch)
                     assert (answer, outcomes) == (_normalized(py.status, py.data, stream), py.outcomes), (
                         chunking, stream, batch)
+
+
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+def test_a_call_mstar_server_read_renders_back_as_the_model_wrote_it(model):
+    """The round trip on mstar-server: the call it reads from the model's reply, sent back unchanged as
+    history, reaches the backend as what the checkpoint's own template (vendored beside the reply reference)
+    renders to the reply the model wrote, token for token; test_glm_chat.py holds the Python route to it."""
+    import runpy
+    from pathlib import Path
+
+    pytest.importorskip("transformers")
+    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, glm_messages
+
+    gen = runpy.run_path(str(Path(__file__).resolve().parents[2] / "scripts/gen_glm_reply_reference.py"))
+    tok = gen["renderer"](model)
+
+    def rendered(mk):
+        switches = {k: v for k, v in mk.get("chat_template_kwargs", {}).items() if k in GLM_TEMPLATE_KWARGS}
+        return tok.apply_chat_template(glm_messages(mk["messages"]), tools=mk.get("tools"),
+                                       add_generation_prompt=True, tokenize=False, **switches)
+
+    reply = "Saving.</think>" + PUT_CALL
+    body = {"model": model, "messages": [{"role": "user", "content": "save it"}], "tools": [PUT]}
+    stub = _GlmStub()
+    with _glm_stack(model, stub) as (port, _upload):
+        stub.reply = [reply.encode()]
+        status, data = _post(port, "/v1/chat/completions", body, timeout=30)
+        assert status == 200, data
+        prompt = rendered(stub.submitted[-1]["mk"])
+        message = json.loads(data)["choices"][0]["message"]
+        call = message["tool_calls"][0]
+        history = {**body, "messages": [*body["messages"], message,
+                                        {"role": "tool", "tool_call_id": call["id"], "content": "saved"}]}
+        status, data = _post(port, "/v1/chat/completions", history, timeout=30)
+        assert status == 200, data
+        whole = rendered(stub.submitted[-1]["mk"])
+    assert whole.startswith(prompt)
+    assert whole[len(prompt):].startswith(reply + "<|observation|>")
 
 
 def test_a_reply_that_fails_mid_stream_is_an_in_band_error():

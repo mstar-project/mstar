@@ -583,6 +583,22 @@ fn detail_error(status: u16, message: &str) -> Response {
 /// schema-invalid body: `400` in the OpenAI envelope, like every other refused
 /// input (axum's default is `400` + `text/plain`). Handlers take
 /// `Result<Json<T>, JsonRejection>` and route the error through here.
+/// The chat body as the `Json` extractor reads it, refused as it refuses, with
+/// the first integer past 64 bits it writes where a chat template reads values
+/// (`protocol::chat_wide_integer`), which serde reads as a float.
+async fn chat_body(request: Request<Body>, st: &AppState) -> Result<ChatCompletionRequest, JsonRejection> {
+    // Json checks the content type first: on the headers alone, so only that check can refuse
+    let mut probe = Request::new(Body::empty());
+    *probe.headers_mut() = request.headers().clone();
+    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) = Json::<Value>::from_request(probe, st).await {
+        return Err(rejection);
+    }
+    let bytes = Bytes::from_request(request, st).await?;
+    let Json(mut req) = Json::<ChatCompletionRequest>::from_bytes(&bytes)?;
+    req.wide_integer = protocol::chat_wide_integer(&bytes);
+    Ok(req)
+}
+
 fn json_400(rej: JsonRejection) -> Response {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
         let mb = body_limit_mb();
@@ -830,12 +846,9 @@ async fn chat_submission(
     }
 }
 
-async fn chat_completions(
-    State(st): State<AppState>,
-    payload: Result<Json<ChatCompletionRequest>, JsonRejection>,
-) -> Response {
-    let Json(req) = match payload {
-        Ok(j) => j,
+async fn chat_completions(State(st): State<AppState>, request: Request<Body>) -> Response {
+    let req = match chat_body(request, &st).await {
+        Ok(req) => req,
         Err(e) => return json_400(e),
     };
     let adapter = match resolve(&st, Surface::Chat) {
@@ -2574,9 +2587,12 @@ mod tests {
             ),
         ] {
             st.python_adapter = adapter.into();
-            let req: ChatCompletionRequest = serde_json::from_value(request).unwrap();
+            let req = Request::builder()
+                .header(CONTENT_TYPE, "application/json")
+                .body(Body::from(request.to_string()))
+                .unwrap();
 
-            let (status, _, data) = body(chat_completions(State(st.clone()), Ok(Json(req))).await).await;
+            let (status, _, data) = body(chat_completions(State(st.clone()), req).await).await;
 
             let body: Value = serde_json::from_slice(&data).unwrap();
             assert_eq!((status, body["error"]["message"].as_str()), (StatusCode::BAD_REQUEST, Some(detail)), "{adapter}");
