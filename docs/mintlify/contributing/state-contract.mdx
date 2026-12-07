@@ -154,7 +154,7 @@ return SubmoduleStep(
 ```
 
 <Accordion title="More options on ArrayStep and SampleStep">
-An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
+An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. A resident walk's step and a piecewise region's step can't set it: a resident step leaves the host no plan of its own for those calls to address, and a region's replay would count calls that never ran. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
 </Accordion>
 
 <a id="step-rules"></a>
@@ -196,13 +196,19 @@ def _attend_state(self, q, k, v):
 
 Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
 
+A fused [state op](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/state_op.py) that adds takes `keep` as `add` does, and its reference takes a keyword-only `keep=None` that it passes to its `add`: `attend(self.kv, self.layer, q, k, v, keep=False)` is a scratch add, as a drafter's block makes in a verify step. Qwen3's `qk_norm_rope_add` ([qwen3_lm.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/qwen3_lm.py)) runs `qk_norm_rope_attend`'s kernel over no query heads: an add with no read, for K/V that a layer writes and doesn't attend in that step, such as a drafter's context. The pages it writes are bit for bit what the attending op writes.
+
 ## Size and bind resources {#resources}
 
 The engine builds a resource from each declaration. Tune it under the declaration's name in the deployment's `resources:` block. An array's pool and its attention read have separate keys: Orpheus's `kv_cache` sets the number of pages, and its `attn` sets attention options. A misspelled name or a setting that doesn't fit fails at load. Keep the checkpoint's head geometry in the model, and put page counts, host offload and the backend in the YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
 
 ### Deployment overrides {#resource-notes}
 
-The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration, and how each resource picks its dtype.
+The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration.
+
+<a id="resource-dtype"></a>
+
+[Resource dtypes](/reference/config#resource-dtype) gives how each resource picks its dtype.
 
 ### Pick an attention read {#attention}
 

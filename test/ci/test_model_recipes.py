@@ -102,6 +102,12 @@ def pages(entries):
             yield from pages(entry["pages"])
 
 
+def main_groups():
+    """main's navigation groups. Once a release is frozen, docs.json lists them under versions."""
+    nav = json.loads((SITE / "docs.json").read_text())["navigation"]
+    return next((v for v in nav.get("versions", []) if v["version"] == "main"), nav)["groups"]
+
+
 def commands(section):
     """Tokenize just the documented shell invocations, leaving pipes and heredoc data alone."""
     for block in re.findall(r"(?ms)^```(?:bash|sh)\n(.*?)^```", section):
@@ -394,8 +400,7 @@ class ModelRecipeTests(unittest.TestCase):
                 self.assertEqual(gpu_count(source), 2)
 
     def test_published_recipes(self):
-        groups = json.loads((SITE / "docs.json").read_text())["navigation"]["groups"]
-        [recipes] = [group for group in groups if group["group"] == "Models"]
+        [recipes] = [group for group in main_groups() if group["group"] == "Models"]
         catalog = (SITE / "models.mdx").read_text()
         rows = {}
         for line in catalog.splitlines():
@@ -449,8 +454,7 @@ class ModelRecipeTests(unittest.TestCase):
                 self.assertIn(anchor, {heading or html for heading, html in ids}, target)
 
     def test_model_cards(self):
-        groups = json.loads((SITE / "docs.json").read_text())["navigation"]["groups"]
-        [recipes] = [group for group in groups if group["group"] == "Models"]
+        [recipes] = [group for group in main_groups() if group["group"] == "Models"]
         sections = {page: SECTION.findall((SITE / (page + ".mdx")).read_text()) for page in pages(recipes["pages"])}
         sources = {page: (SITE / (page + ".mdx")).read_text() for page in sections}
         with_recipes = {page for page, found in sections.items()
