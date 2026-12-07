@@ -842,7 +842,15 @@ class OpBinding:
 
     def settles(self, array: Array) -> bool:
         """Whether the op, a Value's update, settles ``array``'s verify steps: by default, one that keeps verify
-        blocks between them."""
+        blocks between them.
+
+        A recurrent update settles one of two ways. KDA keeps each slot's last block (`verify_blocks`) and its own
+        Triton kernels replay the kept prefix at the next step, so its settle writes counts alone, but part of the
+        entry lives in those blocks between steps and the Value is never read whole. GDN keeps nothing: its settle
+        reruns the kept tokens inside the step through the forward's kernel, since FlashInfer has no kernel that
+        replays a kept GDN block on Hopper (`GDNManager.settle`). A new op reruns in the step as GDN does, which costs
+        one more pass over the block and leaves the Value whole for every reader, unless its own kernels replay a
+        kept block, as KDA's do."""
         return bool(self.verify_blocks(array))
 
     def settle(self, run: Any, kept: torch.Tensor, label: str) -> None:
