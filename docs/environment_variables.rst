@@ -293,6 +293,11 @@ frontend's (``--python-frontend``); ``mstar-server``'s rows are under
        The lines are DEBUG, on the ``mstar.requests`` logger; turning on all
        of DEBUG for them also logs every transport message and tensor, which
        slows a server. Without it, the conductor logs a summary once a minute.
+       It also turns on each worker rank's admission line per KV pool (the
+       prefix hit and the pages taken), written in the admit before the step
+       launches. On GLM-5.3-Flash at TP4 with 64 streams, prefix-cache misses
+       reached their first token 2.7–4.9% later than with the cache off while
+       those lines were written, and 0.9% sooner without them.
    * - ``MSTAR_ROOT_PATH``
      - ``""``
      - Mount the app under a URL sub-path. Set it when an ingress routes the
