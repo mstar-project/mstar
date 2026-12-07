@@ -12,6 +12,7 @@ Read in the API server process that `mstar-serve` starts, whichever frontend ser
 | Variable | Default | Meaning |
 |----|----|----|
 | `MSTAR_API_KEY` | unset | Enable bearer authentication. `--api-key` overrides this value. The Python SDK reads it too. [Authentication and public probes](/serving#api-key) |
+| `MSTAR_WEIGHT_RELOAD_ROOTS` | unset | Path-separated absolute checkpoint directories. Together with an API key, enables `/pause_generation`, `/update_weights_from_disk`, `/continue_generation`, `/is_paused` and `/weight_checker` on either frontend. Unset, these routes are off. A requested checkpoint must be an existing directory whose resolved path stays under one listed root; symlinks outside it are refused. Only the deployment operator should be able to change files in these directories. |
 | `MSTAR_MAX_BODY_MB` | `128` | Maximum request body size. The Rust transcription route allows the larger of this limit and 513 MiB including multipart overhead (512 MiB file cap). Also supplies the default WebSocket message limit. Oversized HTTP requests receive 413. |
 | `MSTAR_LOG_REQUESTS` | unset | `1` logs each request’s lifecycle through `mstar.requests` at any log level. By default the conductor logs a periodic summary. |
 | `MSTAR_ROOT_PATH` | `""` | Additional URL prefix for a reverse proxy that preserves the prefix. Bare paths still work. |
