@@ -196,6 +196,8 @@ def _attend_state(self, q, k, v):
 
 Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
 
+A fused [state op](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/state_op.py) that adds takes `keep` as `add` does, and its reference takes a keyword-only `keep=None` that it passes to its `add`: `attend(self.kv, self.layer, q, k, v, keep=False)` is a scratch add, as a drafter's block makes in a verify step. Qwen3's `qk_norm_rope_add` ([qwen3_lm.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/qwen3_lm.py)) runs `qk_norm_rope_attend`'s kernel over no query heads: an add with no read, for K/V that a layer writes and doesn't attend in that step, such as a drafter's context. The pages it writes are bit for bit what the attending op writes.
+
 ## Size and bind resources {#resources}
 
 The engine builds a resource from each declaration. Tune it under the declaration's name in the deployment's `resources:` block. An array's pool and its attention read have separate keys: Orpheus's `kv_cache` sets the number of pages, and its `attn` sets attention options. A misspelled name or a setting that doesn't fit fails at load. Keep the checkpoint's head geometry in the model, and put page counts, host offload and the backend in the YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
