@@ -24,7 +24,7 @@
 //! * A call the reply ended inside, by `max_tokens` or the model, is left out
 //!   of the message and the stream, which holds a `tool_use` block until its
 //!   call is whole: a client would run what it has of it. While it holds one, a
-//!   `ping` goes out every `reply::PING_EVERY` as the call's tokens arrive.
+//!   `ping` goes out each `reply::PING_EVERY` of silence.
 //! * Stop sequences match the answer's text, not the thinking or a call's input.
 //!   One that ends the reply is its `stop_reason`, after a whole call too.
 

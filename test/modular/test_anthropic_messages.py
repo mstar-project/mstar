@@ -565,39 +565,54 @@ def test_the_stream_is_anthropics_event_sequence(client_and_stub):
     assert thinking[-2]["delta"] == {"type": "signature_delta", "signature": ""}
 
 
-@pytest.mark.parametrize("silent_for, pings", [("zero", 2), ("default", 0)])
-def test_a_held_call_pings_once_the_stream_is_silent_for_ping_every(monkeypatch, silent_for, pings):
-    """anthropic/reply.rs's a_held_call_pings_once_the_stream_is_silent_for_ping_every has the same batches. While
-    a tool_use is held, a batch that finds the stream silent for PING_EVERY_S sends a ping; one that sends
-    anything, or finds no call held, does not."""
+def test_a_held_call_pings_each_ping_every_of_silence(monkeypatch):
+    """anthropic/reply.rs's a_held_call_pings_each_ping_every_of_silence has the same stream. While a tool_use is
+    held, each PING_EVERY_S the stream sends nothing is a ping, though no batch arrives (the parser holds a value
+    that is not a string whole); the batch it waited on still comes, a text block never pings, and a client that
+    leaves mid-wait ends the reply."""
     import asyncio
 
     from mstar.api_server.openai import reply, serving_messages
 
-    if silent_for == "zero":
-        monkeypatch.setattr(serving_messages, "PING_EVERY_S", 0.0)
-
-    def more(arguments):
-        return {"tool_calls": [{"function": {"arguments": arguments}}]}
-
-    def stream(*batches):
-        async def events():
-            for batch in batches:
-                yield batch
-
-        async def run():
-            return "".join([s async for s in serving_messages._stream("glm52", "msg_1", events(), reply.Usage(11))])
-        return [e["type"] for e in _events(asyncio.run(run()))]
-
+    monkeypatch.setattr(serving_messages, "PING_EVERY_S", 0.05)
     head = {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": '{"a": '}}]}
-    kinds = stream([{"reasoning_content": "x"}], [head], [more("1")], [more("2")],
-                   [more("}"), reply.Finish("tool_calls", reply.Usage(11, 4))])
-    assert kinds.count("ping") == pings
+    last = [{"tool_calls": [{"function": {"arguments": "[1]}"}}]}, reply.Finish("tool_calls", reply.Usage(11, 4))]
+
+    async def run(first, then, leave=False):
+        """The stream of a reply that sends ``first``, then ``then`` once two pings went out (or 0.25 s passed)."""
+        go, ended = asyncio.Event(), []
+        asyncio.get_running_loop().call_later(0.25, go.set)
+
+        async def events():
+            try:
+                yield [{"reasoning_content": "x"}, *first]
+                await go.wait()
+                yield then
+            finally:
+                ended.append(True)
+
+        out, stream = [], serving_messages._stream("glm52", "msg_1", events(), reply.Usage(11))
+        async for s in stream:
+            out.append(s)
+            if "".join(out).count("event: ping") == 2:
+                if leave:
+                    await stream.aclose()
+                    await asyncio.sleep(0.01)
+                    break
+                go.set()
+        # a copy: asyncio.run's shutdown would end a reply still waiting
+        return [e["type"] for e in _events("".join(out))], list(ended)
+
+    kinds, _ = asyncio.run(run([head], last))
     # between the thinking block's end and the call's, which goes out whole at the finish
-    assert kinds[:4] == ["message_start", "content_block_start", "content_block_delta", "content_block_delta"]
-    assert kinds[4:6 + pings] == ["content_block_stop", *["ping"] * pings, "content_block_start"]
-    # a text block is never held
-    assert "ping" not in stream([{"content": "a"}], [], [], [reply.Finish("stop", reply.Usage(11, 1))])
+    assert kinds[:5] == ["message_start", "content_block_start", "content_block_delta", "content_block_delta",
+                         "content_block_stop"]
+    assert kinds[5:] == ["ping", "ping", "content_block_start", "content_block_delta", "content_block_delta",
+                         "content_block_stop", "message_delta", "message_stop"]
+    kinds, _ = asyncio.run(run([{"content": "a"}], [reply.Finish("stop", reply.Usage(11, 2))]))
+    assert "ping" not in kinds
+    _, ended = asyncio.run(run([head], last, leave=True))
+    assert ended == [True]
 
 
 @pytest.mark.parametrize("display, shown", [("omitted", False), ("summarized", True), ("updates", True)])

@@ -457,6 +457,15 @@ pub trait WireFormat: Send + 'static {
     fn end(&mut self) -> Vec<SseEvent> {
         Vec::new()
     }
+    /// When the stream, if no batch arrives first, sends `ping`: `None`, the
+    /// default, waits for the next batch however long it takes.
+    fn ping_due(&self) -> Option<tokio::time::Instant> {
+        None
+    }
+    /// What goes out when `ping_due` passes before the next batch.
+    fn ping(&mut self) -> Vec<SseEvent> {
+        Vec::new()
+    }
     /// The error response before the 200, or for a whole reply that failed.
     fn error(status: u16, message: &str) -> Response
     where
@@ -488,21 +497,7 @@ pub async fn serve<F: WireFormat>(
         Err((status, message)) => return F::error(status, &message),
     };
     let batches = events(base, outcome, parser, stops);
-    let sse = futures::stream::unfold(
-        (Box::pin(batches), Some(format)),
-        |(mut batches, format)| async move {
-            let mut format = format?;
-            match batches.next().await {
-                Some(batch) => {
-                    let out = format.stream(&batch);
-                    Some((out, (batches, Some(format))))
-                }
-                None => Some((format.end(), (batches, None))),
-            }
-        },
-    )
-    .flat_map(futures::stream::iter)
-    .map(|e| {
+    let sse = streamed(batches, format).map(|e| {
         let event = axum::response::sse::Event::default().data(e.data);
         Ok::<_, Infallible>(match e.name {
             Some(name) => event.event(name),
@@ -512,6 +507,36 @@ pub async fn serve<F: WireFormat>(
     Sse::new(sse)
         .keep_alive(KeepAlive::default())
         .into_response()
+}
+
+/// The stream's events for `batches`, in `format`, with its pings
+/// (`WireFormat::ping_due`).
+pub(crate) fn streamed<F: WireFormat>(
+    batches: impl Stream<Item = Vec<Event>> + Send,
+    format: F,
+) -> impl Stream<Item = SseEvent> + Send {
+    futures::stream::unfold(
+        (Box::pin(batches), Some(format)),
+        |(mut batches, format)| async move {
+            let mut format = format?;
+            let next = match format.ping_due() {
+                // a ping drops the wait, not the batch: `next` is cancel-safe
+                Some(due) => match tokio::time::timeout_at(due, batches.next()).await {
+                    Ok(next) => next,
+                    Err(_) => return Some((format.ping(), (batches, Some(format)))),
+                },
+                None => batches.next().await,
+            };
+            match next {
+                Some(batch) => {
+                    let out = format.stream(&batch);
+                    Some((out, (batches, Some(format))))
+                }
+                None => Some((format.end(), (batches, None))),
+            }
+        },
+    )
+    .flat_map(futures::stream::iter)
 }
 
 #[cfg(test)]

@@ -1,13 +1,14 @@
 //! A reply as an Anthropic message and its stream (`serving_messages.py`).
 
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 use axum::response::Response;
 use serde_json::{json, Value};
+use tokio::time::Instant;
 
 use crate::reply::{runs, CallHead, Delta, Event, Finish, FinishReason, Run, SseEvent, WireFormat};
 
-/// While a stream holds a `tool_use` block, a ping goes out when it has sent
+/// While a stream holds a `tool_use` block, a ping goes out each time it sends
 /// nothing for this long (`serving_messages.PING_EVERY_S`): under the read
 /// timeouts proxies set (60 s at nginx).
 pub const PING_EVERY: Duration = Duration::from_secs(10);
@@ -34,15 +35,15 @@ pub struct MessageReply {
     index: i64,
     /// The open `tool_use` block's events, held until its call is whole: the next
     /// block, or a finish that did not cut it (`Finish::cut_call`). A client would
-    /// run what it has of a cut call, so one never goes out. While one is held, a
-    /// batch that finds the stream silent for `ping_every` sends a `ping`, so a
-    /// long call is not a silence a proxy or an idle watchdog cuts.
+    /// run what it has of a cut call, so one never goes out. While one is held,
+    /// each `PING_EVERY` the stream sends nothing is a `ping`, so a long call is
+    /// not a silence a proxy or an idle watchdog cuts: the parser holds a value
+    /// that is not a string whole, so a long one sends no batch at all.
     held: Vec<SseEvent>,
     /// A `tool_use` block went out (`stop`).
     called: bool,
     /// When the stream last sent something.
     sent_at: Instant,
-    ping_every: Duration,
 }
 
 impl MessageReply {
@@ -56,7 +57,6 @@ impl MessageReply {
             held: Vec::new(),
             called: false,
             sent_at: Instant::now(),
-            ping_every: PING_EVERY,
         }
     }
 
@@ -219,17 +219,19 @@ impl WireFormat for MessageReply {
                 Event::Media { .. } => {}
             }
         }
-        let now = Instant::now();
-        if out.is_empty()
-            && self.open == Some(Block::ToolUse)
-            && now.duration_since(self.sent_at) >= self.ping_every
-        {
-            out.push(event("ping", json!({"type": "ping"})));
-        }
         if !out.is_empty() {
-            self.sent_at = now;
+            self.sent_at = Instant::now();
         }
         out
+    }
+
+    fn ping_due(&self) -> Option<Instant> {
+        (self.open == Some(Block::ToolUse)).then(|| self.sent_at + PING_EVERY)
+    }
+
+    fn ping(&mut self) -> Vec<SseEvent> {
+        self.sent_at = Instant::now();
+        vec![event("ping", json!({"type": "ping"}))]
     }
 
     fn error(status: u16, message: &str) -> Response {
@@ -293,31 +295,56 @@ mod tests {
         })
     }
 
-    #[test]
-    fn a_held_call_pings_once_the_stream_is_silent_for_ping_every() {
-        // serving_messages.py's test_a_held_call_pings... has the same batches
-        let mut r = reply();
-        let start = [Event::Start { prompt_tokens: 11 }, Event::Delta(Delta::Reasoning("x".into()))];
-        assert_eq!(names(&r.stream(&start)), ["message_start", "content_block_start", "content_block_delta"]);
-        // the call opens: the thinking block closes, the call is held
-        assert_eq!(names(&r.stream(&[call(r#"{"a": "#)])), ["content_block_delta", "content_block_stop"]);
-        // silent, but not for PING_EVERY yet
-        assert!(r.stream(&[more("1")]).is_empty());
-        // silent past it: a ping, then the silence starts over
-        r.ping_every = Duration::ZERO;
-        assert_eq!(names(&r.stream(&[more("2")])), ["ping"]);
-        r.ping_every = PING_EVERY;
-        assert!(r.stream(&[more("3")]).is_empty());
-        // whole: the held events go out, with no ping among them
-        r.ping_every = Duration::ZERO;
-        let done = r.stream(&[more("}"), finish(FinishReason::Stop)]);
-        assert!(!names(&done).contains(&"ping"));
-        assert_eq!(names(&done)[..2], ["content_block_start", "content_block_delta"]);
-        // a text block is never held, so it never pings
-        let mut r = reply();
-        r.ping_every = Duration::ZERO;
-        r.stream(&[Event::Start { prompt_tokens: 11 }, Event::Delta(Delta::Content("a".into()))]);
-        assert!(r.stream(&[]).is_empty());
+    /// The stream of a reply that sends `first`, then `then` after 2.5 times
+    /// `PING_EVERY` with no batch at all, as while the parser holds a value that
+    /// is not a string.
+    async fn after_a_silence(first: Vec<Event>, then: Vec<Event>) -> Vec<SseEvent> {
+        use futures::StreamExt;
+        let gaps = [(first, Duration::ZERO), (then, PING_EVERY * 5 / 2)];
+        let batches = futures::stream::iter(gaps).then(|(events, gap)| async move {
+            tokio::time::sleep(gap).await;
+            events
+        });
+        crate::reply::streamed(batches, reply()).collect().await
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn a_held_call_pings_each_ping_every_of_silence() {
+        // serving_messages.py's test_a_held_call_pings_each_ping_every_of_silence has the same stream
+        let start = [
+            Event::Start { prompt_tokens: 11 },
+            Event::Delta(Delta::Reasoning("x".into())),
+        ];
+        let first = [start.to_vec(), vec![call(r#"{"a": "#)]].concat();
+        let out = after_a_silence(first, vec![more("[1]}"), finish(FinishReason::ToolCalls)]).await;
+        // the thinking block ends as the call opens; the call goes out whole at the finish
+        assert_eq!(
+            names(&out),
+            [
+                "message_start",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "ping",
+                "ping",
+                "content_block_start",
+                "content_block_delta",
+                "content_block_delta",
+                "content_block_stop",
+                "message_delta",
+                "message_stop"
+            ]
+        );
+        assert_eq!(out[5].data, r#"{"type":"ping"}"#);
+        // a text block is never held
+        let first = [
+            start[..1].to_vec(),
+            vec![Event::Delta(Delta::Content("a".into()))],
+        ]
+        .concat();
+        let out = after_a_silence(first, vec![finish(FinishReason::Stop)]).await;
+        assert!(!names(&out).contains(&"ping"));
     }
 
     #[test]

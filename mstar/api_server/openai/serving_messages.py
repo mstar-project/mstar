@@ -31,9 +31,9 @@ Where the APIs differ:
 * A call the reply ended inside, by ``max_tokens`` or the model, is left out
   of the message and the stream, which holds a ``tool_use`` block until its
   call is whole: a client would run what it has of it. While it holds one, a
-  ``ping`` event goes out every ``PING_EVERY_S`` seconds as the call's tokens
-  arrive, so a long call (a file the model writes) is not a silence a proxy or
-  an idle watchdog cuts.
+  ``ping`` event goes out each ``PING_EVERY_S`` seconds of silence, so a long
+  call (a file the model writes) is not a silence a proxy or an idle watchdog
+  cuts.
 * Stop sequences match the answer's text, not the thinking or a call's input.
   One that ends the reply is its ``stop_reason``, after a whole call too.
 """
@@ -490,8 +490,10 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
     signature; with ``omit_thinking`` it has no ``thinking_delta``. A
     ``tool_use`` block is held until its call is whole, the next block or a
     finish that did not cut it (``Finish.cut_call``): a cut call never goes out,
-    as a client would run what it has of it. While one is held, a batch that
-    finds the stream silent for ``PING_EVERY_S`` sends a ``ping``."""
+    as a client would run what it has of it. While one is held, each
+    ``PING_EVERY_S`` seconds the stream sends nothing, a ``ping`` goes out:
+    the parser holds a value that is not a string whole, so a long one sends
+    no batch at all."""
     started = False
     sent_at = time.monotonic()  # when the stream last sent something
     block = None  # the open block's kind: "thinking", "text" or "tool_use"
@@ -530,7 +532,14 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
     def delta(d: dict) -> str:
         return sse({"type": "content_block_delta", "index": index, "delta": d}, "content_block_delta")
 
-    async for batch in events:
+    def ping_due() -> float | None:
+        return sent_at + PING_EVERY_S if block == "tool_use" else None
+
+    async for batch in _pinging(events, ping_due):
+        if batch is None:
+            sent_at = time.monotonic()
+            yield sse({"type": "ping"}, "ping")
+            continue
         out: list[str] = []
         for e in batch:
             if isinstance(e, reply.Failure):
@@ -564,9 +573,33 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
                                                    "input": {}})
                 if fn.get("arguments"):
                     held.append(delta({"type": "input_json_delta", "partial_json": fn["arguments"]}))
-        now = time.monotonic()
-        if not out and block == "tool_use" and now - sent_at >= PING_EVERY_S:
-            out.append(sse({"type": "ping"}, "ping"))
         if out:
-            sent_at = now
+            sent_at = time.monotonic()
             yield "".join(out)
+
+
+async def _pinging(batches, ping_due):
+    """``batches``, with a ``None`` each time ``ping_due()`` (a ``time.monotonic``
+    time, or ``None`` for no ping) passes before the next batch arrives. A ping
+    never cancels the batch it waits on: that would close ``batches``, which
+    aborts the request."""
+    batches = aiter(batches)
+    waiting = None  # the next batch, while a ping is due
+    try:
+        while True:
+            due = ping_due()
+            if due is None and waiting is None:
+                batch = await anext(batches, None)
+            else:
+                waiting = waiting or asyncio.ensure_future(anext(batches, None))
+                timeout = None if due is None else max(due - time.monotonic(), 0)
+                if not (await asyncio.wait({waiting}, timeout=timeout))[0]:
+                    yield None
+                    continue
+                batch, waiting = waiting.result(), None
+            if batch is None:
+                return
+            yield batch
+    finally:
+        if waiting is not None:
+            waiting.cancel()
