@@ -23,6 +23,7 @@ from mstar.model.qwen3_5.config import (
     GDN_STATE,
     KV_CACHE,
     LINEAR_ATTN,
+    LLM_SHARD,
     MTP_SEED,
     SAMPLER,
     Qwen3_5Config,
@@ -212,6 +213,16 @@ _ASKS = {
                      "runs no mixed step.*drop `prefill_token_buckets: LLM: mixed`"),
     "tower": ({"node_groups": [{"node_names": ["LLM", "vision_encoder"], "ranks": [0]}]},
               "takes text prompts alone; drop vision_encoder"),
+    # a split prompt step's MTP pass reads the whole step after the stack's gather, and its K/V add exchanges a label
+    # nothing scattered: every prompt past the captured buckets failed on SP ranks
+    "split_all_gather": ({"node_groups": [{"node_names": ["LLM"], "ranks": [0, 1], "sp_size": 2}],
+                          "resources": {GDN_STATE: {"max_slots": 9}, KV_CACHE: {"context_parallel": True},
+                                        LLM_SHARD: {"exchange": "all_gather"}}},
+                         "splits no prompt step.*drop `resources: llm_shard: exchange: all_gather`"),
+    "split_ulysses": ({"resources": {GDN_STATE: {"max_slots": 9}, LLM_SHARD: {"exchange": "ulysses"}}},
+                      "drop `resources: llm_shard: exchange: ulysses`"),
+    "split_auto": ({"resources": {GDN_STATE: {"max_slots": 9}, LLM_SHARD: {"exchange": "auto"}}},
+                   "drop `resources: llm_shard: exchange: auto`"),
 }
 
 

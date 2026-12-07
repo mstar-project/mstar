@@ -482,7 +482,8 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
         """Under MTP, refuse the settings that ask for what a drafting node doesn't run, which would otherwise do
-        nothing: a prefix cache, a mixed step's capture ladder and a vision tower."""
+        nothing or fail its steps: a prefix cache, a mixed step's capture ladder, a vision tower and a prompt step
+        split over SP ranks."""
         super().validate_config_yaml(config, config_path)
         if not self.mtp_k:
             return
@@ -503,6 +504,12 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
         groups = config.get("node_groups") or ()
         if any(isinstance(group, dict) and "vision_encoder" in (group.get("node_names") or ()) for group in groups):
             problems.append("takes text prompts alone; drop vision_encoder from `node_groups`")
+        exchange = (resources.get(LLM_SHARD) or {}).get("exchange", "none")
+        if exchange != "none":
+            # the MTP pass runs on the whole step after the stack gathers it, and its K/V add would exchange a label
+            # nothing scattered (`Qwen3_5ForCausalLM`'s shard bracket holds the stack alone)
+            problems.append(f"splits no prompt step over SP ranks, since the MTP pass reads the whole step; drop "
+                            f"`resources: {LLM_SHARD}: exchange: {exchange}`")
         if problems:
             raise ValueError(f"{config_path}: a node drafting with the MTP layer (mtp_num_draft_tokens) "
                              + "; it ".join(problems))
