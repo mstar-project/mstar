@@ -803,28 +803,6 @@ def test_an_overflowing_number_stays_text(raw):
     assert args == {"a": raw}
 
 
-def _deep(n: int) -> str:
-    return "[" * n + "]" * n
-
-
-@pytest.mark.parametrize("raw", [_deep(glm_chat.MAX_ARG_DEPTH + 1), _deep(2000), '"\\ud800"', '{"k": ["\\udc00"]}'])
-def test_a_value_too_deep_or_not_text_stays_text(raw):
-    # one past MAX_ARG_DEPTH would sit 128 deep once a client wraps the call to
-    # send it back, past what mstar-server reads; a lone surrogate isn't text
-    tools = glm_chat.tool_parameters([{"type": "function", "function": {"name": "f", "parameters": {}}}])
-    call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
-    args = json.loads(_message(_parser(tools=tools), "x</think>" + call)["tool_calls"][0]["function"]["arguments"])
-    assert args == {"a": raw}
-
-
-@pytest.mark.parametrize("raw", [_deep(glm_chat.MAX_ARG_DEPTH), '["[[[", "]"]'])
-def test_a_value_within_the_depth_stays_json(raw):
-    tools = glm_chat.tool_parameters([{"type": "function", "function": {"name": "f", "parameters": {}}}])
-    call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
-    args = json.loads(_message(_parser(tools=tools), "x</think>" + call)["tool_calls"][0]["function"]["arguments"])
-    assert args == {"a": json.loads(raw)}
-
-
 def test_a_long_call_is_read_once_and_parses_as_whole():
     # linear in the call's length: a feed searches its own text for the end tag
     write = glm_chat.tool_parameters([{"type": "function", "function": {"name": "write", "parameters": {

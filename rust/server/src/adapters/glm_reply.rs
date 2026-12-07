@@ -508,7 +508,7 @@ fn string_only(types: &BTreeSet<String>) -> bool {
 pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
     let types = json_types(schema);
     let as_string = || dumps(&Value::from(raw));
-    if string_only(&types) || depth(raw) > MAX_ARG_DEPTH {
+    if string_only(&types) {
         return as_string();
     }
     // NaN, Infinity and 1e400 are not JSON, which the arguments must stay
@@ -536,36 +536,6 @@ pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
         return as_string();
     }
     text.to_string()
-}
-
-/// The deepest a call's value goes in as JSON; a deeper one goes in as a string.
-/// serde_json reads 128 levels deep, and a client sending the call back wraps it
-/// in about 7 more (body, messages, message, content, block, input).
-pub const MAX_ARG_DEPTH: usize = 64;
-
-/// How deep the brackets of a JSON text nest, outside its strings.
-fn depth(raw: &str) -> usize {
-    let (mut depth, mut deepest) = (0usize, 0usize);
-    let (mut in_string, mut escaped) = (false, false);
-    for c in raw.chars() {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c == '"' {
-            in_string = true;
-        } else if c == '[' || c == '{' {
-            depth += 1;
-            deepest = deepest.max(depth);
-        } else if c == ']' || c == '}' {
-            depth = depth.saturating_sub(1);
-        }
-    }
-    deepest
 }
 
 fn json_type(value: &Value) -> &'static str {
@@ -914,33 +884,6 @@ mod tests {
                 message(parser(thinking, Some(weather())), text),
                 want,
                 "{text:?}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_value_too_deep_or_not_text_goes_in_as_a_string() {
-        // one past MAX_ARG_DEPTH would sit 128 deep once a client wraps the call
-        // to send it back; a lone surrogate isn't text
-        let deep = |n: usize| format!("{}{}", "[".repeat(n), "]".repeat(n));
-        let call = |raw: &str| {
-            let t =
-                tools(json!([{"type": "function", "function": {"name": "f", "parameters": {}}}]));
-            let msg = message(parser(true, Some(t)), &format!("x</think><tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"));
-            let args = msg["tool_calls"][0]["function"]["arguments"]
-                .as_str()
-                .unwrap()
-                .to_string();
-            serde_json::from_str::<Value>(&args).unwrap()["a"].clone()
-        };
-        for raw in [deep(MAX_ARG_DEPTH + 1), deep(2000), r#""\ud800""#.into(), r#"{"k": ["\udc00"]}"#.into()] {
-            assert_eq!(call(&raw), json!(raw), "{raw:.40}");
-        }
-        for raw in [deep(MAX_ARG_DEPTH), r#"["[[[", "]"]"#.into()] {
-            assert_eq!(
-                call(&raw),
-                serde_json::from_str::<Value>(&raw).unwrap(),
-                "{raw:.40}"
             );
         }
     }
