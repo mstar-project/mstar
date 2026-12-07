@@ -24,7 +24,12 @@ from mstar.engine.resources.linear_attn.base import (
     gather_rows,
     scatter_rows,
 )
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnStep, bf16_gdn_state_fits
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnConfig,
+    LinearAttnStep,
+    bf16_gdn_state_fits,
+    gdn_verify_refusal,
+)
 from mstar.engine.resources.linear_attn.gdn_stage import gdn_stage_applies
 from mstar.engine.resources.linear_attn.wrappers import (
     CLOSED_GATE,
@@ -627,15 +632,15 @@ class GDNManager(LinearAttnManager):
 
     def _verify_refusal(self) -> str | None:
         """Why this rank can't run verify steps, or None. Each cause follows from the deployment, alike on every rank
-        of the node."""
-        if self.state_dtype is not torch.float32:
-            # a YAML state_dtype; a declared one is the binding's refusal (`GDN.check`)
-            return (f"the pool stores the state in {self.state_dtype}, where the multi-token kernel (FlashInfer's "
-                    "gated_delta_rule_mtp) reads float32")
-        if self._world_size > 1:
-            return f"the node runs on {self._world_size} ranks, and no test covers the verify rerun on more than one"
+        of the node; validation reports the state dtype and rank count first (`gdn_verify_refusal`)."""
+        # a YAML state_dtype; a declared one is the binding's refusal (`GDN.check`)
+        refusal = gdn_verify_refusal(self.state_dtype, self._world_size)
+        if refusal is not None:
+            return refusal
         if self._pool is not None and self._pool.config.prefix_slots:
-            # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them
+            # the settle's kept counts stay on the device, so nothing moves `SlotState.tokens` back to them. Left to
+            # the bind: the pool keeps snapshots only where the engine opens its prefix cache (`opening_prefix_caches`,
+            # over the built specs and the placement), and zeroes prefix_slots elsewhere
             return (f"the pool keeps {self._pool.config.prefix_slots} prefix snapshots (prefix_slots), placed at each "
                     "row's token count, and the pool's commit counts a verify step's whole block, rejected tokens "
                     "included")

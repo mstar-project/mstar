@@ -960,6 +960,23 @@ def test_state_dtype_on_a_gated_delta_net_is_the_deployments_choice():
     assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "bfloat16"}}) == []
 
 
+@pytest.mark.parametrize("block, instance, refusal", [
+    ({"state_dtype": "bfloat16"}, {}, "the pool stores the state in torch.bfloat16"),
+    ({}, {"LLM": 2}, "the node runs on 2 ranks"),
+], ids=["state_dtype", "ranks"])
+def test_a_verifying_gated_delta_net_is_refused_a_state_dtype_or_ranks_its_rerun_cant_run(block, instance, refusal):
+    """The verify kernel reads a float32 state, and no test covers the rerun on several ranks. Both follow from the
+    deployment, so validation refuses them (`gdn_verify_refusal`, which the resource's bind asks too) before a worker
+    loads weights. A float32 state on one rank passes, a node the placement leaves out counts at one rank, and a
+    Value that doesn't verify takes either."""
+    entry = Entry({"state": TensorType((2, 8, 8), dtype=torch.float32, shard=0)})
+    gated = Value("gdn", nodes={"LLM"}, layers={0}, entry=entry, updates={"d": GatedDeltaNet()}, verify_span=4)
+    (problem,) = deployment_problems(_Declares(gated), {"gdn": block}, instance)
+    assert problem.startswith(f"Array 'gdn': verify_span 4, and {refusal}"), problem
+    assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "float32"}}, {"LLM": 1, "other": 2}) == []
+    assert deployment_problems(_Declares(replace(gated, verify_span=1)), {"gdn": block}, instance) == []
+
+
 # One place for each rule that more than one site reads
 
 

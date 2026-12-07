@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import torch
+
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 
@@ -22,6 +24,19 @@ if TYPE_CHECKING:
 def bf16_gdn_state_fits(head_k_dim: int, head_v_dim: int) -> bool:
     """Whether FlashInfer's bf16 GDN decode kernel takes a state of these head dims: K = V = 128 only."""
     return head_k_dim == head_v_dim == 128
+
+
+def gdn_verify_refusal(state_dtype: torch.dtype, world_size: int) -> str | None:
+    """Why a GDN Value can't take verify steps on a pool that stores its state in ``state_dtype``, on a node whose
+    lockstep instance has ``world_size`` ranks, or None. Both follow from the deployment, so validation
+    (`deployment_problems`) refuses them before a worker spawns, and the resource's bind (`GDNManager.bind_verify`)
+    again for a caller that skips validation."""
+    if state_dtype is not torch.float32:
+        return (f"the pool stores the state in {state_dtype}, where the multi-token kernel (FlashInfer's "
+                "gated_delta_rule_mtp) reads float32")
+    if world_size > 1:
+        return f"the node runs on {world_size} ranks, and no test covers the verify rerun on more than one"
+    return None
 
 
 class LinearAttnVariant(Enum):
