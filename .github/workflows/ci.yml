@@ -137,7 +137,7 @@ jobs:
           # flex_attention imports torch._inductor, which needs Triton even on
           # CPU; 3.6.0 is the version torch 2.10.0 pins.
           uv pip install triton==3.6.0
-          uv pip install -e ".[dev,waypoint,metrics]"
+          uv pip install -e ".[dev,waypoint,metrics,tracing]"
           # BAGEL's CPU graph/KV tests import these model modules without
           # loading weights or requiring the CUDA-only BAGEL extras.
           # transformers 5.25 needs huggingface-hub 2.4 or newer, and
