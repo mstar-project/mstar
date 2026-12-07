@@ -1,0 +1,62 @@
+---
+title: "DeepSeek-V4.1-Flash"
+description: "Serve DeepSeek-V4.1-Flash text chat across eight GPUs."
+---
+
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/deepseek-v41" />
+
+DeepSeek-V4.1-Flash is a text-only causal LM (Phase 1) with 40 mHC layers, SWA and CSA2 compressed sparse attention, FP4 routed MoE with one shared FP8 expert, and Engram n-gram gating at layers 1 and 14.
+
+<ModelGraphFigure
+  nodes={[
+    { name: "LLM", role: "llm", keeps: ["window state", "compress state", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+/>
+
+## Deploy {#serve}
+
+The shipped layout splits the model across eight GPUs with tensor parallelism (`TP8`).
+
+<a id="run-deepseek-v41"></a>
+<a id="configs"></a>
+
+<DeployCommand extra="all" request="reply" checkpoints={[
+  {"key": "deepseek_v41", "label": "DeepSeek-V4.1-Flash", "anchor": "run-deepseek-v41", "weights": "https://huggingface.co/deepseek-ai/DeepSeek-V4.1-Flash",
+   "configs": [
+     {"file": "deepseek_v41_tp8.yaml", "gpus": 8, "name": "Default", "layout": "TP8", "use": "Text-only Phase 1 layout across eight GPUs."}]}
+]} />
+
+## Send a request {#request}
+
+### Generate text {#reply}
+
+Read the text answer from the response.
+
+**Python SDK**
+
+```python
+from mstar.client import MStarClient
+
+client = MStarClient("http://127.0.0.1:8000")
+reply = client.generate(
+    text="Explain sparse attention in two sentences.",
+    output_modalities=["text"],
+)
+print(reply.text)
+```
+
+**curl**
+
+```bash
+curl -s http://127.0.0.1:8000/generate \
+  -F 'text=Explain sparse attention in two sentences.' \
+  -F 'output_modalities=text' \
+  -F 'streaming=false' \
+| python3 -c 'import json, sys; print(json.load(sys.stdin)["outputs"]["text"][0]["data"])'
+```
