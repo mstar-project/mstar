@@ -409,9 +409,14 @@ REQUEST_CASES = {
             '{"a": [1, 2.5], "x": 6.02e+23, "y": 100000.0, "z": 0, "w": -0.0, "s": "é\\n\\u0001/", "k": {"b": null}, '
             '"e": {}}'))),
     "tool-use-input-past-64-bits-and-serdes-depth": (_sent_back(DEEP_INPUT), _chat(messages=_called(DEEP_INPUT))),
-    "tool-use-input-lone-surrogate": (_sent_back('{"s": "\\ud800"}'),
-        "a tool_use block's input holds a lone surrogate, which is not text"),
-    "tool-use-input-past-a-double": (_sent_back('{"x": 1e400}'), "the request body is not JSON: 1e400 is out of range"),
+    # what Python's json can't write back as written: a lone surrogate as its escape, a number past a double
+    # as written (a key written twice is one key, its last value: the 1e400 it drops is never read)
+    "tool-use-input-lone-surrogate": (_sent_back('{"s": "\\uD800 \\udc00", "\\ud800": [1E400], "\\uD800": -1e999}'),
+        _chat(messages=_called('{"s": "\\ud800 \\udc00", "\\ud800": -1e999}'))),
+    "tool-use-input-past-a-double": (_sent_back('{"x": 1e400, "y": 1e400, "y": 2}'),
+        _chat(messages=_called('{"x": 1e400, "y": 2}'))),
+    "past-a-double-elsewhere": (json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "1e400").encode(),
+        "the request body is not JSON: 1e400 is out of range"),
     # past an input object, an integer past 64 bits is refused: mstar-server would read it as a float
     "integer-past-64-bits-elsewhere": (
         json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "18446744073709551617").encode(),
@@ -678,10 +683,12 @@ def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
 
 
 @pytest.mark.parametrize("value", ["6.02e23", "123456789012345678901234567890", "-9223372036854775809",
-                                   "[" * 300 + "]" * 300])
+                                   "[" * 300 + "]" * 300, '["\\ud800", "\\udc00x"]', "[1e400, -1E+999]"])
 def test_a_call_comes_back_through_the_chat_as_both_frontends_render_its_input(value, servers):
-    """A call goes out as the model wrote it, a number past 64 bits and a value past serde's 128 levels too, and
-    the client's next turn, which sends it back, is served on both frontends with the same prompt."""
+    """A call goes out as the model wrote it, a number past 64 bits or past a double, a value past serde's 128
+    levels and a lone surrogate's escape too, and the client's next turn, which sends it back as it came, is
+    served on both frontends with the same prompt: the last two as the model wrote them (anthropic/body.rs's
+    canonical, serving_messages._input_text)."""
     port, stub = servers["glm52"]
     body = _body(tools=[ANY_TOOL])
     stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(
@@ -692,11 +699,17 @@ def test_a_call_comes_back_through_the_chat_as_both_frontends_render_its_input(v
     assert (status, call["input"]) == (200, {"v": json.loads(value)})
     turn = {**body, "messages": [*body["messages"], {"role": "assistant", "content": message["content"]}, {
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "done"}]}]}
+    # the input as it came, which Python's json writes back otherwise (1e400 as Infinity)
+    raw = json.dumps(turn).replace(json.dumps(call["input"]), '{"v": ' + value + "}").encode()
     stub.reply = _pieces("x</think>Done.", None)
-    (status, _), _, submitted = _rust_answer(port, stub, "/v1/messages", turn)
-    py = _python_answer("/v1/messages", turn, stub.reply, "stop")
+    (status, _), _, submitted = _rust_answer(port, stub, "/v1/messages", raw)
+    py = _python_answer("/v1/messages", raw, stub.reply, "stop")
     assert (status, py.status) == (200, 200)
     assert submitted == _python_submission(py.submitted[-1])
+    if value in ('["\\ud800", "\\udc00x"]', "[1e400, -1E+999]"):
+        [arguments] = [c["function"]["arguments"] for m in py.submitted[-1]["model_kwargs"]["messages"]
+                       for c in m.get("tool_calls") or []]
+        assert arguments == '{"v": ' + value + "}"
 
 
 def _tool_uses(answer):

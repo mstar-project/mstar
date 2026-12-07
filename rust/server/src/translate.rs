@@ -43,11 +43,28 @@ pub fn read<F: WireFormat, B>(
 /// refused too, as the Python route refuses it (`router._json_body`), which
 /// serde would read as a float.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
-    // first, as serde refuses one past a double's range ("number out of range")
-    if let Some(token) = crate::protocol::wide_integer(bytes) {
-        return Err(out_of_range(token));
+    // in JSON's grammar (a RawValue reads no number), what the Python route refuses in its words: a number past
+    // a double, which Python's json reads as infinity, then an integer past 64 bits
+    if let Some(token) = grammatical(bytes).and_then(numbers_refused) {
+        return Err(token);
     }
     serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// `bytes`, if they are JSON's grammar.
+pub fn grammatical(bytes: &[u8]) -> Option<&[u8]> {
+    let text = std::str::from_utf8(bytes).ok()?;
+    serde_json::from_str::<&serde_json::value::RawValue>(text).ok().map(|_| bytes)
+}
+
+/// `router._json_body`'s refusal of a number in JSON `json`, if any: the first
+/// past a double (`1e400`, Python's json reads infinity), else the first
+/// integer past 64 bits (serde reads a float).
+pub fn numbers_refused(json: &[u8]) -> Option<String> {
+    if let Some(token) = crate::protocol::past_double(json) {
+        return Some(format!("{token} is out of range"));
+    }
+    crate::protocol::wide_integer(json).map(out_of_range)
 }
 
 /// `router._json_body`'s refusal of the integer `token`, past 64 bits: Python's

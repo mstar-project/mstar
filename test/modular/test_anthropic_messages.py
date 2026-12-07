@@ -537,6 +537,42 @@ def test_a_call_goes_out_as_written_and_comes_back_as_the_checkpoints_template_r
     assert call.replace("6.02e23", "6.02e+23") in ours
 
 
+def test_a_call_python_json_cannot_write_back_comes_back_as_written(client_and_stub):
+    """A lone surrogate's escape and a number past a double, which a reply's input carries as the model wrote
+    them: sent back as they came, the next turn is served with them as written (``_input_text``; Python's json
+    would write a surrogate it can't encode and Infinity). Elsewhere in the body 1e400 is still a 400, and a
+    value a key written twice drops is not read, as on mstar-server (anthropic/body.rs)."""
+    from mstar.model.multimodal import glm_messages
+
+    client, stub = client_and_stub
+    values = {"v": '["\\ud800", "\\udc00x"]', "x": "[1e400, -1E+999]", "s": 'a "q"'}
+    call = "<tool_call>put" + "".join(
+        f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in values.items()) + "</tool_call>"
+    stub.next_chunks = _usage_chunks((b"go</think>", 1), (call.encode(), 9))
+    tools = [{"name": "put", "input_schema": {"type": "object", "properties": {k: {} for k in values}}}]
+    r = client.post("/v1/messages", json=_body(tools=tools))
+    written = '{"v": ["\\ud800", "\\udc00x"], "x": [1e400, -1E+999], "s": "a \\"q\\""}'
+    assert f'"input":{written}' in r.text
+    [use] = [block for block in r.json()["content"] if block["type"] == "tool_use"]
+    turn = json.dumps(_body(tools=tools, messages=[
+        {"role": "user", "content": "go"}, {"role": "assistant", "content": [{**use, "input": "INPUT"}]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]}]))
+    stub.next_chunks = _usage_chunks((b"done", 1))
+    r = client.post("/v1/messages", content=turn.replace('"INPUT"', written),
+                    headers={"content-type": "application/json"})
+    assert r.status_code == 200, r.text
+    [msg] = [m for m in stub.last_submit["model_kwargs"]["messages"] if m.get("tool_calls")]
+    assert msg["tool_calls"][0]["function"]["arguments"] == written
+    [back] = [m for m in glm_messages([msg]) if m.get("tool_calls")]
+    assert back["tool_calls"][0]["function"]["arguments"] == {"v": values["v"], "x": values["x"], "s": 'a "q"'}
+    for body, status in ((turn.replace('"INPUT"', '{"a": 1}').replace('"max_tokens"', '"temperature": 1e400, '
+                                                                       '"max_tokens"'), 400),
+                         (turn.replace('"INPUT"', '{"a": 1e400, "a": 1}'), 200)):
+        stub.next_chunks = _usage_chunks((b"done", 1))
+        r = client.post("/v1/messages", content=body, headers={"content-type": "application/json"})
+        assert r.status_code == status, r.text
+
+
 @pytest.mark.parametrize("finish, reason", [("stop", "end_turn"), ("length", "max_tokens")])
 def test_why_a_reply_ended(client_and_stub, finish, reason):
     client, stub = client_and_stub

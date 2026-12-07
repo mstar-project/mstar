@@ -204,6 +204,22 @@ pub fn chat_wide_integer(json: &[u8]) -> Option<String> {
 /// reads one as a float, where Python keeps it whole. Digits in a string are
 /// text.
 pub fn wide_integer(json: &[u8]) -> Option<&str> {
+    first_number(json, |token| {
+        !token.contains(['.', 'e', 'E']) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+    })
+}
+
+/// The first number literal past a double in `json`, which parsed (`1e400`):
+/// serde refuses one, Python's json reads it as infinity, which
+/// `router._json_body` refuses in the same words as an integer past 64 bits.
+pub fn past_double(json: &[u8]) -> Option<&str> {
+    first_number(json, |token| {
+        token.contains(['.', 'e', 'E']) && !token.parse::<f64>().is_ok_and(f64::is_finite)
+    })
+}
+
+/// The first number literal in `json`, which parsed, that `pick` picks.
+fn first_number(json: &[u8], pick: impl Fn(&str) -> bool) -> Option<&str> {
     let mut i = 0;
     while i < json.len() {
         match json[i] {
@@ -223,8 +239,7 @@ pub fn wide_integer(json: &[u8]) -> Option<&str> {
                     i += 1;
                 }
                 let token = std::str::from_utf8(&json[start..i]).ok()?;
-                let integer = !token.contains(['.', 'e', 'E']);
-                if integer && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+                if pick(token) {
                     return Some(token);
                 }
             }

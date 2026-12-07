@@ -42,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 import time
 
 from mstar.api_server.openai import glm_chat, reply
@@ -261,9 +262,45 @@ def _result_text(block: dict, content) -> str:
     return "Error: " + result if block.get("is_error") else result  # the template has no flag for it
 
 
-# what is left of an input that is no JSON both frontends read, once the body read as JSON: a lone surrogate
-# (request.rs's words)
-_NOT_TEXT = "a tool_use block's input holds a lone surrogate, which is not text"
+_LONE = re.compile("[\ud800-\udfff]")
+
+
+def _input_text(value: dict) -> str:
+    """A tool_use input as text, the call's arguments the renderer reads: as ``json.dumps(value,
+    ensure_ascii=False)`` writes it, but a lone surrogate as its ``\\udxxx`` escape (no text, which a call
+    the model wrote may hold escaped) and a number past a double as written (RawJSON, as
+    ``router._json_body`` keeps one in an input). anthropic/body.rs's ``canonical`` writes the same."""
+    out: list[str] = []
+    stack: list = [value]
+    while stack:
+        v = stack.pop()
+        if isinstance(v, _Piece):
+            out.append(v)
+        elif isinstance(v, dict):
+            out.append("{")
+            stack.append(_Piece("}"))
+            for k, (key, item) in reversed(list(enumerate(v.items()))):
+                stack += [item, _Piece(_string(key) + ": ")] + ([_Piece(", ")] if k else [])
+        elif isinstance(v, list):
+            out.append("[")
+            stack.append(_Piece("]"))
+            for k, item in reversed(list(enumerate(v))):
+                stack += [item] + ([_Piece(", ")] if k else [])
+        elif isinstance(v, RawJSON):
+            out.append(v)
+        elif isinstance(v, str):
+            out.append(_string(v))
+        else:
+            out.append(json.dumps(v))
+    return "".join(out)
+
+
+class _Piece(str):
+    """Text `_input_text` writes as it is."""
+
+
+def _string(s: str) -> str:
+    return _LONE.sub(lambda m: f"\\u{ord(m.group()):04x}", json.dumps(s, ensure_ascii=False))
 
 
 def _assistant(blocks: list) -> dict:
@@ -281,13 +318,10 @@ def _assistant(blocks: list) -> dict:
                 raise ValueError("a tool_use block needs its id and name")
             if not isinstance(block.get("input"), dict):
                 raise ValueError(f"a tool_use block's input must be an object; got {block.get('input')!r}")
-            # as text, which the renderer reads (multimodal.glm_messages), as mstar-server passes the input's own
-            # text: a number past 64 bits we sent in a reply comes back whole
-            arguments = json.dumps(block["input"], ensure_ascii=False)
-            if glm_chat.json_text(arguments) is None:
-                raise ValueError(_NOT_TEXT)
+            # as text, which the renderer reads (multimodal.glm_messages), as mstar-server writes the input's own
+            # text back (anthropic/body.rs's canonical)
             calls.append({"id": block["id"], "type": "function",
-                          "function": {"name": block["name"], "arguments": arguments}})
+                          "function": {"name": block["name"], "arguments": _input_text(block["input"])}})
         else:
             raise ValueError(f"an assistant message takes text, thinking and tool_use blocks; got {kind!r}")
     message: dict = {"role": "assistant", "content": "\n".join(texts) or None}

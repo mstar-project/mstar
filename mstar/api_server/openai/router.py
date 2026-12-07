@@ -25,7 +25,7 @@ from mstar.api_server.openai import (
     serving_transcriptions,
     serving_videos,
 )
-from mstar.api_server.openai._util import MediaJSONResponse, check_inline_result, error_type, now
+from mstar.api_server.openai._util import MediaJSONResponse, RawJSON, check_inline_result, error_type, now
 from mstar.api_server.openai.adapters import get_adapter
 from mstar.api_server.openai.protocol import (
     ChatCompletionRequest,
@@ -191,15 +191,19 @@ def _json_body(raw: bytes, inputs: bool = False):
     (as inf), which no JSON encoder writes back, and a response object echoes
     its request. An integer past 64 bits is refused too: mstar-server would read
     it as a float (translate::json refuses it there in the same words). With
-    ``inputs`` (a Messages body) one is kept in a message's ``content[*].input``
-    object, which mstar-server reads from its text (anthropic/body.rs): a
-    tool_use input we sent may hold one."""
+    ``inputs`` (a Messages body) both an integer past 64 bits and a number past
+    a double are kept in a message's ``content[*].input`` object, the latter as
+    its text (RawJSON, which ``serving_messages._input_text`` writes back),
+    which mstar-server reads from its text (anthropic/body.rs): a tool_use
+    input we sent may hold either."""
 
     def finite(text: str) -> float:
         value = float(text)
-        if not math.isfinite(value):
-            raise ValueError(f"{text} is out of range")
-        return value
+        if math.isfinite(value):
+            return value
+        if inputs:
+            return RawJSON(text)  # refused below but in an input
+        raise ValueError(f"{text} is out of range")
 
     def integer(text: str) -> int:
         value = int(text)
@@ -214,18 +218,19 @@ def _json_body(raw: bytes, inputs: bool = False):
         # the decoder recurses once per nesting level
         raise ValueError("it nests too deeply") from None
     if (wide := _first_wide(body, inputs)) is not None:
-        raise ValueError(f"{int(wide)} is out of range")
+        raise ValueError(f"{int(wide) if isinstance(wide, _Wide) else wide} is out of range")
     return body
 
 
 def _first_wide(body, inputs: bool):
-    """The first integer past 64 bits in ``body``, in the body's order, past each message's
-    ``content[*].input`` object with ``inputs`` (anthropic/body.rs reads the same apart)."""
+    """The first integer past 64 bits (or, with ``inputs``, number past a double) in ``body``, in
+    the body's order, past each message's ``content[*].input`` object with ``inputs``
+    (anthropic/body.rs reads the same apart)."""
     # each value with where it is: the body, its messages list, a message, its content list, a block
     stack = [(body, "body" if inputs else None)]
     while stack:
         value, at = stack.pop()
-        if isinstance(value, _Wide):
+        if isinstance(value, (_Wide, RawJSON)):
             return value
         if isinstance(value, dict):
             inner = {("body", "messages"): "messages", ("message", "content"): "content"}

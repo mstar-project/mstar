@@ -15,11 +15,10 @@ use crate::adapters::py_float_repr;
 
 /// A Messages body: `json`, with each message's `content[*].input` object in
 /// `inputs` by (message, block) as `serving_messages._assistant` passes it on
-/// as a call's arguments (`canonical`), and `{}` in its place in `json`. `None`
-/// is an input that holds a lone surrogate, which is no text.
+/// as a call's arguments (`canonical`), and `{}` in its place in `json`.
 pub struct Body {
     pub json: Value,
-    pub inputs: HashMap<(usize, usize), Option<String>>,
+    pub inputs: HashMap<(usize, usize), String>,
 }
 
 /// The body `bytes` as JSON, or what is wrong with it, in the Python route's
@@ -41,7 +40,7 @@ pub fn parse(bytes: &[u8]) -> Result<Body, String> {
     Ok(Body { json: Value::Object(body), inputs })
 }
 
-type Inputs = HashMap<(usize, usize), Option<String>>;
+type Inputs = HashMap<(usize, usize), String>;
 
 /// The body's text, each of its values read apart, an error in one placed in
 /// the body as serde places one in the whole.
@@ -91,8 +90,8 @@ impl<'a> Read<'a> {
 
     /// `raw` as a `Value`, refused as `translate::json` refuses a body.
     fn value(&self, raw: &RawValue) -> Result<Value, String> {
-        if let Some(token) = crate::protocol::wide_integer(raw.get().as_bytes()) {
-            return Err(crate::translate::out_of_range(token));
+        if let Some(refusal) = crate::translate::numbers_refused(raw.get().as_bytes()) {
+            return Err(refusal);
         }
         serde_json::from_str(raw.get()).map_err(|e| self.placed(raw, e))
     }
@@ -156,7 +155,8 @@ impl<'a> Deserialize<'a> for Members<'a> {
     }
 }
 
-/// One JSON value read apart in `canonical`.
+/// One JSON value read apart in `canonical`, each string and key as written
+/// back.
 enum Node {
     Leaf(String),
     Array(Vec<usize>),
@@ -164,15 +164,16 @@ enum Node {
     Object(Vec<(String, usize)>, HashMap<String, usize>),
 }
 
-/// `json.dumps(json.loads(text), ensure_ascii=False)`, for JSON `text`: what
-/// `serving_messages._assistant` passes on of an input. Python's json reads a
-/// key written twice as a dict does, and refuses what `router._json_body`
-/// refuses (a float past a double, an integer past Python's 4300 digits);
-/// `Ok(None)` is text with a lone surrogate. Read without recursion, as deep as
-/// the text goes.
-pub fn canonical(text: &str) -> Result<Option<String>, String> {
+/// The JSON object `text` as `serving_messages._input_text` writes an input
+/// back: as `json.dumps(json.loads(text), ensure_ascii=False)` does, but a
+/// lone surrogate as its `\udxxx` escape (no text, which a call the model
+/// wrote may hold escaped) and a number past a double as written (Python
+/// reads it as infinity). A key written twice is read as a dict reads it, and
+/// an integer past Python's 4300 digits refused as `router._json_body`
+/// refuses it. Read without recursion, as deep as the text goes.
+pub fn canonical(text: &str) -> Result<String, String> {
     let b = text.as_bytes();
-    let (mut nodes, mut open, mut lone) = (Vec::<Node>::new(), Vec::<(usize, Option<String>)>::new(), false);
+    let (mut nodes, mut open) = (Vec::<Node>::new(), Vec::<(usize, Option<String>)>::new());
     let mut i = 0;
     while i < b.len() {
         let leaf = match b[i] {
@@ -194,16 +195,17 @@ pub fn canonical(text: &str) -> Result<Option<String>, String> {
                 continue;
             }
             b'"' => {
-                let (s, end, lone_here) = decoded(text, i);
-                (i, lone) = (end, lone || lone_here);
-                // an object's string with no key before it is the next key
+                let (s, end) = string(text, i);
+                i = end;
+                // an object's string with no key before it is the next key: one written back
+                // as one Python string is written, so keys equal as written equal as read
                 if let Some((top, key @ None)) = open.last_mut() {
                     if matches!(nodes[*top], Node::Object(..)) {
                         *key = Some(s);
                         continue;
                     }
                 }
-                encoded(&s)
+                s
             }
             b't' | b'f' | b'n' => {
                 let word = match b[i] {
@@ -225,10 +227,7 @@ pub fn canonical(text: &str) -> Result<Option<String>, String> {
         nodes.push(Node::Leaf(leaf));
         attach(&mut nodes, &mut open);
     }
-    if lone {
-        return Ok(None);
-    }
-    Ok(Some(written(&nodes)))
+    Ok(written(&nodes))
 }
 
 /// The last node into the open container, under its pending key in an object.
@@ -264,7 +263,7 @@ fn written(nodes: &[Node]) -> String {
         match w {
             Work::Text(t) => out.push_str(t),
             Work::Key(k) => {
-                out.push_str(&encoded(k));
+                out.push_str(k);
                 out.push_str(": ");
             }
             Work::Node(n) => match &nodes[n] {
@@ -296,75 +295,73 @@ fn written(nodes: &[Node]) -> String {
     out
 }
 
-/// The JSON string at `text[start]`, decoded, the index past it, and whether
-/// it holds a lone surrogate (in its place, U+FFFD).
-fn decoded(text: &str, start: usize) -> (String, usize, bool) {
+/// The JSON string at `text[start]` as `_input_text` writes it back, and the
+/// index past it: as Python's json writes the string it reads, with
+/// `ensure_ascii=False`, but a lone surrogate as its `\udxxx` escape.
+fn string(text: &str, start: usize) -> (String, usize) {
     let b = text.as_bytes();
-    let (mut out, mut lone, mut i, mut run) = (String::new(), false, start + 1, start + 1);
+    let (mut out, mut i, mut run) = (String::from('"'), start + 1, start + 1);
     let unit = |at: usize| u32::from_str_radix(&text[at..at + 4], 16).unwrap_or(0xfffd);
     while b[i] != b'"' {
         if b[i] != b'\\' {
+            // JSON's text in a string needs no escape
             i += 1;
             continue;
         }
         out.push_str(&text[run..i]);
-        let c = match b[i + 1] {
-            b'b' => '\u{8}',
-            b'f' => '\u{c}',
-            b'n' => '\n',
-            b'r' => '\r',
-            b't' => '\t',
+        let (c, len) = match b[i + 1] {
+            b'b' => (Some('\u{8}'), 2),
+            b'f' => (Some('\u{c}'), 2),
+            b'n' => (Some('\n'), 2),
+            b'r' => (Some('\r'), 2),
+            b't' => (Some('\t'), 2),
             b'u' => {
                 let high = unit(i + 2);
                 let low = (b.get(i + 6..i + 8) == Some(b"\\u")).then(|| unit(i + 8));
                 match (high, low) {
                     (0xd800..=0xdbff, Some(low @ 0xdc00..=0xdfff)) => {
-                        i += 6;
-                        char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)).unwrap_or('\u{fffd}')
+                        (char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)), 12)
                     }
-                    _ => char::from_u32(high).unwrap_or_else(|| {
-                        lone = true;
-                        '\u{fffd}'
-                    }),
+                    // None: a lone surrogate, which is no char
+                    _ => (char::from_u32(high), 6),
                 }
             }
-            other => other as char, // `"`, `\`, `/`
+            other => (Some(other as char), 2), // `"`, `\`, `/`
         };
-        out.push(c);
-        i += if b[i + 1] == b'u' { 6 } else { 2 };
+        match c {
+            Some(c) => push_char(&mut out, c),
+            None => out.push_str(&format!("\\u{:04x}", unit(i + 2))),
+        }
+        i += len;
         run = i;
     }
     out.push_str(&text[run..i]);
-    (out, i + 1, lone)
+    out.push('"');
+    (out, i + 1)
 }
 
-/// `s` as Python's json writes a string with `ensure_ascii=False`.
-fn encoded(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() + 2);
-    out.push('"');
-    for c in s.chars() {
-        match c {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            '\u{8}' => out.push_str("\\b"),
-            '\u{c}' => out.push_str("\\f"),
-            c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
-            c => out.push(c),
-        }
+/// `c` as Python's json writes it in a string with `ensure_ascii=False`.
+fn push_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
     }
-    out.push('"');
-    out
 }
 
-/// A number as Python's json reads and writes it, or `_json_body`'s refusal.
+/// A number as Python's json reads and writes it, one past a double as
+/// written, or `_json_body`'s refusal.
 fn number(token: &str) -> Result<String, String> {
     if token.contains(['.', 'e', 'E']) {
         let x: f64 = token.parse().map_err(|_| format!("{token} is not a number"))?;
         if !x.is_finite() {
-            return Err(format!("{token} is out of range"));
+            return Ok(token.to_string());
         }
         return Ok(py_float_repr(x));
     }
@@ -390,13 +387,20 @@ mod tests {
             (r#"{"s": "😀 \"q\" \\ \t"}"#, r#"{"s": "😀 \"q\" \\ \t"}"#),
             (r#" { "t" : true , "f" : false , "n" : null } "#, r#"{"t": true, "f": false, "n": null}"#),
         ] {
-            assert_eq!(canonical(text), Ok(Some(back.to_string())), "{text}");
+            assert_eq!(canonical(text), Ok(back.to_string()), "{text}");
         }
         let text = format!(r#"{{"deep": {deep}}}"#);
-        assert_eq!(canonical(&text), Ok(Some(format!(r#"{{"deep": {deep}}}"#))));
-        assert_eq!(canonical(r#"{"s": "\ud800"}"#), Ok(None));
-        assert_eq!(canonical(r#"{"s": "\udc00\ud800x"}"#), Ok(None));
-        assert_eq!(canonical(r#"{"x": 1e400}"#), Err("1e400 is out of range".to_string()));
+        assert_eq!(canonical(&text), Ok(format!(r#"{{"deep": {deep}}}"#)));
+        // what Python's json can't write back as written: a lone surrogate as its escape, a number past a
+        // double as written; keys equal as read are one key
+        for (text, back) in [
+            (r#"{"s": "\ud800"}"#, r#"{"s": "\ud800"}"#),
+            (r#"{"s": "\uDC00\ud800x😀", "\uD800": 1, "\ud800": [-1E+999]}"#,
+             r#"{"s": "\udc00\ud800x😀", "\ud800": [-1E+999]}"#),
+            (r#"{"x": 1e400, "y": "A\u0000é\/\""}"#, r#"{"x": 1e400, "y": "A\u0000é/\""}"#),
+        ] {
+            assert_eq!(canonical(text), Ok(back.to_string()), "{text}");
+        }
         let digits = format!(r#"{{"x": {}}}"#, "9".repeat(4301));
         assert!(canonical(&digits).unwrap_err().starts_with("Exceeds the limit (4300 digits)"));
     }
@@ -412,7 +416,7 @@ mod tests {
         assert_eq!(body.json["messages"][1]["content"][1]["input"], serde_json::json!({}));
         assert_eq!(
             body.inputs,
-            HashMap::from([((1, 1), Some(format!(r#"{{"n": 18446744073709551617, "d": {deep}}}"#)))])
+            HashMap::from([((1, 1), format!(r#"{{"n": 18446744073709551617, "d": {deep}}}"#))])
         );
         let wide = r#"{"messages": [], "metadata": {"n": 18446744073709551617}}"#;
         assert_eq!(parse(wide.as_bytes()).err().as_deref(), Some("18446744073709551617 is out of range"));
@@ -422,20 +426,29 @@ mod tests {
         // a key written twice is read as a dict reads it
         let twice = r#"{"messages": 1, "model": "a", "messages": [{"content": [{"input": {"a": 1}}]}]}"#;
         let body = parse(twice.as_bytes()).unwrap();
-        assert_eq!((body.json["model"].clone(), body.inputs[&(0, 0)].clone()), (serde_json::json!("a"), Some(r#"{"a": 1}"#.into())));
+        assert_eq!((body.json["model"].clone(), body.inputs[&(0, 0)].clone()), (serde_json::json!("a"), r#"{"a": 1}"#.into()));
         assert!(parse(b"{\"messages\": [}").is_err());
     }
 
     #[test]
     fn an_error_in_a_value_read_apart_is_placed_in_the_body_as_serde_places_it() {
         for text in [
-            "{\"model\": \"m\", \"temperature\": 1e400, \"messages\": []}",
+            "{\"model\": \"m\", \"stop_sequences\": [\"\\udc00\"], \"messages\": []}",
             "{\"model\": \"m\",\n  \"messages\": [{\"role\": \"user\",\n \"content\": \"\\ud800 x\"}]}",
-            "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\",\n\n   \"text\": [1, 2e999]}]}]}",
-            "{\"messages\": [{\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"input\": [\n 1e400]}]}]}",
+            "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\",\n\n   \"text\": [1, \"\\ud800\"]}]}]}",
+            "{\"messages\": [{\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"input\": [\n \"\\udfff\"]}]}]}",
         ] {
             let whole = serde_json::from_str::<Value>(text).unwrap_err().to_string();
             assert_eq!(parse(text.as_bytes()).err(), Some(whole), "{text}");
+        }
+        // a number past a double, refused in the Python route's words, but in an input object, where it is
+        // the call's (canonical), and in a value a key written twice drops, which neither route reads
+        for (text, want) in [
+            ("{\"model\": \"m\", \"temperature\": 1e400, \"messages\": []}", Some("1e400 is out of range")),
+            ("{\"messages\": [{\"content\": [{\"type\": \"tool_use\", \"input\": [\n -2E+999]}]}]}", Some("-2E+999 is out of range")),
+            ("{\"temperature\": 1e400, \"temperature\": 1, \"messages\": [{\"content\": [{\"input\": {\"x\": 1e400}}]}]}", None),
+        ] {
+            assert_eq!(parse(text.as_bytes()).err().as_deref(), want, "{text}");
         }
     }
 }

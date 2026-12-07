@@ -9,7 +9,7 @@ use crate::protocol::ChatCompletionRequest;
 use crate::reply::check_stops;
 use crate::translate::{self, Effort};
 
-type Inputs = std::collections::HashMap<(usize, usize), Option<String>>;
+type Inputs = std::collections::HashMap<(usize, usize), String>;
 
 const FIELDS: &[&str] = &[
     "model",
@@ -377,13 +377,9 @@ fn result_text(block: &Value, content: &Value) -> Result<Value, String> {
     }))
 }
 
-/// What is left of an input that is no JSON both frontends read, once the body
-/// read as JSON (`serving_messages._NOT_TEXT`).
-const NOT_TEXT: &str = "a tool_use block's input holds a lone surrogate, which is not text";
-
 /// An assistant turn; `input(j)` is block `j`'s input as the body read it
 /// (`body::Body::inputs`).
-fn assistant<'a>(blocks: &[Value], input: impl Fn(usize) -> Option<&'a Option<String>>) -> Result<Value, String> {
+fn assistant<'a>(blocks: &[Value], input: impl Fn(usize) -> Option<&'a String>) -> Result<Value, String> {
     let (mut texts, mut thinking, mut calls) = (Vec::new(), Vec::new(), Vec::new());
     for (j, block) in blocks.iter().enumerate() {
         match block.get("type").and_then(Value::as_str) {
@@ -404,13 +400,12 @@ fn assistant<'a>(blocks: &[Value], input: impl Fn(usize) -> Option<&'a Option<St
                     return Err("a tool_use block needs its id and name".to_string());
                 };
                 let value = block.get("input").unwrap_or(&Value::Null);
-                // as text, which the renderer reads (`multimodal.glm_messages`), as Python's json writes the
-                // input back, as the Python route passes it on: a number past 64 bits or a value past serde's
-                // 128 levels we sent in a reply comes back whole (`body::canonical`)
+                // as text, which the renderer reads (`multimodal.glm_messages`), as the Python route writes the
+                // input back (`body::canonical`): a number past 64 bits or a double, a value past serde's 128
+                // levels or a lone surrogate's escape we sent in a reply comes back whole
                 let arguments = match (value.is_object(), input(j)) {
-                    (true, Some(Some(text))) => text.clone(),
-                    (true, Some(None)) => return Err(NOT_TEXT.to_string()),
-                    (true, None) => body::canonical(&value.to_string())?.ok_or(NOT_TEXT)?,
+                    (true, Some(text)) => text.clone(),
+                    (true, None) => body::canonical(&value.to_string())?,
                     (false, _) => {
                         return Err(format!(
                             "a tool_use block's input must be an object; got {}",
