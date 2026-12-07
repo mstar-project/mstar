@@ -809,7 +809,8 @@ Messages stream has no ``message_stop``, and a Responses stream ends in ``respon
   Responses reply carries its reasoning as a ``reasoning`` item's text.
 - **Cut calls.** A reply cut inside a call's arguments, by the token budget or by the model,
   does not hand that call to a client to run: Messages leaves it out of the message and the
-  stream, which holds a ``tool_use`` block until its call is whole; on Responses the reply is
+  stream, which holds a ``tool_use`` block until its call is whole (sending a ``ping`` every
+  10 s meanwhile, so a long call is not a silence a proxy cuts); on Responses the reply is
   ``incomplete``, and so is that call, and ``incomplete_details`` names
   ``max_output_tokens`` only for the budget.
 - **Responses.** ``usage.input_tokens_details.cached_tokens`` is 0.

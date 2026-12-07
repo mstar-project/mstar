@@ -1,9 +1,16 @@
 //! A reply as an Anthropic message and its stream (`serving_messages.py`).
 
+use std::time::{Duration, Instant};
+
 use axum::response::Response;
 use serde_json::{json, Value};
 
 use crate::reply::{runs, CallHead, Delta, Event, Finish, FinishReason, Run, SseEvent, WireFormat};
+
+/// While a stream holds a `tool_use` block, a ping goes out when it has sent
+/// nothing for this long (`serving_messages.PING_EVERY_S`): under the read
+/// timeouts proxies set (60 s at nginx).
+pub const PING_EVERY: Duration = Duration::from_secs(10);
 
 /// The block a stream has open.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -27,10 +34,15 @@ pub struct MessageReply {
     index: i64,
     /// The open `tool_use` block's events, held until its call is whole: the next
     /// block, or a finish that did not cut it (`Finish::cut_call`). A client would
-    /// run what it has of a cut call, so one never goes out.
+    /// run what it has of a cut call, so one never goes out. While one is held, a
+    /// batch that finds the stream silent for `ping_every` sends a `ping`, so a
+    /// long call is not a silence a proxy or an idle watchdog cuts.
     held: Vec<SseEvent>,
     /// A `tool_use` block went out (`stop`).
     called: bool,
+    /// When the stream last sent something.
+    sent_at: Instant,
+    ping_every: Duration,
 }
 
 impl MessageReply {
@@ -43,6 +55,8 @@ impl MessageReply {
             index: -1,
             held: Vec::new(),
             called: false,
+            sent_at: Instant::now(),
+            ping_every: PING_EVERY,
         }
     }
 
@@ -205,6 +219,16 @@ impl WireFormat for MessageReply {
                 Event::Media { .. } => {}
             }
         }
+        let now = Instant::now();
+        if out.is_empty()
+            && self.open == Some(Block::ToolUse)
+            && now.duration_since(self.sent_at) >= self.ping_every
+        {
+            out.push(event("ping", json!({"type": "ping"})));
+        }
+        if !out.is_empty() {
+            self.sent_at = now;
+        }
         out
     }
 
@@ -258,6 +282,42 @@ mod tests {
 
     fn reply() -> MessageReply {
         MessageReply::new("msg_1".into(), "glm52".into(), false)
+    }
+
+    /// The arguments' next piece, as the parser sends it while the call streams.
+    fn more(arguments: &str) -> Event {
+        Event::Delta(Delta::Call {
+            index: 0,
+            head: None,
+            arguments: arguments.into(),
+        })
+    }
+
+    #[test]
+    fn a_held_call_pings_once_the_stream_is_silent_for_ping_every() {
+        // serving_messages.py's test_a_held_call_pings... has the same batches
+        let mut r = reply();
+        let start = [Event::Start { prompt_tokens: 11 }, Event::Delta(Delta::Reasoning("x".into()))];
+        assert_eq!(names(&r.stream(&start)), ["message_start", "content_block_start", "content_block_delta"]);
+        // the call opens: the thinking block closes, the call is held
+        assert_eq!(names(&r.stream(&[call(r#"{"a": "#)])), ["content_block_delta", "content_block_stop"]);
+        // silent, but not for PING_EVERY yet
+        assert!(r.stream(&[more("1")]).is_empty());
+        // silent past it: a ping, then the silence starts over
+        r.ping_every = Duration::ZERO;
+        assert_eq!(names(&r.stream(&[more("2")])), ["ping"]);
+        r.ping_every = PING_EVERY;
+        assert!(r.stream(&[more("3")]).is_empty());
+        // whole: the held events go out, with no ping among them
+        r.ping_every = Duration::ZERO;
+        let done = r.stream(&[more("}"), finish(FinishReason::Stop)]);
+        assert!(!names(&done).contains(&"ping"));
+        assert_eq!(names(&done)[..2], ["content_block_start", "content_block_delta"]);
+        // a text block is never held, so it never pings
+        let mut r = reply();
+        r.ping_every = Duration::ZERO;
+        r.stream(&[Event::Start { prompt_tokens: 11 }, Event::Delta(Delta::Content("a".into()))]);
+        assert!(r.stream(&[]).is_empty());
     }
 
     #[test]

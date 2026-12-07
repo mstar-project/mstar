@@ -30,7 +30,10 @@ Where the APIs differ:
   reasoning whole, as nothing summarizes it.
 * A call the reply ended inside, by ``max_tokens`` or the model, is left out
   of the message and the stream, which holds a ``tool_use`` block until its
-  call is whole: a client would run what it has of it.
+  call is whole: a client would run what it has of it. While it holds one, a
+  ``ping`` event goes out every ``PING_EVERY_S`` seconds as the call's tokens
+  arrive, so a long call (a file the model writes) is not a silence a proxy or
+  an idle watchdog cuts.
 * Stop sequences match the answer's text, not the thinking or a call's input.
   One that ends the reply is its ``stop_reason``, after a whole call too.
 """
@@ -39,6 +42,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import time
 
 from mstar.api_server.openai import glm_chat, reply
 from mstar.api_server.openai._util import rid, sse
@@ -60,6 +64,10 @@ _COUNT_FIELDS = {"model", "messages", "system", "tools", "tool_choice", "thinkin
 _EFFORT_RANK = {"low": 0, "medium": 1, "high": 2, "xhigh": 3, "max": 3}
 
 _STOP_REASONS = {"tool_calls": "tool_use", "length": "max_tokens"}
+
+# while a stream holds a tool_use block, a ping goes out when it has sent nothing for this
+# long (anthropic::reply::PING_EVERY): under the read timeouts proxies set (60 s at nginx)
+PING_EVERY_S = 10.0
 
 
 def error_type(status: int) -> str:
@@ -482,8 +490,10 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
     signature; with ``omit_thinking`` it has no ``thinking_delta``. A
     ``tool_use`` block is held until its call is whole, the next block or a
     finish that did not cut it (``Finish.cut_call``): a cut call never goes out,
-    as a client would run what it has of it."""
+    as a client would run what it has of it. While one is held, a batch that
+    finds the stream silent for ``PING_EVERY_S`` sends a ``ping``."""
     started = False
+    sent_at = time.monotonic()  # when the stream last sent something
     block = None  # the open block's kind: "thinking", "text" or "tool_use"
     index = -1
     held: list[str] = []  # the open tool_use block's events, until its call is whole
@@ -554,5 +564,9 @@ async def _stream(model_name, request_id, events, usage: reply.Usage, omit_think
                                                    "input": {}})
                 if fn.get("arguments"):
                     held.append(delta({"type": "input_json_delta", "partial_json": fn["arguments"]}))
+        now = time.monotonic()
+        if not out and block == "tool_use" and now - sent_at >= PING_EVERY_S:
+            out.append(sse({"type": "ping"}, "ping"))
         if out:
+            sent_at = now
             yield "".join(out)

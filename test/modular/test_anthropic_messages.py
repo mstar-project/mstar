@@ -565,6 +565,41 @@ def test_the_stream_is_anthropics_event_sequence(client_and_stub):
     assert thinking[-2]["delta"] == {"type": "signature_delta", "signature": ""}
 
 
+@pytest.mark.parametrize("silent_for, pings", [("zero", 2), ("default", 0)])
+def test_a_held_call_pings_once_the_stream_is_silent_for_ping_every(monkeypatch, silent_for, pings):
+    """anthropic/reply.rs's a_held_call_pings_once_the_stream_is_silent_for_ping_every has the same batches. While
+    a tool_use is held, a batch that finds the stream silent for PING_EVERY_S sends a ping; one that sends
+    anything, or finds no call held, does not."""
+    import asyncio
+
+    from mstar.api_server.openai import reply, serving_messages
+
+    if silent_for == "zero":
+        monkeypatch.setattr(serving_messages, "PING_EVERY_S", 0.0)
+
+    def more(arguments):
+        return {"tool_calls": [{"function": {"arguments": arguments}}]}
+
+    def stream(*batches):
+        async def events():
+            for batch in batches:
+                yield batch
+
+        async def run():
+            return "".join([s async for s in serving_messages._stream("glm52", "msg_1", events(), reply.Usage(11))])
+        return [e["type"] for e in _events(asyncio.run(run()))]
+
+    head = {"tool_calls": [{"id": "call_1", "type": "function", "function": {"name": "f", "arguments": '{"a": '}}]}
+    kinds = stream([{"reasoning_content": "x"}], [head], [more("1")], [more("2")],
+                   [more("}"), reply.Finish("tool_calls", reply.Usage(11, 4))])
+    assert kinds.count("ping") == pings
+    # between the thinking block's end and the call's, which goes out whole at the finish
+    assert kinds[:4] == ["message_start", "content_block_start", "content_block_delta", "content_block_delta"]
+    assert kinds[4:6 + pings] == ["content_block_stop", *["ping"] * pings, "content_block_start"]
+    # a text block is never held
+    assert "ping" not in stream([{"content": "a"}], [], [], [reply.Finish("stop", reply.Usage(11, 1))])
+
+
 @pytest.mark.parametrize("display, shown", [("omitted", False), ("summarized", True), ("updates", True)])
 def test_thinking_display_omitted_sends_empty_thinking_blocks(client_and_stub, display, shown):
     """summarized and updates get the reasoning whole, as nothing summarizes it."""
