@@ -29,6 +29,7 @@ mstar serve <model> [options]
 | `--log-stats` | off | Print a profile of each request when it finishes ([Request profiling](/serving#request-profiling)). |
 | `--log-stats-file` | none | Append the profiles to this file instead of stdout. Implies `--log-stats`. |
 | `--enable-metrics` | off | Serve Prometheus metrics at `/metrics`. Needs `mstar-ai[metrics]` ([Metrics](/metrics)). |
+| `--otlp-traces-endpoint` | off | Export API request traces to this OTLP traces URL. Needs `mstar-ai[tracing]` ([Request tracing](/serving#serving-tracing)). |
 | `--enable-nvtx` | off | Emit NVTX markers for CUDA profiling. Ignored on other devices. |
 | `--timeout` | `600` | Per-request timeout in seconds. |
 | `--python-frontend` | off | Serve HTTP from the deprecated uvicorn/FastAPI frontend instead of `mstar-server`. Cannot be combined with `--rust-frontend-bin`. |
