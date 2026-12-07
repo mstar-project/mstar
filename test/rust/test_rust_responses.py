@@ -442,6 +442,26 @@ def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(se
         py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
         assert (status, body) == (py.status, json.loads(py.data)) and submitted is None
         assert body["error"]["message"] == f"the request body is not JSON: {past} is out of range"
+    # as Python's json reads the body, an integer past 4300 digits or a number past a double, the first in the
+    # text, in a value a key written twice drops too; then the first integer past 64 bits in the body as a dict
+    # keeps it
+    for metadata, refused in (
+        ('{"n": 18446744073709551617, "n": 1}', None),
+        ('{"n": 18446744073709551617, "m": 1e400}', "1e400"),
+        ('{"m": 1e400, "m": 1}', "1e400"),
+        ('{"m": 1, "n": 18446744073709551617, "m": 18446744073709551618}', "18446744073709551618"),
+        ('{"n": 18446744073709551617, "m": ' + "9" * 4301 + "}", None),
+    ):
+        raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
+        answer, _, _ = _rust_answer(port, stub, "/v1/responses", raw)
+        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
+        assert answer == _answer(py.status, py.data, False), metadata
+        if refused is not None:
+            assert answer[1]["error"]["message"] == f"the request body is not JSON: {refused} is out of range"
+        elif "9" * 4301 in metadata:
+            assert "Exceeds the limit (4300 digits)" in answer[1]["error"]["message"]
+        else:
+            assert answer[0] == 200, answer
     big, small = 12345678901234567891, -9223372036854775807
     tool = {**TOOL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}}}
     body = _codex(tools=[tool], metadata={"n": small})

@@ -405,7 +405,7 @@ fn assistant<'a>(blocks: &[Value], input: impl Fn(usize) -> Option<&'a String>) 
                 // levels or a lone surrogate's escape we sent in a reply comes back whole
                 let arguments = match (value.is_object(), input(j)) {
                     (true, Some(text)) => text.clone(),
-                    (true, None) => body::canonical(&value.to_string())?,
+                    (true, None) => body::canonical(&value.to_string()),
                     (false, _) => {
                         return Err(format!(
                             "a tool_use block's input must be an object; got {}",

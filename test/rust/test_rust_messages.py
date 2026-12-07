@@ -116,6 +116,8 @@ def _called(arguments: str) -> list:
 
 DEEP_INPUT = ('{"id": 18446744073709551617, "n": -9223372036854775809, "d": ' + "[" * 300 + "]" * 300
               + ', "big": 123456789012345678901234567890}')
+EXCEEDS = ("Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; "
+           "use sys.set_int_max_str_digits() to increase the limit")
 
 # name: (Messages body, the chat it asks for or its refusal)
 REQUEST_CASES = {
@@ -420,6 +422,21 @@ REQUEST_CASES = {
     "past-a-double-a-key-drops": (_sent_back('{"a": 1}').replace(
         b'"max_tokens"', b'"metadata": {"user_id": 1e400}, "metadata": {"user_id": "u"}, "max_tokens"'),
         _chat(messages=_called('{"a": 1}'))),
+    "past-a-double-a-nested-key-drops": (_sent_back('{"a": 1}').replace(
+        b'"max_tokens"', b'"metadata": {"user_id": [1e400], "user_id": "u"}, "max_tokens"'),
+        _chat(messages=_called('{"a": 1}'))),
+    # the first number refused in the body as a dict keeps it, of either kind
+    "wide-before-past-a-double": (
+        json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', '18446744073709551617, "x": 1e400').encode(),
+        "the request body is not JSON: 18446744073709551617 is out of range"),
+    "wide-before-past-a-double-in-a-list-input": (_sent_back("[18446744073709551617, 1e400]"),
+        "the request body is not JSON: 18446744073709551617 is out of range"),
+    # but an integer past 4300 digits is refused as Python's json reads it, wherever it is
+    "digits-in-an-input-before-past-a-double": (_sent_back('{"x": ' + "9" * 4301 + "}").replace(
+        b'"max_tokens"', b'"metadata": {"user_id": 1e400}, "max_tokens"'), "the request body is not JSON: " + EXCEEDS),
+    "digits-in-a-value-a-key-drops": (json.dumps(_body(temperature=0)).replace(
+        '"temperature": 0', '"temperature": ' + "9" * 4301 + ', "temperature": 0').encode(),
+        "the request body is not JSON: " + EXCEEDS),
     # past an input object, an integer past 64 bits is refused: mstar-server would read it as a float
     "integer-past-64-bits-elsewhere": (
         json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "18446744073709551617").encode(),

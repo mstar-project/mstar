@@ -2,6 +2,8 @@
 //! (`crate::responses`) share in translating their requests onto a chat for the
 //! model's adapter; each answers in its own [`WireFormat`].
 
+use std::collections::HashMap;
+
 use axum::body::Bytes;
 use axum::extract::rejection::BytesRejection;
 use axum::http::StatusCode;
@@ -43,37 +45,84 @@ pub fn read<F: WireFormat, B>(
 /// refused too, as the Python route refuses it (`router._json_body`), which
 /// serde would read as a float.
 pub fn json(bytes: &[u8]) -> Result<Value, String> {
-    // in JSON's grammar (a RawValue reads no number), what the Python route refuses in its words: a number past
-    // a double, which Python's json reads as infinity, then an integer past 64 bits
-    if let Some(token) = grammatical(bytes).and_then(numbers_refused) {
-        return Err(token);
+    // in JSON's grammar (a RawValue reads no number), what the Python route refuses in its words
+    if let Some(refusal) = grammatical(bytes).and_then(|text| numbers_refused(text, false)) {
+        return Err(refusal);
     }
     serde_json::from_slice(bytes).map_err(|e| e.to_string())
 }
 
-/// `bytes`, if they are JSON's grammar.
-pub fn grammatical(bytes: &[u8]) -> Option<&[u8]> {
+/// `bytes` as text, if they are JSON's grammar.
+pub fn grammatical(bytes: &[u8]) -> Option<&str> {
     let text = std::str::from_utf8(bytes).ok()?;
-    serde_json::from_str::<&serde_json::value::RawValue>(text).ok().map(|_| bytes)
+    serde_json::from_str::<&serde_json::value::RawValue>(text).ok().map(|_| text)
 }
 
-/// `router._json_body`'s refusal of a number in JSON `json`, if any: the first
-/// past a double (`1e400`, Python's json reads infinity), else the first
-/// integer past 64 bits (serde reads a float).
-pub fn numbers_refused(json: &[u8]) -> Option<String> {
-    if let Some(token) = crate::protocol::past_double(json) {
-        return Some(format!("{token} is out of range"));
+/// `router._json_body`'s refusal of a number in the body `text`, JSON's
+/// grammar, in its words and order. First what Python's json refuses as it
+/// reads the text, at the first such number in it, in a value a key written
+/// twice drops too: an integer past 4300 digits (`int` refuses it), and but in
+/// a Messages body (`inputs`) a number past a double (`1e400`, infinity to
+/// Python). Then what `router._first_wide` refuses in the body as a dict keeps
+/// it (`tree`), in its order: an integer past 64 bits, which serde would read
+/// as a float, and in a Messages body a number past a double, past each
+/// message's `content[*].input` object, which is a call's (`anthropic::body`).
+pub fn numbers_refused(text: &str, inputs: bool) -> Option<String> {
+    use crate::protocol::{first_number, is_integer, is_past_double, is_wide};
+    let read = first_number(text.as_bytes(), |t| {
+        (is_integer(t) && too_many_digits(t).is_some()) || (!inputs && is_past_double(t))
+    });
+    if let Some(token) = read {
+        return Some(too_many_digits(token).unwrap_or_else(|| format!("{token} is out of range")));
     }
-    crate::protocol::wide_integer(json).map(out_of_range)
+    // each value with where it is, as `_first_wide` walks the body: the body, its messages list, a message, its
+    // content list, a block
+    #[derive(Clone, Copy, PartialEq)]
+    enum At {
+        Body,
+        Messages,
+        Message,
+        Content,
+        Block,
+        Other,
+    }
+    let nodes = tree(text);
+    let mut stack = vec![(0, if inputs { At::Body } else { At::Other })];
+    while let Some((n, at)) = stack.pop() {
+        match &nodes[n] {
+            Node::Leaf(t) => {
+                let number = t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+                if number && (is_wide(t) || (inputs && is_past_double(t))) {
+                    return Some(format!("{t} is out of range"));
+                }
+            }
+            Node::Array(items) => {
+                let inner = match at {
+                    At::Messages => At::Message,
+                    At::Content => At::Block,
+                    _ => At::Other,
+                };
+                stack.extend(items.iter().rev().map(|&item| (item, inner)));
+            }
+            Node::Object(members) => {
+                for (key, item) in members.iter().rev() {
+                    if at == At::Block && key == "\"input\"" && matches!(nodes[*item], Node::Object(_)) {
+                        continue;
+                    }
+                    let inner = match (at, key.as_str()) {
+                        (At::Body, "\"messages\"") => At::Messages,
+                        (At::Message, "\"content\"") => At::Content,
+                        _ => At::Other,
+                    };
+                    stack.push((*item, inner));
+                }
+            }
+        }
+    }
+    None
 }
 
-/// `router._json_body`'s refusal of the integer `token`, past 64 bits: Python's
-/// `int` refuses one past 4300 digits first.
-pub fn out_of_range(token: &str) -> String {
-    too_many_digits(token).unwrap_or_else(|| format!("{token} is out of range"))
-}
-
-/// Python's `int` refusal of the integer `token` past its 4300 digits.
+/// Python's `int` refusal of the integer literal `token` past its 4300 digits.
 pub fn too_many_digits(token: &str) -> Option<String> {
     let digits = token.trim_start_matches('-').len();
     (digits > 4300).then(|| {
@@ -82,6 +131,155 @@ pub fn too_many_digits(token: &str) -> Option<String> {
              use sys.set_int_max_str_digits() to increase the limit"
         )
     })
+}
+
+/// One value of a JSON text, read by `tree`.
+pub enum Node<'a> {
+    /// A string, number, `true`, `false` or `null`, as written.
+    Leaf(&'a str),
+    Array(Vec<usize>),
+    /// The members in order, each key as `string` writes it.
+    Object(Vec<(String, usize)>),
+}
+
+/// The JSON text `text` (JSON's grammar) as Python's json reads it, its first
+/// node the whole: an object's members in order, a key written twice once, at
+/// its first place with its last value, as a dict keeps them. Keys equal as
+/// read are equal as `string` writes them; the value a key written twice drops
+/// is a node no other node holds. Read without recursion, as deep as the text
+/// goes.
+pub fn tree(text: &str) -> Vec<Node<'_>> {
+    let b = text.as_bytes();
+    let mut nodes = Vec::new();
+    // each open container: its node, the key read for its next member, and where each of its keys is
+    let mut open = Vec::<(usize, Option<String>, HashMap<String, usize>)>::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' => {
+                i += 1;
+                continue;
+            }
+            b']' | b'}' => {
+                open.pop();
+                i += 1;
+                continue;
+            }
+            b'[' | b'{' => {
+                nodes.push(if b[i] == b'[' { Node::Array(Vec::new()) } else { Node::Object(Vec::new()) });
+                attach(&mut nodes, &mut open);
+                open.push((nodes.len() - 1, None, HashMap::new()));
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                i += 1;
+                while b[i] != b'"' {
+                    i += if b[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+                // an object's string with no key before it is its next key
+                if let Some((top, key @ None, _)) = open.last_mut() {
+                    if matches!(nodes[*top], Node::Object(_)) {
+                        *key = Some(string(&text[start..i]));
+                        continue;
+                    }
+                }
+            }
+            b't' | b'n' => i += 4,
+            b'f' => i += 5,
+            _ => {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+            }
+        }
+        nodes.push(Node::Leaf(&text[start..i]));
+        attach(&mut nodes, &mut open);
+    }
+    nodes
+}
+
+/// The last node into the open container, under its pending key in an object.
+fn attach(nodes: &mut [Node], open: &mut [(usize, Option<String>, HashMap<String, usize>)]) {
+    let id = nodes.len() - 1;
+    let Some((parent, key, at)) = open.last_mut() else { return };
+    match &mut nodes[*parent] {
+        Node::Array(items) => items.push(id),
+        Node::Object(members) => {
+            let key = key.take().unwrap_or_default();
+            match at.get(&key) {
+                Some(&k) => members[k].1 = id,
+                None => {
+                    at.insert(key.clone(), members.len());
+                    members.push((key, id));
+                }
+            }
+        }
+        Node::Leaf(_) => {}
+    }
+}
+
+/// The JSON string literal `literal` as `serving_messages._input_text` writes
+/// it back: as Python's json writes the string it reads, with
+/// `ensure_ascii=False`, but a lone surrogate as its `\udxxx` escape. Strings
+/// equal as read are written alike.
+pub fn string(literal: &str) -> String {
+    let b = literal.as_bytes();
+    let (mut out, mut i, mut run) = (String::from('"'), 1, 1);
+    let unit = |at: usize| u32::from_str_radix(&literal[at..at + 4], 16).unwrap_or(0xfffd);
+    while b[i] != b'"' {
+        if b[i] != b'\\' {
+            // JSON's text in a string needs no escape
+            i += 1;
+            continue;
+        }
+        out.push_str(&literal[run..i]);
+        let (c, len) = match b[i + 1] {
+            b'b' => (Some('\u{8}'), 2),
+            b'f' => (Some('\u{c}'), 2),
+            b'n' => (Some('\n'), 2),
+            b'r' => (Some('\r'), 2),
+            b't' => (Some('\t'), 2),
+            b'u' => {
+                let high = unit(i + 2);
+                let low = (b.get(i + 6..i + 8) == Some(b"\\u")).then(|| unit(i + 8));
+                match (high, low) {
+                    (0xd800..=0xdbff, Some(low @ 0xdc00..=0xdfff)) => {
+                        (char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)), 12)
+                    }
+                    // None: a lone surrogate, which is no char
+                    _ => (char::from_u32(high), 6),
+                }
+            }
+            other => (Some(other as char), 2), // `"`, `\`, `/`
+        };
+        match c {
+            Some(c) => push_char(&mut out, c),
+            None => out.push_str(&format!("\\u{:04x}", unit(i + 2))),
+        }
+        i += len;
+        run = i;
+    }
+    out.push_str(&literal[run..i]);
+    out.push('"');
+    out
+}
+
+/// `c` as Python's json writes it in a string with `ensure_ascii=False`.
+fn push_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
+    }
 }
 
 /// A boolean is no number in these fields (`reply.refuse_bool_numbers`), where

@@ -204,22 +204,33 @@ pub fn chat_wide_integer(json: &[u8]) -> Option<String> {
 /// reads one as a float, where Python keeps it whole. Digits in a string are
 /// text.
 pub fn wide_integer(json: &[u8]) -> Option<&str> {
-    first_number(json, |token| {
-        !token.contains(['.', 'e', 'E']) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
-    })
+    first_number(json, is_wide)
 }
 
 /// The first number literal past a double in `json`, which parsed (`1e400`):
 /// serde refuses one, Python's json reads it as infinity, which
 /// `router._json_body` refuses in the same words as an integer past 64 bits.
 pub fn past_double(json: &[u8]) -> Option<&str> {
-    first_number(json, |token| {
-        token.contains(['.', 'e', 'E']) && !token.parse::<f64>().is_ok_and(f64::is_finite)
-    })
+    first_number(json, is_past_double)
+}
+
+/// Whether the number literal `token` is an integer (Python's json reads it with `int`).
+pub fn is_integer(token: &str) -> bool {
+    !token.contains(['.', 'e', 'E'])
+}
+
+/// Whether the number literal `token` is an integer past 64 bits.
+pub fn is_wide(token: &str) -> bool {
+    is_integer(token) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
+}
+
+/// Whether the number literal `token` is a float past a double.
+pub fn is_past_double(token: &str) -> bool {
+    !is_integer(token) && !token.parse::<f64>().is_ok_and(f64::is_finite)
 }
 
 /// The first number literal in `json`, which parsed, that `pick` picks.
-fn first_number(json: &[u8], pick: impl Fn(&str) -> bool) -> Option<&str> {
+pub fn first_number(json: &[u8], pick: impl Fn(&str) -> bool) -> Option<&str> {
     let mut i = 0;
     while i < json.len() {
         match json[i] {
