@@ -102,7 +102,7 @@ def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatc
 def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):
     """On the shipped 1M deployment a request that names no max_tokens may run to the end of the window, and the
     pages its pool reserves at admission are the whole window's. No deployment budget cuts it short."""
-    config = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / "glm5_next_tp8_longctx.yaml").read_text())
+    config = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs/glm5_next_tp8_longctx.yaml").read_text())
     model = _model(**config["model_kwargs"])
     rows = _rows(model)
     assert rows == config["max_seq_len"] == 1 << 20
