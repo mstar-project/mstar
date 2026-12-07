@@ -25,7 +25,7 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
   caption="Nano, Super and four-step text-to-image"
   nodes={[
     { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
-    { name: "dit", role: "llm", keeps: ["KV pages"],
+    { name: "dit", role: "llm", keeps: ["KV pages", "noise generator state"],
       walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
         { name: "video_gen", loop: true }, { name: "video_sound_gen", loop: true },
         { text: "3 more for video input and actions" }] },
@@ -50,13 +50,13 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
     { name: "reasoner", role: "llm", keeps: ["KV pages", "sampler"],
       walks: [{ name: "prefill_text" }, { name: "prefill_vision" }, { name: "decode", loop: "once per token", out: "text" }] },
     { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
-    { name: "dit", role: "llm", keeps: ["KV pages"],
+    { name: "dit", role: "llm", keeps: ["KV pages", "noise generator state"],
       walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
         { name: "video_gen", loop: true }, { name: "video_gen_ar", loop: true },
         { text: "3 more for video input and actions" }] },
     { name: "vae_decoder", role: "dec",
       walks: [{ name: "image_gen", out: "image" }, { name: "video_gen", out: "video" }, { text: "1 more for actions" }] },
-    { name: "vae_decoder_ar", role: "dec",
+    { name: "vae_decoder_ar", role: "dec", keeps: ["VAE decoder cache"],
       walks: [{ name: "video_decode_ar", note: "once per window", out: "video" }] },
   ]}
   edges={[
@@ -72,7 +72,7 @@ Pick the checkpoint for the output you need. The key `cosmos3` loads Cosmos3 Nan
   caption="DROID policies and four-step image-to-video"
   nodes={[
     { name: "vae_encoder", role: "enc", walks: [{ name: "prefill_cond" }, { name: "prefill_cond_video" }] },
-    { name: "dit", role: "llm", keeps: ["KV pages"],
+    { name: "dit", role: "llm", keeps: ["KV pages", "noise generator state"],
       walks: [{ name: "prefill" }, { name: "prefill_cond" }, { name: "image_gen", loop: "once per step" },
         { name: "video_gen", loop: true }, { name: "action_gen", loop: true, out: "action" },
         { text: "2 more for video input and forward dynamics" }] },

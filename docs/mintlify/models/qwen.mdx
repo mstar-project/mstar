@@ -101,6 +101,8 @@ print(text.decode())
 '
 ```
 
+<a id="reply"></a>
+
 ### Generate text {#generate-text}
 
 Qwen3-8B takes text only.
@@ -173,4 +175,5 @@ Deployment knobs in the YAML:
 - With an EAGLE-3 drafter, a prefix-cache hit reuses a cached page only where the prompt also matches the token after it, because the drafter's entry at a position reads that token. Each prompt is prefilled in one step, and the LLM runs every walk on one instance, since the drafter's seed doesn't move between instances.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
 - Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.
+- With a DSpark drafter, the sampler reports no log-probs, and without `cpu_offload_pages` each request reserves its whole footprint at admission. Startup refuses a checkpoint that defaults a repetition penalty, and a drafter whose KV heads, head size, query heads, RoPE theta, vocabulary or tapped width differ from the target's, or that reads the last layer's output.
 - An encoder step past the vision encoder's largest captured bucket (16384 patches, such as a long video at ordinary resolution) runs without the graph. The request still succeeds, with more launch overhead.

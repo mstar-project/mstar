@@ -154,7 +154,7 @@ return SubmoduleStep(
 ```
 
 <Accordion title="More options on ArrayStep and SampleStep">
-An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
+An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. A resident walk's step and a piecewise region's step can't set it: a resident step leaves the host no plan of its own for those calls to address, and a region's replay would count calls that never ran. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
 </Accordion>
 
 <a id="step-rules"></a>
@@ -178,6 +178,18 @@ The prefix keys of such an array stop at the prompt, which no verify step writes
 A drafter's layer that embeds the next token beside the hidden state at its own position, as EAGLE-3's and MTP's do, writes entries that read a token past their position. A page's own key doesn't name that token for the page's last entries. Such an array declares `Array(..., lookahead=n)`, the most positions past its own that an entry reads. Its pool then names each cached page by the key of the page that holds the last token its entries read. A prefix hit, a copy from the host, a reload and a read-in's local match take a page only from a request whose tokens agree that far, and a page whose entries read the first sampled token is never shared. Its keys stop at the prompt, and no image end is cached. An array that verifies and keys its prompt declares `lookahead`, 0 included, or loading refuses it.
 
 GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A `Value` with a `verify_span` above 1 takes verify steps through the one update that settles them: `KimiDelta`, which keeps verify blocks the next step replays from, or `GatedDeltaNet` on a float32 `state`, whose `settle` reruns the kept tokens inside the step. The step's `settle` comes after that update. A `KimiDelta` `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
+
+A block drafter that runs inside the node it drafts for is model code on the same calls, as Qwen3's [DSpark drafter](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/dspark/drafter.py) is (on `DeclaredTokenDecoder`). Its layers are layers of the target's array, after the target's, so they share its pages, settles, offload and prefix pages, and the model declares the array's `verify_span` as `k + 1` and `Sampler(verify=k)`. Its propose pass attends through a second read over the drafter's layers, `DraftBlock(hide_last=1)` on decode alone with `scratch_only=True`. A verify step, declared `ArrayStep(verify=True)`, runs in the forward:
+
+```python
+drafts = drafter.propose(anchor)                           # scratch adds on its layers, read both ways
+hidden, taps = model(embed(block), taps=drafter.taps)     # the target over [anchor, d1 .. dk]
+tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+settle(self.kv, accepted + 1)                              # every layer keeps the row's accepted + 1
+drafter.observe(taps)                                      # kept adds: the drafter's context of the block
+```
+
+The taps are the residual streams entering a few target layers (`run_layers(..., taps=)`), local to the forward. The settle comes before `observe`, whose adds the array keeps over the same slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and observes them, so a cached prompt page holds the drafter's context, and `extra_checkpoints` names the drafter's weights in the prefix root.
 </Accordion>
 
 ### In the forward: handle calls {#forward}
@@ -198,13 +210,19 @@ def _attend_state(self, q, k, v):
 
 Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
 
+A fused [state op](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/state_op.py) that adds takes `keep` as `add` does, and its reference takes a keyword-only `keep=None` that it passes to its `add`: `attend(self.kv, self.layer, q, k, v, keep=False)` is a scratch add, as a drafter's block makes in a verify step. Qwen3's `qk_norm_rope_add` ([qwen3_lm.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/qwen3_lm.py)) runs `qk_norm_rope_attend`'s kernel over no query heads: an add with no read, for K/V that a layer writes and doesn't attend in that step, such as a drafter's context. The pages it writes are bit for bit what the attending op writes.
+
 ## Size and bind resources {#resources}
 
 The engine builds a resource from each declaration. Tune it under the declaration's name in the deployment's `resources:` block. An array's pool and its attention read have separate keys: Orpheus's `kv_cache` sets the number of pages, and its `attn` sets attention options. A misspelled name or a setting that doesn't fit fails at load. Keep the checkpoint's head geometry in the model, and put page counts, host offload and the backend in the YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
 
 ### Deployment overrides {#resource-notes}
 
-The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration, and how each resource picks its dtype.
+The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration.
+
+<a id="resource-dtype"></a>
+
+[Resource dtypes](/reference/config#resource-dtype) gives how each resource picks its dtype.
 
 ### Pick an attention read {#attention}
 

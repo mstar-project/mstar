@@ -92,6 +92,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
+- `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.
+
 - `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
 
 - `walk_plan(partition_name: str, input_modalities: list[str], output_modalities: list[str], input_signals: dict[str, list[TensorPointerInfo]], model_kwargs: dict) → list[WalkStep]`. At ingest, return ordered WalkStep objects for the named partition. An empty list skips this partition. ValueError refuses the request.
@@ -190,6 +192,8 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
 
+- `reads_loopback(graph_walk: str) → bool`. Return whether the walk's rows read their token off the sampler's slot masters: the walk is in `device_loopback`, `MSTAR_DEVICE_LOOPBACK` is on, and the sampler keeps masters. The engine plans a verify step ahead of the last one's counts only where its rows do.
+
 - `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
 
 - `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
@@ -200,9 +204,9 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 The first three hooks run on the GPU thread right after the forward. The worker then launches the next step, and the stop checks read host copies of this step’s outputs after that.
 
-- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
+- `after_forward(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. Run work that batches across the step's rows, such as watermarking each row's audio, once per step. It runs inside the step, after the forward and before the step's state is checked and committed and before any row's `postprocess`. The engine calls it only when a node overrides it. `outputs` is the forward's own output, padding rows included. Under a captured replay, change its tensors in place and never rebind or drop an entry. `request_infos` and `inputs` hold the real rows in step order. The step's state handles are open, and a `Value` written here is declared `ArrayStep(eager_add=True)`, which a resident walk and a region's step can't declare. A node with this hook repeats no walk, since a repeat runs no host work between replays. Raising here fails the step, as a raise in the forward does, and under TP it must raise on every rank or on none. `piecewise_runners` are the node's captured regions, so this work can replay a capture too.
 
-- `after_forward(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. Once per step, after the forward and before the step’s state is checked and committed: modify the forward’s output in place, for work that batches across the step’s requests. `request_infos` and `inputs` hold the real rows, in step order. The step’s state handles are open, and a `Value` written here is declared `ArrayStep(eager_add=True)`, which a resident walk and a region’s step can’t declare. A node with this hook repeats no walk, since a repeat runs no host work between replays. Raising here fails the step, and under TP it must raise on every rank or on none.
+- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
 
 - `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
 
@@ -211,6 +215,8 @@ The first three hooks run on the GPU thread right after the forward. The worker 
 - `check_stop(request_id: str, request_info: CurrentForwardPassInfo, outputs: Mapping[str, list[torch.Tensor]]) → set[str] | StopCheck`. Return the names of the loops that finish for this row. END_PARTITION finishes the current partition.
 
   On an autoregressive node, set `ARNodeSubmodule.token_stop` to a `TokenStop` with the loop name, sampled-token buffer, stop IDs and sampler resource name. It supplies both the per-row and batched checks. A stop ID ends the loop unless that request sets `ignore_eos`. The runtime enforces the token budget through `Model.get_loop_caps`, except on the walk that `TokenStop.verify_walk` names. A row of that walk emits a run of tokens, and the engine's token cut (`mstar/engine/verify_cut.py`) ends the run at its first stop ID and at the budget the request has left.
+
+  A verify walk's `TokenStop` sets `runtime_check=False` and no `withhold`. The forward returns each row's whole block and its accepted count as the `verify_tokens` and `verify_accepted` stop buffers, and the block as its `new_token` row output. The cut trims each row's output to `accepted + 1` tokens, then to its first stop ID and its remaining budget, before anything reads it, and `check_stop_batched` reads the cut's verdict. The cut needs the node's sampler on the contract (`Sampler(verify=k)`) and refuses a verify walk inside a combined walk. It counts drafts, accepted drafts and verify rows on the sampler's handle (`SamplerHandle.spec`), which the `mstar_spec_*` [metrics](/reference/metrics) read. A node that cuts its own verify rows, as GLM-5.2's MTP does, counts each step's accepted drafts there itself (`spec.count`).
 
 - `get_stop_policies(graph_walk: str) → dict[str, StopPolicy] | None`. Return static stop policies by loop name if the runtime can evaluate them, or None for the node’s stop check.
 
