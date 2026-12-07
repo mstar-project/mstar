@@ -68,12 +68,16 @@ pub fn grammatical(bytes: &[u8]) -> Option<&str> {
 /// as a float, and in a Messages body a number past a double, past each
 /// message's `content[*].input` object, which is a call's (`anthropic::body`).
 pub fn numbers_refused(text: &str, inputs: bool) -> Option<String> {
+    numbers_refused_in(text, &tree(text), inputs)
+}
+
+/// `numbers_refused`, `text` read as `nodes` (`tree`).
+pub fn numbers_refused_in(text: &str, nodes: &[Node], inputs: bool) -> Option<String> {
     use crate::protocol::{first_number, is_integer, is_past_double, is_wide};
-    let read = first_number(text.as_bytes(), |t| {
-        (is_integer(t) && too_many_digits(t).is_some()) || (!inputs && is_past_double(t))
-    });
+    let too_long = |t: &str| too_many_digits(t).filter(|_| is_integer(t));
+    let read = first_number(text.as_bytes(), |t| too_long(t).is_some() || (!inputs && is_past_double(t)));
     if let Some(token) = read {
-        return Some(too_many_digits(token).unwrap_or_else(|| format!("{token} is out of range")));
+        return Some(too_long(token).unwrap_or_else(|| format!("{token} is out of range")));
     }
     // each value with where it is, as `_first_wide` walks the body: the body, its messages list, a message, its
     // content list, a block
@@ -86,7 +90,6 @@ pub fn numbers_refused(text: &str, inputs: bool) -> Option<String> {
         Block,
         Other,
     }
-    let nodes = tree(text);
     let mut stack = vec![(0, if inputs { At::Body } else { At::Other })];
     while let Some((n, at)) = stack.pop() {
         match &nodes[n] {
@@ -120,6 +123,31 @@ pub fn numbers_refused(text: &str, inputs: bool) -> Option<String> {
         }
     }
     None
+}
+
+/// Each number literal past a double in `nodes` (`tree`) that the body does
+/// not hold: in a value a key written twice drops, which Python's json reads
+/// as infinity and its dict never keeps.
+pub fn dropped_past_doubles<'a>(nodes: &[Node<'a>]) -> Vec<&'a str> {
+    let mut held = vec![false; nodes.len()];
+    let mut stack = vec![0];
+    while let Some(n) = stack.pop() {
+        held[n] = true;
+        match &nodes[n] {
+            Node::Leaf(_) => {}
+            Node::Array(items) => stack.extend(items),
+            Node::Object(members) => stack.extend(members.iter().map(|(_, item)| *item)),
+        }
+    }
+    let number = |t: &str| t.starts_with(|c: char| c == '-' || c.is_ascii_digit());
+    nodes
+        .iter()
+        .zip(held)
+        .filter_map(|(node, held)| match node {
+            Node::Leaf(t) if !held && number(t) && crate::protocol::is_past_double(t) => Some(*t),
+            _ => None,
+        })
+        .collect()
 }
 
 /// Python's `int` refusal of the integer literal `token` past its 4300 digits.

@@ -451,6 +451,7 @@ def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(se
         ('{"m": 1e400, "m": 1}', "1e400"),
         ('{"m": 1, "n": 18446744073709551617, "m": 18446744073709551618}', "18446744073709551618"),
         ('{"n": 18446744073709551617, "m": ' + "9" * 4301 + "}", None),
+        ('{"m": ' + "1" * 5000 + ".0e400}", "1" * 5000 + ".0e400"),
     ):
         raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
         answer, _, _ = _rust_answer(port, stub, "/v1/responses", raw)

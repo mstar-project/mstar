@@ -207,13 +207,6 @@ pub fn wide_integer(json: &[u8]) -> Option<&str> {
     first_number(json, is_wide)
 }
 
-/// The first number literal past a double in `json`, which parsed (`1e400`):
-/// serde refuses one, Python's json reads it as infinity, which
-/// `router._json_body` refuses in the same words as an integer past 64 bits.
-pub fn past_double(json: &[u8]) -> Option<&str> {
-    first_number(json, is_past_double)
-}
-
 /// Whether the number literal `token` is an integer (Python's json reads it with `int`).
 pub fn is_integer(token: &str) -> bool {
     !token.contains(['.', 'e', 'E'])
@@ -224,7 +217,9 @@ pub fn is_wide(token: &str) -> bool {
     is_integer(token) && token.parse::<i64>().is_err() && token.parse::<u64>().is_err()
 }
 
-/// Whether the number literal `token` is a float past a double.
+/// Whether the number literal `token` is a float past a double (`1e400`):
+/// serde reads none, Python's json reads infinity, which `router._json_body`
+/// refuses in the same words as an integer past 64 bits.
 pub fn is_past_double(token: &str) -> bool {
     !is_integer(token) && !token.parse::<f64>().is_ok_and(f64::is_finite)
 }

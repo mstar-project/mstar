@@ -29,9 +29,28 @@ pub struct Body {
 pub fn parse(bytes: &[u8]) -> Result<Body, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| crate::translate::json(bytes).err().unwrap_or_default())?;
     let raw: &RawValue = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    if let Some(refusal) = crate::translate::numbers_refused(text, true) {
+    let nodes = crate::translate::tree(text);
+    if let Some(refusal) = crate::translate::numbers_refused_in(text, &nodes, true) {
         return Err(refusal);
     }
+    // a number past a double, which serde reads not (a RawValue reads no number), is now only in a tool_use
+    // input, read from its own text, and in a value a key written twice drops, which a dict never reads: there
+    // serde reads a copy of the body with a 0 in its place, padded to its length so that an error stays where
+    // serde places it in the body
+    let dropped = crate::translate::dropped_past_doubles(&nodes);
+    let copy: String;
+    let (text, raw) = if dropped.is_empty() {
+        (text, raw)
+    } else {
+        let mut b = text.as_bytes().to_vec();
+        for token in dropped {
+            let at = token.as_ptr() as usize - text.as_ptr() as usize;
+            b[at..at + token.len()].fill(b' ');
+            b[at] = b'0';
+        }
+        copy = String::from_utf8(b).expect("ASCII written over an ASCII number");
+        (copy.as_str(), serde_json::from_str(&copy).map_err(|e| e.to_string())?)
+    };
     let read = Read(text);
     let mut inputs = HashMap::new();
     let Some(top) = read.members(raw)? else {
@@ -93,27 +112,9 @@ impl<'a> Read<'a> {
         Ok(Value::Array(out))
     }
 
-    /// `raw` as a `Value`, as a dict reads it: as serde reads it, but where
-    /// serde reads no number past a double, which past `parse`'s refusal is
-    /// only in a value a key written twice drops, each member read apart (to
-    /// serde's 128 levels), so that the dropped value is never read.
-    fn value(&self, raw: &'a RawValue) -> Result<Value, String> {
-        self.value_within(raw, 128)
-    }
-
-    fn value_within(&self, raw: &'a RawValue, levels: usize) -> Result<Value, String> {
-        let whole = serde_json::from_str(raw.get());
-        if whole.is_err() && levels > 0 && crate::protocol::past_double(raw.get().as_bytes()).is_some() {
-            if let Some(members) = self.members(raw)? {
-                let read = members.into_iter().map(|(k, v)| Ok((k, self.value_within(v, levels - 1)?)));
-                return read.collect::<Result<Map<_, _>, String>>().map(Value::Object);
-            }
-            if let Some(items) = self.items(raw)? {
-                let read = items.into_iter().map(|v| self.value_within(v, levels - 1));
-                return read.collect::<Result<Vec<_>, _>>().map(Value::Array);
-            }
-        }
-        whole.map_err(|e| self.placed(raw, e))
+    /// `raw` as a `Value`, as serde reads it.
+    fn value(&self, raw: &RawValue) -> Result<Value, String> {
+        serde_json::from_str(raw.get()).map_err(|e| self.placed(raw, e))
     }
 
     fn items(&self, raw: &'a RawValue) -> Result<Option<Vec<&'a RawValue>>, String> {
@@ -348,6 +349,18 @@ mod tests {
         }
         let body = parse(b"{\"metadata\": {\"user_id\": [1e400], \"user_id\": \"u\"}, \"messages\": []}").unwrap();
         assert_eq!(body.json["metadata"], serde_json::json!({"user_id": "u"}));
+        // serde reads the body once, past the dropped number: 126 levels around 16 MB are read in time
+        let pad = "p".repeat(16 << 20);
+        let text = format!(
+            "{{\"metadata\": {}{{\"pad\": \"{pad}\", \"x\": -1E+999, \"x\": 1}}{}, \"messages\": []}}",
+            "{\"a\": ".repeat(126),
+            "}".repeat(126)
+        );
+        let start = std::time::Instant::now();
+        let body = parse(text.as_bytes()).unwrap();
+        assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
+        let deepest = (0..126).fold(&body.json["metadata"], |v, _| &v["a"]);
+        assert_eq!((deepest["x"].clone(), deepest["pad"].as_str().map(str::len)), (serde_json::json!(1), Some(16 << 20)));
         // a Responses body (no inputs): Python's json refuses a number past a double as it reads, before an
         // integer past 64 bits, and in a value a key written twice drops
         for (text, want) in [
@@ -358,5 +371,9 @@ mod tests {
         ] {
             assert_eq!(crate::translate::json(text.as_bytes()).err().as_deref(), want, "{text}");
         }
+        // a float past 4300 digits is no integer `int` refuses
+        let long = format!("1{}.0e400", "1".repeat(5000));
+        let text = format!("{{\"a\": {long}}}");
+        assert_eq!(crate::translate::json(text.as_bytes()).err(), Some(format!("{long} is out of range")));
     }
 }
