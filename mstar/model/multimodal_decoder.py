@@ -506,7 +506,7 @@ class DeclaredDecoderModel(MultimodalDecoderModel):
     resources.
 
     An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
-    step needs from that declaration (`verify_draft_tokens`), so a drafting model declares only its drafter."""
+    step needs from that declaration (`verify_draft_tokens`), so a drafting model doesn't restate them."""
 
     @functools.cached_property
     def verify_draft_tokens(self) -> int:
