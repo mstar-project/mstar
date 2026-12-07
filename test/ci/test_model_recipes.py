@@ -28,7 +28,7 @@ SHARED_EXTRAS = {
     "asr": ("whisper_large", "qwen3_asr", "higgs_audio", "canary", "parakeet", "nemotron_asr"),
     "audio": ("omnilingual_asr",),
     "bagel": ("qwen3_5", "qwen3_8", "muse_glimmer", "ripple_65b"),
-    "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3"),
+    "all": ("phi4mm", "nemotron_duplex", "ltx2_5", "minimax_h3", "praxis1"),
     "glm": ("glm52", "glm5_next"),
     "flux2_klein": ("z_image_turbo",),
 }
@@ -42,7 +42,7 @@ MODEL_OPTIONS = {
     "cosyvoice3": {"ref_text"}, "fish_s2_pro": {"ref_text"},
     "ltx2_5": {"width", "height", "num_frames"}, "minimax_h3": {"width", "height"},
     "wan22": {"width", "height", "num_frames"},
-    "pi05": {"robot_state"}, "waypoint": {"actions"},
+    "pi05": {"robot_state"}, "praxis1": {"robot_state"}, "waypoint": {"actions"},
     "lingbot_world": {"camera_poses", "intrinsics", "num_frames"},
     "vjepa2": {"skip_predictor"}, "vjepa2_ac": {"rollout_horizon", "actions", "states"},
     "qwen3_5": {"enable_thinking", "max_output_tokens"}, "qwen3_8": {"enable_thinking", "max_output_tokens"},
@@ -63,7 +63,7 @@ NATIVE_OUTPUTS = {
     "video": ("wan22", "vjepa2", "ltx2_5", "minimax_h3", "cosmos3", "cosmos3_droid", "cosmos3_edge",
               "cosmos3_edge_droid", "cosmos3_super", "cosmos3_super_i2v_4step"),
     "image": ("cosmos3", "cosmos3_edge", "cosmos3_super"),
-    "action": ("pi05", "cosmos3", "cosmos3_droid", "cosmos3_edge", "cosmos3_edge_droid"),
+    "action": ("pi05", "praxis1", "cosmos3", "cosmos3_droid", "cosmos3_edge", "cosmos3_edge_droid"),
     "video_frame": ("waypoint", "lingbot_world"),
 }
 GPU_NUMBERS = "zero one two three four five six seven eight".split()

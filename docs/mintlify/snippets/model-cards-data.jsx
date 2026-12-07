@@ -303,4 +303,13 @@ export const modelCards = [
     inputs: ["text", "image", "state"],
     outputs: ["action"],
   },
+  {
+    name: "Praxis-1",
+    vendor: "Runway",
+    logo: "/images/favicon.svg",
+    href: "/models/praxis1",
+    blurb: "Video-action robot policy (graph and config reader; not served yet).",
+    inputs: ["text", "image", "state"],
+    outputs: ["action"],
+  },
 ];
