@@ -122,3 +122,50 @@ def test_a_verify_step_writes_inside_the_pages_admission_reserved(path, caplog):
             assert kv._streams[RID][label].peak <= footprint
             checked += 1
     assert checked, f"{path.name}: no paged array verifies"
+
+
+@pytest.mark.parametrize("path", _drafting(), ids=lambda path: path.stem)
+def test_the_startup_check_refuses_a_pool_a_full_length_request_cannot_reserve(path):
+    """The startup check sizes a verifying pool's request as admission does, with the rows its verify blocks write
+    past the kept entries: the smallest pool it passes admits a request whose loop runs to the pool's last position,
+    the most `KVReqConfig.validate` lets a layout hold, and a page fewer, which would refuse that request with a 400,
+    fails the deployment's validation instead. A holed pool keeps its blocks inside its rows, so its check is the
+    same with and without them."""
+    deployment = yaml.safe_load(path.read_text())
+    model = get_model_class(deployment["model"])("", tokenizer_mode="byte", **deployment["model_kwargs"])
+    declared = model.declare_state()
+    verifying = {each.name for each in declared if isinstance(each, Array) and each.verify_span > 1}
+    state_layout = model.process_prompt("hello", ["text"], ["text"]).metadata["state_layout"]
+
+    def sized(key: str, pages: int | None) -> tuple[dict, object]:
+        """The deployment with ``key``'s pool at ``pages`` (None: as shipped), and that pool's spec. Capped at one
+        request, which a pool sized from this one's pages (GLM-5.2's draft seeds) still holds."""
+        resources = deployment.get("resources") or {}
+        pool = {**(resources.get(key) or {}), **({} if pages is None else {"max_num_pages": pages})}
+        config = {**deployment, "max_concurrent_requests": 1, "resources": {**resources, key: pool}}
+        (spec,) = (spec for spec in serving_resources(model, config) if spec.resource_key == key)
+        return config, spec
+
+    checked = 0
+    for key, by_label in kv_layouts(declared, state_layout, {}).items():
+        if key not in verifying:
+            continue
+        ((label, layout),) = by_label.items()
+        ((loop, slots),) = layout.growth
+        _, spec = sized(key, None)
+        caps = {loop: (spec.config.max_seq_len - sum(span.length for span in layout.spans)) // slots}
+        request = KVReqConfig(needed_labels=[label])
+        request.apply_conductor_config(kv_layout={label: layout.row()}, loop_caps=caps)
+        # with the sink page, in pages as max_num_pages counts them
+        holds = spec.config.pages_of(1 + request.pages(spec.nodes, caps, spec.config), round_up=True)
+
+        config, spec = sized(key, holds)
+        model.validate_config_yaml(config, path.name)
+        request.validate(spec)
+        config, spec = sized(key, holds - 1)
+        with pytest.raises(ValueError, match=f"a request at full length and the sink page need {holds} pages"):
+            model.validate_config_yaml(config, path.name)
+        with pytest.raises(ValueError, match="pages"):
+            request.validate(spec)
+        checked += 1
+    assert checked, f"{path.name}: no paged array verifies"

@@ -747,10 +747,14 @@ def check_kv_pools_fit(
     model's ``log``, and a pool's own to its module's logger. ``request_layouts``
     gives the `Layout` per array and label of the request the deployment is
     sized for, with its loops at ``loop_caps``, and a pool it doesn't name
-    holds one stream of its ``max_seq_len``.
+    holds one stream of its ``max_seq_len``, laid out as a request's is where
+    its array verifies, so it counts the rows a verify block writes past it.
+    That is the most admission lets a request reserve there; a model whose
+    requests stop short of it can say so with ``request_layouts``.
     """
     from mstar.distributed.base import node_group_axis_sizes
-    from mstar.engine.resources import KVReqConfig
+    from mstar.engine.resources import KVReqConfig, KVSpec, PagedKVConfig
+    from mstar.engine.state import Array, Layout, Span
     from mstar.engine.state.adapters import kv_layouts
     from mstar.model.base import serving_resources
 
@@ -770,9 +774,21 @@ def check_kv_pools_fit(
         specs = serving_resources(model, config)
     except ValueError:
         return  # a `resources:` block the validation's resource checks report
+    declared = model.declare_state()
+    layouts = dict(request_layouts or {})
+    paged = {
+        spec.resource_key: spec.config for spec in specs
+        if isinstance(spec, KVSpec) and isinstance(spec.config, PagedKVConfig)
+    }
+    for array in declared:
+        if isinstance(array, Array) and array.verify_span > 1 and array.name in paged and array.name not in layouts:
+            # A stream of the pool's max_seq_len, every entry kept: `kv_layouts` adds the rows its verify blocks
+            # write past them, which admission reserves. Only the span's size is read, so it names no walk or tensor.
+            length = paged[array.name].max_seq_len
+            layouts[array.name] = {min(array.labels): Layout(spans=(Span("rows", "", length, length, ""),))}
     # each pool's config as the conductor opens the request, from the rows the data worker sends
     requests: dict[str, KVReqConfig] = {}
-    for key, by_label in (kv_layouts(model.declare_state(), request_layouts, {}) if request_layouts else {}).items():
+    for key, by_label in kv_layouts(declared, layouts, {}).items():
         uncapped = {loop for layout in by_label.values() for loop, _ in layout.growth} - (loop_caps or {}).keys()
         if uncapped:
             raise ValueError(f"{config_path}: request_layouts[{key!r}] grows loops {sorted(uncapped)}, which loop_caps "
