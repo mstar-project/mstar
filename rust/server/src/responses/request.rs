@@ -369,14 +369,20 @@ fn tools(tools: &Value) -> Result<Value, String> {
                 crate::media::py_repr(name)
             ));
         }
-        let parameters = tool
-            .get("parameters")
-            .filter(|p| truthy(p))
-            .cloned()
-            .unwrap_or(json!({"type": "object", "properties": {}}));
-        let mut function = json!({"name": name, "parameters": parameters});
-        if let Some(d) = tool.get("description").filter(|d| truthy(d)) {
-            function["description"] = d.clone();
+        // the chat tool a chat client sends: its keys in the client's order, which the template renders it in
+        let mut function = Map::new();
+        for (key, value) in tool.as_object().into_iter().flatten() {
+            if matches!(key.as_str(), "name" | "parameters")
+                || (key == "description" && truthy(value))
+            {
+                function.insert(key.clone(), value.clone());
+            }
+        }
+        if !function.get("parameters").is_some_and(truthy) {
+            function.insert(
+                "parameters".into(),
+                json!({"type": "object", "properties": {}}),
+            );
         }
         out.push(json!({"type": "function", "function": function}));
     }

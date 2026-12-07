@@ -54,8 +54,9 @@ def _chat(model="glm52", **fields):
     return {"model": model, "messages": [{"role": "user", "content": "weather in Paris?"}], "stream": False, **fields}
 
 
+# TOOL as a chat tool: the client's keys in its order, which the template renders
 CHAT_TOOL = {"type": "function", "function": {
-    "name": "get_weather", "parameters": WEATHER["function"]["parameters"], "description": "Weather by city"}}
+    "name": "get_weather", "description": "Weather by city", "parameters": WEATHER["function"]["parameters"]}}
 
 
 CODEX_TURN = [
@@ -177,6 +178,11 @@ REQUEST_CASES = {
                 },
             ],
         )),
+    # the template renders a tool's keys in the order they come: the client's
+    "tool-keys-in-the-clients-order": (_codex(tools=[{"parameters": TOOL["parameters"], "type": "function",
+                                                      "description": "Weather by city", "name": "get_weather"}]),
+        _chat(tools=[{"type": "function", "function": {"parameters": TOOL["parameters"],
+                                                       "description": "Weather by city", "name": "get_weather"}}])),
     "store-zero": (_codex(store=0),
         _chat()),
     "top-logprobs-false": (_codex(top_logprobs=False),

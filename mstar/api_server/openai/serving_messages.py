@@ -310,11 +310,17 @@ def _tools(tools) -> list[dict]:
             raise ValueError(f"a tool needs a name and an input_schema object; got {tool!r}")
         if tool.get("strict"):
             raise ValueError(f"tool {tool['name']!r}: strict schemas need constrained decoding; send strict: false")
-        fn = {"name": tool["name"], "parameters": tool["input_schema"]}
-        if tool.get("description"):
-            fn["description"] = tool["description"]
-        if tool.get("defer_loading"):
-            fn["defer_loading"] = True  # listed once a tool_reference loads it
+        # the chat tool a chat client sends: its keys in the client's order, which the template renders it in
+        fn = {}
+        for key, value in tool.items():
+            if key == "name":
+                fn["name"] = value
+            elif key == "description" and value:
+                fn["description"] = value
+            elif key == "input_schema":
+                fn["parameters"] = value
+            elif key == "defer_loading" and value:
+                fn["defer_loading"] = True  # listed once a tool_reference loads it
         out.append({"type": "function", "function": fn})
     return out
 

@@ -218,9 +218,13 @@ def _tools(tools) -> list[dict]:
             raise ValueError(f"a function tool needs a name; got {tool!r}")
         if tool.get("strict"):
             raise ValueError(f"tool {tool['name']!r}: strict schemas need constrained decoding; send strict: false")
-        fn = {"name": tool["name"], "parameters": tool.get("parameters") or {"type": "object", "properties": {}}}
-        if tool.get("description"):
-            fn["description"] = tool["description"]
+        # the chat tool a chat client sends: its keys in the client's order, which the template renders it in
+        fn = {}
+        for key, value in tool.items():
+            if key in ("name", "parameters") or (key == "description" and value):
+                fn[key] = value
+        if not fn.get("parameters"):
+            fn["parameters"] = {"type": "object", "properties": {}}
         out.append({"type": "function", "function": fn})
     return out
 

@@ -471,12 +471,25 @@ fn tools(tools: &Value) -> Result<Value, String> {
                 crate::media::py_repr(name.as_str().unwrap_or_default())
             ));
         }
-        let mut function = json!({"name": name, "parameters": schema});
-        if let Some(d) = tool.get("description").filter(|d| truthy(d)) {
-            function["description"] = d.clone();
-        }
-        if tool.get("defer_loading").is_some_and(truthy) {
-            function["defer_loading"] = Value::Bool(true); // listed once a tool_reference loads it
+        // the chat tool a chat client sends: its keys in the client's order, which the template renders it in
+        let mut function = Map::new();
+        for (key, value) in tool.as_object().into_iter().flatten() {
+            match key.as_str() {
+                "name" => {
+                    function.insert("name".into(), name.clone());
+                }
+                "description" if truthy(value) => {
+                    function.insert("description".into(), value.clone());
+                }
+                "input_schema" => {
+                    function.insert("parameters".into(), schema.clone());
+                }
+                // listed once a tool_reference loads it
+                "defer_loading" if truthy(value) => {
+                    function.insert("defer_loading".into(), Value::Bool(true));
+                }
+                _ => {}
+            }
         }
         out.push(json!({"type": "function", "function": function}));
     }

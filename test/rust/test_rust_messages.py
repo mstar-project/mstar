@@ -66,9 +66,9 @@ def _counted(chat):
     return {k: v for k, v in chat.items() if k not in ("max_tokens", "stream")}
 
 
-# TOOL, SEARCH and FETCH as chat tools
+# TOOL, SEARCH and FETCH as chat tools: the client's keys in its order, which the template renders
 CHAT_TOOL = {"type": "function", "function": {
-    "name": "get_weather", "parameters": WEATHER["function"]["parameters"], "description": "Weather by city"}}
+    "name": "get_weather", "description": "Weather by city", "parameters": WEATHER["function"]["parameters"]}}
 
 
 # Claude Code 2.1.309's tool search, as recorded: a deferred tool, the search's call, and its result
@@ -77,9 +77,9 @@ FETCH = {"name": "WebFetch", "description": "Fetches a URL.", "defer_loading": T
 SEARCH = {"name": "ToolSearch", "description": "Fetches deferred tools' schemas.",
           "input_schema": {"type": "object", "properties": {"query": {"type": "string"}}, "required": ["query"]}}
 CHAT_SEARCH = {"type": "function", "function": {
-    "name": "ToolSearch", "parameters": SEARCH["input_schema"], "description": "Fetches deferred tools' schemas."}}
+    "name": "ToolSearch", "description": "Fetches deferred tools' schemas.", "parameters": SEARCH["input_schema"]}}
 CHAT_FETCH = {"type": "function", "function": {
-    "name": "WebFetch", "parameters": FETCH["input_schema"], "description": "Fetches a URL.", "defer_loading": True}}
+    "name": "WebFetch", "description": "Fetches a URL.", "defer_loading": True, "parameters": FETCH["input_schema"]}}
 LOADED = [
     {"role": "user", "content": "read https://example.com"},
     {"role": "assistant", "content": [{"type": "tool_use", "id": "call_6a3f", "name": "ToolSearch",
@@ -380,6 +380,11 @@ REQUEST_CASES = {
         "tool 'get_weather': strict schemas need constrained decoding; send strict: false"),
     "tool-strict-false": (_body(tools=[{**TOOL, "strict": False}]),
         _chat(tools=[CHAT_TOOL])),
+    # the template renders a tool's keys in the order they come: the client's
+    "tool-keys-in-the-clients-order": (_body(tools=[{"input_schema": TOOL["input_schema"], "name": "get_weather",
+                                                     "description": "Weather by city"}]),
+        _chat(tools=[{"type": "function", "function": {"parameters": TOOL["input_schema"], "name": "get_weather",
+                                                       "description": "Weather by city"}}])),
     "thinking-display-bad": (_body(thinking={"type": "adaptive", "display": "full"}),
         "thinking.display takes summarized, omitted or updates; got 'full'"),
     "thinking-display-omitted": (_body(thinking={"type": "enabled", "budget_tokens": 1024, "display": "omitted"},
