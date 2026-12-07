@@ -2416,7 +2416,11 @@ class KVManager(AttentionResource):
 
         The arena ends as the admit found it, its free list in the same order
         and its trail the same, so the next admit takes the pages it takes on a
-        TP rank that never ran this one.
+        TP rank that never ran this one. Host reservations (``_cpu_pool.reserved``)
+        and guarantee flips (``_guaranteed``) made by ``_cover_move`` during an
+        exec admit are not undone and not journaled: TP rank agreement therefore
+        relies on every exec admit rank 0 runs (refused or not) also running on
+        every follower rank.
 
         ``page_indices`` maps token position to page, so the reserved pages can
         only be dropped off the tail. If something else has extended the stream
@@ -4586,7 +4590,10 @@ class KVManager(AttentionResource):
         neither an allotment nor room set aside, gets room for its prompt set aside now."""
         return (
             rid in self._allotments or self._overrides[rid].rebuildable or rid in self._guaranteed
-            or rid in self._cpu_pool.reserved or self._cpu_pool.reserve(rid, self._asks[rid])
+            or (
+                self._cpu_pool is not None
+                and (rid in self._cpu_pool.reserved or self._cpu_pool.reserve(rid, self._asks[rid]))
+            )
         )
 
     def _footprint(self, rid: str) -> int:
@@ -4758,6 +4765,8 @@ class KVManager(AttentionResource):
             "a log of a step that read more than its ids"
         )
         with self._lock:
+            if not self._overrides[rid].rebuildable:
+                return
             self._overrides[rid] = replace(self._overrides[rid], rebuildable=False)
             if rid in self._allotments:
                 self._cover_move(rid, 0, undoable=False)

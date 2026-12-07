@@ -2309,6 +2309,11 @@ class Engine:
         # in `_drive_step`
         step.set_ctx(ctx)
 
+        # Invariant for TP rank agreement: every exec admit rank 0 runs (refused
+        # or not) must also run on each follower rank. `KVManager.rollback_admit`
+        # leaves `_cover_move`'s host reservations and guarantee flips in place
+        # without journaling them, so a rank-0-only subset retry of a refused
+        # step would diverge host reservations and subsequent admits.
         if nvtx:
             range_push("engine.admit")
         t0 = phase_start()
