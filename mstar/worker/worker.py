@@ -333,7 +333,7 @@ class Worker:
             conductor_digests=declaration_digests,
         )
         self._graph_runtime.set_inline_streams(self.engine_manager.inline_streams.keys)
-        self._never_publish_unshared(all_worker_graph_ids_to_instances)
+        self._never_publish_unshared()
 
         self.request_state = RequestStateManager(
             node_to_partition=node_to_partition,
@@ -450,25 +450,17 @@ class Worker:
         """The wire identity, for a message about to leave this process."""
         return self._graph_runtime.get_rid_string(request_id)
 
-    def _never_publish_unshared(
-        self, wg_instances: dict[int, list[list[str]]] | None,
-    ) -> None:
-        """Turn off publication for good of each resource whose declaring
-        nodes have one lockstep instance between them in this deployment:
+    def _never_publish_unshared(self) -> None:
+        """Turn off publication for good of each resource no other instance
+        reads in this deployment, by the rule its engine built it on
+        (``WorkerParallelGroups.resource_needs_remote_transfer``):
         ``_skip_unshared_publish`` would skip it for every request."""
-        if wg_instances is None:
-            return
         engine = self.engine_manager.engine
-        keys = []
-        for key, nodes in engine.publisher_nodes.items():
-            instances = {
-                frozenset(instance)
-                for wg_id, wg_nodes in self.layout.all_wg_nodes.items()
-                if not nodes.isdisjoint(wg_nodes)
-                for instance in wg_instances.get(wg_id, ())
-            }
-            if len(instances) == 1 and self.worker_id in next(iter(instances)):
-                keys.append(key)
+        local = self.layout.node_names
+        keys = [
+            key for key, nodes in engine.publisher_nodes.items()
+            if not self.parallel_groups.resource_needs_remote_transfer(set(nodes), set(nodes & local))
+        ]
         if keys:
             engine.never_publish(keys)
 
