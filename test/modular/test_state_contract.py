@@ -379,10 +379,11 @@ def test_a_sampler_refuses_a_draft_count_that_is_not_an_int_of_at_least_zero(ver
 def test_a_verifying_sampler_sits_on_nodes_whose_array_verifies_its_block():
     """A verify step settles its array by the count `verify` returns, out of a block of ``verify + 1``."""
     sampler = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=2)
-    assert _sampler_problems(sampler, [_array(verify_span=3)]) == _sampler_problems(sampler, [_array(verify_span=4)])
-    assert _sampler_problems(sampler, [_array(verify_span=4)]) == []
+    assert (_sampler_problems(sampler, [_array(verify_span=3)], ())
+            == _sampler_problems(sampler, [_array(verify_span=4)], ()))
+    assert _sampler_problems(sampler, [_array(verify_span=4)], ()) == []
     for arrays in ([_array()], [_array(verify_span=2)], [_array(verify_span=3, nodes={"other"})]):
-        assert _sampler_problems(sampler, arrays) == [
+        assert _sampler_problems(sampler, arrays, ()) == [
             "Sampler 's'.verify: 2, and no array on 'LLM' has a verify_span of 3 or more",
         ]
 

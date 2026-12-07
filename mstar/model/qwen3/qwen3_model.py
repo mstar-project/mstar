@@ -22,13 +22,11 @@ from jinja2 import TemplateError
 
 from mstar.engine.precision import NodePrecision, materialize
 from mstar.engine.state import Array, Attend, Causal, DraftBlock, KVEntry, Positions, Read, Rope, Sampler
-from mstar.graph.base import GraphSection
 from mstar.model.base import KVLabel, PrefixKeys
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
-from mstar.model.multimodal import TEXT, PromptPart, chat_turns, media_walks
+from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
 from mstar.model.qwen3.config import ATTN, DRAFT, LLM_NODE, qwen3_lm_config
-from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
@@ -167,16 +165,6 @@ class Qwen3Model(DeclaredDecoderModel):
         # a drafting node runs no mixed step, whose decode rows would be verify rows
         return {ATTN: {"splits": () if self._k else (MIXED_SPLIT,)}}
 
-    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
-        return {} if self._k else super().get_combined_graph_walks()
-
-    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
-        if not self._k:
-            return super().get_graph_walk_graphs()
-        # verifying synchronously: each step is planned once the last one's runs are cut and routed
-        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
-                           async_scheduling=False)
-
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if not self._k:
             return super().kv_labels()
@@ -184,20 +172,6 @@ class Qwen3Model(DeclaredDecoderModel):
         return {KV_CACHE: {"main": KVLabel(
             growth=(("decode", "decode_loop"),), keys=PrefixKeys("text_inputs", (PREFILL_TEXT,), growth=False),
         )}}
-
-    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting node
-        # never drops a request, and moves it to the host or asks again instead
-        return {} if self._k else super().rebuild_policies()
-
-    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
-        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so the loop's room leaves
-        ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it. A
-        one-token reply ends at its prompt step and runs no verify step."""
-        caps = super().get_loop_caps(**model_kwargs)
-        if not self._k or self.get_max_output_tokens(**model_kwargs) <= 1:
-            return caps
-        return {loop: cap + self._k for loop, cap in caps.items()}
 
     def extra_checkpoints(self) -> tuple[str, ...]:
         # a cached prompt page holds the drafter's context too
@@ -255,7 +229,11 @@ class Qwen3Model(DeclaredDecoderModel):
             if key.startswith(("model.", "lm_head."))
         )
         lm.requires_grad_(False).eval()
-        return self.make_submodule(lm, device, tp_group, precision)
+        drafter = None
+        if self.dspark is not None:
+            drafter = self.build_drafter(device, tp_group, precision)
+            self.dspark.load(drafter, device=torch.device(device), target=lm)
+        return self.make_submodule(lm, drafter)
 
     def build_lm(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
         """The decoder on ``device`` in ``precision``'s dtypes, weights unset."""
@@ -266,15 +244,16 @@ class Qwen3Model(DeclaredDecoderModel):
         # the node holds it as `model`, the path the policy's globs name
         return materialize(lm, precision, device, at="model")
 
-    def make_submodule(
-        self, lm, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16),
-    ) -> NodeSubmodule:
-        """The node around a loaded target, with the drafter the draft block names, built in the node's precision,
-        its layers after the target's in the array."""
+    def build_drafter(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
+        """The drafter the draft block names on ``device`` in ``precision``'s dtypes, its layers after the target's in
+        the array, weights unset."""
+        return self.dspark.build(
+            array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
+            precision=precision, comm_group=tp_group,
+        )
+
+    def make_submodule(self, lm, drafter=None) -> NodeSubmodule:
+        """The node around a loaded target and, when the model drafts, its loaded drafter."""
         from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 
-        drafter = None if self.dspark is None else self.dspark.build(
-            array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
-            precision=precision, comm_group=tp_group, target=lm,
-        )
         return Qwen3LMSubmodule(lm, self.config, drafter=drafter)

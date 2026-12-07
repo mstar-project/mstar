@@ -38,12 +38,12 @@ _REFUSED = ("mask_embedding", "t2d", "d2t")
 @dataclass(frozen=True)
 class DSpark:
     """A DSpark drafter as its model parses it from its ``draft`` block, from the checkpoint's config alone: ``k``
-    drafts a step. ``checkpoint`` is the block's ``model``, a hub id or a directory, None for random weights (tests);
-    ``checkpoint_dir`` the local directory its config was read from. ``build`` makes the module on a worker."""
+    drafts a step. ``checkpoint`` is the block's ``model``, a hub id or a directory; ``checkpoint_dir`` the local
+    directory its config was read from. On a worker, ``build`` makes the module and ``load`` loads its weights."""
 
     config: DSparkConfig
     k: int
-    checkpoint: str | None = None
+    checkpoint: str
     checkpoint_dir: str | None = None
     cache_dir: str | None = None
 
@@ -54,26 +54,26 @@ class DSpark:
 
     def build(
         self, *, array: str, first_layer: int, device: torch.device,
-        precision: NodePrecision = NodePrecision(torch.bfloat16), comm_group=None, target: nn.Module | None = None,
+        precision: NodePrecision = NodePrecision(torch.bfloat16), comm_group=None,
     ) -> DSparkDrafter:
         """The module, its layers ``first_layer`` on of ``array``, sharded like the target and allocated in the
-        node's ``precision``, with the checkpoint's weights (none: deterministic random weights). ``target`` lends
-        its embedding or head to a checkpoint that ships none."""
+        node's ``precision``, weights unset."""
         with torch.device("meta"):
             module = DSparkDrafter(self.config, self.k, array=array, first_layer=first_layer, comm_group=comm_group)
         # the node holds it as `drafter`, the path the precision policy's globs name
         materialize(module, precision, device, at="drafter")
         module.reset_buffers()
-        if self.checkpoint is None:
-            module.reset_parameters()
-        else:
-            from mstar.model.loader.iterators import iter_safetensors_shards
-
-            directory = self._weights_dir()
-            module.load_weights(
-                iter_safetensors_shards(directory, device=device), _checkpoint_keys(directory), target=target,
-            )
         return module.requires_grad_(False).eval()
+
+    def load(self, module: DSparkDrafter, *, device: torch.device, target: nn.Module | None = None) -> None:
+        """The checkpoint's weights into ``module`` (`DSparkDrafter.load_weights`). ``target``, the loaded model it
+        drafts for, lends its embedding or head where the checkpoint ships none or ships the target's own."""
+        from mstar.model.loader.iterators import iter_safetensors_shards
+
+        directory = self._weights_dir()
+        module.load_weights(
+            iter_safetensors_shards(directory, device=device), _checkpoint_keys(directory), target=target,
+        )
 
     def _weights_dir(self) -> Path:
         """``checkpoint_dir`` with its weights in it. A hub id's are fetched at the commit its config was read at
@@ -99,6 +99,13 @@ def _checkpoint_keys(directory: Path) -> set[str]:
 
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as f:
         return set(f.keys())
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` are the same tensor bit for bit: dtype, shape, device and every element's bits."""
+    if (a.dtype, a.shape, a.device) != (b.dtype, b.shape, b.device):
+        return False
+    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
 class DSparkDrafter(nn.Module):
@@ -134,23 +141,14 @@ class DSparkDrafter(nn.Module):
         """The buffers ``to_empty`` leaves unset."""
         self._mask.fill_(self.config.mask_token_id)
 
-    def reset_parameters(self) -> None:
-        """Deterministic random weights, for a drafter with no checkpoint."""
-        gen = torch.Generator(device="cpu").manual_seed(0)
-        for name, p in self.named_parameters():
-            if name.endswith("norm.weight"):
-                p.data.fill_(1.0)
-            else:
-                values = torch.randn(p.shape, generator=gen) / max(p.shape[-1], 1) ** 0.5
-                p.data.copy_(values.to(p.dtype))
-
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], names: Collection[str], target: nn.Module | None = None,
     ) -> set[str]:
         """``(name, tensor)`` pairs under the checkpoint's ``names``, every parameter loaded from exactly its own
         tensors (`load_weights_into`, strict). A checkpoint's confidence head (adaptive verification, unused) is
-        skipped. A head the checkpoint ties to its own embedding is that embedding; an embedding or head it doesn't
-        ship at all is ``target``'s module."""
+        skipped. A head the checkpoint ties to its own embedding is that embedding's matrix. An embedding or head it
+        doesn't ship at all is ``target``'s module, and so is one it ships bit for bit equal to the target's (DeepSeek's
+        Qwen3-8B drafter ships both), so the node holds one copy."""
         from mstar.model.loader import LLAMA_STACKED_PARAMS
         from mstar.model.loader.base import load_weights_into
 
@@ -188,12 +186,22 @@ class DSparkDrafter(nn.Module):
 
         loaded = load_weights_into(self, weights, stacked_params=LLAMA_STACKED_PARAMS, name_remapper=rename,
                                    strict=True)
+        if target is not None:
+            # the target's own matrix, loaded again: each rank compares its own shards, and the same bits compute the
+            # same drafts whichever module holds them
+            borrowed += [
+                module for module in ("embed_tokens", "lm_head")
+                if module not in held and _same_bits(getattr(lm, module).weight, getattr(target, module).weight)
+            ]
         for module in borrowed:
+            # Its own module and that module's weight refer to each other (the weight's weight_loader is bound to the
+            # module), so only the cycle collector would free the copy, after warmup: it goes now.
+            del (held[module] if module in held else getattr(lm, module)).weight
             setattr(lm, module, getattr(target, module))
         if tied:
             lm.lm_head = held["lm_head"]
             # both shard the vocabulary alike, so the local embedding shard is the head's
-            lm.lm_head.weight.data.copy_(lm.embed_tokens.weight.data)
+            lm.lm_head.weight = lm.embed_tokens.weight
         return loaded
 
     def propose(self, anchor: torch.Tensor) -> torch.Tensor:

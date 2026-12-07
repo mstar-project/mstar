@@ -10,7 +10,6 @@ asserts that gap (`MARGIN`), so a near tie fails loudly instead of flipping a to
 from __future__ import annotations
 
 import json
-from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -130,14 +129,16 @@ def _precision(device: str, dtype: torch.dtype) -> NodePrecision:
 
 
 def build_node(model, seed: int = 0, device: str = "cpu", dtype: torch.dtype = DTYPE):
-    """The node, the target's weights random from ``seed``, the drafter's its own deterministic random ones."""
+    """The node, the target's weights random from ``seed`` and the drafter's from ``seed + 1``."""
     precision = _precision(device, dtype)
     lm = model.build_lm(device, precision=precision)
     init_random(lm, seed)
     lm.requires_grad_(False).eval()
+    drafter = None
     if model.dspark is not None:
-        model.dspark = replace(model.dspark, checkpoint=None)
-    return model.make_submodule(lm, device, precision=precision)
+        drafter = model.build_drafter(device, precision=precision)
+        init_random(drafter, seed + 1)
+    return model.make_submodule(lm, drafter)
 
 
 def copy_weights(dst: torch.nn.Module, src: torch.nn.Module) -> None:

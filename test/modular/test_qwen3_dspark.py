@@ -25,7 +25,6 @@ from qwen3_dspark_cpu import (  # noqa: E402
     VOCAB,
     build_node,
     decode,
-    dense_target,
     engine,
     forced_drafts,
     make_model,
@@ -109,9 +108,18 @@ def test_greedy_output_is_plain_greedy_whatever_the_drafts(ckpt, k, first_wrong,
     assert accepted[want] >= len(driver.accepted) - len(PROMPTS), accepted
 
 
-def test_the_real_drafter_decodes_plain_greedy(ckpt):
+@pytest.mark.parametrize("shares", [False, True], ids=["own", "targets"])
+def test_the_real_drafter_decodes_plain_greedy(ckpt, shares):
+    """``targets``: the drafter holds the target's embedding and head matrices, as DeepSeek's Qwen3-8B drafter
+    loads."""
     target, dspark = ckpt
-    out, driver = decode(make_model(target, dspark, 3), PROMPTS, MAX)
+    model = make_model(target, dspark, 3)
+    sub = build_node(model)
+    if shares:
+        weights = _drafter_weights(sub.drafter, extra=_targets(sub.model))
+        sub.drafter.load_weights(iter(weights.items()), set(weights), target=sub.model)
+        assert sub.drafter.backbone.lm_head is sub.model.lm_head
+    out, driver = decode(model, PROMPTS, MAX, sub=sub)
     assert out == _replies(_references(target))
     assert driver.accepted
 
@@ -370,16 +378,26 @@ def _split_sizes(drafter, stacked):
     return [c.intermediate_size, c.intermediate_size]
 
 
-def _reload(drafter, weights, target=None, seed=1):
-    """A fresh drafter of the same config, random from ``seed``, then ``weights`` loaded into it."""
+def _reload(drafter, weights, target=None, seed=1, before=None):
+    """A fresh drafter of the same config, random from ``seed``, then ``weights`` loaded into it, ``before(fresh)``
+    called first."""
     from mstar.model.components.dspark.drafter import DSparkDrafter
 
     fresh = DSparkDrafter(drafter.config, drafter.k, array="kv_cache", first_layer=3).to(torch.float64)
     torch.manual_seed(seed)
     for p in fresh.parameters():
         p.data.normal_()
+    if before is not None:
+        before(fresh)
     fresh.load_weights(iter(weights.items()), set(weights), target=target)
     return fresh
+
+
+def _targets(lm) -> dict[str, torch.Tensor]:
+    """The target's embedding and head under a DSpark checkpoint's names, as DeepSeek's Qwen3-8B drafter ships
+    Qwen3-8B's."""
+    return {"model.embed_tokens.weight": lm.embed_tokens.weight.clone(),
+            "model.lm_head.weight": lm.lm_head.weight.clone()}
 
 
 def test_the_checkpoints_load_under_their_own_names(ckpt):
@@ -401,11 +419,43 @@ def test_a_drafter_without_an_embedding_or_head_borrows_the_targets(ckpt):
         _reload(sub.drafter, weights)
 
 
+def test_a_drafter_shipping_the_targets_embedding_and_head_holds_the_targets(ckpt):
+    """DeepSeek's Qwen3-8B drafter ships Qwen3-8B's own embedding and head: each one bit for bit equal to the target's
+    is the target's module, and the drafter's copy is freed as it loads, not left to the cycle collector, so the node
+    holds one copy. One that differs in a single element stays the drafter's own."""
+    import gc
+    import weakref
+
+    target, dspark = ckpt
+    sub = build_node(make_model(target, dspark, 2))
+    lm = sub.model
+    own = []
+
+    def keep(fresh):
+        own.extend(weakref.ref(getattr(fresh.backbone, module).weight) for module in ("embed_tokens", "lm_head"))
+
+    gc.disable()
+    try:
+        fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, extra=_targets(lm)), target=lm, before=keep)
+        assert all(ref() is None for ref in own), "the drafter's own copy outlived its load"
+    finally:
+        gc.enable()
+    assert fresh.backbone.embed_tokens is lm.embed_tokens and fresh.backbone.lm_head is lm.lm_head
+    head = lm.lm_head.weight.clone()
+    head[3, 5] = torch.nextafter(head[3, 5], head[3, 5] + 1)
+    fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, extra={**_targets(lm), "model.lm_head.weight": head}),
+                    target=lm)
+    assert fresh.backbone.embed_tokens is lm.embed_tokens and fresh.backbone.lm_head is not lm.lm_head
+    assert torch.equal(fresh.backbone.lm_head.weight, head)
+
+
 def test_a_drafter_tying_its_head_uses_its_own_embedding(tmp_path):
     target, dspark = write_checkpoints(tmp_path, dspark={"tie_word_embeddings": True})
     sub = build_node(make_model(target, dspark, 2))
     fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, drop=("model.lm_head.weight",)), target=sub.model)
     assert torch.equal(fresh.backbone.lm_head.weight, sub.drafter.backbone.embed_tokens.weight)
+    # the embedding's own matrix, not a copy of it
+    assert fresh.backbone.lm_head.weight is fresh.backbone.embed_tokens.weight
     assert fresh.backbone.lm_head is not sub.model.lm_head
     # shipping neither, its head would be the target's embedding; the untied target's head is another matrix
     neither = _drafter_weights(sub.drafter, drop=("model.embed_tokens.weight", "model.lm_head.weight"))
@@ -422,16 +472,6 @@ def test_a_checkpoints_mask_embedding_is_refused_not_ignored(ckpt):
 
 
 # ── the decoder pieces ──
-
-
-def test_taps_are_the_streams_entering_their_layers(ckpt):
-    target, _ = ckpt
-    lm = build_node(make_model(target)).model
-    ids = [3, 1, 4, 1, 5]
-    hidden, taps = dense_target(lm, ids, (0, 2))
-    embed = lm.embed(torch.tensor(ids)).double()
-    assert torch.equal(taps[:, :32], embed)
-    assert not torch.allclose(taps[:, 32:], embed)
 
 
 def test_run_layers_returns_the_streams_entering_the_tapped_layers():
