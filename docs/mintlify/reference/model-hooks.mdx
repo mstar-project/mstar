@@ -192,6 +192,8 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 - `device_loopback_signals(graph_walk: str) → frozenset[str]`. Return input signal names the next iteration can read from the device without tensor routing.
 
+- `reads_loopback(graph_walk: str) → bool`. Return whether the walk's rows read their token off the sampler's slot masters: the walk is in `device_loopback`, `MSTAR_DEVICE_LOOPBACK` is on, and the sampler keeps masters. The engine plans a verify step ahead of the last one's counts only where its rows do.
+
 - `spanned_outputs(graph_walk: str) → frozenset[str]`. Name the outputs whose rows need trimming. In `forward_batched`, return a `[batch, 2]` device tensor of int64 start and exclusive end indices for each named output in `BatchedModelOutput.output_spans`. Engine postprocessing sees the full rows. After the completion event, the worker slices each row along its last dimension. If the worker could speculate into the consumer before that cut, set `enable_async_scheduling=False` on the producer or consumer.
 
 - `inline_signals(graph_walk: str) → dict[str, str]`. Map scalar output signals to their row-addressed stop buffers so the worker can send the host value inline.
