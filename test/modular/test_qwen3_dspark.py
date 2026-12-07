@@ -400,11 +400,32 @@ def test_a_drafter_without_an_embedding_or_head_borrows_the_targets(ckpt):
         _reload(sub.drafter, weights)
 
 
+def test_a_drafter_shipping_the_targets_embedding_and_head_holds_the_targets(ckpt):
+    """DeepSeek's Qwen3-8B drafter ships Qwen3-8B's own embedding and head: each one bit for bit equal to the target's
+    is the target's module, so the node holds one copy, and one that differs in a single element stays the drafter's
+    own."""
+    target, dspark = ckpt
+    sub = build_node(make_model(target, dspark, 2))
+    lm = sub.model
+    shipped = {"model.embed_tokens.weight": lm.embed_tokens.weight.clone(),
+               "model.lm_head.weight": lm.lm_head.weight.clone()}
+    fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, extra=shipped), target=lm)
+    assert fresh.backbone.embed_tokens is lm.embed_tokens and fresh.backbone.lm_head is lm.lm_head
+    head = shipped["model.lm_head.weight"].clone()
+    head[3, 5] = torch.nextafter(head[3, 5], head[3, 5] + 1)
+    fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, extra={**shipped, "model.lm_head.weight": head}),
+                    target=lm)
+    assert fresh.backbone.embed_tokens is lm.embed_tokens and fresh.backbone.lm_head is not lm.lm_head
+    assert torch.equal(fresh.backbone.lm_head.weight, head)
+
+
 def test_a_drafter_tying_its_head_uses_its_own_embedding(tmp_path):
     target, dspark = write_checkpoints(tmp_path, dspark={"tie_word_embeddings": True})
     sub = build_node(make_model(target, dspark, 2))
     fresh = _reload(sub.drafter, _drafter_weights(sub.drafter, drop=("model.lm_head.weight",)), target=sub.model)
     assert torch.equal(fresh.backbone.lm_head.weight, sub.drafter.backbone.embed_tokens.weight)
+    # the embedding's own matrix, not a copy of it
+    assert fresh.backbone.lm_head.weight is fresh.backbone.embed_tokens.weight
     assert fresh.backbone.lm_head is not sub.model.lm_head
     # shipping neither, its head would be the target's embedding; the untied target's head is another matrix
     neither = _drafter_weights(sub.drafter, drop=("model.embed_tokens.weight", "model.lm_head.weight"))

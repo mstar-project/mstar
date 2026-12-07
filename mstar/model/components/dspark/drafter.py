@@ -66,8 +66,8 @@ class DSpark:
         return module.requires_grad_(False).eval()
 
     def load(self, module: DSparkDrafter, *, device: torch.device, target: nn.Module | None = None) -> None:
-        """The checkpoint's weights into ``module`` (`DSparkDrafter.load_weights`), ``target`` the loaded model it
-        drafts for."""
+        """The checkpoint's weights into ``module`` (`DSparkDrafter.load_weights`). ``target``, the loaded model it
+        drafts for, lends its embedding or head where the checkpoint ships none or ships the target's own."""
         from mstar.model.loader.iterators import iter_safetensors_shards
 
         directory = self._weights_dir()
@@ -99,6 +99,13 @@ def _checkpoint_keys(directory: Path) -> set[str]:
 
     with safe_open(str(directory / "model.safetensors"), framework="pt", device="cpu") as f:
         return set(f.keys())
+
+
+def _same_bits(a: torch.Tensor, b: torch.Tensor) -> bool:
+    """Whether ``a`` and ``b`` are the same tensor bit for bit: dtype, shape, device and every element's bits."""
+    if (a.dtype, a.shape, a.device) != (b.dtype, b.shape, b.device):
+        return False
+    return torch.equal(a.contiguous().view(torch.uint8), b.contiguous().view(torch.uint8))
 
 
 class DSparkDrafter(nn.Module):
@@ -139,8 +146,9 @@ class DSparkDrafter(nn.Module):
     ) -> set[str]:
         """``(name, tensor)`` pairs under the checkpoint's ``names``, every parameter loaded from exactly its own
         tensors (`load_weights_into`, strict). A checkpoint's confidence head (adaptive verification, unused) is
-        skipped. A head the checkpoint ties to its own embedding is that embedding; an embedding or head it doesn't
-        ship at all is ``target``'s module."""
+        skipped. A head the checkpoint ties to its own embedding is that embedding's matrix. An embedding or head it
+        doesn't ship at all is ``target``'s module, and so is one it ships bit for bit equal to the target's (DeepSeek's
+        Qwen3-8B drafter ships both), so the node holds one copy."""
         from mstar.model.loader import LLAMA_STACKED_PARAMS
         from mstar.model.loader.base import load_weights_into
 
@@ -178,12 +186,19 @@ class DSparkDrafter(nn.Module):
 
         loaded = load_weights_into(self, weights, stacked_params=LLAMA_STACKED_PARAMS, name_remapper=rename,
                                    strict=True)
+        if target is not None:
+            # the target's own matrix, loaded again: each rank compares its own shards, and the same bits compute the
+            # same drafts whichever module holds them
+            borrowed += [
+                module for module in ("embed_tokens", "lm_head")
+                if module not in held and _same_bits(getattr(lm, module).weight, getattr(target, module).weight)
+            ]
         for module in borrowed:
             setattr(lm, module, getattr(target, module))
         if tied:
             lm.lm_head = held["lm_head"]
             # both shard the vocabulary alike, so the local embedding shard is the head's
-            lm.lm_head.weight.data.copy_(lm.embed_tokens.weight.data)
+            lm.lm_head.weight = lm.embed_tokens.weight
         return loaded
 
     def propose(self, anchor: torch.Tensor) -> torch.Tensor:
