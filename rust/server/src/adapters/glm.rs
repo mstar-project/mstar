@@ -19,7 +19,7 @@ use serde::Deserialize;
 use super::glm_reply::{self, ReplyParser, Tools};
 use super::*;
 use crate::generation_kwargs as gk;
-use crate::reply::{OutputParser, MAX_STOP_CHARS};
+use crate::reply::{check_stops, OutputParser};
 
 const FACTS_ENV: &str = "MSTAR_CHAT_TEMPLATE";
 
@@ -243,17 +243,7 @@ impl OpenAIAdapter for GlmChat {
                 .ok_or("stop must be a string or a list of strings")?,
             Some(_) => return Err("stop must be a string or a list of strings".to_string()),
         };
-        if stops.len() > 4 {
-            return Err(format!("stop takes at most 4 strings, got {}", stops.len()));
-        }
-        if stops.iter().any(String::is_empty) {
-            return Err("a stop string cannot be empty".to_string());
-        }
-        if stops.iter().any(|s| s.chars().count() > MAX_STOP_CHARS) {
-            return Err(format!(
-                "a stop string takes at most {MAX_STOP_CHARS} characters"
-            ));
-        }
+        check_stops(&stops, "stop")?;
         Ok(stops)
     }
 

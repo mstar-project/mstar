@@ -6,6 +6,7 @@ use serde_json::{json, Map, Value};
 use super::body::{self, Body};
 use crate::adapters::{chat_caps, py_type_name, py_value_repr, truthy, OpenAIAdapter};
 use crate::protocol::ChatCompletionRequest;
+use crate::reply::check_stops;
 use crate::translate::{self, Effort};
 
 type Inputs = std::collections::HashMap<(usize, usize), Option<String>>;
@@ -119,7 +120,7 @@ pub fn to_chat_request(
         chat.insert("clear_thinking".into(), Value::Bool(false));
     }
     chat.extend(output_config(get("output_config"), adapter)?);
-    // the chat's stop, which the adapter's stop check reads (`stop_strings`), as on chat
+    // the chat's stop, capped as the adapter caps it (`stop_strings`), with this field's name
     match body.get("stop_sequences").filter(|s| truthy(s)) {
         None => {}
         Some(Value::Array(items))
@@ -127,6 +128,8 @@ pub fn to_chat_request(
                 .iter()
                 .all(|s| s.as_str().is_some_and(|s| !s.is_empty())) =>
         {
+            let stops: Vec<String> = items.iter().filter_map(Value::as_str).map(str::to_string).collect();
+            check_stops(&stops, "stop_sequences")?;
             chat.insert("stop".into(), Value::Array(items.clone()));
         }
         Some(other) => {

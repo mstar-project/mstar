@@ -354,8 +354,8 @@ def test_tool_choice_maps_onto_chat(choice, want):
         {"type": "redacted_thinking", "data": "x"}]}, {"role": "user", "content": "go"}]), "redacted_thinking"),
     (_body(container="c1"), "container"),
     (_body(stop_sequences=["", "x"]), "stop_sequences"),
-    # the chat's stop check (adapter.stop_strings)
-    (_body(stop_sequences=[f"s{i}" for i in range(5)]), "stop takes at most 4 strings, got 5"),
+    # the chat's stop caps (adapters.check_stop_strings), naming the field sent
+    (_body(stop_sequences=[f"s{i}" for i in range(5)]), "stop_sequences takes at most 4 strings, got 5"),
     (_body(stop_sequences=["x" * 257]), "a stop string takes at most 256 characters"),
     (_body(tool_choice={"type": "tool"}), "name"),
     (_body(messages=[{"role": "tool", "content": "x"}]), "role"),

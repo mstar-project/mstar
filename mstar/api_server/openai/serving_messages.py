@@ -46,7 +46,7 @@ import time
 
 from mstar.api_server.openai import glm_chat, reply
 from mstar.api_server.openai._util import RawJSON, rid, sse
-from mstar.api_server.openai.adapters import ChatLimits
+from mstar.api_server.openai.adapters import ChatLimits, check_stop_strings
 from mstar.api_server.openai.protocol import ChatCompletionRequest
 from mstar.utils.threads import ThreadPool
 
@@ -125,8 +125,8 @@ def to_chat_request(body, *, limits: ChatLimits, counting: bool = False,
     if not isinstance(stops, list) or not all(isinstance(s, str) and s for s in stops):
         raise ValueError(f"stop_sequences must be a list of non-empty strings; got {stops!r}")
     if stops:
-        # the chat's stop, which the adapter's stop check reads (``stop_strings``), as on chat
-        chat["stop"] = stops
+        # the chat's stop, capped as the adapter caps it (``stop_strings``), with this field's name
+        chat["stop"] = check_stop_strings(stops, "stop_sequences")
     return ChatCompletionRequest(**chat)
 
 

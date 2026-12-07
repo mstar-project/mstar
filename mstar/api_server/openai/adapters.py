@@ -225,6 +225,20 @@ def _is_request_field(key: str) -> bool:
     return key in CHAT_REQUEST_FIELDS or key == LORA_ADAPTER_KWARG or is_server_knob(key)
 
 
+def check_stop_strings(stops: list[str], field: str) -> list[str]:
+    """``stops``, sent as the request field ``field`` (chat's ``stop``, Messages'
+    ``stop_sequences``), capped as OpenAI caps ``stop``: at most 4, none empty,
+    each of at most ``MAX_STOP_CHARS`` characters, as every token is matched
+    against each. mstar-server's ``check_stops``."""
+    if len(stops) > 4:
+        raise ValueError(f"{field} takes at most 4 strings, got {len(stops)}")
+    if "" in stops:
+        raise ValueError("a stop string cannot be empty")
+    if any(len(s) > MAX_STOP_CHARS for s in stops):
+        raise ValueError(f"a stop string takes at most {MAX_STOP_CHARS} characters")
+    return stops
+
+
 def _refuse_tool_calls(mk: dict) -> None:
     """Refuse a chat whose fields ``mk`` ask the model to call a tool, where no
     parser splits a call out of the reply: a client sent plain text takes it
@@ -1826,13 +1840,7 @@ class TextChatAdapter(OpenAIAdapter):
             stops = req.stop
         else:
             raise ValueError("stop must be a string or a list of strings")
-        if len(stops) > 4:
-            raise ValueError(f"stop takes at most 4 strings, got {len(stops)}")
-        if "" in stops:
-            raise ValueError("a stop string cannot be empty")
-        if any(len(s) > MAX_STOP_CHARS for s in stops):
-            raise ValueError(f"a stop string takes at most {MAX_STOP_CHARS} characters")
-        return stops
+        return check_stop_strings(stops, "stop")
 
 
 # Without a grammar the prompt can open a call but not hold its name to the tools offered: a name the
