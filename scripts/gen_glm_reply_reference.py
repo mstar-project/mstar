@@ -15,7 +15,7 @@ Three kinds of reply:
 The first two record what ``glm_chat.GlmReplyParser`` made of the reply. The
 third records it for the turn's own message, which is GLM's format and neither
 parser's; the script refuses to write a reference the Python parser reads
-otherwise. Then ``json_texts``: texts with what ``glm_chat.json_text`` reads
+otherwise. Then ``json_texts``: texts with what ``glm_arguments.json_text`` reads
 them as, which ``glm_reply.rs``'s ``json_text`` must read the same.
 ``test/modular/test_glm_chat.py`` checks that the checked-in file is what this
 writes, and reads the tool loop through each template on the chat route's own
@@ -135,7 +135,7 @@ STRUCTURED = [
              '</arg_value><arg_key>flag</arg_key><arg_value>"quoted"</arg_value><arg_key>pick</arg_key>'
              "<arg_value>NaN</arg_value></tool_call>"),
 ]
-# texts `glm_chat.json_text` reads, with what it reads them as, for glm_reply.rs's json_text
+# texts `glm_arguments.json_text` reads, with what it reads them as, for glm_reply.rs's json_text
 JSON_TEXTS = ["1", " 1 ", "-0", "01", "1.", ".5", "1e5", "1E+5", "1e400", "-1e400", "1e-400", "1.7976931348623157e308",
               "1.7976931348623159e308", "123456789012345678901234567890", "6.02e23", '"a"', '"\\ud800"',
               '"\\ud83d\\ude00"', '"\\ude00"', '"\\ud83d x"', '"\\\\ud800"', '"\\ud83d\\u0041"', "[1, 2]", "[1,]",
@@ -285,11 +285,11 @@ def cases() -> list[dict]:
 
 
 def json_texts() -> list[list]:
-    """``JSON_TEXTS``, each with what ``glm_chat.json_text`` reads it as (None: no JSON
-    both frontends read)."""
-    from mstar.api_server.openai import glm_chat
+    """``JSON_TEXTS``, each with what ``glm_arguments.json_text`` reads it as (None: no
+    JSON)."""
+    from mstar.model.glm_arguments import json_text
 
-    return [[text, glm_chat.json_text(text)] for text in JSON_TEXTS]
+    return [[text, json_text(text)] for text in JSON_TEXTS]
 
 
 def reference() -> str:

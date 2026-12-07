@@ -166,6 +166,7 @@ GLM_CASES = {
             ' {"ids": [-9223372036854775809, 123456789012345678901234567890], "x": 6.02e23,'
             ' "s": "\\u00e9 中文 \\ud83d\\ude00", "deep": ' + "[" * 300 + "]" * 300 + "}\n")}}]},
         {"role": "tool", "tool_call_id": "c1", "content": "ok"}]},
+    # a lone surrogate's escape and a number past a double are JSON, submitted alike for the renderer to read
     "arguments-lone-surrogate": {"model": "glm52", "messages": [
         {"role": "user", "content": "hi"},
         {"role": "assistant", "tool_calls": [{"function": {"name": "f", "arguments": '{"x": "\\ud800"}'}}]}]},
@@ -270,6 +271,31 @@ def test_a_glm_chat_reaches_the_backend_as_the_python_route_submits_it(case, glm
     assert _submission(sub["text"], sub["in"], sub["out"], sub["mk"], sub["parts"]) == \
         _python_submission(py.submitted[-1])
     assert not sub["files"]
+
+
+@pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])
+@pytest.mark.parametrize("where", ["tools", "arguments"])
+def test_a_number_json_does_not_have_is_refused_on_both(number, where, glm_servers):
+    """NaN and infinity in what the template reads as values: Python's json reads them, and the adapter refuses
+    them (`glm_chat.check_numbers`), as mstar-server refuses the body as no JSON. The words differ."""
+    import urllib.error
+    import urllib.request
+
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
+        "n": {"type": "number", "maximum": "NUMBER" if where == "tools" else 1}}}}}]
+    arguments = {"n": "NUMBER" if where == "arguments" else 1}
+    body = json.dumps({"model": "glm52", "tools": tools, "messages": [{"role": "user", "content": "go"}, {
+        "role": "assistant", "tool_calls": [{"id": "c", "type": "function", "function": {
+            "name": "f", "arguments": arguments}}]}, {"role": "tool", "tool_call_id": "c", "content": "ok"}]})
+    raw = body.replace('"NUMBER"', number).encode()
+    py = _python_answer("/v1/chat/completions", raw, [b"ok"], "stop")
+    port, _upload, stub = glm_servers["glm52"]
+    req = urllib.request.Request(f"http://127.0.0.1:{port}/v1/chat/completions", data=raw,
+                                 headers={"Content-Type": "application/json"})
+    with pytest.raises(urllib.error.HTTPError) as e:
+        urllib.request.urlopen(req, timeout=30)
+    assert (e.value.code, py.status, py.submitted) == (400, 400, [])
+    assert "is not a JSON number" in json.loads(py.data)["error"]["message"]
 
 
 @pytest.mark.parametrize("case, key, flat", [
@@ -382,8 +408,8 @@ class _GlmStub(_StubAPIServer):
 
 
 TIME_CALL = "<tool_call>get_time</tool_call>"
-# a call whose values JSON both frontends read go in as written, past 64 bits and serde's 128 levels; the
-# rest (a lone surrogate, 1e400, NaN, a JSON string) and a string-only value go in as text
+# a call's JSON values go in as written, past 64 bits, past a double, past serde's 128 levels and with a lone
+# surrogate's escape; the rest (NaN, a JSON string) and a string-only value go in as text
 PUT = {"type": "function", "function": {"name": "put", "parameters": {"type": "object", "properties": {
     "v": {}, "n": {"type": "number"}, "zip": {"type": "string"}, "s": {"type": "string"}, "u": {}, "big": {},
     "nan": {"type": "number"}, "q": {}, "w": {}, "e": {"type": "number"}, "z": {}, "long": {}}}}}

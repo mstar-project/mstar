@@ -503,12 +503,12 @@ fn string_only(types: &BTreeSet<String>) -> bool {
 /// A value's JSON in the arguments, from its text in the call
 /// (`glm_chat._arg_json`). The template writes a string bare and any other
 /// value as its JSON, so text that is such JSON ([`json_text`]) goes in as the
-/// model wrote it, digits and all, whatever the schema says of its type. Any
-/// other text is a string: text that is not JSON or not JSON both frontends
-/// read (`NaN`, `1e400`, a lone surrogate), a JSON string (the template would
-/// have written its text bare, so the quotes are the model's), and any text
-/// the schema allows only as a string ("94110" for a zip code). Either way the
-/// template writes it back as the model wrote it.
+/// model wrote it, digits, depth and escapes and all, whatever the schema says
+/// of its type. Any other text is a string: text that is not JSON (`NaN`,
+/// `Infinity`), a JSON string (the template would have written its text bare,
+/// so the quotes are the model's), and any text the schema allows only as a
+/// string ("94110" for a zip code). Either way the template writes it back as
+/// the model wrote it.
 pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
     if !string_only(&json_types(schema)) {
         if let Some(text) = json_text(raw).filter(|t| !t.starts_with('"')) {
@@ -519,11 +519,11 @@ pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
 }
 
 /// `text` as one JSON value, without the space around it, or None when it is
-/// not one both frontends read as the same value (`glm_chat.json_text`, which
-/// reads every text the same way): JSON as RFC 8259 writes it, nested to any
-/// depth, with no lone surrogate (not text, which serde refuses) and no number
-/// with a fraction or exponent past a double (`1e400`, which Python reads as
-/// infinity and serde refuses). Read without recursion, so no depth is a cap.
+/// not one (`glm_arguments.json_text`, which reads every text the same way):
+/// JSON as RFC 8259 writes it, nested to any depth, any number (`1e400` too)
+/// and any escape (a lone surrogate's `\ud800` too). Neither frontend reads
+/// the value in it, so what a reader would make of it is not asked. Read
+/// without recursion, so no depth is a cap.
 pub fn json_text(text: &str) -> Option<&str> {
     let b = text.as_bytes();
     let space = |i| json_space(b, i);
@@ -594,53 +594,30 @@ fn key(b: &[u8], i: usize) -> Option<usize> {
     (b.get(i) == Some(&b':')).then(|| json_space(b, i + 1))
 }
 
-/// The end of the JSON string that opens at `i`, if it holds text: each
-/// escaped surrogate in a pair.
+/// The end of the JSON string that opens at `i`: any escape RFC 8259 writes,
+/// a lone surrogate's `\ud800` too.
 fn string_end(b: &[u8], mut i: usize) -> Option<usize> {
     let hex = |at: usize| {
-        let digits = std::str::from_utf8(b.get(at..at + 4)?).ok()?;
-        u32::from_str_radix(digits, 16)
-            .ok()
-            .filter(|_| digits.bytes().all(|d| d.is_ascii_hexdigit()))
+        b.get(at..at + 4)
+            .is_some_and(|d| d.iter().all(u8::is_ascii_hexdigit))
     };
-    // where an escaped high surrogate ended, its low half due there
-    let mut high_end = None;
     i += 1;
     loop {
-        let c = *b.get(i)?;
-        let escaped = if c == b'\\' {
-            let code = match *b.get(i + 1)? {
-                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => None,
-                b'u' => Some(hex(i + 2)?),
+        match *b.get(i)? {
+            b'\\' => match *b.get(i + 1)? {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 2,
+                b'u' if hex(i + 2) => i += 6,
                 _ => return None,
-            };
-            Some((code, i + if code.is_some() { 6 } else { 2 }))
-        } else {
-            None
-        };
-        if let Some(due) = high_end.take() {
-            match escaped {
-                Some((Some(0xDC00..=0xDFFF), _)) if i == due => {}
-                _ => return None,
-            }
-        } else if let Some((Some(code), end)) = escaped {
-            match code {
-                0xD800..=0xDBFF => high_end = Some(end),
-                0xDC00..=0xDFFF => return None,
-                _ => {}
-            }
-        }
-        match (c, escaped) {
-            (_, Some((_, end))) => i = end,
-            (b'"', None) => return Some(i + 1),
-            (0..=0x1F, None) => return None,
+            },
+            b'"' => return Some(i + 1),
+            0..=0x1F => return None,
             _ => i += 1,
         }
     }
 }
 
-/// The end of the JSON number that starts at `i`; one with a fraction or an
-/// exponent must be finite as a double.
+/// The end of the JSON number that starts at `i`, any number RFC 8259 writes
+/// (`1e400` too).
 fn number_end(text: &str, start: usize) -> Option<usize> {
     let b = text.as_bytes();
     let digits = |mut i: usize| {
@@ -656,7 +633,6 @@ fn number_end(text: &str, start: usize) -> Option<usize> {
     } else {
         digits(i)?
     };
-    let integer = i;
     if b.get(i) == Some(&b'.') {
         i = digits(i + 1)?;
     }
@@ -666,9 +642,6 @@ fn number_end(text: &str, start: usize) -> Option<usize> {
             i += 1;
         }
         i = digits(i)?;
-    }
-    if i > integer && !text[start..i].parse::<f64>().is_ok_and(f64::is_finite) {
-        return None;
     }
     Some(i)
 }
@@ -1038,10 +1011,9 @@ mod tests {
                 json!(20.0),
             ),
             (json!({"type": "integer"}), "[1, 2]", json!([1, 2])),
-            // not JSON both frontends read: a string, which the template writes back bare
+            // not JSON: a string, which the template writes back bare (1e400 is JSON: the next test)
             (json!({"type": "number"}), "NaN", json!("NaN")),
             (json!({}), "Infinity", json!("Infinity")),
-            (json!({"type": "number"}), "1e400", json!("1e400")),
             (json!({}), r#""\ud800""#, json!(r#""\ud800""#)),
             // a JSON string: the template writes a string bare, so its quotes are the model's
             (json!({}), r#""quoted""#, json!(r#""quoted""#)),
@@ -1105,8 +1077,14 @@ mod tests {
                 r#"["\ud83d\ude00", "中文"]"#,
             ),
             (json!({}), &deep, &deep),
-            (json!({}), r#"["\ud800"]"#, r#""[\"\\ud800\"]""#),
-            (json!({}), "[1e400]", r#""[1e400]""#),
+            (json!({}), r#"["\ud800"]"#, r#"["\ud800"]"#),
+            (json!({}), "[1e400]", "[1e400]"),
+            (
+                json!({}),
+                r#"{"\udc00": [-1e999]}"#,
+                r#"{"\udc00": [-1e999]}"#,
+            ),
+            (json!({"type": "number"}), "1e400", "1e400"),
         ] {
             let t = tools(
                 json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}]),
@@ -1122,9 +1100,10 @@ mod tests {
     }
 
     /// `json_text` reads each of the reference's `json_texts` as
-    /// `glm_chat.json_text` does, and random texts from JSON's pieces as JSON
-    /// exactly when serde reads them to finite numbers and text (serde's own
-    /// 128-level limit aside: its verdict is taken at depths it reads).
+    /// `glm_arguments.json_text` does, and random texts from JSON's pieces as
+    /// JSON exactly when serde reads them as JSON's grammar, a lone surrogate
+    /// and a number past a double too (serde's own 128-level limit aside: its
+    /// verdict is taken at depths it reads).
     #[test]
     fn json_text_reads_as_pythons_and_as_serde() {
         let reference: Value =
@@ -1149,9 +1128,9 @@ mod tests {
         let mut read = 0;
         for _ in 0..20000 {
             let text: String = (0..next(13)).map(|_| frags[next(frags.len())]).collect();
-            // serde refuses a lone surrogate and a number past a double; Python
-            // reads both, and json_text neither
-            let want = serde_json::from_str::<Value>(&text)
+            // JSON's grammar, as serde reads it without making values of it: a lone
+            // surrogate and a number past a double are JSON too
+            let want = serde_json::from_str::<&serde_json::value::RawValue>(&text)
                 .ok()
                 .map(|_| text.trim_matches([' ', '\t', '\n', '\r']));
             assert_eq!(json_text(&text), want, "{text:?}");

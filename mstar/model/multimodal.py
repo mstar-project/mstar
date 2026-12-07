@@ -28,6 +28,7 @@ from jinja2 import TemplateError
 from mstar.conductor.request_info import FINAL_PREFILL, WalkStep
 from mstar.graph.base import GraphEdge, GraphNode, GraphSection, Loop, Parallel, Sequential
 from mstar.graph.special_destinations import EMIT_TO_CLIENT
+from mstar.model.glm_arguments import arguments_values, json_text
 from mstar.model.keys import MIXED, PREFILL_TEXT
 
 if TYPE_CHECKING:
@@ -164,22 +165,20 @@ def render_glm_chat(
 def glm_messages(messages):
     """``messages`` with each past call's ``arguments`` as the object GLM's template iterates. Both chat
     frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), read here
-    for both by ``glm_chat.arguments_values``: each value as the template writes the model's own text back, so a
-    call sent back as it came renders as the model wrote it, every digit, level and space of each value."""
-    from mstar.api_server.openai.glm_chat import arguments_values, json_text
-
+    for both by ``glm_arguments.arguments_values``: each value as the template writes the model's own text back,
+    so a call sent back as it came renders as the model wrote it, every digit, level and escape of each value."""
     if not isinstance(messages, list):
         return messages
     out = []
     for m in messages:
         calls = m.get("tool_calls") if isinstance(m, dict) else None
         if isinstance(calls, list):
-            m = {**m, "tool_calls": [_read_call(c, arguments_values, json_text) for c in calls]}
+            m = {**m, "tool_calls": [_read_call(c) for c in calls]}
         out.append(m)
     return out
 
 
-def _read_call(call, arguments_values, json_text):
+def _read_call(call):
     fn = call.get("function") if isinstance(call, dict) else None
     if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
         return call

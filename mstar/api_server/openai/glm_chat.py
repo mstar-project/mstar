@@ -12,8 +12,9 @@ from __future__ import annotations
 
 import json
 import math
-import re
 import uuid
+
+from mstar.model.glm_arguments import json_text
 
 THINK_START, THINK_END = "<think>", "</think>"
 CALL_START, CALL_END = "<tool_call>", "</tool_call>"
@@ -66,12 +67,13 @@ def template_messages(messages) -> list[dict]:
 
 
 def check_numbers(value) -> None:
-    """Refuses an integer past 64 bits in what the template reads as values
-    (the tools, arguments a client sends as an object): mstar-server reads
-    one as a float, so the two frontends would render it differently. A float
-    is a float on both, however large (glm.rs reads the literals, as
-    ``wide_integer``). Arguments sent as text, as every reply gives them,
-    stay text to the renderer, so their numbers are never read here."""
+    """Refuses what the two frontends would read apart in what the template
+    reads as values (the tools, arguments a client sends as an object): an
+    integer past 64 bits, which mstar-server reads as a float (glm.rs reads
+    the literals, as ``wide_integer``), and NaN or infinity (``1e400``), which
+    Python's json reads and mstar-server refuses as no JSON. Any other float
+    is the same double on both. Arguments sent as text, as every reply gives
+    them, stay text to the renderer, so their numbers are never read here."""
     stack = [value]
     while stack:
         v = stack.pop()
@@ -81,6 +83,8 @@ def check_numbers(value) -> None:
             stack.extend(v)
         elif isinstance(v, int) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
             raise ValueError("integers in messages and tools must be within 64 bits")
+        elif isinstance(v, float) and not math.isfinite(v):
+            raise ValueError(f"{v} in messages or tools is not a JSON number")
 
 
 def _call_for_template(call) -> dict:
@@ -139,138 +143,18 @@ def _json_types(schema) -> set[str]:
 def _arg_json(raw: str, schema) -> str:
     """A value's JSON in the arguments, from its text in the call. The template
     writes a string bare and any other value as its JSON, so text that is such
-    JSON (`json_text`) goes in as the model wrote it, digits and all, whatever
-    the schema says of its type. Any other text is a string: text that is not
-    JSON or not JSON both frontends read (``NaN``, ``1e400``, a lone
-    surrogate), a JSON string (the template would have written its text bare,
-    so the quotes are the model's), and any text the schema allows only as a
-    string ("94110" for a zip code). Either way the template writes it back
-    as the model wrote it."""
+    JSON (`json_text`) goes in as the model wrote it, digits, depth and escapes
+    and all, whatever the schema says of its type. Any other text is a string:
+    text that is not JSON (``NaN``, ``Infinity``), a JSON string (the template
+    would have written its text bare, so the quotes are the model's), and any
+    text the schema allows only as a string ("94110" for a zip code). Either
+    way the template writes it back as the model wrote it."""
     types = _json_types(schema)
     if not (types and types <= {"string", "null"}):
         text = json_text(raw)
         if text is not None and not text.startswith('"'):
             return text
     return json.dumps(raw, ensure_ascii=False)
-
-
-# the space JSON takes around a value, and its tokens
-_SPACE = re.compile(r"[ \t\n\r]*+")
-_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"')
-_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*+)(\.[0-9]++)?+([eE][+-]?[0-9]++)?+")
-_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)")
-_SURROGATE = re.compile("[\ud800-\udfff]")
-
-
-def json_text(text: str) -> str | None:
-    """``text`` as one JSON value, without the space around it, or None when it
-    is not one both frontends read as the same value: JSON as RFC 8259 writes
-    it, nested to any depth, with no lone surrogate (not text, which
-    mstar-server refuses) and no number with a fraction or exponent past a
-    double (``1e400``, which Python reads as infinity and mstar-server
-    refuses). Read without recursion, as ``glm_reply.rs``'s ``json_text``
-    reads it."""
-    start = _SPACE.match(text).end()
-    end = _value_end(text, start)
-    return text[start:end] if end >= 0 and _SPACE.match(text, end).end() == len(text) else None
-
-
-def arguments_values(text: str) -> dict:
-    """A call's arguments, JSON text `json_text` reads as an object, as the
-    chat template reads them back: each member's key, and its value as the
-    template writes the model's own text back. The template writes a string
-    bare and any other value through ``tojson``, so a string is its text and
-    any other value its own JSON text as written, which the template, as a
-    string, writes bare too: digits, depth and spacing as the model wrote them,
-    which Python's json would write back in its own form. A key given twice is
-    there once, its last value, as JSON readers take it."""
-    i = _SPACE.match(text, 1).end()  # past the {
-    values: dict = {}
-    while not text.startswith("}", i):
-        key = _STRING.match(text, i)
-        i = _SPACE.match(text, _SPACE.match(text, key.end()).end() + 1).end()  # past the :
-        end = _value_end(text, i)
-        value = text[i:end]
-        values[json.loads(key.group())] = json.loads(value) if value.startswith('"') else value
-        i = _SPACE.match(text, end).end()
-        if text.startswith(",", i):
-            i = _SPACE.match(text, i + 1).end()
-    return values
-
-
-def _value_end(text: str, i: int) -> int:
-    """Where the JSON value that starts at ``i`` ends (`json_text`'s), or -1."""
-    closers: list[str] = []  # what closes each bracket open around i
-    while True:
-        # a value starts at i
-        c = text[i:i + 1]
-        if c in ("{", "["):
-            i = _SPACE.match(text, i + 1).end()
-            closer = "}" if c == "{" else "]"
-            if text.startswith(closer, i):
-                i += 1
-            else:
-                closers.append(closer)
-                if closer == "}" and (i := _key(text, i)) < 0:
-                    return -1
-                continue
-        elif c == '"':
-            m = _STRING.match(text, i)
-            if m is None or not _is_text(m.group()):
-                return -1
-            i = m.end()
-        elif m := _NUMBER.match(text, i):
-            if (m.group(1) or m.group(2)) and not math.isfinite(float(m.group())):
-                return -1
-            i = m.end()
-        elif text.startswith(("true", "null"), i):
-            i += 4
-        elif text.startswith("false", i):
-            i += 5
-        else:
-            return -1
-        # the value ends at i, and with it each bracket it closes
-        while True:
-            if not closers:
-                return i
-            i = _SPACE.match(text, i).end()
-            c = text[i:i + 1]
-            if c == ",":
-                i = _SPACE.match(text, i + 1).end()
-                if closers[-1] == "}" and (i := _key(text, i)) < 0:
-                    return -1
-                break
-            if c != closers[-1]:
-                return -1
-            closers.pop()
-            i += 1
-
-
-def _key(text: str, i: int) -> int:
-    """Where the value of the object member whose key starts at ``i`` starts, or -1."""
-    m = _STRING.match(text, i)
-    if m is None or not _is_text(m.group()):
-        return -1
-    i = _SPACE.match(text, m.end()).end()
-    return _SPACE.match(text, i + 1).end() if text.startswith(":", i) else -1
-
-
-def _is_text(string: str) -> bool:
-    """Whether a JSON string literal holds text: each surrogate in a pair."""
-    if _SURROGATE.search(string):
-        return False
-    high_end = -1  # where an escaped high surrogate ended, its low half due there
-    for m in _ESCAPE.finditer(string):
-        code = int(m.group(1), 16) if m.group(1) else -1
-        if high_end >= 0:
-            if m.start() != high_end or not 0xDC00 <= code <= 0xDFFF:
-                return False
-            high_end = -1
-        elif 0xD800 <= code <= 0xDBFF:
-            high_end = m.end()
-        elif 0xDC00 <= code <= 0xDFFF:
-            return False
-    return high_end < 0
 
 
 def _partial_tag(text: str, tags) -> int:
