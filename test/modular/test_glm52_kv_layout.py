@@ -116,3 +116,35 @@ def test_max_tokens_past_the_window_its_prompt_leaves_is_a_400(tmp_path, monkeyp
     assert [body.status for body in failed] == ([400] if past else []), f"max_tokens {fits + past}"
     if not past:
         _dispatched(sent)
+
+
+_MTP = pytest.mark.parametrize(
+    "kwargs", [{}, {"dsa_long_context": True, "max_seq_len": 8192}], ids=["dense", "dsa"],
+)
+
+
+@_MTP
+@pytest.mark.parametrize("asked", [False, True], ids=["no_max_tokens", "max_tokens"])
+def test_under_mtp_a_request_runs_to_the_room_two_verify_blocks_leave(tmp_path, monkeypatch, kwargs, asked):
+    """MTP decode stops two verify blocks short of the window. A request that names no max_tokens is capped there,
+    at the most a max_tokens may ask, so its reply ends on its count ("length") and not on the device's stop short
+    of a cap the window sized ("stop")."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.context_limit() - 2 * 4 + 1 - PROMPT
+    request_kwargs = {"max_output_tokens": room} if asked else {}
+
+    new_request = _dispatched(_conduct(model, _preprocess(model, request_kwargs), tmp_path, monkeypatch))
+
+    assert new_request.request_info.max_tokens == room
+    # the prefill emits the first token
+    assert new_request.loop_caps["decode_loop"] == room - 1
+
+
+@_MTP
+def test_under_mtp_a_max_tokens_past_the_room_is_a_400(kwargs):
+    """process_prompt refuses it, in the data worker, rather than the reply being cut short of it."""
+    model = _model(mtp_num_draft_tokens=3, **kwargs)
+    room = model.context_limit() - 2 * 4 + 1 - PROMPT
+
+    with pytest.raises(ValueError, match=f"GLM-5.2 with MTP emits at most {room} tokens"):
+        model.process_prompt("hello", ["text"], ["text"], max_output_tokens=room + 1)

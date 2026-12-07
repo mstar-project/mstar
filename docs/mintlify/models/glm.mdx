@@ -213,7 +213,7 @@ A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The mod
 
 ## Limits {#limits}
 
-- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window gets a 400, and under MTP so does one past the room the prompt leaves.
+- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves, and a `max_tokens` past that room gets a 400. Under MTP the room ends two verify blocks short of the window, as the next step may be running when one stops.
 - With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens on GLM-5.2 and 1M on GLM-5.3-Flash in the [long-context override](#long-context), where a request is admitted only once its whole footprint fits. With MTP there too, the draft passes attend densely and the MTP layer's seed pass selects.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.

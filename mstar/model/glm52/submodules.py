@@ -44,6 +44,7 @@ from mstar.model.submodule_base import (
     NodeInputs,
     TokenStop,
 )
+from mstar.model.utils import mtp_output_room
 
 logger = logging.getLogger(__name__)
 
@@ -356,10 +357,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         return self.config.max_seq_len if self.config.dsa_long_context else self.config.index_topk
 
     def _budget(self, info: CurrentForwardPassInfo) -> int:
-        """The most tokens a request emits under MTP: its max_tokens, held to what fits before the context limit with
-        two verify blocks to spare, since every verify step writes a whole block and the next may already be
-        running when the stop lands."""
-        room = self._context_limit() - info.step_metadata[PROMPT_LEN] - 2 * self.mtp_block
+        """The most tokens a request emits under MTP: its max_tokens, held to the room its prompt leaves."""
+        room = mtp_output_room(self._context_limit(), self.mtp_block, info.step_metadata[PROMPT_LEN])
         return min(info.max_tokens, room)
 
     def preprocess(

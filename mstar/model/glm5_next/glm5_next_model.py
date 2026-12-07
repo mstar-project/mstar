@@ -61,8 +61,10 @@ from mstar.model.utils import (
     check_loaded,
     load_snapshot_tokenizer,
     long_context_kwargs,
+    mtp_output_room,
     process_weights_after_loading,
     read_fp8_block_quant_config,
+    refuse_past_mtp_room,
     resolve_checkpoint,
 )
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
@@ -366,16 +368,11 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             )
         n = input_ids.numel()
         block = self.config.mtp_num_draft_tokens + 1
-        budget = kwargs.get("max_output_tokens")
-        if block > 1 and budget is not None:
-            # MTP decode stops two blocks short of the window (_mtp_check_stop), so a max_tokens
+        if block > 1:
+            # MTP decode stops two blocks short of the window (_mtp_stops), so a max_tokens
             # past that is refused here rather than cut short
-            room = self.config.context_limit - 2 * block + 1 - n
-            if budget > room:
-                raise ValueError(
-                    f"max_tokens={budget} after a {n}-token prompt: GLM-5.3-Flash with MTP "
-                    f"emits at most {room} tokens after it"
-                )
+            max_tokens = kwargs.get("max_output_tokens")
+            refuse_past_mtp_room("GLM-5.3-Flash", max_tokens, self.config.context_limit, block, n)
         prompt = Span("ids", "prefill", n, n, "text_inputs")
         layouts = {
             # an entry kept a decode step; the latents' storage adds what a verify block writes past it
@@ -419,10 +416,17 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
 
     def get_max_output_tokens(self, **model_kwargs):
         # A request that names none runs as far as the decode loop can, and the conductor fits
-        # it to the room its prompt leaves. One that names more than the context, which a
+        # it to the room its prompt leaves: window - prompt + 1 tokens, the most a max_tokens may
+        # ask too, since the reply's last token takes no position. Under MTP that room is
+        # `mtp_output_room`, once process_prompt has measured the prompt, so the reply ends there
+        # on its count, as at a max_tokens. One that names more than the context, which a
         # one-token prompt's window holds, is refused by the conductor: its decode loop cap is
         # past max_iters.
-        return normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.config.context_limit)
+        kwargs = normalize_generation_kwargs(model_kwargs)
+        limit, block = self.config.context_limit, self.config.mtp_num_draft_tokens + 1
+        if block > 1 and PROMPT_LEN in kwargs:
+            limit = mtp_output_room(limit, block, kwargs[PROMPT_LEN])
+        return kwargs.get("max_output_tokens", limit)
 
     def request_kwargs(self) -> frozenset[str]:
         return frozenset({"max_output_tokens", *SAMPLING_KEYS})

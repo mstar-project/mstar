@@ -55,6 +55,7 @@ from mstar.model.submodule_base import (
     ModelInputsFromEngine,
     NodeInputs,
 )
+from mstar.model.utils import mtp_output_room
 from mstar.utils.h2d import PinnedStager
 
 logger = logging.getLogger(__name__)
@@ -791,5 +792,5 @@ class Glm5NextLLMSubmodule(ARNodeSubmodule):
         the cache, rejected rows as holes, and the cache holds ``k + 1`` rows for each token of
         the context; under dsa_long_context the next admit takes the rejected rows back, so the
         cache holds the context and the block in flight."""
-        full = prompt_len + count + 2 * self.mtp_block > self.config.context_limit
+        full = count >= mtp_output_room(self.config.context_limit, self.mtp_block, prompt_len)
         return is_eos or count >= max_tokens or full
