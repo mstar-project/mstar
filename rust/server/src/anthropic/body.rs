@@ -28,13 +28,14 @@ pub struct Body {
 pub fn parse(bytes: &[u8]) -> Result<Body, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| crate::translate::json(bytes).err().unwrap_or_default())?;
     let raw: &RawValue = serde_json::from_str(text).map_err(|e| e.to_string())?;
+    let read = Read(text);
     let mut inputs = HashMap::new();
-    let Some(top) = members(raw)? else {
-        return Ok(Body { json: value(raw)?, inputs });
+    let Some(top) = read.members(raw)? else {
+        return Ok(Body { json: read.value(raw)?, inputs });
     };
     let mut body = Map::new();
     for (key, raw) in top {
-        let v = if key == "messages" { messages(raw, &mut inputs)? } else { value(raw)? };
+        let v = if key == "messages" { read.messages(raw, &mut inputs)? } else { read.value(raw)? };
         body.insert(key, v);
     }
     Ok(Body { json: Value::Object(body), inputs })
@@ -42,67 +43,87 @@ pub fn parse(bytes: &[u8]) -> Result<Body, String> {
 
 type Inputs = HashMap<(usize, usize), Option<String>>;
 
-fn messages(raw: &RawValue, inputs: &mut Inputs) -> Result<Value, String> {
-    let Some(items) = items(raw)? else { return value(raw) };
-    let mut out = Vec::with_capacity(items.len());
-    for (i, raw) in items.into_iter().enumerate() {
-        let Some(fields) = members(raw)? else {
-            out.push(value(raw)?);
-            continue;
-        };
-        let mut message = Map::new();
-        for (key, raw) in fields {
-            let v = if key == "content" { content(i, raw, inputs)? } else { value(raw)? };
-            message.insert(key, v);
-        }
-        out.push(Value::Object(message));
-    }
-    Ok(Value::Array(out))
-}
+/// The body's text, each of its values read apart, an error in one placed in
+/// the body as serde places one in the whole.
+struct Read<'a>(&'a str);
 
-fn content(i: usize, raw: &RawValue, inputs: &mut Inputs) -> Result<Value, String> {
-    let Some(blocks) = items(raw)? else { return value(raw) };
-    let mut out = Vec::with_capacity(blocks.len());
-    for (j, raw) in blocks.into_iter().enumerate() {
-        let Some(fields) = members(raw)? else {
-            out.push(value(raw)?);
-            continue;
-        };
-        let mut block = Map::new();
-        for (key, raw) in fields {
-            let v = if key == "input" && raw.get().starts_with('{') {
-                inputs.insert((i, j), canonical(raw.get())?);
-                Value::Object(Map::new())
-            } else {
-                value(raw)?
+impl<'a> Read<'a> {
+    fn messages(&self, raw: &'a RawValue, inputs: &mut Inputs) -> Result<Value, String> {
+        let Some(items) = self.items(raw)? else { return self.value(raw) };
+        let mut out = Vec::with_capacity(items.len());
+        for (i, raw) in items.into_iter().enumerate() {
+            let Some(fields) = self.members(raw)? else {
+                out.push(self.value(raw)?);
+                continue;
             };
-            block.insert(key, v);
+            let mut message = Map::new();
+            for (key, raw) in fields {
+                let v = if key == "content" { self.content(i, raw, inputs)? } else { self.value(raw)? };
+                message.insert(key, v);
+            }
+            out.push(Value::Object(message));
         }
-        out.push(Value::Object(block));
+        Ok(Value::Array(out))
     }
-    Ok(Value::Array(out))
-}
 
-/// `raw` as a `Value`, refused as `translate::json` refuses a body.
-fn value(raw: &RawValue) -> Result<Value, String> {
-    if let Some(token) = crate::protocol::wide_integer(raw.get().as_bytes()) {
-        return Err(crate::translate::out_of_range(token));
+    fn content(&self, i: usize, raw: &'a RawValue, inputs: &mut Inputs) -> Result<Value, String> {
+        let Some(blocks) = self.items(raw)? else { return self.value(raw) };
+        let mut out = Vec::with_capacity(blocks.len());
+        for (j, raw) in blocks.into_iter().enumerate() {
+            let Some(fields) = self.members(raw)? else {
+                out.push(self.value(raw)?);
+                continue;
+            };
+            let mut block = Map::new();
+            for (key, raw) in fields {
+                let v = if key == "input" && raw.get().starts_with('{') {
+                    inputs.insert((i, j), canonical(raw.get())?);
+                    Value::Object(Map::new())
+                } else {
+                    self.value(raw)?
+                };
+                block.insert(key, v);
+            }
+            out.push(Value::Object(block));
+        }
+        Ok(Value::Array(out))
     }
-    serde_json::from_str(raw.get()).map_err(|e| e.to_string())
-}
 
-fn items(raw: &RawValue) -> Result<Option<Vec<&RawValue>>, String> {
-    if !raw.get().starts_with('[') {
-        return Ok(None);
+    /// `raw` as a `Value`, refused as `translate::json` refuses a body.
+    fn value(&self, raw: &RawValue) -> Result<Value, String> {
+        if let Some(token) = crate::protocol::wide_integer(raw.get().as_bytes()) {
+            return Err(crate::translate::out_of_range(token));
+        }
+        serde_json::from_str(raw.get()).map_err(|e| self.placed(raw, e))
     }
-    serde_json::from_str(raw.get()).map(Some).map_err(|e| e.to_string())
-}
 
-fn members(raw: &RawValue) -> Result<Option<Vec<(String, &RawValue)>>, String> {
-    if !raw.get().starts_with('{') {
-        return Ok(None);
+    fn items(&self, raw: &'a RawValue) -> Result<Option<Vec<&'a RawValue>>, String> {
+        if !raw.get().starts_with('[') {
+            return Ok(None);
+        }
+        serde_json::from_str(raw.get()).map(Some).map_err(|e| self.placed(raw, e))
     }
-    serde_json::from_str::<Members>(raw.get()).map(|m| Some(m.0)).map_err(|e| e.to_string())
+
+    fn members(&self, raw: &'a RawValue) -> Result<Option<Vec<(String, &'a RawValue)>>, String> {
+        if !raw.get().starts_with('{') {
+            return Ok(None);
+        }
+        serde_json::from_str::<Members>(raw.get()).map(|m| Some(m.0)).map_err(|e| self.placed(raw, e))
+    }
+
+    /// `e`, serde's error reading `raw`, at its line and column in the body.
+    fn placed(&self, raw: &RawValue, e: serde_json::Error) -> String {
+        let message = e.to_string();
+        let at = format!(" at line {} column {}", e.line(), e.column());
+        let Some(what) = message.strip_suffix(&at).filter(|_| e.line() > 0) else {
+            return message;
+        };
+        // raw is a slice of the body, which starts on the body's line `line` after `column` bytes
+        let before = &self.0[..raw.get().as_ptr() as usize - self.0.as_ptr() as usize];
+        let line = before.matches('\n').count() + e.line();
+        let column = e.column() + if e.line() == 1 { before.len() - before.rfind('\n').map_or(0, |n| n + 1) } else { 0 };
+        format!("{what} at line {line} column {column}")
+    }
 }
 
 /// An object's members in order, a key written twice once, at its first place
@@ -403,5 +424,18 @@ mod tests {
         let body = parse(twice.as_bytes()).unwrap();
         assert_eq!((body.json["model"].clone(), body.inputs[&(0, 0)].clone()), (serde_json::json!("a"), Some(r#"{"a": 1}"#.into())));
         assert!(parse(b"{\"messages\": [}").is_err());
+    }
+
+    #[test]
+    fn an_error_in_a_value_read_apart_is_placed_in_the_body_as_serde_places_it() {
+        for text in [
+            "{\"model\": \"m\", \"temperature\": 1e400, \"messages\": []}",
+            "{\"model\": \"m\",\n  \"messages\": [{\"role\": \"user\",\n \"content\": \"\\ud800 x\"}]}",
+            "{\"messages\": [{\"role\": \"user\", \"content\": [{\"type\": \"text\",\n\n   \"text\": [1, 2e999]}]}]}",
+            "{\"messages\": [{\"role\": \"assistant\", \"content\": [{\"type\": \"tool_use\", \"input\": [\n 1e400]}]}]}",
+        ] {
+            let whole = serde_json::from_str::<Value>(text).unwrap_err().to_string();
+            assert_eq!(parse(text.as_bytes()).err(), Some(whole), "{text}");
+        }
     }
 }
