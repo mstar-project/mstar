@@ -194,6 +194,9 @@ class DSparkDrafter(nn.Module):
                 if module not in held and _same_bits(getattr(lm, module).weight, getattr(target, module).weight)
             ]
         for module in borrowed:
+            # Its own module and that module's weight refer to each other (the weight's weight_loader is bound to the
+            # module), so only the cycle collector would free the copy, after warmup: it goes now.
+            del (held[module] if module in held else getattr(lm, module)).weight
             setattr(lm, module, getattr(target, module))
         if tied:
             lm.lm_head = held["lm_head"]
