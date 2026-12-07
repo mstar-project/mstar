@@ -25,7 +25,6 @@ from qwen3_dspark_cpu import (  # noqa: E402
     VOCAB,
     build_node,
     decode,
-    dense_target,
     engine,
     forced_drafts,
     make_model,
@@ -422,16 +421,6 @@ def test_a_checkpoints_mask_embedding_is_refused_not_ignored(ckpt):
 
 
 # ── the decoder pieces ──
-
-
-def test_taps_are_the_streams_entering_their_layers(ckpt):
-    target, _ = ckpt
-    lm = build_node(make_model(target)).model
-    ids = [3, 1, 4, 1, 5]
-    hidden, taps = dense_target(lm, ids, (0, 2))
-    embed = lm.embed(torch.tensor(ids)).double()
-    assert torch.equal(taps[:, :32], embed)
-    assert not torch.allclose(taps[:, 32:], embed)
 
 
 def test_run_layers_returns_the_streams_entering_the_tapped_layers():
