@@ -434,7 +434,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
         # A request that names none runs as far as the decode loop can, and the conductor fits
         # it to the room its prompt leaves. One that names more than the context, which a
         # one-token prompt's window holds, is refused by the conductor: its decode loop cap is
-        # past max_iters. A deployment's own budget (`max_output_tokens`) is the conductor's.
+        # past max_iters.
         return normalize_generation_kwargs(model_kwargs).get("max_output_tokens", self.config.context_limit)
 
     def request_kwargs(self) -> frozenset[str]:
