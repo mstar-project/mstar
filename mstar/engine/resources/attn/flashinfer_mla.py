@@ -192,9 +192,9 @@ class FlashInferMLAWrapper:
 
         FlashInfer's MLA planner picks the kernel's grid from the queries a row averages: pairs
         of CTAs past 64 (tokens x heads), single CTAs up to it. A replay launches the grid its
-        graph was captured on, so a plan for fewer tokens laid its work out for the other grid
-        and left rows unwritten (8 heads a rank: 128 tokens or fewer in a 16-row bucket). Planned
-        on the capture's tokens and rows, each plan gets the capture's grid.
+        graph was captured on, and work laid out for the other grid leaves rows unwritten (at 8
+        heads a rank, 128 tokens or fewer in a 16-row bucket captured on 256). Planned on the
+        capture's tokens and rows, each plan gets the capture's grid.
         """
         tokens = int(qo_indptr[-1])
         if self._captured_tokens is None:

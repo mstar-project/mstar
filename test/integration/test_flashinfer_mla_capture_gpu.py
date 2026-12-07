@@ -73,8 +73,8 @@ def _captured(rows: int, tokens: int):
     pytest.param(16, 256, [25] * 6, id="six-prompts-and-padding-rows"),
     pytest.param(16, 256, [25] * 5, id="five-prompts-and-padding-rows"),
     pytest.param(16, 256, [7] * 16, id="every-row-real"),
-    # plans the other grid too, but its one work tile lands on the first CTA pair and comes out
-    # right on either: the grid check is what refuses it
+    # without the tail row this one plans the other grid too and still comes out right, its one work tile
+    # landing on the first CTA pair: only the planned grid tells (test/modular/test_flashinfer_mla_gates.py)
     pytest.param(1, 64, [8], id="one-short-prompt"),
 ])
 def test_a_replan_for_fewer_tokens_replays_as_it_runs_eager(rows, tokens, lens):
