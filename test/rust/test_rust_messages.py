@@ -417,6 +417,9 @@ REQUEST_CASES = {
         _chat(messages=_called('{"x": 1e400, "y": 2}'))),
     "past-a-double-elsewhere": (json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "1e400").encode(),
         "the request body is not JSON: 1e400 is out of range"),
+    "past-a-double-a-key-drops": (_sent_back('{"a": 1}').replace(
+        b'"max_tokens"', b'"metadata": {"user_id": 1e400}, "metadata": {"user_id": "u"}, "max_tokens"'),
+        _chat(messages=_called('{"a": 1}'))),
     # past an input object, an integer past 64 bits is refused: mstar-server would read it as a float
     "integer-past-64-bits-elsewhere": (
         json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "18446744073709551617").encode(),
