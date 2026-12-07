@@ -1909,6 +1909,7 @@ class GlmChatAdapter(TextChatAdapter):
         if tools:
             mk["tools"] = tools
         glm_chat.check_numbers([mk["messages"], tools])
+        glm_chat.check_numbers(template_kwargs, integers=False)
         if forced is not None:
             # GLM-5.3's prompt ends inside <think>: an empty reasoning, as the template
             # renders a turn without one

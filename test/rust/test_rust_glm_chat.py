@@ -274,17 +274,20 @@ def test_a_glm_chat_reaches_the_backend_as_the_python_route_submits_it(case, glm
 
 
 @pytest.mark.parametrize("number", ["NaN", "Infinity", "-Infinity", "1e400"])
-@pytest.mark.parametrize("where", ["tools", "arguments"])
+@pytest.mark.parametrize("where", ["tools", "arguments", "switch", "nested switch"])
 def test_a_number_json_does_not_have_is_refused_on_both(number, where, glm_servers):
-    """NaN and infinity in what the template reads as values: Python's json reads them, and the adapter refuses
-    them (`glm_chat.check_numbers`), as mstar-server refuses the body as no JSON. The words differ."""
+    """NaN and infinity in what the template reads as values or switches: Python's json reads them, and the
+    adapter refuses them (`glm_chat.check_numbers`), as mstar-server refuses the body as no JSON. The words
+    differ."""
     import urllib.error
     import urllib.request
 
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
         "n": {"type": "number", "maximum": "NUMBER" if where == "tools" else 1}}}}}]
     arguments = {"n": "NUMBER" if where == "arguments" else 1}
-    body = json.dumps({"model": "glm52", "tools": tools, "messages": [{"role": "user", "content": "go"}, {
+    switches = {"clear_thinking": "NUMBER"} if where == "switch" else \
+        {"chat_template_kwargs": {"clear_thinking": "NUMBER"}} if where == "nested switch" else {}
+    body = json.dumps({"model": "glm52", "tools": tools, **switches, "messages": [{"role": "user", "content": "go"}, {
         "role": "assistant", "tool_calls": [{"id": "c", "type": "function", "function": {
             "name": "f", "arguments": arguments}}]}, {"role": "tool", "tool_call_id": "c", "content": "ok"}]})
     raw = body.replace('"NUMBER"', number).encode()

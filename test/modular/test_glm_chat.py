@@ -395,15 +395,18 @@ def test_an_integer_past_64_bits_the_template_reads_as_a_value_is_refused(body, 
 
 
 @pytest.mark.parametrize("number", [float("nan"), float("inf"), float("-inf")])
-@pytest.mark.parametrize("where", ["tools", "arguments"])
+@pytest.mark.parametrize("where", ["tools", "arguments", "switch", "nested switch"])
 def test_nan_or_infinity_the_template_reads_as_a_value_is_refused(number, where, tmp_path):
     """Python's json reads NaN, Infinity and 1e400, mstar-server refuses the body as no JSON: both refuse."""
     tools = [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
         "n": {"type": "number", "maximum": number if where == "tools" else 1}}}}}]
     messages = [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
         {"function": {"name": "f", "arguments": {"n": number if where == "arguments" else 1}}}]}]
+    switches = {"clear_thinking": number} if where == "switch" else \
+        {"chat_template_kwargs": {"clear_thinking": number}} if where == "nested switch" else {}
     with pytest.raises(ValueError, match="is not a JSON number"):
-        adapters.get_adapter("glm52").chat_to_request(_chat(tools=tools, messages=messages), tmp_path, LIMITS)
+        adapters.get_adapter("glm52").chat_to_request(
+            _chat(tools=tools, messages=messages, **switches), tmp_path, LIMITS)
 
 
 def test_a_float_is_a_float_however_large(tmp_path):
@@ -915,6 +918,12 @@ def test_a_call_sent_back_renders_as_the_model_wrote_it_through_the_checkpoints_
             "</tool_call>")
     reply = "Calling.</think>" + call.format(written)
     message = _message(adapters.get_adapter(model).make_output_parser(ChatCompletionRequest(**body)), reply)
+    # the client gets JSON as the model wrote it, and anything else, or what the schema allows only as a
+    # string, as a string
+    text = glm_chat.json_text(written)
+    a = written if schema != {"type": "string"} and text is not None and not text.startswith('"') else \
+        json.dumps(written, ensure_ascii=False)
+    assert message["tool_calls"][0]["function"]["arguments"] == f'{{"a": {a}, "b": 7}}'
     history = {**body, "messages": [*body["messages"], message,
                                     {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"], "content": "ok"}]}
     whole = gen["rendered"](tok, model, history, generation=True)

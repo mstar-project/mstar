@@ -1043,9 +1043,8 @@ mod tests {
 
     #[test]
     fn a_value_goes_into_the_arguments_as_the_model_wrote_it() {
-        // the same cases as test_glm_chat.py's WRITTEN: every digit and level of
-        // it, with no cap of our own; only what JSON both frontends read can't
-        // carry is a string
+        // the same cases as test_glm_chat.py's WRITTEN: every digit, level and
+        // escape of it, with no cap of our own
         let deep = format!("{}{}", "[".repeat(20000), "]".repeat(20000));
         for (schema, raw, want) in [
             (json!({}), "18446744073709551617", "18446744073709551617"),
