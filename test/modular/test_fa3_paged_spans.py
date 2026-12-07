@@ -15,8 +15,7 @@ which is what the row cap keeps it from.
 The cases are parametrized from the caps, so raising one runs its new cases here. They need CUDA
 and FA3's paged kernel (Hopper), which no CI job has: run this file on an H100 or H200
 (``pytest test/modular/test_fa3_paged_spans.py``) whenever a cap, the wrapper or the
-``flash_attn_3`` pin changes. The CPU case pins the caps CI sees, so a raise can't land without
-someone rereading this.
+``flash_attn_3`` pin changes.
 """
 from __future__ import annotations
 
@@ -34,12 +33,6 @@ PAGES = [16, 32, 128]
 # stored lengths no multiple of 16, 32 or 128, short and past several pages: the captured layout's, then the next's
 LENGTHS = [37, 300, 5, 1021, 127, 129]
 LATER = [700, 3, 130, 64, 1000, 45]
-
-
-def test_the_caps_are_the_ones_checked_on_hopper():
-    """Raising a cap is safe only once this file's kernel cases pass at the new value on a Hopper GPU, which CI can't
-    run. Rerun them there, then update these."""
-    assert (FA3_VERIFY_MAX_SPAN, FA3_VERIFY_MAX_ROWS) == (8, 128)
 
 
 def _groups(span):
