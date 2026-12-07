@@ -35,8 +35,11 @@ def test_try_send_bytes_refuses_a_full_peer_and_loses_nothing():
         received.extend(dst.get_all_new_messages())
     assert received == list(range(sent))               # each exactly once, in order
 
-    assert src.try_send_bytes("dst", encode("again"))  # drained: it takes more
+    # libzmq's send reads the peer's "drained" notice at most every 1-3 ms, so the room shows up a moment late
     deadline = time.time() + 5
+    while not src.try_send_bytes("dst", encode("again")):  # drained: it takes more
+        assert time.time() < deadline, "the drained peer never took more"
+        time.sleep(0.001)
     late: list = []
     while not late and time.time() < deadline:
         late = dst.get_all_new_messages()

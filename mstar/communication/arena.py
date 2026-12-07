@@ -44,7 +44,7 @@ still reads its peers' arenas, so it mixes with entities that have one.
 
 Selection: ``create_tensor_communication_manager`` builds this manager for
 the SHM protocol; the file transport it extends is its spill path. See
-:doc:`environment_variables` for the knobs.
+``docs/mintlify/environment_variables.mdx#communication`` for the knobs.
 """
 
 from __future__ import annotations
