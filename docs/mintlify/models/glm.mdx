@@ -99,8 +99,8 @@ resources:
     # 11 latent planes (512 wide) and 11 index planes (384 wide), bf16: 19.7 KB a token
     # (21.5 KB with MTP's planes). 8960 x 128 = one 1M-token request and ~100k tokens of
     # others, ~22.6 GB/rank (24.7 with MTP). A request reserves its prompt and max_tokens here
-    # when it is admitted, one with no max_tokens the whole window, and one with no room waits
-    # at admission.
+    # when it is admitted, and two verify blocks with MTP, one with no max_tokens the whole
+    # window, and one with no room waits at admission.
     max_num_pages: 8960
 # A prompt's first chunk up to 4096 tokens replays a captured bucket. A longer chunk, and every
 # later one, runs eager and compiles its kernels on first use, so prompts of 6k, 12.5k and 20k
@@ -127,8 +127,9 @@ resources:
   kv:
     # 78 latent planes (576 wide) and 21 index planes (128 wide), bf16: 95 KB a token
     # (97 KB with MTP's). 2304 x 128 = one 256k window and ~33k tokens of others, ~28 GB/rank.
-    # A request reserves its prompt and max_tokens here when it is admitted, one with no
-    # max_tokens the whole window, and one with no room waits at admission.
+    # A request reserves its prompt and max_tokens here when it is admitted, and two verify
+    # blocks with MTP, one with no max_tokens the whole window, and one with no room waits at
+    # admission.
     max_num_pages: 2304
 # A prompt's first chunk to 4096 tokens replays a captured bucket. A longer chunk, and every later
 # one, runs eager and compiles on first use (6k to 20k tokens here).
@@ -214,7 +215,7 @@ A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The mod
 
 ## Limits {#limits}
 
-- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves. On `glm5_next`, a `max_tokens` past the window gets a 400, and under MTP so does one past the room the prompt leaves.
+- Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves, and a `max_tokens` past that room gets a 400. Under MTP the room ends two verify blocks short of the window, as the next step may be running when one stops.
 - With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens on GLM-5.2 and 1M on GLM-5.3-Flash in the [long-context override](#long-context), where a request is admitted only once its whole footprint fits. With MTP there too, the draft passes attend densely and the MTP layer's seed pass selects.
 - With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
 - With MTP drafting, GLM-5.3 keys no prompt for prefix reuse yet. A hit would reuse the MTP layer's row for a cached page's last token, which holds the token after the page as the first request had it, and a 482k-token multikey case once answered wrong with both on. Above one rank only the prompt is keyed, not the reply. GLM-5.2 keys nothing.
