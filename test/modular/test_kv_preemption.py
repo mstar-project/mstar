@@ -2149,9 +2149,26 @@ def test_a_request_neither_the_host_nor_the_device_can_cover_is_short_of_its_foo
 
     # the 4 pages it grows into, less the 1 page of room
     assert not outcome.ok and outcome.reason.pages_short == 3, "r took a page its move had no room for"
+    # the refusal read as one page asked of a room that had it
+    assert "available 1 " in outcome.reason.message and "turns guaranteed, which needs 3 pages more than the room" in (
+        outcome.reason.message
+    )
     assert _preempt(kv, "r", 3, droppable=lambda rid: False) == Victims(["r"], [], []) and _offload(kv, "r"), (
         "r had no way off the device"
     )
+
+
+def test_a_pre_admit_due_a_host_reservation_is_refused_for_it_and_not_for_a_guarantee():
+    """A pre-admit grows no host reservation, so `_cover_move` refuses it whenever one is due, though the host and
+    the device have room. Its refusal said the host had none and the request turned guaranteed."""
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(64)
+    _running(kv, "r", 2, arrival=0, rebuildable=False)
+
+    outcome = kv._alloc("r", "main", 2 * PAGE_SIZE + 1, undoable=True)
+
+    assert not outcome.success and "its host reservation has to grow" in outcome.error.message
+    assert "turns guaranteed" not in outcome.error.message and "r" not in kv._guaranteed
 
 
 def test_a_request_short_of_its_guarantee_returns_from_the_host_while_newer_guaranteed_prompts_keep_arriving():

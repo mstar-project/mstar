@@ -5684,6 +5684,13 @@ class KVManager(AttentionResource):
                         # short of nothing, since exec admits the step again and may evict.
                         room = self._room_for(request_id)
                         self._ran_short[request_id] = ShortGrant(room, room + pages_short, bool(short))
+                    # A guarantee is short of room for every page its request grows into, not of the pages asked for.
+                    # A pre-admit moves no host reservation, so `_cover_move` refuses it whenever one is due.
+                    why = "" if not short else (
+                        "; its host reservation has to grow, which a pre-admit leaves to the step's admit" if undoable
+                        else f"; the host has no room for its move, so it turns guaranteed, which needs {short} pages "
+                        "more than the room"
+                    )
                     return AllocResult(
                         success=False,
                         error=AllocationFailed(
@@ -5693,7 +5700,7 @@ class KVManager(AttentionResource):
                             message=(
                                 f"Not enough free pages: requested {num_new_pages}, "
                                 f"available {available} for request {request_id}, "
-                                f"label {label}."
+                                f"label {label}{why}."
                             ),
                         )
                     )
