@@ -24,6 +24,8 @@ The `misaki` G2P (grapheme-to-phoneme) package turns text into phonemes. One GPU
 
 Text input needs Python 3.12 for the `misaki` pronunciation packages. On Python 3.13 or later, send precomputed `phonemes`. The commands also download the spaCy tagger that English text needs.
 
+Install `misaki[ja]>=0.9.4` for the Japanese voices and `misaki[zh]>=0.9.4` for the Mandarin ones. The Spanish, French, Hindi, Italian and Portuguese voices get their phonemes from espeak-ng, and English falls back to it for words outside its dictionary. `misaki[en]>=0.9.4` bundles espeak-ng (GPL), so install it for either. Without it, `/v1/audio/voices` leaves out those five languages' voices and a text request for one gets a 400. English text still works but skips the words its dictionary lacks.
+
 <a id="run-kokoro"></a>
 <a id="configs"></a>
 
@@ -74,14 +76,12 @@ Request knobs (on `/v1/audio/speech` the non-OpenAI ones go in `extra_body`):
 | `lang_code` | the voice's prefix | G2P language: `a` American English, `b` British, `e` Spanish, `f` French, `h` Hindi, `i` Italian, `p` Portuguese, `j` Japanese, `z` Mandarin. |
 | `phonemes` | none | Skip G2P and synthesize this phoneme string. |
 
-Install `misaki[ja]>=0.9.4` for Japanese or `misaki[zh]>=0.9.4` for Mandarin. Install `misaki[en]>=0.9.4` for the English espeak-ng fallback. Without that fallback, Kokoro can skip English words outside its pronunciation dictionary.
-
 Deployment `model_kwargs` (see the comments in `configs/kokoro.yaml`):
 
 | Knob | Default | Effect |
 |---|---|---|
 | `lang_code` | per voice | Fixes the G2P language for every request. |
-| `espeak_fallback` | `true` | `false` skips espeak-ng even when it is installed. |
+| `espeak_fallback` | `true` | `false` turns off the English espeak-ng fallback even when it is installed. The other espeak-ng languages still use it. |
 | `default_voice` | `af_heart` | The voice when a request names none. |
 | `chunk_target_phonemes`, `first_chunk_target_phonemes` | 200, 80 | Sentence packing. A short first chunk gives early first audio. |
 | `text_buckets` | 8 sizes, 32 to 512 phonemes | Phoneme counts captured as CUDA graphs at startup. |

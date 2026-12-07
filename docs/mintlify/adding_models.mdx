@@ -76,7 +76,7 @@ audio_output = GraphNode(
 
 ### Async partitions and streaming {#advanced-async-partitions-and-streaming}
 
-A producer and a consumer in different partitions advance independently. Declare the partitions in `get_partitions`, connect them in `get_partition_topology` and give the producer a `StreamingGraphEdge`. [Stream between partitions](/contributing/graph-and-nodes#streaming) shows Orpheus's.
+A producer and a consumer in different partitions advance independently. Declare the partitions in `get_partitions`, connect them in `get_partition_topology` and give the producer a `StreamingGraphEdge`. [Stream between partitions](/contributing/graph-and-nodes#streaming) shows Orpheus's. When the consumer has to keep pace with the producer, [let the producer choose the consumer’s walk](/contributing/graph-and-nodes#producer-triggered-walks).
 
 <PartitionsFigure caption="Orpheus’s partitions from get_partitions, joined by its streaming edge." />
 
@@ -184,6 +184,37 @@ Set `autocast=True` only for a node whose reference numbers depend on autocast�
 When the module is only part of the node, pass its path in the node as `at`, for example `at="model"`, because the policy’s globs name paths in the node. The engine applies the policy to the returned module and refuses a tensor that loaded narrower than the policy gives it, such as an fp32 island loaded in bf16.
 </Accordion>
 
+Load the checkpoint with `load_weights(module, source, device=device)` from `mstar.model.loader`, not `load_state_dict`. `source` is a safetensors file or a Hugging Face checkpoint directory, sharded or not. `load_weights` streams the checkpoint’s `(name, tensor)` pairs into the module’s own `load_weights(weights)` method, which returns the names of the parameters it filled.
+
+In that module, return a `CheckpointRules` from `checkpoint_rules()` to say how checkpoint names map to parameters, and load through its `load` method. It calls `load_hf_weights`, which also skips the `rotary_emb` buffers Hugging Face checkpoints carry. Each `StackedParamRule` sends one checkpoint key to a shard of a fused parameter, such as `q_proj`, `k_proj` and `v_proj` to `qkv_proj`. `LLAMA_STACKED_PARAMS` holds the rules for Llama-style attention and MLP projections. `remap` renames a key, or drops it by returning `None`. [LoRA adapters](/contributing/state-contract#lora-pool) are placed by the same rules, so they land where the checkpoint’s weights do. Orpheus’s LLM:
+
+```python
+import torch
+from mstar.engine.precision import materialize
+from mstar.model.loader import LLAMA_STACKED_PARAMS, CheckpointRules, load_weights
+
+# in the Model, building the LLM node for get_submodule
+with torch.device("meta"):
+    language_model = OrpheusForCausalLM(self.config, comm_group=tp_group)
+language_model = materialize(language_model, precision, device, at="model")
+load_weights(language_model, local_dir, device=device)
+
+# on OrpheusForCausalLM
+def checkpoint_rules(self):
+    return CheckpointRules(stacked_params=tuple(LLAMA_STACKED_PARAMS))
+
+def load_weights(self, weights):
+    return self.checkpoint_rules().load(self, weights)
+```
+
+A checkpoint key that matches no parameter is logged, not refused. Compare the returned names with `named_parameters()` and raise on a gap, as Orpheus’s `load_weights` does after tying its head to the embedding.
+
+Each parallel linear layer’s `weight_loader` copies only its rank’s slice of a tensor, and a parameter without a `weight_loader` gets a plain copy. The same `load_weights` therefore loads a node on one GPU and a tensor-parallel shard of it.
+
+<Accordion title="Quantized checkpoints">
+The loader refuses a quantized checkpoint unless the model loads its format. A model that knows only unquantized weights would otherwise load fp8 values unscaled, drop the scales and serve garbage. The loader reads the format from `quantization_config` in `config.json`, ModelOpt’s `hf_quant_config.json`, AutoGPTQ’s `quantize_config.json` or AutoAWQ’s `quant_config.json`. It also refuses a part of a quantized weight, such as `weight_scale_inv` or `qweight`, that no parameter takes. A model that loads a format itself names its `quant_method` in `quant_methods`, as GLM-5.2 and GLM-5.3-Flash pass `quant_methods=("fp8",)` to `load_weights`.
+</Accordion>
+
 ### Batch rows and capture forwards {#step-5}
 
 <Note>
@@ -202,7 +233,7 @@ The three options below matter only after the port works.
 
 <a id="device-loop-back"></a>
 <Accordion title="Device loop-back">
-A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `DeclaredTokenDecoder` already declares it. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
+A decode loop normally routes each sampled token back to its node as a tensor. Setting `device_loopback = DeviceLoopback(walk, signal, sampler, buffer)` on the submodule keeps the token on the GPU instead, and the next step reads it off the sampler. `SampledTokenDecoder` declares it for its decode walk, so every node on it takes the loop-back unless it sets `device_loopback = None`, as Canary-Qwen, Command A+ and Orpheus do. A node on another base declares its own, as Whisper, MiniCPM-o and Qwen3-Omni's Thinker do. `MSTAR_DEVICE_LOOPBACK=0` turns it off.
 </Accordion>
 
 <a id="piecewise-cuda-graphs-capturing-an-inner-loop"></a>
@@ -218,8 +249,7 @@ Use the same model name everywhere you register it:
 - `MODEL_REGISTRY` in [mstar/model/registry.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/registry.py) takes the module path and class name, so the class is imported only when it is served.
 - `HF_MODELS` in the same file takes the Hugging Face checkpoint, if the model downloads one.
 - `DEFAULT_CONFIGS` in [mstar/cli/main.py](https://github.com/mstar-project/mstar/blob/main/mstar/cli/main.py) takes the deployment YAML, so `mstar serve <name>` finds it.
-- A table in `docs/models.rst` takes the name in its first column.
-- `docs/mintlify/models.mdx` takes a row in the matrix, and the model's page in the Models group takes a recipe section. Add a card in `docs/mintlify/snippets/model-cards-data.jsx` too.
+- `docs/mintlify/models.mdx` takes a row in the [matrix](/models#matrix) with the name in its first column, and the model's page in the Models group takes a recipe section. Add a card in `docs/mintlify/snippets/model-cards-data.jsx` too.
 
 `test/modular/test_model_registration.py` checks the first four, and `test/ci/test_model_recipes.py` checks the docs.
 
@@ -306,6 +336,12 @@ Install the model’s dependencies and make the checkpoint available. Start `mst
 Verify a single row against the checkpoint, two unequal rows against single-row results, and eager execution against captured execution. Exercise the last chunk and request teardown.
 
 <a id="node-hooks"></a>
+<a id="placement-and-graph-construction"></a>
+<a id="resource-declarations-and-admission"></a>
+<a id="request-preparation-planning-and-output"></a>
+<a id="input-preparation-and-batch-selection"></a>
+<a id="step-execution-and-capture"></a>
+<a id="completion-and-teardown"></a>
 
 ## Hook reference {#model-hooks}
 
