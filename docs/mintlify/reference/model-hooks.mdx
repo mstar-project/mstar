@@ -92,6 +92,8 @@ Signatures omit the bound instance. The worker loads weights only for nodes assi
 
 - `prompt_tokens(tensors: NameToTensorList, kv_layout: dict[str, dict[str, LabelLayout]]) → int`. Return the number of prompt positions reported in usage, including media positions.
 
+- `session_node(model_kwargs: Mapping[str, Any]) → str | None`. Return the node whose session store this request reads or writes, or None when the request names no session. No request is routed to a replica by its session, so the API server refuses one that names a session when that node runs on more than one replica.
+
 - `prompt_lora_adapters() → frozenset[str]`. Return the adapter names intake may select. Each must be configured at startup.
 
 - `walk_plan(partition_name: str, input_modalities: list[str], output_modalities: list[str], input_signals: dict[str, list[TensorPointerInfo]], model_kwargs: dict) → list[WalkStep]`. At ingest, return ordered WalkStep objects for the named partition. An empty list skips this partition. ValueError refuses the request.
@@ -200,9 +202,9 @@ A row is one request’s contribution to a step. The worker selects the rows bef
 
 The first three hooks run on the GPU thread right after the forward. The worker then launches the next step, and the stop checks read host copies of this step’s outputs after that.
 
-- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
+- `after_forward(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. Run work that batches across the step's rows, such as watermarking each row's audio, once per step. It runs inside the step, after the forward and before the step's state is checked and committed and before any row's `postprocess`. The engine calls it only when a node overrides it. `outputs` is the forward's own output, padding rows included. Under a captured replay, change its tensors in place and never rebind or drop an entry. `request_infos` and `inputs` hold the real rows in step order. The step's state handles are open, and a `Value` written here is declared `ArrayStep(eager_add=True)`, which a resident walk and a region's step can't declare. A node with this hook repeats no walk, since a repeat runs no host work between replays. Raising here fails the step, as a raise in the forward does, and under TP it must raise on every rank or on none. `piecewise_runners` are the node's captured regions, so this work can replay a capture too.
 
-- `after_forward(outputs: BatchedModelOutput, request_infos: dict[int, CurrentForwardPassInfo], inputs: list[NodeInputs], piecewise_runners: Mapping[str, PiecewiseAcceleratorGraphRunner] | None=None) → None`. Once per step, after the forward and before the step’s state is checked and committed: modify the forward’s output in place, for work that batches across the step’s requests. `request_infos` and `inputs` hold the real rows, in step order. The step’s state handles are open, and a `Value` written here is declared `ArrayStep(eager_add=True)`, which a resident walk and a region’s step can’t declare. A node with this hook repeats no walk, since a repeat runs no host work between replays. Raising here fails the step, and under TP it must raise on every rank or on none.
+- `filter_batched_output(request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]]) → dict[str, list[torch.Tensor]]`. Return only the output keys that belong to this request after a fixed-shape captured forward.
 
 - `postprocess(request_id: str, request_info: CurrentForwardPassInfo, outputs: dict[str, list[torch.Tensor]], inputs: NodeInputs | None=None, **kwargs)`. Modify the row’s output mapping in place on the GPU thread. Return no value.
 
