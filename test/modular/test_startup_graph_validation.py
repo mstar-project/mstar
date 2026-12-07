@@ -861,11 +861,26 @@ _INKLING2_TEXT = {
 }
 
 
+# and its vision_config
+_INKLING2_VISION = {
+    "text_hidden_size": 2304, "native_patch_size": 20, "adapter_merge_size": 2, "projection_hidden_dim": 4096,
+    "projector_bias": False, "hidden_size": 1024, "num_hidden_layers": 23, "num_attention_heads": 16,
+    "mlp_ratio": 4.0, "posemb_grid_size": 32, "layer_norm_eps": 1e-05,
+}
+
+
 def _inkling2(name, model_kwargs, tmp_path, monkeypatch):
+    from mstar.model.inkling2.components.vision import Inkling2VisionConfig
     from mstar.model.inkling2.config import Inkling2Config
     from mstar.model.inkling2.inkling2_model import Inkling2Model
-    (tmp_path / "config.json").write_text(json.dumps({"text_config": _INKLING2_TEXT, "eos_token_id": 200006}))
-    return _bare(Inkling2Model, config=Inkling2Config.from_hf(tmp_path))
+    from mstar.model.multimodal import vision_encoder
+    from mstar.model.multimodal_decoder import MediaIntake
+    raw = {"text_config": _INKLING2_TEXT, "vision_config": _INKLING2_VISION, "eos_token_id": 200006}
+    (tmp_path / "config.json").write_text(json.dumps(raw))
+    return _bare(
+        Inkling2Model, config=Inkling2Config.from_hf(tmp_path), vision_config=Inkling2VisionConfig.from_hf(raw),
+        media=(MediaIntake("image", vision_encoder(), 200054, None),),
+    )
 
 
 def _ripple(name, model_kwargs, tmp_path, monkeypatch):
