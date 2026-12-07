@@ -30,12 +30,12 @@ from test_rust_glm_chat import (
     _pieces,
     _python_answer,
     _python_side,
+    _python_submission,
     _rust_answer,
     _translated_alike,
 )
 
 from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, ChatLimits
-from mstar.api_server.openai.glm_chat import MAX_ARG_DEPTH
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
 
@@ -99,6 +99,24 @@ CONVERSATION = [
         {"type": "text", "text": "and Rome?"}]},
 ]
 
+def _sent_back(input_text: str) -> bytes:
+    """A Messages body, as the client's bytes, sending back a call whose input is ``input_text``."""
+    body = _body(messages=[{"role": "user", "content": "go"}, {"role": "assistant", "content": [
+        {"type": "tool_use", "id": "t1", "name": "nest", "input": "INPUT"}]}, {"role": "user", "content": [
+            {"type": "tool_result", "tool_use_id": "t1", "content": "ok"}]}])
+    return json.dumps(body).replace('"INPUT"', input_text).encode()
+
+
+def _called(arguments: str) -> list:
+    """The chat messages ``_sent_back`` asks for, its call's arguments ``arguments``."""
+    return [{"role": "user", "content": "go"}, {"role": "assistant", "content": None, "tool_calls": [
+        {"id": "t1", "type": "function", "function": {"name": "nest", "arguments": arguments}}]},
+        {"role": "tool", "tool_call_id": "t1", "content": "ok"}]
+
+
+DEEP_INPUT = ('{"id": 18446744073709551617, "n": -9223372036854775809, "d": ' + "[" * 300 + "]" * 300
+              + ', "big": 123456789012345678901234567890}')
+
 # name: (Messages body, the chat it asks for or its refusal)
 REQUEST_CASES = {
     "conversation": (_body(
@@ -119,7 +137,7 @@ REQUEST_CASES = {
                         {
                             "id": "toolu_1",
                             "type": "function",
-                            "function": {"name": "get_weather", "arguments": {"zip": "75001", "city": "Paris"}},
+                            "function": {"name": "get_weather", "arguments": '{"zip": "75001", "city": "Paris"}'},
                         },
                     ],
                 },
@@ -173,7 +191,7 @@ REQUEST_CASES = {
                             "type": "function",
                             "function": {
                                 "name": "ToolSearch",
-                                "arguments": {"query": "select:WebFetch", "max_results": 1},
+                                "arguments": '{"query": "select:WebFetch", "max_results": 1}',
                             },
                         },
                     ],
@@ -203,7 +221,7 @@ REQUEST_CASES = {
                         {
                             "id": "t1",
                             "type": "function",
-                            "function": {"name": "ToolSearch", "arguments": {}},
+                            "function": {"name": "ToolSearch", "arguments": "{}"},
                         },
                     ],
                 },
@@ -287,7 +305,7 @@ REQUEST_CASES = {
         _chat(messages=[
             {"role": "user", "content": "look at chart.png"},
             {"role": "assistant", "content": None, "tool_calls": [
-                {"id": "t1", "type": "function", "function": {"name": "Read", "arguments": {}}}]},
+                {"id": "t1", "type": "function", "function": {"name": "Read", "arguments": "{}"}}]},
             {"role": "tool", "tool_call_id": "t1", "content": "chart.png\n" + IMAGE_REMOVED}])),
     "unknown-block": (_body(messages=[{"role": "user", "content": [{"type": "audio"}]}]),
         "a user message takes text, image, document and tool_result blocks; got 'audio'"),
@@ -378,6 +396,23 @@ REQUEST_CASES = {
     # with no LoRA served, any model name runs the model (with LoRA: test_..._lora_served)
     "any-model-without-lora": (_body(model="no-such-adapter"),
         _chat("no-such-adapter")),
+    # a call sent back: its input as Python's json writes it back, the object the template renders, whatever
+    # form the client's json gave it, past 64 bits and serde's 128 levels too (anthropic/body.rs)
+    "tool-use-input-in-any-form": (_sent_back(
+        '{"a":[1,2.50],"x":6.02e23,"y":1e5,"z":-0,"w":-0.0,"s":"\\u00e9\\n\\u0001\\/","k":1,"k":{"b":null},"e":{}}'),
+        _chat(messages=_called(
+            '{"a": [1, 2.5], "x": 6.02e+23, "y": 100000.0, "z": 0, "w": -0.0, "s": "é\\n\\u0001/", "k": {"b": null}, '
+            '"e": {}}'))),
+    "tool-use-input-past-64-bits-and-serdes-depth": (_sent_back(DEEP_INPUT), _chat(messages=_called(DEEP_INPUT))),
+    "tool-use-input-lone-surrogate": (_sent_back('{"s": "\\ud800"}'),
+        "a tool_use block's input holds a lone surrogate, which is not text"),
+    "tool-use-input-past-a-double": (_sent_back('{"x": 1e400}'), "the request body is not JSON: 1e400 is out of range"),
+    # past an input object, an integer past 64 bits is refused: mstar-server would read it as a float
+    "integer-past-64-bits-elsewhere": (
+        json.dumps(_body(metadata={"user_id": "u"})).replace('"u"', "18446744073709551617").encode(),
+        "the request body is not JSON: 18446744073709551617 is out of range"),
+    "input-not-an-object-past-64-bits": (_sent_back("[18446744073709551617]"),
+        "the request body is not JSON: 18446744073709551617 is out of range"),
 }
 
 
@@ -448,7 +483,7 @@ COUNT_CASES = {
                         {
                             "id": "toolu_1",
                             "type": "function",
-                            "function": {"name": "get_weather", "arguments": {"zip": "75001", "city": "Paris"}},
+                            "function": {"name": "get_weather", "arguments": '{"zip": "75001", "city": "Paris"}'},
                         },
                     ],
                 },
@@ -608,15 +643,12 @@ REPLY_CASES = {
     "forced-tool": ("glm5_next", {"tools": [TOOL], "tool_choice": {"type": "tool", "name": "get_weather"}},
                     "<arg_key>city</arg_key><arg_value>Rome</arg_value></tool_call>", "stop", True),
     "max-tokens": ("glm5_next", {"max_tokens": 4}, "still reasoning", "length", False),
-    # 127 levels parse alone but not inside the input object, as mstar-server reads JSON: the value is a string
-    "value-too-deep": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key><arg_value>"
-                       + "[" * 127 + "]" * 127 + "</arg_value></tool_call>", "stop", False),
-    "value-at-the-depth-cap": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
-                               "<arg_value>" + "[" * MAX_ARG_DEPTH + "]" * MAX_ARG_DEPTH + "</arg_value></tool_call>",
-                               "stop", False),
-    # a number past 64-bit integers, which the chat refuses when the call comes back: a string
-    "number-past-64-bits": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
-                            "<arg_value>[1, 6.02e23]</arg_value></tool_call>", "stop", False),
+    # a value goes out as the model wrote it: past serde's 128 levels, past 64 bits, in its own number form
+    "value-past-serdes-depth": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
+                                "<arg_value>" + "[" * 300 + "]" * 300 + "</arg_value></tool_call>", "stop", False),
+    "numbers-as-written": ("glm52", {"tools": [ANY_TOOL]}, "x</think><tool_call>nest<arg_key>v</arg_key>"
+                           "<arg_value>[1, 6.02e23, 1e5, 18446744073709551617, -0]</arg_value></tool_call>", "stop",
+                           False),
 }
 
 
@@ -640,10 +672,11 @@ def test_a_message_reply_comes_back_as_python_wrote_it(case, servers):
                 assert (_folded(answer), outcomes) == whole[stream], (size, stream)
 
 
-@pytest.mark.parametrize("value", ["6.02e23", "123456789012345678901234567890", "-9223372036854775809"])
-def test_a_call_with_a_number_past_64_bits_comes_back_through_the_chat(value, servers):
-    """The chat refuses a number past 64-bit integers in history, so a call the model wrote one into carries it as a
-    string: the client's next turn, which sends the call back, is served on both frontends."""
+@pytest.mark.parametrize("value", ["6.02e23", "123456789012345678901234567890", "-9223372036854775809",
+                                   "[" * 300 + "]" * 300])
+def test_a_call_comes_back_through_the_chat_as_both_frontends_render_its_input(value, servers):
+    """A call goes out as the model wrote it, a number past 64 bits and a value past serde's 128 levels too, and
+    the client's next turn, which sends it back, is served on both frontends with the same prompt."""
     port, stub = servers["glm52"]
     body = _body(tools=[ANY_TOOL])
     stub.reply, stub.finish, stub.ends_early, stub.fail_after = _pieces(
@@ -651,13 +684,14 @@ def test_a_call_with_a_number_past_64_bits_comes_back_through_the_chat(value, se
         False, None
     (status, message), _, _ = _rust_answer(port, stub, "/v1/messages", body)
     [call] = [block for block in message["content"] if block["type"] == "tool_use"]
-    assert (status, call["input"]) == (200, {"v": value})
+    assert (status, call["input"]) == (200, {"v": json.loads(value)})
     turn = {**body, "messages": [*body["messages"], {"role": "assistant", "content": message["content"]}, {
         "role": "user", "content": [{"type": "tool_result", "tool_use_id": call["id"], "content": "done"}]}]}
     stub.reply = _pieces("x</think>Done.", None)
-    (status, _), _, _ = _rust_answer(port, stub, "/v1/messages", turn)
-    py_status, _, _ = _python_side("/v1/messages", turn, stub.reply, "stop")
-    assert (status, py_status) == (200, 200)
+    (status, _), _, submitted = _rust_answer(port, stub, "/v1/messages", turn)
+    py = _python_answer("/v1/messages", turn, stub.reply, "stop")
+    assert (status, py.status) == (200, 200)
+    assert submitted == _python_submission(py.submitted[-1])
 
 
 def _tool_uses(answer):

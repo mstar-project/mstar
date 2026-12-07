@@ -28,6 +28,7 @@
 //! * Stop sequences match the answer's text, not the thinking or a call's input.
 //!   One that ends the reply is its `stop_reason`, after a whole call too.
 
+mod body;
 mod reply;
 mod request;
 
@@ -82,10 +83,9 @@ pub async fn method_not_allowed() -> Response {
 fn read(
     st: &AppState,
     body: Result<Bytes, BytesRejection>,
-) -> Result<(&'static dyn OpenAIAdapter, Value), Response> {
-    crate::translate::read::<MessageReply>(body, || {
-        crate::resolve_message(st, crate::Surface::Messages).map_err(|message| error(404, &message))
-    })
+) -> Result<(&'static dyn OpenAIAdapter, body::Body), Response> {
+    let resolve = || crate::resolve_message(st, crate::Surface::Messages).map_err(|message| error(404, &message));
+    crate::translate::read::<MessageReply, _>(body, resolve, body::parse)
 }
 
 /// `POST /v1/messages`.

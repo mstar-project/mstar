@@ -336,6 +336,8 @@ impl ResponseReply {
 }
 
 impl WireFormat for ResponseReply {
+    type Body = Value;
+
     fn body(&mut self, events: &[Event]) -> Value {
         for e in events {
             self.add(e);

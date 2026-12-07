@@ -46,7 +46,7 @@ fn read(
     st: &AppState,
     body: Result<Bytes, BytesRejection>,
 ) -> Result<(&'static dyn OpenAIAdapter, Value), Response> {
-    crate::translate::read::<ResponseReply>(body, || crate::resolve(st, crate::Surface::Responses))
+    crate::translate::read::<ResponseReply, _>(body, || crate::resolve(st, crate::Surface::Responses), crate::translate::json)
 }
 
 /// A method the route does not take: its 405 in M*'s OpenAI envelope, in

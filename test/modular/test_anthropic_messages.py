@@ -150,8 +150,10 @@ def test_a_conversation_translates_onto_the_chat_template(client_and_stub):
     assert msgs == [
         {"role": "system", "content": "You are terse.\nUse tools."},
         {"role": "user", "content": "weather?"},
+        # an input as Python's json writes it back, the text the renderer reads (multimodal.glm_messages)
         {"role": "assistant", "content": "Checking.", "reasoning_content": "Need it.", "tool_calls": [{
-            "id": "toolu_1", "type": "function", "function": {"name": "get_weather", "arguments": {"city": "Paris"}}}]},
+            "id": "toolu_1", "type": "function",
+            "function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
         {"role": "tool", "tool_call_id": "toolu_1", "content": "Error: no such city"},
         {"role": "user", "content": "and Rome?"},
     ]
@@ -493,6 +495,46 @@ def test_a_reply_is_a_message_with_thinking_text_and_tool_use(client_and_stub):
     assert msg["stop_reason"] == "tool_use" and msg["stop_sequence"] is None
     assert msg["usage"] == {"input_tokens": 11, "output_tokens": 15}
     assert stub.last_submit["model_kwargs"]["max_output_tokens"] == 256
+
+
+def test_a_call_goes_out_as_written_and_comes_back_as_the_checkpoints_template_renders_its_input(client_and_stub):
+    """A call's input goes out as the parser wrote it, each value as the model wrote it: past 64 bits, past
+    serde's 128 levels, a number in the model's own form. Sent back, the input renders, through the checkpoint's
+    own template (vendored beside the reply reference), as that template renders the object: the call the model
+    wrote, but for the form Python's json gives a number (6.02e+23). mstar-server passes on the same text
+    (test_rust_messages)."""
+    import pathlib
+    import runpy
+
+    pytest.importorskip("transformers")
+    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, glm_messages
+
+    client, stub = client_and_stub
+    deep = "[" * 300 + "]" * 300
+    values = {"id": "18446744073709551617", "x": "6.02e23", "d": deep, "s": 'a "q"'}
+    call = "<tool_call>put" + "".join(
+        f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in values.items()) + "</tool_call>"
+    stub.next_chunks = _usage_chunks((b"go</think>", 1), (call.encode(), 9))
+    tools = [{"name": "put", "input_schema": {"type": "object", "properties": {k: {} for k in values}}}]
+    r = client.post("/v1/messages", json=_body(tools=tools))
+    assert f'"input":{{"id": 18446744073709551617, "x": 6.02e23, "d": {deep}, "s": "a \\"q\\""}}' in r.text
+    [use] = [block for block in r.json()["content"] if block["type"] == "tool_use"]
+    turn = _body(tools=tools, messages=[
+        {"role": "user", "content": "go"}, {"role": "assistant", "content": [use]},
+        {"role": "user", "content": [{"type": "tool_result", "tool_use_id": use["id"], "content": "ok"}]}])
+    stub.next_chunks = _usage_chunks((b"done", 1))
+    assert client.post("/v1/messages", json=turn).status_code == 200
+    mk = stub.last_submit["model_kwargs"]
+    assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == json.dumps(use["input"], ensure_ascii=False)
+    gen = runpy.run_path(str(pathlib.Path(__file__).resolve().parents[2] / "scripts/gen_glm_reply_reference.py"))
+    tok = gen["renderer"]("glm52")
+    switches = {k: v for k, v in mk["chat_template_kwargs"].items() if k in GLM_TEMPLATE_KWARGS}
+    ours = tok.apply_chat_template(glm_messages(mk["messages"]), tools=mk["tools"], tokenize=False, **switches)
+    theirs = [dict(m) for m in mk["messages"]]
+    theirs[1] = {**theirs[1], "tool_calls": [{**c, "function": {**c["function"], "arguments": use["input"]}}
+                                              for c in theirs[1]["tool_calls"]]}
+    assert ours == tok.apply_chat_template(theirs, tools=mk["tools"], tokenize=False, **switches)
+    assert call.replace("6.02e23", "6.02e+23") in ours
 
 
 @pytest.mark.parametrize("finish, reason", [("stop", "end_turn"), ("length", "max_tokens")])

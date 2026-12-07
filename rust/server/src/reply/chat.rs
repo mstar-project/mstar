@@ -105,6 +105,8 @@ impl ChatReply {
 }
 
 impl WireFormat for ChatReply {
+    type Body = Value;
+
     fn body(&mut self, events: &[Event]) -> Value {
         let (mut content, mut reasoning, mut calls) = (String::new(), String::new(), Vec::new());
         for run in runs(events) {

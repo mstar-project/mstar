@@ -448,8 +448,10 @@ impl SseEvent {
 
 /// One API's shape of a reply: its whole body, its stream, and its errors.
 pub trait WireFormat: Send + 'static {
+    /// The whole reply's JSON.
+    type Body: serde::Serialize;
     /// The whole reply.
-    fn body(&mut self, events: &[Event]) -> Value;
+    fn body(&mut self, events: &[Event]) -> Self::Body;
     /// The stream's events for one batch of reply events. A failure arrives
     /// after the 200, so it travels in-band.
     fn stream(&mut self, batch: &[Event]) -> Vec<SseEvent>;

@@ -64,15 +64,23 @@ except ImportError:  # pragma: no cover
         return json.dumps(obj)
 
 
+class RawJSON(str):
+    """JSON text that `MediaJSONResponse` writes into the body as it is: a tool
+    call's arguments in a Messages reply, as the model wrote them, which
+    Python's json would read and write back otherwise (``6.02e23`` as
+    ``6.02e+23``, and not at all past its recursion)."""
+
+
 class MediaJSONResponse(Response):
-    """The JSON body of an images or videos response. The handlers leave each
-    ``b64_json`` as the bytes ``base64.b64encode`` returned, and a bytes value is
-    written into the body as a JSON string unescaped, so it must need no escaping,
-    as base64 never does. Everything else renders as in ``JSONResponse``, and the
-    body is the one ``JSONResponse`` gives for the same values as str. That one
-    escapes an ``ensure_ascii=False`` string a character at a time on the event
-    loop: ~40 ms for a 1024x1024 PNG and ~160 ms for an 8 MB clip, against 6 and
-    22 ms here."""
+    """The JSON body of an images or videos response, or of a Messages reply.
+    The handlers leave each ``b64_json`` as the bytes ``base64.b64encode``
+    returned, and a bytes value is written into the body as a JSON string
+    unescaped, so it must need no escaping, as base64 never does; a `RawJSON`
+    goes in as the JSON it is. Everything else renders as in ``JSONResponse``,
+    and the body is the one ``JSONResponse`` gives for the same values as str.
+    That one escapes an ``ensure_ascii=False`` string a character at a time on
+    the event loop: ~40 ms for a 1024x1024 PNG and ~160 ms for an 8 MB clip,
+    against 6 and 22 ms here."""
 
     media_type = "application/json"
 
@@ -83,7 +91,9 @@ class MediaJSONResponse(Response):
 
 
 def _render_json(value, parts: list[bytes]) -> None:
-    if isinstance(value, bytes):
+    if isinstance(value, RawJSON):
+        parts.append(value.encode("utf-8"))
+    elif isinstance(value, bytes):
         parts += (b'"', value, b'"')
     elif isinstance(value, dict):
         parts.append(b"{")

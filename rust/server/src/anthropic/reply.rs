@@ -125,8 +125,40 @@ fn stop(finish: &Finish, called: bool) -> (&'static str, Value) {
     (reason, Value::Null)
 }
 
+/// A whole Messages reply: `Value` but for a `tool_use` block's `input`, which
+/// goes out as the parser wrote it (`arg_json`), each value as the model wrote
+/// it, as the Python route's `RawJSON` does. As a `Value` a number past 64 bits
+/// would read as a float, and a value past serde's 128 levels not at all.
+#[derive(serde::Serialize)]
+pub struct MessageBody {
+    id: String,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    role: &'static str,
+    model: String,
+    content: Vec<ContentBlock>,
+    stop_reason: &'static str,
+    stop_sequence: Value,
+    usage: Value,
+}
+
+#[derive(serde::Serialize)]
+#[serde(untagged)]
+pub enum ContentBlock {
+    Json(Value),
+    ToolUse {
+        #[serde(rename = "type")]
+        kind: &'static str,
+        id: String,
+        name: String,
+        input: Box<serde_json::value::RawValue>,
+    },
+}
+
 impl WireFormat for MessageReply {
-    fn body(&mut self, events: &[Event]) -> Value {
+    type Body = MessageBody;
+
+    fn body(&mut self, events: &[Event]) -> MessageBody {
         let runs = runs(events);
         // the reply ended inside its last call (`Finish::cut_call`): a client would run what it has of it
         let cut = matches!(events.last(), Some(Event::Finish(f)) if f.cut_call)
@@ -140,22 +172,22 @@ impl WireFormat for MessageReply {
             match run {
                 Run::Reasoning(t) => {
                     let t = if self.omit_thinking { String::new() } else { t };
-                    content.push(json!({"type": "thinking", "thinking": t, "signature": ""}))
+                    content.push(ContentBlock::Json(json!({"type": "thinking", "thinking": t, "signature": ""})))
                 }
-                Run::Content(t) => content.push(json!({"type": "text", "text": t})),
+                Run::Content(t) => content.push(ContentBlock::Json(json!({"type": "text", "text": t}))),
                 Run::Call {
                     id,
                     name,
                     arguments,
                 } => {
                     // a whole call's arguments are the JSON the parser wrote (`arg_json`)
-                    let input: Value = serde_json::from_str(&arguments)
+                    let input = serde_json::value::RawValue::from_string(arguments)
                         .expect("a whole call's arguments are JSON");
-                    content.push(json!({"type": "tool_use", "id": id, "name": name, "input": input}));
+                    content.push(ContentBlock::ToolUse { kind: "tool_use", id, name, input });
                 }
             }
         }
-        let called = content.iter().any(|block| block["type"] == "tool_use");
+        let called = content.iter().any(|block| matches!(block, ContentBlock::ToolUse { .. }));
         let (reason, sequence, usage) = match events.last() {
             Some(Event::Finish(f)) => {
                 let (reason, sequence) = stop(f, called);
@@ -163,11 +195,16 @@ impl WireFormat for MessageReply {
             }
             _ => ("end_turn", Value::Null, Default::default()),
         };
-        json!({
-            "id": self.request_id, "type": "message", "role": "assistant", "model": self.model, "content": content,
-            "stop_reason": reason, "stop_sequence": sequence,
-            "usage": {"input_tokens": usage.prompt, "output_tokens": usage.completion},
-        })
+        MessageBody {
+            id: self.request_id.clone(),
+            kind: "message",
+            role: "assistant",
+            model: self.model.clone(),
+            content,
+            stop_reason: reason,
+            stop_sequence: sequence,
+            usage: json!({"input_tokens": usage.prompt, "output_tokens": usage.completion}),
+        }
     }
 
     fn stream(&mut self, batch: &[Event]) -> Vec<SseEvent> {
@@ -286,6 +323,21 @@ mod tests {
         MessageReply::new("msg_1".into(), "glm52".into(), false)
     }
 
+    /// The whole reply as a client reads it.
+    fn whole(mut format: MessageReply, events: &[Event]) -> Value {
+        serde_json::to_value(format.body(events)).unwrap()
+    }
+
+    #[test]
+    fn a_call_goes_out_as_the_parser_wrote_it() {
+        // past 64 bits, past serde's 128 levels, and in the model's own form
+        let deep = format!("{}{}", "[".repeat(300), "]".repeat(300));
+        let arguments = format!(r#"{{"id": 18446744073709551617, "x": 6.02e23, "deep": {deep}, "s": "é"}}"#);
+        let events = [Event::Start { prompt_tokens: 11 }, call(&arguments), finish(FinishReason::ToolCalls)];
+        let text = serde_json::to_string(&reply().body(&events)).unwrap();
+        assert!(text.contains(&format!(r#""type":"tool_use","id":"call_1","name":"f","input":{arguments}}}"#)), "{text}");
+    }
+
     /// The arguments' next piece, as the parser sends it while the call streams.
     fn more(arguments: &str) -> Event {
         Event::Delta(Delta::Call {
@@ -392,7 +444,7 @@ mod tests {
         assert!(stream[3].data.contains(r#""delta":{"type":"signature_delta","signature":""}"#));
         assert!(stream.iter().all(|e| !e.data.contains("tool_use") && !e.data.contains("input_json_delta")));
         assert!(stream[5].data.contains(r#""stop_reason":"max_tokens""#));
-        let body = reply().body(&events);
+        let body = whole(reply(), &events);
         assert_eq!(
             body["content"],
             json!([{"type": "thinking", "thinking": "x", "signature": ""}])
@@ -413,7 +465,7 @@ mod tests {
             let stream = reply().stream(&events);
             let delta = stream.iter().find(|e| e.name == Some("message_delta")).unwrap();
             assert!(delta.data.contains(&format!(r#""stop_reason":"{reason}""#)), "{calls}: {}", delta.data);
-            assert_eq!(reply().body(&events)["stop_reason"], reason, "{calls}");
+            assert_eq!(whole(reply(), &events)["stop_reason"], reason, "{calls}");
         }
     }
 
@@ -455,7 +507,7 @@ mod tests {
             names(&reply().stream(&events)),
             ["message_start", "message_delta", "message_stop"]
         );
-        let body = reply().body(&events);
+        let body = whole(reply(), &events);
         assert_eq!(
             (body["content"].clone(), body["stop_reason"].clone()),
             (json!([]), json!("end_turn"))
@@ -474,7 +526,7 @@ mod tests {
         let stream = omitting.stream(&events);
         assert!(!stream.iter().any(|e| e.data.contains("secret") || e.data.contains("thinking_delta")));
         assert!(stream.iter().any(|e| e.data.contains("signature_delta")));
-        let body = MessageReply::new("msg_1".into(), "glm52".into(), true).body(&events);
+        let body = whole(MessageReply::new("msg_1".into(), "glm52".into(), true), &events);
         assert_eq!(
             body["content"],
             json!([{"type": "thinking", "thinking": "", "signature": ""}, {"type": "text", "text": "Hi"}])
@@ -488,7 +540,7 @@ mod tests {
             f.stop_string = Some("END".into());
         }
         let events = [Event::Start { prompt_tokens: 11 }, call(r#"{"a": 1}"#), end];
-        let body = reply().body(&events);
+        let body = whole(reply(), &events);
         assert_eq!(
             (&body["stop_reason"], &body["stop_sequence"], &body["content"][0]["type"]),
             (&json!("stop_sequence"), &json!("END"), &json!("tool_use"))

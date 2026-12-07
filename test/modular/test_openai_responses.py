@@ -98,7 +98,8 @@ def test_input_items_translate_onto_the_chat_template():
     # the GLM template takes it as it is: tool results, calls, reasoning
     mk = adapters.get_adapter("glm5_next").chat_to_request(req, "/nonexistent", _limits()).model_kwargs
     assert [m["role"] for m in mk["messages"]] == ["system", "system", "user", "assistant", "tool", "assistant", "user"]
-    assert mk["messages"][3]["tool_calls"][0]["function"]["arguments"] == {"command": ["ls"]}
+    # a call's arguments as the client's text, which the renderer reads (multimodal.glm_messages)
+    assert mk["messages"][3]["tool_calls"][0]["function"]["arguments"] == '{"command": ["ls"]}'
 
 
 @pytest.mark.parametrize("effort, glm52, glm53", [

@@ -16,15 +16,17 @@ pub fn listed(body: &Map<String, Value>, key: &str) -> Option<usize> {
     body.get(key).and_then(Value::as_array).map(Vec::len)
 }
 
-/// The adapter and the body as JSON, or the error to answer with: a body over
-/// the limit is a 413 before the route is known, as the body limit answers it,
-/// then `resolve` refuses a model without the route, then the body must parse.
+/// The adapter and the body `parse` reads, or the error to answer with: a body
+/// over the limit is a 413 before the route is known, as the body limit answers
+/// it, then `resolve` refuses a model without the route, then the body must
+/// parse (`json`, or the route's own reading of it).
 // the error is the response to send, as main.rs's resolve returns it
 #[allow(clippy::result_large_err)]
-pub fn read<F: WireFormat>(
+pub fn read<F: WireFormat, B>(
     body: Result<Bytes, BytesRejection>,
     resolve: impl FnOnce() -> Result<&'static dyn OpenAIAdapter, Response>,
-) -> Result<(&'static dyn OpenAIAdapter, Value), Response> {
+    parse: impl FnOnce(&[u8]) -> Result<B, String>,
+) -> Result<(&'static dyn OpenAIAdapter, B), Response> {
     if body
         .as_ref()
         .is_err_and(|rej| rej.status() == StatusCode::PAYLOAD_TOO_LARGE)
@@ -33,45 +35,36 @@ pub fn read<F: WireFormat>(
     }
     let adapter = resolve()?;
     let bytes = body.map_err(|rej| F::error(400, &rej.body_text()))?;
-    let body = serde_json::from_slice(&bytes)
-        .map_err(|e| F::error(400, &format!("the request body is not JSON: {e}")))?;
-    if let Some(token) = integer_past_64_bits(&bytes) {
-        // the Python route's words (router._json_body)
-        let message = format!("the request body is not JSON: {token} is out of range");
-        return Err(F::error(400, &message));
-    }
+    let body = parse(&bytes).map_err(|e| F::error(400, &format!("the request body is not JSON: {e}")))?;
     Ok((adapter, body))
 }
 
-/// The first integer literal past 64 bits in `json`, which parsed: serde reads
-/// one as a float, where Python keeps it whole, so both refuse it.
-fn integer_past_64_bits(json: &[u8]) -> Option<&str> {
-    let mut i = 0;
-    while i < json.len() {
-        match json[i] {
-            b'"' => {
-                // a string, its escapes skipped
-                i += 1;
-                while i < json.len() && json[i] != b'"' {
-                    i += if json[i] == b'\\' { 2 } else { 1 };
-                }
-                i += 1;
-            }
-            b'-' | b'0'..=b'9' => {
-                let start = i;
-                while i < json.len() && matches!(json[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
-                    i += 1;
-                }
-                let token = std::str::from_utf8(&json[start..i]).ok()?;
-                let integer = !token.contains(['.', 'e', 'E']);
-                if integer && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
-                    return Some(token);
-                }
-            }
-            _ => i += 1,
-        }
+/// The body as JSON, or what is wrong with it: an integer past 64 bits is
+/// refused too, as the Python route refuses it (`router._json_body`), which
+/// serde would read as a float.
+pub fn json(bytes: &[u8]) -> Result<Value, String> {
+    // first, as serde refuses one past a double's range ("number out of range")
+    if let Some(token) = crate::protocol::wide_integer(bytes) {
+        return Err(out_of_range(token));
     }
-    None
+    serde_json::from_slice(bytes).map_err(|e| e.to_string())
+}
+
+/// `router._json_body`'s refusal of the integer `token`, past 64 bits: Python's
+/// `int` refuses one past 4300 digits first.
+pub fn out_of_range(token: &str) -> String {
+    too_many_digits(token).unwrap_or_else(|| format!("{token} is out of range"))
+}
+
+/// Python's `int` refusal of the integer `token` past its 4300 digits.
+pub fn too_many_digits(token: &str) -> Option<String> {
+    let digits = token.trim_start_matches('-').len();
+    (digits > 4300).then(|| {
+        format!(
+            "Exceeds the limit (4300 digits) for integer string conversion: value has {digits} digits; \
+             use sys.set_int_max_str_digits() to increase the limit"
+        )
+    })
 }
 
 /// A boolean is no number in these fields (`reply.refuse_bool_numbers`), where
@@ -184,12 +177,17 @@ mod tests {
 
     #[test]
     fn an_integer_past_64_bits_is_found_outside_strings_only() {
-        let found = |json: &str| integer_past_64_bits(json.as_bytes()).map(str::to_string);
+        let found = |json: &str| json_found(json.as_bytes());
+        fn json_found(bytes: &[u8]) -> Option<String> {
+            json(bytes).err()
+        }
         assert_eq!(found(r#"{"a": 18446744073709551615, "b": -9223372036854775808}"#), None);
-        assert_eq!(found(r#"{"a": [1, 18446744073709551617]}"#).as_deref(), Some("18446744073709551617"));
-        assert_eq!(found(r#"{"a": -9223372036854775809}"#).as_deref(), Some("-9223372036854775809"));
-        // a float, however large, is serde's to read; digits in a string are text
-        assert_eq!(found(r#"{"a": 1e400, "b": 123456789012345678901.5}"#), None);
+        assert_eq!(found(r#"{"a": [1, 18446744073709551617]}"#).as_deref(), Some("18446744073709551617 is out of range"));
+        assert_eq!(found(r#"{"a": -9223372036854775809}"#).as_deref(), Some("-9223372036854775809 is out of range"));
+        // a float, however large, is a float; digits in a string are text
+        assert_eq!(found(r#"{"a": 1e300, "b": 123456789012345678901.5}"#), None);
         assert_eq!(found(r#"{"a": "99999999999999999999 \" 99999999999999999999"}"#), None);
+        let digits = format!(r#"{{"a": {}}}"#, "9".repeat(5000));
+        assert!(found(&digits).unwrap().contains("value has 5000 digits"));
     }
 }

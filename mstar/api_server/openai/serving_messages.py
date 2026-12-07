@@ -45,7 +45,7 @@ import json
 import time
 
 from mstar.api_server.openai import glm_chat, reply
-from mstar.api_server.openai._util import rid, sse
+from mstar.api_server.openai._util import RawJSON, rid, sse
 from mstar.api_server.openai.adapters import ChatLimits
 from mstar.api_server.openai.protocol import ChatCompletionRequest
 from mstar.utils.threads import ThreadPool
@@ -261,6 +261,11 @@ def _result_text(block: dict, content) -> str:
     return "Error: " + result if block.get("is_error") else result  # the template has no flag for it
 
 
+# what is left of an input that is no JSON both frontends read, once the body read as JSON: a lone surrogate
+# (request.rs's words)
+_NOT_TEXT = "a tool_use block's input holds a lone surrogate, which is not text"
+
+
 def _assistant(blocks: list) -> dict:
     texts, thinking, calls = [], [], []
     for block in blocks:
@@ -276,8 +281,13 @@ def _assistant(blocks: list) -> dict:
                 raise ValueError("a tool_use block needs its id and name")
             if not isinstance(block.get("input"), dict):
                 raise ValueError(f"a tool_use block's input must be an object; got {block.get('input')!r}")
+            # as text, which the renderer reads (multimodal.glm_messages), as mstar-server passes the input's own
+            # text: a number past 64 bits we sent in a reply comes back whole
+            arguments = json.dumps(block["input"], ensure_ascii=False)
+            if glm_chat.json_text(arguments) is None:
+                raise ValueError(_NOT_TEXT)
             calls.append({"id": block["id"], "type": "function",
-                          "function": {"name": block["name"], "arguments": block["input"]}})
+                          "function": {"name": block["name"], "arguments": arguments}})
         else:
             raise ValueError(f"an assistant message takes text, thinking and tool_use blocks; got {kind!r}")
     message: dict = {"role": "assistant", "content": "\n".join(texts) or None}
@@ -469,9 +479,10 @@ def _message(model_name, request_id, events, omit_thinking=False) -> dict:
         elif run.kind == "content":
             content.append({"type": "text", "text": run.text})
         elif run is not cut:
-            # a whole call's arguments are the JSON the parser wrote (glm_chat._arg_json)
-            arguments = json.loads(run.call["arguments"])
-            content.append({"type": "tool_use", "id": run.call["id"], "name": run.call["name"], "input": arguments})
+            # a whole call's arguments are the JSON the parser wrote (glm_chat._arg_json), which goes out as it
+            # is: every value as the model wrote it, mstar-server's too
+            content.append({"type": "tool_use", "id": run.call["id"], "name": run.call["name"],
+                            "input": RawJSON(run.call["arguments"])})
     return {
         "id": request_id,
         "type": "message",

@@ -182,11 +182,18 @@ async def chat_completions(request: ChatCompletionRequest, raw_request: Request)
     return JSONResponse(result)
 
 
-def _json_body(raw: bytes):
+class _Wide(int):
+    """An integer past 64 bits, as the body wrote it."""
+
+
+def _json_body(raw: bytes, inputs: bool = False):
     """The body as JSON proper: Python's json also reads NaN, Infinity and 1e400
     (as inf), which no JSON encoder writes back, and a response object echoes
     its request. An integer past 64 bits is refused too: mstar-server would read
-    it as a float (translate::read refuses it there in the same words)."""
+    it as a float (translate::json refuses it there in the same words). With
+    ``inputs`` (a Messages body) one is kept in a message's ``content[*].input``
+    object, which mstar-server reads from its text (anthropic/body.rs): a
+    tool_use input we sent may hold one."""
 
     def finite(text: str) -> float:
         value = float(text)
@@ -196,18 +203,37 @@ def _json_body(raw: bytes):
 
     def integer(text: str) -> int:
         value = int(text)
-        if not -2**63 <= value < 2**64:
-            raise ValueError(f"{text} is out of range")
-        return value
+        return value if -2**63 <= value < 2**64 else _Wide(value)
 
     def constant(name: str):
         raise ValueError(f"{name} is not JSON")
 
     try:
-        return json.loads(raw, parse_float=finite, parse_int=integer, parse_constant=constant)
+        body = json.loads(raw, parse_float=finite, parse_int=integer, parse_constant=constant)
     except RecursionError:
         # the decoder recurses once per nesting level
         raise ValueError("it nests too deeply") from None
+    if (wide := _first_wide(body, inputs)) is not None:
+        raise ValueError(f"{int(wide)} is out of range")
+    return body
+
+
+def _first_wide(body, inputs: bool):
+    """The first integer past 64 bits in ``body``, in the body's order, past each message's
+    ``content[*].input`` object with ``inputs`` (anthropic/body.rs reads the same apart)."""
+    # each value with where it is: the body, its messages list, a message, its content list, a block
+    stack = [(body, "body" if inputs else None)]
+    while stack:
+        value, at = stack.pop()
+        if isinstance(value, _Wide):
+            return value
+        if isinstance(value, dict):
+            inner = {("body", "messages"): "messages", ("message", "content"): "content"}
+            stack += [(v, inner.get((at, k))) for k, v in reversed(value.items())
+                      if not (at == "block" and k == "input" and isinstance(v, dict))]
+        elif isinstance(value, list):
+            stack += [(v, {"messages": "message", "content": "block"}.get(at)) for v in reversed(value)]
+    return None
 
 
 def _anthropic_error(status: int, message: str) -> JSONResponse:
@@ -224,7 +250,7 @@ async def _anthropic(require: str, raw_request: Request, handle):
     except RouteError as e:
         return _anthropic_error(e.status, e.message)
     try:
-        body = _json_body(raw)
+        body = _json_body(raw, inputs=True)
     except ValueError as e:
         return _anthropic_error(400, f"the request body is not JSON: {e}")
     try:
@@ -233,7 +259,7 @@ async def _anthropic(require: str, raw_request: Request, handle):
         err = _route_error(e, raw_request.url.path)
         return _anthropic_error(err.status, err.message)
     if isinstance(result, dict):
-        return JSONResponse(result)
+        return MediaJSONResponse(result)  # a reply's tool_use inputs are RawJSON
     return result  # serving_messages builds the streaming response
 
 

@@ -3,9 +3,12 @@
 
 use serde_json::{json, Map, Value};
 
+use super::body::{self, Body};
 use crate::adapters::{chat_caps, py_type_name, py_value_repr, truthy, OpenAIAdapter};
 use crate::protocol::ChatCompletionRequest;
 use crate::translate::{self, Effort};
+
+type Inputs = std::collections::HashMap<(usize, usize), Option<String>>;
 
 const FIELDS: &[&str] = &[
     "model",
@@ -52,11 +55,11 @@ pub struct Translated {
 
 /// The chat request a Messages body asks `adapter` for.
 pub fn to_chat_request(
-    body: &Value,
+    read: &Body,
     route: Route,
     adapter: &dyn OpenAIAdapter,
 ) -> Result<Translated, String> {
-    let Value::Object(body) = body else {
+    let Value::Object(body) = &read.json else {
         return Err("the request body must be a JSON object".to_string());
     };
     translate::refuse_unknown(
@@ -70,7 +73,7 @@ pub fn to_chat_request(
     check_counts(body)?;
     let get = |key: &str| body.get(key).filter(|v| !v.is_null());
     let mut messages = system(body.get("system"))?;
-    messages.extend(turns(body.get("messages"))?);
+    messages.extend(turns(body.get("messages"), &read.inputs)?);
     // the model names a LoRA adapter as on chat completions; with none served any name runs the model
     let mut chat = Map::new();
     chat.insert(
@@ -240,7 +243,7 @@ fn system(system: Option<&Value>) -> Result<Vec<Value>, String> {
     })
 }
 
-fn turns(messages: Option<&Value>) -> Result<Vec<Value>, String> {
+fn turns(messages: Option<&Value>, inputs: &Inputs) -> Result<Vec<Value>, String> {
     let Some(Value::Array(messages)) = messages.filter(|m| truthy(m)) else {
         return Err("messages must be a non-empty list".to_string());
     };
@@ -274,7 +277,7 @@ fn turns(messages: Option<&Value>) -> Result<Vec<Value>, String> {
         if role == "user" {
             out.extend(user(&blocks, i == messages.len() - 1)?);
         } else {
-            out.push(assistant(&blocks)?);
+            out.push(assistant(&blocks, |j| inputs.get(&(i, j)))?);
         }
     }
     if messages.last().and_then(|m| m.get("role")) == Some(&Value::from("assistant")) {
@@ -371,9 +374,15 @@ fn result_text(block: &Value, content: &Value) -> Result<Value, String> {
     }))
 }
 
-fn assistant(blocks: &[Value]) -> Result<Value, String> {
+/// What is left of an input that is no JSON both frontends read, once the body
+/// read as JSON (`serving_messages._NOT_TEXT`).
+const NOT_TEXT: &str = "a tool_use block's input holds a lone surrogate, which is not text";
+
+/// An assistant turn; `input(j)` is block `j`'s input as the body read it
+/// (`body::Body::inputs`).
+fn assistant<'a>(blocks: &[Value], input: impl Fn(usize) -> Option<&'a Option<String>>) -> Result<Value, String> {
     let (mut texts, mut thinking, mut calls) = (Vec::new(), Vec::new(), Vec::new());
-    for block in blocks {
+    for (j, block) in blocks.iter().enumerate() {
         match block.get("type").and_then(Value::as_str) {
             Some("text") => texts.push(text(
                 &Value::Array(vec![block.clone()]),
@@ -391,14 +400,22 @@ fn assistant(blocks: &[Value]) -> Result<Value, String> {
                 ) else {
                     return Err("a tool_use block needs its id and name".to_string());
                 };
-                let input = block.get("input").unwrap_or(&Value::Null);
-                if !input.is_object() {
-                    return Err(format!(
-                        "a tool_use block's input must be an object; got {}",
-                        py_value_repr(input)
-                    ));
-                }
-                calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": input}}));
+                let value = block.get("input").unwrap_or(&Value::Null);
+                // as text, which the renderer reads (`multimodal.glm_messages`), as Python's json writes the
+                // input back, as the Python route passes it on: a number past 64 bits or a value past serde's
+                // 128 levels we sent in a reply comes back whole (`body::canonical`)
+                let arguments = match (value.is_object(), input(j)) {
+                    (true, Some(Some(text))) => text.clone(),
+                    (true, Some(None)) => return Err(NOT_TEXT.to_string()),
+                    (true, None) => body::canonical(&value.to_string())?.ok_or(NOT_TEXT)?,
+                    (false, _) => {
+                        return Err(format!(
+                            "a tool_use block's input must be an object; got {}",
+                            py_value_repr(value)
+                        ))
+                    }
+                };
+                calls.push(json!({"id": id, "type": "function", "function": {"name": name, "arguments": arguments}}));
             }
             _ => {
                 let kind = py_value_repr(block.get("type").unwrap_or(&Value::Null));
