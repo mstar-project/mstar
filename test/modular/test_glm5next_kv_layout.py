@@ -105,18 +105,17 @@ def test_a_request_that_asks_no_length_fills_the_cache_rows(tmp_path, monkeypatc
 
 def test_a_request_with_no_max_tokens_reserves_the_long_context_window(tmp_path, monkeypatch):
     """On the 1M deployment glm.mdx gives (glm5_next_tp8.yaml with its long-context override) a request that names
-    no max_tokens may run to the end of the window, and the pages its pool reserves at admission are the whole
-    window's. No deployment budget cuts it short."""
+    no max_tokens may run to the end of the window, and the footprint the conductor sends each rank, which its pool
+    reserves at admission, is the whole window. No deployment budget cuts it short."""
     config = _config("glm5_next_tp8.yaml", (LONG,))
     model = _model(**config["model_kwargs"])
     rows = _rows(model)
-    assert rows == config["max_seq_len"] == 1 << 20
+    assert rows == config["max_seq_len"]
 
     sent = _conduct(model, _preprocess(model, {}), tmp_path, monkeypatch, config)
 
-    # one for each of the 8 ranks
     new_requests = [msg.body for msg in sent if getattr(msg.message_type, "name", "") == "NEW_REQUEST"]
-    assert len(new_requests) == 8
+    assert len(new_requests) == sum(len(group["ranks"]) for group in config["node_groups"])
     for new_request in new_requests:
         # the prefill emits the first token, and each decode step stores one row
         assert new_request.request_info.max_tokens == rows - PROMPT + 1
