@@ -151,9 +151,7 @@ def _arg_json(raw: str, schema) -> str:
     """A value's JSON in the arguments. A string value arrives bare and any other
     as JSON, which goes in as the model wrote it, so a number keeps its digits;
     a value the schema allows only as a string stays one ("94110" for a zip
-    code), and one that is not JSON or is off its schema goes in as a string.
-    So does one holding a number past 64-bit integers: a client sends the call
-    back, and the chat refuses that number there (``check_numbers``)."""
+    code), and one that is not JSON or is off its schema goes in as a string."""
     types = _json_types(schema)
     as_string = json.dumps(raw, ensure_ascii=False)
     if types and types <= {"string", "null"} or _depth(raw) > MAX_ARG_DEPTH:
@@ -163,10 +161,9 @@ def _arg_json(raw: str, schema) -> str:
         value = json.loads(raw, parse_constant=_no_constant)
         # a lone surrogate ("\ud800") is not text, as mstar-server reads JSON
         json.dumps(value, ensure_ascii=False).encode()
-        # nor is an infinity (1e400 parses to one), and a number past 64-bit
-        # integers would end the session when the call comes back
-        check_numbers(value)
     except (ValueError, UnicodeEncodeError):
+        return as_string
+    if not _finite(value):
         return as_string
     kind = _json_type(value)
     if "integer" in types and kind == "number" and value.is_integer():

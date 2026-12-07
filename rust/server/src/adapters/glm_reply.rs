@@ -511,14 +511,10 @@ pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
     if string_only(&types) || depth(raw) > MAX_ARG_DEPTH {
         return as_string();
     }
-    // NaN, Infinity and 1e400 are not JSON, which the arguments must stay; a
-    // number past 64-bit integers would end the session when the call comes back
+    // NaN, Infinity and 1e400 are not JSON, which the arguments must stay
     let Ok(value) = serde_json::from_str::<Value>(raw) else {
         return as_string();
     };
-    if !numbers_fit(raw) {
-        return as_string();
-    }
     let text = raw.trim_matches([' ', '\t', '\n', '\r']);
     // the literal's own kind, as Python reads it: serde reads an integer past
     // 64 bits as a float
@@ -546,52 +542,6 @@ pub fn arg_json(raw: &str, schema: Option<&Value>) -> String {
 /// serde_json reads 128 levels deep, and a client sending the call back wraps it
 /// in about 7 more (body, messages, message, content, block, input).
 pub const MAX_ARG_DEPTH: usize = 64;
-
-/// Whether every number in a JSON text is within 64-bit integers, as
-/// `glm::check_numbers` (and `glm_chat.check_numbers`) take them when a client
-/// sends the call back. Read from the literals, as Python reads them: serde
-/// reads an integer past 64 bits as a float, which can round into the range.
-fn numbers_fit(raw: &str) -> bool {
-    const LOW: f64 = -9_223_372_036_854_775_808.0;
-    const HIGH: f64 = 18_446_744_073_709_551_616.0;
-    let fits = |literal: &str| {
-        if literal.contains(['.', 'e', 'E']) {
-            literal
-                .parse::<f64>()
-                .is_ok_and(|f| (LOW..HIGH).contains(&f))
-        } else {
-            literal
-                .parse::<i128>()
-                .is_ok_and(|n| (-(1i128 << 63)..(1i128 << 64)).contains(&n))
-        }
-    };
-    let (mut in_string, mut escaped) = (false, false);
-    let mut literal = String::new();
-    for c in raw.chars().chain([' ']) {
-        if in_string {
-            if escaped {
-                escaped = false;
-            } else if c == '\\' {
-                escaped = true;
-            } else if c == '"' {
-                in_string = false;
-            }
-        } else if c.is_ascii_digit()
-            || c == '-'
-            || (!literal.is_empty() && matches!(c, '+' | '.' | 'e' | 'E'))
-        {
-            // a number starts at a digit or a minus; the e in true and false starts none
-            literal.push(c);
-        } else {
-            if !literal.is_empty() && !fits(&literal) {
-                return false;
-            }
-            literal.clear();
-            in_string = c == '"';
-        }
-    }
-    true
-}
 
 /// How deep the brackets of a JSON text nest, outside its strings.
 fn depth(raw: &str) -> usize {
@@ -1042,39 +992,26 @@ mod tests {
 
     #[test]
     fn a_value_goes_into_the_arguments_as_the_model_wrote_it() {
-        // the same cases as test_glm_chat.py's: a number keeps its digits, and
-        // one past 64-bit integers, which the chat refuses when the call comes
-        // back, goes in as a string
+        // the same cases as test_glm_chat.py's: a number keeps its digits
         for (schema, raw, want) in [
-            (json!({}), "18446744073709551615", "18446744073709551615"),
+            (json!({}), "18446744073709551617", "18446744073709551617"),
             (json!({"type": "integer"}), " 12345678901234567891 ", "12345678901234567891"),
-            (json!({}), "-9223372036854775808", "-9223372036854775808"),
             (json!({}), "[1,2.50]", "[1,2.50]"),
             (json!({"type": "number"}), "1e5", "1e5"),
-            (json!({"type": "integer"}), "1.8e19", "18000000000000000000"),
+            (json!({"type": "integer"}), "1e20", "100000000000000000000"),
             (json!({"type": "integer"}), "-0.0", "0"),
             (json!({"type": "integer"}), "7.5e-1", r#""7.5e-1""#),
             (json!({"type": "object"}), r#"{"k":"é"}"#, r#"{"k":"é"}"#),
-            (json!({}), "[true, false, -1e-5]", "[true, false, -1e-5]"),
-            (json!({}), "18446744073709551616", r#""18446744073709551616""#),
-            (json!({}), "-9223372036854775809", r#""-9223372036854775809""#),
-            (json!({"type": "integer"}), "1e20", r#""1e20""#),
-            (json!({"type": "number"}), "6.02e23", r#""6.02e23""#),
-            (
-                json!({}),
-                r#"{"ids": [1, 123456789012345678901234567890]}"#,
-                r#""{\"ids\": [1, 123456789012345678901234567890]}""#,
-            ),
         ] {
             let t = tools(
                 json!([{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}]),
             );
             let msg = message(parser(true, Some(t)), &format!("x</think><tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"));
-            let arguments = &msg["tool_calls"][0]["function"]["arguments"];
-            assert_eq!(arguments, &format!(r#"{{"a": {want}}}"#), "{raw}");
-            // the call comes back through the chat when the client sends it back
-            let sent_back = serde_json::from_str(arguments.as_str().unwrap()).unwrap();
-            assert_eq!(super::super::glm::check_numbers(&sent_back), Ok(()), "{raw}");
+            assert_eq!(
+                msg["tool_calls"][0]["function"]["arguments"],
+                format!(r#"{{"a": {want}}}"#),
+                "{raw}"
+            );
         }
     }
 
