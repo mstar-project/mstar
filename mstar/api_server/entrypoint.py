@@ -36,7 +36,6 @@ from starlette.concurrency import run_in_threadpool
 
 from mstar.api_server import media_io, ws_frames
 from mstar.api_server.auth import (
-    API_KEY_ENV,
     APIKeyGuard,
     APIKeyMiddleware,
     keep_api_key_from_children,
@@ -57,6 +56,7 @@ from mstar.api_server.request_types import (
 )
 from mstar.api_server.served_models import Selected, ServedModels
 from mstar.api_server.streaming_response import ReleasingStreamingResponse, errors_in_band
+from mstar.cli import serve_args
 from mstar.communication.communicator import CommProtocol, make_communicator
 from mstar.communication.tensors import ensure_deployment_token
 from mstar.conductor.workers import accelerator_type, deployment_workers
@@ -84,7 +84,6 @@ from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, log_off_thread, quiet_noisy_loggers
 from mstar.utils.orphan import watch_parent
-from mstar.utils.socket_prefix import per_port_socket_prefix
 from mstar.utils.threads import Thread, pin_thread
 from mstar.validation import positive_int
 
@@ -3126,7 +3125,7 @@ def _ws_max_size(config: dict) -> int:
 def _uvicorn_config(app, host: str, port: int, config: dict) -> uvicorn.Config:
     # Per-message deflate is negotiated server-wide, for every WebSocket route,
     # so it is the deployment's to turn off (see ws_per_message_deflate in
-    # docs/serving.rst); on by default, as uvicorn's. With no log config of its
+    # docs/mintlify/reference/config.mdx#api-server); on by default, as uvicorn's. With no log config of its
     # own, uvicorn's records reach the root logger and its writer thread.
     return uvicorn.Config(
         app, host=host, port=port, access_log=False, log_config=None,
@@ -3153,91 +3152,12 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 
 def main(argv: list[str] | None = None):
-    import argparse
-
     import yaml
 
-    parser = argparse.ArgumentParser(
-        description="mstar — launch API server and conductor from a config file"
-    )
-    parser.add_argument("--config", type=str, required=True, help="Path to YAML config file")
-    parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument(
-        "--api-key", type=str, default=None,
-        help=f"Require 'Authorization: Bearer <key>' on every route except /health and "
-             f"/metrics (default: {API_KEY_ENV}; unset means no check). Prefer the environment "
-             f"variable: a flag shows in the process list",
-    )
-    parser.add_argument("--mooncake-port", type=int, default=8080)
-    parser.add_argument(
-        "--socket-path-prefix", type=str, default=None,
-        help="ZMQ IPC socket path prefix (shared with conductor/workers); "
-             "default /tmp/mstar_<user>_<port>/",
-    )
-    parser.add_argument(
-        "--upload-dir", type=str, default="/tmp/mstar_uploads",
-        help="Directory for temporary uploaded files",
-    )
-    parser.add_argument(
-        "--timeout", type=float, default=600.0,
-        help="Per-request timeout in seconds",
-    )
-    parser.add_argument(
-        "--enable-nvtx",
-        action="store_true",
-        help="Enable NVTX markers during CUDA execution (disabled on XPU and CPU)",
-    )
-    parser.add_argument(
-        "--tensor-comm-protocol",
-        type=str, default="RDMA",
-        help="Tensor transfer protocol: RDMA, TCP, or SHM (shared memory)"
-    )
-    parser.add_argument(
-        "--tcp-transfer-device",
-        type=str, default="",
-    )
-    parser.add_argument(
-        "--cache-dir", type=str, default=None,
-        help="Directory for caching downloaded HuggingFace model files",
-    )
-    parser.add_argument(
-        "--log-level", type=str, default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-    )
-    parser.add_argument(
-        "--log-stats",
-        action="store_true",
-        help="Print per-request profiling stats when each request finishes",
-    )
-    parser.add_argument(
-        "--log-stats-file", type=str, default=None,
-        help="Append per-request profiling stats to this file (implies --log-stats)",
-    )
-    parser.add_argument(
-        "--enable-metrics", action="store_true",
-        help="Serve Prometheus metrics at /metrics (needs mstar-ai[metrics])",
-    )
-    parser.add_argument(
-        "--python-frontend", action="store_true",
-        help="Serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
-    )
-    # the default since mstar-server became it; kept so existing commands run
-    parser.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--rust-frontend-bin", type=str, default=None,
-        help="Path to the mstar-server binary (default: MSTAR_SERVER_BIN, "
-             "the environment's scripts dir, $PATH, then "
-             "rust/server/target/release)",
-    )
-    args = parser.parse_args(argv)
-    if args.python_frontend and (args.rust_frontend or args.rust_frontend_bin):
-        parser.error("--python-frontend serves without mstar-server, so it takes no --rust-frontend(-bin)")
+    parser = serve_args.build_parser()
+    args = serve_args.parse_args(parser, argv)
     if args.enable_metrics and MISSING_DEPENDENCY is not None:
         parser.error(INSTALL_HINT)
-    if args.socket_path_prefix is None:
-        args.socket_path_prefix = per_port_socket_prefix(args.port)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),

@@ -16,7 +16,7 @@ A speech encoder turns your audio into frames for the LLM, which writes the repl
 
 <ModelGraphFigure
   nodes={[
-    { name: "conformer_encoder", role: "enc", keeps: ["windowed KV", "convolution tails", "recent mel frames"],
+    { name: "conformer_encoder", role: "enc", keeps: ["windowed KV", "convolution tails", "recent mel frames", "stream offsets"],
       walks: [{ name: "encode", loop: "once per frame" }] },
     { name: "nano_llm", role: "llm", keeps: ["KV pages", "recurrent state", "sampler"],
       walks: [{ name: "decode", loop: "once per frame", out: "text" }] },
