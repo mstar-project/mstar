@@ -1,5 +1,4 @@
 # BAGEL's LLM, text only, with its KV held across a persistent session.
-# See docs/sessions.rst.
 model: "test_text_session"
 max_seq_len: 32768
 max_concurrent_requests: 8

@@ -66,7 +66,7 @@ class TestApproval(unittest.TestCase):
     def test_rules_and_dependencies_never_approve_and_engine_approvals_dont_count(self):
         for path in (".github/review/review-prompt.md", ".claude/skills/pr-review/SKILL.md", "AGENTS.md",
                      "CLAUDE.md", "uv.lock", "rust/server/Cargo.lock", "pyproject.toml", "setup.py",
-                     "rust/Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", "docs/requirements.txt",
+                     "rust/Cargo.toml", ".cargo/config.toml", "rust-toolchain.toml", "examples/requirements.txt",
                      "scripts/ci/check.sh", "scripts/release.sh", "docker/Dockerfile", "tools/x.py",
                      "packaging/deb.sh", "MANIFEST.in", "rust/.cargo/config.toml", "sub/.claude/settings.json",
                      "CLAUDE.local.md", ".gitmodules", "setup.cfg", "uv.toml", ".mcp.json", ".claude.json",
@@ -74,14 +74,15 @@ class TestApproval(unittest.TestCase):
                      "rust/.claude"):
             self.assertTrue(file_gate([path]), f"a change to {path} could be approved")
         self.assertEqual(file_gate(["mstar/engine/engine.py", "mstar/engine/resources/kv_cache.py",
-                                    "mstar/worker/worker.py", "mstar/model/kokoro/model.py", "docs/models.rst"]),
+                                    "mstar/worker/worker.py", "mstar/model/kokoro/model.py",
+                                    "docs/mintlify/models.mdx"]),
                          [], "a low-risk engine or model change couldn't be approved")
 
     def test_only_a_passing_live_test_approves_and_the_reviews_open_items_stop_it(self):
         pr = {"head": {"sha": "0123456789", "repo": OWN_HEAD}, "base": {"sha": "abcdef", "repo": BASE_REPO},
               "user": {"login": "an-author"}, "title": "T"}
 
-        def why(verdict, run, files=("docs/models.rst",), skipped=(), questions=(), prior=(), threads=()):
+        def why(verdict, run, files=("docs/mintlify/models.mdx",), skipped=(), questions=(), prior=(), threads=()):
             fake = FakeGh({f"GET repos/{R}/pulls/7": pr, f"GET repos/{R}/collaborators/an-author/permission":
                            {"permission": "write"}, "POST graphql": threads_page(*threads),
                            f"GET repos/{R}/compare/main...0123456789": {"files": [{"filename": f} for f in files]}})
@@ -93,7 +94,7 @@ class TestApproval(unittest.TestCase):
                 return gpu_review.decide(gpu_review.approval_facts(7, "0123456789", verdict, r, ["nvidia"])).why
 
         self.assertEqual(why("pass", "full"), [])
-        self.assertEqual(why("pass", "full", [f"docs/{i}.rst" for i in range(300)]),
+        self.assertEqual(why("pass", "full", [f"docs/mintlify/{i}.mdx" for i in range(300)]),
                          ["the file list is too long to check"], "a long file list would crash the approval")
         self.assertEqual(why("pass", "full", skipped=["mstar/worker/worker.py"]), [render_summary.UNFINISHED],
                          "a review that left files unread could approve them")
@@ -106,7 +107,7 @@ class TestApproval(unittest.TestCase):
             self.assertEqual(why("pass", "full", prior=judged, threads=[thread(4, "**[P1]** x")]),
                              ["open P0–P2 findings: inline 4 (P1)"],
                              "the model's word alone would clear a finding no line of which changed")
-        self.assertEqual(why("skipped", "none", ("docs/models.rst", "test/ci/test_x.py", "benchmark/run.py")),
+        self.assertEqual(why("skipped", "none", ("docs/mintlify/models.mdx", "test/ci/test_x.py", "benchmark/run.py")),
                          ["no live test ran on this commit (the review chose none): the bot approves only after one "
                           "passes, so a person approves"],
                          "a review's `none` would approve with no live test, docs alone included")
@@ -847,7 +848,8 @@ class TestApprove(unittest.TestCase):
         routes = {f"GET repos/{R}/pulls/7": pr,
                   f"GET repos/{R}/collaborators/an-author/permission": {"permission": perm},
                   "POST graphql": threads_page(), f"GET repos/{R}/actions/variables/REVIEW_APPROVALS": variable,
-                  f"GET repos/{R}/compare/main...0123456789": {"files": files or [{"filename": "docs/models.rst"}]},
+                  f"GET repos/{R}/compare/main...0123456789": {
+                      "files": files or [{"filename": "docs/mintlify/models.mdx"}]},
                   f"POST repos/{R}/pulls/7/reviews": {},
                   **(extra or {})}
         with tempfile.TemporaryDirectory() as temp, workspace() as ws:
@@ -865,7 +867,7 @@ class TestApprove(unittest.TestCase):
         return text, out, [key for key, _ in fake.writes()]
 
     def test_each_condition_of_the_rule_stops_the_approval(self):
-        blocked = {"filename": "docs/x.rst", "previous_filename": ".github/review/bot.py"}
+        blocked = {"filename": "docs/mintlify/x.mdx", "previous_filename": ".github/review/bot.py"}
         for name, kwargs, says in (("the head moved", {"head": "fedcba9876"}, "new commits"),
                                    ("the author can't write", {"perm": "read"}, "read"),
                                    ("design risk", {"risk": "medium"}, ""),
@@ -882,11 +884,11 @@ class TestApprove(unittest.TestCase):
                                    ("a blocked file a retarget hides from the PR's base", {
                                        "files": [{"filename": ".github/workflows/ci.yml"}],
                                        "extra": {f"GET repos/{R}/compare/abcdef...0123456789": {
-                                           "files": [{"filename": "docs/models.rst"}]}}}, "rules"),
+                                           "files": [{"filename": "docs/mintlify/models.mdx"}]}}}, "rules"),
                                    ("the review says the GPUs can't run it", {"untestable": "AMD kernels"},
                                     "the bot's live test can't cover this: AMD kernels"),
                                    ("a changed line names AMD hardware", {"files": [
-                                       {"filename": "docs/x.rst", "changes": 1,
+                                       {"filename": "docs/mintlify/x.mdx", "changes": 1,
                                         "patch": "@@ -1 +1 @@\n+runs on ROCm"}]},
                                     "can't cover this: rocm"),
                                    ("a finding deleted after the run posted it", {"inline": {"4": "P1"}},
@@ -896,7 +898,8 @@ class TestApprove(unittest.TestCase):
                                        "extra": {"POST graphql": threads_page(thread(4, "**[P3]** low"))}},
                                     "deleted or retagged since the bot"),
                                    ("a diff that can't be read", {"files": [
-                                       {"filename": "docs/x.rst", "changes": 9000}]}, "couldn't read the diff")):
+                                       {"filename": "docs/mintlify/x.mdx", "changes": 9000}]},
+                                    "couldn't read the diff")):
             with self.subTest(name):
                 text, out, writes = self.approve({"value": "on"}, **kwargs)
                 self.assertEqual(writes, [], f"{name} would still approve")
@@ -913,11 +916,11 @@ class TestApprove(unittest.TestCase):
                 ("both, the review naming AMD and Intel", {"vendors": "nvidia,amd",
                                                            "untestable": "AMD kernels; the Intel XPU path"}, False),
                 ("both, a TPU line too", {"vendors": "nvidia,amd", "files": [
-                    *rocm, {"filename": "docs/x.rst", "changes": 1, "patch": "@@ -1 +1 @@\n+TPU"}]}, False),
+                    *rocm, {"filename": "docs/mintlify/x.mdx", "changes": 1, "patch": "@@ -1 +1 @@\n+TPU"}]}, False),
                 ("both, an MI300X line", {"vendors": "nvidia,amd", "files": [
-                    *rocm, {"filename": "docs/x.rst", "changes": 1, "patch": "@@ -1 +1 @@\n+MI300X"}]}, True),
+                    *rocm, {"filename": "docs/mintlify/x.mdx", "changes": 1, "patch": "@@ -1 +1 @@\n+MI300X"}]}, True),
                 ("both, an MI250 line", {"vendors": "nvidia,amd", "files": [
-                    *rocm, {"filename": "docs/x.rst", "changes": 1, "patch": "@@ -1 +1 @@\n+MI250"}]}, False)):
+                    *rocm, {"filename": "docs/mintlify/x.mdx", "changes": 1, "patch": "@@ -1 +1 @@\n+MI250"}]}, False)):
             with self.subTest(name):
                 text, _, writes = self.approve({"value": "on"}, **{"files": rocm, **kwargs})
                 self.assertEqual(writes == [f"POST repos/{R}/pulls/7/reviews"], approved,
