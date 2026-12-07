@@ -66,11 +66,12 @@ def template_messages(messages) -> list[dict]:
 
 
 def check_numbers(value) -> None:
-    """Refuses a number past 64-bit integers in what the template reads as
-    values (the tools, arguments a client sends as an object): mstar-server
-    reads one as a float, so the two frontends would render it differently.
-    Arguments sent as text, as every reply gives them, stay text to the
-    renderer, so their numbers are never read here."""
+    """Refuses an integer past 64 bits in what the template reads as values
+    (the tools, arguments a client sends as an object): mstar-server reads
+    one as a float, so the two frontends would render it differently. A float
+    is a float on both, however large (glm.rs reads the literals, as
+    ``wide_integer``). Arguments sent as text, as every reply gives them,
+    stay text to the renderer, so their numbers are never read here."""
     stack = [value]
     while stack:
         v = stack.pop()
@@ -78,8 +79,8 @@ def check_numbers(value) -> None:
             stack.extend(v.values())
         elif isinstance(v, list):
             stack.extend(v)
-        elif isinstance(v, int | float) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
-            raise ValueError("numbers in messages and tools must be within 64-bit integers")
+        elif isinstance(v, int) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
+            raise ValueError("integers in messages and tools must be within 64 bits")
 
 
 def _call_for_template(call) -> dict:
@@ -169,7 +170,36 @@ def json_text(text: str) -> str | None:
     double (``1e400``, which Python reads as infinity and mstar-server
     refuses). Read without recursion, as ``glm_reply.rs``'s ``json_text``
     reads it."""
-    i = start = _SPACE.match(text).end()
+    start = _SPACE.match(text).end()
+    end = _value_end(text, start)
+    return text[start:end] if end >= 0 and _SPACE.match(text, end).end() == len(text) else None
+
+
+def arguments_values(text: str) -> dict:
+    """A call's arguments, JSON text `json_text` reads as an object, as the
+    chat template reads them back: each member's key, and its value as the
+    template writes the model's own text back. The template writes a string
+    bare and any other value through ``tojson``, so a string is its text and
+    any other value its own JSON text as written, which the template, as a
+    string, writes bare too: digits, depth and spacing as the model wrote them,
+    which Python's json would write back in its own form. A key given twice is
+    there once, its last value, as JSON readers take it."""
+    i = _SPACE.match(text, 1).end()  # past the {
+    values: dict = {}
+    while not text.startswith("}", i):
+        key = _STRING.match(text, i)
+        i = _SPACE.match(text, _SPACE.match(text, key.end()).end() + 1).end()  # past the :
+        end = _value_end(text, i)
+        value = text[i:end]
+        values[json.loads(key.group())] = json.loads(value) if value.startswith('"') else value
+        i = _SPACE.match(text, end).end()
+        if text.startswith(",", i):
+            i = _SPACE.match(text, i + 1).end()
+    return values
+
+
+def _value_end(text: str, i: int) -> int:
+    """Where the JSON value that starts at ``i`` ends (`json_text`'s), or -1."""
     closers: list[str] = []  # what closes each bracket open around i
     while True:
         # a value starts at i
@@ -182,36 +212,36 @@ def json_text(text: str) -> str | None:
             else:
                 closers.append(closer)
                 if closer == "}" and (i := _key(text, i)) < 0:
-                    return None
+                    return -1
                 continue
         elif c == '"':
             m = _STRING.match(text, i)
             if m is None or not _is_text(m.group()):
-                return None
+                return -1
             i = m.end()
         elif m := _NUMBER.match(text, i):
             if (m.group(1) or m.group(2)) and not math.isfinite(float(m.group())):
-                return None
+                return -1
             i = m.end()
         elif text.startswith(("true", "null"), i):
             i += 4
         elif text.startswith("false", i):
             i += 5
         else:
-            return None
+            return -1
         # the value ends at i, and with it each bracket it closes
         while True:
             if not closers:
-                return text[start:i] if _SPACE.match(text, i).end() == len(text) else None
+                return i
             i = _SPACE.match(text, i).end()
             c = text[i:i + 1]
             if c == ",":
                 i = _SPACE.match(text, i + 1).end()
                 if closers[-1] == "}" and (i := _key(text, i)) < 0:
-                    return None
+                    return -1
                 break
             if c != closers[-1]:
-                return None
+                return -1
             closers.pop()
             i += 1
 

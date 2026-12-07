@@ -171,6 +171,67 @@ pub struct ChatCompletionRequest {
     /// Unknown fields flow through verbatim as model_kwargs (extra_body).
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,
+    /// The first integer past 64 bits the body wrote in `messages`, `tools`
+    /// or `functions`, which serde reads as a float (`wide_integer`): the chat
+    /// route sets it from the body's text. Not a request field.
+    #[serde(skip)]
+    pub wide_integer: Option<String>,
+}
+
+/// The first integer literal past 64 bits in the chat body `json` (which
+/// parsed) under `messages`, `tools` or `functions`: serde reads one as a
+/// float, where Python keeps it whole, so an adapter that renders them refuses
+/// it (`glm_chat.check_numbers`). A float, however large, is a float on both.
+pub fn chat_wide_integer(json: &[u8]) -> Option<String> {
+    #[derive(Deserialize)]
+    struct Rendered<'a> {
+        #[serde(borrow, default)]
+        messages: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, default)]
+        tools: Option<&'a serde_json::value::RawValue>,
+        #[serde(borrow, default)]
+        functions: Option<&'a serde_json::value::RawValue>,
+    }
+    let rendered: Rendered = serde_json::from_slice(json).ok()?;
+    [rendered.messages, rendered.tools, rendered.functions]
+        .into_iter()
+        .flatten()
+        .find_map(|raw| wide_integer(raw.get().as_bytes()))
+        .map(str::to_string)
+}
+
+/// The first integer literal past 64 bits in `json`, which parsed: serde
+/// reads one as a float, where Python keeps it whole. Digits in a string are
+/// text.
+pub fn wide_integer(json: &[u8]) -> Option<&str> {
+    let mut i = 0;
+    while i < json.len() {
+        match json[i] {
+            b'"' => {
+                // a string, its escapes skipped
+                i += 1;
+                while i < json.len() && json[i] != b'"' {
+                    i += if json[i] == b'\\' { 2 } else { 1 };
+                }
+                i += 1;
+            }
+            b'-' | b'0'..=b'9' => {
+                let start = i;
+                while i < json.len()
+                    && matches!(json[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9')
+                {
+                    i += 1;
+                }
+                let token = std::str::from_utf8(&json[start..i]).ok()?;
+                let integer = !token.contains(['.', 'e', 'E']);
+                if integer && token.parse::<i64>().is_err() && token.parse::<u64>().is_err() {
+                    return Some(token);
+                }
+            }
+            _ => i += 1,
+        }
+    }
+    None
 }
 
 /// OpenAI `/v1/audio/speech` (text-to-speech).
@@ -282,6 +343,24 @@ mod tests {
 
     fn chat(body: &str) -> ChatCompletionRequest {
         serde_json::from_str(body).unwrap()
+    }
+
+    #[test]
+    fn a_wide_integer_is_found_where_a_template_reads_values_only() {
+        let found = |json: &str| chat_wide_integer(json.as_bytes());
+        // a float is a float on both frontends, however large; a 64-bit integer fits
+        assert_eq!(found(r#"{"messages": [], "tools": [{"maximum": 1e30, "minimum": -9223372036854775808}]}"#), None);
+        // text arguments are text, and other fields are not rendered
+        let text = r#"{"messages": [{"tool_calls": [{"function": {"arguments": "{\"a\": 18446744073709551617}"}}]}]}"#;
+        assert_eq!(found(text), None);
+        assert_eq!(found(r#"{"messages": [], "seed": 18446744073709551617}"#), None);
+        assert_eq!(
+            found(r#"{"messages": [], "tools": [{"maximum": 18446744073709551616}]}"#).as_deref(),
+            Some("18446744073709551616")
+        );
+        let object = r#"{"messages": [{"tool_calls": [{"function": {"arguments": {"a": -9223372036854775809}}}]}]}"#;
+        assert_eq!(found(object).as_deref(), Some("-9223372036854775809"));
+        assert_eq!(found(r#"{"messages": [], "functions": [{"x": 1e2, "y": 99999999999999999999}]}"#).as_deref(), Some("99999999999999999999"));
     }
 
     #[test]

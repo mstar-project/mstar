@@ -18,7 +18,6 @@ rendered prompt ever does.
 
 from __future__ import annotations
 
-import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
@@ -164,32 +163,30 @@ def render_glm_chat(
 
 def glm_messages(messages):
     """``messages`` with each past call's ``arguments`` as the object GLM's template iterates. Both chat
-    frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), and
-    Python's json reads it here for both, so the template's ``tojson`` writes each value as the checkpoint's
-    own renderer does: an integer with all its digits, a string bare. Text past what Python's json reads
-    (about 10,000 levels deep, an integer of over 4300 digits) is a ValueError."""
+    frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), read here
+    for both by ``glm_chat.arguments_values``: each value as the template writes the model's own text back, so a
+    call sent back as it came renders as the model wrote it, every digit, level and space of each value."""
+    from mstar.api_server.openai.glm_chat import arguments_values, json_text
+
     if not isinstance(messages, list):
         return messages
     out = []
     for m in messages:
         calls = m.get("tool_calls") if isinstance(m, dict) else None
         if isinstance(calls, list):
-            m = {**m, "tool_calls": [_parsed_call(c) for c in calls]}
+            m = {**m, "tool_calls": [_read_call(c, arguments_values, json_text) for c in calls]}
         out.append(m)
     return out
 
 
-def _parsed_call(call):
+def _read_call(call, arguments_values, json_text):
     fn = call.get("function") if isinstance(call, dict) else None
     if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
         return call
-    try:
-        arguments = json.loads(fn["arguments"])
-    except RecursionError:
-        raise ValueError("tool call arguments nest deeper than Python's json reads") from None
-    except ValueError as e:
-        raise ValueError(f"tool call arguments are past what Python's json reads: {e}") from None
-    return {**call, "function": {**fn, "arguments": arguments}}
+    text = json_text(fn["arguments"])
+    if text is None or not text.startswith("{"):
+        raise ValueError(f"tool call arguments must be a JSON object, got {fn['arguments']!r}")
+    return {**call, "function": {**fn, "arguments": arguments_values(text)}}
 
 
 def render_chat_template(
@@ -246,6 +243,9 @@ def _apply_chat_template(
         )
     except TemplateError as exc:
         raise ValueError(f"the chat template refused the chat: {exc}") from exc
+    except RecursionError:
+        # tojson on a value a client sent nested past Python's recursion: the client's to fix, as a 400
+        raise ValueError("the chat template could not render the chat: a value nests too deeply") from None
     return input_ids[0]
 
 

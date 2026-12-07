@@ -186,6 +186,10 @@ GLM_CASES = {
         {"role": "tool", "content": "ok"}]},
     "schema-bound-past-64-bits": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
         "type": "object", "properties": {"n": {"type": "integer", "maximum": 20000000000000000001}}}}}]),
+    # a float is a float on both, however large; its digits read as the same double
+    "schema-float-bounds": _chat("glm52", tools=[{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"n": {"type": "number", "maximum": 1e30, "minimum": -2e19,
+                                               "multipleOf": 0.1, "default": 2.2250738585072014e-308}}}}}]),
     # the caps, the served model's prompt limit, refused before the chat is copied
     "messages-past-the-cap": {"model": "glm52", "messages": [{"role": "user", "content": "hi"}] * (LIMIT + 1)},
     "tools-past-the-cap": _chat("glm52", tools=[WEATHER] * (LIMIT + 1)),
@@ -382,12 +386,12 @@ TIME_CALL = "<tool_call>get_time</tool_call>"
 # rest (a lone surrogate, 1e400, NaN, a JSON string) and a string-only value go in as text
 PUT = {"type": "function", "function": {"name": "put", "parameters": {"type": "object", "properties": {
     "v": {}, "n": {"type": "number"}, "zip": {"type": "string"}, "s": {"type": "string"}, "u": {}, "big": {},
-    "nan": {"type": "number"}, "q": {}}}}}
+    "nan": {"type": "number"}, "q": {}, "w": {}, "e": {"type": "number"}, "z": {}, "long": {}}}}}
 PUT_VALUES = {
     "v": ('{"ids": [18446744073709551617, -9223372036854775809, 123456789012345678901234567890], "deep": '
-          + "[" * 300 + "]" * 300 + ', "s": "é 中文 😀 \\" \\\\ \\n"}'),
-    "n": "6.02e+23", "zip": "94110", "s": 'a < b and "q"\n\tdone', "u": '["\\ud800"]', "big": "[1e400]",
-    "nan": "NaN", "q": '"quoted"',
+          + "[" * 300 + "]" * 300 + ', "s": "é 中文 😀 \\" \\\\ \\n \\u00e9"}'),
+    "n": "6.02e23", "zip": "94110", "s": 'a < b and "q"\n\tdone', "u": '["\\ud800"]', "big": "[1e400]",
+    "nan": "NaN", "q": '"quoted"', "w": '{"k":[1,2.50]}', "e": "1e5", "z": "-0", "long": "9" * 5000,
 }
 PUT_CALL = "<tool_call>put" + "".join(
     f"<arg_key>{k}</arg_key><arg_value>{v}</arg_value>" for k, v in PUT_VALUES.items()) + "</tool_call>"
