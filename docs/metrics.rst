@@ -295,7 +295,7 @@ TP, SP or CFG instance count once: the instance's first rank reports.
 ``mstar_prefix_cache_query_tokens_total{model_name, component}``
    Counter. Prompt tokens looked up in the prefix cache, once per request (its whole
    keyed prompt). Only models that key their prompts for prefix reuse count (BAGEL,
-   Orpheus and Qwen3.5). Under tensor parallelism only rank 0 counts a lookup.
+   Orpheus, Qwen3.5, GLM-5.3 and Qwen3-Omni's Thinker). Under tensor parallelism only rank 0 counts a lookup.
 
 ``mstar_prefix_cache_hit_tokens_total{model_name, component}``
    Counter. Tokens the prefix cache already held at that lookup. The hit rate is
