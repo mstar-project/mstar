@@ -30,7 +30,8 @@ KV_HEADS = 2
 SINK = 0
 # the default page and the smaller and larger ones a deployment may pick
 PAGES = [16, 32, 64, 128, 256]
-# stored lengths no multiple of any page here, short and past several pages: the captured layout's, then the next's
+# stored lengths, short and past several pages, most ending mid-page at every page here: the captured layout's, then
+# the next's
 LENGTHS = [37, 300, 5, 1021, 127, 129]
 LATER = [700, 3, 130, 64, 1000, 45]
 
