@@ -146,9 +146,9 @@ class RecurrentAddressing:
 
 
 class RecurrentStatePool(Resource):
-    # it reads the KV pool only to key prefix snapshots, which it refuses beside a placed one
-    # (`bind_kv`). Its heads shard over TP alone, so every SP replica of a slot holds the same state,
-    # which a split step leaves alike on every one (`linear_attn.base`)
+    # it reads the KV pool only to key prefix snapshots, which a node whose steps split refuses
+    # (`LinearAttnSpec.split_step_refusals`). Its heads shard over TP alone, so every SP replica of a
+    # slot holds the same state, which a split step leaves alike on every one (`linear_attn.base`)
     supports_context_parallel = True
     supports_split_steps = True
     # the node's planner and this pool's table of slots, once bound
@@ -760,7 +760,14 @@ class RecurrentStatePool(Resource):
                 self._forget_taken(ctx.is_real_row)
             if self._admit_restores or self._admit_snaps:
                 self._forget_prefix_admit(lambda key: ctx.is_real_row(key[0]))
-            page = self._kv.config.tokens_per_page if self._kv is not None else 0
+            # A row too short to checkpoint that ends on a page (a decode step) is saved here, after its
+            # forward, where the KV cache keys its walk: elsewhere no key would ever file it, and it would
+            # take a slot from a prefill's snapshot. At one rank only: above one, rank 0 leases the next
+            # step's snapshots while this commit runs (`Engine.unserved_len`) and a follower adopts them
+            # before or after its own, so a slot evicted for here could differ between the ranks. There
+            # only admit takes snapshot slots, with every rank holding the same leases, and no growth
+            # walk is keyed (`KVManager.enable_prefix_cache`).
+            page = self._kv.config.tokens_per_page if self._kv is not None and self._world_size == 1 else 0
             slots, is_pad, repeats = self._slots, ctx.is_padding_row, ctx.repeats
             for segment in step.segments or ():
                 if segment.span <= 0 or is_pad(segment.request_id):
@@ -774,9 +781,6 @@ class RecurrentStatePool(Resource):
                         self._version += 1
                     # a step that repeats ran its span once a replay
                     slot.tokens += segment.span * repeats
-                    # a row too short to checkpoint that ends on a page (a decode step) is saved
-                    # here, after its forward, where the KV cache keys its walk: elsewhere no key
-                    # would ever file it, and it would take a slot from a prefill's snapshot
                     if (page and segment.span < page and not slot.tokens % page
                             and ctx.walk_of(segment.request_id) in self.keyed_walks(segment.label)):
                         self._save_decode(segment.request_id, segment.label, slot)
@@ -830,15 +834,7 @@ class RecurrentStatePool(Resource):
 
     def bind_kv(self, kv: "KVManager") -> None:
         """Key snapshots by the page chains of ``kv``, the cache `config.kv_cache` names.
-        A pool with no snapshot slots keys none. One with them refuses a ``kv`` placed over the
-        node's SP ranks: the node splits a long prefill over them, and a split step writes no
-        snapshots (`linear_attn.base`)."""
-        if self.config.prefix_slots and kv.placement is not None:
-            raise ValueError(
-                f"recurrent state pool {self._name!r} keeps prefix snapshots (prefix_slots), and KV pool "
-                f"{self.config.kv_cache!r} places its positions over the SP ranks (context_parallel), whose split "
-                "steps write none; set prefix_slots to 0, or turn prefix_cache_tp or context_parallel off"
-            )
+        A pool with no snapshot slots keys none."""
         self._kv = kv if self.config.prefix_slots else None
         if self._kv is not None:
             kv.bind_snapshots(self)

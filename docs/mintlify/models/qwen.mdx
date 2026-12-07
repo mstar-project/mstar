@@ -167,5 +167,5 @@ Deployment knobs in the YAML:
 - A video request without torchcodec and FFmpeg's shared libraries gets a 400, since there is no fallback decoder.
 - The MTP head is not loaded.
 - Qwen3.8-27B's chat template options `reasoning_effort` and `preserve_thinking` are not forwarded. Every request gets the template's defaults, and one that sends either is logged as ignoring it.
-- Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs.
+- Prefix caching is off when the LLM spans more than one GPU, as in the TP2 and TP4 configs, unless `resources.kv_cache.prefix_cache_tp` is set. With sequence parallelism, a deployment whose LLM steps split refuses `prefix_slots` with it at startup.
 - An encoder step past the vision encoder's largest captured bucket (16384 patches, such as a long video at ordinary resolution) runs without the graph. The request still succeeds, with more launch overhead.
