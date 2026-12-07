@@ -29,6 +29,7 @@ from mstar.engine.state.contract import (
     SeqShard,
     read_layers,
 )
+from mstar.engine.verify_cut import SpecCounts
 
 if TYPE_CHECKING:
     from mstar.engine.state.state_op import StateOp
@@ -490,12 +491,14 @@ class ArrayHandle(StepHandle):
 
 
 class SamplerHandle(StepHandle):
-    """The calls on one declared sampler. Its rows are the step's, padding included."""
+    """The calls on one declared sampler. Its rows are the step's, padding included. ``spec``: a verifying sampler's
+    acceptance counts, which whoever cuts its verify rows counts them into (`SpecCounts`)."""
 
     def __init__(self, sampler: Sampler, resource: Any):
         self.sampler = sampler
         self.name = sampler.name
         self.resource = resource
+        self.spec = SpecCounts(", ".join(sorted(sampler.nodes)), sampler.verify) if sampler.verify else None
         self.rows = ()
         self._open = False
         self._drawn = 0
