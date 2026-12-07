@@ -23,7 +23,6 @@ from mstar.engine.state import (
     TensorType,
     Value,
 )
-from mstar.graph.base import GraphSection
 from mstar.model.base import KVLabel, ProcessPromptOutput, TensorAndMetadata
 from mstar.model.components.lora.modules import LoraRoot
 from mstar.model.components.mrope import image_position_advance
@@ -34,7 +33,6 @@ from mstar.model.multimodal import (
     PromptPart,
     as_uint8_chw,
     media_walk_names,
-    media_walks,
     messages_from_parts,
     vision_encoder,
 )
@@ -67,7 +65,6 @@ from mstar.model.qwen3_5.video import (
     group_timestamps,
     sample_video,
 )
-from mstar.model.rebuild import RebuildPolicy
 from mstar.model.submodule_base import ChunkingPolicy, NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 
@@ -450,30 +447,9 @@ class Qwen3_5DenseModel(DeclaredDecoderModel):
     # (`TokenStop.verify_walk`); the next step's anchor is the run's last
     # token, routed. No mixed step, no prefix keys and no rebuild: a verify step
     # runs one block on every row, and a cached page's last MTP row was written
-    # with the token after the page, which a hit's prompt may not share.
-
-    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
-        return {} if self.mtp_k else super().get_combined_graph_walks()
-
-    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
-        if not self.mtp_k:
-            return super().get_graph_walk_graphs()
-        # verifying synchronously: each step is planned once the last one's runs are cut and routed
-        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
-                           async_scheduling=False)
-
-    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
-        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run
-        return {} if self.mtp_k else super().rebuild_policies()
-
-    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
-        """A verify step adds ``k + 1`` entries from its anchor, the reply's last token, and the step that spends the
-        budget may keep them all, so the loop's room leaves ``k`` past the budget: a request near the context gets
-        ``k`` fewer tokens, and no step reaches past it. A one-token reply ends at its prompt step."""
-        caps = super().get_loop_caps(**model_kwargs)
-        if not self.mtp_k or self.get_max_output_tokens(**model_kwargs) <= 1:
-            return caps
-        return {loop: cap + self.mtp_k for loop, cap in caps.items()}
+    # with the token after the page, which a hit's prompt may not share. The
+    # walks, rebuild policy and loop caps follow from the sampler's `verify`
+    # (`DeclaredDecoderModel.verify_draft_tokens`); the prefix keys are here.
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if self.mtp_k:
