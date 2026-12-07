@@ -2,6 +2,7 @@
 back split into reasoning, content and tool calls, streamed or whole."""
 
 import json
+import re
 from pathlib import Path
 
 import pytest
@@ -217,21 +218,30 @@ def test_a_whole_reply_splits_into_reasoning_and_content(thinking, text, message
 
 
 @pytest.mark.parametrize("schema, raw, want", [
+    # the schema allows only a string: the text is one, though it reads as JSON
     ({"anyOf": [{"type": "string"}, {"type": "null"}]}, "94110", "94110"),
     ({"type": ["string", "null"]}, "true", "true"),
     ({"enum": ["1", "2"]}, "1", "1"),
     ({"anyOf": [{"type": "integer"}, {"type": "string"}]}, "5", 5),
     ({"type": "number"}, "3", 3),
-    ({"type": "integer"}, "3.5", "3.5"),  # off the schema: left as the model wrote it
-    ({"type": "integer"}, "3.0", 3),
-    ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "2e1", 20),
-    ({"type": "number"}, "NaN", "NaN"),  # not JSON: arguments must stay parseable
+    # JSON off its schema is still the model's value, its type as written
+    ({"type": "integer"}, "3.5", 3.5),
+    ({"type": "integer"}, "3.0", 3.0),
+    ({"anyOf": [{"type": "integer"}, {"type": "null"}]}, "2e1", 20.0),
+    ({"type": "integer"}, "[1, 2]", [1, 2]),
+    # not JSON both frontends read: a string, which the template writes back bare
+    ({"type": "number"}, "NaN", "NaN"),
     ({}, "Infinity", "Infinity"),
+    ({"type": "number"}, "1e400", "1e400"),
+    ({}, '"\\ud800"', '"\\ud800"'),
+    # a JSON string: the template writes a string bare, so its quotes are the model's
+    ({}, '"quoted"', '"quoted"'),
+    ({"type": "integer"}, '"5"', '"5"'),
     ({"type": "array"}, '["a", 1]', ["a", 1]),
     ({"anyOf": {"type": "string"}}, "3", 3),  # a malformed schema admits anything
     ({"enum": 5}, "3", 3),
 ])
-def test_arguments_take_the_schema_type(schema, raw, want):
+def test_an_argument_is_its_json_unless_its_text_is_a_string(schema, raw, want):
     tools = glm_chat.tool_parameters([{"type": "function", "function": {
         "name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}])
     call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
@@ -240,19 +250,34 @@ def test_arguments_take_the_schema_type(schema, raw, want):
     assert args == {"a": want} and type(args["a"]) is type(want)
 
 
-@pytest.mark.parametrize("schema, raw, want", [
-    # glm_reply.rs's a_value_goes_into_the_arguments_as_the_model_wrote_it has the same cases
+DEEP = "[" * 20000 + "]" * 20000
+
+# glm_reply.rs's a_value_goes_into_the_arguments_as_the_model_wrote_it has the same cases
+WRITTEN = [
     ({}, "18446744073709551617", "18446744073709551617"),
+    ({}, "-9223372036854775809", "-9223372036854775809"),
+    ({}, "123456789012345678901234567890", "123456789012345678901234567890"),
+    ({"type": "number"}, "6.02e23", "6.02e23"),
     ({"type": "integer"}, " 12345678901234567891 ", "12345678901234567891"),
     ({}, "[1,2.50]", "[1,2.50]"),
     ({"type": "number"}, "1e5", "1e5"),
-    ({"type": "integer"}, "1e20", "100000000000000000000"),
-    ({"type": "integer"}, "-0.0", "0"),
-    ({"type": "integer"}, "7.5e-1", '"7.5e-1"'),
+    ({"type": "integer"}, "1e20", "1e20"),
+    ({"type": "integer"}, "-0.0", "-0.0"),
+    ({"type": "integer"}, "7.5e-1", "7.5e-1"),
     ({"type": "object"}, '{"k":"\\u00e9"}', '{"k":"\\u00e9"}'),
-])
+    ({}, '{"ids": [1, 123456789012345678901234567890]}', '{"ids": [1, 123456789012345678901234567890]}'),
+    ({}, '["\\ud83d\\ude00", "中文"]', '["\\ud83d\\ude00", "中文"]'),
+    ({}, DEEP, DEEP),
+    ({}, '["\\ud800"]', '"[\\"\\\\ud800\\"]"'),
+    ({}, "[1e400]", '"[1e400]"'),
+]
+
+
+@pytest.mark.parametrize("schema, raw, want", WRITTEN, ids=range(len(WRITTEN)))
 def test_a_value_goes_into_the_arguments_as_the_model_wrote_it(schema, raw, want):
-    """So a number keeps its digits, where mstar-server would round one past 64 bits."""
+    """Every digit and level of it: a number past 64 bits stays the number, at any depth, with no cap of
+    our own. Only what JSON both frontends read can't carry is a string: a lone surrogate is not text, and
+    no reader holds 1e400."""
     tools = glm_chat.tool_parameters([{"type": "function", "function": {
         "name": "f", "parameters": {"type": "object", "properties": {"a": schema}}}}])
     call = f"<tool_call>f<arg_key>a</arg_key><arg_value>{raw}</arg_value></tool_call>"
@@ -277,7 +302,8 @@ def test_messages_reach_the_template_in_its_shape():
         {"role": "tool", "tool_call_id": "call_1", "content": "sunny"},
     ])
     assert [m["role"] for m in msgs] == ["system", "user", "assistant", "tool"]
-    assert msgs[2]["tool_calls"][0]["function"]["arguments"] == {"city": "Paris"}
+    # the client's text, which the renderer reads (multimodal.glm_messages)
+    assert msgs[2]["tool_calls"][0]["function"]["arguments"] == '{"city": "Paris"}'
     assert msgs[3] == {"role": "tool", "tool_call_id": "call_1", "content": "sunny"}
     assert "content" not in msgs[2]  # GLM-5.2's template prints a null as "None"
     with pytest.raises(ValueError, match="not JSON"):
@@ -287,31 +313,85 @@ def test_messages_reach_the_template_in_its_shape():
         glm_chat.template_messages([{"role": "assistant", "tool_calls": [{"function": {"arguments": "{}"}}]}])
 
 
-@pytest.mark.parametrize("arguments", ['{"x": NaN}', '{"x": -Infinity}', '{"x": [1e400]}'])
+@pytest.mark.parametrize("arguments", [
+    '{"x": NaN}', '{"x": -Infinity}', '{"x": [1e400]}', '{"x": "\\ud800"}', '{"\\udc00": 1}', '{"x": 1,}'])
 def test_arguments_json_does_not_have_are_refused(arguments):
-    """As mstar-server's JSON reader refuses them, rather than reaching the template as floats."""
+    """What `glm_chat.json_text` reads as no JSON both frontends read, the same on both (glm.rs); the parser
+    never writes it, as it writes such a value as a string."""
     with pytest.raises(ValueError, match="not JSON"):
+        glm_chat.template_messages([{"role": "assistant", "tool_calls": [
+            {"function": {"name": "f", "arguments": arguments}}]}])
+
+
+def test_json_text_reads_what_pythons_json_reads_as_text_and_finite_numbers():
+    """Python's json is the oracle, short of its recursion: random texts from JSON's pieces read as JSON by
+    ``json_text`` exactly when json.loads reads them to finite numbers and text (glm_reply.rs fuzzes its
+    ``json_text`` against serde, and the reference's ``json_texts`` hold both to the same verdicts)."""
+    import math
+    import random
+
+    def portable(v):
+        if isinstance(v, float):
+            return math.isfinite(v)
+        if isinstance(v, str):
+            return not re.search("[\ud800-\udfff]", v)
+        if isinstance(v, list):
+            return all(map(portable, v))
+        return not isinstance(v, dict) or all(map(portable, [*v, *v.values()]))
+
+    frags = ["{", "}", "[", "]", ",", ":", " ", '"', '"a"', "1", "-", "0", ".", "e", "+", "5", "true", "null", "fals",
+             "\\", "u", "d800", "dc00", "\\ud83d", "\\ude00", "\\n", "\n", "x", "é", "1e400", "NaN", '""']
+    rng, read = random.Random(1207), 0
+    for _ in range(20000):
+        text = "".join(rng.choice(frags) for _ in range(rng.randint(0, 12)))
+        try:
+            want = text.strip(" \t\n\r") if portable(json.loads(text, parse_constant=float)) else None
+        except ValueError:
+            want = None
+        assert glm_chat.json_text(text) == want, text
+        read += want is not None
+    assert read > 300
+    deep = "[" * 100000 + "]" * 100000
+    assert glm_chat.json_text(deep) == deep and glm_chat.json_text(deep + "]") is None
+
+
+@pytest.mark.parametrize("arguments", ['[1]', '"{}"', "3"])
+def test_arguments_not_an_object_are_refused(arguments):
+    with pytest.raises(ValueError, match="must be a JSON object, got " + re.escape(repr(arguments))):
         glm_chat.template_messages([{"role": "assistant", "tool_calls": [
             {"function": {"name": "f", "arguments": arguments}}]}])
 
 
 @pytest.mark.parametrize("body", [
     {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
-        {"function": {"name": "f", "arguments": '{"id": 18446744073709551617}'}}]}]},
-    {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
         {"function": {"name": "f", "arguments": {"id": -9223372036854775809}}}]}]},
     {"tools": [{"type": "function", "function": {"name": "f", "parameters": {"type": "object", "properties": {
         "n": {"type": "integer", "maximum": 2e19}}}}}]},
 ])
-def test_a_number_past_64_bit_integers_is_refused(body, tmp_path):
-    """mstar-server reads one as a float, so the template would render it otherwise there."""
+def test_a_number_past_64_bit_integers_the_template_reads_as_a_value_is_refused(body, tmp_path):
+    """In the tools, or arguments a client sends as an object: mstar-server reads one as a float, so the
+    template would render it otherwise there."""
     with pytest.raises(ValueError, match="64-bit integers"):
         adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS)
     # the largest that is not passes as it is
     body = {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
-        {"function": {"name": "f", "arguments": '{"id": 18446744073709551615}'}}]}]}
+        {"function": {"name": "f", "arguments": {"id": 18446744073709551615}}}]}]}
     mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS).model_kwargs
     assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == {"id": 18446744073709551615}
+
+
+def test_arguments_as_text_keep_every_number_to_the_template(tmp_path):
+    """Arguments as text, as every reply gives them, reach the renderer as that text (both frontends), and
+    Python's json reads each number there whole: a call the chat returned comes back without a 400."""
+    from mstar.model.multimodal import glm_messages
+
+    arguments = '{"id": 18446744073709551617, "n": -9223372036854775809, "x": 6.02e23}'
+    body = {"messages": [{"role": "user", "content": "go"}, {"role": "assistant", "tool_calls": [
+        {"function": {"name": "f", "arguments": arguments}}]}]}
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(**body), tmp_path, LIMITS).model_kwargs
+    assert mk["messages"][1]["tool_calls"][0]["function"]["arguments"] == arguments
+    assert glm_messages(mk["messages"])[1]["tool_calls"][0]["function"]["arguments"] == {
+        "id": 18446744073709551617, "n": -9223372036854775809, "x": 6.02e23}
 
 
 class _Limited:
@@ -695,7 +775,7 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
     the ids are the rendered chat's, the switches pass, a forced call's prefix follows as
     tokens, and the template's own refusal is a 400."""
     pytest.importorskip("torch")
-    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, render_chat_template
+    from mstar.model.multimodal import glm_messages, render_glm_chat
 
     tok = _real_tokenizer()
     body = {"messages": [
@@ -705,19 +785,19 @@ def test_a_chat_renders_through_a_real_tokenizers_template(tmp_path):
         {"role": "tool", "tool_call_id": "c1", "content": "sunny"}, {"role": "user", "content": "and Rome?"}]}
     adapter = adapters.get_adapter("glm52")
     mk = adapter.chat_to_request(_chat(**body, tools=[WEATHER], enable_thinking=False), tmp_path, LIMITS).model_kwargs
-    ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS)
+    ids = render_glm_chat(tok, "", None, mk)
     assert tok.decode(ids.tolist()) == (
         "<|system|>Be brief.<|user|>weather?<|assistant|><tool_call>get_weather<arg_key>city</arg_key>"
         "<arg_value>Paris</arg_value></tool_call><|tool|>sunny<|user|>and Rome?[get_weather]"
         "<|assistant|><think></think>")
-    assert ids.tolist() == tok.apply_chat_template(
-        mk["messages"], tools=mk["tools"], add_generation_prompt=True, return_dict=False, enable_thinking=False)
+    assert ids.tolist() == tok.apply_chat_template(glm_messages(mk["messages"]), tools=mk["tools"],
+                                                   add_generation_prompt=True, return_dict=False, enable_thinking=False)
     mk = adapter.chat_to_request(_chat(tools=[WEATHER], tool_choice="required"), tmp_path, LIMITS).model_kwargs
-    ids = render_chat_template(tok, "", None, mk, GLM_TEMPLATE_KWARGS).tolist()
+    ids = render_glm_chat(tok, "", None, mk).tolist()
     assert tok.decode(ids).endswith("<|assistant|><think></think><tool_call>get_weather")
     assert ids[-len("get_weather") - 1] == tok.convert_tokens_to_ids("<tool_call>")
     with pytest.raises(ValueError, match="the chat template refused the chat: a tool turn follows a call"):
-        render_chat_template(tok, "", None, {"messages": [{"role": "tool", "content": "x"}]}, GLM_TEMPLATE_KWARGS)
+        render_glm_chat(tok, "", None, {"messages": [{"role": "tool", "content": "x"}]})
 
 
 REFERENCE_GENERATOR = Path(__file__).resolve().parents[2] / "scripts/gen_glm_reply_reference.py"
@@ -746,6 +826,74 @@ def test_a_tool_loop_through_the_checkpoints_own_template_reads_back_as_its_mess
         assert (got.get("reasoning_content") or "", got["content"] or "") == (want["reasoning"], want["content"])
         assert [[c["function"]["name"], json.loads(c["function"]["arguments"])] for c in got.get("tool_calls") or []] \
             == [[name, json.loads(arguments)] for name, arguments in want["calls"]]
+
+
+RENDERED_BACK = [
+    # (the argument's schema, the text the model writes, the text its call renders back to as history)
+    ({}, "18446744073709551617", "18446744073709551617"),
+    ({}, "-9223372036854775809", "-9223372036854775809"),
+    ({"type": "integer"}, "123456789012345678901234567890", "123456789012345678901234567890"),
+    ({"type": "number"}, "6.02e+23", "6.02e+23"),
+    ({"type": "integer"}, "3.0", "3.0"),
+    ({}, "[" * 3000 + "]" * 3000, "[" * 3000 + "]" * 3000),
+    ({}, '{"a": [1, {"b": null, "c": true}], "d": "é 中文 😀 \\" \\\\ \\n"}',
+     '{"a": [1, {"b": null, "c": true}], "d": "é 中文 😀 \\" \\\\ \\n"}'),
+    ({"type": "string"}, "94110", "94110"),
+    ({"type": "string"}, 'a < b and "q"\n\tdone 😀', 'a < b and "q"\n\tdone 😀'),
+    ({}, "plain text", "plain text"),
+    ({"type": "number"}, "NaN", "NaN"),
+    ({}, "Infinity", "Infinity"),
+    ({}, '"quoted"', '"quoted"'),
+    ({}, '"\\ud800"', '"\\ud800"'),
+    ({}, '["\\udc00", 1]', '["\\udc00", 1]'),
+    ({}, "[1e400]", "[1e400]"),
+    # JSON in another form than the template's own comes back in the template's, as the checkpoint's renderer
+    # writes the value
+    ({"type": "number"}, "6.02e23", "6.02e+23"),
+    ({}, "[1,2.50]", "[1, 2.5]"),
+    ({}, '{"k":"\\u00e9"}', '{"k": "é"}'),
+]
+
+
+@pytest.mark.parametrize("model", ["glm52", "glm5_next"])
+@pytest.mark.parametrize("schema, written, back", RENDERED_BACK, ids=range(len(RENDERED_BACK)))
+def test_a_call_sent_back_renders_as_the_model_wrote_it_through_the_checkpoints_own_template(
+        model, schema, written, back):
+    """A call parsed from the model's reply and sent back unchanged as history renders, through the
+    checkpoint's own template (vendored beside the reply reference), to the reply the model wrote: every
+    value in the template's own JSON, a string, or text that is no JSON both frontends read, token for
+    token. The arguments are the client's text to the renderer on both frontends (glm.rs passes them on as
+    this adapter does), so mstar-server's prompt is this one."""
+    gen = _reference_generator()
+    tok = gen["renderer"](model)
+    tools = [{"type": "function", "function": {"name": "f", "parameters": {
+        "type": "object", "properties": {"a": schema, "b": {"type": "integer"}}}}}]
+    body = {"model": model, "messages": [{"role": "user", "content": "go"}], "tools": tools}
+    prompt = gen["rendered"](tok, model, body, generation=True)
+    call = ("<tool_call>f<arg_key>a</arg_key><arg_value>{}</arg_value><arg_key>b</arg_key><arg_value>7</arg_value>"
+            "</tool_call>")
+    reply = "Calling.</think>" + call.format(written)
+    message = _message(adapters.get_adapter(model).make_output_parser(ChatCompletionRequest(**body)), reply)
+    history = {**body, "messages": [*body["messages"], message,
+                                    {"role": "tool", "tool_call_id": message["tool_calls"][0]["id"], "content": "ok"}]}
+    whole = gen["rendered"](tok, model, history, generation=True)
+    assert whole.startswith(prompt)
+    assert whole[len(prompt):].startswith("Calling.</think>" + call.format(back) + "<|observation|>")
+
+
+def test_a_value_past_pythons_json_depth_is_refused_on_the_way_back(tmp_path):
+    """The checkpoint's renderer (transformers' ``tojson``, Python's json) reads about 10,000 levels; a call
+    nested deeper goes out whole, and comes back a 400 on both frontends, which pass the text to it."""
+    from mstar.model.multimodal import glm_messages
+
+    deep = "[" * 20000 + "]" * 20000
+    message = _message(_parser(tools={"f": {}}), f"x</think><tool_call>f<arg_key>a</arg_key><arg_value>{deep}"
+                                                 "</arg_value></tool_call>")
+    assert message["tool_calls"][0]["function"]["arguments"] == f'{{"a": {deep}}}'
+    mk = adapters.get_adapter("glm52").chat_to_request(_chat(messages=[
+        {"role": "user", "content": "go"}, message]), tmp_path, LIMITS).model_kwargs
+    with pytest.raises(ValueError, match="deeper than Python's json reads"):
+        glm_messages(mk["messages"])
 
 
 def test_the_reply_reference_is_what_its_generator_writes():

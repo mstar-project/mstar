@@ -18,6 +18,7 @@ rendered prompt ever does.
 
 from __future__ import annotations
 
+import json
 from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING, NamedTuple
@@ -149,6 +150,46 @@ def messages_from_parts(
 # What GLM-5.2's and GLM-5.3's chat templates read of ``chat_template_kwargs``; other keys
 # are dropped, as some would collide with apply_chat_template's own arguments.
 GLM_TEMPLATE_KWARGS = ("enable_thinking", "reasoning_effort", "clear_thinking")
+
+
+def render_glm_chat(
+    tokenizer, prompt: str, prompt_parts: list[PromptPart] | None, request_kwargs: dict,
+) -> torch.Tensor:
+    """`render_chat_template` for GLM-5.2 and GLM-5.3: their switches (`GLM_TEMPLATE_KWARGS`), and each past
+    call's ``arguments`` as the object their template iterates (`glm_messages`)."""
+    if request_kwargs.get("messages"):
+        request_kwargs = {**request_kwargs, "messages": glm_messages(request_kwargs["messages"])}
+    return render_chat_template(tokenizer, prompt, prompt_parts, request_kwargs, GLM_TEMPLATE_KWARGS)
+
+
+def glm_messages(messages):
+    """``messages`` with each past call's ``arguments`` as the object GLM's template iterates. Both chat
+    frontends pass on the JSON text a client sends (checked there, ``glm_chat.template_messages``), and
+    Python's json reads it here for both, so the template's ``tojson`` writes each value as the checkpoint's
+    own renderer does: an integer with all its digits, a string bare. Text past what Python's json reads
+    (about 10,000 levels deep, an integer of over 4300 digits) is a ValueError."""
+    if not isinstance(messages, list):
+        return messages
+    out = []
+    for m in messages:
+        calls = m.get("tool_calls") if isinstance(m, dict) else None
+        if isinstance(calls, list):
+            m = {**m, "tool_calls": [_parsed_call(c) for c in calls]}
+        out.append(m)
+    return out
+
+
+def _parsed_call(call):
+    fn = call.get("function") if isinstance(call, dict) else None
+    if not isinstance(fn, dict) or not isinstance(fn.get("arguments"), str):
+        return call
+    try:
+        arguments = json.loads(fn["arguments"])
+    except RecursionError:
+        raise ValueError("tool call arguments nest deeper than Python's json reads") from None
+    except ValueError as e:
+        raise ValueError(f"tool call arguments are past what Python's json reads: {e}") from None
+    return {**call, "function": {**fn, "arguments": arguments}}
 
 
 def render_chat_template(

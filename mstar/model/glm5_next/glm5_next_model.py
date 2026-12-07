@@ -46,7 +46,7 @@ from mstar.model.glm5_next.config import (
     SAMPLER,
     Glm5NextModelConfig,
 )
-from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, render_chat_template
+from mstar.model.multimodal import render_glm_chat
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -322,8 +322,7 @@ class Glm5NextModel(ByteLevelTextOutput, Model):
             text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
             input_ids = torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
         else:
-            input_ids = render_chat_template(
-                self.tokenizer, prompt, kwargs.get("prompt_parts"), kwargs, GLM_TEMPLATE_KWARGS)
+            input_ids = render_glm_chat(self.tokenizer, prompt, kwargs.get("prompt_parts"), kwargs)
 
         # a ValueError here reaches the client as a 400
         limit = self.prompt_limit()

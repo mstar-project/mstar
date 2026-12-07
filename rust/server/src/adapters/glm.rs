@@ -468,8 +468,10 @@ pub fn template_messages(messages: &[crate::protocol::ChatMessage]) -> Result<Va
 }
 
 /// `glm_chat.check_numbers`: refuses a number past 64-bit integers in what the
-/// template reads, which serde reads as a float and Python as the integer, so
-/// the two frontends would render it differently.
+/// template reads as values (the tools, arguments a client sends as an object),
+/// which serde reads as a float and Python as the integer, so the two frontends
+/// would render it differently. Arguments sent as text, as every reply gives
+/// them, stay text to the renderer, so their numbers are never read here.
 fn check_numbers(value: &Value) -> Result<(), String> {
     let mut stack = vec![value];
     while let Some(v) = stack.pop() {
@@ -509,23 +511,34 @@ fn call_for_template(call: &Value) -> Result<Value, String> {
         ));
     }
     let mut function = function.clone();
+    // text stays text, read once by the renderer (`multimodal.glm_messages`),
+    // so a number keeps its digits and a value its depth, as on the Python
+    // frontend; only checked here to be a JSON object both frontends read
     let arguments = match function.get("arguments") {
-        Some(Value::String(s)) if py_strip(s).is_empty() => Value::Object(Map::new()),
-        Some(Value::String(s)) => serde_json::from_str(s).map_err(|_| {
-            format!(
-                "tool call arguments are not JSON: {}",
-                crate::media::py_repr(s)
-            )
-        })?,
-        Some(v) => v.clone(),
-        None => Value::Null,
+        Some(Value::String(s)) if py_strip(s).is_empty() => Value::from("{}"),
+        Some(Value::String(s)) => {
+            let Some(text) = glm_reply::json_text(s) else {
+                return Err(format!(
+                    "tool call arguments are not JSON: {}",
+                    crate::media::py_repr(s)
+                ));
+            };
+            if !text.starts_with('{') {
+                return Err(format!(
+                    "tool call arguments must be a JSON object, got {}",
+                    crate::media::py_repr(s)
+                ));
+            }
+            Value::from(text)
+        }
+        Some(v @ Value::Object(_)) => v.clone(),
+        v => {
+            return Err(format!(
+                "tool call arguments must be a JSON object, got {}",
+                py_value_repr(v.unwrap_or(&Value::Null))
+            ))
+        }
     };
-    if !arguments.is_object() {
-        return Err(format!(
-            "tool call arguments must be a JSON object, got {}",
-            py_value_repr(&arguments)
-        ));
-    }
     function.insert("arguments".to_string(), arguments);
     let mut obj = obj.clone();
     obj.insert("function".to_string(), Value::Object(function));

@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import json
 import math
+import re
 import uuid
 
 THINK_START, THINK_END = "<think>", "</think>"
@@ -44,9 +45,11 @@ def check_counts(messages, tools, max_items: int) -> None:
 
 
 def template_messages(messages) -> list[dict]:
-    """The messages as the templates read them: a call's ``arguments`` as the
-    object the template iterates (clients send a JSON string), no null fields
-    (GLM-5.2's template prints ``None``), and ``developer`` turns as ``system``."""
+    """The messages as the templates read them: no null fields (GLM-5.2's
+    template prints ``None``), ``developer`` turns as ``system``, and a call's
+    ``arguments`` checked. Arguments a client sends as a JSON string stay that
+    text: the prompt's renderer reads it (``multimodal.glm_messages``), the
+    same for both frontends."""
     out = []
     for m in messages:
         msg = m.model_dump() if hasattr(m, "model_dump") else dict(m)
@@ -63,9 +66,11 @@ def template_messages(messages) -> list[dict]:
 
 
 def check_numbers(value) -> None:
-    """Refuses a number past 64-bit integers in what the template reads (the
-    messages, the tools): mstar-server reads one as a float, so the two
-    frontends would render it differently."""
+    """Refuses a number past 64-bit integers in what the template reads as
+    values (the tools, arguments a client sends as an object): mstar-server
+    reads one as a float, so the two frontends would render it differently.
+    Arguments sent as text, as every reply gives them, stay text to the
+    renderer, so their numbers are never read here."""
     stack = [value]
     while stack:
         v = stack.pop()
@@ -85,15 +90,13 @@ def _call_for_template(call) -> dict:
         raise ValueError(f"tool_calls entries need a function name, got {call!r}")
     args = fn.get("arguments")
     if isinstance(args, str):
-        raw = args
-        try:
-            # NaN, Infinity and 1e400 are not JSON, as mstar-server reads it
-            args = json.loads(raw, parse_constant=_no_constant) if raw.strip() else {}
-            if not _finite(args):
-                raise ValueError(raw)
-        except ValueError:
-            raise ValueError(f"tool call arguments are not JSON: {raw!r}") from None
-    if not isinstance(args, dict):
+        text = json_text(args) if args.strip() else "{}"
+        if text is None:
+            raise ValueError(f"tool call arguments are not JSON: {args!r}")
+        if not text.startswith("{"):
+            raise ValueError(f"tool call arguments must be a JSON object, got {args!r}")
+        args = text
+    elif not isinstance(args, dict):
         raise ValueError(f"tool call arguments must be a JSON object, got {args!r}")
     fn["arguments"] = args
     return {**call, "function": fn}
@@ -132,53 +135,112 @@ def _json_types(schema) -> set[str]:
     return types
 
 
-def _no_constant(name: str):
-    raise ValueError(name)
-
-
-def _finite(value) -> bool:
-    """No NaN or infinity anywhere in ``value`` (1e400 parses to inf)."""
-    if isinstance(value, float):
-        return math.isfinite(value)
-    if isinstance(value, list):
-        return all(map(_finite, value))
-    if isinstance(value, dict):
-        return all(map(_finite, value.values()))
-    return True
-
-
 def _arg_json(raw: str, schema) -> str:
-    """A value's JSON in the arguments. A string value arrives bare and any other
-    as JSON, which goes in as the model wrote it, so a number keeps its digits;
-    a value the schema allows only as a string stays one ("94110" for a zip
-    code), and one that is not JSON or is off its schema goes in as a string."""
+    """A value's JSON in the arguments, from its text in the call. The template
+    writes a string bare and any other value as its JSON, so text that is such
+    JSON (`json_text`) goes in as the model wrote it, digits and all, whatever
+    the schema says of its type. Any other text is a string: text that is not
+    JSON or not JSON both frontends read (``NaN``, ``1e400``, a lone
+    surrogate), a JSON string (the template would have written its text bare,
+    so the quotes are the model's), and any text the schema allows only as a
+    string ("94110" for a zip code). Either way the template writes it back
+    as the model wrote it."""
     types = _json_types(schema)
-    as_string = json.dumps(raw, ensure_ascii=False)
-    if types and types <= {"string", "null"}:
-        return as_string
-    try:
-        # NaN and Infinity are not JSON: the arguments string must stay parseable
-        value = json.loads(raw, parse_constant=_no_constant)
-    except ValueError:
-        return as_string
-    if not _finite(value):
-        return as_string
-    kind = _json_type(value)
-    if "integer" in types and kind == "number" and value.is_integer():
-        return str(int(value))  # an integer the model wrote as 3.0 is still one
-    if types and kind not in types and not (kind == "integer" and "number" in types):
-        return as_string
-    return raw.strip(_JSON_SPACE)
+    if not (types and types <= {"string", "null"}):
+        text = json_text(raw)
+        if text is not None and not text.startswith('"'):
+            return text
+    return json.dumps(raw, ensure_ascii=False)
 
 
-# the space json.loads takes around a value
-_JSON_SPACE = " \t\n\r"
+# the space JSON takes around a value, and its tokens
+_SPACE = re.compile(r"[ \t\n\r]*+")
+_STRING = re.compile(r'"(?:[^"\\\x00-\x1f]++|\\(?:["\\/bfnrt]|u[0-9a-fA-F]{4}))*+"')
+_NUMBER = re.compile(r"-?(?:0|[1-9][0-9]*+)(\.[0-9]++)?+([eE][+-]?[0-9]++)?+")
+_ESCAPE = re.compile(r"\\(?:u([0-9a-fA-F]{4})|.)")
+_SURROGATE = re.compile("[\ud800-\udfff]")
 
 
-def _json_type(value) -> str:
-    if value is None:
-        return "null"
-    return {str: "string", bool: "boolean", int: "integer", float: "number", list: "array"}.get(type(value), "object")
+def json_text(text: str) -> str | None:
+    """``text`` as one JSON value, without the space around it, or None when it
+    is not one both frontends read as the same value: JSON as RFC 8259 writes
+    it, nested to any depth, with no lone surrogate (not text, which
+    mstar-server refuses) and no number with a fraction or exponent past a
+    double (``1e400``, which Python reads as infinity and mstar-server
+    refuses). Read without recursion, as ``glm_reply.rs``'s ``json_text``
+    reads it."""
+    i = start = _SPACE.match(text).end()
+    closers: list[str] = []  # what closes each bracket open around i
+    while True:
+        # a value starts at i
+        c = text[i:i + 1]
+        if c in ("{", "["):
+            i = _SPACE.match(text, i + 1).end()
+            closer = "}" if c == "{" else "]"
+            if text.startswith(closer, i):
+                i += 1
+            else:
+                closers.append(closer)
+                if closer == "}" and (i := _key(text, i)) < 0:
+                    return None
+                continue
+        elif c == '"':
+            m = _STRING.match(text, i)
+            if m is None or not _is_text(m.group()):
+                return None
+            i = m.end()
+        elif m := _NUMBER.match(text, i):
+            if (m.group(1) or m.group(2)) and not math.isfinite(float(m.group())):
+                return None
+            i = m.end()
+        elif text.startswith(("true", "null"), i):
+            i += 4
+        elif text.startswith("false", i):
+            i += 5
+        else:
+            return None
+        # the value ends at i, and with it each bracket it closes
+        while True:
+            if not closers:
+                return text[start:i] if _SPACE.match(text, i).end() == len(text) else None
+            i = _SPACE.match(text, i).end()
+            c = text[i:i + 1]
+            if c == ",":
+                i = _SPACE.match(text, i + 1).end()
+                if closers[-1] == "}" and (i := _key(text, i)) < 0:
+                    return None
+                break
+            if c != closers[-1]:
+                return None
+            closers.pop()
+            i += 1
+
+
+def _key(text: str, i: int) -> int:
+    """Where the value of the object member whose key starts at ``i`` starts, or -1."""
+    m = _STRING.match(text, i)
+    if m is None or not _is_text(m.group()):
+        return -1
+    i = _SPACE.match(text, m.end()).end()
+    return _SPACE.match(text, i + 1).end() if text.startswith(":", i) else -1
+
+
+def _is_text(string: str) -> bool:
+    """Whether a JSON string literal holds text: each surrogate in a pair."""
+    if _SURROGATE.search(string):
+        return False
+    high_end = -1  # where an escaped high surrogate ended, its low half due there
+    for m in _ESCAPE.finditer(string):
+        code = int(m.group(1), 16) if m.group(1) else -1
+        if high_end >= 0:
+            if m.start() != high_end or not 0xDC00 <= code <= 0xDFFF:
+                return False
+            high_end = -1
+        elif 0xD800 <= code <= 0xDBFF:
+            high_end = m.end()
+        elif 0xDC00 <= code <= 0xDFFF:
+            return False
+    return high_end < 0
 
 
 def _partial_tag(text: str, tags) -> int:

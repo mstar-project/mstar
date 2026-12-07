@@ -52,7 +52,7 @@ from mstar.model.glm52.config import (
     TOPK,
     Glm52ModelConfig,
 )
-from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, PromptPart, render_chat_template
+from mstar.model.multimodal import PromptPart, render_glm_chat
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.model.utils import (
     ByteLevelTextOutput,
@@ -361,7 +361,7 @@ class Glm52Model(ByteLevelTextOutput, Model):
             text = (prompt.encode("utf-8") or b"\0") + (kwargs.get("reply_prefix") or "").encode("utf-8")
             input_ids = torch.tensor([min(b, vocab - 1) for b in text], dtype=torch.long)
         else:
-            input_ids = render_chat_template(self.tokenizer, prompt, prompt_parts, kwargs, GLM_TEMPLATE_KWARGS)
+            input_ids = render_glm_chat(self.tokenizer, prompt, prompt_parts, kwargs)
 
         # here, in the data worker, a ValueError reaches the client as a 400
         if input_ids.numel() > self.prompt_limit():

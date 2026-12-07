@@ -13,11 +13,13 @@ Three kinds of reply:
   after the prompt the chat route renders before that turn.
 
 The first two record what ``glm_chat.GlmReplyParser`` made of the reply. The
-third records the turn's own message, which is GLM's format and neither
+third records it for the turn's own message, which is GLM's format and neither
 parser's; the script refuses to write a reference the Python parser reads
-otherwise. ``test/modular/test_glm_chat.py`` checks that the checked-in file is
-what this writes, and reads the tool loop through each template on the chat
-route's own adapter and parser.
+otherwise. Then ``json_texts``: texts with what ``glm_chat.json_text`` reads
+them as, which ``glm_reply.rs``'s ``json_text`` must read the same.
+``test/modular/test_glm_chat.py`` checks that the checked-in file is what this
+writes, and reads the tool loop through each template on the chat route's own
+adapter and parser.
 
 Run from the repository root, with transformers installed::
 
@@ -124,7 +126,23 @@ STRUCTURED = [
              "<arg_value>2.5</arg_value><arg_key>zip</arg_key><arg_value>94110</arg_value><arg_key>line</arg_key>"
              "<arg_value>123456789012345678901234567890.0</arg_value><arg_key>flag</arg_key><arg_value>true"
              "</arg_value></tool_call>"),
+    # values JSON can carry go in as the model wrote them, past 64 bits too; what it can't (a lone surrogate,
+    # 1e400, NaN) and a JSON string go in as their text
+    ("edit", "x</think><tool_call>edit<arg_key>line</arg_key><arg_value>-9223372036854775809</arg_value>"
+             '<arg_key>opts</arg_key><arg_value>{"ids": [123456789012345678901234567890], "x": 6.02e23, '
+             '"s": "é 中文 \\ud83d\\ude00"}</arg_value><arg_key>tags</arg_key><arg_value>[[[["x"]]]]</arg_value>'
+             '<arg_key>any</arg_key><arg_value>["\\ud800"]</arg_value><arg_key>num</arg_key><arg_value>[1e400]'
+             '</arg_value><arg_key>flag</arg_key><arg_value>"quoted"</arg_value><arg_key>pick</arg_key>'
+             "<arg_value>NaN</arg_value></tool_call>"),
 ]
+# texts `glm_chat.json_text` reads, with what it reads them as, for glm_reply.rs's json_text
+JSON_TEXTS = ["1", " 1 ", "-0", "01", "1.", ".5", "1e5", "1E+5", "1e400", "-1e400", "1e-400", "1.7976931348623157e308",
+              "1.7976931348623159e308", "123456789012345678901234567890", "6.02e23", '"a"', '"\\ud800"',
+              '"\\ud83d\\ude00"', '"\\ude00"', '"\\ud83d x"', '"\\\\ud800"', '"\\ud83d\\u0041"', "[1, 2]", "[1,]",
+              '{"a":1}', '{"a":1,}', '{"a" 1}', "{1:2}", '{"\\ud800": 1}', "[[[[]]]]",
+              '{"a": [1, {"b": null}], "c": true}', "true", "tru", "nul", "NaN", "Infinity", "", "   ", "[", "]",
+              "{}", "[]", '"\x01"', '"\t"', '"é😀"', "\ufeff1", "1 2", "[1 2]", '"\\x"', '"\\u12"', '"\\u12G4"',
+              "false", "falsey", "[true,false,null]", "\u20281", "1\x0c", "-", "-a", "1e", "1e+", "0.0e-0", '"/\\/"']
 # where an assistant turn ends: the next role's tag (the model stops at it)
 TURN_END = re.compile(r"<\|(?:observation|user|system|assistant)\|>")
 
@@ -168,19 +186,19 @@ def renderer(model: str):
 
 
 def rendered(tok, model: str, body: dict, *, generation: bool) -> str:
-    """``body``'s chat as the chat route renders it for ``model`` (``render_chat_template``),
-    as text: the adapter's messages, tools and template switches."""
+    """``body``'s chat as the chat route renders it for ``model`` (``render_glm_chat``),
+    as text: the adapter's messages, their calls' arguments read, tools and template switches."""
     from mstar.api_server.openai.adapters import ChatLimits, get_adapter
     from mstar.api_server.openai.protocol import ChatCompletionRequest
-    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS
+    from mstar.model.multimodal import GLM_TEMPLATE_KWARGS, glm_messages
 
     # a deployment's prompt limit, which the loop is far inside
     limits = ChatLimits(4096)
     mk = get_adapter(model).chat_to_request(ChatCompletionRequest(**body), Path(tempfile.gettempdir()),
                                             limits).model_kwargs
     switches = {k: v for k, v in mk["chat_template_kwargs"].items() if k in GLM_TEMPLATE_KWARGS}
-    return tok.apply_chat_template(mk["messages"], tools=mk.get("tools"), add_generation_prompt=generation,
-                                   tokenize=False, **switches)
+    return tok.apply_chat_template(glm_messages(mk["messages"]), tools=mk.get("tools"),
+                                   add_generation_prompt=generation, tokenize=False, **switches)
 
 
 def loop_turns(model: str, thinking: bool):
@@ -262,14 +280,25 @@ def cases() -> list[dict]:
             if not same(got, want):
                 raise SystemExit(f"{model}: GlmReplyParser reads turn {n} otherwise:\n{got}\n{want}")
             out.append({"source": f"{checkpoint}@{revision[:8]} template, turn {n}", "tools": "loop",
-                        "thinking": thinking, "forced_call": None, "single_call": False, "text": reply, **want})
+                        "thinking": thinking, "forced_call": None, "single_call": False, "text": reply, **got})
     return out
 
 
+def json_texts() -> list[list]:
+    """``JSON_TEXTS``, each with what ``glm_chat.json_text`` reads it as (None: no JSON
+    both frontends read)."""
+    from mstar.api_server.openai import glm_chat
+
+    return [[text, glm_chat.json_text(text)] for text in JSON_TEXTS]
+
+
 def reference() -> str:
-    """The reference file's text: the tool sets, then a case a line, so a change diffs case by case."""
+    """The reference file's text: the tool sets, then a case a line, so a change diffs case by case, then the
+    JSON texts."""
     lines = ",\n".join(json.dumps(case, ensure_ascii=True) for case in cases())
-    return f'{{"tool_sets": {json.dumps(TOOL_SETS, ensure_ascii=True)},\n"cases": [\n{lines}\n]}}\n'
+    texts = ",\n".join(json.dumps(pair, ensure_ascii=True) for pair in json_texts())
+    return (f'{{"tool_sets": {json.dumps(TOOL_SETS, ensure_ascii=True)},\n"cases": [\n{lines}\n],\n'
+            f'"json_texts": [\n{texts}\n]}}\n')
 
 
 def main() -> None:
