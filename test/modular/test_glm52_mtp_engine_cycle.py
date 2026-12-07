@@ -282,6 +282,9 @@ def test_oracle_drafts_are_all_accepted():
         assert len(emitted) == k + 1
         got += emitted
         assert got == base.tolist()[:len(got)]
+    # counted on the sampler's handle, which the worker's spec metrics read
+    spec = sub.sampler.spec
+    assert (spec.drafted, spec.accepted, spec.verify_rows) == (2 * k, 2 * k, 2)
 
 
 @pytest.mark.parametrize("k", [1, 2, 3])
