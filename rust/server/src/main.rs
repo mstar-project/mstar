@@ -579,18 +579,19 @@ fn detail_error(status: u16, message: &str) -> Response {
     (code, Json(json!({"detail": message}))).into_response()
 }
 
-/// Turn a `Json` extractor rejection into the Python frontend's answer to a
-/// schema-invalid body: `400` in the OpenAI envelope, like every other refused
-/// input (axum's default is `400` + `text/plain`). Handlers take
-/// `Result<Json<T>, JsonRejection>` and route the error through here.
 /// The chat body as the `Json` extractor reads it, refused as it refuses, with
 /// the first integer past 64 bits it writes where a chat template reads values
 /// (`protocol::chat_wide_integer`), which serde reads as a float.
-async fn chat_body(request: Request<Body>, st: &AppState) -> Result<ChatCompletionRequest, JsonRejection> {
+async fn chat_body(
+    request: Request<Body>,
+    st: &AppState,
+) -> Result<ChatCompletionRequest, JsonRejection> {
     // Json checks the content type first: on the headers alone, so only that check can refuse
     let mut probe = Request::new(Body::empty());
     *probe.headers_mut() = request.headers().clone();
-    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) = Json::<Value>::from_request(probe, st).await {
+    if let Err(rejection @ JsonRejection::MissingJsonContentType(_)) =
+        Json::<Value>::from_request(probe, st).await
+    {
         return Err(rejection);
     }
     let bytes = Bytes::from_request(request, st).await?;
@@ -599,6 +600,10 @@ async fn chat_body(request: Request<Body>, st: &AppState) -> Result<ChatCompleti
     Ok(req)
 }
 
+/// Turn a `Json` extractor rejection into the Python frontend's answer to a
+/// schema-invalid body: `400` in the OpenAI envelope, like every other refused
+/// input (axum's default is `400` + `text/plain`). Handlers take
+/// `Result<Json<T>, JsonRejection>` and route the error through here.
 fn json_400(rej: JsonRejection) -> Response {
     if rej.status() == StatusCode::PAYLOAD_TOO_LARGE {
         let mb = body_limit_mb();

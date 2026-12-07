@@ -512,7 +512,7 @@ fn call_for_template(call: &Value) -> Result<Value, String> {
     let mut function = function.clone();
     // text stays text, read once by the renderer (`multimodal.glm_messages`),
     // so a number keeps its digits and a value its depth, as on the Python
-    // frontend; only checked here to be a JSON object both frontends read
+    // frontend; only checked here to be a JSON object (`glm_arguments.json_text`)
     let arguments = match function.get("arguments") {
         Some(Value::String(s)) if py_strip(s).is_empty() => Value::from("{}"),
         Some(Value::String(s)) => {
