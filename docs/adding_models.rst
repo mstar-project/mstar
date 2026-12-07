@@ -2319,8 +2319,10 @@ methods are:
    to ``accepted + 1`` tokens, then to its first stop id and the budget its request has left,
    before anything reads it, and ``check_stop_batched`` reads the cut's verdict. The cut needs
    the node's sampler on the contract (``Sampler(verify=k)``) and refuses a verify walk inside
-   a combined walk. It counts drafts, accepted drafts and verify rows as the ``mstar_spec_*``
-   metrics (:doc:`metrics`).
+   a combined walk. It counts drafts, accepted drafts and verify rows on the sampler's handle
+   (``SamplerHandle.spec``), which the ``mstar_spec_*`` metrics (:doc:`metrics`) read; a node
+   that cuts its own verify rows, as GLM-5.2's MTP does, counts each step's accepted drafts
+   there itself (``spec.count``).
 
 ``on_request_added(self, request_id, request_info)`` (optional)
    Called on the worker's main thread when the request reaches the worker, before any of
