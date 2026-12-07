@@ -66,11 +66,12 @@ def template_messages(messages) -> list[dict]:
     return out
 
 
-def check_numbers(value) -> None:
+def check_numbers(value, integers: bool = True) -> None:
     """Refuses what the two frontends would read apart in what the template
-    reads as values (the tools, arguments a client sends as an object): an
-    integer past 64 bits, which mstar-server reads as a float (glm.rs reads
-    the literals, as ``wide_integer``), and NaN or infinity (``1e400``), which
+    reads as values (the tools, arguments a client sends as an object, and with
+    ``integers=False`` the template switches): an integer past 64 bits, which
+    mstar-server reads as a float (glm.rs reads the literals of messages and
+    tools, as ``chat_wide_integer``), and NaN or infinity (``1e400``), which
     Python's json reads and mstar-server refuses as no JSON. Any other float
     is the same double on both. Arguments sent as text, as every reply gives
     them, stay text to the renderer, so their numbers are never read here."""
@@ -81,10 +82,10 @@ def check_numbers(value) -> None:
             stack.extend(v.values())
         elif isinstance(v, list):
             stack.extend(v)
-        elif isinstance(v, int) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
+        elif integers and isinstance(v, int) and not isinstance(v, bool) and not -2**63 <= v < 2**64:
             raise ValueError("integers in messages and tools must be within 64 bits")
         elif isinstance(v, float) and not math.isfinite(v):
-            raise ValueError(f"{v} in messages or tools is not a JSON number")
+            raise ValueError(f"{v} in a chat's messages, tools or template switches is not a JSON number")
 
 
 def _call_for_template(call) -> dict:
