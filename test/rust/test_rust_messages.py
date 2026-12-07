@@ -355,8 +355,8 @@ REQUEST_CASES = {
         "stop_sequences must be a list of non-empty strings; got 'END'"),
     "stops-empty-string": (_body(stop_sequences=["END", ""]),
         "stop_sequences must be a list of non-empty strings; got ['END', '']"),
-    # the chat's stop check (the adapter's stop_strings) on both
-    "stops-5": (_body(stop_sequences=[f"s{i}" for i in range(5)]),
+    # the stop caps (check_stop_strings, reply::check_stops), named stop_sequences, on both
+    "stops-5":(_body(stop_sequences=[f"s{i}" for i in range(5)]),
         "stop_sequences takes at most 4 strings, got 5"),
     "stop-too-long": (_body(stop_sequences=["x" * 257]),
         "a stop string takes at most 256 characters"),
