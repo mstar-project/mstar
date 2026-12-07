@@ -422,11 +422,12 @@ REQUEST_CASES = {
     "past-a-double-a-key-drops": (_sent_back('{"a": 1}').replace(
         b'"max_tokens"', b'"metadata": {"user_id": 1e400}, "metadata": {"user_id": "u"}, "max_tokens"'),
         _chat(messages=_called('{"a": 1}'))),
-    "past-a-double-a-nested-key-drops": (_sent_back('{"a": 1}').replace(
-        b'"max_tokens"', b'"metadata": {"user_id": [1e400], "user_id": "u"}, "max_tokens"'),
-        _chat(messages=_called('{"a": 1}'))),
-    "an-integer-past-a-double-a-key-drops": (_sent_back('{"a": 1}').replace(
-        b'"max_tokens"', b'"metadata": {"user_id": [-' + b"9" * 310 + b'], "user_id": "u"}, "max_tokens"'),
+    # mstar-server reads a body apart down to each block, each level as a dict keeps it (the rest of a value read
+    # whole: test_a_value_a_nested_key_drops_is_read_by_mstar_server_alone)
+    "past-a-double-a-message-key-drops": (_sent_back('{"a": 1}').replace(
+        b'"role": "assistant"', b'"role": [1e400], "role": "assistant"'), _chat(messages=_called('{"a": 1}'))),
+    "an-integer-past-a-double-a-block-key-drops": (_sent_back('{"a": 1}').replace(
+        b'"type": "tool_use"', b'"type": [-' + b"9" * 310 + b'], "type": "tool_use"'),
         _chat(messages=_called('{"a": 1}'))),
     # the first number refused in the body as a dict keeps it, of either kind
     "wide-before-past-a-double": (
@@ -478,6 +479,30 @@ def test_a_message_request_is_translated_or_refused_as_python_does(case, servers
     if answer[0] != 200:
         assert (answer[1]["type"], answer[1]["error"]["type"]) == ("error", "invalid_request_error")
     _translated_alike("/v1/messages", body, answer, submitted, want, _model(body), tmp_path)
+
+
+# a key written twice in a value mstar-server reads whole (metadata here): the value it drops is read too, so a number
+# serde holds no double of or reads as a float in it is refused, where Python's dict drops it
+DROPPED_CASES = {
+    "past-a-double-a-nested-key-drops": (b'{"user_id": [1e400], "user_id": "u"}', "1e400"),
+    "an-integer-past-a-double-a-nested-key-drops": (
+        b'{"user_id": [-' + b"9" * 310 + b'], "user_id": "u"}', "-" + "9" * 310),
+    "past-64-bits-a-nested-key-drops": (b'{"user_id": 18446744073709551617, "user_id": "u"}', "18446744073709551617"),
+}
+
+
+@pytest.mark.parametrize("case", sorted(DROPPED_CASES))
+def test_a_value_a_nested_key_drops_is_read_by_mstar_server_alone(case, servers):
+    """Python serves the body; mstar-server refuses the number the dropped value holds."""
+    pytest.importorskip("pydantic")
+    metadata, token = DROPPED_CASES[case]
+    body = _sent_back('{"a": 1}').replace(b'"max_tokens"', b'"metadata": ' + metadata + b', "max_tokens"')
+    port, stub = servers["glm52"]
+    stub.reply, stub.finish, stub.ends_early, stub.fail_after = [b"ok"], "stop", False, None
+    (status, answer), _, submitted = _rust_answer(port, stub, "/v1/messages", body)
+    assert (status, answer["error"]["message"], submitted) == (
+        400, f"the request body is not JSON: {token} is out of range", None)
+    assert _python_answer("/v1/messages", body, [b"ok"], "stop").status == 200
 
 
 def test_an_unknown_adapter_is_refused_alike_with_lora_served():

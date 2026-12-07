@@ -443,17 +443,13 @@ def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(se
         assert (status, body) == (py.status, json.loads(py.data)) and submitted is None
         assert body["error"]["message"] == f"the request body is not JSON: {past} is out of range"
     # as Python's json reads the body, an integer past 4300 digits or a number past a double, the first in the
-    # text, in a value a key written twice drops too; then the first integer past 64 bits in the body as a dict
-    # keeps it
+    # text, in a value a key written twice drops too; then the first integer past 64 bits in the body
     for metadata, refused in (
-        ('{"n": 18446744073709551617, "n": 1}', None),
         ('{"n": 18446744073709551617, "m": 1e400}', "1e400"),
         ('{"m": 1e400, "m": 1}', "1e400"),
-        ('{"m": 1, "n": 18446744073709551617, "m": 18446744073709551618}', "18446744073709551618"),
         ('{"n": 18446744073709551617, "m": ' + "9" * 4301 + "}", None),
         ('{"m": ' + "1" * 5000 + ".0e400}", "1" * 5000 + ".0e400"),
-        # an integer serde reads no double of, which Python's int reads and the dict drops
-        ('{"a": ' + "9" * 310 + ', "a": 1}', None),
+        ('{"n": 1, "m": [18446744073709551618], "n": 2}', "18446744073709551618"),
     ):
         raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
         answer, _, _ = _rust_answer(port, stub, "/v1/responses", raw)
@@ -461,10 +457,20 @@ def test_integers_within_64_bits_come_back_whole_and_larger_are_refused_alike(se
         assert answer == _answer(py.status, py.data, False), metadata
         if refused is not None:
             assert answer[1]["error"]["message"] == f"the request body is not JSON: {refused} is out of range"
-        elif "9" * 4301 in metadata:
-            assert "Exceeds the limit (4300 digits)" in answer[1]["error"]["message"]
         else:
-            assert answer[0] == 200, answer
+            assert "Exceeds the limit (4300 digits)" in answer[1]["error"]["message"]
+    # mstar-server reads the integers past 64 bits in the text's order, a value a key written twice drops too:
+    # Python's dict drops it, so Python serves the first two and names the kept 18446744073709551618 in the third
+    for metadata, refused in (
+        ('{"n": 18446744073709551617, "n": 1}', "18446744073709551617"),
+        ('{"a": ' + "9" * 310 + ', "a": 1}', "9" * 310),
+        ('{"m": 1, "n": 18446744073709551617, "m": 18446744073709551618}', "18446744073709551617"),
+    ):
+        raw = f'{{"model": "glm52", "input": "hi", "metadata": {metadata}}}'.encode()
+        (status, body), _, _ = _rust_answer(port, stub, "/v1/responses", raw)
+        assert (status, body["error"]["message"]) == (400, f"the request body is not JSON: {refused} is out of range")
+        py = _python_answer("/v1/responses", raw, [b"ok"], "stop")
+        assert py.status == (400 if "18446744073709551618" in metadata else 200), metadata
     big, small = 12345678901234567891, -9223372036854775807
     tool = {**TOOL, "parameters": {"type": "object", "properties": {"n": {"type": "integer", "maximum": big}}}}
     body = _codex(tools=[tool], metadata={"n": small})

@@ -3,7 +3,6 @@
 //! wrote, sent back, and as a `Value` a number past 64 bits in it would read as
 //! a float, and a value nested past serde's 128 levels not at all.
 
-use std::borrow::Cow;
 use std::collections::HashMap;
 use std::fmt;
 use std::marker::PhantomData;
@@ -13,7 +12,6 @@ use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 
 use crate::adapters::py_float_repr;
-use crate::translate::Node;
 
 /// A Messages body: `json`, with each message's `content[*].input` object in
 /// `inputs` by (message, block) as `serving_messages._assistant` passes it on
@@ -24,20 +22,18 @@ pub struct Body {
 }
 
 /// The body `bytes` as JSON, or what is wrong with it, in the Python route's
-/// words where they are not serde's: an integer past 64 bits or a number past
-/// a double is refused but in a `content[*].input` object, which
-/// `router._first_wide` passes over too (`translate::numbers_read`).
+/// words where they are not serde's: first an integer past 4300 digits,
+/// wherever it is (`translate::read_refusal`), then an integer past 64 bits or
+/// a number past a double but in a `content[*].input` object, which
+/// `router._first_wide` passes over too (`translate::kept_refusal`).
 pub fn parse(bytes: &[u8]) -> Result<Body, String> {
     let text = std::str::from_utf8(bytes).map_err(|_| crate::translate::json(bytes).err().unwrap_or_default())?;
+    // a RawValue reads no number
     let raw: &RawValue = serde_json::from_str(text).map_err(|e| e.to_string())?;
-    // a number serde reads no double of is now only in a tool_use input, read from its own text (a RawValue
-    // reads no number), or in a value a key written twice drops, which serde reads a 0 for
-    let read_text = crate::translate::numbers_read(text, true)?;
-    let raw = match &read_text {
-        Cow::Borrowed(_) => raw,
-        Cow::Owned(copy) => serde_json::from_str(copy).map_err(|e| e.to_string())?,
-    };
-    let read = Read(&read_text);
+    if let Some(refused) = crate::translate::read_refusal(text, true) {
+        return Err(refused);
+    }
+    let read = Read(text);
     let mut inputs = HashMap::new();
     let Some(top) = read.members(raw)? else {
         return Ok(Body { json: read.value(raw)?, inputs });
@@ -98,8 +94,12 @@ impl<'a> Read<'a> {
         Ok(Value::Array(out))
     }
 
-    /// `raw` as a `Value`, as serde reads it.
+    /// `raw` as a `Value`, its numbers refused as `translate::kept_refusal`
+    /// refuses them.
     fn value(&self, raw: &RawValue) -> Result<Value, String> {
+        if let Some(refused) = crate::translate::kept_refusal(raw.get()) {
+            return Err(refused);
+        }
         serde_json::from_str(raw.get()).map_err(|e| self.placed(raw, e))
     }
 
@@ -167,11 +167,11 @@ impl<'a> Deserialize<'a> for Members<'a> {
 /// lone surrogate as its `\udxxx` escape (no text, which a call the model
 /// wrote may hold escaped) and a number past a double as written (Python
 /// reads it as infinity). A key written twice is read as a dict reads it
-/// (`translate::tree`); an integer past Python's 4300 digits is refused
-/// before (`translate::numbers_read`). Read without recursion, as deep as
-/// the text goes.
+/// (`tree`); an integer past Python's 4300 digits is refused before
+/// (`translate::read_refusal`). Read without recursion, as deep as the text
+/// goes.
 pub fn canonical(text: &str) -> String {
-    written(&crate::translate::tree(text))
+    written(&tree(text))
 }
 
 /// The nodes from the first as `json.dumps` writes them: `", "` and `": "`.
@@ -192,7 +192,7 @@ fn written(nodes: &[Node]) -> String {
             }
             Work::Node(n) => match &nodes[n] {
                 Node::Leaf(leaf) => match leaf.as_bytes()[0] {
-                    b'"' => out.push_str(&crate::translate::string(leaf)),
+                    b'"' => out.push_str(&string(leaf)),
                     b't' | b'f' | b'n' => out.push_str(leaf),
                     _ => out.push_str(&number(leaf)),
                 },
@@ -232,6 +232,174 @@ fn number(token: &str) -> String {
         return if x.is_finite() { py_float_repr(x) } else { token.to_string() };
     }
     if token == "-0" { "0" } else { token }.to_string()
+}
+
+/// One value of a JSON text, read by `tree`.
+enum Node<'a> {
+    /// A string, number, `true`, `false` or `null`, as written.
+    Leaf(&'a str),
+    Array(Vec<usize>),
+    /// The members in order, each key as `string` writes it.
+    Object(Vec<(String, usize)>),
+}
+
+/// The JSON text `text` (JSON's grammar) as Python's json reads it, its first
+/// node the whole: an object's members in order, a key written twice once, at
+/// its first place with its last value, as a dict keeps them. Keys equal as
+/// read are equal as `string` writes them; the value a key written twice drops
+/// is a node no other node holds. Read without recursion, as deep as the text
+/// goes.
+fn tree(text: &str) -> Vec<Node<'_>> {
+    let b = text.as_bytes();
+    let mut nodes = Vec::new();
+    // each open container: its node, the key read for its next member, and where each of its keys is
+    let mut open = Vec::<Open>::new();
+    let mut i = 0;
+    while i < b.len() {
+        let start = i;
+        match b[i] {
+            b' ' | b'\t' | b'\n' | b'\r' | b',' | b':' => {
+                i += 1;
+                continue;
+            }
+            b']' | b'}' => {
+                open.pop();
+                i += 1;
+                continue;
+            }
+            b'[' | b'{' => {
+                nodes.push(if b[i] == b'[' { Node::Array(Vec::new()) } else { Node::Object(Vec::new()) });
+                attach(&mut nodes, &mut open);
+                open.push((nodes.len() - 1, None, None));
+                i += 1;
+                continue;
+            }
+            b'"' => {
+                i = string_end(b, i);
+                // an object's string with no key before it is its next key
+                if let Some((top, key @ None, _)) = open.last_mut() {
+                    if matches!(nodes[*top], Node::Object(_)) {
+                        *key = Some(string(&text[start..i]));
+                        continue;
+                    }
+                }
+            }
+            b't' | b'n' => i += 4,
+            b'f' => i += 5,
+            _ => {
+                while i < b.len() && matches!(b[i], b'-' | b'+' | b'.' | b'e' | b'E' | b'0'..=b'9') {
+                    i += 1;
+                }
+            }
+        }
+        nodes.push(Node::Leaf(&text[start..i]));
+        attach(&mut nodes, &mut open);
+    }
+    nodes
+}
+
+/// An open container in `tree`: its node, the key read for its next member,
+/// and past a few members where each of its keys is.
+type Open = (usize, Option<String>, Option<Box<HashMap<String, usize>>>);
+
+/// The last node into the open container, under its pending key in an object.
+fn attach(nodes: &mut [Node], open: &mut [Open]) {
+    const FEW: usize = 8;
+    let id = nodes.len() - 1;
+    let Some((parent, key, at)) = open.last_mut() else { return };
+    match &mut nodes[*parent] {
+        Node::Array(items) => items.push(id),
+        Node::Object(members) => {
+            let key = key.take().unwrap_or_default();
+            let found = match at {
+                Some(at) => at.get(&key).copied(),
+                None => members.iter().position(|(k, _)| *k == key),
+            };
+            match found {
+                Some(k) => members[k].1 = id,
+                None => {
+                    if let Some(at) = at {
+                        at.insert(key.clone(), members.len());
+                    }
+                    members.push((key, id));
+                    if at.is_none() && members.len() > FEW {
+                        *at = Some(Box::new(members.iter().enumerate().map(|(i, (k, _))| (k.clone(), i)).collect()));
+                    }
+                }
+            }
+        }
+        Node::Leaf(_) => {}
+    }
+}
+
+/// The index past the JSON string literal at `b[start]`.
+fn string_end(b: &[u8], start: usize) -> usize {
+    let mut i = start + 1;
+    while b[i] != b'"' {
+        i += if b[i] == b'\\' { 2 } else { 1 };
+    }
+    i + 1
+}
+
+/// The JSON string literal `literal` as `serving_messages._input_text` writes
+/// it back: as Python's json writes the string it reads, with
+/// `ensure_ascii=False`, but a lone surrogate as its `\udxxx` escape. Strings
+/// equal as read are written alike.
+fn string(literal: &str) -> String {
+    let b = literal.as_bytes();
+    let (mut out, mut i, mut run) = (String::from('"'), 1, 1);
+    let unit = |at: usize| u32::from_str_radix(&literal[at..at + 4], 16).unwrap_or(0xfffd);
+    while b[i] != b'"' {
+        if b[i] != b'\\' {
+            // JSON's text in a string needs no escape
+            i += 1;
+            continue;
+        }
+        out.push_str(&literal[run..i]);
+        let (c, len) = match b[i + 1] {
+            b'b' => (Some('\u{8}'), 2),
+            b'f' => (Some('\u{c}'), 2),
+            b'n' => (Some('\n'), 2),
+            b'r' => (Some('\r'), 2),
+            b't' => (Some('\t'), 2),
+            b'u' => {
+                let high = unit(i + 2);
+                let low = (b.get(i + 6..i + 8) == Some(b"\\u")).then(|| unit(i + 8));
+                match (high, low) {
+                    (0xd800..=0xdbff, Some(low @ 0xdc00..=0xdfff)) => {
+                        (char::from_u32(0x10000 + ((high - 0xd800) << 10) + (low - 0xdc00)), 12)
+                    }
+                    // None: a lone surrogate, which is no char
+                    _ => (char::from_u32(high), 6),
+                }
+            }
+            other => (Some(other as char), 2), // `"`, `\`, `/`
+        };
+        match c {
+            Some(c) => push_char(&mut out, c),
+            None => out.push_str(&format!("\\u{:04x}", unit(i + 2))),
+        }
+        i += len;
+        run = i;
+    }
+    out.push_str(&literal[run..i]);
+    out.push('"');
+    out
+}
+
+/// `c` as Python's json writes it in a string with `ensure_ascii=False`.
+fn push_char(out: &mut String, c: char) {
+    match c {
+        '"' => out.push_str("\\\""),
+        '\\' => out.push_str("\\\\"),
+        '\n' => out.push_str("\\n"),
+        '\r' => out.push_str("\\r"),
+        '\t' => out.push_str("\\t"),
+        '\u{8}' => out.push_str("\\b"),
+        '\u{c}' => out.push_str("\\f"),
+        c if c < ' ' => out.push_str(&format!("\\u{:04x}", c as u32)),
+        c => out.push(c),
+    }
 }
 
 #[cfg(test)]
@@ -299,6 +467,63 @@ mod tests {
         let body = parse(twice.as_bytes()).unwrap();
         assert_eq!((body.json["model"].clone(), body.inputs[&(0, 0)].clone()), (serde_json::json!("a"), r#"{"a": 1}"#.into()));
         assert!(parse(b"{\"messages\": [}").is_err());
+        // keys and strings holding what a value holds, around a key written twice: the input as written
+        let input = r#"{"x": 1e400, "k:[": "say \"hi\" {[:", "n": 18446744073709551617, "a:{": [-1E+999, {"x\":[": 2}]}"#;
+        let text = format!(
+            r#"{{"k:[": 18446744073709551617, "x\":[": "\"", "messages": [{{"role": "assistant", "content": [
+                {{"type": "tool_use", "input": {input}}}]}}], "k:[": 1}}"#
+        );
+        let body = parse(text.as_bytes()).unwrap();
+        assert_eq!((body.inputs[&(0, 0)].as_str(), &body.json["k:["]), (input, &serde_json::json!(1)));
+    }
+
+    #[test]
+    fn a_body_of_keys_holding_what_values_hold_reads_without_a_panic() {
+        const KEYS: [&str; 12] = [":", ":{", "{", "[", ":[", "\\\"", "x\\\":[", "\\\\", "input", "messages", "content", "a"];
+        const VALUES: [&str; 8] = ["1", "18446744073709551617", "1e400", "-0", "\"s:{[\\\"\"", "[]", "{}", "null"];
+        fn next(seed: &mut u64, n: usize) -> usize {
+            *seed ^= *seed << 13;
+            *seed ^= *seed >> 7;
+            *seed ^= *seed << 17;
+            (*seed % n as u64) as usize
+        }
+        fn value(seed: &mut u64, depth: usize, object: bool) -> String {
+            match if object { 3 } else { next(seed, if depth == 0 { 2 } else { 4 }) } {
+                0 | 1 => VALUES[next(seed, VALUES.len())].to_string(),
+                2 => {
+                    let items: Vec<String> = (0..next(seed, 3)).map(|_| value(seed, depth - 1, false)).collect();
+                    format!("[{}]", items.join(", "))
+                }
+                _ => {
+                    let members: Vec<String> = (0..next(seed, 4))
+                        .map(|_| {
+                            let key = KEYS[next(seed, KEYS.len())];
+                            format!("\"{key}\": {}", value(seed, depth.saturating_sub(1), false))
+                        })
+                        .collect();
+                    format!("{{{}}}", members.join(", "))
+                }
+            }
+        }
+        let mut seed = 0x9e37_79b9_7f4a_7c15;
+        for n in 0..5000 {
+            let (input, around) = (value(&mut seed, 4, true), value(&mut seed, 4, true));
+            let key = KEYS[next(&mut seed, KEYS.len())];
+            let text = match n % 3 {
+                0 => around.clone(),
+                1 => format!(r#"{{"{key}": {around}, "messages": [{{"content": [{{"input": {input}}}]}}], "{key}": 1}}"#),
+                _ => format!(r#"{{"messages": [{{"content": [{{"{key}": {around}, "input": {input}, "{key}": [1]}}]}}]}}"#),
+            };
+            assert!(serde_json::from_str::<&RawValue>(&text).is_ok(), "{text}");
+            let _ = crate::translate::json(text.as_bytes());
+            match parse(text.as_bytes()) {
+                Ok(body) if n % 3 > 0 && !matches!(key, "messages" | "content" | "input") => {
+                    assert_eq!(body.inputs[&(0, 0)], canonical(&input), "{text}")
+                }
+                _ => {}
+            }
+            assert!(serde_json::from_str::<&RawValue>(&canonical(&around)).is_ok(), "{around}");
+        }
     }
 
     #[test]
@@ -319,19 +544,23 @@ mod tests {
         let digits = "9".repeat(4301);
         let exceeds = "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; \
                        use sys.set_int_max_str_digits() to increase the limit";
+        let nines = format!("-{} is out of range", "9".repeat(310));
         for (text, want) in [
             // a number past a double, refused but in an input object, where it is the call's (canonical)
             ("{\"model\": \"m\", \"temperature\": 1e400, \"messages\": []}".to_string(), Some("1e400 is out of range")),
             ("{\"messages\": [{\"content\": [{\"type\": \"tool_use\", \"input\": [\n -2E+999]}]}]}".into(),
              Some("-2E+999 is out of range")),
-            // a value a key written twice drops is not read, at any depth, keys equal as read
+            // a value a key written twice drops is not read where the body is read apart (the body, a message, a
+            // block); in a value read whole it is read too, where Python's dict drops it
             ("{\"temperature\": 1e400, \"temperature\": 1, \"messages\": [{\"content\": [{\"input\": {\"x\": 1e400}}]}]}".into(), None),
-            ("{\"metadata\": {\"user_id\": 1e400, \"user_id\": \"u\"}, \"messages\": []}".into(), None),
-            ("{\"metadata\": {\"\\u00e9\": [1e400], \"\\u00E9\": \"u\", \"n\": 18446744073709551617, \"n\": 1}}".into(), None),
-            ("{\"messages\": [{\"content\": [{\"cache_control\": {\"t\": -1e999, \"t\": 2}, \"input\": {}}]}]}".into(), None),
-            ("{\"metadata\": {\"a\": [1e400, {\"b\": 2e400, \"b\": 1}, 3e400], \"a\": 1}}".into(), None),
+            ("{\"messages\": [{\"role\": 1e400, \"content\": [{\"input\": [1e400], \"input\": {\"x\": 1e400}}], \"role\": \"user\"}]}".into(),
+             None),
+            ("{\"metadata\": {\"user_id\": 1e400, \"user_id\": \"u\"}, \"messages\": []}".into(), Some("1e400 is out of range")),
+            ("{\"metadata\": {\"\\u00e9\": [1e400], \"\\u00E9\": \"u\", \"n\": 18446744073709551617, \"n\": 1}}".into(), Some("1e400 is out of range")),
+            ("{\"messages\": [{\"content\": [{\"cache_control\": {\"t\": -1e999, \"t\": 2}, \"input\": {}}]}]}".into(), Some("-1e999 is out of range")),
+            ("{\"metadata\": {\"a\": [1e400, {\"b\": 2e400, \"b\": 1}, 3e400], \"a\": 1}}".into(), Some("1e400 is out of range")),
             // an integer serde reads no double of, which Python's int reads
-            (format!("{{\"metadata\": {{\"a\": {{\"b\": [-{}], \"b\": 0}}}}, \"messages\": []}}", "9".repeat(310)), None),
+            (format!("{{\"metadata\": {{\"a\": {{\"b\": [-{}], \"b\": 0}}}}, \"messages\": []}}", "9".repeat(310)), Some(nines.as_str())),
             // the first in the body as a dict keeps it, of either kind: a key at its first place
             ("{\"metadata\": {\"a\": 18446744073709551617, \"b\": 1e400}}".into(), Some("18446744073709551617 is out of range")),
             ("{\"metadata\": {\"b\": 1e400, \"a\": 18446744073709551617}}".into(), Some("1e400 is out of range")),
@@ -346,12 +575,15 @@ mod tests {
         ] {
             assert_eq!(parse(text.as_bytes()).err().as_deref(), want, "{text}");
         }
-        let body = parse(b"{\"metadata\": {\"user_id\": [1e400], \"user_id\": \"u\"}, \"messages\": []}").unwrap();
-        assert_eq!(body.json["metadata"], serde_json::json!({"user_id": "u"}));
-        // serde reads the body once, past the dropped number: 126 levels around 16 MB are read in time
+        // a key written twice holds its last value at its first place, where the body is read apart and in a
+        // value serde reads whole
+        let body = parse(b"{\"metadata\": {\"user_id\": [1e400]}, \"messages\": [], \"metadata\": {\"user_id\": \"u\"}}").unwrap();
+        assert_eq!(body.json, serde_json::json!({"metadata": {"user_id": "u"}, "messages": []}));
+        assert_eq!(body.json.as_object().unwrap().keys().collect::<Vec<_>>(), ["metadata", "messages"]);
+        // 126 levels around 16 MB are read in time
         let pad = "p".repeat(16 << 20);
         let text = format!(
-            "{{\"metadata\": {}{{\"pad\": \"{pad}\", \"x\": -1E+999, \"x\": 1}}{}, \"messages\": []}}",
+            "{{\"metadata\": {}{{\"x\": 2, \"pad\": \"{pad}\", \"x\": 1}}{}, \"messages\": []}}",
             "{\"a\": ".repeat(126),
             "}".repeat(126)
         );
@@ -360,25 +592,27 @@ mod tests {
         assert!(start.elapsed() < std::time::Duration::from_secs(10), "{:?}", start.elapsed());
         let deepest = (0..126).fold(&body.json["metadata"], |v, _| &v["a"]);
         assert_eq!((deepest["x"].clone(), deepest["pad"].as_str().map(str::len)), (serde_json::json!(1), Some(16 << 20)));
+        assert_eq!(deepest.as_object().unwrap().keys().collect::<Vec<_>>(), ["x", "pad"]);
         // a Responses body (no inputs): Python's json refuses a number past a double as it reads, before an
-        // integer past 64 bits, and in a value a key written twice drops
+        // integer past 64 bits, and in a value a key written twice drops; then the first integer past 64 bits in
+        // the text, a dropped one too
         for (text, want) in [
             ("{\"a\": 18446744073709551617, \"b\": 1e400}", Some("1e400 is out of range")),
             ("{\"b\": 1e400, \"b\": 1}", Some("1e400 is out of range")),
-            ("{\"a\": 18446744073709551617, \"a\": 1}", None),
+            ("{\"a\": 18446744073709551617, \"a\": 1}", Some("18446744073709551617 is out of range")),
             ("{\"input\": [{\"input\": {\"a\": 18446744073709551617}}]}", Some("18446744073709551617 is out of range")),
         ] {
             assert_eq!(crate::translate::json(text.as_bytes()).err().as_deref(), want, "{text}");
         }
-        let text = format!("{{\"temperature\": {}, \"temperature\": 0.5}}", "9".repeat(310));
-        assert_eq!(crate::translate::json(text.as_bytes()), Ok(serde_json::json!({"temperature": 0.5})));
-        // past serde's 128 levels: with no key written twice the first number refused, read in one pass, as
-        // Python reads it; with one, serde's refusal, for which the body is read no further
+        let read = crate::translate::json(b"{\"temperature\": 1, \"top_p\": 0.5, \"temperature\": 0.5}").unwrap();
+        assert_eq!(read, serde_json::json!({"temperature": 0.5, "top_p": 0.5}));
+        assert_eq!(read.as_object().unwrap().keys().collect::<Vec<_>>(), ["temperature", "top_p"]);
+        // past serde's 128 levels, the first number refused, read in one pass, as Python reads it
         let deep = format!("{{\"a\": 18446744073709551617, \"d\": {}{}}}", "[".repeat(200), "]".repeat(200));
         assert_eq!(crate::translate::json(deep.as_bytes()).err().as_deref(), Some("18446744073709551617 is out of range"));
-        let twice = deep.replacen("\"d\"", "\"a\": 1, \"d\"", 1);
-        let whole = serde_json::from_str::<Value>(&twice).unwrap_err().to_string();
-        assert_eq!(crate::translate::json(twice.as_bytes()).err(), Some(whole));
+        let unrefused = deep.replace("18446744073709551617", "1");
+        let whole = serde_json::from_str::<Value>(&unrefused).unwrap_err().to_string();
+        assert_eq!(crate::translate::json(unrefused.as_bytes()).err(), Some(whole));
         // a float past 4300 digits is no integer `int` refuses
         let long = format!("1{}.0e400", "1".repeat(5000));
         let text = format!("{{\"a\": {long}}}");
