@@ -38,12 +38,12 @@ _REFUSED = ("mask_embedding", "t2d", "d2t")
 @dataclass(frozen=True)
 class DSpark:
     """A DSpark drafter as its model parses it from its ``draft`` block, from the checkpoint's config alone: ``k``
-    drafts a step. ``checkpoint`` is the block's ``model``, a hub id or a directory, None for random weights (tests);
-    ``checkpoint_dir`` the local directory its config was read from. ``build`` makes the module on a worker."""
+    drafts a step. ``checkpoint`` is the block's ``model``, a hub id or a directory; ``checkpoint_dir`` the local
+    directory its config was read from. On a worker, ``build`` makes the module and ``load`` loads its weights."""
 
     config: DSparkConfig
     k: int
-    checkpoint: str | None = None
+    checkpoint: str
     checkpoint_dir: str | None = None
     cache_dir: str | None = None
 
@@ -54,26 +54,26 @@ class DSpark:
 
     def build(
         self, *, array: str, first_layer: int, device: torch.device,
-        precision: NodePrecision = NodePrecision(torch.bfloat16), comm_group=None, target: nn.Module | None = None,
+        precision: NodePrecision = NodePrecision(torch.bfloat16), comm_group=None,
     ) -> DSparkDrafter:
         """The module, its layers ``first_layer`` on of ``array``, sharded like the target and allocated in the
-        node's ``precision``, with the checkpoint's weights (none: deterministic random weights). ``target`` lends
-        its embedding or head to a checkpoint that ships none."""
+        node's ``precision``, weights unset."""
         with torch.device("meta"):
             module = DSparkDrafter(self.config, self.k, array=array, first_layer=first_layer, comm_group=comm_group)
         # the node holds it as `drafter`, the path the precision policy's globs name
         materialize(module, precision, device, at="drafter")
         module.reset_buffers()
-        if self.checkpoint is None:
-            module.reset_parameters()
-        else:
-            from mstar.model.loader.iterators import iter_safetensors_shards
-
-            directory = self._weights_dir()
-            module.load_weights(
-                iter_safetensors_shards(directory, device=device), _checkpoint_keys(directory), target=target,
-            )
         return module.requires_grad_(False).eval()
+
+    def load(self, module: DSparkDrafter, *, device: torch.device, target: nn.Module | None = None) -> None:
+        """The checkpoint's weights into ``module`` (`DSparkDrafter.load_weights`), ``target`` the loaded model it
+        drafts for."""
+        from mstar.model.loader.iterators import iter_safetensors_shards
+
+        directory = self._weights_dir()
+        module.load_weights(
+            iter_safetensors_shards(directory, device=device), _checkpoint_keys(directory), target=target,
+        )
 
     def _weights_dir(self) -> Path:
         """``checkpoint_dir`` with its weights in it. A hub id's are fetched at the commit its config was read at
@@ -133,16 +133,6 @@ class DSparkDrafter(nn.Module):
     def reset_buffers(self) -> None:
         """The buffers ``to_empty`` leaves unset."""
         self._mask.fill_(self.config.mask_token_id)
-
-    def reset_parameters(self) -> None:
-        """Deterministic random weights, for a drafter with no checkpoint."""
-        gen = torch.Generator(device="cpu").manual_seed(0)
-        for name, p in self.named_parameters():
-            if name.endswith("norm.weight"):
-                p.data.fill_(1.0)
-            else:
-                values = torch.randn(p.shape, generator=gen) / max(p.shape[-1], 1) ** 0.5
-                p.data.copy_(values.to(p.dtype))
 
     def load_weights(
         self, weights: Iterable[tuple[str, torch.Tensor]], names: Collection[str], target: nn.Module | None = None,

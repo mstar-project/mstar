@@ -229,7 +229,11 @@ class Qwen3Model(DeclaredDecoderModel):
             if key.startswith(("model.", "lm_head."))
         )
         lm.requires_grad_(False).eval()
-        return self.make_submodule(lm, device, tp_group, precision)
+        drafter = None
+        if self.dspark is not None:
+            drafter = self.build_drafter(device, tp_group, precision)
+            self.dspark.load(drafter, device=torch.device(device), target=lm)
+        return self.make_submodule(lm, drafter)
 
     def build_lm(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
         """The decoder on ``device`` in ``precision``'s dtypes, weights unset."""
@@ -240,15 +244,16 @@ class Qwen3Model(DeclaredDecoderModel):
         # the node holds it as `model`, the path the policy's globs name
         return materialize(lm, precision, device, at="model")
 
-    def make_submodule(
-        self, lm, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16),
-    ) -> NodeSubmodule:
-        """The node around a loaded target, with the drafter the draft block names, built in the node's precision,
-        its layers after the target's in the array."""
+    def build_drafter(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
+        """The drafter the draft block names on ``device`` in ``precision``'s dtypes, its layers after the target's in
+        the array, weights unset."""
+        return self.dspark.build(
+            array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
+            precision=precision, comm_group=tp_group,
+        )
+
+    def make_submodule(self, lm, drafter=None) -> NodeSubmodule:
+        """The node around a loaded target and, when the model drafts, its loaded drafter."""
         from mstar.model.qwen3.submodules import Qwen3LMSubmodule
 
-        drafter = None if self.dspark is None else self.dspark.build(
-            array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
-            precision=precision, comm_group=tp_group, target=lm,
-        )
         return Qwen3LMSubmodule(lm, self.config, drafter=drafter)
