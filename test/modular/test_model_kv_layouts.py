@@ -276,7 +276,18 @@ def _first_token_at_prefill(model_name):
         "qwen3_5": (Qwen3_5DenseModel, "decode_loop"),
         "qwen3_omni": (Qwen3OmniModel, "thinker_decode_loop"),
     }[model_name]
-    return object.__new__(cls), loop
+    return _bare(cls), loop
+
+
+def _bare(cls):
+    """``cls`` built without its config. A model on the state contract finds whether its LLM verifies drafts in its
+    state declaration (`DeclaredDecoderModel.verify_draft_tokens`), which needs the config: this one doesn't."""
+    from mstar.model.multimodal_decoder import DeclaredDecoderModel
+
+    model = object.__new__(cls)
+    if isinstance(model, DeclaredDecoderModel):
+        model.verify_draft_tokens = 0
+    return model
 
 
 @pytest.mark.parametrize("max_tokens", [2, 3, 64])
@@ -730,7 +741,7 @@ def _token_decoder(name: str):
 
     classes = {"canary_qwen": CanaryQwenModel, "command_a_plus": CommandAPlusModel, "higgs": HiggsAudioModel,
                "orpheus": OrpheusModel, "qwen3_5": Qwen3_5DenseModel}
-    return object.__new__(classes[name])
+    return _bare(classes[name])
 
 
 @pytest.mark.parametrize(

@@ -19,6 +19,7 @@ Not in ``multimodal.py``: ``mstar.model.base`` imports that module, so a
 """
 from __future__ import annotations
 
+import functools
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from pathlib import Path
@@ -32,7 +33,7 @@ from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import NodePrecision, apply_precision
 from mstar.engine.resources.sampler.config import SamplerSpec, SamplingReqConfig
 from mstar.engine.resources.spec import CombinedSplit, ResourceReqConfig
-from mstar.engine.state import SampleSettings
+from mstar.engine.state import Sampler, SampleSettings
 from mstar.graph.base import GraphSection, TensorPointerInfo
 from mstar.model.base import (
     KVLabel,
@@ -502,7 +503,44 @@ class MultimodalDecoderModel(Model):
 class DeclaredDecoderModel(MultimodalDecoderModel):
     """A `MultimodalDecoderModel` on the state contract: it returns the layout as ``state_layout`` and a request's
     sampler settings as `SampleSettings`. It folds into `MultimodalDecoderModel` once no subclass is left on
-    resources."""
+    resources.
+
+    An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
+    step needs from that declaration (`verify_draft_tokens`), so a drafting model declares only its drafter."""
+
+    @functools.cached_property
+    def verify_draft_tokens(self) -> int:
+        """The drafts each decode step of the LLM verifies, as its sampler declares them; 0 on an LLM that only
+        samples."""
+        return next(
+            (state.verify for state in self.declare_state() if isinstance(state, Sampler) and "LLM" in state.nodes), 0,
+        )
+
+    def get_combined_graph_walks(self) -> dict[str, dict[str, set[str]]]:
+        # a drafting LLM runs no mixed step, whose decode rows would be verify rows
+        return {} if self.verify_draft_tokens else super().get_combined_graph_walks()
+
+    def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
+        if not self.verify_draft_tokens:
+            return super().get_graph_walk_graphs()
+        # verifying synchronously: each step is planned once the last one's runs are cut and routed
+        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
+                           async_scheduling=False)
+
+    def rebuild_policies(self) -> dict[str, RebuildPolicy]:
+        # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting LLM never
+        # drops a request, and moves it to the host or asks again instead
+        return {} if self.verify_draft_tokens else super().rebuild_policies()
+
+    def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
+        """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so a drafting LLM's loop
+        leaves ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it.
+        A one-token reply ends at its prompt step and runs no verify step."""
+        caps = super().get_loop_caps(**model_kwargs)
+        k = self.verify_draft_tokens
+        if not k or self.get_max_output_tokens(**model_kwargs) <= 1:
+            return caps
+        return {loop: cap + k for loop, cap in caps.items()}
 
     def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
         out = super().process_prompt(*args, **kwargs)

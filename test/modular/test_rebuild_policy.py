@@ -147,8 +147,10 @@ def test_a_video_on_a_walk_whose_inputs_are_copied_can_be_rebuilt():
 
 
 @pytest.mark.parametrize("model_class, attrs", [
+    # verify_draft_tokens: what its state declaration, which needs the whole config, would give
     (Qwen3_5DenseModel, {
         "config": SimpleNamespace(max_position_embeddings=4096, hidden_size=64), "vision_config": None,
+        "verify_draft_tokens": 0,
     }),
     (OrpheusModel, {"config": SimpleNamespace(max_position_embeddings=4096)}),
     (BagelModel, {
@@ -873,7 +875,7 @@ def test_the_vlm_scaffold_keeps_a_request_that_samples_a_pad_id_droppable():
     model = Qwen3_5DenseModel.__new__(Qwen3_5DenseModel)
     vars(model).update(
         config=SimpleNamespace(max_position_embeddings=4096, hidden_size=2),
-        media=(SimpleNamespace(encoder=vision_encoder()),),
+        media=(SimpleNamespace(encoder=vision_encoder()),), verify_draft_tokens=0,
     )
     assert not model.rebuild_policies()[NODE].pad_ids
 
