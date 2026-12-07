@@ -15,7 +15,7 @@ LingBot-World generates video frames that follow a camera path through a scene. 
 <ModelGraphFigure
   nodes={[
     { name: "text_encoder", role: "enc", walks: [{ name: "encode_text" }] },
-    { name: "dit", role: "llm", keeps: ["rolling KV"],
+    { name: "dit", role: "llm", keeps: ["rolling KV", "noise generator state", "VAE conv caches"],
       walks: [{ name: "rollout", loop: "once per chunk", out: "video" }] },
   ]}
   edges={[{ from: "text_encoder", to: "dit", kind: "signal" }]}
