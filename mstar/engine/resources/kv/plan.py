@@ -84,22 +84,49 @@ class PagedIndptrs(NamedTuple):
         row's end), the pages past it dropped, for attention over the stored context alone
         (``AttentionStep.context_only``). ``qo_indptr``: the rows' query counts, by default the
         step's own."""
-        kvp = self.paged_kv_indptr.numpy().astype(np.int64)
-        if qo_indptr is not None and len(qo_indptr) != len(kvp):
-            raise ValueError(f"{len(qo_indptr) - 1} rows of query counts for a plan of {len(kvp) - 1}")
-        npages = np.diff(kvp)
-        lens = np.where(npages > 0, (npages - 1) * page_size + self.paged_kv_last_page_len.numpy(), 0)
-        stored = np.maximum(lens - np.diff(self.qo_indptr.numpy()), 0)
-        pages = -(-stored // page_size)
-        new_kvp, indices = first_pages(kvp, self.paged_kv_indices.numpy(), pages)
+        rows = len(self.paged_kv_indptr) - 1
+        if qo_indptr is not None and len(qo_indptr) != rows + 1:
+            raise ValueError(f"{len(qo_indptr) - 1} rows of query counts for a plan of {rows}")
+        stored = np.maximum(self._lens(page_size) - np.diff(self.qo_indptr.numpy()), 0)
+        return self._cut(page_size, stored, self.qo_indptr if qo_indptr is None else qo_indptr)
+
+    def hide_last(self, page_size: int, hidden: int) -> "PagedIndptrs":
+        """Each row's KV less the last ``hidden`` keys the step appends at the row's end, the pages
+        past the cut dropped, for a non-causal step whose queries don't see them
+        (``AttentionConfig.hide_last``). A row with no queries, a packed capture's padding, is
+        left as it is. Raises ``ValueError`` on another row that appends fewer, or whose queries
+        would see no key."""
+        lens, added = self._lens(page_size), np.diff(self.qo_indptr.numpy())
+        hides = np.where(added > 0, hidden, 0)
+        short = np.flatnonzero(added < hides)
+        if len(short):
+            raise ValueError(f"row {int(short[0])} appends {int(added[short[0]])} keys, and the step hides the last "
+                             f"{hidden} each row appends")
+        blind = np.flatnonzero((added > 0) & (lens - hidden < 1))
+        if len(blind):
+            raise ValueError(f"row {int(blind[0])} holds {int(lens[blind[0]])} keys, and with the last {hidden} "
+                             "hidden its queries would see none")
+        return self._cut(page_size, lens - hides, self.qo_indptr)
+
+    def _lens(self, page_size: int) -> np.ndarray:
+        """Each row's KV length, from its pages."""
+        npages = np.diff(self.paged_kv_indptr.numpy().astype(np.int64))
+        return np.where(npages > 0, (npages - 1) * page_size + self.paged_kv_last_page_len.numpy(), 0)
+
+    def _cut(self, page_size: int, kept: np.ndarray, qo_indptr: torch.Tensor) -> "PagedIndptrs":
+        """Each row's first ``kept`` keys, the pages past them dropped."""
+        pages = -(-kept // page_size)
+        new_kvp, indices = first_pages(
+            self.paged_kv_indptr.numpy().astype(np.int64), self.paged_kv_indices.numpy(), pages,
+        )
         # as `build_paged_indptrs` gives a row with no pages
-        last = np.where(pages > 0, stored - (pages - 1) * page_size, page_size)
+        last = np.where(pages > 0, kept - (pages - 1) * page_size, page_size)
         return PagedIndptrs(
-            qo_indptr=self.qo_indptr if qo_indptr is None else qo_indptr,
+            qo_indptr=qo_indptr,
             paged_kv_indptr=torch.from_numpy(new_kvp.astype(np.int32)),
             paged_kv_indices=torch.from_numpy(indices.astype(np.int32)),
             paged_kv_last_page_len=torch.from_numpy(last.astype(np.int32)),
-            kv_lens=torch.from_numpy(np.where(pages > 0, stored, page_size).astype(np.int32)).as_subclass(HostLens),
+            kv_lens=torch.from_numpy(np.where(pages > 0, kept, page_size).astype(np.int32)).as_subclass(HostLens),
         )
 
     def to_kwargs_dict(self):
