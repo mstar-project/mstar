@@ -34,7 +34,7 @@ from mstar.model.components.diffusion.compile_utils import (
 )
 from mstar.model.components.diffusion.denoise_loop import DenoiseLoopSubmodule
 from mstar.model.components.diffusion.flow_match import FlowMatchSchedule, euler_step
-from mstar.model.components.quant_linear import BF16, StepDtypes
+from mstar.model.components.quant_linear import AppliedLinears
 from mstar.model.ltx2_5.components.layers import RotaryTable
 from mstar.model.ltx2_5.components.transformer import build_rope
 from mstar.model.ltx2_5.config import (
@@ -226,17 +226,14 @@ class LTXDenoiseSubmodule(DenoiseLoopSubmodule):
         capture_buckets=(),
         capture_batch_sizes=(1, 2, 4),
         replay_walks=None,
-        step_dtypes: StepDtypes | None = None,
-        bf16_transformer: nn.Module | None = None,
+        linears: AppliedLinears | None = None,
     ):
         super().__init__(
             loop_name=loop_name, max_batch_size=max_batch_size,
             capture_buckets=capture_buckets, capture_batch_sizes=capture_batch_sizes, replay_walks=replay_walks,
-            step_dtypes=step_dtypes,
+            linears=linears,
         )
         self.transformer = transformer
-        # A low-precision transformer's bf16 twin, for the steps a schedule runs in bf16.
-        self.bf16_transformer = bf16_transformer
         self.config = config
         # walks that run the two-stage recipe's stage 2 (the refine loop)
         self.refine_walks = frozenset(refine_walks)
@@ -244,12 +241,11 @@ class LTXDenoiseSubmodule(DenoiseLoopSubmodule):
             # Fuses the AdaLN modulation, norms, RoPE and gating chains (44% of an eager
             # step's kernel time at 544x960x121) around the GEMMs and attention; one static
             # graph per shape, which the captured graphs then record.
-            for module in (transformer, bf16_transformer):
-                if module is not None:
-                    compile_transformer_forward(
-                        module, eager_rounding=compile_eager_rounding,
-                        recompile_limit=step_schedule_recompile_limit(step_dtypes),
-                    )
+            for module in self.transformers:
+                compile_transformer_forward(
+                    module, eager_rounding=compile_eager_rounding,
+                    recompile_limit=step_schedule_recompile_limit(self.step_dtypes),
+                )
         # the node's sequence shard, which brackets the DiT (`bind_state`)
         self.shard = None
 
@@ -328,7 +324,7 @@ class LTXDenoiseSubmodule(DenoiseLoopSubmodule):
         self, engine_inputs, bucket_key: LTXShape, latents, timestep, sigma, sigma_next,
         audio_latents, text_video, text_audio, **cond,
     ):
-        transformer = self.bf16_transformer if self.step_dtype == BF16 else self.transformer
+        transformer = self.step_transformer
         dtype = transformer.dtype
         rope = self.layout(bucket_key, latents.device)
         # on a step the sequence shard splits, the DiT runs on this rank's share of each

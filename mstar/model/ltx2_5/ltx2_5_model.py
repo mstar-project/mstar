@@ -545,7 +545,6 @@ class LTX25Model(Model):
             transformer = weight_loader.build_transformer(
                 self.config, snapshot, device, comm_group=tp_group, dtype=_NODE_PRECISION[DIT_NODE].param_dtype,
             )
-            applied = quantize_at_load(transformer, self.linear_settings, groups=(tp_group,))
             return LTXDenoiseSubmodule(
                 transformer,
                 self.config,
@@ -554,7 +553,7 @@ class LTX25Model(Model):
                 compile_transformer=self.compile_transformer, compile_eager_rounding=self.compile_eager_rounding,
                 max_batch_size=self.max_batch_size, capture_buckets=self.capture_buckets(),
                 capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=applied.steps, bf16_transformer=applied.bf16_twin,
+                linears=quantize_at_load(transformer, self.linear_settings, groups=(tp_group,)),
                 # one capture serves every walk: the dit's step is the same in each, and the
                 # refine walks read their extra inputs only when seeding
                 replay_walks={

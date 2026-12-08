@@ -84,7 +84,7 @@ def _loaded(kind: str, group: CommGroup) -> _Root:
 
 def _quantized(kind: str, group: CommGroup, fmt=FP8_BLOCK) -> _Root:
     root = _loaded(kind, group)
-    quantize_linears(root, LinearSelection(fmt, ("proj",), (None,), torch.device("cpu")))
+    quantize_linears(root, LinearSelection(fmt, ("proj",), (None,)))
     return root
 
 

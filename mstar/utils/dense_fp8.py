@@ -56,8 +56,17 @@ def _fi_unavailable(target) -> str | None:
 
 
 def _cublas_unavailable(target) -> str | None:
-    reserve(target.device)
-    return None if _W8A8_OK.get(target.device) else "cuBLAS's block-scaled GEMM does not run here"
+    return cublas_unavailable(target.device)
+
+
+def cublas_unavailable(device: torch.device) -> str | None:
+    """Why cuBLAS's block-scaled GEMM, which takes every GEMM above ``_FI_MAX_TOKENS`` tokens, doesn't run on
+    ``device``, as its probe found. None where it runs."""
+    device = _resolved(device)
+    if device.type != "cuda":
+        return f"cuBLAS's block-scaled GEMM needs a GPU, not {device.type}"
+    reserve(device)
+    return None if _W8A8_OK.get(device) else "cuBLAS's block-scaled GEMM does not run here"
 
 
 FP8_LINEAR = register(KernelOp(
@@ -255,13 +264,19 @@ def _w8a16_kernel(x, w, s, out, part, cnt, M, N_OUT,
 def reserve(device: torch.device | str) -> None:
     """Allocate the split-K counters for ``device`` and probe flashinfer's and cuBLAS's GEMMs
     there (which loads them), outside any graph capture."""
-    device = torch.device(device)
-    if device.type == "cuda" and device.index is None:
-        device = torch.device("cuda", torch.cuda.current_device())
+    device = _resolved(device)
     if device.type == "cuda" and device not in _COUNTERS:
         _COUNTERS[device] = torch.zeros(_MAX_TILES, dtype=torch.int32, device=device)
         _FI_OK[device] = _probe_fi(device)
         _W8A8_OK[device] = _probe_w8a8(device)
+
+
+def _resolved(device: torch.device | str) -> torch.device:
+    """``device`` with its index, the probes' key."""
+    device = torch.device(device)
+    if device.type == "cuda" and device.index is None:
+        device = torch.device("cuda", torch.cuda.current_device())
+    return device
 
 
 def _probe_w8a8(device: torch.device) -> bool:

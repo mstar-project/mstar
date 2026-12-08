@@ -77,10 +77,6 @@ class LinearFormat:
         """``x [M, K]`` (contiguous) times the stored weight, ``[M, N]`` in ``x``'s dtype."""
         raise NotImplementedError
 
-    def prepare_device(self, device: torch.device) -> None:
-        """Set up what the kernels need on ``device`` (workspaces, probes) before any graph is captured. Nothing by
-        default."""
-
     def __repr__(self) -> str:
         return self.name
 
@@ -338,13 +334,12 @@ def check_linear_kwargs(
 
 
 class LinearSelection(NamedTuple):
-    """What ``select_linears`` picked: the format, the names to quantize with each one's declared input amax, and the
-    device their weights are on; empty when nothing will be."""
+    """What ``select_linears`` picked: the format, and the names to quantize with each one's declared input amax.
+    Empty when nothing will be quantized."""
 
     fmt: LinearFormat | None
     names: tuple[str, ...]
     input_amax: tuple[float | None, ...] = ()
-    device: torch.device | None = None
 
 
 def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelection:
@@ -386,7 +381,7 @@ def select_linears(module: nn.Module, settings: LinearSettings) -> LinearSelecti
                 fmt.check(part, in_features, linears[name].weight.dtype)
         except ValueError as error:
             raise ValueError(f"{what}: {name!r}: {error}") from None
-    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names), device)
+    return LinearSelection(fmt, names, tuple(declaration.amax_of(name) for name in names))
 
 
 def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]:
@@ -410,8 +405,8 @@ def quantize_linears(module: nn.Module, selection: LinearSelection) -> list[str]
 
 
 class AppliedLinears(NamedTuple):
-    """What `quantize_at_load` replaced, and under a step schedule the schedule and the bf16 copy its bf16 steps run.
-    Both are None when nothing was replaced, since every step is then bf16."""
+    """What `quantize_at_load` replaced, and, under a step schedule, the schedule and the bf16 copy that runs its bf16
+    steps. Both are None when nothing was replaced, since every step is then bf16."""
 
     names: tuple[str, ...]
     steps: StepDtypes | None
@@ -427,7 +422,6 @@ def quantize_at_load(
     selection = select_linears(module, settings)
     if not selection.names:
         return AppliedLinears((), None, None)
-    selection.fmt.prepare_device(selection.device)
     # The memo inline: it keeps every object it copied alive, and each bf16 weight has to go as its linear is quantized.
     twin = copy.deepcopy(module, {id(g): g for g in groups if g is not None}) if settings.steps is not None else None
     return AppliedLinears(tuple(quantize_linears(module, selection)), settings.steps, twin)

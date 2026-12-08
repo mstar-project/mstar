@@ -305,14 +305,14 @@ class ZImageModel(Model):
             )
         if node_name == "dit":
             transformer = build_transformer(self.config, self.snapshot, device)
-            applied = quantize_at_load(transformer, self.linear_settings)
+            linears = quantize_at_load(transformer, self.linear_settings)
             return ZImageDenoiseSubmodule(
                 transformer, self.config, loop_name=DENOISE_LOOP,
                 compile_transformer=self.compile_transformer,
                 compile_eager_rounding=self.compile_eager_rounding, compile_exact_ops=self.compile_exact_ops,
                 max_batch_size=self.max_batch_size,
                 capture_buckets=self.capture_buckets(), capture_batch_sizes=self.capture_batch_sizes,
-                step_dtypes=applied.steps, bf16_transformer=applied.bf16_twin,
+                linears=linears,
             )
         logger.warning("Z-Image has no submodule for node %r; running it dummy", node_name)
         return None

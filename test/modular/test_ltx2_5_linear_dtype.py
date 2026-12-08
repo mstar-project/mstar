@@ -15,7 +15,7 @@ from torch import nn
 from mstar.model.components.diffusion.compile_utils import step_schedule_recompile_limit
 from mstar.model.components.distributed.linear import ColumnParallelLinear
 from mstar.model.components.fp8_formats import FP8_BLOCK, Fp8BlockFormat
-from mstar.model.components.quant_linear import QuantWeight, StepDtypes, quant_capability
+from mstar.model.components.quant_linear import AppliedLinears, QuantWeight, StepDtypes, quant_capability
 from mstar.model.ltx2_5 import weight_loader
 from mstar.model.ltx2_5.components.transformer import QUANTIZABLE_LINEARS, LTX2DiT
 from mstar.model.ltx2_5.config import DENOISE_LOOP, LTX2TransformerConfig, LTX25Config
@@ -74,38 +74,11 @@ def test_the_dit_node_quantizes_its_declared_linears_and_keeps_a_bf16_twin(monke
 
 
 class _Recording(nn.Module):
-    """The DiT's call signature, counting its calls."""
-
-    def __init__(self):
-        super().__init__()
-        self.calls = 0
+    """A stand-in DiT for the compile calls."""
 
     @property
     def dtype(self) -> torch.dtype:
         return torch.float32
-
-    def forward(self, video, audio, text_video, text_audio, timestep, rope):
-        self.calls += 1
-        return torch.zeros_like(video), torch.zeros_like(audio)
-
-
-def _denoise(node: LTXDenoiseSubmodule, step_dtype: str) -> None:
-    node.step_dtype = step_dtype
-    node.layout = lambda bucket_key, device: None
-    sigma = torch.tensor(0.5)
-    node.denoise(None, None, torch.zeros(1, 4, 8), sigma, sigma, sigma, torch.zeros(1, 2, 8), None, None)
-
-
-def test_a_bf16_step_runs_the_twin_and_a_quantized_step_the_quantized_dit():
-    quantized, twin = _Recording(), _Recording()
-    node = LTXDenoiseSubmodule(
-        quantized, LTX25Config(), loop_name=DENOISE_LOOP, step_dtypes=StepDtypes(("bf16", "fp8_block")),
-        bf16_transformer=twin,
-    )
-    _denoise(node, "bf16")
-    assert (quantized.calls, twin.calls) == (0, 1), "a bf16 step ran the quantized dit"
-    _denoise(node, "fp8_block")
-    assert (quantized.calls, twin.calls) == (1, 1), "a quantized step ran the bf16 twin"
 
 
 def test_both_transformers_compile_under_the_schedules_recompile_limit(monkeypatch):
@@ -113,8 +86,8 @@ def test_both_transformers_compile_under_the_schedules_recompile_limit(monkeypat
     monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn)
     steps = StepDtypes(("bf16", "fp8_block"))
     LTXDenoiseSubmodule(
-        _Recording(), LTX25Config(), loop_name=DENOISE_LOOP, compile_transformer=True, step_dtypes=steps,
-        bf16_transformer=_Recording(),
+        _Recording(), LTX25Config(), loop_name=DENOISE_LOOP, compile_transformer=True,
+        linears=AppliedLinears(("x",), steps, _Recording()),
     )
     limit = step_schedule_recompile_limit(steps)
     assert [kwargs.get("recompile_limit") for kwargs in compiled] == [limit, limit], (

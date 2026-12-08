@@ -15,7 +15,7 @@ from torch import nn
 from mstar.engine.precision import NodePrecision, apply_loaded_precision, apply_precision
 from mstar.model.components.diffusion.compile_utils import step_schedule_recompile_limit
 from mstar.model.components.fp8_formats import FP8_BLOCK, Fp8BlockFormat
-from mstar.model.components.quant_linear import QuantLinear, StepDtypes, quant_capability
+from mstar.model.components.quant_linear import AppliedLinears, QuantLinear, StepDtypes, quant_capability
 from mstar.model.wan22 import weight_loader
 from mstar.model.wan22.components.dit import FP32_ISLANDS, QUANTIZABLE_LINEARS, Wan22DiT
 from mstar.model.wan22.config import Wan22Config
@@ -110,7 +110,7 @@ def test_a_bf16_step_runs_the_twin_and_a_quantized_step_the_quantized_dit():
     quantized, twin = _Recording(), _Recording()
     steps = StepDtypes(("fp8_block", "bf16", "fp8_block"))
     node = Wan22DitSubmodule(
-        quantized, Wan22Config(in_channels=4, compile_dit=False), step_dtypes=steps, bf16_transformer=twin,
+        quantized, Wan22Config(in_channels=4, compile_dit=False), linears=AppliedLinears(("x",), steps, twin),
     )
     _step(node, 1)
     assert (quantized.calls, twin.calls) == (0, 1), "a bf16 step ran the quantized dit"
@@ -122,7 +122,7 @@ def test_both_transformers_compile_under_the_schedules_recompile_limit(monkeypat
     compiled = []
     monkeypatch.setattr(torch, "compile", lambda fn, **kwargs: compiled.append(kwargs) or fn)
     steps = StepDtypes(("bf16", "fp8_block"))
-    Wan22DitSubmodule(_Recording(), Wan22Config(in_channels=4), step_dtypes=steps, bf16_transformer=_Recording())
+    Wan22DitSubmodule(_Recording(), Wan22Config(in_channels=4), linears=AppliedLinears(("x",), steps, _Recording()))
     limit = step_schedule_recompile_limit(steps)
     assert [kwargs.get("recompile_limit") for kwargs in compiled] == [limit, limit], (
         "past the limit a frame runs uncompiled"
@@ -139,7 +139,7 @@ def test_compiled_gelu_tanh_ffn_runs_a_quantized_linear_in_through_its_forward()
     torch.manual_seed(0)
     mlp = MLP(256, 512, activation="gelu_tanh", bias=True).to("cuda", torch.bfloat16)
     mlp.linear_in = QuantLinear.from_linear(mlp.linear_in, FP8_BLOCK)
-    FP8_BLOCK.prepare_device(torch.device("cuda"))
+    assert FP8_BLOCK.unavailable_reason(torch.device("cuda")) is None, "the op isn't registered, or can't run here"
     x = torch.randn(3, 256, device="cuda", dtype=torch.bfloat16)
     torch._dynamo.reset()
     out = torch.compile(gelu_tanh_ffn, backend="eager", fullgraph=True)(x, mlp)
