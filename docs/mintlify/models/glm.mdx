@@ -1,6 +1,6 @@
 ---
 title: "GLM-5.2 and GLM-5.3-Flash"
-description: "Size an eight-GPU deployment and choose standard, long-context or greedy speculative decoding."
+description: "Size an eight-GPU deployment and choose standard, long-context or speculative decoding."
 ---
 
 import { RecipeSummary } from "/snippets/recipe-summary.jsx";
@@ -56,8 +56,8 @@ Each config is one deployment, and MTP and long context are overrides of it. To 
 
 <a id="mtp"></a>
 
-<Accordion title="MTP drafting for greedy requests">
-Each decode step drafts 3 tokens from the checkpoint's MTP layer and verifies them in one pass. The drafts are verified greedily, so with MTP a request that sets no `temperature` runs greedy, and one with a `temperature` above 0 or a `repetition_penalty` other than 1 gets a 400. A workload that samples needs a deployment without this override. A GLM-5.3 verify step books its whole block of k + 1 cache rows, so its pool is four times the plain one. GLM-5.2 takes its rejected rows back and needs one more page a request.
+<Accordion title="MTP drafting">
+Each decode step drafts 3 tokens from the checkpoint's MTP layer and verifies them in one pass. GLM-5.3-Flash verifies its drafts greedily, so with MTP a request that sets no `temperature` runs greedy, and one with a `temperature` above 0 or a `repetition_penalty` other than 1 gets a 400. A GLM-5.3 workload that samples needs a deployment without this override. GLM-5.2 verifies its drafts at the request's own sampling settings, and refuses only a `repetition_penalty` other than 1. A GLM-5.3 verify step books its whole block of k + 1 cache rows, so its pool is four times the plain one. GLM-5.2 takes its rejected rows back and needs one more page a request.
 
 ```yaml
 # glm5_next: greedy requests (MTP)
@@ -216,6 +216,6 @@ A GLM-5.3 prefill step takes up to 4 prompts, the largest capture batch. The mod
 
 - Without `dsa_long_context`, contexts are held to `index_topk` (2048 tokens), where dense MLA computes exactly what the sparse attention does. A request with no `max_tokens` runs to the room its prompt leaves, and a `max_tokens` past that room gets a 400. Under MTP the room ends two verify blocks short of the window, as the next step may be running when one stops.
 - With `dsa_long_context`, prompts and outputs run to `max_seq_len`: 256k tokens on GLM-5.2 and 1M on GLM-5.3-Flash in the [long-context override](#long-context), where a request is admitted only once its whole footprint fits. With MTP there too, the draft passes attend densely and the MTP layer's seed pass selects.
-- With MTP drafting, a request with a `temperature` above 0 or a repetition penalty is refused.
+- With MTP drafting, a request with a repetition penalty is refused. On `glm5_next`, so is a `temperature` above 0. `glm52` verifies its drafts at the request's own sampling settings.
 - A `min_p` above 0 is refused, since neither checkpoint sets one.
 - Neither model reports logprobs, so a request that sets `return_logprobs` is refused.
