@@ -29,10 +29,12 @@ import torch
 import uvicorn
 from fastapi import FastAPI, File, Form, HTTPException, Request, UploadFile, WebSocket, WebSocketDisconnect
 from fastapi.encoders import jsonable_encoder
+from fastapi.exception_handlers import http_exception_handler
 from fastapi.exceptions import RequestValidationError
 from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import JSONResponse, PlainTextResponse, Response
 from starlette.concurrency import run_in_threadpool
+from starlette.exceptions import HTTPException as StarletteHTTPException
 
 from mstar.api_server import media_io, ws_frames
 from mstar.api_server.auth import (
@@ -40,6 +42,7 @@ from mstar.api_server.auth import (
     APIKeyMiddleware,
     keep_api_key_from_children,
     resolve_api_key,
+    route_path,
     warn_if_no_api_key,
 )
 from mstar.api_server.body_limit import BodyLimitMiddleware, max_body_bytes
@@ -595,6 +598,10 @@ class APIServer:
             model_name, model_config, lora.adapter_digests if lora is not None else None,
         )
         self.served_models.refuse_unserved(model)
+        from mstar.api_server.openai.adapters import get_adapter
+        if model is not None and (adapter := get_adapter(model_name)) is not None:
+            # what the OpenAI routes read of the model, before any request (GLM chat's prompt limit)
+            adapter.check_model(model)
         # Requests to a model with client streams keep their input open until
         # the client ends it (see ``stream_input``).
         connections = model.get_partition_topology().client_connections() if model is not None else []
@@ -820,12 +827,14 @@ class APIServer:
 
     def _report_ignored_params(self, model_kwargs: dict) -> None:
         """Log the keys the model does not read, once per set of keys; the
-        request is served regardless."""
+        request is served regardless. The keys its process_prompt reads
+        (PREPROCESS_ONLY_KWARGS: a GLM chat's messages and tools) are read."""
         model = getattr(self, "model", None)
         declared = model.request_kwargs() if model is not None else None
         if declared is None:
             return
-        ignored = sorted(set(model_kwargs) - declared - set(model.ENGINE_KWARGS) - set(model.LENGTH_KWARGS))
+        read = declared | set(model.ENGINE_KWARGS) | set(model.LENGTH_KWARGS) | set(model.PREPROCESS_ONLY_KWARGS)
+        ignored = sorted(set(model_kwargs) - read)
         if ignored and _first_report(tuple(ignored)):
             names = [name[:_REPORTED_NAME_CHARS] for name in ignored[:_REPORTED_NAMES_MAX]]
             more = f" and {len(ignored) - len(names)} more" if len(ignored) > len(names) else ""
@@ -1953,7 +1962,9 @@ class APIServer:
     def abort_submission(self, key: str | None, outcome: str = "abort") -> None:
         """:meth:`abort_request` for one submission, by its key
         (:meth:`submission_key`); a newer submission under the id is untouched.
-        ``outcome`` is what the metrics count it as (``abort`` or ``timeout``)."""
+        ``outcome`` is what the metrics count it as: ``abort``, ``timeout``, or
+        ``success`` for a reply its handler ended once it was whole (a chat
+        reply at a stop string)."""
         if key is None:
             return
         with self.request_lock:
@@ -2282,9 +2293,20 @@ api_server: APIServer | None = None
 # Mount the OpenAI-compatible routes (/v1/*) alongside the native /generate.
 # The router resolves the loaded model's adapter lazily per request, so models
 # without an adapter simply return a 404 there and keep working via /generate.
+from mstar.api_server.openai.router import method_not_allowed  # noqa: E402
 from mstar.api_server.openai.router import router as openai_router  # noqa: E402
 
 app.include_router(openai_router)
+
+
+@app.exception_handler(StarletteHTTPException)
+async def http_exception(request: Request, exc: StarletteHTTPException):
+    """A method an agent route does not take is its 405 in its protocol's shape
+    (``method_not_allowed``), under ``MSTAR_ROOT_PATH``'s prefix too; any other
+    is FastAPI's own answer."""
+    if exc.status_code == 405 and (refusal := method_not_allowed(route_path(request.scope))) is not None:
+        return refusal
+    return await http_exception_handler(request, exc)
 
 
 def _decode_ws_files(
@@ -3272,6 +3294,7 @@ def main(argv: list[str] | None = None):
             from mstar.api_server.openai.adapters import get_adapter
             from mstar.api_server.rust_frontend import (
                 RustFrontendBridge,
+                chat_template_facts,
                 launch_rust_server,
                 openpi_facts,
                 realtime_facts,
@@ -3293,7 +3316,8 @@ def main(argv: list[str] | None = None):
                 openpi=openpi_facts(api_server.openpi_policy),
                 ws_max_bytes=_ws_max_size(config),
                 client_streams=api_server.client_streams,
-                realtime=realtime_facts(api_server, get_adapter(model_name), bridge_dir))
+                realtime=realtime_facts(api_server, get_adapter(model_name), bridge_dir),
+                chat_template=chat_template_facts(get_adapter(model_name), model))
             logger.info("Starting mstar API server (mstar-server) on port %s",
                         args.port)
             bridge = RustFrontendBridge(api_server, bridge_dir)

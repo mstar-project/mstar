@@ -49,7 +49,12 @@ class LinearAttnVariant(Enum):
 
 
 class LinearAttnBackend(Enum):
-    FLASHINFER = "flashinfer"  # GDN: FlashInfer's kernels
+    # the platform's default, decided when the resource is built
+    AUTO = "auto"
+    # GDN: FlashInfer's CUTLASS kernels (NVIDIA)
+    FLASHINFER = "flashinfer"
+    # GDN: AITER's Triton and FlyDSL kernels (AMD)
+    AITER = "aiter"
     TRITON = "triton"  # KDA: the fused kernels in kda_triton.py
 
 
@@ -57,7 +62,9 @@ class LinearAttnBackend(Enum):
 class LinearAttnConfig:
     recurrent_state: str  # name of the recurrent state pool
     variant: LinearAttnVariant
-    backend: LinearAttnBackend = LinearAttnBackend.FLASHINFER
+    # Which kernel library runs a GDN layer; Mamba-2 runs mstar's own Triton
+    # kernels under every backend.
+    backend: LinearAttnBackend = LinearAttnBackend.AUTO
 
     # Defaults to head_k_dim ** -0.5 off the pool's geometry, as the kernels'
     # own default does.
@@ -73,8 +80,14 @@ class LinearAttnConfig:
     time_step_limit: tuple[float, float] = (0.0, float("inf"))
 
     # GDN only: combined walks whose steps run decode rows on the decode kernel
-    # and prompt rows on the chunked one (`GDNMixedWrapper`)
+    # and prompt rows on the prefill one (`GDNMixedWrapper`)
     splits: tuple[CombinedSplit, ...] = ()
+
+    # The largest prefill capture bucket, in tokens, a backend whose chunked
+    # prefill cannot be captured serves with its sequential kernel; larger
+    # buckets run eagerly. None takes the backend's own bound. A capture-safe
+    # chunked prefill (FlashInfer's) has no bound and ignores this.
+    max_captured_prefill_tokens: int | None = None
 
 
 # How a split step's prompt rows reach the recurrence (`linear_attn.base`): "ulysses" trades tokens
@@ -156,7 +169,23 @@ class LinearAttnSpec(NodeResourceSpec):
             refusals.append(
                 f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"
             )
-        elif (
+        if self.config.variant is LinearAttnVariant.GDN:
+            from mstar.engine.resources.linear_attn.base import resolve_linear_attn_backend
+
+            # from the torch build, as every process answers (`restore_refusal` too)
+            if resolve_linear_attn_backend(self.config.backend) is LinearAttnBackend.AITER:
+                # AITER's prefill raises on a non-contiguous initial_state when it updates it in place,
+                # and has no chunked kernel to hand state on with
+                refusals.append(
+                    f"{name} runs AITER's GDN kernels, which update the state pool in place only where it is "
+                    "contiguous (a Ulysses block of heads isn't) and have no chunked kernel to hand state on "
+                    f"with, so node {node!r} can't split its steps: run it on TP ranks alone, store its KV by "
+                    "position (context_parallel) with its sequence shard's exchange at auto, so its steps run "
+                    "copied, or run it on FlashInfer's GDN kernels (linear_attn.backend: flashinfer) where they "
+                    "exist"
+                )
+                return refusals
+        if (
             self.split_exchange(pool, tp, sp) == "state_passing" and sp >= 3
             and self.config.variant is not LinearAttnVariant.MAMBA2
         ):
@@ -183,16 +212,35 @@ class LinearAttnSpec(NodeResourceSpec):
         # its state is the pool's
         return True
 
+    def restore_refusal(self) -> str | None:
+        if self.config.variant is not LinearAttnVariant.GDN:
+            return None
+        from mstar.engine.resources.linear_attn.gdn_kernels import snapshot_refusal
+
+        return snapshot_refusal(self.config.backend)
+
     @property
     def resource_class(self) -> "type[Resource]":
         from mstar.engine.resources.linear_attn.base import LinearAttnManager
 
         return LinearAttnManager
 
-    def apply_yaml_overrides(self, backend: str | LinearAttnBackend | None = None):
-        """Let the deployment pick the backend; slot capacity is tuned on the pool."""
+    def apply_yaml_overrides(
+        self,
+        backend: str | LinearAttnBackend | None = None,
+        max_captured_prefill_tokens: int | None = None,
+    ):
+        """Let the deployment pick the backend and how far prefill capture
+        reaches; slot capacity is tuned on the pool."""
         if backend is not None:
             self.config.backend = LinearAttnBackend(backend)
+        if max_captured_prefill_tokens is not None:
+            if max_captured_prefill_tokens < 0:
+                raise ValueError(
+                    "max_captured_prefill_tokens must be >= 0, got "
+                    f"{max_captured_prefill_tokens}"
+                )
+            self.config.max_captured_prefill_tokens = max_captured_prefill_tokens
 
 
 def _unsharded_heads(pool: "RecurrentStateConfig", variant: LinearAttnVariant) -> dict[str, int]:

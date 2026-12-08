@@ -463,6 +463,11 @@ class Qwen3OmniModelConfig:
     code_predictor: CodePredictorConfig = field(default_factory=CodePredictorConfig)
     code2wav: Code2WavConfig = field(default_factory=Code2WavConfig)
 
+    # --- Serving ----------------------------------------------------------
+    # The Thinker's decode and prefill capture ladder, whose top is its batch
+    # cap (``model_kwargs.thinker_capture_batch_sizes``); None for the default.
+    thinker_capture_batch_sizes: list[int] | None = None
+
     def __post_init__(self) -> None:
         # Sanity check: all codec special token IDs must be < the Talker's
         # codec_embedding vocab size (talker_text.vocab_size, typically 3072).

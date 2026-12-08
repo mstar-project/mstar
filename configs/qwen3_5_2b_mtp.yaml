@@ -1,0 +1,13 @@
+model: "qwen3_5_2b"
+# Qwen3.5-2B drafting with its own MTP layer; see qwen3_5_9b_mtp.yaml. Off, serve qwen3_5_2b.yaml.
+max_seq_len: 32768
+knobs:
+  gc_gen0_threshold: 50000
+model_kwargs:
+  mtp_num_draft_tokens: 3
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
+resources:
+  gdn_state:
+    max_slots: 129

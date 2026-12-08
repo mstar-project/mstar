@@ -45,7 +45,8 @@ from mstar.streaming.chunk_policy import FixedChunkPolicy
 from mstar.streaming.topology import Connection, PartitionTopology, StreamingGraphEdge
 from mstar.testing_utils.model import StubModel
 from mstar.utils.containers import ParallelList
-from mstar.validation import validate_deployment
+from mstar.validation import DeploymentError, validate_deployment
+from mstar.validation.placement import instance_state_placement_problems
 
 ROOT = Path(__file__).resolve().parents[2]
 
@@ -661,6 +662,19 @@ def _command_a_plus(name, model_kwargs, tmp_path, monkeypatch):
     return _constructed(name, model_kwargs, checkpoint_dir=str(tmp_path), max_seq_len=64)
 
 
+def _deepseek_ocr(name, model_kwargs, tmp_path, monkeypatch):
+    # the checkpoint's config.json as the package's tests ship it, and a stand-in
+    # for its tokenizer; nothing is downloaded
+    import transformers
+
+    fixture = ROOT / "mstar/model/deepseek_ocr/tests/fixtures/config.json"
+    (tmp_path / "config.json").write_text(fixture.read_text())
+    tokenizer = types.SimpleNamespace(eos_token_id=1, convert_tokens_to_ids=lambda token: 128815)
+    monkeypatch.setattr(transformers.PreTrainedTokenizerFast, "from_pretrained",
+                        classmethod(lambda cls, path: tokenizer))
+    return _constructed(name, model_kwargs, model_path_hf=str(tmp_path))
+
+
 def _cosyvoice3(name, model_kwargs, tmp_path, monkeypatch):
     from mstar.model.cosyvoice3.config import CosyVoice3Config
     from mstar.model.cosyvoice3.cosyvoice3_model import CosyVoice3Model
@@ -774,9 +788,11 @@ def _phi4mm(name, model_kwargs, tmp_path, monkeypatch):
 
 def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
     """Small text-only shapes: the resource rules read the layer and head
-    counts, not their sizes."""
+    counts, not their sizes. A config that drafts with the MTP layer gets a
+    text-only model, as `__init__` builds one."""
     from mstar.model.multimodal import vision_encoder
     from mstar.model.multimodal_decoder import MediaIntake
+    from mstar.model.qwen3_5.components.mtp import mtp_draft_tokens
     from mstar.model.qwen3_5.config import FULL_ATTENTION, LINEAR_ATTENTION, Qwen3_5Config
     from mstar.model.qwen3_5.qwen3_5_model import Qwen3_5DenseModel
     config = Qwen3_5Config(
@@ -785,11 +801,12 @@ def _qwen3_5(name, model_kwargs, tmp_path, monkeypatch):
         num_attention_heads=8, num_key_value_heads=2, head_dim=128,
         linear_num_key_heads=4, linear_num_value_heads=8, linear_key_head_dim=128,
         linear_value_head_dim=128, linear_conv_kernel_dim=4,
-        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144,
+        vocab_size=1024, rms_norm_eps=1e-6, max_position_embeddings=262144, mtp_num_hidden_layers=1,
     )
+    k = config.mtp_num_draft_tokens = mtp_draft_tokens(config, model_kwargs.get("mtp_num_draft_tokens", 0))
     return _bare(
-        Qwen3_5DenseModel, config=config, vision_config=None,
-        media=(MediaIntake("image", vision_encoder(), 0, None),),
+        Qwen3_5DenseModel, config=config, vision_config=None, mtp_k=k,
+        media=() if k else (MediaIntake("image", vision_encoder(), 0, None),),
     )
 
 
@@ -943,6 +960,19 @@ _QWEN3_REPOS = {
         "max_position_embeddings": 40960, "tie_word_embeddings": False, "dtype": "bfloat16",
         "markov_head_type": "vanilla", "enable_confidence_head": True,
     },
+    "RedHatAI/Qwen3-8B-speculator.eagle3": {
+        "architectures": ["Eagle3Speculator"], "speculators_model_type": "eagle3", "draft_vocab_size": 32000,
+        "norm_before_residual": True, "target_hidden_size": None, "torch_dtype": "bfloat16",
+        "speculators_config": {"algorithm": "eagle3", "proposal_methods": [
+            {"proposal_type": "greedy", "speculative_tokens": 3, "accept_tolerance": 0.0, "verifier_accept_k": 1},
+        ]},
+        "transformer_layer_config": {
+            "model_type": "llama", "hidden_size": 4096, "num_hidden_layers": 1, "num_attention_heads": 32,
+            "num_key_value_heads": 8, "head_dim": 128, "intermediate_size": 12288, "vocab_size": 151936,
+            "rms_norm_eps": 1e-6, "rope_theta": 1000000, "rope_scaling": None, "max_position_embeddings": 40960,
+            "attention_bias": False, "mlp_bias": False, "hidden_act": "silu",
+        },
+    },
 }
 
 
@@ -974,6 +1004,7 @@ _FACTORIES = {
     "Cosmos3Model": _cosmos3,
     "FishS2ProModel": _fish_s2_pro,
     "CosyVoice3Model": _cosyvoice3,
+    "DeepseekOCRModel": _deepseek_ocr,
     "Flux2KleinModel": _flux2,
     "ZImageModel": _z_image,
     "HiggsAudioModel": _higgs,
@@ -1025,13 +1056,17 @@ def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeyp
     from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LINEAR_ATTN, LLM_SHARD
 
     specs = enabled_resources(_qwen3_5("qwen3_5_9b", {}, tmp_path, monkeypatch), {}, StateSetup())
-    apply_yaml_overrides(specs, {"resources": {GDN_STATE: {"prefix_slots": 8}}})
+    # FlashInfer's GDN kernels keep the state checkpoints these caches open over. AITER's (AUTO on
+    # a ROCm torch build) refuse them, so the node's caches stay shut there
+    apply_yaml_overrides(specs, {"resources": {
+        GDN_STATE: {"prefix_slots": 8}, LINEAR_ATTN: {"backend": "flashinfer"},
+    }})
     assert LLM_SHARD in resolve_spec_dependencies(specs)[LINEAR_ATTN].depends_on()
     assert {KV_CACHE, GDN_STATE} <= opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
 
 
-def _shipped_model(config_path, tmp_path, monkeypatch):
-    """``config_path``'s YAML and its model, built as its factory builds it."""
+def _shipped_model(config_path: Path, tmp_path, monkeypatch):
+    """The parsed config at ``config_path`` and the model it serves, built as `_FACTORIES` builds it."""
     config = yaml.safe_load(config_path.read_text())
     name = config["model"]
     if name not in MODEL_REGISTRY:
@@ -1053,6 +1088,8 @@ def test_shipped_config_passes_startup_validation(config_path, tmp_path, monkeyp
     assert conductor.worker_graphs
     # the workers the API server places from the config are the ones the walks run on
     assert conductor._sorted_ranks == sorted({rank for wg in conductor.worker_graphs.values() for rank in wg.ranks})
+    # each instance-local state's walks run on one instance (SPLITTABLE_VALUE_CONFIGS checks the rule refuses a split)
+    assert instance_state_placement_problems(model, list(conductor.worker_graphs.values())) == []
 
 
 # Shipped configs whose KV pools hold fewer than max_concurrent_requests requests at full length, on purpose, each
@@ -1079,3 +1116,50 @@ def test_shipped_config_holds_its_cap_at_full_length(config_path, tmp_path, monk
         assert waits, f"{config_path.name} holds its cap at full length; take it out of OVERSUBSCRIBED"
     else:
         assert not waits, f"{waits[0] if waits else ''}; size the pool for the cap, or add the config to OVERSUBSCRIBED"
+
+
+# shipped configs whose model keeps a Value on a node with more than one walk: recurrent state and EAGLE-3 draft seed
+SPLITTABLE_VALUE_CONFIGS = ["qwen3_5_9b.yaml", "qwen3_8b_eagle3.yaml"]
+
+
+def _split_a_values_walks(model, config: dict) -> tuple[dict, str]:
+    """``config`` with the walks of a node that keeps a Value split over two instances, as a prefill/decode
+    deployment places them: the node's first walk where it ran, its others on as many ranks past the deployment's.
+    Returns the config and that Value's name."""
+    from mstar.engine.state.contract import Array, is_value
+
+    walks = model.get_graph_walk_graphs()
+    groups = config["node_groups"]
+    for array in model.declare_state():
+        if not (isinstance(array, Array) and is_value(array)):
+            continue
+        for node in sorted(array.nodes):
+            ran = sorted(walk for walk, graph in walks.items() if node in graph.get_nodes())
+            placed = [i for i, group in enumerate(groups) if node in group["node_names"]]
+            if len(ran) > 1 and len(placed) == 1:
+                [i] = placed
+                entry = groups[i]
+                past = 1 + max(rank for group in groups for rank in group["ranks"])
+                rest = [name for name in entry["node_names"] if name != node]
+                split = [
+                    *([{**entry, "node_names": rest}] if rest else []),
+                    {**entry, "node_names": [node], "graph_walks": ran[:1]},
+                    {**entry, "node_names": [node], "graph_walks": ran[1:],
+                     "ranks": [past + j for j in range(len(entry["ranks"]))]},
+                ]
+                return {**config, "node_groups": [*groups[:i], *split, *groups[i + 1:]]}, array.name
+    raise AssertionError("no Value's node runs in more than one walk of one node_groups entry")
+
+
+@pytest.mark.parametrize("name", SPLITTABLE_VALUE_CONFIGS)
+def test_a_deployment_that_runs_a_values_walks_on_two_instances_is_refused(
+    name, tmp_path, monkeypatch, _drop_stubbed_imports,
+):
+    config, model = _shipped_model(ROOT / "configs" / name, tmp_path, monkeypatch)
+    split, value = _split_a_values_walks(model, config)
+    path = tmp_path / name
+    path.write_text(yaml.safe_dump(split, sort_keys=False))
+    with pytest.raises(DeploymentError) as refused:
+        validate_deployment(model, split, str(path))
+    matching = [p for p in refused.value.problems if value in p and "cannot split across instances" in p]
+    assert len(matching) == 1, refused.value.problems

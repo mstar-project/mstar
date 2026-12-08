@@ -24,7 +24,7 @@ A non-causal read between two spans pairs a request’s query span with its own 
 
 ## Trace a step {#steps}
 
-`declare_step` names the operation for each resource key, such as a KV write and the attention over it. Read the actual engine step before changing a model that implements speculative verification. GLM-5.2’s verifier can commit an entire draft block and then use `correct_len` before the next admission to remove its rejected suffix. Both the KV cache and its position counter must move. Performing the correction between admission and commit leaves an inconsistent reservation. [KV manager](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/manager.py) · [GLM implementation](https://github.com/mstar-project/mstar/tree/main/mstar/model/glm52)
+`declare_step` names the operation for each resource key, such as a KV write and the attention over it. Read the actual engine step before changing a model that implements speculative verification. GLM-5.2’s verifier commits an entire draft block, and its `settle` removes the rejected suffix through `correct_len` once the step's correction falls due, at the next admission. Both the KV cache and its position counter must move. Performing the correction between admission and commit leaves an inconsistent reservation. [KV manager](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/manager.py) · [GLM implementation](https://github.com/mstar-project/mstar/tree/main/mstar/model/glm52)
 
 A step that combines prefill and decode may run different kernels for each sub-batch. The spec’s `combined_splits()` describes that split. If a replacement merges the rows into one plan, check the per-row positions and output order against separate runs.
 

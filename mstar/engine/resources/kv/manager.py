@@ -5,7 +5,7 @@ from collections import Counter
 from collections.abc import Callable, Collection, Sequence
 from concurrent.futures import Future, wait
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any, NamedTuple, Protocol
+from typing import TYPE_CHECKING, Any, NamedTuple
 
 import numpy as np
 import torch
@@ -24,6 +24,7 @@ from mstar.engine.resources.base import (
     Residency,
     StepAllowance,
 )
+from mstar.engine.resources.corrections import Correction, HeldCorrections
 from mstar.engine.resources.kv.arena import PageArena, StreamPages, columns_from_raw, new_page_arena, plan_columns
 from mstar.engine.resources.kv.cache import GroupPages, KVCache, held_pages, on_pages
 from mstar.engine.resources.kv.config import (
@@ -41,7 +42,7 @@ from mstar.engine.resources.kv.config import (
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
 from mstar.engine.resources.kv.format import KV_FORMATS, PlainKV
 from mstar.engine.resources.kv.host_writes import HostWrites
-from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key
+from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
     HostLens,
@@ -164,8 +165,9 @@ class PrefixChain:
         total = sum(span.length for span in spans)
         whole = total // page_size
         items = page_items(((span.length, span.digest) for span in spans), page_size)
+        # a pool whose entries read past their position names fewer pages than the prompt fills (`page_names`)
         return cls(
-            keys=list(keys), unkeyed=tail, keyed_pages=whole, covered_len=total,
+            keys=list(keys), unkeyed=tail, keyed_pages=min(whole, len(keys)), covered_len=total,
             spans=list(spans), unkeyed_items=items.get(whole, []), root=root,
         )
 
@@ -582,17 +584,6 @@ class _SlotBuffer:
         self.zero_prefix = buffer.numel()  # allocated zeroed
 
 
-class Correction(Protocol):
-    """A verify step's moves of the ``label`` stream of each request in ``rids``, known once the step has run on the
-    device."""
-
-    label: str
-    rids: Collection[str]
-
-    def delta(self, rid: str) -> int:
-        """The tokens the request's stream moves by, which waits for the step's counts to reach the host."""
-
-
 class KVManager(AttentionResource):
     prefix_skip_safe = True
     # written through an exchange (`sequence_shard`): the step's every token, or a ring's own ones
@@ -710,8 +701,9 @@ class KVManager(AttentionResource):
         # Each request whose layout holds a retention that can release, with each such label's policy, which its commit
         # applies. One that can't release at the pool's length keeps every entry, as no retention does.
         self._retentions: dict[str, dict[str, RetentionPolicy]] = {}
-        # rid -> label -> a verify step's correction of the stream, which waits for the next admit, offload or drop
-        self._deferred: dict[str, Correction] = {}
+        # each verify step's correction of its streams, which waits for the admit it falls due at, or its request's
+        # offload or drop
+        self._deferred = HeldCorrections()
         # dropped request -> what it returns with, until its rebuild lands
         self._dropped: dict[str, Dropped] = {}
         # rebuilt request -> the tokens it had written when its rebuild landed
@@ -1077,9 +1069,8 @@ class KVManager(AttentionResource):
             total = sum(span.length for span in chain.spans)
             # The lock was dropped to hash, so another thread's probe may have taken the lease already.
             if stream.lease is None:
-                # Matching the whole prompt would leave the walk an empty input, since it skips every matched page.
                 walk = self._index.lookup if self._world_size == 1 else self._index.pages_for
-                matched = self._retain_cached(rid, stream, walk(rooted)[:len(rooted) - 1])
+                matched = self._retain_cached(rid, stream, walk(rooted)[:self._takeable(rooted)])
                 held = len(matched) * self.config.tokens_per_page
                 # If an image ends inside the next page, look up its cached partial page.
                 image_end = self._image_end(ends, held, total)
@@ -1105,6 +1096,18 @@ class KVManager(AttentionResource):
                     stream.lease, stream.lease_len = matched, held
                     self._recount(rid)
             return True
+
+    def _takeable(self, rooted: list[bytes]) -> int:
+        """How many of a prompt's page names a hit may take. Matching the whole prompt would leave the walk an empty
+        input, since it skips every matched page, so all but the last; where entries read past their position the
+        names already stop short of the prompt's end (`page_names`), so all."""
+        return len(rooted) if self.config.lookahead else len(rooted) - 1
+
+    def _page_names(self, rid: str, label: str, keys: list[bytes]) -> list[bytes]:
+        """`page_names` of ``rid``'s prompt keys for ``label``."""
+        layout = self._held_layout(rid, label)
+        total = 0 if layout is None else sum(span.length for span in layout.spans[:layout.keyed_spans])
+        return page_names(keys, total, self.config.tokens_per_page, self.config.lookahead)
 
     def _image_end(self, ends: list[tuple[int, bytes]], held: int, total: int) -> tuple[int, bytes] | None:
         """The last image in ``ends`` that finishes inside the page after ``held`` slots, if any."""
@@ -1439,8 +1442,9 @@ class KVManager(AttentionResource):
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
         a repeat can still reuse it instead of running the walk again."""
-        if self._world_size > 1:
-            # Serving a cached image end takes a page on rank 0 alone, so the ranks' pages would differ.
+        if self._world_size > 1 or self.config.lookahead:
+            # Serving a cached image end takes a page on rank 0 alone, so the ranks' pages would differ. Where
+            # entries read past their position the end's last entries read a token its key doesn't name.
             return
         page = end // self.config.tokens_per_page
         rooted = fingerprint(self._prefix_root, key)
@@ -1625,7 +1629,7 @@ class KVManager(AttentionResource):
             return
         tail = list((overrides.prefix_tail or {}).get(label) or ())
         stream.chain = PrefixChain.seed(
-            keys, tail, layout.spans[:layout.keyed_spans], self.config.tokens_per_page,
+            self._page_names(rid, label, keys), tail, layout.spans[:layout.keyed_spans], self.config.tokens_per_page,
             root=overrides.prefix_root,
         )
         self._looked_up.discard(rid)
@@ -1999,7 +2003,7 @@ class KVManager(AttentionResource):
             for label, keys in (overrides.prefix_keys or {}).items():
                 if label in needed_labels and keys:
                     rooted[label] = [
-                        fingerprint(self._prefix_root, key) for key in keys
+                        fingerprint(self._prefix_root, key) for key in self._page_names(rid, label, keys)
                     ]
         # one critical section: reading stored_len, comparing to published, and
         # firing the retrieve must be atomic against a concurrent commit/reset
@@ -2143,8 +2147,8 @@ class KVManager(AttentionResource):
                 return None
             rooted = chain.rooted
             chain.looked_up = True
-            # one page short of the whole prompt, as the probe matches
-            cap = len(rooted) - 1
+            # as far as the probe would match
+            cap = self._takeable(rooted)
             run = self._index.pages_for(rooted[:cap])
             at = len(run)
             if at < cap and rooted[at] in self._arriving:
@@ -2191,7 +2195,8 @@ class KVManager(AttentionResource):
 
     def admit(self, step: KVStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
-            self._apply_deferred()
+            with self._lock:
+                self._deferred.apply_due(self.correct_len)
         if self._preplanned and not ctx.is_preplan:
             if self._preplan_key == self._plan_key(step, ctx):
                 # pages were already reserved by the preplan pass — and the record
@@ -3188,26 +3193,22 @@ class KVManager(AttentionResource):
         return None if self._comm_group is None else self._comm_group.tp_group
 
     def defer_correct_len(self, correction: Correction) -> None:
-        """Move each of the correction's streams through `correct_len` before anything next reads its length: at the
-        next `admit`, `offload` or `check_drop`. The pool holds the step's one correction under each of its requests."""
+        """Move each of the correction's streams through `correct_len` once it falls due: at an `admit`, or at its
+        request's offload or drop, which take the stream at the length it settles at. Until then the request isn't
+        settled (`in_step`), and neither moves it. A move whose count read raises stays held, and the next admit raises
+        again."""
         with self._lock:
-            for rid in correction.rids:
-                assert rid not in self._deferred, (
-                    f"KV {self.name}: a second correction of {rid} before the first applied"
-                )
-                self._deferred[rid] = correction
+            self._deferred.hold(correction)
 
-    def _apply_deferred(self, rids: Collection[str] | None = None) -> None:
-        """Apply the held corrections of ``rids``, or every one. An admit applies every one, not only its step's
-        rows, so a request the next steps leave out can't find its verify step's count table reused. A correction
-        whose count read raises stays held, and the next admit raises again."""
+    def apply_held_corrections(self) -> frozenset[str]:
+        """Move every stream by every correction held, due or not (`HeldCorrections.apply_all`), and return the
+        requests that held one."""
+        if not self._deferred:
+            return frozenset()
         with self._lock:
-            for rid in list(self._deferred) if rids is None else rids:
-                correction = self._deferred.get(rid)
-                if correction is not None:
-                    delta = correction.delta(rid)
-                    del self._deferred[rid]
-                    self.correct_len(rid, correction.label, delta)
+            held = self._deferred.rids()
+            self._deferred.apply_all(self.correct_len)
+        return held
 
     def correct_len(self, rid: str, label: str, delta: int) -> None:
         """Move a stream's stored length by ``delta`` tokens, pages kept: a
@@ -3227,10 +3228,15 @@ class KVManager(AttentionResource):
             )
             if delta == 0:
                 return
-            stream.stored_len = max(0, stream.stored_len + delta)
+            before = stream.stored_len
+            stream.stored_len = max(0, before + delta)
             stream.generation += 1
-            # the read-only plans no longer describe the stream
-            self._touch_plan_cache(rid)
+            # The read-only plans no longer describe the stream. Its resident row does, but for the host's copy of its
+            # length: a resident verify step advanced the row's length on the device by what it kept, and a
+            # host-planned one left the row to be written whole (`ResidentPlanner._note_host_step`).
+            self._touch_plan_cache(rid, row=False)
+            if self._resident is not None:
+                self._resident.correct(rid, stream.stored_len - before)
             if delta < 0:
                 self._drop_sealed_tail(rid, label, stream)
             if _DEBUG_ASSERTS:
@@ -3260,6 +3266,9 @@ class KVManager(AttentionResource):
         # its keys and cursor name pages this stream no longer holds
         stream.chain = None
         self._recount(rid)
+        if self._resident is not None:
+            # its block table row names the pages it gave back
+            self._resident.planner.mark_stale(rid)
 
     def commit(self, step: KVStep, ctx: StepContext):
         streams = self._streams
@@ -3307,18 +3316,12 @@ class KVManager(AttentionResource):
                 stream.step_in_flight = False
                 span = segment.span * repeats
                 if step.commit and span > 0:
-                    # an offload beat the mark (claimed before this step's
-                    # admit). the host copy predates the span, so writing the
-                    # length here would be lost on reload
-                    if stream.offloaded:
-                        logger.warning(
-                            "KV %s: dropping %d committed tokens for %s label "
-                            "%s; the stream was offloaded mid-step",
-                            self.name, span,
-                            segment.request_id, segment.label,
-                        )
-                        self._readonly_epoch += 1
-                        continue
+                    # a host copy taken mid-step would predate the span, and the reload would lose it; but an offload
+                    # claims no stream a step is admitted on, and admit takes no offloaded one (`_claim_for_offload`)
+                    assert not stream.offloaded, (
+                        f"KV {self.name}: a step commits {span} tokens to {segment.request_id}/{segment.label}, which "
+                        "was offloaded mid-step"
+                    )
                     stream.stored_len += span
                     if stream.converted and self._world_size > 1 and stream.chain is not None:
                         # Above one rank a hit is stamped at commit, which every rank runs in step order,
@@ -3598,13 +3601,22 @@ class KVManager(AttentionResource):
             return Residency.DROPPED
         return Residency.ON_HOST if self.is_offloaded(rid) else Residency.RESIDENT
 
-    def in_step(self, rid: str) -> bool:
+    def settled(self, rid: str) -> bool:
+        """Whether every verify correction ``rid`` holds is due (`HeldCorrections.settled`), so its host length reads
+        as it will once they apply."""
         with self._lock:
-            return any(stream.step_in_flight or stream.read_pending for stream in self._streams[rid].values())
+            return self._deferred.settled(rid)
+
+    def in_step(self, rid: str) -> bool:
+        """Whether a step or a read is in flight on ``rid``'s pages, or a verify step's correction of it waits for a
+        step still to commit. A TP follower replays rank 0's move of it only after: rank 0 moved it settled, and its
+        corrections fall due at the same commit here."""
+        with self._lock:
+            return not self._deferred.settled(rid) or any(
+                stream.step_in_flight or stream.read_pending for stream in self._streams[rid].values()
+            )
 
     def check_drop(self, rid: str, tokens: int) -> str | None:
-        if self._deferred:
-            self._apply_deferred((rid,))
         if self._world_size > 1 and not self._counts:
             return (
                 f"KV {self.name}: dropping {rid} on one of {self._world_size} ranks "
@@ -3618,9 +3630,11 @@ class KVManager(AttentionResource):
         with self._lock:
             if rid in self._guaranteed or not self._movable(rid):
                 return (
-                    f"KV {self.name}: {rid} is guaranteed, has a step or a read in flight on its pages, or holds a "
-                    "lease no walk's admit has taken over"
+                    f"KV {self.name}: {rid} is guaranteed, has a step or a read in flight on its pages, holds a verify "
+                    "step's correction not due yet, or holds a lease no walk's admit has taken over"
                 )
+            # due, since it is movable: the drop is checked against the length they settle at
+            self._deferred.apply_request(rid, self.correct_len)
             if self._rebuilt.get(rid, -1) >= self._written(rid):
                 return f"KV {self.name}: {rid} has written nothing since its rebuild landed, which a drop would waste"
             if not self._overrides[rid].rebuildable:
@@ -3753,8 +3767,6 @@ class KVManager(AttentionResource):
         A victim `preempt` chose that doesn't move comes off its earmark with
         nothing freed.
         """
-        if self._deferred:
-            self._apply_deferred((rid,))
         if self._cpu_pool is None or rid not in self._streams:
             return 0
         claimed, read_futures = self._claim_for_offload(rid)
@@ -3833,6 +3845,11 @@ class KVManager(AttentionResource):
             # A stream offloaded before `plan` copies its cached image end would reload without it.
             if any(stream is pending for stream in streams.values() for _, pending in self._image_ends):
                 return [], []
+            # Its verify steps' corrections, under the lock of the claim: the host copy keeps the length they settle
+            # at. One not due yet waits for a step still to commit (`_movable`), as a step in flight does.
+            if not self._deferred.settled(rid):
+                return [], []
+            self._deferred.apply_request(rid, self.correct_len)
             for label, stream in streams.items():
                 if stream.offloaded or not stream.page_indices:
                     continue
@@ -4303,7 +4320,7 @@ class KVManager(AttentionResource):
             if stream.read_future is not None:
                 wait([stream.read_future])
         with self._lock:
-            self._deferred.pop(rid, None)
+            self._deferred.forget(rid)
             for stream in self._streams.get(rid, {}).values():
                 assert not stream.offloaded and stream.host_copy is None, (
                     f"KV {self.name}: reset {rid}, whose pages are on their way to or from the host"
@@ -4366,7 +4383,7 @@ class KVManager(AttentionResource):
             self._looked_up.discard(rid)
             self._overrides.pop(rid, None)
             self._retentions.pop(rid, None)
-            self._deferred.pop(rid, None)
+            self._deferred.forget(rid)
             self._classify(rid, guaranteed=False)
             self._footprints.pop(rid, None)
             self._dropped.pop(rid, None)
@@ -5259,10 +5276,12 @@ class KVManager(AttentionResource):
         it waits holding its allotment with no page written, when moving it only undoes its admission. ``rid``
         also stays while it holds a lease, until a walk's admit takes the lease over. The probe that took the lease
         moved the position counter, which a smaller hit after a move couldn't move back, and a walk the cache served
-        keeps its KV only in the lease."""
+        keeps its KV only in the lease. Nor does a move take it while it holds a verify step's correction not due
+        yet: its length waits for a step still to commit, and applying the correction early on rank 0 alone would
+        set its TP followers' plans apart."""
         if rid in self._guaranteed and not (rid in self._stalled and self._unwritten(rid)):
             return False
-        return rid not in self._dropped and not any(
+        return rid not in self._dropped and self._deferred.settled(rid) and not any(
             stream.step_in_flight or stream.read_pending or stream.lease is not None
             for stream in self._streams[rid].values()
         )
@@ -5478,7 +5497,7 @@ class KVManager(AttentionResource):
                 and overrides.get_labels(node_name, chain.spans[cursor.done].walk) == [label]
                 and self._keyed_label(rid, node_name, chain.spans[cursor.done].walk) == label
             ):
-                pages = self._index.pages_for(chain.rooted)[:len(chain.rooted) - 1]
+                pages = self._index.pages_for(chain.rooted)[:self._takeable(chain.rooted)]
                 for pool in self._snapshots:
                     pages = pages[:pool.restorable(chain.rooted[:len(pages)])]
                 whole += len(pages)
@@ -5876,7 +5895,20 @@ class KVManager(AttentionResource):
                 f"KV {self.name}: {rid}/{label} released {stream.released} tokens, "
                 "which a block table row can't address"
             )
-        tables.row(stream.stored_len, stream.page_indices, slot, row, writes)
+        tables.row(stream.stored_len, stream.page_indices, slot, row, writes,
+                   keep_len=rid in writes.held.get(tables.key, ()))
+
+    def resident_held(self) -> frozenset[int]:
+        if not self._deferred:
+            return frozenset()
+        with self._lock:
+            return self._deferred.rids()
+
+    def resident_settle(self, kept: torch.Tensor) -> None:
+        """A verify step's entries each row keeps, from its settle in the graph: a resident capture's commit
+        advances each row's device length by them (`KVResidentTables.settle`)."""
+        if self._resident is not None:
+            self._resident.settle(kept)
 
     def resident_stage(self, plan: "ResidentPlan") -> None:
         tables, streams = self._resident, self._streams
@@ -5905,6 +5937,9 @@ class KVManager(AttentionResource):
 
     def resident_commit(self, step: "CapturedResidentStep") -> None:
         self._resident.commit(step)
+
+    def resident_abandon(self, step: "CapturedResidentStep") -> None:
+        self._resident.abandon(step)
 
     def resident_advance(self, plan: "ResidentPlan") -> None:
         self._resident.advance(plan)

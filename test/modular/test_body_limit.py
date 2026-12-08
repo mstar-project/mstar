@@ -48,6 +48,37 @@ def test_openai_json_over_limit_is_413_envelope(server):
     assert "MSTAR_MAX_BODY_MB" in err["message"]
 
 
+def test_anthropic_routes_over_limit_are_413_in_anthropic_shape(server, monkeypatch):
+    """Anthropic's routes answer the 413 in the shape they answer every other refusal in,
+    as mstar-server does (test_rust_messages.py); the Responses route keeps OpenAI's."""
+    from mstar.api_server import entrypoint
+
+    want = {"type": "error", "error": {
+        "type": "request_too_large", "message": "request body is larger than the 1 MiB limit (MSTAR_MAX_BODY_MB)"}}
+    big = {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "a" * (2 * MIB)}]}
+    for path in ("/v1/messages", "/v1/messages/count_tokens"):
+        r = server.post(path, json=big)
+        assert (r.status_code, r.json()) == (413, want), path
+    # chunked: refused as the route reads it, which a model that serves the route does
+    monkeypatch.setattr(entrypoint, "api_server", types.SimpleNamespace(model_name="glm52"))
+    r = server.post("/v1/messages", content=_chunks(2 * MIB), headers={"content-type": "application/json"})
+    assert "content-length" not in r.request.headers
+    assert (r.status_code, r.json()) == (413, want)
+    r = server.post("/v1/responses", json={"model": "m", "input": "a" * (2 * MIB)})
+    assert r.status_code == 413
+    assert r.json()["error"]["code"] == 413 and r.json()["error"]["type"] == "invalid_request_error"
+
+
+@pytest.mark.parametrize("path", ["/v1/messages", "/v1/messages/count_tokens", "/v1/responses"])
+def test_an_agent_routes_chunked_body_over_the_limit_is_413_whatever_the_model_serves(server, path):
+    """The route reads the body before it asks the model whether it serves the
+    route, so a chunked body past the limit is its 413 here (bagel serves none),
+    as on mstar-server (test_rust_messages.py), not a 404 with the body unread."""
+    r = server.post(path, content=_chunks(2 * MIB), headers={"content-type": "application/json"})
+    assert "content-length" not in r.request.headers
+    assert r.status_code == 413 and "MSTAR_MAX_BODY_MB" in r.text
+
+
 def test_chunked_body_over_limit_is_413(server):
     # no Content-Length: refused while the app reads it, and the 413 replaces
     # whatever the route made of its failed read
@@ -65,6 +96,45 @@ def test_chunked_body_over_limit_is_413(server):
     )
     assert r.status_code == 413
     assert r.json()["error"]["code"] == 413
+
+
+@pytest.mark.parametrize("declared", [False, True], ids=["chunked", "content-length"])
+@pytest.mark.parametrize("expect", [None, b"100-continue", b"100-Continue"], ids=["plain", "expect", "expect-cased"])
+def test_a_refused_body_is_read_to_its_end_before_the_413_unless_its_client_waits_for_100_continue(declared, expect):
+    """The 413 closes the connection, and closed with request bytes unread it is reset: a client still sending its
+    body got a broken pipe in place of the 413. Drained, the connection closes clean (mstar-server's
+    ``drain_refused_body``, test_rust_messages.py over a socket). A client that sent ``Expect: 100-continue``, as
+    curl does with a body over 1 MiB or a chunked one, holds its body until asked for it and reads an answer that
+    comes first, so nothing more is read: a declared body is never asked for, and a chunked one is left where it
+    passed the limit."""
+    import asyncio
+
+    from mstar.api_server.body_limit import BodyLimitMiddleware
+
+    async def route(scope, receive, send):
+        while (await receive()).get("more_body"):
+            pass
+
+    body = [{"type": "http.request", "body": b"x" * MIB, "more_body": i < 3} for i in range(4)]
+    events = []
+
+    async def receive():
+        events.append("read")
+        return body.pop(0)
+
+    async def send(message):
+        events.append(message.get("status", message["type"]))
+
+    headers = [(b"content-length", str(4 * MIB).encode())] if declared else []
+    if expect is not None:
+        headers.append((b"expect", expect))
+    scope = {"type": "http", "path": "/v1/chat/completions", "headers": headers}
+    asyncio.run(BodyLimitMiddleware(route, max_bytes=MIB)(scope, receive, send))
+    if expect is None:
+        reads = 4
+    else:
+        reads = 0 if declared else 2  # the route's own reads, the second of which passes the limit
+    assert events == ["read"] * reads + [413, "http.response.body"]
 
 
 def test_body_under_limit_reaches_the_route(server):

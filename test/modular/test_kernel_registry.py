@@ -283,6 +283,69 @@ def test_a_moe_gemm_row_launches_the_tiles_it_was_written_from():
     assert kernels._entry_tiles(entry) == ((), ((tuple(up.items()), tuple(down.items())),))
 
 
+@pytest.mark.parametrize("m", [1, 64, 512, 4096])
+def test_the_moe_gemm_sweep_searches_amd_tiles_at_two_stages_and_their_hip_options(m, monkeypatch):
+    """On AMD GPUs the tiles run at two stages on one to eight warps, and each tile's HIP variants
+    keep matrix_instr_nonkdim within its row and column blocks. Left to itself, the sweep searches
+    the space of the platform it runs on."""
+    pytest.importorskip("triton")
+    from benchmark.kernels.moe_gemm import AMD_OPTIONS, amd_variants, candidates
+    from mstar import platforms
+
+    amd = list(candidates(m, 8, amd=True))
+    nvidia = list(candidates(m, 8, amd=False))
+    assert amd and {c["num_stages"] for c in amd} == {2}
+    assert {c["num_warps"] for c in amd} == {1, 2, 4, 8}
+    assert {c["num_warps"] for c in nvidia} == {4, 8}
+    # the platform is set here, so the test reads the same on an AMD GPU as on NVIDIA or CPU
+    for platform, space in ((platforms.RocmPlatform(), amd), (platforms.CudaPlatform(), nvidia)):
+        monkeypatch.setattr(platforms, "resolve_platform", lambda platform=platform: platform)
+        assert list(candidates(m, 8)) == space
+    for cfg in amd[:: max(1, len(amd) // 20)]:
+        variants = list(amd_variants(cfg))
+        assert variants and all(set(AMD_OPTIONS) <= set(v) and v.items() >= cfg.items() for v in variants)
+        assert all(v["matrix_instr_nonkdim"] <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]) for v in variants)
+
+
+def test_on_amd_a_moe_gemm_row_takes_hip_options_timed_for_each_gemm(monkeypatch):
+    """On AMD GPUs the plain tiles only seed the HIP-option sweep: a row's gate/up and its down
+    each carry options that were timed for that GEMM, even when a plain tile is the fastest
+    down. Otherwise the down would inherit the gate/up's options, which nobody timed for it.
+    The GPU work is faked on CPU: a plain tile times fastest, then the variant with each GEMM's
+    own waves_per_eu (2 for gate/up, 0 for down)."""
+    pytest.importorskip("triton")
+    from benchmark.kernels import moe_gemm
+    from mstar import platforms
+
+    rocm = platforms.RocmPlatform()
+    monkeypatch.setattr(platforms, "resolve_platform", lambda *args, **kwargs: rocm)
+    launched, timed = [], {"up": [], "down": []}
+
+    def launch(*, C, config, mul_routed_weight, **kwargs):
+        C.zero_()
+        launched.append(("down" if mul_routed_weight else "up", dict(config)))
+
+    def time_graph(fn, replays=10):
+        fn()
+        gemm, cfg = launched[-1]
+        timed[gemm].append(cfg)
+        if "waves_per_eu" not in cfg:
+            return 1.0
+        return 2.0 if cfg["waves_per_eu"] == {"up": 2, "down": 0}[gemm] else 3.0
+
+    monkeypatch.setattr(moe_gemm, "invoke_fused_moe_kernel", launch)
+    monkeypatch.setattr(moe_gemm, "moe_align_block_size", lambda ids, bm, e: (ids, ids, ids))
+    monkeypatch.setattr(moe_gemm, "time_graph", time_graph)
+    sweep = moe_gemm.MoeGemmSweep({"E": 4, "N": 64, "K": 32, "top_k": 2}, torch.bfloat16, torch.device("cpu"),
+                                  quick=True)
+    result = sweep.run_bucket(512, None)
+
+    up, down = sweep.tiles(result.best)
+    assert set(moe_gemm.AMD_OPTIONS) <= set(up) and set(moe_gemm.AMD_OPTIONS) <= set(down)
+    assert (up["waves_per_eu"], down["waves_per_eu"]) == (2, 0)
+    assert up in timed["up"] and down in timed["down"]
+
+
 # --- the sweep end to end, its GPU work faked: what it writes, and what it refuses to ---------
 
 def _won(m, best):
@@ -414,6 +477,10 @@ def test_the_moe_decode_sweep_records_the_clamp_of_the_models_with_its_shape(fak
 def test_the_moe_decode_sweep_times_the_kernels_under_the_models_clamp(monkeypatch):
     """Every call the sweep times, the reference included, runs the clamp of the models with the
     swept shape, so its tiles and crossover are the ones those models' arithmetic runs at."""
+    from mstar.platforms import current_platform
+
+    if not current_platform.is_cuda():
+        pytest.skip("moe_decode targets NVIDIA float8_e4m3fn kernels")
     pytest.importorskip("triton")
     from benchmark.kernels import moe_decode as plugin
     from mstar.utils.fused_moe import decode

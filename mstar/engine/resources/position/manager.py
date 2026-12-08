@@ -18,6 +18,7 @@ from mstar.engine.resources.base import (
     PublishedInfo,
     Resource,
 )
+from mstar.engine.resources.corrections import HeldCorrections
 from mstar.engine.resources.kv.config import KVSpec
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.plan import KVPlanOutputs
@@ -43,7 +44,7 @@ from mstar.platforms import current_platform
 _TABLE_IDS = "#longrope"
 
 if TYPE_CHECKING:
-    from mstar.engine.resources.kv.manager import Correction
+    from mstar.engine.resources.corrections import Correction
     from mstar.engine.resources.resident import (
         CapturedResidentStep,
         ResidentPlanner,
@@ -245,10 +246,10 @@ class RopeManager(PositionManager):
 
         # rid -> label -> next pos of stream
         self._counters: dict[str, dict[str, int]] = {}
-        # rid -> label -> a verify step's correction of the counter, which waits for the next admit or position read.
+        # each verify step's correction of its counters, which waits for the admit or position read it falls due at.
         # `admit` runs on the plan thread and `position` in model code, so the lock keeps a correction from applying
         # twice.
-        self._deferred: dict[str, Correction] = {}
+        self._deferred = HeldCorrections()
         self._lock = threading.Lock()
 
         self._static_pos_ids: dict[CGSlotKey, torch.Tensor] = {}
@@ -317,12 +318,15 @@ class RopeManager(PositionManager):
         self._counters[rid] = {}
 
     def remove_request(self, rid: str):
-        self._counters.pop(rid, None)
-        self._deferred.pop(rid, None)
+        # under the lock a correction applies under, which would make the counter again
+        with self._lock:
+            self._deferred.forget(rid)
+            self._counters.pop(rid, None)
 
     def reset_request(self, rid: str, free: bool=False):
-        self._counters[rid].clear()
-        self._deferred.pop(rid, None)
+        with self._lock:
+            self._deferred.forget(rid)
+            self._counters[rid].clear()
 
     supports_drop = True
 
@@ -338,26 +342,21 @@ class RopeManager(PositionManager):
         counters[label] = max(0, counters.get(label, 0) + delta)
 
     def defer_correct_len(self, correction: "Correction") -> None:
-        """Move each of the correction's counters through `correct_len` at the next `admit` or `position`, as
-        `KVManager.defer_correct_len` moves the streams' KV."""
+        """Move each of the correction's counters through `correct_len` once it falls due, at an `admit` or a
+        `position` read, as `KVManager.defer_correct_len` moves the streams' KV."""
         with self._lock:
-            for rid in correction.rids:
-                assert rid not in self._deferred, f"a second correction of {rid} before the first applied"
-                self._deferred[rid] = correction
+            self._deferred.hold(correction)
 
-    def _apply_deferred(self, rids: Sequence[str] | None = None) -> None:
-        """Apply the held corrections of ``rids``, or every one, as `KVManager._apply_deferred` does."""
-        with self._lock:
-            for rid in list(self._deferred) if rids is None else rids:
-                correction = self._deferred.get(rid)
-                if correction is not None:
-                    delta = correction.delta(rid)
-                    del self._deferred[rid]
-                    self.correct_len(rid, correction.label, delta)
+    def apply_held_corrections(self) -> None:
+        """Move every counter by every correction held, due or not, as `KVManager.apply_held_corrections` does."""
+        if self._deferred:
+            with self._lock:
+                self._deferred.apply_all(self.correct_len)
 
     def admit(self, step: PositionStep, ctx: StepContext) -> AdmitOutcome:
         if self._deferred:
-            self._apply_deferred()
+            with self._lock:
+                self._deferred.apply_due(self.correct_len)
         return super().admit(step, ctx)
 
     def apply_cached_prefix(
@@ -573,7 +572,7 @@ class RopeManager(PositionManager):
 
     def _resident_label(self, step: "CapturedResidentStep") -> str:
         own, pool = step.streams[self._resident_key], step.streams[self._kv_cache_name]
-        if own.label != pool.label or own.reads or pool.reads:
+        if own.label != pool.label or own.reads or pool.reads or own.span != pool.span:
             # the offset holds only while both advance a token a step, as one stream
             raise ValueError(
                 f"positions on stream {own.label!r} over {self._kv_cache_name!r}'s {pool.label!r}: "
@@ -582,10 +581,11 @@ class RopeManager(PositionManager):
         return own.label
 
     def _gather_offset(self, step: "CapturedResidentStep", table, out: torch.Tensor) -> None:
-        """``out[i]``: row ``i``'s cell of ``table`` plus its stored length."""
+        """``out[i * span + j]``: row ``i``'s cell of ``table`` plus its stored length plus ``j``, for each of the
+        ``span`` entries the row appends."""
         gather_column(
             self._resident_store.store, step.slots, table.stride, table.col,
-            out, plus=step.buffers.kv_len[self._kv_cache_name],
+            out, plus=step.buffers.kv_len[self._kv_cache_name], span=step.streams[self._resident_key].span,
         )
 
     def commit(self, step: PositionStep, ctx: StepContext):
@@ -735,7 +735,8 @@ class RopeManager(PositionManager):
     def position(self, rid: str, label: str) -> int:
         # by the worker's handle (AGENTS.md invariant 14): the wire id raises
         if self._deferred:
-            self._apply_deferred((rid,))
+            with self._lock:
+                self._deferred.apply_request(rid, self.correct_len)
         return self._counters[rid].get(label, 0)
 
     def pos_ids(self, label: str) -> torch.Tensor | None:

@@ -35,8 +35,13 @@ from test_rust_frontend import (
 )
 
 from mstar.api_server.entrypoint import APIServer
-from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, OpenAIAdapter
-from mstar.api_server.rust_frontend import OPENAI_ADAPTER_ENV, openai_adapter_class
+from mstar.api_server.openai.adapters import ADAPTER_REGISTRY, CHAT_REQUEST_FIELDS, ChatLimits, OpenAIAdapter
+from mstar.api_server.rust_frontend import (
+    CHAT_TEMPLATE_ENV,
+    OPENAI_ADAPTER_ENV,
+    chat_template_facts,
+    openai_adapter_class,
+)
 from mstar.api_server.served_models import ServedModels
 
 pytestmark = pytest.mark.skipif(BINARY is None, reason="mstar-server binary not built")
@@ -49,6 +54,8 @@ ROUTES = {
     "videos": ("/v1/videos/generations", {"prompt": "a cat"}),
     # a JSON body carries no upload: a served route refuses it with a 400, not a 404
     "transcriptions": ("/v1/audio/transcriptions", {"model": "m"}),
+    "messages": ("/v1/messages", {"model": "m", "max_tokens": 8, "messages": [{"role": "user", "content": "hi"}]}),
+    "responses": ("/v1/responses", {"model": "m", "input": "hi"}),
 }
 # Surfaces the Python adapter serves and mstar-server does not yet (#742).
 NOT_PORTED: set[tuple[str, str]] = set()
@@ -63,11 +70,26 @@ def _model_of(cls: str) -> str:
     return next(m for m, a in ADAPTER_REGISTRY.items() if type(a).__name__ == cls)
 
 
+class _Served:
+    """The served model as the launcher reads it: a prompt of at most 4,096 tokens."""
+
+    def prompt_limit(self):
+        return 4096
+
+
+# what GLM chat's caps are, as the launcher passes them for _Served
+LIMITS = ChatLimits.of(_Served())
+
+
 @contextlib.contextmanager
 def _mock_server(adapter_class: str):
-    """mstar-server with no backend (its mock generator), for ``adapter_class``."""
+    """mstar-server with no backend (its mock generator), for ``adapter_class``,
+    with the chat template facts the launcher passes for it."""
     port = _free_port()
     env = dict(os.environ, **{OPENAI_ADAPTER_ENV: adapter_class})
+    facts = chat_template_facts(_classes().get(adapter_class), _Served())
+    if facts is not None:
+        env[CHAT_TEMPLATE_ENV] = json.dumps(facts)
     proc = subprocess.Popen([BINARY, "some_model", str(port)], env=env,
                             stderr=subprocess.PIPE, text=True)
     try:
@@ -159,8 +181,7 @@ CHAT = {
     "temperature": 0.5, "top_p": 0.8, "max_completion_tokens": 16, "max_tokens": 64, "seed": 3,
     "modalities": ["text", "audio"], "audio": {"voice": "Ethan"},
     "repetition_penalty": 1.05, "top_k": 20,
-    # a template key named like a refused field reaches the model, as the flat off one is dropped first
-    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08", "logprobs": True},
+    "chat_template_kwargs": {"enable_thinking": False, "current_date": "2026-11-08"},
     "tools": [], "tool_choice": "auto", "logprobs": False,
 }
 
@@ -193,14 +214,15 @@ def _chat_classes() -> list[str]:
                   if a.supports_chat and (c, "chat") not in NOT_PORTED)
 
 
-# Text-only chat refuses the multimodal CHAT body; its own table is below.
-TEXT_ONLY_CHAT = {"TextChatAdapter"}
+# Text-only chat refuses the multimodal CHAT body; its own table is below, and
+# GlmChatAdapter's in test_rust_glm_chat.py.
+TEXT_ONLY_CHAT = {"TextChatAdapter", "GlmChatAdapter"}
 CHAT_CLASSES = [c for c in _chat_classes() if c not in TEXT_ONLY_CHAT]
 
 
 def test_the_chat_classes_are_the_ones_this_pr_ports():
     assert _chat_classes() == [
-        "BagelAdapter", "Cosmos3EdgeAdapter", "Qwen3OmniAdapter", "Qwen3_5Adapter", "TextChatAdapter",
+        "BagelAdapter", "Cosmos3EdgeAdapter", "GlmChatAdapter", "Qwen3OmniAdapter", "Qwen3_5Adapter", "TextChatAdapter",
     ]
 
 
@@ -217,6 +239,26 @@ def test_a_chat_class_listed_as_not_ported_passes_the_route_and_chat_checks(monk
     assert cls in _classes()
     assert cls not in _chat_classes()
     _check_routes(cls)
+
+
+@pytest.mark.parametrize("cls", _chat_classes())
+def test_a_request_field_under_chat_template_kwargs_is_refused_alike(cls, tmp_path):
+    """Every chat class refuses each of Python's ``CHAT_REQUEST_FIELDS``, and generation knobs and the LoRA
+    adapter, nested there with the Python adapter's 400, so mstar-server's list is Python's; a template variable
+    beside it changes nothing."""
+    pytest.importorskip("pydantic")
+    adapter = ADAPTER_REGISTRY[_model_of(cls)]
+    knobs = ["top_k", "min_p", "max_output_tokens", "max_new_tokens", "talker_temperature", "ignore_eos",
+             "lora_adapter"]
+    with _mock_server(cls) as (port, _proc):
+        for field in sorted(CHAT_REQUEST_FIELDS) + knobs:
+            body = {"messages": [{"role": "user", "content": "hi"}],
+                    "chat_template_kwargs": {"current_date": "2026-11-08", field: True}}
+            with pytest.raises(ValueError) as refusal:
+                adapter.chat_to_request(_python_request(body), tmp_path, LIMITS)
+            assert str(refusal.value).startswith(f"{field} is a request field"), (cls, field, refusal.value)
+            status, data = _post(port, ROUTES["chat"][0], body)
+            assert (status, json.loads(data)["error"]["message"]) == (400, str(refusal.value)), (cls, field)
 
 
 @pytest.mark.parametrize("fields", [{}, {"max_completion_tokens": 0}], ids=["fields", "zero-max"])
@@ -305,6 +347,12 @@ class _PythonServer:
             self.tail = [_Chunk("usage", b"", _USAGE)]
         return kwargs["request_id"]
 
+    def submission_key(self, request_id):
+        return request_id
+
+    def abort_submission(self, key, outcome="abort"):
+        pass
+
     async def collect_results(self, request_id, raw_request=None):
         return [_Chunk("text", b"Hello "), _Chunk("text", b"world"), *self.tail]
 
@@ -341,6 +389,9 @@ PARITY_CASES = {
     "tool-call": ({"messages": [{"role": "user", "content": "hi"}], "tool_choice": "required"}, False),
     "json-mode": ({"messages": [{"role": "user", "content": "hi"}], "response_format": {"type": "json_object"}},
                   False),
+    # read flat, it was a 200 with no log probs
+    "nested-logprobs": ({"messages": [{"role": "user", "content": "hi"}],
+                         "chat_template_kwargs": {"enable_thinking": False, "logprobs": True}}, False),
     "bad-role": ({"messages": [{"role": "tool", "content": "42"}]}, False),
     # remote fetch is off unless MSTAR_ALLOW_REMOTE=1, and a server path never reads
     "remote-image": (_image_chat("https://example.com/page.png"), False),
@@ -420,22 +471,22 @@ def test_both_frontends_list_the_voices_alike(model, voiced, tmp_path, monkeypat
 # ── text-only chat (TextChatAdapter) ─────────────────────────────────────────
 
 def _text(**fields):
-    return {"model": "glm52", "messages": [{"role": "user", "content": "Bonjour, 世界"}], **fields}
+    return {"model": "ripple_65b", "messages": [{"role": "user", "content": "Bonjour, 世界"}], **fields}
 
 
 TEXT_CHAT_CASES = {
     "accepted": _text(temperature=0.3, top_p=0.9, max_tokens=16, seed=2, top_k=5),
     # one input modality per part, or a model that rebuilds its turns from them keeps only the first
-    "multi-turn": {"model": "glm52", "messages": [
+    "multi-turn": {"model": "ripple_65b", "messages": [
         {"role": "system", "content": "be brief"}, {"role": "user", "content": "hi"},
         {"role": "assistant", "content": "hello"}, {"role": "user", "content": "again"},
     ]},
     "text-response-format": _text(response_format={"type": "text"}, best_of=1, n=1, logprobs=False),
-    "image": {"model": "glm52", "messages": [{"role": "user", "content": [
+    "image": {"model": "ripple_65b", "messages": [{"role": "user", "content": [
         {"type": "text", "text": "what is it"},
         {"type": "image_url", "image_url": {"url": f"data:image/png;base64,{PNG}"}},
     ]}]},
-    "no-text": {"model": "glm52", "messages": [{"role": "user", "content": ""}]},
+    "no-text": {"model": "ripple_65b", "messages": [{"role": "user", "content": ""}]},
     "zero-max-tokens": _text(max_tokens=0),
     "zero-max-completion-tokens": _text(max_completion_tokens=0),
     "n": _text(n=2),
@@ -460,11 +511,11 @@ def test_a_text_only_chat_is_refused_or_submitted_as_python_does(case, tmp_path)
 
     body = TEXT_CHAT_CASES[case]
     try:
-        want, refusal = ADAPTER_REGISTRY["glm52"].chat_to_request(_python_request(body), tmp_path), None
+        want, refusal = ADAPTER_REGISTRY["ripple_65b"].chat_to_request(_python_request(body), tmp_path), None
     except ValueError as e:
         want, refusal = None, str(e)
     stub = _StubAPIServer()
-    with _model_stack("glm52", stub) as (port, _upload):
+    with _model_stack("ripple_65b", stub) as (port, _upload):
         status, data = _post(port, ROUTES["chat"][0], body, timeout=30)
     if refusal is not None:
         assert (status, json.loads(data)["error"]["message"]) == (400, refusal)

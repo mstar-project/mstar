@@ -258,6 +258,41 @@ fn chat_with(fields: &str) -> ChatCompletionRequest {
 }
 
 #[test]
+fn the_declared_chat_fields_are_the_request_s() {
+    for field in DECLARED_CHAT_FIELDS.iter().filter(|f| **f != "messages") {
+        assert!(!chat_with(&format!(r#""{field}":null"#)).extra.contains_key(*field), "{field} is not declared");
+    }
+}
+
+#[test]
+fn a_request_field_under_chat_template_kwargs_is_refused_on_every_chat() {
+    // declared, refused when on, read by the tool-calling adapters, set by the server, request bookkeeping,
+    // generation knobs (a stage's too) and the LoRA adapter
+    for field in [
+        "stream", "max_tokens", "logprobs", "best_of", "tools", "tool_choice", "reply_prefix", "user", "top_k",
+        "max_new_tokens", "talker_temperature", "ignore_eos", "lora_adapter",
+    ] {
+        let fields = format!(r#""chat_template_kwargs":{{"current_date":"2026-11-08","{field}":false}}"#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+            let err = adapter.chat_to_request(&chat_with(&fields), Path::new("/unused"), false).unwrap_err();
+            assert_eq!(
+                err,
+                format!("{field} is a request field, not a template variable: chat_template_kwargs can't carry it"),
+                "{name}"
+            );
+        }
+    }
+    // the template's own switch, though checked as a knob
+    for field in ["enable_thinking", "talker_enable_thinking", "current_date", "reasoning_effort"] {
+        assert!(!is_request_field(field), "{field}");
+    }
+    // the first by name, whatever the order sent
+    let fields = r#""chat_template_kwargs":{"tools":[],"logprobs":true}"#;
+    let err = Qwen3_5.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
+    assert!(err.starts_with("logprobs is a request field"), "{err}");
+}
+
+#[test]
 fn a_chat_that_asks_for_a_tool_call_is_refused() {
     for fields in [
         r#""tools":[{"type":"function","function":{"name":"get_weather"}}]"#,
@@ -266,7 +301,7 @@ fn a_chat_that_asks_for_a_tool_call_is_refused() {
         r#""functions":[{"name":"get_weather"}]"#,
         r#""function_call":{"name":"get_weather"}"#,
     ] {
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !a.serves_tool_calls()) {
             let err = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
             assert_eq!(err, "tool calling is not supported for this model", "{fields} reached {name}");
         }
@@ -284,7 +319,8 @@ fn a_chat_asking_for_more_than_one_plain_reply_is_refused() {
         (r#""best_of":3"#, "best_of is not supported"),
         (r#""response_format":{"type":"json_object"}"#, "response_format needs constrained decoding"),
     ] {
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        let stop = fields.starts_with(r#""stop""#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !(stop && a.serves_stop_strings())) {
             let got = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false).unwrap_err();
             assert!(got.starts_with(err), "{fields} on {name}: {got}");
         }
@@ -316,7 +352,9 @@ fn the_tool_fields_clients_send_by_default_pass() {
         r#""response_format":{"type":"text"}"#,
         r#""stream_options":{"include_usage":true},"user":"u1","store":false,"metadata":{"k":"v"},"service_tier":"auto","parallel_tool_calls":true"#,
     ] {
-        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat()) {
+        // an adapter that serves tool calls refuses listed legacy functions: send tools
+        let functions = fields.contains(r#""functions":[{"#);
+        for (name, adapter) in ADAPTERS.iter().filter(|(_, a)| a.supports_chat() && !(functions && a.serves_tool_calls())) {
             let args = adapter.chat_to_request(&chat_with(fields), Path::new("/unused"), false);
             assert!(args.is_ok(), "{fields} refused a plain chat on {name}: {args:?}");
             let mk = args.unwrap().model_kwargs;

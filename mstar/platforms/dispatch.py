@@ -43,11 +43,15 @@ class PlatformDispatch:
         self._lock = threading.Lock()
         _instances.add(self)
 
-    def __call__(self, *args, **kwargs):
+    def resolve(self) -> Callable[..., Any]:
+        """Pick and return the implementation for ``current_platform``."""
         impl = self._impl
         if impl is None:
             impl = self._resolve()
-        return impl(*args, **kwargs)
+        return impl
+
+    def __call__(self, *args, **kwargs):
+        return self.resolve()(*args, **kwargs)
 
     def _resolve(self) -> Callable[..., Any]:
         with self._lock:

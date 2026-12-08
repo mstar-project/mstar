@@ -31,6 +31,7 @@ __all__ = [
     "RocmPlatform",
     "XpuPlatform",
     "apply_process_env_defaults",
+    "built_for_platform",
     "current_platform",
     "resolve_platform",
 ]
@@ -74,6 +75,13 @@ def _built_for() -> Platform:
     if getattr(torch.version, "xpu", None) is not None:
         return XpuPlatform()
     return CpuPlatform()
+
+
+def built_for_platform() -> Platform:
+    """The platform torch was built for, without a device call. For code that
+    answers before any device is set up, as the conductor and the data worker
+    do for a spec, where asking ``current_platform`` would count devices."""
+    return _built_for()
 
 
 def apply_process_env_defaults() -> None:

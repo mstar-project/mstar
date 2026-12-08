@@ -929,20 +929,25 @@ class ThinkerSubmodule(ARNodeSubmodule):
 
     # A deployment sets its own with the serving config's `prefill_token_buckets`.
     PREFILL_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048]
-    # past 4 for thinker_mixed, whose decode rows ride in these captures
-    PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32]
+    # The largest bucket of each ladder is the scheduler's batch cap for the
+    # walks it replays (`Engine.get_max_batch_size`), so the decode, prefill and
+    # vision ladders end at the same size: a mixed step carries the decode rows.
+    # A deployment sets its own with `model_kwargs.thinker_capture_batch_sizes`.
+    CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16, 32, 64, 128]
 
     # prefill_vision buckets are larger than text/audio because video
     # produces many vision tokens per request
     PREFILL_VISION_TOKEN_BUCKETS = [128, 256, 512, 1024, 2048, 4096, 8192, 16384]
-    # coarse batch buckets, padded host-side; past 1 for mixed steps
-    PREFILL_VISION_CAPTURE_BATCH_SIZES = [1, 4, 16, 32]
+    # the rungs of the ladder the vision captures keep, padded host-side
+    VISION_CAPTURE_RUNGS = frozenset({1, 4, 16, 32, 64, 128})
     DEEPSTACK_KEY = "deepstack"
 
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         vision_input = functools.partial(self._vision_capture_input, device)
+        batch_sizes = self.config.thinker_capture_batch_sizes or self.CAPTURE_BATCH_SIZES
+        vision_batch_sizes = [b for b in batch_sizes if b in self.VISION_CAPTURE_RUNGS or b == batch_sizes[-1]]
         return [
             *(BatchedAcceleratorGraphConfig(
                 capture_graph_walk=walk,
@@ -951,7 +956,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     input_seq_len=1,
                     input_ids=torch.zeros((1,), dtype=torch.long, device=device),
                 ),
-                capture_batch_sizes=[1, 2, 4, 8, 16, 32],
+                capture_batch_sizes=batch_sizes,
             ) for walk in (THINKER_TEXT_DECODE, "thinker_decode")),
             PackedAcceleratorGraphConfig(
                 capture_graph_walk="prefill_text",
@@ -974,7 +979,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                     }
                 ),
                 capture_token_lengths=self.PREFILL_TOKEN_BUCKETS,
-                capture_batch_sizes=self.PREFILL_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=batch_sizes,
             ),
             # any step holding a vision row: the packed forward plus deepstack
             PackedAcceleratorGraphConfig(
@@ -982,7 +987,7 @@ class ThinkerSubmodule(ARNodeSubmodule):
                 replay_graph_walks=["prefill_vision", THINKER_MIXED],
                 additional_key_info=self.DEEPSTACK_KEY,
                 capture_token_lengths=self.PREFILL_VISION_TOKEN_BUCKETS,
-                capture_batch_sizes=self.PREFILL_VISION_CAPTURE_BATCH_SIZES,
+                capture_batch_sizes=vision_batch_sizes,
                 make_node_input=vision_input,
             ),
         ]
