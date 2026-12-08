@@ -289,6 +289,7 @@ class Benchmark:
                 "text_token_throughput": agg.text_token_throughput,
                 "total_text_tokens": agg.total_text_tokens,
                 "mean_text_tokens": agg.mean_text_tokens,
+                "off_length": agg.off_length,
                 "total_input_tokens": agg.total_input_tokens,
                 "e2e_latency_s": _stats(agg.e2e_latency),
                 "rtf": _stats(agg.rtf),
@@ -500,6 +501,10 @@ class Benchmark:
 
             wall_time = time.monotonic() - wall_start
 
+        for m in metrics:  # every firing mode sends request i as request_id i
+            kwargs = requests[m.request_id].model_kwargs
+            if kwargs.get("ignore_eos") and kwargs.get("max_tokens"):
+                m.expected_text_tokens = kwargs["max_tokens"]
         agg = aggregate_metrics(
             metrics,
             wall_time=wall_time,
