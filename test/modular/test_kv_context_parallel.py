@@ -1244,7 +1244,8 @@ def test_the_startup_fit_check_pages_a_placed_pools_window_as_the_worker_does():
             )),
         ]
 
-    model = make_model(get_node_resources=resources)
+    # a node that rebuilds admits a request on its prompt, so the check holds the pool to the cap's requests
+    model = make_model(get_node_resources=resources, rebuild_policies=lambda: {NODE: types.SimpleNamespace()})
     log = logging.getLogger(__name__)
     for sp, fits in ((1, True), (P, False)):
         config = {"max_concurrent_requests": 2,

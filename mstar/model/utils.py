@@ -719,13 +719,15 @@ def check_kv_pools_fit(
     """Refuse a ``max_concurrent_requests`` a resource the model builds cannot hold, as its
     spec's `capacity_problem` answers: the first problem raises.
 
-    A request keeps its pages from prefill to its last token. Past a pool, a
-    prefill batch is refused. With host pages (``cpu_offload_pages``) the worker
-    offloads decoding requests to admit it, which costs far more than queueing
-    would. Without them it retries until requests time out. So the cap's requests
-    at full length must fit each cache next to its sink page; the conductor
-    queues the rest. The helper's warnings go to the model's ``log``, and a
-    pool's own to its module's logger. ``request_layouts``
+    A request keeps its pages from prefill to its last token. Where every request
+    reserves its whole footprint at admission (the spec's `reserves_footprint`: on
+    a paged pool none of whose nodes can rebuild a request and with no host pages),
+    it waits there until it fits, so the pool needs to hold only one
+    request at full length next to its sink page. Elsewhere a request admitted on
+    its prompt may run short, and a drop, an offload to the host or a wait until
+    requests time out costs far more than queueing would, so the cap's requests at
+    full length must fit; the conductor queues the rest. The helper's warnings go to the
+    model's ``log``, and a pool's own to its module's logger. ``request_layouts``
     gives the `Layout` per array and label of the request the deployment is
     sized for, with its loops at ``loop_caps``, and a pool it doesn't name
     holds one stream of its ``max_seq_len``.
@@ -762,10 +764,20 @@ def check_kv_pools_fit(
         requests[key] = KVReqConfig(needed_labels=list(rows))
         requests[key].apply_conductor_config(kv_layout=rows, loop_caps=loop_caps)
     node_groups = config.get("node_groups") or ()
+    rebuilding = model.rebuild_policies().keys()
     for spec in specs:
         axis_sizes = [
             node_group_axis_sizes(group) for group in node_groups if spec.nodes & set(group.get("node_names", ()))
         ]
-        problem = spec.capacity_problem(cap, requests.get(spec.resource_key), axis_sizes)
+        request = requests.get(spec.resource_key)
+        problem = spec.capacity_problem(cap, request, axis_sizes)
+        if problem is not None and spec.reserves_footprint(rebuilds=bool(spec.nodes & rebuilding)):
+            problem = spec.capacity_problem(1, request, axis_sizes)
+            if problem is None:
+                log.info(
+                    "%s: resources.%s holds fewer than max_concurrent_requests (%d) requests at full length. Each "
+                    "reserves its footprint at admission, so the rest wait there for pages", config_path,
+                    spec.resource_key, cap,
+                )
         if problem is not None:
             raise ValueError(f"{config_path}: {problem}")
