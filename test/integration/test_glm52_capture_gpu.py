@@ -20,9 +20,9 @@ from mstar.engine.resources import (
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports
 from mstar.engine.resources.base import EngineResourceInfo, build_resource
 from mstar.engine.resources.kv.transfer import TransferEngineInfo
-from mstar.engine.state.adapters import node_handles, node_resources
+from mstar.engine.state.adapters import node_handles, node_resources, sampling_configs
 from mstar.engine.state.state_op import bind_state_ops
-from mstar.model.glm52.config import KV, Glm52ModelConfig
+from mstar.model.glm52.config import KV, SAMPLER, Glm52ModelConfig
 from mstar.model.glm52.tests.testing import close_step, open_step, per_request_outputs
 from mstar.model.submodule_base import ModelInputsFromEngine, engine_step
 
@@ -104,10 +104,11 @@ class _Node:
     the submodule, and (``capture=True``) a warmed-up ``AcceleratorGraphRunner``
     whose replay path is the engine's: lease, pad, declare over the padded
     ids, plan on the lease, stage and replay, map the slot's outputs back.
-    ``inputs`` holds the last step's real rows, which the host's cut reads.
+    ``inputs`` holds the last step's real rows, which the host's cut reads. Every request samples at
+    ``temperature``, greedy by default.
     """
 
-    def __init__(self, model, submodule, capture: bool, prompts: dict[str, list[int]]):
+    def __init__(self, model, submodule, capture: bool, prompts: dict[str, list[int]], temperature: float = 0.0):
         self.model, self.sub, self.prompts = model, submodule, prompts
         specs = node_resources(model)
         apply_yaml_overrides(specs, KV_YAML)
@@ -134,9 +135,16 @@ class _Node:
         bind_state_ops(handles)
         submodule.bind_node_state(handles)
         self.inputs = []
-        self.overrides = model.get_request_resource_configs(
-            [], [], model_kwargs={"temperature": 0.0, "ignore_eos": True},
-        )
+        # each request's configs as the conductor makes them (`sampling_configs`, `apply_conductor_config`), one seed a
+        # request: a replay that read another row's seed would draw apart
+        self.overrides = {}
+        kwargs = {"temperature": temperature, "ignore_eos": True}
+        for seed, rid in enumerate(prompts, start=1):
+            configs = sampling_configs(
+                model.get_request_resource_configs([], [], model_kwargs=kwargs), model.declare_state(),
+            )
+            configs[SAMPLER].apply_conductor_config(seed=seed, resource_key=SAMPLER)
+            self.overrides[rid] = configs
         self.cg = None
         if capture:
             self.cg = AcceleratorGraphRunner(
@@ -152,7 +160,7 @@ class _Node:
     def info(self, rid: str) -> CurrentForwardPassInfo:
         return CurrentForwardPassInfo(
             request_id=rid, graph_walk="prefill", fwd_index=0, random_seed=0,
-            max_tokens=MAX_TOKENS, resource_configs=self.overrides,
+            max_tokens=MAX_TOKENS, resource_configs=self.overrides[rid],
         )
 
     def step(self, walk: str, batch: dict[str, tuple[CurrentForwardPassInfo, dict]]):
@@ -200,7 +208,7 @@ class _Node:
         """Each prompt prefilled on its own, then decoded as one batch."""
         infos = {rid: self.info(rid) for rid in self.prompts}
         for rid in self.prompts:
-            self.runner.ingest_request(rid, self.overrides)
+            self.runner.ingest_request(rid, self.overrides[rid])
         streams: dict[str, list[int]] = {rid: [] for rid in self.prompts}
         texts = {}
         for rid, prompt in self.prompts.items():
@@ -293,3 +301,29 @@ def test_capture_with_fused_mla_prep_matches_eager_and_unfused(tmp_path, monkeyp
         assert len(stream) == MAX_TOKENS and len(set(stream)) > 2, (rid, stream)
         assert stream == streams["eager"][rid], (rid, stream, streams["eager"][rid])
         assert stream == streams[False][rid], (rid, stream, streams[False][rid])
+
+
+# the dense arm runs uncompiled: compiled, Inductor's arithmetic flips its last token at a
+# near tie (its eager forward, captured, matches token for token)
+@pytest.mark.parametrize("topk,compiled", [(8, True), (16, False)],
+                         ids=["bucket-selects", "bucket-dense"])
+def test_paged_dsa_capture_matches_eager(tmp_path, monkeypatch, topk, compiled):
+    """Captured DSA steps emit the eager tokens: a padded prefill bucket that selects (wider
+    than index_topk) or attends densely, and sparse decode on the slot's re-planned plan."""
+    monkeypatch.setattr(AcceleratorGraphRunner, "CAPTURE_BATCH_SIZES", [1, 2, 4])
+    overrides = dict(dsa_long_context=True, index_topk=topk, index_n_heads=16,
+                     index_head_dim=64, max_seq_len=64,  # the indexer ropes its first 64 dims
+                     graph_compile=compiled)
+    model, submodule = _load(tmp_path, monkeypatch, False, cfg_overrides=overrides)
+    walks = [c.capture_graph_walk for c in submodule.get_accelerator_graph_configs(DEVICE)]
+    assert walks == ["decode", "prefill"]
+    eager = _Node(model, submodule, capture=False, prompts=PROMPTS)
+    eager_streams = eager.generate()
+    eager.close()
+    node = _Node(model, submodule, capture=True, prompts=PROMPTS)
+    assert node.cg.any_graphs and node.cg.dropped_buckets == []
+    captured_streams = node.generate()
+    node.close()
+    for rid, stream in eager_streams.items():
+        assert len(stream) == MAX_TOKENS and len(set(stream)) > 2, (rid, stream)
+        assert captured_streams[rid] == stream, (rid, captured_streams[rid], stream)

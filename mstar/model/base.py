@@ -9,7 +9,6 @@ from fractions import Fraction
 from typing import TYPE_CHECKING, Any, NamedTuple, Type
 
 import torch
-import yaml
 
 from mstar.api_server import media_io
 from mstar.communication.tensors import NameToTensorList
@@ -50,6 +49,7 @@ from mstar.model.submodule_base import (
     chunk_tick_name,
 )
 from mstar.model.utils import TextChunkDetokenizer, TextOutput, drop_stop_tokens
+from mstar.utils.config_yaml import load_config
 
 
 def _wrap_node_in_loop(
@@ -214,9 +214,10 @@ class LabelLayout(NamedTuple):
     ``spans`` are the committed writes known at intake, in walk order. Each
     ``(loop, slots)`` in ``growth`` writes ``slots`` per iteration of the named
     loop, and ``max_growth``, when set, is the most slots ``growth`` writes in all,
-    for loops that end before their caps. ``scratch`` is the most one
-    non-committing step writes past the committed length, and ``retention`` the
-    policy the label's committing steps declare.
+    for loops that end before their caps. ``scratch`` is the most a stream holds
+    past those: what one non-committing step writes past the committed length,
+    or the rejected entries of verify blocks, which the next admit takes back.
+    ``retention`` is the policy the label's committing steps declare.
     """
     spans: tuple[Span, ...] = ()
     growth: tuple[tuple[str, int], ...] = ()
@@ -411,6 +412,14 @@ class WorkerGraph:
         """The ranks of each data-parallel replica: the lockstep instances, or
         one rank apiece without a parallel axis. The conductor routes a request to one."""
         return self._instance_ranks or [[r] for r in self.ranks]
+
+    @property
+    def routing_unit(self) -> tuple[tuple[int, ...], ...]:
+        """The replicas as one key. The conductor picks one replica index per
+        request for every worker graph with the same key (``ReplicaRouter``),
+        so a request runs all of them on one instance; graphs under two keys
+        can put it on two."""
+        return tuple(map(tuple, self.replica_ranks))
 
 
 def _combine_sections_sequential_or_parallel(
@@ -751,8 +760,7 @@ class Model(ABC):
         from mstar.validation import DeploymentError
         from mstar.validation.placement import check_placement
 
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
         problems = check_placement(self, config)
         if problems:
             raise DeploymentError(config_path, problems)
@@ -766,8 +774,7 @@ class Model(ABC):
         ]
 
     def get_sharding_config(self, config_path: str) -> ShardingConfig:
-        with open(config_path, "r") as f:
-            config = yaml.safe_load(f)
+        config = load_config(config_path)
 
         sharding_config = self.get_default_sharding_config()
 
@@ -861,6 +868,13 @@ class Model(ABC):
         override alone (``names_checkpoint``).
         """
         return None
+
+    def extra_checkpoints(self) -> tuple[str, ...]:
+        """Where the other weights the cached pages depend on sit on disk, such as a drafter's whose layers are
+        layers of the target's array. The prefix cache hashes each beside ``checkpoint_path``'s, so pages one
+        drafter wrote don't match a deployment of another. Called where ``checkpoint_path`` is, in the engine.
+        """
+        return ()
 
     def preprocess_fingerprint(self) -> str:
         """What this model's preprocessing contributes to the cache's root.
@@ -1362,7 +1376,7 @@ class Model(ABC):
         return 24000
 
     # ``(start_id, end_id)``: the text tokens that open and close a full-duplex
-    # model's turns (see "Streams from the client" in docs/adding_models.rst); None: none.
+    # model's turns (see docs/mintlify/adding_models.mdx#streams-from-the-client); None: none.
     turn_tokens: tuple[int, int] | None = None
     # A model whose replies may never get their end mark: a reply ends after this many
     # steps with no text, no mark and no audio above ``turn_silence_rms`` (the RMS of

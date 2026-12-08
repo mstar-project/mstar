@@ -102,7 +102,7 @@ MESHES = [(2, 2, 1), (2, 1, 1), (1, 2, 1), (4, 1, 1), (2, 4, 1), (4, 2, 1), (1, 
 def _gloo_tuples(views) -> list[tuple[int, ...]]:
     """Every gloo group's ranks, sorted: each axis group's and each instance's."""
     view = next(iter(views.values()))
-    blocks = {block for blocks in view.node_to_instance_groups.values() for block in blocks}
+    blocks = {block for units in view.node_to_routing_units.values() for unit in units for block in unit}
     return sorted(set(view.world_parallel_groups) | {b for b in blocks if len(b) > 1})
 
 

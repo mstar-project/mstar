@@ -53,6 +53,7 @@ If you installed the alias package `mstar-serve` or `mstar-project` from PyPI, u
 | Per-model prefill bucket lists, `MSTAR_VIT_CG_TOKEN_BUCKETS`, `MSTAR_VIT_ACCELERATOR_GRAPH_TOKEN_BUCKETS`, `MSTAR_QWEN35_PREFILL_TOKEN_BUCKETS`, `COSMOS3_PREFILL_CAPTURE_TOKENS` | Move the sizes to the top-level [prefill token buckets](/reference/config#prefill-token-buckets) for the node and region. |
 | `COSMOS3_VAE_DECODE_FP32`, `WAN22_VAE_DECODE_FP32` | Remove them. The VAE selects its decoding dtype. |
 | INFO-level per-request logs | Enable `MSTAR_LOG_REQUESTS=1` or DEBUG for `mstar.requests` if a dashboard consumes these lines. |
+| GLM configs `glm52_tp8_mtp.yaml`, `glm52_tp8_longctx.yaml` and `glm5_next_tp8_mtp.yaml` | Removed after 0.3.0. Serve `glm52_tp8.yaml` or `glm5_next_tp8.yaml` with the [MTP override](/models/glm#mtp) or the [long-context override](/models/glm#long-context). |
 
 List the ranks of each lockstep group in ascending order. 0.3.0 refuses a non-null top-level `autocast_dtype` for a model that runs without autocast. On main the key fails at startup whatever its value, and a node’s dtype goes under `nodes.<name>.precision` instead ([Set a node’s precision](/serving#node-precision)).
 
@@ -74,6 +75,7 @@ Use your own representative prompts. Most models now read their default sampling
 | Qwen3-Omni speech | The talker can emit the first audio chunk after 12 codec frames. `codec_chunk_schedule: []` restores the former 25-frame first chunk. |
 | Wan2.2 | Configure the shapes you want compiled under `compile_dit_sizes`. Other shapes run eagerly. |
 | Parallel scheduling | TP, SP and CFG nodes use async scheduling by default. Check `tp_async_sched` when comparing older results. |
+| GLM-5.2 with MTP drafting | On main, a request samples at its own settings, which default to the checkpoint's temperature 1.0 and top_p 0.95, as it does without MTP. 0.3.0 decoded such a request greedily and refused a `temperature` above 0. Send `temperature: 0` to keep greedy output. |
 
 ## Port an external model package {#model-code}
 

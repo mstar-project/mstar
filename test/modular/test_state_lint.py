@@ -125,8 +125,6 @@ ALLOWED_IN_FUNCTION = {
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
     ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):
         "the audio block loop's replay, which runs its captured graph; no state call sits behind it",
-    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._broadcast", "disable"):
-        "the TP broadcast of the verdict, which dynamo can't trace in place; no state call sits behind it",
     ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._stage_verdict", "disable"):
         "the model's own verdict mailbox, whose pinned table a captured replay keeps; no state call sits behind it",
     ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._forward_decode", "disable"):
@@ -506,8 +504,9 @@ def test_the_lint_reads_all_five_reference_packages():
 def test_a_model_package_is_ported_or_on_the_frozen_list(package):
     assert package in PORTED + UNPORTED, (
         f"{package} is a new model package that is not on the state contract. Declare its state in `declare_state`, "
-        "reach the engine only through `mstar.engine.state`, and add it to PORTED. Step 2a of docs/adding_models.rst "
-        "shows how. UNPORTED only shrinks, as section 2 of AGENTS.md says."
+        "reach the engine only through `mstar.engine.state`, and add it to PORTED. "
+        "See docs/mintlify/adding_models.mdx#step-2a-declare-your-state. "
+        "UNPORTED only shrinks, as section 2 of AGENTS.md says."
     )
 
 

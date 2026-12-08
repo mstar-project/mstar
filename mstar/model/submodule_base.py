@@ -13,6 +13,7 @@ import torch
 from mstar.communication.tensors import NameToTensorList
 from mstar.conductor.request_info import CurrentForwardPassInfo
 from mstar.engine.resources import Resource, ResourceStep, SlotLease, SubmoduleStep
+from mstar.engine.verify_cut import VERIFY_ACCEPTED, VERIFY_STOPPED, VERIFY_TOKENS
 from mstar.utils.knobs import device_loopback_enabled  # noqa: F401  (re-export)
 
 # What ``check_stop`` returns, besides loop names, for a stop no loop can carry:
@@ -27,18 +28,30 @@ class HostRows(NamedTuple):
 
     Row i of every buffer belongs to ``request_ids[i]``, the order the forward
     ran the requests in; a padded replay leaves extra rows past the real ones.
+
+    A buffer named like a spanned output (``NodeSubmodule.spanned_outputs``)
+    is cut to each row's span in the per-request rows the stop check also
+    gets, and one batched buffer can't hold rows of several widths, so
+    ``spanned`` names it and ``get`` hides it: a batched reader takes those
+    rows per request instead, cut.
     """
 
     request_ids: tuple
     buffers: dict[str, torch.Tensor]
+    spanned: frozenset[str] = frozenset()
+
+    def get(self, name: str) -> torch.Tensor | None:
+        """Buffer ``name``; None when the step staged none, or a span cuts
+        its rows."""
+        return None if name in self.spanned else self.buffers.get(name)
 
     def first_values(self, name: str, request_ids: Sequence[str]):
         """``(rid, value)`` for each of ``request_ids`` that has a row, where
         ``value`` is the first element of its row of buffer ``name``, off one
-        ``tolist``; None when the step staged no such buffer. A request with
+        ``tolist``; None when ``get`` gives no such buffer. A request with
         no row is skipped, as the per-request stop path skips a request with
         no output."""
-        buffer = self.buffers.get(name)
+        buffer = self.get(name)
         if not torch.is_tensor(buffer) or buffer.dim() == 0:
             return None
         # padded rows past the real ones fall off the zip
@@ -51,7 +64,8 @@ class TokenStop:
     """When an AR submodule's sampled token ends its decode loop: on a stop
     id, unless the request's sampler config sets ``ignore_eos``. The token
     budget is the loop's cap (``Model.get_loop_caps``), which the runtime
-    enforces.
+    enforces, except on a ``verify_walk``, whose rows emit several tokens a
+    step and whose budget the token cut enforces.
 
     Declared as ``ARNodeSubmodule.token_stop``; ``check_stop`` and
     ``check_stop_batched`` follow from it.
@@ -81,11 +95,20 @@ class TokenStop:
     # check_stop (``ARNodeSubmodule.get_stop_policies``); the prompt walks keep
     # check_stop, which can end the partition
     runtime_check: bool = False
+    # the walk whose rows verify drafts: each emits a run of tokens, which the
+    # engine's token cut (`mstar.engine.verify_cut`) ends at a stop id and at the
+    # budget, in tokens. Its forward hands over each row's block under
+    # ``buffer`` and as the stop check's ``VERIFY_TOKENS``, with
+    # ``VERIFY_ACCEPTED``; the stop check reads the cut's ``VERIFY_STOPPED``
+    verify_walk: str | None = None
 
     def __post_init__(self):
         if self.withhold and self.runtime_check:
             # the runtime's check never calls check_stop, which is what withholds
             raise ValueError("a TokenStop that withholds outputs needs check_stop: drop runtime_check")
+        if self.verify_walk is not None and (self.runtime_check or self.withhold):
+            # the runtime's check and a withheld frame read one token a row
+            raise ValueError("a TokenStop with a verify_walk stops on the token cut: drop runtime_check and withhold")
 
     def stops_on(self, graph_walk: str) -> bool:
         """Whether a row of ``graph_walk`` can stop the loop."""
@@ -173,6 +196,10 @@ class InputMetadata(NamedTuple):
     # input_name -> where that streamed input's chunk sits in its stream
     stream_chunks: Mapping[str, StreamChunkInfo] = MappingProxyType({})
     dynamic_loop_iter_counts: Mapping[str, int] = MappingProxyType({})
+    # A row the engine cuts from a longer input, a chunk (`ChunkRange`) or a prompt past its cached prefix: where it
+    # starts, the cached prefix included, and whether it ends the input. A row that runs whole starts at 0 and ends it.
+    chunk_start: int = 0
+    is_final_chunk: bool = True
 
     # TODO: fold in prepare_inputs' is_final_stream_chunk kwarg once the Chatterbox work settles.
     # TODO: move step_metadata and dynamic_loop_iter_counts here off CurrentForwardPassInfo (move, don't copy).
@@ -461,8 +488,9 @@ class NodeInputs:
     # The request's real walk, stamped by the engine; None on capture templates
     graph_walk: str | None = None
 
-    # Set by the engine on a chunk of a split input: where it starts, and the
-    # whole input's length. None means not chunked.
+    # Set by the engine on a row it cuts from a longer input, a chunk or a prompt
+    # past its cached prefix: where it starts, and the whole input's length.
+    # None means not cut.
     chunk_start: int = 0
     chunk_total: int | None = None
 
@@ -1485,10 +1513,14 @@ class NodeSubmodule(torch.nn.Module, ABC):
 
         The step's state handles are open, and a Value written here is declared
         ``ArrayStep(eager_add=True)``, since a capture runs the forward alone.
-        Its reads and writes cover the padded rows. A raise fails the step as a
-        raise in the forward does, so under TP every rank raises alike. It runs
-        under the node's autocast scope, and once per request on the
-        per-request path.
+        Its reads and writes cover the padded rows, at the host's plan of the
+        step, so a resident walk, whose steps the host doesn't plan, can't
+        declare one, and neither can a region's step, whose replay would count
+        calls that never ran. A node with this hook repeats no walk, since a
+        repeat runs no host work between replays. A raise fails the step as a
+        raise in the forward does, so under TP it must raise on every rank or
+        on none. It runs under the node's autocast scope, and once per request
+        on the per-request path.
 
         ``piecewise_runners`` are this node's captured regions
         (``get_piecewise_accelerator_graph_configs``), as ``engine_inputs`` hands
@@ -1754,6 +1786,9 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop(request_id, request_info, outputs)
+        if request_info.graph_walk == stop.verify_walk:
+            raise RuntimeError(f"{type(self).__name__}: a verify row's stop is the token cut's, which "
+                               "check_stop_batched reads; its step must hand over check_stop_buffers")
         if stop.buffer not in outputs:
             return set()
         # a row's first element, as ``HostRows.first_values`` reads it
@@ -1771,6 +1806,13 @@ class ARNodeSubmodule(NodeSubmodule):
         stop = self.token_stop
         if stop is None:
             return super().check_stop_batched(request_ids, request_infos, host_rows)
+        if stop.verify_walk is not None and any(info.graph_walk == stop.verify_walk for info in request_infos.values()):
+            # a verify step's runs, which the token cut ended at a stop id or the budget
+            if VERIFY_STOPPED not in host_rows.buffers:
+                raise RuntimeError(f"{type(self).__name__}: a {stop.verify_walk!r} step reached its stop check uncut; "
+                                   f"its forward hands over {VERIFY_TOKENS} and {VERIFY_ACCEPTED}")
+            pairs = host_rows.first_values(VERIFY_STOPPED, request_ids)
+            return {rid: {stop.loop} for rid, stopped in pairs if stopped}
         pairs = host_rows.first_values(stop.buffer, request_ids)
         if pairs is None:
             return None

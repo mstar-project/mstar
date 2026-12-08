@@ -32,6 +32,8 @@ Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a se
 
 The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
+The `chatterbox` extra installs `resemble-perth`, which puts Resemble’s PerTh watermark on every output. Without the package the server still starts, logs that its audio is not watermarked and serves unmarked audio. resemble-perth 1.0.1 imports `pkg_resources`, which setuptools 82 removed, so the extra pins `setuptools<82`. With setuptools 82 or later, startup fails and the error names that pin.
+
 <a id="run-chatterbox"></a>
 <a id="run-chatterbox-multilingual"></a>
 <a id="run-chatterbox-turbo"></a>
@@ -93,6 +95,7 @@ Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` an
 | `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` | 0.8, 1.0, 0, 0.05, 1.2 (Turbo 0.8, 0.95, 1000, 0, 1.2) | Sampling. Temperature under 1e-5 is greedy. `min_p` is not on Turbo. |
 | `n_cfm_timesteps` | 10 (Turbo 2) | S3Gen Euler steps. |
 | `max_output_tokens` | up to `max_new_tokens_limit` | Speech tokens, 25 a second. |
+| `ignore_eos` | `false` | T3 decodes all `max_output_tokens`, for fixed-length benchmarks. Tokens it samples that are not speech, such as stop tokens, are dropped before S3Gen, so the audio can be shorter than `max_output_tokens` / 25 seconds. |
 | `watermark` | `true` | `false` turns the PerTh mark off. |
 | `language_id` | `default_language` (`en`) | Multilingual only. Accepts `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `ru`, `sv`, `sw`, `tr` and `zh`. |
 | `sentence_chunking` | off | `true` splits long text into sentence groups of up to 400 characters, at most 32. |
@@ -115,5 +118,5 @@ Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` an
 - Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops before that, as in the reference package. Use `sentence_chunking: true` for long text.
 - Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored.
 - `ref_audio` clips over 60 s or below 8 kHz are refused, and paths on the server are never read. Only the first 30 s of a clip is used. Turbo refuses a reference clip shorter than 5 s.
-- Startup refuses a `max_concurrent_requests` whose requests at `max_new_tokens_limit` do not fit the T3 KV pool.
+- Each request reserves its T3 KV pages at `max_new_tokens_limit` when it is admitted. A request the pool has no room for waits there. Startup refuses only a pool too small for one request.
 - Streamed audio is not sample-identical to a whole-utterance decode.

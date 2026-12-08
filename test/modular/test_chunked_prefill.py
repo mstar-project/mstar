@@ -944,16 +944,20 @@ def test_a_walk_with_no_token_ladder_to_set_is_refused():
 
 
 def test_a_walk_a_node_captures_nothing_for_at_runtime_is_skipped(caplog):
-    """GLM-5.2 captures nothing under ``dsa_long_context``, and serves eagerly
+    """GLM-5.2 captures nothing on the reference fp8 MoE dispatch, and serves eagerly
     whatever the ladder, with a warning and no error."""
     import logging
 
     from mstar.model.glm52.config import Glm52ModelConfig
     from mstar.model.glm52.submodules import Glm52LLMSubmodule
+    from mstar.utils.fp8_block import Fp8BlockQuantConfig
 
     language_model = torch.nn.Module()
     language_model.lm_head = torch.nn.Identity()
-    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(dsa_long_context=True, mla_absorb=True))
+    # fp8-resident experts with no fused kernel resolved: the reference dispatch, which can't capture
+    glm = Glm52LLMSubmodule(language_model, Glm52ModelConfig(
+        mla_absorb=True, quantization_config=Fp8BlockQuantConfig(weight_block_size=(128, 128)),
+        moe_fp8_resident=True))
     engine = _budgeted_engine()
     with caplog.at_level(logging.WARNING):
         assert _captured_buckets(glm, "prefill", {"prefill": [64]}, engine) == []

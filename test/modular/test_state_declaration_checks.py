@@ -378,6 +378,19 @@ def test_a_sampler_field_must_be_at_least_one(field, value):
     assert problem.startswith(f"Sampler 's'.{field}") and "at least 1" in problem
 
 
+def test_a_node_whose_sampler_verifies_drafts_declares_no_rebuild_policy():
+    """`Rebuilds.keep_samples` logs one sampled id a step, and a verify step emits a run of tokens a row, so a rebuilt
+    request would reprefill a history missing them. The declarations say so, so it fails before any weights load."""
+    kv = _array(reads={"r": _read()}, verify_span=4)
+    verifying = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=3)
+    assert state_declaration_problems(_StubModel(kv, verifying)) == []
+    assert state_declaration_problems(_StubModel(kv, _sampler(), rebuild=_REBUILD)) == []
+    assert _one_problem(kv, verifying, rebuild=_REBUILD) == (
+        "Sampler 's'.verify: 3, and 'LLM' declares a rebuild policy, whose log of one sampled id a step doesn't keep "
+        "the runs of tokens a verify step emits"
+    )
+
+
 def test_every_problem_is_reported():
     problems = state_declaration_problems(_StubModel(_array(nodes={"dit"}), _array(nodes={"sit"})))
     assert len(problems) == 3, f"the clashing name and both unknown nodes: {problems}"

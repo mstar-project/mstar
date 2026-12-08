@@ -32,7 +32,7 @@ _POSITIONAL = {"LongRoPE", "PagedLatentTarget", "PagedNHDTarget", "Segment", "Sl
 # The calls take the handle first, then what every call names, and only then keywords.
 _CALLS = {
     "add_read", "at_last_token", "causal_conv", "gated_delta_net", "gather", "host", "kimi_delta", "last_sampled",
-    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "split_range",
+    "mamba2", "openable", "position", "positions", "rope", "sample", "scatter", "settle", "split_range", "verify",
 }
 # Each public name's parameters as ``[name, kind, default]``. A dataclass's parameters are its fields.
 SNAPSHOT = {
@@ -83,6 +83,9 @@ SNAPSHOT = {
     "CausalConv": [
         ["activation", "KEYWORD_ONLY", "'silu'"],
     ],
+    "DraftBlock": [
+        ["hide_last", "KEYWORD_ONLY", None],
+    ],
     "Entry": [
         ["tensors", "POSITIONAL_OR_KEYWORD", None],
         ["host", "KEYWORD_ONLY", '{}'],
@@ -101,6 +104,11 @@ SNAPSHOT = {
     "GatedDeltaNet": [
         ["qk_l2norm", "KEYWORD_ONLY", 'True'],
         ["scale", "KEYWORD_ONLY", 'None'],
+    ],
+    "KPoolTopK": [
+        ["count", "POSITIONAL_OR_KEYWORD", None],
+        ["heads", "KEYWORD_ONLY", None],
+        ["pool", "KEYWORD_ONLY", None],
     ],
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
@@ -192,6 +200,7 @@ SNAPSHOT = {
         ["queries", "KEYWORD_ONLY", 'None'],
         ["packed", "KEYWORD_ONLY", 'True'],
         ["segmented", "KEYWORD_ONLY", 'False'],
+        ["scratch_only", "KEYWORD_ONLY", 'False'],
     ],
     "Rope": [
         ["theta", "KEYWORD_ONLY", '10000.0'],
@@ -239,6 +248,7 @@ SNAPSHOT = {
         ["draws", "KEYWORD_ONLY", '1'],
         ["repetition_window", "KEYWORD_ONLY", '0'],
         ["top_p_first", "KEYWORD_ONLY", 'False'],
+        ["verify", "KEYWORD_ONLY", '0'],
     ],
     "Segment": [
         ["request_id", "POSITIONAL_OR_KEYWORD", None],
@@ -403,6 +413,11 @@ SNAPSHOT = {
     ],
     "split_range": [
         ["h", "POSITIONAL_OR_KEYWORD", None],
+    ],
+    "verify": [
+        ["s", "POSITIONAL_OR_KEYWORD", None],
+        ["logits", "POSITIONAL_OR_KEYWORD", None],
+        ["drafts", "POSITIONAL_OR_KEYWORD", None],
     ],
 }
 

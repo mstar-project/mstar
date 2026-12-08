@@ -187,6 +187,25 @@ class Bidirectional(Mask):
 
 
 @dataclass(frozen=True)
+class DraftBlock(Mask):
+    """Sees {k : k < n - hide_last}, where n is the length of q's row on this array after this layer's latest add:
+    every entry the row keeps, and this step's adds but their last ``hide_last``, both ways. It uses no query position.
+    A block drafter's mask: its block of mask tokens sees itself whole, and the last ``hide_last`` rows only pad the
+    block to the step's span. Each row's step adds at least ``hide_last`` entries, and the row sees at least one."""
+
+    uses_query_position = False
+    sees_step_whole = True
+
+    _: KW_ONLY
+    hide_last: int
+
+    def __post_init__(self):
+        if not _is_positive(self.hide_last):
+            raise ValueError(f"DraftBlock.hide_last must be a positive int, got {self.hide_last!r}; with none hidden "
+                             "it sees what Bidirectional() sees, so declare that")
+
+
+@dataclass(frozen=True)
 class FrameWindow(Mask):
     """Frames are runs of ``tokens`` entries, and q is in frame f = q // ``tokens``. Sees every entry of frame f, and of
     each earlier frame g with f - g < ``frames`` and g a multiple of ``stride``."""
@@ -230,9 +249,11 @@ class BlockCausal(Mask):
 
 @dataclass(frozen=True)
 class Selected(Mask):
-    """Sees the positions ``selected`` names for q's row that are at most q. ``selected`` is (tokens, n) int32, -1 where
-    a row names fewer than n, and no position twice in a row. With ``selected`` None it sees what `Causal` sees. ``of``
-    names the array whose `TopK` read picks the positions, which holds an entry at each of this array's positions."""
+    """Sees the positions ``selected`` picks for q's row that are at most q. ``selected`` is what the `TopK` or
+    `KPoolTopK` read of the array ``of`` names returned, (tokens, n) int32, -1 where a row picks fewer than n, and no
+    position twice in a row; with ``selected`` None it sees what `Causal` sees. The picks are opaque: only this read
+    interprets them, so the model passes them through unchanged. The array ``of`` names holds an entry at each of this
+    array's positions."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -337,9 +358,9 @@ class LatentAttend(Op):
 @dataclass(frozen=True)
 class TopK(Op):
     """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
-    k)``, in fp32, and returns the positions of its ``count`` best, (tokens, count) int32, best first, ties to the
-    earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
-    Another score is another op."""
+    k)``, in fp32, and picks its ``count`` best, (tokens, count) int32, ties to the earlier position, -1 past the
+    entries it reaches. The picks are opaque, the input of the `Selected` read that names this array. ``q`` is (tokens,
+    heads, head_dim), ``weights`` (tokens, heads). Another score is another op."""
 
     reads = ("k",)
     count: int
@@ -354,6 +375,46 @@ class TopK(Op):
         if len(k.shape) != 1 or k.shard is not None:
             raise ValueError(f"{where}: TopK needs entry field k 1-D and unsharded, since every head scores it, and it "
                              f"is {k.shape} with shard {k.shard}")
+
+
+@dataclass(frozen=True)
+class KPoolTopK(Op):
+    """GLM-5.3's k-pool indexer, which scores pools of ``pool`` consecutive entries from position 0. A complete pool's
+    key is the sum of its members' ``k`` weighted, per channel, by the softmax over the members of their ``gate`` plus
+    the layer's ``prior``, a learned (pool, head_dim) tensor `add` takes beside the entry's fields, as `read` takes
+    ``weights``, the softmax in fp32. Query row t scores each complete pool it reaches by the sum over heads h of
+    ``weights[t, h] * relu(q[t, h] . key)``, in fp32, keeps its ``count // pool`` best, ties to the earlier pool, and
+    picks their members, then the entries of the incomplete pool it ends in, which it always picks. A row that reaches
+    no more than ``count // pool`` complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim),
+    ``weights`` (tokens, heads).
+
+    The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, opaque like `TopK`'s: the input of the
+    `Selected` read that names this array."""
+
+    reads = ("k", "gate")
+    count: int
+    _: KW_ONLY
+    heads: int
+    pool: int
+
+    def check(self, where: str, entry: Entry) -> None:
+        for name in ("count", "heads"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        if not _is_positive(self.pool) or self.pool < 2:
+            raise ValueError(f"{where}.pool must be an int of at least 2, since a pool of 1 scores each entry's own "
+                             f"key, which is TopK; got {self.pool!r}")
+        if self.count % self.pool:
+            raise ValueError(f"{where}.count {self.count} must be a multiple of pool {self.pool}, since it picks whole "
+                             "pools")
+        k, gate = entry.tensors["k"], entry.tensors["gate"]
+        for name, tensor in (("k", k), ("gate", gate)):
+            if len(tensor.shape) != 1 or tensor.shard is not None:
+                raise ValueError(f"{where}: KPoolTopK needs entry field {name} 1-D and unsharded, since every head "
+                                 f"scores the pools, and it is {tensor.shape} with shard {tensor.shard}")
+        if gate.shape != k.shape or gate.dtype != k.dtype:
+            raise ValueError(f"{where}: KPoolTopK needs gate of k's shape and dtype, one weight per channel, and they "
+                             f"are {gate.shape} {gate.dtype} and {k.shape} {k.dtype}")
 
 
 @dataclass(frozen=True, kw_only=True)
@@ -425,10 +486,16 @@ class Read:
     # and the rest of its T padding.
     packed: bool = True
     segmented: bool = False                 # a request's segments lie end to end in one row
+    # Reads only this step's scratch adds (`add(..., keep=False)`) beside the entries the row keeps, and nothing it
+    # returns feeds an add the step keeps: a drafter's read, which a verifying array may then see the step whole
+    # through. The handle refuses a read of a layer whose latest add in the step isn't scratch; the rest is the model's.
+    scratch_only: bool = False
 
     def __post_init__(self):
         if not isinstance(self.mask, Mask):
             raise ValueError(f"Read.mask must be a Mask, got {self.mask!r}")
+        if type(self.scratch_only) is not bool:
+            raise ValueError(f"Read.scratch_only must be a bool, got {self.scratch_only!r}")
         unset = [name for name in Mask.__annotations__ if not hasattr(type(self.mask), name)]
         if unset:
             raise ValueError(f"Read.mask: {type(self.mask).__name__} leaves {unset} unset, which every mask declares")
@@ -694,6 +761,7 @@ class Sampler:
     draws: int = 1                   # draws in each step that lists it
     repetition_window: int = 0       # the longest repetition_window a request may set
     top_p_first: bool = False        # whether a request may set top_p_first or top_p_min_keep
+    verify: int = 0                  # the drafts a `verify` call checks per row; 0: the sampler only samples
 
     def __post_init__(self):
         object.__setattr__(self, "nodes", frozenset(self.nodes))
@@ -703,6 +771,13 @@ class Sampler:
         if not (type(self.repetition_window) is int and self.repetition_window >= 0):
             raise ValueError(f"Sampler {self.name!r}.repetition_window must be an int >= 0, got "
                              f"{self.repetition_window!r}")
+        if not (type(self.verify) is int and self.verify >= 0):
+            raise ValueError(f"Sampler {self.name!r}.verify must be an int >= 0, got {self.verify!r}")
+        if self.verify and (self.penalty or self.eos_ids or self.repetition_window):
+            # each reads the tokens a row emitted one draw at a time, and a verify draw emits several
+            raise ValueError(f"Sampler {self.name!r}: a sampler that verifies drafts takes no penalty, eos_ids or "
+                             f"repetition_window; got penalty={self.penalty}, eos_ids={self.eos_ids}, "
+                             f"repetition_window={self.repetition_window}")
 
 
 @dataclass(frozen=True)
@@ -844,7 +919,8 @@ class Layout:
     """What a request writes to one label of one array, from `process_prompt`'s ``state_layout``."""
 
     spans: tuple[Span, ...] = ()
-    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries per iteration)
+    growth: tuple[tuple[str, int], ...] = ()    # (loop, entries kept per iteration); a verify step's are what it
+                                                # keeps, and the array's storage adds what its block writes past them
     scratch: int = 0                            # most one scratch step writes past the kept length
     max_growth: int | None = None                     # most entries the growth reserves; None: the loops' caps
     kept_windows: Mapping[str, KeptWindow] = EMPTY    # by read key, each kept-window read's sizes

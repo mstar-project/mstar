@@ -74,14 +74,12 @@ class Glm52ModelConfig:
     # MTP speculative decoding: draft k tokens per step with the layer-78 module; 0 (off)
     # neither builds nor loads it.
     mtp_num_draft_tokens: int = 0
-    # Engine half of DSA (opt-in; configs/glm52_tp8_longctx.yaml). Off: the
+    # Engine half of DSA (opt-in; the long-context override in docs/mintlify/models/glm.mdx). Off: the
     # submodule guard holds every context to index_topk, where dense MLA IS
-    # the exact DSA computation. On: the guard checks max_seq_len instead,
-    # FULL layers hand their index keys and queries to the DSA resource
-    # (mstar/engine/resources/dsa), which picks each query's top index_topk,
-    # and decode beyond index_topk attends just those latents. Decode-only
-    # beyond topk (prefill prompts must still fit index_topk) and eager-only
-    # (the resource selects per request on the host).
+    # the exact DSA computation. On: the guard checks max_seq_len instead, and
+    # every row past index_topk, prefill rows included, attends its indexer's
+    # top index_topk latents (the key array on the latents' pages, and the paged
+    # DSA resource, mstar/engine/resources/dsa); a long prompt prefills in chunks.
     dsa_long_context: bool = False
 
     # --- MoE ---
@@ -115,9 +113,6 @@ class Glm52ModelConfig:
     # --- tokens / generation defaults ---
     eos_token_ids: tuple[int, ...] = (154820, 154827, 154829)
     pad_token_id: int = 154820
-    # None: a request that names no max_tokens may run to the end of the window,
-    # as in vLLM; the submodule caps each request at what its prompt leaves.
-    max_output_tokens: int | None = None
 
     # --- quantization / serving knobs ---
     # The official checkpoint is FP8 e4m3 with [128, 128] block scales
@@ -194,9 +189,9 @@ class Glm52ModelConfig:
         """The longest prompt served. Decode runs at least one step after the
         prefill and the next may already be scheduled when it stops, so the
         prompt leaves two steps' rows under the context limit (an MTP step
-        writes k + 1); a DSA prefill attends densely, within index_topk."""
+        writes k + 1). The paged DSA path selects past index_topk in prefill too."""
         limit = self.max_seq_len if self.dsa_long_context else self.index_topk
-        return min(limit - 2 * (self.mtp_num_draft_tokens + 1), self.index_topk)
+        return limit - 2 * (self.mtp_num_draft_tokens + 1)
 
     @classmethod
     def from_hf_config(cls, hf_config: dict) -> "Glm52ModelConfig":
@@ -271,7 +266,8 @@ class Glm52ModelConfig:
             v_head_dim=16,
             # Indexer at test scale. offset=1 anchors the every-freq series
             # at layer 0, so the 2-layer model is layer 0 FULL / 1 SHARED.
-            index_n_heads=4,
+            # 16 heads, the fewest the paged DSA's score kernels take on CUDA
+            index_n_heads=16,
             index_head_dim=32,
             index_topk=64,
             index_topk_freq=4,

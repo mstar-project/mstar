@@ -67,7 +67,7 @@ resources:
 
 A pool of slots, such as a recurrent state's `max_slots`, keeps one slot spare for the padding rows that fill out a [captured batch](/contributing/batching-and-placement#capture).
 
-A replica on one GPU reuses prompt prefixes it has already cached. Under tensor parallelism, prefix reuse works only if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses the cache runs in the same group. With [replicas](#data-parallelism), each one keeps its own cache.
+A replica on one GPU reuses prompt prefixes it has already cached. Under tensor parallelism, prefix reuse works only if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses the cache runs in the same group. A recurrent model's state snapshots (`prefix_slots`) follow the KV cache there: rank 0 leases a request's snapshot with its pages, and the other ranks restore the same slot. With [replicas](#data-parallelism), each one keeps its own cache.
 
 To turn prefix reuse off, set `prefix_cache: false` on the cache, or send `prefix_cache: false` in one request's `model_kwargs`. Sliding-window caches can't reuse prefixes, and a model without a checkpoint identity reuses prefixes only once you give it a `prefix_cache_salt`. [Reuse a prefix](/contributing/state-contract#prefix-cache) explains why.
 

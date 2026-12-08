@@ -1,5 +1,6 @@
 """GLM-5.2 on the state contract, against ``main``'s hand-written resources: the specs its declarations
-build are ``main``'s but for three named differences, ``process_prompt`` lays out the latent array and the
+build are ``main``'s but for three named differences (and #392's paged DSA under ``dsa_long_context``),
+``process_prompt`` lays out the latent array and the
 seed, the prompt length rides the walk's step metadata, and a verify step's count edge cuts the verdict as
 ``main``'s per-request counters did and reaches the step speculated after it."""
 from __future__ import annotations
@@ -24,18 +25,27 @@ from mstar.engine.resources import (
     PositionSpec,
     SamplerSpec,
 )
+from mstar.engine.resources.dsa.config import INDEX_PLANES
+from mstar.engine.resources.kv.config import AuxPlanes
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state.adapters import node_resources
+from mstar.engine.state.calls import SamplerHandle
+from mstar.engine.state.contract import Sampler
 from mstar.model.base import serving_resources
+from mstar.model.glm52.components.indexer import is_full_indexer_layer
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.glm52.glm52_model import Glm52Model
 from mstar.model.glm52.submodules import Glm52LLMSubmodule
 from mstar.model.submodule_base import END_PARTITION, ARNodeInputs
 from mstar.model.utils import check_kv_pools_fit
+from mstar.observability import catalog
+from mstar.observability.recorders import EdgeTransfers
 from mstar.testing_utils.worker import make_worker
 from mstar.worker.micro_scheduler import ScheduledBatch
+from mstar.worker.rebuild import Rebuilds
 from mstar.worker.speculation import Speculation
+from mstar.worker.worker_metrics import WorkerMetrics
 
 # main's resource keys that the declarations name otherwise: the positions take the latent array's
 # position key, and the DSA resource the index key array's name
@@ -77,7 +87,13 @@ def _main_specs(model: Glm52Model) -> list:
                     enable_min_p=bool(model.sampling_defaults.get("min_p"))),
     ]
     if cfg.dsa_long_context:
-        specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(kv_cache="kv", topk=cfg.index_topk)))
+        # #392's paged DSA, where main kept the keys in per-request buffers: they sit on the latent pool's pages, a
+        # plane per FULL layer, and the resource attends at the MLA's scale, densely while no row reaches index_topk
+        full = [i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i)]
+        kv.aux_planes = {INDEX_PLANES: AuxPlanes(num_layers=len(full), width=cfg.index_head_dim)}
+        specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(
+            kv_cache="kv", topk=cfg.index_topk, sm_scale=cfg.softmax_scale, dense_below_topk=True,
+            index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads)))
     return specs
 
 
@@ -136,7 +152,12 @@ def test_the_prompt_length_rides_the_walk_s_step_metadata():
 def _submodule(k: int, **cfg) -> Glm52LLMSubmodule:
     language_model = torch.nn.Module()
     language_model.lm_head = torch.nn.Identity()
-    return Glm52LLMSubmodule(language_model, Glm52ModelConfig(mtp_num_draft_tokens=k, **cfg))
+    sub = Glm52LLMSubmodule(language_model, Glm52ModelConfig(mtp_num_draft_tokens=k, **cfg))
+    if k:
+        # the handle the engine binds on the sampler GLM-5.2 declares under MTP, which its verify rows count on
+        sampler = Sampler(SAMPLER, nodes={"LLM"}, vocab_size=sub.config.vocab_size, penalty=False, verify=k)
+        sub.sampler = SamplerHandle(sampler, resource=None)
+    return sub
 
 
 def _info(walk: str, max_tokens: int, prompt_len: int, ignore_eos: bool = True) -> SimpleNamespace:
@@ -168,7 +189,7 @@ def test_the_count_edge_cuts_a_verdict_as_main_did(max_tokens, count, accepted, 
     sub._mailboxes = {None: (torch.tensor([[*target, accepted]]), torch.ones(1, dtype=torch.long))}
     sub._verdicts = None, {"r": 0}
     info = _info("decode", max_tokens, prompt_len, ignore_eos)
-    budget = min(max_tokens, sub._context_limit() - prompt_len - 2 * (k + 1))
+    budget = sub._budget(info)
     inp = ARNodeInputs(input_ids=torch.tensor([11]), input_seq_len=k + 1,
                        kwargs={"emitted": count, "budget": budget, "ignore_eos": ignore_eos})
     out = sub.unpack_packed_outputs(static_output={}, request_ids=["r"], real_seq_lens=[k + 1], inputs=[inp],
@@ -212,18 +233,21 @@ def test_a_speculated_step_takes_the_count_its_verify_step_unpacked():
     assert [int(t[0]) for t in threaded.get("count", [])] == [5 + 3], "the speculated step would cut by a stale count"
 
 
-@pytest.mark.parametrize("room", [0, 1, 2])
+@pytest.mark.parametrize("room", [1, 2, 3])
 def test_an_mtp_prefill_at_the_context_limit_stops_after_its_token(room):
-    """``main`` clamped the budget in the prefill's preprocess and stopped the prefill row at a budget of 1."""
+    """``main`` clamped the budget in the prefill's preprocess and stopped the prefill row at a budget of 1. The
+    prefill's token needs no verify block, so the longest prompt served, two blocks under the limit, has room for
+    it alone."""
     k = 3
     sub = _submodule(k)
-    prompt_len = sub._context_limit() - 2 * (k + 1) - room
+    prompt_len = sub._context_limit() - 2 * (k + 1) + 1 - room
+    assert room > 1 or prompt_len == sub.config.max_prompt_tokens
     info = _info("prefill", 64, prompt_len)
     out = {"new_token": [torch.tensor([42])], **sub.unpack_packed_outputs(
         static_output={}, request_ids=["r"], real_seq_lens=[prompt_len], inputs=[], per_request_info={"r": info},
     )["r"]}
     assert out["count"][0].tolist() == [1, -1, room, True], "the prefill reads the budget once for the request"
-    assert sub.check_stop("r", info, out) == ({END_PARTITION} if room <= 1 else set())
+    assert sub.check_stop("r", info, out) == ({END_PARTITION} if room == 1 else set())
 
 
 class _Reads(dict):
@@ -270,6 +294,39 @@ def test_a_verify_step_cuts_by_the_budget_its_count_edge_carries():
     assert (out["new_token"][0].tolist(), out["count"][0].tolist()) == ([11], [6, 11, 6, 1]), (
         "the step would cut by a budget other than the one the prefill read"
     )
+
+
+def test_a_verify_steps_rows_reach_the_spec_metrics():
+    """GLM-5.2 cuts its own verify rows, and counts them on its sampler as the engine's token cut counts a verify
+    walk's, so the worker's ``mstar_spec_*`` metrics report its acceptance: before the budget and stop cuts, from
+    when counting starts."""
+    sub, _ = _verify_step(4)
+    eng = SimpleNamespace(paged_kv_caches=list, spec_counts=lambda: {"LLM": sub.sampler.spec})
+    metrics = WorkerMetrics(
+        "worker_0", 3600.0, frozenset({"LLM"}), eng, SimpleNamespace(pending_rows=dict), Rebuilds({}, {}),
+        send=[].append, enable_transfers=lambda: EdgeTransfers("SHM"), preemptions={},
+    )
+    metrics.start_counting()
+    verdicts = torch.tensor([[11, 12, 13, 14, accepted] for accepted in (3, 1, 0)])
+    sub._mailboxes = {None: (verdicts, torch.ones(1, dtype=torch.long))}
+    sub._verdicts = None, {"a": 0, "b": 1, "c": 2}
+    # a budget of 2 keeps two of row a's tokens, which still counts its three accepted drafts
+    inp = ARNodeInputs(input_ids=torch.tensor([11]), input_seq_len=4,
+                       kwargs={"emitted": 5, "budget": 7, "ignore_eos": True})
+    sub.unpack_packed_outputs(static_output={}, request_ids=["a", "b", "c"], real_seq_lens=[4] * 3, inputs=[inp] * 3,
+                              per_request_info={rid: SimpleNamespace(graph_walk="decode") for rid in "abc"})
+
+    snapshots = {s.name: s for s in metrics.snapshot()}
+    assert {
+        family.name: (snapshots[family.name].label_values, snapshots[family.name].values)
+        for family in (catalog.SPEC_DRAFT_TOKENS, catalog.SPEC_ACCEPTED_TOKENS, catalog.SPEC_VERIFY_ROWS)
+    } == {
+        catalog.SPEC_DRAFT_TOKENS.name: ([["LLM"]], [9]),
+        catalog.SPEC_ACCEPTED_TOKENS.name: ([["LLM"]], [4]),
+        catalog.SPEC_VERIFY_ROWS.name: ([["LLM"]], [3]),
+    }
+    # the first step's rows accepted 0, 1, 2 and 3 drafts
+    assert sub.sampler.spec.accepted_hist.tolist() == [2, 2, 1, 2]
 
 
 def test_a_32_row_verify_step_builds_one_tensor_of_tokens_and_one_of_counts():

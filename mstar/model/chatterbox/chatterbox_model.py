@@ -284,7 +284,8 @@ class ChatterboxModel(Model):
     # -----------------------------------------------------------------------
 
     def validate_config_yaml(self, config: dict, config_path: str) -> None:
-        """Refuse a request cap the T3 KV pool or S3Gen's stream slots cannot hold.
+        """Refuse a T3 KV pool too small for a request at full length, and a request cap S3Gen's stream slots
+        cannot hold. Each request reserves its T3 pages at admission, so past what the pool holds it waits there.
 
         A T3 stream holds the prompt (conditioning, text, the speech BOS, twice
         where T3 repeats it) and a token per decode step, the step that runs

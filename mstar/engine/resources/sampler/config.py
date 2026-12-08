@@ -110,6 +110,9 @@ class SamplerSpec(NodeResourceSpec):
     # always. The twins cost capture memory and time, so a deployment that never
     # samples greedily turns them off in its ``resources:`` block.
     greedy_capture: bool | None = None
+    # The drafts each verify step checks per row (`SamplerResource.verify`), 0 on a node that doesn't verify. Fixed
+    # per node, so every rank moves a row's offsets by the same stride.
+    verify_draft_tokens: int = 0
 
     def apply_yaml_overrides(
         self, enable_logprobs: bool | None = None, enable_processed_logprobs: bool | None = None,
@@ -126,6 +129,9 @@ class SamplerSpec(NodeResourceSpec):
             self.enable_processed_logprobs = enable_processed_logprobs
         if self.enable_processed_logprobs and not self.enable_logprobs:
             raise ValueError("enable_processed_logprobs needs enable_logprobs")
+        if self.enable_logprobs and self.verify_draft_tokens:
+            raise ValueError(f"sampler {self.resource_key!r} verifies drafts, and a verify step reports no log-probs; "
+                             "leave enable_logprobs off")
 
     @property
     def resource_class(self) -> "type[Resource]":

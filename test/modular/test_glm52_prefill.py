@@ -5,6 +5,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from test_glm_configs import GREEDY
+from test_glm_configs import _config as glm_config
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
@@ -203,17 +205,15 @@ def test_prefill_buckets_past_the_context_limit_skip_small_batches(monkeypatch):
     assert packed.get_total_tokens(4) == [1024, 2048, 3072, 4096]
 
 
-@pytest.mark.parametrize("name", ["glm52_tp8.yaml", "glm52_tp8_mtp.yaml"])
-def test_a_shipped_config_s_ladders_reach_their_batch_sizes(name):
+@pytest.mark.parametrize("overrides", [(), (GREEDY,)], ids=["plain", "mtp"])
+def test_a_shipped_config_s_ladders_reach_their_batch_sizes(overrides):
     """The YAML's ``prefill_token_buckets`` mapping passes the load-time checks and, as the
     engine applies it, captures one request's prefill on the fine ladder and a batch's on
-    the coarse one."""
-    import yaml
-
+    the coarse one, with the MTP override too."""
     from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
     from mstar.worker.engine_manager import _prefill_token_buckets, _split_token_ladders
 
-    config = yaml.safe_load((Path(__file__).resolve().parents[2] / "configs" / name).read_text())
+    config = glm_config("glm52_tp8.yaml", overrides)
     model = Glm52Model("", tokenizer_mode="byte", config_variant="full", **config["model_kwargs"])
     walks, regions = _split_token_ladders(_prefill_token_buckets(config), model)
     assert (walks, regions) == (config["prefill_token_buckets"], {})

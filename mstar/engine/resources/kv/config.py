@@ -117,6 +117,21 @@ class KVConfig(ABC):
         window sizes rather than its requests."""
         return None
 
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """`NodeResourceSpec.reserves_footprint` for a pool of this config. False by default."""
+        return False
+
+
+@dataclass(frozen=True)
+class AuxPlanes:
+    """Per-token state that lives on the cache's pages beside the KV: ``num_layers`` planes
+    of ``width`` values per token, in the cache's dtype. A token's aux rows sit at its KV
+    slot, so they share the page table and are allocated, copied and freed with the pages
+    (DSA's index keys, for one)."""
+
+    num_layers: int
+    width: int
+
 
 DEFAULT_PAGE_SIZE = 128
 # The fewest tokens a page of either group holds when the page size is derived: a window
@@ -150,6 +165,8 @@ class PagedKVConfig(KVConfig):
     # MLA: whether num_qo_heads was given. Unset it defaults to the one latent KV head, which
     # the attention backend would plan; a cache only stored (index keys) needs no query heads
     qo_heads_given: bool = field(default=False, init=False, repr=False, compare=False)
+    # named per-token planes on the same pages (``AuxPlanes``)
+    aux_planes: dict[str, AuxPlanes] = field(default_factory=dict)
     # whether the serving config's ``resources:`` block turned the prefix cache on itself
     prefix_cache_given: bool = field(default=False, init=False, repr=False, compare=False)
     # Derived, never declared: the layers cut by page size and retention, the layers no window
@@ -254,6 +271,12 @@ class PagedKVConfig(KVConfig):
             and (checkpoint_named or bool(self.prefix_cache_salt))
         )
 
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        """Where no drop can free a request's pages (no node rebuilds) and no host pool can take them, as
+        `KVManager._ask` decides it. Unpausable output only adds to what reserves, so this asks about a request that
+        streams none."""
+        return KVReqConfig(rebuildable=rebuilds).reserves_footprint(host_pages=self.cpu_offload_pages > 0)
+
     def place(self, joint: "JointGroups | None", pool: str) -> "ContextParallel | None":
         """This rank's placement of the pool, resolved from ``context_parallel``; None when it is off.
 
@@ -335,6 +358,14 @@ class PagedKVConfig(KVConfig):
         """Arena pages requests can hold: all but the sink page the KV manager takes at build."""
         return self.num_units - 1
 
+    def block_table_width(self, page_size: int) -> int:
+        """The widest row of pages a stream of this pool holds, in pages of ``page_size``: its own
+        context or override (not the serving config's top-level ``max_seq_len``), and never more
+        than requests can hold, since a stream's pages are distinct pages of the pool. The resident
+        block tables (`KVManager.bind_resident`) and FA3's paged table (`FA3PagedWrapper`) are both
+        this wide, so the one's row is the other's."""
+        return min(-(-self.max_seq_len // page_size), self.request_pages)
+
     def stream_pages(self, layout: "StreamLayout", caps: Mapping[str, int]) -> int:
         """The most arena pages a stream laid out as ``layout`` holds at ``caps``: its pages in
         every group, each window group's under that group's retention."""
@@ -360,6 +391,12 @@ class PagedKVConfig(KVConfig):
         need = 1 + requests * per_request
         if need <= self.num_units:
             return None
+        if requests == 1:
+            return (
+                f"a request at full length and the sink page need {self.pages_of(need, round_up=True)} pages of "
+                f"resources.{spec.resource_key}, which has {self.max_num_pages}; raise "
+                "max_num_pages, or lower the tokens a request may hold"
+            )
         return (
             f"{requests} concurrent requests (max_concurrent_requests) need {self.pages_of(need, round_up=True)} pages "
             f"of resources.{spec.resource_key} ({self.pages_of(per_request, round_up=True)} per request and the sink "
@@ -619,6 +656,13 @@ class KVReqConfig(ResourceReqConfig):
     # no drop can free can still turn guaranteed later, at the first page the host pool has no room for.
     unpausable: bool = False
     rebuildable: bool = True
+
+    def reserves_footprint(self, host_pages: bool) -> bool:
+        """Whether this request reserves at admission the pages it grows into, not only its prompt's. A request that
+        streams an output that can't pause, or that no drop here can free and no host pool (``host_pages``) can take,
+        would otherwise wait holding its pages once it ran short, so it waits at admission instead. `KVManager._ask`
+        decides each request by this, and `check_kv_pools_fit` sizes a deployment's pools by it."""
+        return self.unpausable or not (self.rebuildable or host_pages)
 
     def apply_conductor_config(
         self,
@@ -976,6 +1020,9 @@ class KVSpec(NodeResourceSpec):
     ) -> str | None:
         """Forwarded to the config, as `apply_yaml_overrides` is: how requests fill a pool is the storage strategy's."""
         return self.config.capacity_problem(self, requests, request, axis_sizes)
+
+    def reserves_footprint(self, rebuilds: bool) -> bool:
+        return self.config.reserves_footprint(rebuilds)
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
         return isinstance(self.config, PagedKVConfig) and self.config.keeps_prefix_cache(world_size, checkpoint_named)

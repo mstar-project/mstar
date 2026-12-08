@@ -76,6 +76,7 @@ from mstar.engine.state.analysis import deployment_problems
 from mstar.engine.state.calls import SamplerHandle
 from mstar.model.base import LabelLayout, Model
 from mstar.model.submodule_base import ARNodeSubmodule, DeviceLoopback, NodeInputs, NodeSubmodule, engine_step
+from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
 
 SEGMENTS = [Segment(1, "main", 4), Segment(2, "main", 1)]
@@ -459,6 +460,18 @@ def test_a_node_that_keeps_the_base_after_forward_has_none_to_call():
     assert engine_module.after_forward_of(tail) == tail.after_forward
 
 
+def test_a_node_with_an_after_forward_repeats_no_walk():
+    """A repeat feeds each replay the last one's output with no host work between, before the hook has changed it."""
+    class Tail(NodeSubmodule):
+        prepare_inputs = forward = None
+
+        def after_forward(self, outputs, request_infos, inputs, piecewise_runners=None):
+            return None
+
+    engine = make_engine(_submodules={"tail": make_mgmt(submodule=Tail.__new__(Tail))})
+    assert engine.repeat_refusal("tail", "decode", ()) == "node: its after_forward runs on the host after every forward"
+
+
 def _captured_forward(handle, draws: int):
     def forward(**kwargs):
         for _ in range(draws):
@@ -606,6 +619,8 @@ def test_a_sampler_becomes_a_sampler_spec():
         resource_key="s", nodes={"LLM"}, vocab_size=8, enable_repetition_penalty=False, enable_min_p=True,
         min_tokens_stop_ids=(1, 2),
     )]
+    verifying = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=3)
+    assert build_specs([verifying])[0].verify_draft_tokens == 3
 
 
 def test_a_block_read_becomes_a_ragged_spec_with_the_default_compile_op():
@@ -943,6 +958,23 @@ def test_state_dtype_on_a_gated_delta_net_is_the_deployments_choice():
     entry = Entry({"state": TensorType((2, 8, 8), dtype=torch.float32, shard=0)})
     gated = Value("gdn", nodes={"LLM"}, layers={0}, entry=entry, updates={"d": GatedDeltaNet()})
     assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "bfloat16"}}) == []
+
+
+@pytest.mark.parametrize("block, instance, refusal", [
+    ({"state_dtype": "bfloat16"}, {}, "the pool stores the state in torch.bfloat16"),
+    ({}, {"LLM": 2}, "the node runs on 2 ranks"),
+], ids=["state_dtype", "ranks"])
+def test_a_verifying_gated_delta_net_is_refused_a_state_dtype_or_ranks_its_rerun_cant_run(block, instance, refusal):
+    """The verify kernel reads a float32 state, and no test covers the rerun on several ranks. Both follow from the
+    deployment, so validation refuses them (`gdn_verify_refusal`, which the resource's bind asks too) before a worker
+    loads weights. A float32 state on one rank passes, a node the placement leaves out counts at one rank, and a
+    Value that doesn't verify takes either."""
+    entry = Entry({"state": TensorType((2, 8, 8), dtype=torch.float32, shard=0)})
+    gated = Value("gdn", nodes={"LLM"}, layers={0}, entry=entry, updates={"d": GatedDeltaNet()}, verify_span=4)
+    (problem,) = deployment_problems(_Declares(gated), {"gdn": block}, instance)
+    assert problem.startswith(f"Array 'gdn': verify_span 4, and {refusal}"), problem
+    assert deployment_problems(_Declares(gated), {"gdn": {"state_dtype": "float32"}}, {"LLM": 1, "other": 2}) == []
+    assert deployment_problems(_Declares(replace(gated, verify_span=1)), {"gdn": block}, instance) == []
 
 
 # One place for each rule that more than one site reads

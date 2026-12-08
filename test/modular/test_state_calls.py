@@ -34,7 +34,7 @@ from mstar.engine.resources.resident import build_planner
 from mstar.engine.resources.sampler import utils as sampler_utils
 from mstar.engine.resources.sampler.config import SamplerStep
 from mstar.engine.resources.sampler.resource import SamplerResource
-from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
+from mstar.engine.resources.step import PIECEWISE_WALK, BucketKey, Segment, SlotLease, StepContext, SubmoduleStep
 from mstar.engine.state import (
     Array,
     ArrayStep,
@@ -71,6 +71,7 @@ from mstar.engine.state import (
     positions,
     rope,
     sample,
+    verify,
 )
 from mstar.engine.state.adapters import (
     GDN,
@@ -594,6 +595,56 @@ def test_an_update_on_an_array_the_step_does_not_list_raises():
 def test_a_sample_on_a_sampler_the_step_does_not_list_raises():
     h = _sampler_handle()
     _refused(r"Sampler 'sampler': sample in a step that doesn't list", lambda: sample(h, torch.ones(1, 8)))
+
+
+def _verifying_handle(k=2) -> SamplerHandle:
+    resource = SamplerResource(vocab_size=8, enable_repetition_penalty=False, device=torch.device("cpu"),
+                               verify_draft_tokens=k)
+    resource.ingest_request(1, None)
+    return SamplerHandle(Sampler("sampler", nodes={"LLM"}, vocab_size=8, penalty=False, verify=k), resource)
+
+
+def _begin_verify_step(h: SamplerHandle, verifies: bool = True) -> SubmoduleStep:
+    """A step listing the sampler and an array, which runs a verify step if ``verifies``."""
+    step = SubmoduleStep(segments=[Segment(1, "main", TOKENS)],
+                         state={h.name: SampleStep(), "kv": ArrayStep(verify=verifies)})
+    step.set_ctx(_ctx())
+    h.begin_step(step)
+    return step
+
+
+def test_verify_is_the_steps_draw_over_its_rows():
+    h = _verifying_handle()
+    seen = []
+    h.resource.verify = lambda rows, logits, drafts: seen.append(rows) or (drafts, drafts[:, 0])
+    step = _begin_verify_step(h)
+    drafts = torch.zeros(1, 2, dtype=torch.long)
+    verify(h, torch.randn(3, 8), drafts)
+    h.check_step(step)
+    assert seen == [[1]]
+    _refused(r"Sampler 'sampler': draw number 2 in one step, and draws is 1",
+             lambda: verify(h, torch.randn(3, 8), drafts))
+
+
+def test_a_verify_on_a_sampler_that_declares_no_drafts_raises():
+    h = _sampler_handle()
+    _begin(h)
+    _refused(r"Sampler 'sampler': verify on a sampler that declares no drafts to verify",
+             lambda: verify(h, torch.ones(3, 8), torch.zeros(1, 2, dtype=torch.long)))
+
+
+def test_a_verify_in_a_step_that_settles_no_array_raises():
+    """Nothing would take a row's rejected entries back."""
+    h = _verifying_handle()
+    _begin_verify_step(h, verifies=False)
+    _refused(r"Sampler 'sampler': verify in a step that runs no array's verify step",
+             lambda: verify(h, torch.ones(3, 8), torch.zeros(1, 2, dtype=torch.long)))
+
+
+def test_a_verify_on_a_sampler_the_step_does_not_list_raises():
+    h = _verifying_handle()
+    _refused(r"Sampler 'sampler': verify in a step that doesn't list",
+             lambda: verify(h, torch.ones(3, 8), torch.zeros(1, 2, dtype=torch.long)))
 
 
 def test_a_call_after_the_steps_end_raises():
@@ -1132,6 +1183,22 @@ def test_a_value_step_with_eager_calls_still_needs_its_write(leased):
 def test_a_replay_checks_no_value_write_its_graph_made():
     h = _plain_value_handle()
     h.check_step(_begin(h, ctx=_ctx(leased=True)))
+
+
+def test_a_region_s_step_sets_no_eager_add():
+    """A region's replay counts its rows as written, so a write that never ran would pass there and fail eagerly."""
+    h = _plain_value_handle()
+    region = StepContext(request_ids=(1,), graph_walk=PIECEWISE_WALK, slot=0, capture=True)
+    _refused(r"Array 'wm': a region's step sets eager_add", lambda: _begin(h, ctx=region, wm=ArrayStep(eager_add=True)))
+
+
+def test_a_resident_replay_whose_step_sets_eager_add_is_refused():
+    """A replay skips the step's checks, and its capture's declaration may not have set eager_add: a resident step's
+    calls outside the graph would address the host's last plan, another step's."""
+    h = _plain_value_handle()
+    ctx = _ctx(leased=True)
+    ctx.resident = object()
+    _refused(r"Array 'wm': a resident step sets eager_add", lambda: _begin(h, ctx=ctx, wm=ArrayStep(eager_add=True)))
 
 
 def test_an_eager_step_with_eager_adds_still_needs_its_adds():
