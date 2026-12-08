@@ -18,7 +18,7 @@ mstar serve <model> [options]
 | `--host` | `0.0.0.0` | Address to bind. If `MSTAR_SERVER_HOST` is set, `mstar-server`, the default HTTP frontend, binds to it instead. |
 | `--port` | `8000` | HTTP port. |
 | `--api-key` | `MSTAR_API_KEY`, else no check | Bearer credential. An empty value disables the check. [Public probes and auth](/serving#api-key) |
-| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`. It sets no other variable. |
+| `--gpus` | unchanged | Sets `CUDA_VISIBLE_DEVICES`, for example `0` or `0,1`, and on ROCm `HIP_VISIBLE_DEVICES` too, which HIP reads first. It sets no other variable. Without `--gpus` on ROCm, a server whose two variables are set to different values won't start. |
 | `-O`, `--compile-level` | `MSTAR_COMPILE_LEVEL`, else `1` | Startup compile tuning, from `0` (shortest) through `2` (most tuning). [Compile levels](/cold-start#compile-levels) |
 | `--config` | the model's default | Path to your own deployment YAML. The command exits if the path does not exist. |
 | `--cache-dir` | Hugging Face default | Weight cache directory. |
