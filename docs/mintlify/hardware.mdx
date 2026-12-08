@@ -43,7 +43,15 @@ On Blackwell `sm_100` or `sm_103`, if Triton's bundled ptxas predates 13.1.115, 
 
 AMD support is being built on main and isn't in the 0.3.0 release, so install from a checkout of main. It needs a ROCm build of PyTorch and AMD's attention libraries. The [source installation guide](/installation#rocm-flashinfer) covers both. M\* uses AITER for the paged, cross and ragged attention it supports, and AMD's FlashInfer fork for windowed attention and some page sizes.
 
-NVIDIA MPS doesn't exist on AMD, so a config that sets `mps: true`, such as the default `minicpm_o` config, stops at startup there. Remove `mps: true` or give each worker its own GPU.
+Configs that set `mps: true` (such as the default `minicpm_o` config) start on ROCm without an MPS daemon: each worker submits to the GPU's hardware queues directly. Whether sharing a GPU between workers improves throughput is unmeasured on AMD.
+
+### Platform defaults {#amd-defaults}
+
+Before spawning workers (and when pytest collects tests under `test/`), M\* applies ROCm platform defaults so serving and GPU tests pick the same kernels. Any value already exported in the environment takes precedence unless noted otherwise:
+
+- `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_FWD_GTC_XDLOPS_NHWC=0` and `MIOPEN_DEBUG_CONV_IMPLICIT_GEMM_ASM_BWD_GTC_XDLOPS_NHWC=0`: disables MIOpen's non-deterministic split-K implicit-GEMM forward and backward-data (transposed) convolution solvers so same-seed outputs repeat.
+- `FLASHINFER_EXTRA_CUDAFLAGS`: appends `-include hip/hip_bf16.h` when compiling AMD FlashInfer AITER prefill sources, preserving any flags you already exported.
+- Small-bucket GEMM autotuning (`ATEN_GEMM_MAX_TOKENS = 32`): for compiled capture buckets of at most 32 tokens under `max-autotune` (at `-O2`, or captures that pin `max-autotune-no-cudagraphs`), Inductor restricts GEMM autotuning to ATen (`hipBLASLt`) via `max_autotune_gemm_backends = "ATEN"`.
 
 ## Intel XPU {#intel-xpu}
 
