@@ -10,6 +10,7 @@
 # This modified file is released under the same license.
 
 
+import functools
 import logging
 
 import torch
@@ -18,6 +19,7 @@ from torch.nn.functional import scaled_dot_product_attention
 from transformers.activations import ACT2FN
 
 from mstar.model.bagel.config import VIT_TOKENS, BagelViTConfig
+from mstar.model.components.varlen_attention import varlen_attention_kernel
 
 logger = logging.getLogger(__name__)
 
@@ -28,6 +30,10 @@ try:
 except ImportError:
     flash_attn_varlen_func = None
     _FLASH_ATTN_AVAILABLE = False
+
+
+@functools.cache
+def _warn_sdpa_fallback() -> None:
     logger.warning(
         "flash_attn is not available; BagelViT will fall back to torch SDPA "
         "with a block-diagonal mask. This is slower than flash-attn varlen."
@@ -216,9 +222,12 @@ class BagelViTAttention(nn.Module):
         """Varlen attention; ``cu_seqlens`` isolates per-image attention when
         several images are packed into one forward.
 
-        Flash-attn varlen, preferred when not capturing: FlashInfer has no kernel
-        for SigLIP2's head_dim=72 and has to zero-pad q/k/v to 128, which
-        flash-attn does not.
+        Flash-attn varlen (or AITER's via :mod:`mstar.model.components.varlen_attention`
+        on ROCm), preferred when not capturing: FlashInfer has no kernel for
+        SigLIP2's head_dim=72 and requires zero-padding q/k/v to 128, whereas
+        flash-attn handles 72 directly and AITER pads width-72 heads internally
+        and returns a slice (so callers pass width 72 directly and
+        ``varlen_attention`` uses ``.contiguous()`` for any sliced output layout).
         """
         if _FLASH_ATTN_AVAILABLE:
             return flash_attn_varlen_func(
@@ -230,6 +239,12 @@ class BagelViTAttention(nn.Module):
                 causal=causal,
                 softmax_scale=scale,
             )
+        if q.is_cuda and (kernel := varlen_attention_kernel()) is not None:
+            return kernel(
+                q, k, v, cu_seqlens, cu_seqlens, int(max_seqlen), int(max_seqlen),
+                causal=causal, softmax_scale=scale,
+            )
+        _warn_sdpa_fallback()
         return _sdpa_varlen(q, k, v, cu_seqlens, causal=causal, scale=scale)
 
     def forward(
