@@ -4405,6 +4405,8 @@ def paged_pools(declarations: Sequence[Array | Sampler | SeqShard]) -> frozenset
         declared.name for declared in declarations
         if isinstance(declared, Array) and isinstance(storage_of(declared), PagedStorage)
     )
+
+
 def _keeps_window(mask: Mask) -> bool:
     return isinstance(mask, Bidirectional) and mask.kept_window
 
