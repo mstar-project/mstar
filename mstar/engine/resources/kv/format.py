@@ -152,7 +152,8 @@ class Fp8KV(KVFormat):
         self.k_scale, self.v_scale = (
             t[:, heads.start:heads.stop].contiguous().to(device) for t in (quant.k_scale, quant.v_scale)
         )
-        # [layers, query heads]: each KV head's scale over the query heads that read it, and one view a layer
+        # [layers, query heads]: each query head takes the scale of the KV head it reads. The rows are one
+        # [query heads, 1] view per layer.
         group = num_qo_heads // len(heads)
         self.k_scale_qo, self.v_scale_qo = (t.repeat_interleave(group, dim=1) for t in (self.k_scale, self.v_scale))
         self._k_rows, self._v_rows = (tuple(t[:, :, None]) for t in (self.k_scale_qo, self.v_scale_qo))

@@ -3,9 +3,10 @@
 The pool stores K and V divided by their KV head's scale. FlashInfer reads the e4m3 pages as they are, with q in the
 compute dtype, so the attention multiplies q by each KV head's K scale before the kernel and the output by its V scale
 after it. The reference is an fp32 attention over the values dequantized with the test's own scales, so only the
-kernel's own rounding is left, and FlashInfer's bf16 path shows how much that is: in each test a bf16 pool holds the
-same dequantized values, which the scales, powers of two, keep exact. Decode runs on both of FlashInfer's decode
-kernels, the tensor-core one and the CUDA-core one.
+kernel's rounding is left. FlashInfer's bf16 path shows how much that is: each test also runs a bf16 pool that holds
+the same dequantized values, which bf16 holds exactly because the scales are powers of two. Decode runs on both of
+FlashInfer's decode kernels, the tensor-core one and the CUDA-core one. On the CPU, the manager's read is checked to
+put the scales around its kernel.
 
 A captured decode's later plans restate FlashInfer's planner (the direct plan). On an fp8 pool the last test holds
 it to FlashInfer's own `plan`: captured fp8 decode gives the same output on both.

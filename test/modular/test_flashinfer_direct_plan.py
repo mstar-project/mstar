@@ -106,7 +106,7 @@ def _prefill_batch(rng, short=False):
     )
 
 
-# fa2 is what "auto" resolves to before Hopper; it takes four more planner arguments than fa3.
+# fa2 is what "auto" resolves to before Hopper, and it takes four more planner arguments than fa3.
 # An fp8 pool is read on fa2 only.
 @pytest.mark.parametrize("backend,kv_data_type", [
     ("auto", torch.bfloat16),
