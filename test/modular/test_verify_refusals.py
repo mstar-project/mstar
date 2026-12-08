@@ -30,7 +30,7 @@ def _graph(ranks, *walks, nodes=("LLM",)):
 
 
 def _apart(model, graphs) -> list[str]:
-    return list(placement._rewound_walks_apart(model, graphs))
+    return placement.instance_state_placement_problems(model, graphs)
 
 
 class _Verifying(StubModel):
@@ -57,15 +57,15 @@ def test_startup_refuses_a_rewound_node_s_walks_on_other_ranks(tmp_path):
     path.write_text(yaml.safe_dump(config))
     with pytest.raises(DeploymentError) as refused:
         validate_deployment(_Verifying(), config, str(path))
-    assert any(problem.startswith("Array 'kv'.verify_span: 4 on node 'llm'") for problem in refused.value.problems)
+    assert any("Array 'kv' (verify_span=4, rewound pool)" in p and "'llm'" in p for p in refused.value.problems)
 
 
 def test_a_rewound_node_s_walks_on_other_ranks_are_refused():
     graphs = [_graph([2, 3], "decode"), _graph([0, 1], "prefill"), _graph([2, 3], "verify")]
     problems = _apart(_StubModel(_array()), graphs)
     assert len(problems) == 1
-    assert ("Array 'kv'.verify_span: 4 on node 'LLM', whose walks ['prefill'] on ranks [0, 1]; walks ['decode', "
-            "'verify'] on ranks [2, 3]") in problems[0]
+    assert ("Array 'kv' (verify_span=4, rewound pool)" in problems[0]
+            and "walks ['prefill'] on ranks [0, 1]; walks ['decode', 'verify'] on ranks [2, 3]" in problems[0])
 
 
 @pytest.mark.parametrize("graphs", [

@@ -3019,6 +3019,13 @@ class ValueHandle(ArrayHandle):
         if q is not None or mask_args:
             given = sorted({*mask_args, *(("q",) if q is not None else ())})
             raise self._refusal(f"a Value's read takes no q and no keyword, and got {given}")
+        if self.array.prefill_rewrites and self._step is not None and self._step.ctx is not None:
+            mid = self._step.ctx.chunk_tokens_after
+            if mid and (bad := [s.request_id for s in self._segments if s.request_id in mid]):
+                raise self._refusal(
+                    f"a read of prefill_rewrites Value {self.array.name!r} on mid-prefill row(s) {bad}; "
+                    "a prefill_rewrites Value is written by a prompt's last step and cannot be read before then"
+                )
         self.verify.check_read()
         self._record_read(layer)
         if layer in self._written or any(updated == layer for _, updated in self._updated):
@@ -3776,7 +3783,7 @@ class PagedStorage(Storage):
         heads, head_dim, dtype = geometry
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=heads, head_dim=head_dim,
-            max_seq_len=array.max_len, dtype=dtype,
+            max_seq_len=array.max_len, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def _read_specs(
@@ -3976,7 +3983,7 @@ class LatentStorage(PagedStorage):
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + rope_dim,
             max_seq_len=array.max_len, layout=KVLayout.MLA, kv_lora_rank=rank, qk_rope_head_dim=rope_dim,
-            dtype=dtype,
+            dtype=dtype, lookahead=array.lookahead or 0,
         )
 
     def resolve(self, arrays: Sequence[Array], declared: Sequence[Array], setup: "StateSetup") -> Resolved:
@@ -4029,7 +4036,7 @@ class HoledStorage(LatentStorage):
         return PagedKVConfig(
             num_layers=len(array.layers), num_qo_heads=q_heads, num_kv_heads=1, head_dim=rank + HOLE_SLOT,
             max_seq_len=array.max_len * array.verify_span, layout=KVLayout.MLA, kv_lora_rank=rank,
-            qk_rope_head_dim=HOLE_SLOT, dtype=dtype,
+            qk_rope_head_dim=HOLE_SLOT, dtype=dtype, lookahead=array.lookahead or 0,
         )
 
 
@@ -4257,6 +4264,7 @@ class ValueStorage(Storage):
                 blocks=blocks,
                 kv_cache=kv_cache,
                 labels=tuple(sorted(array.labels)),
+                prefill_rewrites=array.prefill_rewrites,
             ),
         )
         return [pool, *ops], bound

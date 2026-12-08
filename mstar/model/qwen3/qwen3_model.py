@@ -3,7 +3,8 @@ node of the shared decoder scaffold, on the shared Qwen3 decoder, its state
 declared on the state contract.
 
 ``model_kwargs.draft`` turns on speculative decoding with a DSpark drafter
-(`mstar.model.components.dspark`): the drafter's layers follow the target's in
+(`mstar.model.components.dspark`) or an EAGLE-3 one
+(`mstar.model.components.eagle3`): the drafter's layers follow the target's in
 its KV array, and every decode step drafts ``num_draft_tokens`` tokens and
 verifies them in the same step (`DeclaredTokenDecoder`). Without the block the
 model is plain Qwen3.
@@ -21,21 +22,36 @@ import torch
 from jinja2 import TemplateError
 
 from mstar.engine.precision import NodePrecision, materialize
-from mstar.engine.state import Array, Attend, Causal, DraftBlock, KVEntry, Positions, Read, Rope, Sampler
-from mstar.model.base import KVLabel, PrefixKeys
+from mstar.engine.state import (
+    Array,
+    Attend,
+    Causal,
+    DraftBlock,
+    Entry,
+    KVEntry,
+    Layout,
+    Positions,
+    Read,
+    Rope,
+    Sampler,
+    TensorType,
+    Value,
+)
+from mstar.model.base import KVLabel, PrefixKeys, ProcessPromptOutput
 from mstar.model.keys import KV_CACHE, PREFILL_TEXT, SAMPLER
 from mstar.model.multimodal import TEXT, PromptPart, chat_turns
 from mstar.model.multimodal_decoder import MIXED_SPLIT, DeclaredDecoderModel
-from mstar.model.qwen3.config import ATTN, DRAFT, LLM_NODE, qwen3_lm_config
+from mstar.model.qwen3.config import ATTN, DRAFT, DRAFT_SEED, LLM_NODE, qwen3_lm_config
 from mstar.model.submodule_base import NodeSubmodule
 from mstar.utils.fast_tokenize import encode_ids
 from mstar.utils.hf_snapshot import resolve_snapshot_dir
 
 logger = logging.getLogger(__name__)
 
-# the draft block's keys, its one method, and its modes
+# the draft block's keys, its methods, and its modes
 DRAFT_KEYS = frozenset({"method", "model", "num_draft_tokens", "mode"})
 DSPARK = "dspark"
+EAGLE3 = "eagle3"
 SYNCHRONOUS, ASYNCHRONOUS, AUTO = "synchronous", "asynchronous", "auto"
 
 
@@ -48,15 +64,17 @@ class Qwen3Model(DeclaredDecoderModel):
     )
 
     def __init__(self, model_path_hf: str, cache_dir: str | None = None, draft: Mapping[str, Any] | None = None):
-        """``draft``: the deployment's ``model_kwargs.draft`` block, ``method: dspark``, the drafter checkpoint as
-        ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``: ``synchronous`` (the default) plans
-        each verify step once the last one's run is cut, ``asynchronous`` while it runs, ``auto`` while it runs where
-        the engine's startup checks allow it and once it's cut elsewhere; None decodes plainly."""
+        """``draft``: the deployment's ``model_kwargs.draft`` block, ``method`` (``dspark`` or ``eagle3``), the
+        drafter checkpoint as ``model`` (a hub id or a directory), ``num_draft_tokens``, and ``mode``: ``synchronous``
+        (the default) plans each verify step once the last one's run is cut, ``asynchronous`` while it runs, ``auto``
+        while it runs where the engine's startup checks allow it and once it's cut elsewhere; None decodes plainly."""
         super().__init__(model_path_hf, cache_dir)
         hf = json.loads((Path(self.local_dir) / "config.json").read_text())
         self.config = qwen3_lm_config(hf)
         self.config.stop_token_ids = self._stop_token_ids(hf)
-        self.dspark = None if draft is None else self._dspark(draft)
+        # the draft block's method, which `_drafter` checks
+        self.draft_method = None
+        self.drafter = None if draft is None else self._drafter(draft)
         mode = SYNCHRONOUS if draft is None else draft.get("mode", SYNCHRONOUS)
         if mode not in (SYNCHRONOUS, ASYNCHRONOUS, AUTO):
             raise ValueError(f"draft.mode: {SYNCHRONOUS!r}, {ASYNCHRONOUS!r} or {AUTO!r}, got {mode!r}")
@@ -66,56 +84,87 @@ class Qwen3Model(DeclaredDecoderModel):
         self.asynchronous = mode != SYNCHRONOUS
         self.auto = mode == AUTO
 
-    def _dspark(self, draft: Mapping[str, Any]):
-        """The DSpark drafter the draft block names, from its checkpoint's config alone, refused where its layers
-        can't join the target's array or its taps aren't what it was trained on."""
-        from mstar.model.components.dspark import DSpark, DSparkConfig
-
+    def _drafter(self, draft: Mapping[str, Any]):
+        """The drafter the draft block names, from its checkpoint's config alone, refused where its layers can't join
+        the target's array or its taps aren't what it was trained on."""
         if not isinstance(draft, Mapping) or set(draft) - DRAFT_KEYS:
             raise ValueError(f"draft: a block of {sorted(DRAFT_KEYS)}, got {draft!r}")
-        if draft.get("method") != DSPARK:
-            raise ValueError(f"draft.method: Qwen3 drafts with {DSPARK!r}, not {draft.get('method')!r}")
-        k = draft.get("num_draft_tokens")
-        if type(k) is not int or k < 1:
-            raise ValueError(f"draft.num_draft_tokens must be an int >= 1, got {k!r}")
+        if draft.get("method") not in (DSPARK, EAGLE3):
+            raise ValueError(f"draft.method: Qwen3 drafts with {DSPARK!r} or {EAGLE3!r}, not {draft.get('method')!r}")
         if not draft.get("model"):
             raise ValueError("draft.model: name the drafter checkpoint, a hub id or a directory")
+        self.draft_method = draft["method"]
         penalty = self.sampling_defaults.get("repetition_penalty", 1)
         if penalty not in (None, 1, 1.0):
             # every request's default, and a verify step draws without one
             raise ValueError(f"the checkpoint defaults repetition_penalty to {penalty}, which a drafting node can't "
                              "apply")
         directory = resolve_snapshot_dir(draft["model"], cache_dir=self.cache_dir, allow_patterns=["*.json"])
-        dspark = DSparkConfig.from_hf(json.loads((directory / "config.json").read_text()))
+        hf = json.loads((directory / "config.json").read_text())
+        # `checkpoint_dir`, where the block's `model` resolved, is what the weights load from and what the prefix
+        # root names (`extra_checkpoints`)
+        where = {"checkpoint": draft["model"], "checkpoint_dir": str(directory), "cache_dir": self.cache_dir}
+        layers = self.config.num_hidden_layers
+        if draft["method"] == DSPARK:
+            from mstar.model.components.dspark import DSpark, DSparkConfig
+
+            k = draft.get("num_draft_tokens")
+            if type(k) is not int or k < 1:
+                raise ValueError(f"draft.num_draft_tokens must be an int >= 1, got {k!r}")
+            config = DSparkConfig.from_hf(hf)
+            if max(config.taps) >= layers:
+                # its checkpoint names the last layer's output, HF's hidden_states[L], which is after the final norm;
+                # a tap is the stream entering a layer, before it
+                raise ValueError(f"the DSpark drafter reads target layer {max(config.taps) - 1}'s output, the last "
+                                 "layer's, which it was trained on after the final norm; taps read the stream before "
+                                 "it")
+            self._check_joins("DSpark", config)
+            return DSpark(config, k, **where)
+        from mstar.model.components.eagle3 import Eagle3, Eagle3Config, default_taps
+
+        config = Eagle3Config.from_hf(hf)
+        k = draft.get("num_draft_tokens")
+        if k is None:
+            k = config.trained_depth
+        if type(k) is not int or k < 1:
+            raise ValueError(
+                f"draft.num_draft_tokens must be an int >= 1 (or omitted where the checkpoint names "
+                f"speculative_tokens), got {k!r}"
+            )
+        taps = config.taps or default_taps(layers)
+        if not all(0 <= tap < layers for tap in taps):
+            raise ValueError(f"the EAGLE-3 drafter reads the streams entering target layers {list(taps)}, and the "
+                             f"target has {layers}")
+        self._check_joins("EAGLE-3", config)
+        return Eagle3(config, k, taps, **where)
+
+    def _check_joins(self, name: str, drafter) -> None:
+        """Refuse a drafter whose layers can't join the target's array, which has one entry shape, one query width
+        and one RoPE, or that doesn't draft in the target's vocabulary from the target's streams."""
         cfg = self.config
-        if max(dspark.taps) >= cfg.num_hidden_layers:
-            # its checkpoint names the last layer's output, HF's hidden_states[L], which is after the final norm;
-            # a tap is the stream entering a layer, before it
-            raise ValueError(f"the DSpark drafter reads target layer {max(dspark.taps) - 1}'s output, the last "
-                             "layer's, which it was trained on after the final norm; taps read the stream before it")
-        # its layers join the target's array, which has one entry shape, one query width and one RoPE, and it drafts
-        # in the target's vocabulary from the target's streams
         mismatched = {
-            name: (theirs, ours) for name, theirs, ours in (
-                ("num_key_value_heads", dspark.num_key_value_heads, cfg.num_key_value_heads),
-                ("head_dim", dspark.head_dim, cfg.head_dim),
-                ("num_attention_heads", dspark.num_attention_heads, cfg.num_attention_heads),
-                ("rope_theta", dspark.rope_theta, cfg.rope_theta),
-                ("vocab_size", dspark.vocab_size, cfg.vocab_size),
-                ("target_hidden_size", dspark.target_hidden_size, cfg.hidden_size),
+            field: (theirs, ours) for field, theirs, ours in (
+                ("num_key_value_heads", drafter.num_key_value_heads, cfg.num_key_value_heads),
+                ("head_dim", drafter.head_dim, cfg.head_dim),
+                ("num_attention_heads", drafter.num_attention_heads, cfg.num_attention_heads),
+                ("rope_theta", drafter.rope_theta, cfg.rope_theta),
+                ("vocab_size", drafter.vocab_size, cfg.vocab_size),
+                ("target_hidden_size", drafter.target_hidden_size, cfg.hidden_size),
             ) if theirs != ours
         }
         if mismatched:
-            raise ValueError(f"the DSpark drafter's layers can't join the target's array: (drafter, target) "
+            raise ValueError(f"the {name} drafter's layers can't join the target's array: (drafter, target) "
                              f"{mismatched}")
-        # `checkpoint_dir`, where the block's `model` resolved, is what the weights load from and what the prefix
-        # root names (`extra_checkpoints`)
-        return DSpark(dspark, k, checkpoint=draft["model"], checkpoint_dir=str(directory), cache_dir=self.cache_dir)
 
     @property
     def _k(self) -> int:
         """The drafts a verify step checks; 0 without a drafter."""
-        return 0 if self.dspark is None else self.dspark.k
+        return 0 if self.drafter is None else self.drafter.k
+
+    @property
+    def _seeded(self) -> bool:
+        """Whether the drafter carries a seed between steps beside its layers' entries (EAGLE-3)."""
+        return self.draft_method == EAGLE3
 
     @functools.cached_property
     def tokenizer(self):
@@ -148,33 +197,61 @@ class Qwen3Model(DeclaredDecoderModel):
         target = frozenset(range(cfg.num_hidden_layers))
         attend = Attend(q_heads=cfg.num_attention_heads)
         reads = {ATTN: Read(mask=Causal(), op=attend, layers=target)}
-        layers = target
+        layers, lookahead, seed = target, 0, []
         if k:
-            # the drafter's layers follow the target's. Its propose pass reads its block of scratch entries both
-            # ways, but the last; the entries it keeps are the context, which depends on its position alone
-            drafter = frozenset(range(cfg.num_hidden_layers, cfg.num_hidden_layers + self.dspark.config.num_layers))
+            # the drafter's layers follow the target's
+            drafter = frozenset(range(cfg.num_hidden_layers, cfg.num_hidden_layers + self.drafter.num_layers))
             layers = target | drafter
+            # how far past its position a drafter's entry reads: DSpark's context at a position projects the taps
+            # there, and EAGLE-3's layer reads the next token too
+            lookahead = self.drafter.lookahead
+        if k and not self._seeded:
+            # DSpark's propose pass reads its block of scratch entries both ways, but the last
             reads[DRAFT] = Read(
                 mask=DraftBlock(hide_last=1), op=attend, layers=drafter, walks=frozenset({"decode"}),
                 scratch_only=True,
             )
+        elif k:
+            if self.get_chunking_policies():
+                # a chunk's last row would read the next chunk's first token, which its step doesn't hold
+                raise ValueError("EAGLE-3 drafts on a node that prefills each prompt in one step; this one chunks "
+                                 "prompts")
+            # EAGLE-3's layer reads causally, as the target's do, and its output at each row's last kept position
+            # seeds the next verify step. Each prompt's last step writes it whole, so a prefix hit restores nothing
+            reads[ATTN] = Read(mask=Causal(), op=attend, layers=layers)
+            seed = [Value(
+                DRAFT_SEED, nodes=nodes, layers=frozenset({0}),
+                entry=Entry({"hidden": TensorType((self.drafter.config.hidden_size,), dtype=None)}),
+                prefill_rewrites=True,
+            )]
         return [
             Array(
                 KV_CACHE, nodes=nodes, layers=layers,
                 entry=KVEntry(heads=cfg.num_key_value_heads, head_dim=cfg.head_dim),
                 max_len=cfg.max_position_embeddings, positions=Positions(rope=Rope(theta=cfg.rope_theta)),
-                reads=reads, verify_span=k + 1,
+                reads=reads, verify_span=k + 1, lookahead=lookahead,
             ),
             # a verify step draws once per row and can't penalize each draft by the ones before it
             Sampler(
                 SAMPLER, nodes=nodes, vocab_size=cfg.vocab_size, penalty=not k, verify=k,
                 min_p=self._sampler_spec(cfg.vocab_size).enable_min_p,
             ),
+            *seed,
         ]
 
     def kernel_settings(self) -> dict[str, dict[str, Any]]:
         # a drafting node runs no mixed step, whose decode rows would be verify rows
-        return {ATTN: {"splits": () if self._k else (MIXED_SPLIT,)}}
+        settings = {ATTN: {"splits": () if self._k else (MIXED_SPLIT,)}}
+        if self._seeded:
+            # each request's seed sits beside its KV, so the seed pool admits every request the KV pool can
+            settings[DRAFT_SEED] = {"max_slots_of": KV_CACHE}
+        return settings
+
+    def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
+        out = super().process_prompt(*args, **kwargs)
+        if self._seeded:
+            out.metadata["state_layout"] = {**out.metadata["state_layout"], DRAFT_SEED: {"main": Layout()}}
+        return out
 
     def kv_labels(self) -> dict[str, dict[str, KVLabel]]:
         if not self._k:
@@ -185,8 +262,8 @@ class Qwen3Model(DeclaredDecoderModel):
         )}}
 
     def extra_checkpoints(self) -> tuple[str, ...]:
-        # a cached prompt page holds the drafter's context too
-        return () if self.dspark is None else (self.dspark.checkpoint_dir,)
+        # a cached prompt page holds the drafter's entries too
+        return () if self.drafter is None else (self.drafter.checkpoint_dir,)
 
     def _prompt_ids(
         self, parts: list[PromptPart], raw: dict[str, list[torch.Tensor]], **kwargs,
@@ -241,9 +318,9 @@ class Qwen3Model(DeclaredDecoderModel):
         )
         lm.requires_grad_(False).eval()
         drafter = None
-        if self.dspark is not None:
+        if self.drafter is not None:
             drafter = self.build_drafter(device, tp_group, precision)
-            self.dspark.load(drafter, device=torch.device(device), target=lm)
+            self.drafter.load(drafter, device=torch.device(device), target=lm)
         return self.make_submodule(lm, drafter)
 
     def build_lm(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
@@ -258,9 +335,9 @@ class Qwen3Model(DeclaredDecoderModel):
     def build_drafter(self, device, tp_group=None, precision: NodePrecision = NodePrecision(torch.bfloat16)):
         """The drafter the draft block names on ``device`` in ``precision``'s dtypes, its layers after the target's in
         the array, weights unset."""
-        return self.dspark.build(
+        return self.drafter.build(
             array=KV_CACHE, first_layer=self.config.num_hidden_layers, device=torch.device(device),
-            precision=precision, comm_group=tp_group,
+            precision=precision, comm_group=tp_group, **({"seed": DRAFT_SEED} if self._seeded else {}),
         )
 
     def make_submodule(self, lm, drafter=None) -> NodeSubmodule:
