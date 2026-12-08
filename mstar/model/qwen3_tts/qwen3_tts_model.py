@@ -474,6 +474,9 @@ class Qwen3TTSModel(Model):
         # bit for bit. bfloat16 is not faster on B300: cuDNN's heuristics run
         # several of its convs on a kernel without tensor cores.
         self.codec_dtype = codec_dtype(kwargs.get("codec_dtype", "float32"))
+        # Server-init knob: the codec's capture batch sizes (default
+        # ``CodecSubmodule.CAPTURE_BATCH_SIZES``); see ``CodecSubmodule.__init__``.
+        self.codec_capture_batch_sizes = kwargs.get("codec_capture_batch_sizes")
         # Server-init knob: opt-in AudioSeal watermark on the codec's output
         # (``mstar.model.audio_watermark``), marked inside the codec's step.
         # Checked here so a missing package fails the server at startup, not at
@@ -1344,7 +1347,9 @@ class Qwen3TTSModel(Model):
             decoder.to(dtype=self.codec_dtype)
         watermark = self.audio_watermark
         watermarker = AudioSealWatermarker.build(watermark, device) if watermark.enabled else None
-        return CodecSubmodule(decoder, self.config, watermarker=watermarker)
+        return CodecSubmodule(
+            decoder, self.config, watermarker=watermarker, capture_batch_sizes=self.codec_capture_batch_sizes,
+        )
 
     def _create_ref_encoder_submodule(
         self, device: str, precision: NodePrecision = NodePrecision(None),

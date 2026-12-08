@@ -3094,3 +3094,12 @@ def test_qwen3_tts_reference_clip_of_more_than_two_axes_is_refused():
 
     with pytest.raises(ValueError, match="channels, samples"):
         mono_samples(torch.zeros(1, 2, 100))
+
+
+def test_codec_captures_the_sizes_a_deployment_asks_for():
+    config = _tiny_model_config()
+    assert CodecSubmodule(_FakeCodecDecoder(4), config).CAPTURE_BATCH_SIZES == [1, 2, 4, 8, 16, 32]
+    sizes = [1, 2, 4, 8, 12, 16, 24, 32]
+    submodule = CodecSubmodule(_FakeCodecDecoder(4), config, capture_batch_sizes=list(reversed(sizes)))
+    configs = submodule.get_accelerator_graph_configs(torch.device("cpu"))
+    assert configs and all(c.capture_batch_sizes == sizes for c in configs)
