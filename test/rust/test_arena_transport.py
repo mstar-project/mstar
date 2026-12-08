@@ -299,11 +299,11 @@ def test_a_budget_is_split_among_arenas_and_a_spill_share(budget_mib, entities, 
     assert arena._default_sizing(budget_mib << 20, entities) == sizes
 
 
-def test_the_plan_counts_the_api_server_and_each_arena_worker(monkeypatch, fake_rocm):
+def test_the_plan_counts_the_api_server_and_each_arena_worker(monkeypatch, fake_xpu):
     arena = _fake_dev_shm(monkeypatch, 1024)
     arena.export_arena_plan(["cpu"] * 8)
     assert os.environ[arena.ARENA_PLAN_ENV] == "64x1"  # 1024 MiB // (8 + 1 + 1)
-    arena.export_arena_plan(["cuda:0", "cuda:1"])  # ROCm workers send by files
+    arena.export_arena_plan(["cuda:0", "cuda:1"])  # XPU workers send by files
     assert os.environ[arena.ARENA_PLAN_ENV] == "256x2"  # 1024 MiB // (1 + 1)
     arena.export_arena_plan(None)  # no deployment config
     assert arena.ARENA_PLAN_ENV not in os.environ
@@ -484,7 +484,7 @@ def fake_xpu(monkeypatch):
     from mstar import platforms
     from mstar.platforms import XpuPlatform, resolve_platform
 
-    monkeypatch.setattr(platforms, "resolve_platform", lambda: XpuPlatform())
+    monkeypatch.setattr(platforms, "resolve_platform", XpuPlatform)
     yield
     resolve_platform.cache_clear()
 
