@@ -8,6 +8,7 @@ windows, frames and deepstack outputs, with no flash_attn anywhere.
 """
 from __future__ import annotations
 
+import math
 import sys
 from contextlib import contextmanager
 from types import SimpleNamespace
@@ -52,7 +53,7 @@ from mstar.model.qwen3_omni.config import (  # noqa: E402
     Qwen3OmniModelConfig,
     VisionEncoderConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import Qwen3OmniModel  # noqa: E402
+from mstar.model.qwen3_omni.qwen3_omni_model import VISION_GRID, Qwen3OmniModel  # noqa: E402
 from mstar.model.qwen3_omni.submodules import AudioEncoderSubmodule, VisionEncoderSubmodule  # noqa: E402
 from mstar.model.utils import check_loaded  # noqa: E402
 
@@ -117,8 +118,8 @@ def _engine_inputs(rids):
     return SimpleNamespace(request_ids=list(rids), piecewise_runners={}, piecewise_leases={}, step=object())
 
 
-def _fwd(rid="r"):
-    return SimpleNamespace(request_id=rid)
+def _fwd(rid="r", grid=None):
+    return SimpleNamespace(request_id=rid, step_metadata={} if grid is None else {VISION_GRID: grid})
 
 
 @pytest.fixture(scope="module")
@@ -239,20 +240,20 @@ class RegionRunner:
 
 @pytest.mark.parametrize("replayed", [False, True], ids=["eager", "replayed"])
 @pytest.mark.parametrize(
-    "grid", [[[1, 4, 6]], [[3, 4, 4]], [[1, 2, 2], [1, 4, 4]]], ids=["image", "video", "two_images"],
+    "grid", [[1, 4, 6], [3, 4, 4]], ids=["image", "video"],
 )
 def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
     """One segment per frame, and the merged embeddings and every deepstack
     feature match HF's encoder, with the block loop run eagerly or read off
     the captured region's outputs."""
     hf, sub, ragged = vision_pair
-    grid_thw = torch.tensor(grid)
+    t, h, w = grid
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
-    pixels = torch.randn(int(grid_thw.prod(-1).sum()), patch_numel)
-    row = sub.prepare_inputs("prefill_vision", _fwd(), {"pixel_values": [pixels], "image_grid_thw": [grid_thw]})
+    pixels = torch.randn(t * h * w, patch_numel)
+    row = sub.prepare_inputs("prefill_vision", _fwd(grid=grid), {"pixel_values": [pixels]})
     assert row.input_seq_len == pixels.shape[0]
     step = sub.declare_step("prefill_vision", ["v"], [row])
-    assert [s.span for s in step.segments] == [h * w for t, h, w in grid for _ in range(t)]
+    assert [s.span for s in step.segments] == [h * w] * t
     assert set(step.state) == {VISION_TOKENS}
     ragged.plan(step)
     with torch.no_grad(), _opened(sub, step, "v"):
@@ -261,7 +262,7 @@ def test_vision_frames_and_deepstack_match_hf(vision_pair, grid, replayed):
         if replayed:
             engine_inputs.piecewise_leases = {VISION_BLOCK_LOOP: object()}
         out = sub.forward("prefill_vision", engine_inputs, **sub.preprocess("prefill_vision", None, [row]))
-        want = hf(pixels, grid_thw=grid_thw)
+        want = hf(pixels, grid_thw=torch.tensor([grid]))
     # one replay of the request's frames when leased, none otherwise
     assert [(c["request_ids"], c["seq_lens"]) for c in runner.calls] == (
         [(["v"], [s.span for s in step.segments])] if replayed else []
@@ -279,10 +280,10 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
     tower with deepstack adds."""
     hf, sub, ragged = vision_pair
     patch_numel = 3 * VISION["temporal_patch_size"] * VISION["patch_size"] ** 2
-    grids = [torch.tensor([[1, 4, 6]]), torch.tensor([[1, 2, 2], [1, 4, 4]])]
-    pixels = [torch.randn(int(g.prod(-1).sum()), patch_numel) for g in grids]
+    grids = [[1, 4, 6], [3, 4, 4]]
+    pixels = [torch.randn(math.prod(g), patch_numel) for g in grids]
     rows = [
-        sub.prepare_inputs("prefill_vision", _fwd(), {"pixel_values": [p], "image_grid_thw": [g]})
+        sub.prepare_inputs("prefill_vision", _fwd(grid=g), {"pixel_values": [p]})
         for p, g in zip(pixels, grids, strict=True)
     ]
     step = sub.declare_step("prefill_vision", ["a", "b"], rows)
@@ -291,7 +292,7 @@ def test_two_requests_in_one_vision_step_each_get_their_rows(vision_pair):
         packed = sub.preprocess("prefill_vision", None, rows)
         out = sub.forward_batched("prefill_vision", _engine_inputs("ab"), **packed)
         for rid, p, g in zip("ab", pixels, grids, strict=True):
-            want = hf(p, grid_thw=g)
+            want = hf(p, grid_thw=torch.tensor([g]))
             torch.testing.assert_close(out[rid]["vision_embeds"][0], want.pooler_output, atol=1e-4, rtol=1e-4)
             for got, ref in zip(out[rid]["deepstack"], want.deepstack_features, strict=True):
                 torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)

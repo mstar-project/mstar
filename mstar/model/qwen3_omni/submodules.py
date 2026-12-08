@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import functools
 import logging
+import math
 from collections.abc import Mapping, Sequence
 from dataclasses import replace
 from typing import Any
@@ -77,7 +78,12 @@ from mstar.model.qwen3_omni.config import (
     VISION_TOKENS,
     Qwen3OmniModelConfig,
 )
-from mstar.model.qwen3_omni.qwen3_omni_model import TEXT_BEFORE, image_span
+from mstar.model.qwen3_omni.qwen3_omni_model import (
+    SECONDS_PER_GRID,
+    TEXT_BEFORE,
+    VISION_GRID,
+    image_span,
+)
 from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
@@ -197,17 +203,12 @@ class VisionEncoderSubmodule(PackedBlockLoopEncoder):
         inputs: NameToTensorList,
         **kwargs
     ) -> NodeInputs:
-        """``pixel_values`` and ``image_grid_thw`` come from
-        ``Qwen3OmniModel.process_prompt`` (a video walk maps its
-        ``pixel_values_videos`` / ``video_grid_thw`` onto them)."""
+        """``pixel_values`` come from ``Qwen3OmniModel.process_prompt`` (a video
+        walk maps its ``pixel_values_videos`` onto them), and the grid from the
+        step's metadata."""
         device = self.get_device()
         merge = self.config.spatial_merge_size
-        # (num_images, 3): a single image's grid arrives as a bare [t, h, w]
-        grid = [
-            (int(t), int(h), int(w))
-            for g in inputs["image_grid_thw"]
-            for t, h, w in g.reshape(-1, 3).tolist()
-        ]
+        grid = [tuple(fwd_info.step_metadata[VISION_GRID])]
         # Built here, not in the forward, so the tower reads nothing off the host;
         # and built on the host, as Qwen3.5's encoder does: on the device, the
         # grid upload and the per-patch index maths each block on the stream.
@@ -423,38 +424,29 @@ class ThinkerSubmodule(ARNodeSubmodule):
             mm_mask = self._media_mask(vision_len, fwd_info)
 
             wrapped_embeds = self._wrap_vision_input(vision_embeds)
-            # Vision tokens use spatial 3D positions (temporal constant,
-            # h/w from the spatial grid after merging).  If a proper
-            # ``image_grid_thw`` is available, use ``get_rope_index_vision``;
-            # otherwise fall back to a 1-D sequence (test path)
-            grid_thw = inputs.get("image_grid_thw", [None])[0]
-            assert vision_len == int(grid_thw.prod()) // self.config.vision.spatial_merge_size ** 2, (
+            # the grid is a host value (`VISION_GRIDS`), so the positions are built on the host and copied once
+            grid = fwd_info.step_metadata[VISION_GRID]
+            seconds_per_grid = fwd_info.step_metadata.get(SECONDS_PER_GRID)
+            merge = self.config.vision.spatial_merge_size
+            assert vision_len == math.prod(grid) // merge ** 2, (
                 f"the vision encoder gave {vision_len} rows, where the layout counts the grid's merged patches"
             )
-            seconds_per_grid = inputs.get("video_second_per_grid", [])
-            seconds_per_grid = seconds_per_grid[0].item() if seconds_per_grid else None
             media_pos = start_pos + before.shape[0]
             vision_pos_ids = get_rope_index_vision(
-                grid_thw.to(device),
+                grid,
                 media_pos + 1,  # leave room for the BOS token
                 position_id_per_seconds=self.config.thinker.position_id_per_seconds,
-                device=device,
-                spatial_merge_size=self.config.vision.spatial_merge_size,
-                seconds_per_grid=seconds_per_grid
+                spatial_merge_size=merge,
+                seconds_per_grid=seconds_per_grid,
             )
-
-            # Sentinel token positions (text-like).
-            start_pos_ids = get_rope_index_text(1, media_pos, device)
             if seconds_per_grid is None:
                 # Use the prompt layout's helper, so the cache and this walk move the position by the same amount.
-                end_pos_base = media_pos + image_span(grid_thw, self.config.vision.spatial_merge_size).advance - 1
+                end_pos_base = media_pos + image_span(grid, merge).advance - 1
             else:
-                end_pos_base = float(vision_pos_ids.max().item()) + 1
-            end_pos_ids = get_rope_index_text(1, end_pos_base, device)
-
-            pos_ids = torch.cat(
-                [start_pos_ids, vision_pos_ids, end_pos_ids], dim=1
-            )
+                end_pos_base = float(vision_pos_ids.max()) + 1
+            pos_ids = to_device_nonblocking(torch.cat(
+                [get_rope_index_text(1, media_pos), vision_pos_ids, get_rope_index_text(1, end_pos_base)], dim=1,
+            ), device)
 
             # Next MRoPE position after this vision block is ``end_pos_base
             # + 1`` (one past the EOS token). A commit advances positions by
