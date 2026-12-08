@@ -8,7 +8,8 @@ competes only when its output is within the implementation's tolerance of the sa
 its default tiles (the reference), which allows bf16 accumulation-order noise. On AMD GPUs the
 tiles run at two stages with one to eight warps, and the best few tiles of each GEMM and
 BLOCK_SIZE_M are timed again across Triton's HIP compiler options (waves_per_eu,
-matrix_instr_nonkdim, kpack), which ride in the row's config.
+matrix_instr_nonkdim, kpack), which ride in the row's config. kpack only from torch 2.12: before,
+a compiled launch can't take it, so no launch does and the sweep doesn't search it.
 """
 from __future__ import annotations
 
@@ -29,8 +30,10 @@ from mstar.utils.fused_moe.kernels import MOE_GEMM, get_default_config, invoke_f
 # Decode batch sizes, then prefill chunk sizes; a row takes the counts up to its bucket.
 DEFAULT_BUCKETS = (1, 2, 4, 8, 16, 24, 32, 48, 64, 96, 128, 256, 512, 1024, 2048, 4096)
 DECODE_MAX = 128
-# Triton's HIP compiler options, swept for the best tiles on AMD GPUs
-AMD_OPTIONS = {"waves_per_eu": (0, 1, 2, 4), "matrix_instr_nonkdim": (16, 32), "kpack": (1, 2)}
+# The values swept for the best tiles on AMD GPUs of each HIP compiler option a row carries, in
+# kernels.HIP_OPTIONS' order (waves_per_eu, matrix_instr_nonkdim, kpack); one more option there
+# fails here until it has its values
+AMD_OPTIONS = dict(zip(kernels.HIP_OPTIONS, ((0, 1, 2, 4), (16, 32), (1, 2)), strict=True))
 AMD_SWEPT_TILES = 3  # per GEMM and BLOCK_SIZE_M
 
 
@@ -58,10 +61,13 @@ def candidates(m: int, top_k: int, quick: bool = False, amd: bool | None = None)
 
 
 def amd_variants(cfg: Mapping) -> Iterator[dict]:
-    """``cfg`` under each combination of the HIP options its tiles allow."""
-    for waves, nonk, kpack in itertools.product(*AMD_OPTIONS.values()):
-        if nonk <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]):
-            yield {**cfg, "waves_per_eu": waves, "matrix_instr_nonkdim": nonk, "kpack": kpack}
+    """``cfg`` under each combination of the HIP options its tiles allow, but the ones a launch
+    drops on this torch (``kernels.DROPPED_HIP_OPTIONS``): timed, they would only add noise."""
+    names = [name for name in AMD_OPTIONS if name not in kernels.DROPPED_HIP_OPTIONS]
+    for values in itertools.product(*(AMD_OPTIONS[name] for name in names)):
+        variant = {**cfg, **dict(zip(names, values, strict=True))}
+        if variant["matrix_instr_nonkdim"] <= min(cfg["BLOCK_SIZE_M"], cfg["BLOCK_SIZE_N"]):
+            yield variant
 
 
 def as_row(up: Mapping, down: Mapping) -> Choice:
@@ -151,10 +157,12 @@ class MoeGemmSweep:
         current_us = pair_us(*self.tiles(current))
         default_us = pair_us(*self.tiles(default_choice))
         amd = current_platform.is_rocm()
-        # GEMM -> BLOCK_SIZE_M -> the fastest tiles, best first (several on AMD, for the option sweep)
+        # GEMM -> BLOCK_SIZE_M -> [(us, tiles)] of its fastest tiles, best first
         ranked: dict[str, dict[int, list[tuple[float, dict]]]] = {"up": {}, "down": {}}
-        # On AMD the plain tiles only seed the option sweep and never become a row: both GEMMs then
-        # carry HIP options that were timed for them (a row's "down" inherits the gate/up's keys).
+        # On AMD the plain tiles only seed the option sweep (the AMD_SWEPT_TILES fastest of each GEMM
+        # and BLOCK_SIZE_M) and are never the best candidate, whose two GEMMs each carry HIP options
+        # timed for that GEMM (a row's "down" inherits the gate/up's keys). What runs now, plain or
+        # not, keeps its bucket unless the best beats it (pick_row).
         seeds = {"up": {}, "down": {}} if amd else ranked
         tried = rejected = 0
 
@@ -175,10 +183,10 @@ class MoeGemmSweep:
                 consider(cfg, gemm, AMD_SWEPT_TILES if amd else 1, seeds)
         if amd:
             for gemm in gemms:
-                for top in list(seeds[gemm].values()):
-                    for _, cfg in list(top):
+                for top in seeds[gemm].values():
+                    for _, cfg in top:
                         for variant in amd_variants(cfg):
-                            consider(variant, gemm, AMD_SWEPT_TILES, ranked)
+                            consider(variant, gemm, 1, ranked)
         best = {gemm: {bm: top[0] for bm, top in by_bm.items()} for gemm, by_bm in ranked.items()}
         result = BucketResult(bucket=m, current=current, current_us=current_us, default_us=default_us,
                               best=None, best_us=float("nan"), timed=tried - rejected, rejected=rejected)
