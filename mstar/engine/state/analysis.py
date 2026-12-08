@@ -20,6 +20,7 @@ from mstar.engine.state.contract import (
     Block,
     BlockCausal,
     GatedDeltaNet,
+    KPoolTopK,
     Read,
     Sampler,
     Selected,
@@ -246,7 +247,7 @@ def _cross_read_problems(arrays: Sequence[Array]) -> list[str]:
 
 def _selected_problems(arrays: Sequence[Array]) -> list[str]:
     """A `Selected` read's picks index its own array's log, so the array ``of`` names holds an entry at each of its
-    positions, and only a `TopK` read picks them."""
+    positions, and only a `TopK` or `KPoolTopK` read picks them."""
     by_name = {array.name: array for array in arrays}
     problems: list[str] = []
     for array in arrays:
@@ -263,8 +264,9 @@ def _selected_problems(arrays: Sequence[Array]) -> list[str]:
             if differ:
                 problems.append(f"{where}: Array {keys.name!r} has other {', '.join(differ)}, and it holds an entry at "
                                 "each position the picks name")
-            if not keys.reads or any(not isinstance(other.op, TopK) for other in keys.reads.values()):
-                problems.append(f"{where}: Array {keys.name!r} has a read other than TopK, the read that picks")
+            if not keys.reads or any(not isinstance(other.op, TopK | KPoolTopK) for other in keys.reads.values()):
+                problems.append(f"{where}: Array {keys.name!r} has a read other than TopK or KPoolTopK, the reads "
+                                "that pick")
     return problems
 
 

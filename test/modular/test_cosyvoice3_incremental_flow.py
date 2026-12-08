@@ -8,6 +8,7 @@ streaming solve, and with itself cut into other hops.
 
 from __future__ import annotations
 
+import logging
 from types import SimpleNamespace
 
 import numpy as np
@@ -282,9 +283,11 @@ def test_a_budget_no_capture_or_page_holds_is_refused(tmp_path, monkeypatch, kwa
         _model(tmp_path, monkeypatch, **kwargs)
 
 
-def test_a_pool_too_small_for_the_requests_is_refused(tmp_path, monkeypatch):
+def test_a_pool_too_small_for_a_request_is_refused(tmp_path, monkeypatch):
+    """The flow has no rebuild and its pool no host pages, so a request reserves its pages at admission and the pool
+    needs to hold one, whatever the cap."""
     model = _model(tmp_path, monkeypatch)
-    pages = model._flow_kv_pages(4)
+    pages = model._flow_kv_pages(1)
     config = {
         "model": "cosyvoice3",
         "max_concurrent_requests": 4,
@@ -296,14 +299,16 @@ def test_a_pool_too_small_for_the_requests_is_refused(tmp_path, monkeypatch):
     model.validate_config_yaml(config, "test.yaml")
 
 
-def test_without_an_override_the_cap_is_checked_against_the_default_pool(tmp_path, monkeypatch):
+def test_without_an_override_the_cap_is_checked_against_the_default_pool(tmp_path, monkeypatch, caplog):
     model = _model(tmp_path, monkeypatch)
     from mstar.model.cosyvoice3.cosyvoice3_model import DEFAULT_FLOW_REQUESTS
 
+    caplog.set_level(logging.INFO)
     config = {"model": "cosyvoice3", "max_concurrent_requests": DEFAULT_FLOW_REQUESTS}
     model.validate_config_yaml(config, "test.yaml")
-    with pytest.raises(ValueError, match="pages of resources.flow_kv"):
-        model.validate_config_yaml({**config, "max_concurrent_requests": DEFAULT_FLOW_REQUESTS + 1}, "test.yaml")
+    assert "wait there for pages" not in caplog.text
+    model.validate_config_yaml({**config, "max_concurrent_requests": DEFAULT_FLOW_REQUESTS + 1}, "test.yaml")
+    assert "resources.flow_kv holds fewer" in caplog.text
 
 
 # -- the region against the real resources ------------------------------------------------

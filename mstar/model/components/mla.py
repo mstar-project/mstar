@@ -181,7 +181,9 @@ class MLAAttention(nn.Module):
         if v is not None:
             return add_read(self.state, self.layer, q, keep=keep, k=k, v=v)
         if q_pe is None:
-            return add_read(self.state, self.layer, q, keep=keep, ckv=k)
+            # a holed array's read takes no picks, so a layer that picks none passes none
+            picks = {} if selected is None else {"selected": selected}
+            return add_read(self.state, self.layer, q, keep=keep, ckv=k, **picks)
         ckv, kpe = k[:, :self.kv_lora_rank], k[:, self.kv_lora_rank:]
         return add_read(self.state, self.layer, q, keep=keep, ckv=ckv, kpe=kpe, q_pe=q_pe, selected=selected)
 

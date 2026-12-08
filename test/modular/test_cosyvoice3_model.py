@@ -15,6 +15,7 @@ import base64
 import http.client
 import importlib.util
 import io
+import logging
 import math
 import urllib.error
 from dataclasses import asdict
@@ -209,7 +210,8 @@ def test_config_matches_the_checkpoint_geometry():
     assert (s.top_p, s.top_k, s.ras_window, s.ras_tau) == (0.8, 25, 10, 0.1)
 
 
-def test_registry_yaml_and_adapter_agree(model):
+def test_registry_yaml_and_adapter_agree(model, caplog):
+    caplog.set_level(logging.INFO)
     assert get_model_class("cosyvoice3") is CosyVoice3Model
     assert HF_MODELS["cosyvoice3"]["model_path_hf"] == "FunAudioLLM/Fun-CosyVoice3-0.5B-2512"
     deployment = yaml.safe_load(CONFIG_PATH.read_text())
@@ -220,7 +222,12 @@ def test_registry_yaml_and_adapter_agree(model):
     assert walks == set(model.get_graph_walk_graphs())
     assert deployment["max_seq_len"] == model._max_seq_len()
     model.validate_config_yaml(deployment, str(CONFIG_PATH))
-    with pytest.raises(ValueError, match="pages"):
+    assert "wait there for pages" not in caplog.text
+    # past what the page pools hold at full length, requests reserve their pages at admission and wait there
+    model.validate_config_yaml({**deployment, "max_concurrent_requests": 48}, str(CONFIG_PATH))
+    assert "wait there for pages" in caplog.text
+    # a slot pool still holds every request
+    with pytest.raises(ValueError, match="resources.flow_tails"):
         model.validate_config_yaml({**deployment, "max_concurrent_requests": 64}, str(CONFIG_PATH))
     # a pool left at its declared page size
     model.validate_config_yaml({**deployment, "resources": {"lm_kv": {"max_num_pages": 1792}}}, str(CONFIG_PATH))
@@ -233,7 +240,7 @@ def test_registry_yaml_and_adapter_agree(model):
     # a malformed key is EngineManager's to report, and the pool checks still run past it
     for malformed in ([64], {"flow": "solve_new_frames_x"}):
         model.validate_config_yaml({**deployment, "prefill_token_buckets": malformed}, str(CONFIG_PATH))
-    with pytest.raises(ValueError, match="pages"):
+    with pytest.raises(ValueError, match="resources.flow_tails"):
         model.validate_config_yaml(
             {**deployment, "prefill_token_buckets": {"flow": 64}, "max_concurrent_requests": 64}, str(CONFIG_PATH),
         )

@@ -220,13 +220,11 @@ def _conductor_process_target(
     # Pi05's action_horizon for the DROID benchmark variant) without code
     # changes per model. Backward compatible: missing section → empty dict,
     # so existing configs see identical behavior.
-    import yaml as _yaml
-
     from mstar.conductor.conductor import Conductor
     from mstar.model.registry import get_model_class
+    from mstar.utils.config_yaml import load_config
     if model_config is None:
-        with open(config_path, "r") as _f:
-            model_config = _yaml.safe_load(_f) or {}
+        model_config = load_config(config_path)
     yaml_model_kwargs = model_config.get("model_kwargs", {}) or {}
     if yaml_model_kwargs:
         logging.getLogger(__name__).info(
@@ -3144,7 +3142,7 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 
 def main(argv: list[str] | None = None):
-    import yaml
+    from mstar.utils.config_yaml import load_config
 
     parser = serve_args.build_parser()
     args = serve_args.parse_args(parser, argv)
@@ -3163,8 +3161,7 @@ def main(argv: list[str] | None = None):
     # The Rust frontend gets the key explicitly.
     keep_api_key_from_children(api_key)
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
 
     try:
         _ws_max_size(config)  # here, not at the bind after the workers' compile
