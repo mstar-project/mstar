@@ -4551,7 +4551,7 @@ class KVManager(AttentionResource):
         arithmetically turns a non-finite value there into a NaN output:
         AITER's paged decode on MI300X did, on reused pages, when capture still
         ran on real ones."""
-        self.kv_cache.tensor.zero_()
+        self.kv_cache.zero_()
 
     def post_warmup_validate(self):
         """Assert ``num_free_pages``, and whether the worker moves requests, are identical across every rank of the

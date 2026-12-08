@@ -19,7 +19,7 @@ import torch
 
 from mstar.engine import engine as engine_mod
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import KVReqConfig, KVStep, PagedKVConfig
+from mstar.engine.resources.kv.config import AuxPlanes, KVReqConfig, KVStep, PagedKVConfig
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.kv.plan import SINK_PAGE
 from mstar.engine.resources.step import BucketKey, Segment, SlotLease, StepContext
@@ -143,3 +143,20 @@ def test_the_engine_clears_each_resource_once_after_every_node_has_captured(monk
     assert events == [
         "capture thinker", "capture talker", "clear", "warm compiles", "warm compiles", "validate",
     ]
+
+
+def test_after_capture_clears_aux_planes_too():
+    kv = KVManager(
+        cfg=PagedKVConfig(
+            num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64,
+            max_num_pages=POOL, page_size=PAGE,
+            aux_planes={"indexer": AuxPlanes(num_layers=1, width=4)},
+        ),
+        name="kv", joint_comm_group=None, transfer_engine_info=None,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    kv.kv_cache.aux["indexer"][0, SINK_PAGE].fill_(float("nan"))
+
+    kv.after_capture()
+
+    assert torch.equal(kv.kv_cache.aux["indexer"], torch.zeros_like(kv.kv_cache.aux["indexer"]))

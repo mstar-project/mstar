@@ -340,6 +340,12 @@ class KVCache:
         """One layer of the aux planes ``name``: [max_num_pages, page_size, width]."""
         return self.aux[name][layer_idx]
 
+    def zero_(self) -> None:
+        """Zero every page in the cache and its auxiliary planes."""
+        self.tensor.zero_()
+        for plane in self.aux.values():
+            plane.zero_()
+
     def write_aux(
         self, name: str, layer_idx: int, rows: torch.Tensor,
         page_idx: torch.Tensor, cache_idx: torch.Tensor,
