@@ -313,9 +313,8 @@ def _input_limits(walk_to_wgs: Mapping[str, list[WorkerGraph]]) -> Iterator[str]
 
 def _on_same_workers(wgs: list[WorkerGraph]) -> bool:
     """Whether every request runs all of these worker graphs on the same
-    workers: the conductor picks one replica for every node_group on the same
-    lockstep instances (``ReplicaRouter``), so they share those instances."""
-    return len({tuple(map(tuple, wg.replica_ranks)) for wg in wgs}) == 1
+    workers: one routing unit (``WorkerGraph.routing_unit``)."""
+    return len({wg.routing_unit for wg in wgs}) == 1
 
 
 def _stream_driven_walks(model: Model, walk_to_wgs: Mapping[str, list[WorkerGraph]]) -> Iterator[str]:

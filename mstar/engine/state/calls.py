@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING, Any, overload
 import torch
 
 from mstar.engine.resources.sampler.utils import FUSED_DRAW_MAX_VOCAB, FusedDrawArgs
-from mstar.engine.resources.step import Segment, StepHandle
+from mstar.engine.resources.step import PIECEWISE_WALK, Segment, StepHandle
 from mstar.engine.state.contract import (
     EMPTY,
     Array,
@@ -27,7 +27,9 @@ from mstar.engine.state.contract import (
     Reached,
     Sampler,
     SeqShard,
+    read_layers,
 )
+from mstar.engine.verify_cut import SpecCounts
 
 if TYPE_CHECKING:
     from mstar.engine.state.state_op import StateOp
@@ -114,6 +116,11 @@ class ArrayHandle(StepHandle):
         self._pool_layer = pool_layers(array)
         # replaced by the run of the array's verify entry, where its storage binds one
         self.verify = VerifyRun(self)
+        # each layer a scratch-only read reads, with its key; analysis keeps a layer's reads scratch-only on every
+        # walk or on none
+        self._scratch_reads = {
+            layer: key for key, read in array.reads.items() if read.scratch_only for layer in read_layers(array, read)
+        }
 
         # This step's segments, and its calls, checked in eager steps and at capture.
         # `_held` is the k and v an add left for `_held_layer`'s read, on a kernel that takes them there.
@@ -172,6 +179,10 @@ class ArrayHandle(StepHandle):
         if declared.host:
             self._check_host_writes(declared, step.ctx)
         self.verify.begin(declared, self._segments, step.ctx)
+        if declared.eager_add and step.ctx.resident is not None:
+            # a replay skips the step's checks, and the capture's declaration may not have set it
+            raise self._refusal("a resident step sets eager_add, and its calls outside the graph would address the "
+                                "host's last plan, another step's")
         if step.ctx.replays:
             return
         self._check_step(declared, self._segments, step.ctx)
@@ -283,6 +294,9 @@ class ArrayHandle(StepHandle):
             _positions(self, "a step sets advance or position_ids, and the array declares no positions")
         if declared.eager_add and not self.takes_eager_add:
             raise self._refusal("a step sets eager_add, and this array's calls run only in the forward")
+        if declared.eager_add and ctx.graph_walk == PIECEWISE_WALK:
+            # its replay counts its rows as given entries (`commit_step`), so nothing would check those calls ran
+            raise self._refusal("a region's step sets eager_add, and a region's calls run in its graph")
         if declared.starts and self.array.start_lengths is None:
             raise self._refusal("a step names starts, and the array declares no start_lengths")
         self._check_storage(declared, segments, ctx)
@@ -321,6 +335,11 @@ class ArrayHandle(StepHandle):
             raise self._refusal(f"read on layer {layer}, which the array doesn't declare")
         if self._held_layer not in (None, layer):
             raise self._refusal(f"a read on layer {layer} would take the add of layer {self._held_layer}")
+        # a kept add is the layer's last, so a layer in `_scratch` and not in `_kept` last added scratch
+        if layer in self._scratch_reads and (layer in self._kept or layer not in self._scratch):
+            raise self._refusal(f"a read on layer {layer} through reads[{self._scratch_reads[layer]!r}], which "
+                                "declares scratch_only, and the layer's latest add in the step isn't scratch "
+                                "(add(..., keep=False)), so it would see entries the step keeps")
         if layer not in self._scratch and layer not in self._kept:
             self._read_unwritten.add(layer)
         self._read.add(layer)
@@ -424,8 +443,9 @@ class ArrayHandle(StepHandle):
         """Whether ``op``'s fused kernel writes this array itself, in place of its reference running the calls."""
         return False
 
-    def fused_target(self, layer: int) -> Any:
-        """Record ``layer``'s add, which a fused op makes, and give where its kernel writes the step's entries."""
+    def fused_target(self, layer: int, keep: bool | None) -> Any:
+        """Record ``layer``'s add, which a fused op makes with ``keep`` as `add` takes it, and give where its kernel
+        writes the step's entries."""
         raise self._unsupported("fused_target")
 
     def _pages(self) -> torch.Tensor:
@@ -471,16 +491,19 @@ class ArrayHandle(StepHandle):
 
 
 class SamplerHandle(StepHandle):
-    """The calls on one declared sampler. Its rows are the step's, padding included."""
+    """The calls on one declared sampler. Its rows are the step's, padding included. ``spec``: a verifying sampler's
+    acceptance counts, which whoever cuts its verify rows counts them into (`SpecCounts`)."""
 
     def __init__(self, sampler: Sampler, resource: Any):
         self.sampler = sampler
         self.name = sampler.name
         self.resource = resource
+        self.spec = SpecCounts(", ".join(sorted(sampler.nodes)), sampler.verify) if sampler.verify else None
         self.rows = ()
         self._open = False
         self._drawn = 0
         self._fused = False
+        self._step = None  # the open step, whose arrays a `verify` settles
 
     def _refusal(self, cause: str) -> ValueError:
         return ValueError(f"Sampler {self.name!r}: {cause}")
@@ -492,6 +515,7 @@ class SamplerHandle(StepHandle):
         self.rows = step.ctx.padded_request_ids
         self._drawn = 0
         self._fused = False
+        self._step = step
 
     def check_step(self, step) -> None:
         # a step that keeps no row's sample may skip the kernel: an eager prefill short of its last chunk
@@ -508,6 +532,7 @@ class SamplerHandle(StepHandle):
     def end_step(self, step) -> None:
         self._open = False
         self._fused = False
+        self._step = None
 
 
 class ShardHandle(StepHandle):
@@ -687,8 +712,10 @@ def rope(
 
 
 def selects(h: ArrayHandle) -> bool:
-    """Whether some row of this step reaches more entries than ``h``'s `TopK` read picks, on the host. When none does,
-    each row's pick is its `Causal` reach, and the read can be skipped."""
+    """Whether this step picks through ``h``'s `TopK` read, on the host. An eager step does where some row reaches more
+    entries than the read picks; where none does, each row's pick is its `Causal` reach, and the read can be skipped. A
+    captured decode always picks, and a captured prefill does where its bucket holds more tokens than the read picks,
+    since a replay can't skip a read its capture ran."""
     h._check_open("selects")
     return h._selects()
 
@@ -713,6 +740,26 @@ def sample(s: SamplerHandle, logits: torch.Tensor) -> torch.Tensor:
     if s._drawn > s.sampler.draws:
         raise s._refusal(f"sample number {s._drawn} in one step, and draws is {s.sampler.draws}")
     return s.resource.sample(list(s.rows), logits=logits)
+
+
+@torch.compiler.disable
+def verify(s: SamplerHandle, logits: torch.Tensor, drafts: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Speculative sampling: each row's ``drafts`` ``[n, k]`` checked against the target's ``logits`` ``[n * (k + 1),
+    V]``, its block of the last token and the drafts, as `sample` would draw from each position. Returns the tokens
+    ``[n, k + 1]`` and the drafts accepted per row ``[n]``, the same on every rank: the row emits its first
+    ``accepted + 1`` tokens, and a verify step settles its arrays by ``accepted + 1``. One draw of the step's, advancing
+    each kept row's sampling state."""
+    if not s._open:
+        raise s._refusal("verify in a step that doesn't list the sampler")
+    if not s.sampler.verify:
+        raise s._refusal("verify on a sampler that declares no drafts to verify")
+    if not any(isinstance(declared, ArrayStep) and declared.verify for declared in s._step.state.values()):
+        # the rows' entries past what they keep would stay
+        raise s._refusal("verify in a step that runs no array's verify step")
+    s._drawn += 1
+    if s._drawn > s.sampler.draws:
+        raise s._refusal(f"draw number {s._drawn} in one step, and draws is {s.sampler.draws}")
+    return s.resource.verify(list(s.rows), logits, drafts)
 
 
 @torch.compiler.disable

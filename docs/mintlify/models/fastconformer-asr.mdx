@@ -3,63 +3,76 @@ title: "FastConformer ASR"
 description: "Choose between Canary, Canary-Qwen, Parakeet and Nemotron ASR."
 ---
 
-Choose `parakeet` for automatic transcription in 25 European languages, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` for a locale-prompted transcript.
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
 
-## Install and start {#serve}
+<RecipeSummary models={modelCards} page="/models/fastconformer-asr" />
 
-Each key has a one-GPU default. Canary-Qwen also downloads the `Qwen/Qwen3-1.7B` tokenizer. Make it available before an offline launch.
+Choose `parakeet` to transcribe 25 European languages without naming the language, `canary` for translation to or from English, `canary_qwen` for English speech, or `nemotron_asr` to name the locale you expect, such as `en-US`.
 
-### `canary` {#run-canary}
+<ModelGraphFigure
+  caption="Parakeet and Nemotron ASR"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "transcribe" }] },
+    { name: "transducer", role: "llm", keeps: ["LSTM state", "frame cursor"],
+      walks: [{ name: "transcribe", loop: "once per 64 steps", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "transducer" }]}
+/>
 
-Audio → text. The default `canary.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-1b-v2) use CC-BY-4.0.
+<AccordionGroup>
+<Accordion title="Graph for Canary">
+<ModelGraphFigure
+  caption="Canary"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "decoder", role: "llm", keeps: ["KV pages", "fixed encoder context", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "decoder" }]}
+/>
+</Accordion>
+<Accordion title="Graph for Canary-Qwen">
+<ModelGraphFigure
+  caption="Canary-Qwen"
+  nodes={[
+    { name: "audio_encoder", role: "enc", walks: [{ name: "prefill" }] },
+    { name: "llm", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "decode", loop: "once per token", out: "text" }] },
+  ]}
+  edges={[{ from: "audio_encoder", to: "llm" }]}
+/>
+</Accordion>
+</AccordionGroup>
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve canary
-```
+## Deploy {#serve}
 
-[Send the request](#transcribe).
+<a id="run-canary"></a>
+<a id="run-canary-qwen"></a>
+<a id="run-parakeet"></a>
+<a id="run-nemotron-asr"></a>
+<a id="configs"></a>
 
-### `canary_qwen` {#run-canary-qwen}
+<DeployCommand extra="asr" request="transcribe" checkpoints={[
+  {"key": "canary", "label": "canary-1b-v2", "anchor": "run-canary", "weights": "https://huggingface.co/nvidia/canary-1b-v2",
+   "configs": [{"file": "canary.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The decoder's KV caches set the cap.", "tested": "H200, Nov 2026"}]},
+  {"key": "canary_qwen", "label": "canary-qwen-2.5b", "anchor": "run-canary-qwen", "weights": "https://huggingface.co/nvidia/canary-qwen-2.5b", "note": "Canary-Qwen also downloads the Qwen/Qwen3-1.7B tokenizer, so make it available before an offline launch.",
+   "configs": [{"file": "canary_qwen.yaml", "gpus": 1, "name": "Default", "use": "Up to 64 concurrent requests. The KV cache, which takes about 15 GB, sets the cap."}]},
+  {"key": "parakeet", "label": "parakeet-tdt-0.6b-v3", "anchor": "run-parakeet", "weights": "https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3",
+   "configs": [{"file": "parakeet.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]},
+  {"key": "nemotron_asr", "label": "nemotron-3.5-asr-streaming-0.6b", "anchor": "run-nemotron-asr", "weights": "https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b",
+   "configs": [{"file": "nemotron_asr.yaml", "gpus": 1, "name": "Default", "use": "Up to 128 concurrent requests. The cap comes from resources.transducer_state.max_slots: 129.", "tested": "H200, Nov 2026"}]}
+]} />
 
-Audio → text. The default `canary_qwen.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/canary-qwen-2.5b) use CC-BY-4.0.
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve canary_qwen
-```
-
-[Send the request](#transcribe).
-
-### `parakeet` {#run-parakeet}
-
-Audio → text. The default `parakeet.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/parakeet-tdt-0.6b-v3) use CC-BY-4.0.
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve parakeet
-```
-
-[Send the request](#transcribe).
-
-### `nemotron_asr` {#run-nemotron-asr}
-
-Audio → text. The default `nemotron_asr.yaml` uses 1 GPU. The [weights](https://huggingface.co/nvidia/nemotron-3.5-asr-streaming-0.6b) use OpenMDW-1.1.
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[asr]"
-mstar serve nemotron_asr
-```
-
-[Send the request](#transcribe).
+Each config runs the audio encoder and the decoder on one GPU. Requests past the cap wait in a queue on the server. Startup refuses a cap the state pool cannot hold. A Canary request reserves its KV pages when it is admitted, and past what the caches hold, requests wait there. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
 
 ## Send a request {#request}
 
-Run either client example in a second terminal after `/health` returns 200.
-
 ### Transcribe a recording {#transcribe}
 
-Use a short English recording in `speech.wav` (under 30 seconds). For long files, the [transcription endpoint](/clients#transcription) applies the model’s windowing policy.
+Use a short English recording in `speech.wav` (under 30 seconds). The SDK example sends the clip as one `/generate` request without windowing, so a clip over the model's limit is refused ([Limits](#limits)). The curl example uses the [transcription endpoint](/clients#transcription), which cuts a long file into windows.
 
 **Python SDK**
 
@@ -77,33 +90,20 @@ curl -fsS http://localhost:8000/v1/audio/transcriptions \
   -F file=@speech.wav -F language=en -F response_format=text
 ```
 
-## Deployment configs {#configs}
-
-Each key ships one config with both nodes on one worker.
-
-| File | GPUs | Concurrency cap | Sized by |
-|---|---|---|---|
-| `canary.yaml` | 1 | 64 | The decoder's KV caches |
-| `canary_qwen.yaml` | 1 | 64 | The KV cache, which takes about 15 GB |
-| `parakeet.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
-| `nemotron_asr.yaml` | 1 | 128 | `resources.transducer_state.max_slots: 129` |
-
-Requests past the cap wait in the conductor. Startup refuses a cap the caches or state pool cannot hold. On a smaller GPU, lower `max_concurrent_requests` and `resources.kv_cache.max_num_pages` together for Canary-Qwen. For Parakeet and Nemotron ASR, `max_slots` is the cap plus one.
-
 ## Settings and defaults {#options}
 
 Request fields, the same on `/v1/audio/transcriptions` and in `/generate`'s `model_kwargs`:
 
 | Key | Field | Effect |
 |---|---|---|
-| `canary` | `language` | The speech's language, default `en`, one of the 25 Parakeet knows. |
+| `canary` | `language` | The speech's language, default `en`. One of the 25 codes listed under `parakeet` below. |
 | `canary` | `target_language` | Translation to or from English. The OpenAI route also takes `task=translate`, which means into English. |
 | `canary` | `punctuation` | Default `true`. |
 | `canary_qwen` | `instruction` | Replaces the trained instruction, "Transcribe the following:". |
-| `parakeet` | `language` | Optional. Must be one of bg, hr, cs, da, nl, en, et, fi, fr, de, el, hu, it, lv, lt, mt, pl, pt, ro, sk, sl, es, sv, ru, uk; the model detects the language either way. |
+| `parakeet` | `language` | Optional. Must be one of bg, hr, cs, da, nl, en, et, fi, fr, de, el, hu, it, lv, lt, mt, pl, pt, ro, sk, sl, es, sv, ru, uk. The model detects the language either way. |
 | `nemotron_asr` | `language` | The prompt: a locale from the checkpoint such as `en-US`, a bare code, or `auto` (default). |
-| `canary`, `canary_qwen` | `temperature` | Greedy unless above 0; `top_p` and `top_k` then apply. |
-| `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen; a larger value is refused. |
+| `canary`, `canary_qwen` | `temperature` | Greedy unless above 0, when `top_p` and `top_k` apply. |
+| `canary`, `canary_qwen` | `max_output_tokens` | At most 1014 on Canary and 1024 on Canary-Qwen. A larger value is refused. |
 
 Deployment `model_kwargs`:
 
@@ -114,9 +114,9 @@ Deployment `model_kwargs`:
 
 ## Limits {#limits}
 
-- One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip; the transcription route windows it.
-- No timestamps: `timestamp_granularities` is a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
+- One request holds up to 40.96 s on Canary and Canary-Qwen and 610 s on Parakeet and Nemotron ASR. `/generate` refuses a longer clip, and the transcription route windows it.
+- No timestamps: `timestamp_granularities` gets a 400, and a timed format gets one segment per window. The OpenAI `prompt` is dropped.
 - Canary-Qwen refuses any `language` other than English.
-- Request fields must have their documented types, or the request is a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
-- One GPU per deployment: both nodes share a rank, and there is no tensor parallelism.
+- Request fields must have their documented types, or the request gets a 400. `min_p` and `repetition_penalty` are refused on Canary and Canary-Qwen. Parakeet and Nemotron ASR decode greedily and log a sent `temperature` as ignored.
+- One GPU per deployment: the encoder and the decoder share it, and there is no tensor parallelism.
 - Uploads that `soundfile` cannot read, such as M4A and WebM, are decoded by `torchcodec`, which needs FFmpeg.

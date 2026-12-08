@@ -176,7 +176,12 @@ def validate_deployment(
             # a `resources:` block check_resources refuses turns no resource on
             specs = enabled_resources(model, config if resources_readable else {**config, "resources": None}, setup)
             if resources_readable:
-                problems += deployment_problems(model, config.get("resources") or {})
+                # each placed node's lockstep instance, as the engine sizes it (`Engine.load_model`)
+                instance = {} if deployment is None else {
+                    node: graph.instance_size
+                    for graph in deployment.worker_graphs for node in graph.section.get_nodes()
+                }
+                problems += deployment_problems(model, config.get("resources") or {}, instance)
     except (ValueError, OSError) as e:
         problems.append(
             f"declaring the node resources failed: {type(e).__name__}: {e}; "

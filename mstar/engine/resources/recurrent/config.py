@@ -384,16 +384,26 @@ class RecurrentStateSpec(NodeResourceSpec):
             # a request holds at least one of its pages
             state.max_slots = other.config.max_num_pages * len(state.labels) + (0 if state.disable_sink_slot else 1)
         elif isinstance(other, RecurrentStateSpec):
-            if other.config.max_slots_of is not None:
-                return [f"max_slots_of names {key!r}, which takes its own size from {other.config.max_slots_of!r}"]
+            follows, seen = other.config.max_slots_of, {self.resource_key, key}
+            while isinstance(specs.get(follows), RecurrentStateSpec):
+                if follows in seen:
+                    return [f"max_slots_of names {key!r}, whose size comes back to {follows!r}"]
+                seen.add(follows)
+                follows = specs[follows].config.max_slots_of
+            # the pool it follows takes its size first, whatever order the specs derive in
+            if other.derive(specs):
+                return [f"max_slots_of names {key!r}, which can't take its own size"]
             state.max_slots = other.config.max_slots
         else:
             return [f"max_slots_of names {key!r}, which is neither a paged KV pool nor a recurrent state pool"]
         return []
 
     def keeps_prefix_cache(self, world_size: int, checkpoint_named: bool) -> bool:
-        # snapshots are keyed by `kv_cache`'s pages, and kept at one rank only
-        return bool(self.config.prefix_slots) and self.config.kv_cache is not None and world_size == 1
+        # snapshots are keyed by `kv_cache`'s pages, so they keep only where that cache opens:
+        # above one rank, only where rank 0 decides its hits (`prefix_cache_tp`) and leases the
+        # snapshot with them
+        del world_size, checkpoint_named
+        return bool(self.config.prefix_slots) and self.config.kv_cache is not None
 
     @property
     def restores_prefix(self) -> bool:

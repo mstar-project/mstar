@@ -63,6 +63,31 @@ def test_mtp_decode_captures_one_graph_over_the_block(k):
     assert sub.get_piecewise_accelerator_graph_configs(CPU, torch.bfloat16, tp_world_size=1) == {}
 
 
+def test_a_padding_row_of_a_captured_mtp_prefill_leaves_each_real_row_its_token(monkeypatch):
+    """A captured bucket's padding row (span 0) repeats the last index of the row before, and its sampled token
+    goes to a sink: each prompt's last MTP row pairs with the prompt's own sampled token, not the padding row's."""
+    from mstar.model.glm52 import submodules
+
+    hidden, fed = 4, []
+
+    def embed(ids):
+        fed.append(ids.clone())
+        return ids.float()[:, None].expand(-1, hidden)
+
+    ns = SimpleNamespace(language_model=SimpleNamespace(model=SimpleNamespace(embed_tokens=embed),
+                                                        mtp=lambda embeds, paired, position_ids: (paired, paired)),
+                         sampler=None, lm_head=lambda h: h)
+    ns._hidden = lambda ids, pos: torch.zeros(ids.shape[0], hidden)
+    # prompts of 5 and 3 tokens, then a padding row, which repeats the second's last index
+    ns._last_row_index = lambda num_tokens, device: torch.tensor([4, 7, 7])
+    ns._write_seed = lambda h_head, token: None
+    monkeypatch.setattr(submodules, "sample", lambda sampler, logits: torch.tensor([100, 101, 999]))
+    Glm52LLMSubmodule._mtp_prefill(ns, SimpleNamespace(request_ids=["a", "b", "pad"]), torch.arange(8),
+                                   torch.arange(8))
+    (ids,) = fed
+    assert ids.tolist() == [1, 2, 3, 4, 100, 6, 7, 101], "the padding row's token took the second prompt's place"
+
+
 class _ChainMTP:
     """A stand-in MTP layer: a pass returns (head input, layer output) as two distinct
     functions of the stream it was given, and a block-row pass records that stream."""
@@ -84,6 +109,7 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
     """Each chained draft pass, and the seed for the next step, reads the previous pass's
     shared_head-normed output, as d1 reads the trunk's post-final-norm state. Chaining under
     the norm costs acceptance, which no stream comparison sees."""
+    from mstar.engine.resources.sampler.verify import greedy_verify
     from mstar.model.glm52 import submodules
 
     k, n, hidden, vocab = 3, 2, 8, 16
@@ -97,10 +123,11 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
     ns._draft_tokens = lambda h_head, prev: h_head.sum(-1).abs().long() % vocab
     ns._hidden = lambda ids, pos: torch.randn(ids.shape[0], hidden)
     ns.lm_head = lambda h: torch.randn(h.shape[0], vocab)
-    ns._broadcast = lambda t: t
+    ns.sampler = None
     ns._stage_verdict = lambda *a: None
     ns._write_seed = lambda h_head, prev: None
     monkeypatch.setattr(submodules, "settle", lambda h, kept: None)
+    monkeypatch.setattr(submodules, "verify", lambda s, logits, drafts: greedy_verify(logits, drafts))
     monkeypatch.setattr(submodules, "positions", lambda h: torch.arange(n * block))
     Glm52LLMSubmodule._mtp_decode(ns, SimpleNamespace(request_ids=["r0", "r1"]))
     # k - 1 chained passes: the first reads the seed, the second the first pass's head input
@@ -110,7 +137,7 @@ def test_the_draft_chain_and_the_seed_carry_the_post_norm_stream(monkeypatch):
 
     written = {}
     store = SimpleNamespace(seed=SimpleNamespace(write=lambda slot, **fields: written.update(fields)),
-                            lm_head=SimpleNamespace(weight=torch.zeros(1)), _draft_tokens=ns._draft_tokens)
+                            _seed_dtype=torch.float32, _draft_tokens=ns._draft_tokens)
     h_head = torch.randn(n, hidden)
     Glm52LLMSubmodule._write_seed(store, h_head, torch.tensor([4, 6]))
     assert torch.equal(written["hidden"], h_head)

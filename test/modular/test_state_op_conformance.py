@@ -137,6 +137,11 @@ def _plain_rope_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
     )
 
 
+def _plain_rope_add_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
+    _, _, _, k, v, _, k_weight, pos_ids, theta, _, k_eps = _plain_rope_args(handle, layer, tokens)
+    return handle, layer, k, v, k_weight, pos_ids, theta, k_eps
+
+
 def _opened_latent_step(lengths: dict[int, int]) -> ArrayHandle:
     """A latent handle on real MLA pages, over the position resource whose fp32 table the fused prep rotates with."""
     kv = KVManager(
@@ -178,6 +183,7 @@ def _latent_args(handle: ArrayHandle, layer: int, tokens: int) -> tuple:
 ARGUMENTS = {
     omni_attention.qk_norm_rope_table_attend: (lambda lengths: _opened_step(_manager(), lengths), _thinker_args),
     qwen3_lm.qk_norm_rope_attend: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_args),
+    qwen3_lm.qk_norm_rope_add: (lambda lengths: _opened_step(_manager(), lengths), _plain_rope_add_args),
     mla.mla_prep_attend: (_opened_latent_step, _latent_args),
 }
 
@@ -200,14 +206,60 @@ def test_every_op_in_the_tree_has_a_conformance_case():
 @pytest.mark.parametrize("call", list(ARGUMENTS), ids=lambda call: call.op.name)
 @pytest.mark.parametrize("layer", [0, LAYERS - 1])
 @pytest.mark.parametrize("lengths", [{1: 1}, {1: 7}, {1: 3, 2: 21}, {1: 40, 2: 1, 3: 9}], ids=str)
-def test_a_fused_kernel_conforms_to_its_reference(call, layer, lengths):
+# a scratch add (a drafter's) writes the slots a kept one does
+@pytest.mark.parametrize("keep", [None, False], ids=["kept", "scratch"])
+def test_a_fused_kernel_conforms_to_its_reference(call, layer, lengths, keep):
     for fmt in call.op.formats:
         assert fmt.devices is None or "cuda" in fmt.devices, "this test runs on CUDA, so it couldn't cover that format"
     opened, arguments = ARGUMENTS[call]
     handle = opened(lengths)
     assert call.op.name in handle.fused_ops, "a listed format should run the kernel"
     args = arguments(handle, layer, sum(lengths.values()))
-    assert conformance_problems(call, args, TOLERANCE) == []
+    assert conformance_problems(call, args, TOLERANCE, keep=keep) == []
+
+
+# a toy attention and Qwen3-8B's: query heads, KV heads, head dim
+_TOY, _QWEN3_8B = (4, 2, 128), (32, 8, 128)
+
+
+@needs_cuda
+@pytest.mark.parametrize("heads, kv_heads, head_dim", [_TOY, _QWEN3_8B], ids=["toy", "qwen3_8b"])
+@pytest.mark.parametrize("tokens", [8, 64, 512])
+def test_the_adds_only_kernel_writes_the_pages_the_attending_one_writes(heads, kv_heads, head_dim, tokens):
+    """Bit for bit, as both run one kernel, the adds-only op over no query heads: a drafter's context K/V, written
+    with ``qk_norm_rope_add``, is what the target's attention would write for the same k and v."""
+    gen = torch.Generator("cuda").manual_seed(0)
+
+    def randn(*shape):
+        return torch.randn(*shape, device="cuda", generator=gen).to(torch.bfloat16)
+
+    q, k, v = randn(tokens, heads, head_dim), randn(tokens, kv_heads, head_dim), randn(tokens, kv_heads, head_dim)
+    q_weight, k_weight = randn(head_dim), randn(head_dim)
+    pos_ids = torch.randint(0, 4000, (tokens + 3,), device="cuda", generator=gen, dtype=torch.int32)
+    lengths = {1: tokens // 2, 2: tokens - tokens // 2}
+    array = Array(
+        "kv", nodes={"llm"}, layers=frozenset({0}), entry=KVEntry(heads=kv_heads, head_dim=head_dim), max_len=1024,
+        reads={"attn": Read(mask=Causal(), op=Attend(q_heads=heads))},
+    )
+    pages = {}
+    for op in (qwen3_lm.qk_norm_rope_attend, qwen3_lm.qk_norm_rope_add):
+        kv = KVManager(
+            cfg=PagedKVConfig(
+                num_layers=1, num_kv_heads=kv_heads, num_qo_heads=heads, head_dim=head_dim, max_seq_len=1024,
+                max_num_pages=128, page_size=PAGE,
+            ),
+            name="kv", joint_comm_group=None, transfer_engine_info=None, device=torch.device("cuda"),
+            dtype=torch.bfloat16,
+        )
+        torch.manual_seed(0)  # the same history in both pools
+        handle = _opened_step(kv, lengths, array)
+        assert op.op.name in handle.fused_ops, "a listed format should run the kernel"
+        if op is qwen3_lm.qk_norm_rope_attend:
+            op(handle, 0, q.clone(), k, v, q_weight, k_weight, pos_ids, THETA, EPS, EPS)
+        else:
+            op(handle, 0, k, v, k_weight, pos_ids, THETA, EPS)
+        pages[op.op.name] = kv.kv_cache.tensor
+    assert torch.equal(pages["qk_norm_rope_add"], pages["qk_norm_rope_attend"])
 
 
 @needs_cuda

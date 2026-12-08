@@ -23,26 +23,24 @@
         "group": "Get started",
         "pages": [
           "index",
+          "why-mstar",
           "quickstart",
-          "installation",
           "hardware",
-          "models"
+          "installation"
         ]
       },
       {
         "group": "Run a deployment",
         "pages": [
-          "clients",
-          "asr",
-          "models/lora",
           "serving",
+          "clients",
+          "models/lora",
           "metrics",
           "cold-start",
           {
-            "group": "Evaluation",
+            "group": "Evaluate a deployment",
             "pages": [
               "evaluation",
-              "evaluation/compare",
               "evaluation/full-duplex"
             ]
           },
@@ -50,24 +48,25 @@
         ]
       },
       {
-        "group": "Recipes",
+        "group": "Models",
         "pages": [
+          "models",
           {
             "group": "Text and multimodal chat",
             "pages": [
               "models/qwen",
-              "models/glm",
-              "models/command-a-plus",
               "models/muse-glimmer",
-              "models/ripple",
               "models/phi4mm",
+              "models/ripple",
+              "models/command-a-plus",
+              "models/glm",
               "models/qwen3-omni",
               "models/minicpm-o",
               "models/bagel"
             ]
           },
           {
-            "group": "Speech generation and conversation",
+            "group": "Speech and voice chat",
             "pages": [
               "models/kokoro",
               "models/orpheus",
@@ -83,21 +82,35 @@
           {
             "group": "Speech recognition",
             "pages": [
+              "asr",
               "models/whisper-qwen-asr",
               "models/fastconformer-asr",
-              "models/omnilingual-asr",
-              "models/higgs-audio"
+              "models/higgs-audio",
+              "models/omnilingual-asr"
             ]
           },
           {
-            "group": "Images, video and world models",
+            "group": "Images and video",
             "pages": [
               "models/flux-z-image",
-              "models/cosmos3",
               "models/wan22",
               "models/ltx2-5",
-              "models/minimax-h3",
-              "models/world-models"
+              "models/minimax-h3"
+            ]
+          },
+          {
+            "group": "World models",
+            "pages": [
+              "models/cosmos3",
+              "models/waypoint",
+              "models/lingbot-world",
+              "models/vjepa2"
+            ]
+          },
+          {
+            "group": "Action models",
+            "pages": [
+              "models/pi05"
             ]
           }
         ]
@@ -105,12 +118,13 @@
       {
         "group": "Build a model",
         "pages": [
-          "adding_models",
           "architecture",
+          "adding_models",
           "contributing/graph-and-nodes",
-          "contributing/batching-and-placement",
           "contributing/state-contract",
-          "contributing/worked-examples"
+          "contributing/batching-and-placement",
+          "contributing/worked-examples",
+          "evaluation/compare"
         ]
       },
       {
@@ -119,8 +133,12 @@
           "reference",
           "reference/cli",
           "reference/config",
-          "reference/http-api",
           "environment_variables",
+          "reference/http-api",
+          "reference/metrics",
+          "reference/websocket",
+          "reference/generation-parameters",
+          "reference/model-hooks",
           "api"
         ]
       }
@@ -143,5 +161,19 @@
       "github": "https://github.com/mstar-project/mstar",
       "discord": "https://discord.gg/9J2NgcHGPq"
     }
-  }
+  },
+  "redirects": [
+    {
+      "source": "/contributing/legacy-resources",
+      "destination": "/contributing/state-contract"
+    },
+    {
+      "source": "/models/world-models",
+      "destination": "/models#world-models"
+    },
+    {
+      "source": "/contribute",
+      "destination": "/#from-request-to-result"
+    }
+  ]
 }

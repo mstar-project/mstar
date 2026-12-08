@@ -1725,7 +1725,8 @@ class AcceleratorGraphRunner:
         Each key is sliced along the dim ``_intern_static_buffer`` recorded as
         its seq dim, so mrope-style ``[.., seq, ..]`` inputs land on the right
         axis. Trailing slots beyond the real length keep capture-time contents;
-        the plan's indptrs keep attention off them.
+        the plan's indptrs keep the real rows' attention off them (a captured
+        MLA plan runs their queries over no keys, `FlashInferMLAWrapper`).
 
         Every other dim has to match the buffer: ``copy_`` would broadcast a
         smaller input into it silently, e.g. one camera into every camera slot.

@@ -3,48 +3,60 @@ title: "Chatterbox"
 description: "Choose the English, multilingual or Turbo checkpoint and clone a speaker."
 ---
 
+import { RecipeSummary } from "/snippets/recipe-summary.jsx";
+import { DeployCommand } from "/snippets/deploy-command.jsx";
+import { modelCards } from "/snippets/model-cards-data.jsx";
+import { ModelGraphFigure } from "/snippets/fig-model-graph.jsx";
+
+<RecipeSummary models={modelCards} page="/models/chatterbox" />
+
 Use Chatterbox to read text in a preset voice or clone a speaker from a clip. Choose `chatterbox` for the English model, `chatterbox_multilingual` for a target language or `chatterbox_turbo` for the Turbo checkpoint.
 
-## Install and start {#serve}
+Chatterbox has two stages. T3, a language model, writes speech tokens at 25 a second, and S3Gen turns them into audio with flow matching and a HiFT vocoder.
 
-Each default runs on one GPU. For multilingual synthesis install `mstar-ai[chatterbox,chatterbox_multilingual]` and start `chatterbox_multilingual`.
+<ModelGraphFigure
+  nodes={[
+    { name: "voice_encoder", role: "enc", walks: [{ name: "prefill_voice" }] },
+    { name: "T3", role: "llm", keeps: ["KV pages", "sampler"],
+      walks: [{ name: "prefill" }, { name: "prefill_voice" }, { name: "decode", loop: "once per token" }] },
+    { name: "s3gen", role: "dec", keeps: ["vocoder tail", "reference features"],
+      walks: [{ name: "s3gen_chunk", note: "once per chunk", out: "audio" }, { name: "s3gen_chunk_voice", out: "audio" }] },
+  ]}
+  edges={[
+    { from: "voice_encoder", to: "T3" },
+    { from: "T3", to: "s3gen", kind: "stream" },
+  ]}
+/>
 
-### `chatterbox` {#run-chatterbox}
+## Deploy {#serve}
 
-Text, audio → audio. The default `chatterbox.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox) use MIT.
+The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
 
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
-mstar serve chatterbox
-```
+The `chatterbox` extra installs `resemble-perth`, which puts Resemble’s PerTh watermark on every output. Without the package the server still starts, logs that its audio is not watermarked and serves unmarked audio. resemble-perth 1.0.1 imports `pkg_resources`, which setuptools 82 removed, so the extra pins `setuptools<82`. With setuptools 82 or later, startup fails and the error names that pin.
 
-[Send the request](#synthesize).
+<a id="run-chatterbox"></a>
+<a id="run-chatterbox-multilingual"></a>
+<a id="run-chatterbox-turbo"></a>
+<a id="configs"></a>
 
-### `chatterbox_multilingual` {#run-chatterbox-multilingual}
+<DeployCommand extra="chatterbox" request="synthesize" checkpoints={[
+  {"key": "chatterbox", "label": "Chatterbox", "anchor": "run-chatterbox", "weights": "https://huggingface.co/ResembleAI/chatterbox",
+   "configs": [
+     {"file": "chatterbox.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 30 requests"},
+     {"file": "chatterbox_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]},
+  {"key": "chatterbox_multilingual", "label": "Chatterbox Multilingual", "anchor": "run-chatterbox-multilingual", "weights": "https://huggingface.co/ResembleAI/chatterbox", "extras": ["chatterbox", "chatterbox_multilingual"],
+   "configs": [
+     {"file": "chatterbox_multilingual.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 30 requests"},
+     {"file": "chatterbox_multilingual_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]},
+  {"key": "chatterbox_turbo", "label": "Chatterbox-Turbo", "anchor": "run-chatterbox-turbo", "weights": "https://huggingface.co/ResembleAI/chatterbox-turbo",
+   "configs": [
+     {"file": "chatterbox_turbo.yaml", "gpus": 1, "name": "One worker", "layout": "T3 and S3Gen on one worker, at most 50 requests"},
+     {"file": "chatterbox_turbo_split.yaml", "gpus": 1, "name": "S3Gen apart", "layout": "S3Gen on a second worker on the same GPU, with mps: true and the same caps", "use": "More throughput at high concurrency, with a later first chunk."}]}
+]} />
 
-Text, audio → audio. The default `chatterbox_multilingual.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox) use MIT.
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox,chatterbox_multilingual]"
-mstar serve chatterbox_multilingual
-```
-
-[Send the request](#synthesize).
-
-### `chatterbox_turbo` {#run-chatterbox-turbo}
-
-Text, audio → audio. The default `chatterbox_turbo.yaml` uses 1 GPU. The [weights](https://huggingface.co/ResembleAI/chatterbox-turbo) use MIT.
-
-```bash
-uv pip install --torch-backend=auto "mstar-ai[chatterbox]"
-mstar serve chatterbox_turbo
-```
-
-[Send the request](#synthesize).
+The split configs help only because CUDA MPS lets the two workers' kernels overlap ([Share a GPU between workers](/serving#shared-gpu)).
 
 ## Send a request {#request}
-
-Run either client example in a second terminal after `/health` returns 200.
 
 ### Synthesize a sentence {#synthesize}
 
@@ -70,23 +82,11 @@ curl -fsS http://localhost:8000/v1/audio/speech \
   -d '{"input": "The next stop is Central.", "response_format": "wav"}' -o reply.wav
 ```
 
-## Deployment configs {#configs}
-
-| File | GPUs | Concurrency cap | Layout |
-|---|---|---|---|
-| `chatterbox.yaml`, `chatterbox_multilingual.yaml` | 1 | 30 | T3 and S3Gen on one worker |
-| `chatterbox_turbo.yaml` | 1 | 50 | T3 and S3Gen on one worker |
-| `chatterbox_split.yaml`, `chatterbox_multilingual_split.yaml`, `chatterbox_turbo_split.yaml` | 1 | as above | S3Gen on a second worker on the same GPU, with `mps: true` |
-
-The split configs pay only under CUDA MPS, which lets the two workers' kernels overlap: more throughput at high concurrency, a later first chunk. `mps: true` needs `nvidia-cuda-mps-control` on `PATH`.
-
-To use an alternative, pass `--config configs/<file>` after the launcher name. From a wheel installation, [copy the shipped YAML](/serving#custom-configs) and pass its local path.
-
 ## Settings and defaults {#options}
 
-Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` and `seed` go in `extra_body`):
+Request knobs (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` and `seed` go in `extra_body`):
 
-| Field | Default | Effect |
+| Knob | Default | Effect |
 |---|---|---|
 | `voice` | `default` | The checkpoint's voice, or a preset clip in the deployment's `voices_dir`, named with or without its extension. |
 | `ref_audio` | none | A clip to clone: a data URL or bare base64. An http(s) URL only when the server sets `MSTAR_ALLOW_REMOTE=1`. 5 to 30 s works best. |
@@ -95,18 +95,28 @@ Request fields (on `/v1/audio/speech`, all but `voice`, `temperature`, `top_p` a
 | `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty` | 0.8, 1.0, 0, 0.05, 1.2 (Turbo 0.8, 0.95, 1000, 0, 1.2) | Sampling. Temperature under 1e-5 is greedy. `min_p` is not on Turbo. |
 | `n_cfm_timesteps` | 10 (Turbo 2) | S3Gen Euler steps. |
 | `max_output_tokens` | up to `max_new_tokens_limit` | Speech tokens, 25 a second. |
+| `ignore_eos` | `false` | T3 decodes all `max_output_tokens`, for fixed-length benchmarks. Tokens it samples that are not speech, such as stop tokens, are dropped before S3Gen, so the audio can be shorter than `max_output_tokens` / 25 seconds. |
 | `watermark` | `true` | `false` turns the PerTh mark off. |
 | `language_id` | `default_language` (`en`) | Multilingual only. Accepts `ar`, `da`, `de`, `el`, `en`, `es`, `fi`, `fr`, `he`, `hi`, `it`, `ja`, `ko`, `ms`, `nl`, `no`, `pl`, `pt`, `ru`, `sv`, `sw`, `tr` and `zh`. |
 | `sentence_chunking` | off | `true` splits long text into sentence groups of up to 400 characters, at most 32. |
 
-The multilingual extra installs the Japanese and Chinese preprocessing packages. For Hebrew diacritics, install `dicta_onnx`. For Russian stress marks, install `russian_text_stresser`. If an optional normalizer is missing, Chatterbox logs a warning and skips that step.
+<Accordion title="Deployment knobs in model_kwargs">
 
-Deployment `model_kwargs`: `max_new_tokens_limit` (1000 in the shipped configs, sized with `max_concurrent_requests` to fit the T3 KV pool; raise `resources.t3_kv.max_num_pages` with it), `voices_dir`, `watermark`, `default_language`, `stream_chunk_tokens` (`0` synthesizes whole utterances, the reference path) and `stream_context_tokens`.
+| Knob | Default | Effect |
+|---|---|---|
+| `max_new_tokens_limit` | 1000 in the shipped configs | The largest speech-token budget a request may ask for. It is sized with `max_concurrent_requests` to fit the T3 KV pool, so raise `resources.t3_kv.max_num_pages` with it. |
+| `voices_dir` | none | The directory of preset clips that `voice` names. |
+| `watermark` | `true` | The deployment's default for the PerTh mark. |
+| `default_language` | `en` | Multilingual only: the language when a request sets no `language_id`. |
+| `stream_chunk_tokens` | 50 | Speech tokens in the second streamed chunk. Later chunks grow to 200. `0` synthesizes whole utterances, the reference path. |
+| `stream_context_tokens` | 25 | Already-decoded speech tokens each chunk keeps as context. |
+
+</Accordion>
 
 ## Limits {#limits}
 
-- Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops well before that, as in the reference package. Use `sentence_chunking: true` for long text.
-- Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored, and so is `speed`.
+- Keep a request to a sentence or two. Text over 512 tokens is refused, and quality drops before that, as in the reference package. Use `sentence_chunking: true` for long text.
+- Turbo answers a non-zero `cfg_weight`, `exaggeration` or `min_p` with a 400. `language_id` on a non-multilingual checkpoint is logged as ignored.
 - `ref_audio` clips over 60 s or below 8 kHz are refused, and paths on the server are never read. Only the first 30 s of a clip is used. Turbo refuses a reference clip shorter than 5 s.
-- Startup refuses a `max_concurrent_requests` whose requests at `max_new_tokens_limit` do not fit the T3 KV pool.
+- Each request reserves its T3 KV pages at `max_new_tokens_limit` when it is admitted. A request the pool has no room for waits there. Startup refuses only a pool too small for one request.
 - Streamed audio is not sample-identical to a whole-utterance decode.

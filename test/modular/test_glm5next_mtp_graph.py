@@ -209,16 +209,18 @@ class _Engine:
         step.end_calls()
         raw = BatchedModelOutput.coerce(raw)
         out_ids = self.cg.slot_for(lease).dummy_rids if lease is not None else padded
-        unpacked = self.sub.unpack_packed_outputs(
-            raw.packed_outputs, rids, [i.input_seq_len for i in real_inputs], real_inputs,
-            {rid: infos[rid] for rid in rids})
+        # a verify step's tokens, cut to their spans as the worker cuts them once the step has run
+        spans = (raw.output_spans or {}).get("new_token")
         emitted, nxt = {}, {}
         for i, rid in enumerate(rids):
-            # a prefill step hands its tokens over as rows, an MTP step per request
+            # every step hands its tokens over as rows
             per_rid = raw.get(out_ids[i]) or {
                 name: [t[i : i + 1]] for name, t in (raw.row_outputs or {}).items()}
-            out = {**per_rid, **unpacked.get(rid, {})}
-            emitted[rid] = out["new_token"][0].tolist()
+            out = dict(per_rid)
+            if spans is not None:
+                start, end = spans[i].tolist()
+                out["new_token"] = [out["new_token"][0][..., start:end]]
+            emitted[rid] = out["new_token"][0].reshape(-1).tolist()
             nxt[rid] = {"text_inputs": [out.get("text_inputs", out["new_token"])[0].clone().to(DEV)]}
             if COUNT in out:
                 nxt[rid][COUNT] = out[COUNT]

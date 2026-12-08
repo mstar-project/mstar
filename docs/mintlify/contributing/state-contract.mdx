@@ -1,29 +1,67 @@
 ---
-title: "Declare and use state"
-description: "Choose an array, value, sampler, or sequence shard and follow it from admission to a forward."
+title: "Declare model state"
+sidebarTitle: "Declare model state"
+description: "Tell the engine what a model keeps between steps, such as its KV cache, and use that state in the forward."
 ---
 
-A model declares what each graph node keeps between steps. The engine chooses storage, reserves capacity, plans the step, and binds handles to the node. That separation lets an eager forward and a captured forward address the same request rows.
+import { ArrayFigure } from "/snippets/fig-array.jsx";
+import { MasksFigure } from "/snippets/fig-masks.jsx";
+import { TouchpointsFigure } from "/snippets/fig-touchpoints.jsx";
 
-## Trace one decoder step {#example}
+A model keeps some data from one forward pass to the next: an LLM's KV cache, a recurrent layer's hidden state, the random generator its sampler draws from. This page calls all of it state. When you run a model on its own, its state lives in Python variables. Under M\*, the engine owns it: it holds every request's state in GPU memory that all requests share, finds each request's rows on every step, and frees them when the request ends.
 
-Orpheus’s LLM appends keys and values, applies causal attention, and samples the next token. Its SNAC decoder only needs the audio-token window it receives. The following excerpt shows the shape of the LLM declaration. The [full declaration](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py) includes the checkpoint’s RoPE scaling.
+The engine also does more with state than store it. It reuses a cached prompt prefix, moves state to host memory when the GPU runs short, and checks that a request fits before it admits it. Each of these needs facts that only the model knows, such as how much a request will write, or which earlier tokens a layer can still see. The model gives the engine these facts by declaring its state. M\* calls the rules for these declarations the state contract.
 
-```python
-Array(
-    KV_CACHE, nodes={"LLM"}, layers=frozenset(range(c.num_hidden_layers)),
-    entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
-    max_len=c.max_position_embeddings,
-    positions=Positions(rope=Rope(theta=c.rope_theta)),
-    reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=c.num_attention_heads))},
-)
-```
+## What a model declares {#contract}
 
-1. **Declare.** Return the array and a `Sampler` from `declare_state()`. The array, its read, and the sampler have distinct names. Node and layer names must match the graph and the layers that bind them.
-2. **Plan.** A `Segment` gives the request, label, and span for one row. The [decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py) builds the segments. Its `node_step` supplies an `ArrayStep` and a `SampleStep` under the declared names. The engine checks capacity before the forward and commits the kept entries afterward.
-3. **Run.** A layer receives the array handle in `bind_state`, rotates Q and K with `rope`, and calls `add_read(handle, layer, q, k=k, v=v)`. The node obtains each row’s last hidden state with `at_last_token` and draws through the sampler. Padding uses the resource’s sink. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
+You describe what the state is, and the engine decides how to store it. A model declares four things:
 
-## Choose a declaration {#names}
+- what one entry holds, such as one token's keys and values, with its shape and dtype
+- which earlier entries each layer reads
+- which kernels overwrite state in place
+- how much each request writes
+
+From these, the engine picks the storage, the page size, the precision and which GPUs hold what. It also decides when to admit, offload, share and free. The model never names a page, a pool or a storage class. Features such as prefix caching are written once against these declarations, so every model that declares its state gets them.
+
+## State is a list of entries {#array}
+
+M\* stores state as a list of entries, which the API calls an `Array`. For a KV cache, an entry is one token's keys and values, declared as `KVEntry(heads=..., head_dim=...)`, and each layer has its own list. Each step adds entries to the end of the list.
+
+<ArrayFigure caption="One request’s KV cache. Each decode step adds one entry to every layer, so all layers have the same length at the end of every step." />
+
+An entry's place in the list, counted from 0, is its **log position**: the order it was added in. It isn't the token's RoPE position, and it isn't where the entry sits in memory.
+
+A request can also keep more contexts in the same array, such as guidance branches. Each context has a **label** and its own list per layer. Every request has one called `main`, and a node that runs over another context gives it its own label.
+
+### How long entries live {#kinds}
+
+Pick the kind of state that matches how long the model needs its entries:
+
+- **Entries build up over the request**, like an LLM's KV cache: `Array(..., max_len=N)`. This is the usual kind. Entries are only added, never changed, so requests that start with the same tokens can share them, and the engine frees the entries no layer can read anymore.
+- **One value is overwritten each step**, like a recurrent state: `Value(...)`. Each update replaces the old value, so the engine saves a copy first when it needs the old one, for prefix caching or to undo a step.
+- **Entries last only for the current step**, like attention inside an encoder: `Array(..., max_len=0)`. Nothing is kept between steps, so the engine sets aside no memory for it.
+
+With `max_len=None`, the list has no length limit, and the engine keeps only the entries a layer can still read. See [Bound a stream’s history](#bounded-kv).
+
+### How layers read state {#reads}
+
+A layer never touches the storage directly. It reads through a `Read` that the model declares, which pairs a mask with an op. The mask says which entries a query at log position q can see. The op is the kernel that runs over them, such as `Attend(q_heads=...)` for attention. A read changes nothing.
+
+<MasksFigure caption="Which entries a query in this step can see under each mask. Block() reads an array with max_len=0, which holds only this step’s entries." />
+
+The mask also tells the engine what the model never says outright. Under `Window(size)`, entries `size` or more behind the query can't be seen again, so the engine can free them. `Causal` and `Window` only look back, so an entry depends only on the tokens before it, and two requests that start with the same tokens can share their first entries. On each walk, a layer reads through exactly one read, and a layer that two reads claim fails at load.
+
+### State overwritten in place {#updates}
+
+For a `Value`, the model declares the kernels that overwrite it and the fields each one changes: `CausalConv` overwrites `conv`, `GatedDeltaNet` overwrites `state`, `Mamba2` overwrites `ssm`, and `KimiDelta` overwrites both `conv` and `state`. This tells the engine which fields to copy before a kernel runs, when it needs the old value.
+
+### Positions {#positions}
+
+An `Array` can also keep a position counter for each request and label, with `Positions()`. The counter lives on the host and moves when a step is planned: by the row's span, by `ArrayStep.advance` or by `ArrayStep.position_ids`. It's a separate number from the log position, because an image in the prompt can add more entries than positions. On its own, the counter serves learned position embeddings.
+
+For rotary embeddings, add `Rope(...)` and call `rope(handle, q, k)` in the layer, and the engine picks the kernel. `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD, leaving `Rope` off a node that doesn't rotate saves building its tables. Match the checkpoint's partial rotary dimensions, interleaving and scaling. With `LongRoPE`, switch between the short and long tables at the length the reference implementation uses, and make that choice part of the prefix identity.
+
+## Pick a declaration {#names}
 
 | What the node needs | Declare | What the forward does |
 | --- | --- | --- |
@@ -32,78 +70,211 @@ Array(
 | Token draws, prompt penalties, and filters | `Sampler` plus per-request `SampleSettings` | Call `sample` on this node’s sampler handle. |
 | Steps split across sequence ranks | `SeqShard` with nodes, a label, walks and an exchange | Scatter or gather the declared token dimensions. |
 
-An `ArrayStep` can override segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or supply explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context inserted before graph replay. Set `fixed_layout` only if all replays truly match the captured segment layout. A `SampleStep` can specify which rows’ samples are retained. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give all fields and their defaults. The [public import surface](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) lists the available model-side operations.
+<a id="touchpoints"></a>
 
-A verify step, `ArrayStep(verify=True)`, makes each row's adds a verify block of 1 to the array's `verify_span` entries (1 by default), on one label, kept, with no forks or placeholders. The forward calls `settle(handle, kept)` once, and row r keeps the first `kept[r]` entries of its block, the rest being as if never added. A verify step that ends without a `settle` raises. The pool and the position counter apply the counts at their next admit, or sooner where an offload, a drop or `position()` needs them. GLM-5.2's MTP drafting verifies this way: with `k` draft tokens its latent array's `verify_span` is `k + 1`, and a `Value` carries the next verify step's input token and the draft's seed, so the decode loop carries only the count.
+## Where each declaration goes {#example}
 
-GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A `Value` with a `verify_span` above 1 takes verify steps through `KimiDelta`, the one update that keeps verify blocks. The step's `settle` comes after that update, and the `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
+A model works with its state in four places, in this order. This section follows Orpheus's LLM node through each one. The node appends keys and values, attends causally and samples the next token. Orpheus's SNAC decoder keeps no state.
+
+<TouchpointsFigure caption="The four places a model works with its state, in the order they run, and what the engine does with each." />
+
+### At load: `declare_state` {#load}
+
+`declare_state()` returns every array, value, sampler and sequence shard the model uses, each with the nodes that use it. Every process calls it, so it must depend only on the model's config. Orpheus declares one array and one sampler for its `LLM` node. The [full declaration](https://github.com/mstar-project/mstar/blob/main/mstar/model/orpheus/orpheus_model.py) also sets the checkpoint's RoPE scaling.
+
+```python
+from mstar.engine.state import (
+    Array, Attend, Causal, KVEntry,
+    Positions, Read, Rope, Sampler,
+)
+from mstar.model.orpheus.config import ATTN, KV_CACHE, SAMPLER
+
+def declare_state(self):
+    c = self.config
+    return [
+        Array(
+            KV_CACHE, nodes={"LLM"},
+            layers=frozenset(range(c.num_hidden_layers)),
+            entry=KVEntry(heads=c.num_key_value_heads, head_dim=c.head_dim),
+            max_len=c.max_position_embeddings,
+            positions=Positions(rope=Rope(theta=c.rope_theta)),
+            reads={ATTN: Read(mask=Causal(), op=Attend(q_heads=c.num_attention_heads))},
+        ),
+        Sampler(SAMPLER, nodes={"LLM"}, vocab_size=c.vocab_size, penalty=True),
+    ]
+```
+
+Each declaration has a name, here `KV_CACHE`, `ATTN` and `SAMPLER`, and a deployment tunes it under that name. Node names must match the graph, and layer ids must match the layers that use the handle.
+
+### When a request arrives: its layout {#paged-kv}
+
+Before a request runs, the engine needs to know how much it will write, so it can reserve pages for it. `process_prompt` returns a `Layout` for each label under `state_layout` in its metadata. A layout lists:
+
+- the spans the prompt writes. A span is one write known up front: its kind, its walk, how many entries it adds and how far it moves the position counter.
+- how many entries each loop iteration adds
+- the most a scratch step writes, and an optional cap on growth
+- for a [kept-window read](#kept-window), its `KeptWindow(sink, window=)` in entries, under `kept_windows`. The storage keeps the label's first `sink` entries and its last `window` and gives back what lies between, so the footprint is the window's.
+
+Orpheus's text prompt is one span, plus one entry per decode step:
+
+```python
+from mstar.engine.state import Layout, Span
+from mstar.model.base import ProcessPromptOutput
+
+# at the end of process_prompt
+layout = Layout(
+    spans=(Span("ids", "prefill", length, length, "text_inputs"),),
+    growth=(("decode_loop", 1),),
+)
+return ProcessPromptOutput(
+    {"text_inputs": [all_input_ids]},
+    {"state_layout": {KV_CACHE: {"main": layout}}},
+)
+```
+
+Name each label of a paged array in `kv_labels()` too, with the walk and loop that grow it after the prompt. Orpheus gives `main` the growth `("decode", "decode_loop")` and `PrefixKeys` over `text_inputs`, which opts it into prefix reuse. A paged array with no labels in `kv_labels()` fails at load.
+
+The engine turns the layout and the request's loop caps into pages. A request that can pause reserves only its prompt. One that can't, such as a reply that is already speaking, reserves everything it can grow into ([Limit concurrent requests](/serving#kv-admission)). A request that wouldn't fit even in an empty pool fails at once. An encoder context written during prefill holds its pages for the whole decode, even though later steps add nothing to it. [Whisper's worked example](/contributing/worked-examples#worked-example-whisper) sizes its two pools this way.
+
+### On each step: `declare_step` {#step}
+
+Before each forward, `declare_step` tells the engine what the step will do, as a `SubmoduleStep`. It has one `Segment` per row, naming the request, the label and the row's span: the prompt's length in prefill, 1 in decode, or 0 to read without adding. It also lists every array and sampler the step uses, each with an `ArrayStep` or a `SampleStep`, and a call on an array the step doesn't list raises. The engine admits, plans and commits the step around the forward, so a submodule never plans or advances a cache itself. Orpheus gets its step from the [decoder scaffold](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/sampled_token_decoder.py):
+
+```python
+from mstar.engine.state import ArrayStep, SampleStep, SubmoduleStep
+
+# in DeclaredTokenDecoder.node_step
+return SubmoduleStep(
+    segments=segments,
+    state={
+        self.KV_CACHE: ArrayStep(advance=advance),
+        self.SAMPLER: SampleStep(prompt_tokens=prefill_tokens),
+    },
+)
+```
+
+<Accordion title="More options on ArrayStep and SampleStep">
+An `ArrayStep` can override the segments for one array, fork a label at the start or end of a step, mark a scratch write with `keep=False`, or give explicit positions. Set `eager_add` when the array's calls must run outside the captured graph, such as context written before graph replay. A resident walk's step and a piecewise region's step can't set it: a resident step leaves the host no plan of its own for those calls to address, and a region's replay would count calls that never ran. Set `fixed_layout` only if every replay matches the captured segment layout. A `SampleStep` can say which rows' samples to keep. The [contract definitions](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py) give every field and its default, and the [public imports](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/__init__.py) list the operations a model can call.
+</Accordion>
+
+<a id="step-rules"></a>
+
+A step follows four rules, and the handle raises when one breaks:
+
+1. Each layer keeps at most one add per step, and it has to be that layer's last add.
+2. A scratch add, `keep=False`, can repeat, even after a read. It lasts until the next add or the end of the step.
+3. A kept add after a read on the same layer raises.
+4. A step keeps or drops all of its adds together, so every layer ends the step with the same number of entries.
+
+<a id="verify-steps"></a>
+
+<Accordion title="Verify steps for drafted tokens">
+A verify step, `ArrayStep(verify=True)`, makes each row's adds a verify block of 1 to the array's `verify_span` entries (1 by default), on one label, kept, with no forks or placeholders. The forward calls `settle(handle, kept)` once, and row r keeps the first `kept[r]` entries of its block, as if the rest were never added. A verify step that ends without a `settle` raises. The pool and the position counter apply the counts at their next admit, or sooner where an offload, a drop or `position()` needs them. GLM-5.2's MTP drafting verifies this way: with `k` draft tokens its latent array's `verify_span` is `k + 1`, and a `Value` carries the next verify step's input token and the draft's seed, so the decode loop carries only the count.
+
+An array whose `verify_span` is above 1 takes no read that sees a whole step, because a settle keeps only part of the step's adds. The exception is a read that declares `scratch_only=True`. It reads only its layer's scratch adds in the step, and nothing it returns feeds an add the step keeps, as when a block drafter's layers read their [draft block](#draft-block). The handle refuses that read unless the layer's latest add in the step was scratch (`add(..., keep=False)`). A layer's reads are scratch-only on every walk or on none.
+
+The prefix keys of such an array stop at the prompt, which no verify step writes. Keys that grow with the reply (`PrefixKeys(..., growth=True)`) would key entries that a settle drops, so loading refuses them. A verify step on a walk that the prefix cache keys is refused too.
+
+GLM-5.3-Flash's MTP keeps each verify block whole instead, so the next step's plan doesn't wait on this step's counts. A `LatentEntry` with `rope_dim=0` on an array whose `verify_span` is above 1 does this: `settle` marks a row's rejected entries, which every later read skips. Its pool holds `max_len * verify_span` entries per request, and it keeps no positions. A latent array that a read picks through `Selected` is rewound as GLM-5.2's is, whatever its `rope_dim`: DSA plans each row by its position on the host and its keys pool and pick positions, which holes would break. That costs one host wait per verify step for the count, as GLM-5.2's MTP pays. A `Value` with a `verify_span` above 1 takes verify steps through the one update that settles them: `KimiDelta`, which keeps verify blocks the next step replays from, or `GatedDeltaNet` on a float32 `state`, whose `settle` reruns the kept tokens inside the step. The step's `settle` comes after that update. A `KimiDelta` `Value` can't be read whole, since part of its entry lives in those blocks between steps. `openable(handle)` gives how many more requests can open a label on a `Value`, which at bind is its capacity.
+
+A block drafter that runs inside the node it drafts for is model code on the same calls, as Qwen3's [DSpark drafter](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/dspark/drafter.py) is (on `DeclaredTokenDecoder`). Its layers are layers of the target's array, after the target's, so they share its pages, settles, offload and prefix pages, and the model declares the array's `verify_span` as `k + 1` and `Sampler(verify=k)`. Its propose pass attends through a second read over the drafter's layers, `DraftBlock(hide_last=1)` on decode alone with `scratch_only=True`. A verify step, declared `ArrayStep(verify=True)`, runs in the forward:
+
+```python
+drafts = drafter.propose(anchor)                           # scratch adds on its layers, read both ways
+hidden, taps = model(embed(block), taps=drafter.taps)     # the target over [anchor, d1 .. dk]
+tokens, accepted = verify(self.sampler, model.logits(hidden), drafts)
+settle(self.kv, accepted + 1)                              # every layer keeps the row's accepted + 1
+drafter.observe(taps)                                      # kept adds: the drafter's context of the block
+```
+
+The taps are the residual streams entering a few target layers (`run_layers(..., taps=)`), local to the forward. The settle comes before `observe`, whose adds the array keeps over the same slots, so they too are cut to what the row keeps. A prompt step runs the target with its taps and observes them, so a cached prompt page holds the drafter's context, and `extra_checkpoints` names the drafter's weights in the prefix root.
+</Accordion>
+
+### In the forward: handle calls {#forward}
+
+`bind_state` gives each layer its handles, by declaration name. In the forward, a layer calls `add` to append each row's span, `read` to run the read declared for its layer, and `write` to overwrite entries of a rewritable array. It passes its own layer id, and the label comes from the step's segments, so there's no cursor to move. `add_read` does both in one call, which costs torch.compile one graph break instead of two. `rope`, `positions`, `sample`, `at_last_token` and the update ops (`causal_conv`, `gated_delta_net`, `mamba2`, `kimi_delta`) are free functions that take a handle as their first argument. The shared attention layer:
+
+```python
+from mstar.engine.state import add_read, rope
+
+def bind_state(self, handles):
+    self.state = handles.get(self._kv_key)
+
+def _attend_state(self, q, k, v):
+    if self._pos_key is not None:
+        q, k = rope(self.state, q, k)
+    return add_read(self.state, self.layer, q, k=k, v=v)
+```
+
+Orpheus's node then takes each row's last hidden state with `at_last_token` and samples from it. In a captured batch, a padding row reads and writes the resource's sink, a spare slot no request owns. [Handle calls](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/calls.py)
+
+A fused [state op](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/state_op.py) that adds takes `keep` as `add` does, and its reference takes a keyword-only `keep=None` that it passes to its `add`: `attend(self.kv, self.layer, q, k, v, keep=False)` is a scratch add, as a drafter's block makes in a verify step. Qwen3's `qk_norm_rope_add` ([qwen3_lm.py](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/qwen3_lm.py)) runs `qk_norm_rope_attend`'s kernel over no query heads: an add with no read, for K/V that a layer writes and doesn't attend in that step, such as a drafter's context. The pages it writes are bit for bit what the attending op writes.
 
 ## Size and bind resources {#resources}
 
-Use the declaration name under the deployment’s `resources:` block. An array’s pool and its attention read have separate keys. For example, Orpheus’s `kv_cache` sets page capacity while its `attn` selects attention options. A misspelled name or incompatible setting fails at load. Keep the checkpoint’s head geometry in the model. Put the number of pages, host offload capacity, and deployment backend in YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
+The engine builds a resource from each declaration. Tune it under the declaration's name in the deployment's `resources:` block. An array's pool and its attention read have separate keys: Orpheus's `kv_cache` sets the number of pages, and its `attn` sets attention options. A misspelled name or a setting that doesn't fit fails at load. Keep the checkpoint's head geometry in the model, and put page counts, host offload and the backend in the YAML. [Binding and overrides](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/adapters.py)
 
 ### Deployment overrides {#resource-notes}
 
-| Declaration | Resource | Key | `resources:` keys |
-|----|----|----|----|
-| `Array` with `max_len` above 0 | `KVSpec` with a `PagedKVConfig`: a paged KV pool | the array's name | `max_num_pages`, `page_size`, `max_seq_len`, `cpu_offload_pages`, `prefix_cache`, `prefix_cache_salt`, `prefix_cache_tp`, `context_parallel`, `dtype` |
-| its `Attend` read (`Causal`, `Window` or `Bidirectional`) | `AttentionSpec` over the pool | the read's key | `backend` (e.g. `auto`, `flashinfer`, `dense`, `xpu_paged`), `flashinfer_backend` (`auto`, `fa2`, `fa3`), `decode_tensor_cores`, `decode_fmha`, `dtype` |
-| its `Attend` read with `queries=` | `CrossAttentionSpec` over the pool | the read's key | `backend` (`auto`, `flashinfer`), `flashinfer_backend`, `decode_tensor_cores`, `dtype` |
-| its `Positions` | `PositionSpec` | `rope`, or `<x>_pos` for an array named `<x>_kv` | none |
-| `Array` of one unsharded `k` with a `TopK` read that a latent array's `Selected(of=)` mask names | `DSASpec` over the latent array's pool | the key array's name | none |
-| `Array` with `max_len=0` and a `Block` read | `RaggedAttentionSpec`, or `RaggedCrossAttentionSpec` with `queries=`; reads of one kind, nodes and config share the first one's | the read's key | `backend` (`auto`, `flashinfer`, `dense`, `cudnn`, or `sdpa`, which builds no resource), `flashinfer_backend`, `max_segments_per_request`, `max_segments_per_step`, `max_tokens_per_request`, `dtype` |
-| `Array` with `max_len=0` and a `BlockCausal` read | `RaggedBlockCausalAttentionSpec` of the mask's block size | the read's key | as a `Block` read's |
-| `Array` with `max_len=None` and one `Window` or kept-window read | `BoundedKVSpec`: one slot per request | the array's name | `max_slots` |
-| `Array` whose reads are all `FrameWindow` reads | `KVSpec` with a `RingKVConfig`: a ring of frames per session, read through flex attention | the array's name | `num_sessions`, `dtype` |
-| `Array` with one `Bidirectional(kept_window=True)` read, without `whole_pages` | `RollingKVSpec`: the rolling store, one region per request | the array's name | `pool_tokens` |
-| `Value` with tensor fields | `RecurrentStateSpec`: one slot per request and label | the Value's name | `max_slots`, `max_slots_of` (unless the block sets `max_slots`: a paged array whose pages size this pool, a slot per label for each request they could hold, or another `Value`, whose pool size this one takes), `state_dtype` (the `state` field of a `GatedDeltaNet` or the `ssm` field of a `Mamba2`), `prefix_slots` |
-| `Value` with `largest=` (a sized Value) | `SizedValueSpec`: each request's fields at its own sizes, admitted by their bytes | the Value's name | `max_bytes` |
-| its `GatedDeltaNet` or `Mamba2` update | `LinearAttnSpec` over the Value's pool | the update's key | `backend` (`flashinfer`, the default and the only backend GDN and Mamba-2 run) |
-| its `CausalConv` update | runs inside the Value's linear attention | the linear attention's | none |
-| `Value` with host fields only | nothing on the device | none | none |
-| `Sampler` | `SamplerSpec` | the sampler's name | `enable_logprobs`, `enable_processed_logprobs`, `greedy_capture` |
-| `SeqShard` | `SeqShardSpec` | the shard's name | `min_tokens`, `exchange` (`auto`, `none`, `ulysses`, `all_gather`, `ring`) |
-| `lora_roots()` | `LoraSpec`, only with a `resources: lora:` block | `lora`; each node's pool is `lora@<node>` | `max_slots`, `max_rank`, `cpu_capacity`, `adapters`, `targets`, `runtime_updates`, `runtime_update_timeout_s`, `dtype` (the slot weights’) |
+The engine builds a resource from each declaration, and a deployment tunes it under `resources:`. [Resource keys](/reference/config#resource-keys) lists the resource and the keys for each declaration.
 
-### Resource dtypes {#resource-dtype}
+<a id="resource-dtype"></a>
 
-A KV cache, attention, LoRA pool or recurrent state block resolves one dtype at load. A cache or pool stores in it, and an attention plans its kernel in it. The engine takes the first of:
-
-1. The dtype the resource declares: an entry’s `TensorType` or `KVEntry` dtype, a config’s or `LoraSpec`’s `dtype`, or the YAML `dtype` key.
-2. For an attention or cross-attention, the dtype of the KV cache it reads, since the kernel is planned against those pages.
-3. The dtype every node of the resource computes in: its autocast dtype under autocast, else its `param_dtype` ([node precision](/adding_models#node-precision)).
-
-If none applies, loading fails. That happens when a node keeps its build dtypes without autocast (`param_dtype=None`, `autocast=False`) or when the nodes compute in different dtypes. Declare the dtype in those cases; the engine never falls back to fp32. A resource can store in a different dtype from its nodes. An fp32 node whose `KVEntry` declares `dtype=torch.bfloat16` gets bf16 pages, and its attention is planned in bf16.
-
-A declared KV, attention or LoRA dtype must be float16, bfloat16, or float32 (float64 for a CPU reference run). fp8 and fp4 need scales and a kernel that reads them, so they fail at load, as do integer and bool dtypes. FlashInfer, FlashInfer MLA and dense attention have float16 and bfloat16 kernels only, so a paged attention or cross-attention on one of them that resolves to float32 fails at load. Of the CUDA backends that read a KV cache, only flex, which reads ring caches, takes float32. RoPE stores nothing on CUDA. Its `rope_dtype` and `rope_table_dtype` set the rotation’s math and table. On XPU, the cos/sin cache is stored in `rope_dtype`, else in the nodes’ dtype.
-
-### Budget pages from a request {#paged-kv}
-
-Describe each append-only label in the prompt’s `state_layout`. A `Layout` can include initial spans, growth per loop iteration, the largest scratch write, and a cap on growth. Its `kept_windows` gives each [kept-window read](#attention) its `KeptWindow(sink, window=)` in entries: the storage keeps the label's first `sink` entries and its last `window` and gives back what lies between, so the footprint is the window's. The layout and the request’s loop cap determine what admission needs to reserve. An encoder context written during prefill needs pages for the whole decode lifetime, even though its later steps append zero tokens.
-
-For Whisper’s 128-token pages, a 448-token decoder needs four pages per request and a 1,500-token encoder context needs twelve. At 64 requests plus the sink page, the two pools need 257 and 769 pages respectively. Keep the serving concurrency cap consistent with both pools. [Whisper sizing test](https://github.com/mstar-project/mstar/blob/main/test/modular/test_whisper_kv_sizing.py)
+[Resource dtypes](/reference/config#resource-dtype) gives how each resource picks its dtype.
 
 ### Pick an attention read {#attention}
 
-Use `Read(mask=Causal(), op=Attend(...))` for ordinary self-attention. `Attend` takes the query head count, a multiple of the entry’s heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context. Whisper adds that context once with `eager_add=True` and reuses the resident pages on later steps. A finite paged array with a `Window(N)` read retains the recent window for those layers. The engine can pick different implementations for the same read on different accelerators.
+For ordinary self-attention, use `Read(mask=Causal(), op=Attend(...))`. `Attend` takes the number of query heads, a multiple of the entry's heads, and an optional softmax `scale`, which defaults to `head_dim ** -0.5`. A read with `queries=` attends to a separate context: Whisper writes its encoder context once with `eager_add=True` and reads the same pages on later steps. A paged array with a `Window(N)` read keeps only the recent window for those layers. For an endless stream, use `max_len=None` with one `Window` read instead, which keeps a fixed ring per request ([Bound a stream’s history](#bounded-kv)). The engine can run the same read with a different kernel on each accelerator.
+
+<a id="kept-window"></a>
 
 Two masks keep part of a long stream:
 
-- `Bidirectional(kept_window=True)` sees the first `sink` and last `window` entries the row kept before the step, and every entry the step adds. On an unbounded array a bounded cache holds it ([below](#bounded-kv)). On a finite array the layout's `kept_windows` gives the sizes, as LingBot-World's chunks read their sink and latest window, and the engine holds the array in the rolling store, which hands the read each row's sink, window and step as one range. There the read must be its array's only one, on an array of one label with no positions, `walks` or `queries`; without `whole_pages`, loading refuses it on any other finite array. It takes packed queries, a step that reads it is never captured, and each step lists one row, adds one iteration of its loop's growth and keeps its adds. With `whole_pages=True` the cut falls on a paged pool's pages instead: the pool releases whole pages past the sink's last, and the read sees every entry the row still holds. That read runs on the paged kernel, on a captured step too, beside reads on other walks, as Cosmos3's generation steps read their windowed context beside its prefill read.
+- `Bidirectional(kept_window=True)` sees the first `sink` and last `window` entries the row kept before the step, and every entry the step adds. On an unbounded array a bounded cache holds it ([Bound a stream’s history](#bounded-kv)). On a finite array, the layout's `kept_windows` gives the sizes, as LingBot-World's chunks read their sink and latest window, and the engine holds the array in the rolling store, which hands the read each row's sink, window and step as one range.
 - `FrameWindow(tokens, frames=, stride=1)` sees frames of `tokens` entries: every `stride`-th of the latest `frames`, and the step's own frame. An array whose reads are all frame windows is held in a ring of frames per session, which a compiled region adds to and reads through FlexAttention, as Waypoint's is. Each step adds one frame per row, and `position()` counts the frames a request has committed.
 
-A read with `op=None` takes no queries and returns the entries it reaches as `Reached`, which the model attends itself. It needs a kept window, as LingBot-World's `reference_numerics` reads one for its FlashAttention-2.
+<a id="draft-block"></a>
 
-An MLA checkpoint declares a `LatentEntry(rank=, rope_dim=)`: the latent `ckv` of `rank` and, with `rope_dim` above 0, the decoupled RoPE key `kpe`, neither sharded, since every query head reads both. Its `LatentAttend(q_heads=, scale=)` read runs absorbed MLA. The model folds the key up-projection into `q`, passes each head's RoPE part as `q_pe`, and applies the value up-projection to what the read returns. `scale` is the original query-key head dim's, which the absorbed width doesn't give. A latent array's state op takes `PagedLatent` and writes at a `PagedLatentTarget`: the layer's pages of `rank + rope_dim` and, with `rope_table=True`, the cos and sin rows of the step's positions. The handle takes that format only where the array's `Rope` declares a `table_dtype` and interleaves, and the reference runs otherwise. GLM-5.2's [`mla_prep_attend`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/mla.py) normalizes, rotates and writes its latents in one launch this way.
+`DraftBlock(hide_last=)` is the mask of a block drafter, a drafter whose layers draft a block of tokens in one pass. It sees what `Bidirectional()` sees, except the last `hide_last` entries the step adds, which only pad the block to the step's span. Each row adds at least `hide_last` entries and sees at least one. FlashInfer's paged kernel runs it and cuts the hidden keys off its host plan. Every other backend refuses it at startup, and so do a resident step, a split step and a context-parallel pool.
 
-DeepSeek sparse attention (DSA) takes two arrays:
+A read with `op=None` takes no queries and returns the entries it reaches as `Reached`, and the model runs attention over them itself. It needs a kept window, as LingBot-World's `reference_numerics` reads one for its FlashAttention-2.
 
-- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and returns each query's `count` best positions. `selects(handle)` says whether some row reaches more than `count` picks.
-- `Selected(of=)` on the latent read sees only the positions passed as `selected`, which the `TopK` read of array `of` picked, and with `selected=None` what `Causal()` sees. The two arrays hold an entry at the same positions, so analysis refuses them with different `verify_span`.
+<AccordionGroup>
+<Accordion title="Kept windows in the rolling store">
+In the rolling store, the kept-window read must be its array's only read, on an array of one label with no positions, `walks` or `queries`. Without `whole_pages`, loading refuses it on any other finite array. It takes packed queries, a step that reads it is never captured, and each step lists one row, adds one iteration of its loop's growth and keeps its adds.
 
-The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`. Its keys sit in per-request buffers outside the paged pool and the selection runs per request on the host, so it can't capture: GLM-5.2 offers no graph config under `dsa_long_context`, and the runner drops any config whose step reaches it. A prompt must fit in `count`, and past it a request decodes one row per step; once one row of a batch passes `count`, every row of it attends its pick. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
+With `whole_pages=True` the cut falls on a paged pool's pages instead: the pool releases whole pages past the sink's last, and the read sees every entry the row still holds. That read runs on the paged kernel, on a captured step too, beside reads on other walks, as Cosmos3's generation steps read their windowed context beside its prefill read.
+</Accordion>
 
-AMD ROCm support is in progress. The AMD rows describe backend selection on that development path.
+<a id="mla"></a>
+
+<Accordion title="Latent attention (MLA)">
+An MLA checkpoint declares a `LatentEntry(rank=, rope_dim=)`: the latent `ckv` of `rank` and, with `rope_dim` above 0, the decoupled RoPE key `kpe`. Neither is sharded, since every query head reads both. Its `LatentAttend(q_heads=, scale=)` read runs absorbed MLA. The model folds the key up-projection into `q`, passes each head's RoPE part as `q_pe`, and applies the value up-projection to what the read returns. `scale` is the original query-key head dim's, which the absorbed width doesn't give.
+
+A latent array's state op takes `PagedLatent` and writes at a `PagedLatentTarget`: the layer's pages of `rank + rope_dim` and, with `rope_table=True`, the cos and sin rows of the step's positions. The handle takes that format only where the array's `Rope` declares a `table_dtype` and interleaves, and the reference runs otherwise. GLM-5.2's [`mla_prep_attend`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/mla.py) normalizes, rotates and writes its latents in one launch this way.
+</Accordion>
+
+<a id="dsa"></a>
+
+<Accordion title="DeepSeek sparse attention (DSA)">
+DSA takes two arrays:
+
+- `TopK(count=, heads=)` is the indexer, over an array whose entry is one unsharded `k`. The read takes the indexer's `q` and `weights` and picks each query's `count` best entries, scoring `q` in the keys' dtype (a query of another dtype is refused, not rounded). `selects(handle)` says whether the step picks: an eager step does where some row reaches more than `count` entries, a captured decode always does, and a captured prefill does where its bucket holds more than `count` tokens, since a replay can't skip the read its capture ran.
+- `Selected(of=)` on the latent read sees only the positions passed as `selected`, which the read of array `of` picked, and with `selected=None` what `Causal()` sees. The picks are opaque: the model passes them from the key array's read to the latent read unchanged, and only that read interprets them. The two arrays hold an entry at the same positions, so analysis refuses them with different `verify_span`.
+
+The engine builds a `DSASpec` from the pair, as GLM-5.2 declares under `dsa_long_context`, with the keys on the latent array's pages (below). While no row of an eager step reaches more than `count` entries, each row's pick is its `Causal` reach: `selects` says so, and the model skips the read and passes `selected=None`, which attends densely. A layer that reuses an earlier layer's pick takes the last full pick, which the model carries.
+
+A k-pool indexer, GLM-5.3's, scores pools of tokens instead:
+
+- `KPoolTopK(count=, heads=, pool=)` is the indexer over an array whose entry is an unsharded `k` and a `gate` of its shape. Entries pool `pool` at a time from position 0. A complete pool's key is the sum of its members' `k`, weighted per channel by the softmax over the members of `gate` plus the layer's learned prior. A row picks its `count // pool` best complete pools and the incomplete pool it ends in. A row that reaches no more pools than that picks every entry it reaches, which is what dense attention computes. `pool` is at least 2, since a pool of 1 is `TopK`'s score.
+- `add` takes the layer's prior, a `(pool, head_dim)` weight, as `prior=` beside the entry's fields, the way the read takes `weights`. An add without it, or with one of another shape, is refused.
+- The read takes `q` and `weights` as `TopK`'s does and returns `(tokens, count + pool - 1)` picks, as opaque as `TopK`'s. Every step picks, captured or eager, so `selects` is refused on such an array.
+
+Either key array's entries sit on the latent array's pages: the latent pool's `PagedKVConfig` takes `aux_planes` (`AuxPlanes(num_layers, width)`), a plane per layer of the key array, each row the token's `k`, or for `KPoolTopK` `[k | gate | key of the pool ending there]`, at its token's latent slot. A latent array's pages hold one key array, so a second one that its reads pick through is refused, and a step lays the keys out over the latents' rows, listing both arrays. They share the page table, so the keys admit, page and free with the latents, and a page copy or a prefix hit carries them. CPU offload and a cross-instance KV retrieve refuse aux planes for now. The engine builds one paged DSA resource from the pair: it plans each step's rows from the latent pool's plan, scores, picks and attends on the device under CUDA graphs, and attends at the `Selected` read's `scale`, so the reads that pick through one key array share a scale. A step that keeps latent adds lists the key array too, so no kept row goes without its key. Under a latent array that verifies, the key array declares the same `verify_span` and takes no `settle` of its own: the latent's settle takes a block's rejected rows back, and the next step writes its keys over them with its latents.
+</Accordion>
+
+<Accordion title="Default kernels on NVIDIA and AMD">
+AMD ROCm support is in progress, and the AMD rows describe how the backend is chosen on that path.
 
 | Paged attention workload | Default implementation |
 | --- | --- |
@@ -113,21 +284,28 @@ AMD ROCm support is in progress. The AMD rows describe backend selection on that
 | AMD, sliding windows, windowed pools, an explicit attention scale, context-parallel KV, or SP-split steps | AMD FlashInfer FA2. The AITER manager cannot handle these configurations. |
 | AMD, non-causal step with several queries per row | AMD FlashInfer FA2. This need is checked when the first such step is planned. |
 
-Paged cross-attention supports both FlashInfer and AITER subject to these restrictions. On FlashInfer, one query per row uses the decode path; `decode_tensor_cores` selects its variant. Use the actual model and batch to measure a backend change. [Paged backend selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/base.py) · [AITER constraints](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/aiter.py) · [Supported hardware](/hardware)
+On FlashInfer, paged cross-attention with one query per row uses the decode path, and `decode_tensor_cores` picks its variant. Paged cross-attention also runs on AITER, with the limits above. Measure a backend change on the actual model and batch. [Paged backend selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/base.py) · [AITER constraints](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/aiter.py) · [Choose your hardware](/hardware)
+</Accordion>
+</AccordionGroup>
 
 ### Keep attention within one step {#ragged-attention}
 
-An array with `max_len=0` and a `Block()` read holds the current forward’s tokens. Use this for an encoder or diffusion transformer whose attention does not persist KV between iterations. A block read with `queries=` can pair separate query and key spans for each request. Preserve the request pairing when packing several rows.
+An array with `max_len=0` and a `Block()` read holds only the tokens of the current forward. Use it for an encoder, or a diffusion transformer that keeps no KV between steps. A block read with `queries=` pairs separate query and key spans for each request, so keep each request's pair together when you pack several rows.
 
-`BlockCausal(size)` instead sees the segment's blocks of `size` entries up to the token's own, as an audio tower that attends in chunks does. `kernel_settings()` can set `backend` on a `Block` or `BlockCausal` read. Queries that nothing on the node attends among themselves, such as a resampler's learned queries, come from an array with `max_len=0`, `entry=Entry({})` and no reads: its step plans nothing, it takes no add or read, and loading refuses one that no read's `queries` names.
+`BlockCausal(size)` instead sees the segment's blocks of `size` entries up to the token's own, as an audio tower that attends in chunks does. `kernel_settings()` can set `backend` on a `Block` or `BlockCausal` read. Queries that nothing on the node attends among themselves, such as a resampler's learned queries, come from an array with `max_len=0`, `entry=Entry({})` and no reads. Its step plans nothing, it takes no add or read, and loading refuses one that no read's `queries` names.
 
-Ragged `auto` defaults to FlashInfer on NVIDIA and AITER varlen attention on the in-progress AMD ROCm backend, with AMD FlashInfer as a fallback if AITER is missing. Unforced self-attention can select a measured kernel from the architecture’s tuning table. Cross-attention, an explicit `flashinfer_backend`, or an explicit backend change that choice. Unequal-length self-attention segments fall back to FlashInfer. Explicit cuDNN is refused for cross, key-prefix and block-causal attention. A capture can replay its cuDNN layout only if the step keeps it fixed. `max_tokens_per_request`, `max_segments_per_request`, or `max_segments_per_step` size capture capacity. [Ragged selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/ragged/base.py) · [Tuning tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables/ragged_attention)
+<Accordion title="Kernel choice and capture limits">
+Ragged `auto` uses FlashInfer on NVIDIA. On the in-progress AMD backend it uses AITER's varlen attention, and AMD FlashInfer when AITER is missing. Self-attention with no backend forced can use a measured kernel from the architecture's tuning table. Cross-attention, an explicit `flashinfer_backend` or an explicit `backend` skips that table. Self-attention segments of unequal length fall back to FlashInfer. An explicit cuDNN backend is refused for cross, key-prefix and block-causal attention, and a capture replays its cuDNN layout only if the step keeps that layout fixed. `max_tokens_per_request`, `max_segments_per_request` and `max_segments_per_step` size what a capture can hold. [Ragged selection](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/attn/ragged/base.py) · [Tuning tables](https://github.com/mstar-project/mstar/tree/main/mstar/kernels/tables/ragged_attention)
+</Accordion>
 
-### Bound a stream’s history {#bounded-kv}
+## Other resources {#more-resources}
 
-An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for its lifetime. A [kept-window read](#attention) instead keeps the sink and trailing window contiguous in the rolling store, which runs no attention of its own. A block-causal read and a key-prefix read mask different positions. Choose the form the checkpoint requires. [Bounded cache implementation](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/kv/bounded) · [Rolling layout](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/rolling/config.py)
+<AccordionGroup>
+<a id="bounded-kv"></a>
+<Accordion title="Bound a stream’s history">
+An unbounded stream with one `Window(size)` read and `max_len=None` can keep its newest entries in a fixed-size ring. The stream holds its slot for as long as it runs. A [kept-window read](#kept-window) instead keeps the sink and the trailing window contiguous in the rolling store, which runs no attention of its own.
 
-An unbounded array can take one kept-window read in place of the `Window` read. It keeps a sink and a window of a stream that begins with the row's start: entries kept once and read where they live, as a voice prompt every request in the voice reads. `start_lengths` is the range of lengths a start may have, and the array's `kept_windows` gives the read's base `KeptWindow(sink, window=, grows=)`, whose `grows` side, `"sink"` or `"window"`, adds the start's length; either side may be 0. The handle takes the starts once at bind (`set_starts`, each field `(layers, n, *shape)`), and each step names each row's start by index (`ArrayStep.starts`), which a region's step takes from the open step.
+An unbounded array can take one kept-window read in place of the `Window` read. It keeps a sink and a window of a stream that begins with the row's start: entries kept once and read where they live, as a voice prompt that every request in the voice reads. `start_lengths` is the range of lengths a start may have, and the array's `kept_windows` gives the read's base `KeptWindow(sink, window=, grows=)`, whose `grows` side, `"sink"` or `"window"`, adds the start's length. Either side may be 0. The handle takes the starts once at bind (`set_starts`, each field `(layers, n, *shape)`), and each step names each row's start by index (`ArrayStep.starts`), which a region's step takes from the open step.
 
 - `Bidirectional(kept_window=True, last_first=True)` joins each step's adds to the kept entries last-first, for attention that ignores key order, so a cut keeps the entries a step adds first the longest.
 - A row at span 0 attends its adds and keeps none, as a stream's last window does, so such an array takes no `keep=False`.
@@ -136,45 +314,61 @@ An unbounded array can take one kept-window read in place of the `Window` read. 
 
 MiniCPM-o's token2wav declares its two conformer caches and its DiT's cache this way ([`token2wav_state`](https://github.com/mstar-project/mstar/blob/main/mstar/model/components/token2wav/state.py)). Its voices' prompts are the arrays' starts, and the DiT's two guidance rows are heads of one entry.
 
-### Positions {#positions}
+[Bounded cache implementation](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/kv/bounded) · [Rolling layout](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/rolling/config.py)
+</Accordion>
 
-`Positions()` supplies a counter for learned embeddings. Add `Rope(...)` only when the resource rotates the layer’s queries and keys; `rope(handle, q, None, at=ids)` rotates `q` alone, at positions the model passes. On AMD this avoids building tables for a node that never uses them. Set partial rotary dimensions, interleaving, and scaling to match the checkpoint. With `LongRoPE`, choose the short or long table using the length its reference implementation uses. That choice must also be reflected in the prefix identity.
+<a id="sampler"></a>
+<Accordion title="Samplers">
+Set `penalty`, `min_p`, `repetition_window` and `top_p_first` on the `Sampler` to match what the checkpoint supports. Each selects the kernel variant recorded into the captured graph. A request's `repetition_window` needs the sampler to declare at least that window, and its `top_p_first`, or a `top_p_min_keep` above 1, needs `top_p_first=True`. If a request asks for a penalty or a min-p filter the checkpoint doesn't support, refuse it when the request arrives or at admission. A node with two independent draws, as in a multi-stage model, declares two samplers with different names, each with its own settings, step and handle. A padding row's sample, or one the step throws away, must never become the next real token. [Sampling declarations](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py)
+</Accordion>
 
-### Samplers {#sampler}
+<a id="recurrent-state"></a>
+<Accordion title="Recurrent state">
+Use a `Value` for per-request state that each step overwrites, and declare the `GatedDeltaNet`, `Mamba2`, `CausalConv` or `KimiDelta` ops that change it. `KimiDelta(lower_bound=)` needs both a `conv` field of shape `(3 * h * d, kernel - 1)` and a float32 `state` of shape `(h, d, d)`, and a layer runs it as one update through `kimi_delta`, as GLM-5.3-Flash's `ParallelKimiDeltaAttention` does. Layers call the bound op on the current rows, so each request, and each padding row, works on its own slot. A `Value` whose step sets `eager_add` is read and written outside the captured graph, in the node's [`after_forward`](/reference/model-hooks#completion-and-teardown), as Qwen3-TTS's codec does with its watermark caches. A resident walk and a piecewise region's step can't set it, and a node with an `after_forward` repeats no walk. On a recurrent model, a prefix hit also needs the recurrent state saved at that point: the state's pool keeps snapshots in its `prefix_slots`. Above one rank they need `prefix_cache_tp` on the KV cache. Rank 0 leases a request's snapshot as it sends the step, with its KV pages, and the other ranks restore the same slot. A split step writes no snapshots, so a node whose steps split over SP ranks refuses such a pool at startup (`LinearAttnSpec.split_step_refusals`); copied steps keep them. `KimiDelta`'s kernels store each snapshot themselves at the end of a 64-token chunk, so its pool refuses a KV `page_size` that isn't a multiple of 64. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
+</Accordion>
 
-Declare the filters the checkpoint supports. `penalty`, `min_p`, `repetition_window` and `top_p_first` on a `Sampler` declare capabilities, and each selects the kernel variant recorded into the captured graph. A request's `repetition_window` needs the sampler to declare at least that window, and its `top_p_first`, or a `top_p_min_keep` above 1, needs `top_p_first=True`. A checkpoint that does not support a requested penalty or min-p filter should reject it at intake or admission. A multi-stage model can use two independently named samplers on one node. Give each its own settings, step, and handle. Padded rows and discarded samples must not become the next real token. [Sampling declarations](https://github.com/mstar-project/mstar/blob/main/mstar/engine/state/contract.py)
+<a id="sized-value"></a>
+<Accordion title="Per-request tensors sized by the request">
+A sized Value, `Value(..., largest={...})`, has fields whose shapes name sizes, such as `Size("lat_h", scale=8)`. Its layout gives each request's own sizes (`Layout(sizes={...})`), and the engine admits the request by its fields' bytes at those sizes, against `max_bytes`. A request whose fields take more bytes than at `largest` is refused at intake, and a request that lays out no label of it holds none of it. Its `read` hands the row's tensors over and `write` keeps the ones it is given, with no copy either way, so a step writes or clears every field it read. LingBot-World's VAE caches are a sized Value.
+</Accordion>
 
-### Recurrent state {#recurrent-state}
+<a id="lora-pool"></a>
+<Accordion title="LoRA weights">
+Declare which weights can take an adapter in `lora_roots()`. The deployment chooses the adapters, how many slots to keep, and whether adapters can be loaded at runtime. A base-model row or a padding row uses the zero adapter. Admission reserves a request's adapter before its row starts. An adapter unloaded at runtime stops taking new requests, and the requests already using it finish. [Adapter pool](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/lora)
+</Accordion>
 
-Use a `Value` for per-request state updated in place. Declare named `GatedDeltaNet`, `Mamba2`, `CausalConv` or `KimiDelta` operations where applicable. `KimiDelta(lower_bound=)` needs both a `conv` field of shape `(3 * h * d, kernel - 1)` and a float32 `state` of shape `(h, d, d)`, and a layer runs it as one update through `kimi_delta`, as GLM-5.3-Flash's `ParallelKimiDeltaAttention` does. Layers call the bound op on the current rows, so concurrent requests and padding address their own slots. A prefix hit on a recurrent model also needs the recurrent state at that boundary. [Qwen3.5 state and node steps](https://github.com/mstar-project/mstar/blob/main/mstar/model/qwen3_5/submodules.py)
+<a id="prefix-cache"></a>
+<Accordion title="Reuse a prefix">
+A model opts in by giving a label `PrefixKeys` in `kv_labels()`, which keys each request's prompt, and by returning its checkpoint's path from `checkpoint_path()`. Include everything that changes the cached state, such as image content, the adapter and a position-scaling variant. Reuse only up to a point that every resource involved can restore. For a prefix cache across several ranks, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
+</Accordion>
+</AccordionGroup>
 
-A sized Value, `Value(..., largest={...})`, has fields whose shapes name sizes, such as `Size("lat_h", scale=8)`. Its layout gives each request's own sizes (`Layout(sizes={...})`), and the engine admits the request by its fields' bytes at those sizes, against `max_bytes`; a request whose fields take more bytes than at `largest` is refused at intake, and a request that lays out no label of it holds none of it. Its `read` hands the row's tensors over and `write` keeps the ones it is given, with no copy either way, so a step writes or clears every field it read. LingBot-World's VAE caches are a sized Value.
+### Write a resource {#write-a-resource}
 
-### LoRA weights {#lora-pool}
+These hooks matter when you write a new resource under `mstar/engine/resources/`, not when you port a model.
 
-Declare supported weight targets in `lora_roots()`. The deployment chooses configured adapters, slot capacity, and whether to allow runtime updates. A base-model or padding row uses the zero adapter. Admission must be able to reserve the requested adapter before starting its row. The runtime can unload an adapter for new requests while existing requests finish using it. [Adapter pool](https://github.com/mstar-project/mstar/tree/main/mstar/engine/resources/lora)
+<AccordionGroup>
+<a id="admission-hooks"></a>
+<Accordion title="Admission">
+Capacity a request holds for its whole life goes through `ask`, `reserve` and `unreserve`. The admission coordinator reserves everything a request needs, or gives back whatever it took. A resource signals when enough capacity has freed up to try again. Capacity held for one step uses `admit` and `rollback_admit`. [Admission coordinator](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/admission.py)
+</Accordion>
 
-### Reuse a prefix {#prefix-cache}
+<a id="routing"></a>
+<Accordion title="Replica routing">
+When the conductor picks between data-parallel replicas, a resource's `routing_mirror` can estimate what each replica already holds, such as a cached prefix. Keep that estimate separate from the worker's own admission check. [KV routing](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/routing.py)
+</Accordion>
 
-A model opts in by supplying stable prefix keys and a checkpoint identity. Include any input that changes KV, such as image content, adapter identity, and a position-scaling variant. Reuse only up to the boundary that every relevant resource can restore. For a prefix cache spanning a multi-rank group, follow the [TP placement and offload restrictions](/serving#resources). [Prefix index](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/prefix_index.py) · [KV configuration](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
-
-### Admission and routing {#admission-hooks}
-
-Capacity held for a request’s lifetime goes through `ask`, `reserve`, and `unreserve`. The admission coordinator reserves all required resources or returns any partial reservation. A resource signals when capacity has grown enough to retry. Capacity held for one step uses `admit` and `rollback_admit`. [Admission coordinator](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/admission.py)
-
-### Replica routing {#routing}
-
-When the conductor chooses among data-parallel replicas, a resource’s `routing_mirror` can estimate what each replica already has, including a cached prefix. Keep that estimate separate from the worker’s actual admission check. [KV routing](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/routing.py)
-
-### Captures that omit unused operations {#lean-captures}
-
-A resource can declare a lean capture that omits its kernels when every row allows it. A LoRA pool can do this for a batch with no adapters, and a sampler for an all-greedy batched draw. Every lockstep rank must make the same choice. The engine can fall back to the full bucket when a lean variant was not captured. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
+<a id="lean-captures"></a>
+<Accordion title="Captures that skip unused kernels">
+A resource can declare a lighter capture that skips its kernels when no row in the batch needs them, such as a LoRA pool for a batch with no adapters, or a sampler for a batch that is all greedy. Every lockstep rank has to make the same choice. When the lighter variant wasn't captured, the engine can fall back to the full one. [Capture runner](https://github.com/mstar-project/mstar/blob/main/mstar/engine/accelerator_graph_runner.py)
+</Accordion>
+</AccordionGroup>
 
 <a id="sequence-shard"></a>
 
 ## Distribute attention {#sequence-parallelism}
 
-A `SeqShard` names the computations and walks that can split a step over sequence ranks. Pass its handle to the free functions `scatter`, `gather` and `split_range`. Specify the global token dimension before dividing work. Every rank in the instance must use the same group, shapes, and collective order. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
+A `SeqShard` names the nodes and walks whose steps can split over sequence ranks. Its handle goes to the free functions `scatter`, `gather` and `split_range`. Name the global token dimension before splitting the work. Every rank that runs the step together has to use the same group, the same shapes and the same order of collectives. [Sequence shard resource](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/sequence_shard.py)
 
 `independent=True` declares that no op on the shard's nodes mixes the label's units, so no array there opens the label. MiniMax-H3's video decoder declares its clips this way. The shard splits the segments the node's steps declare, each request's units as one row, and exchanges none of them, so a rank may get none. Its `exchange` is `auto` or `none`.
 
@@ -182,8 +376,8 @@ A `SeqShard` names the computations and walks that can split a step over sequenc
 
 ### Choose the exchange {#choosing-the-exchange}
 
-Choose the exchange for the model’s head geometry and layout. With KV stored by head, Ulysses uses all-to-all to redistribute tokens and heads. With KV stored by position, `auto` leaves the step copied on the ranks. Opt into `all_gather` or `ring` to split its tokens: all-gather collects Q, K, and V before attention, while ring keeps K and V in place, rotates the queries and combines partial results.
+Choose the exchange that fits the model's head geometry and KV layout. With KV stored by head, Ulysses uses all-to-all to swap the split from tokens to heads. With KV stored by position, `auto` runs the step whole on every rank. To split its tokens, opt into `all_gather` or `ring`: all-gather collects Q, K and V before attention, and ring keeps K and V in place, passes the queries around the ranks and combines the partial results.
 
 ### Context-parallel KV {#context-parallelism}
 
-`context_parallel: true` stripes tokens within a logical page across partner ranks. Page size must divide evenly by the partner count. In TP mode the partners are ranks that would otherwise hold the same KV head. In SP mode the partners are the node’s SP ranks. Each resource reading the pool must support the placement. Configure all paged pools required by the node, and size the logical page count for the memory you intend to use. [Placement validation](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)
+`context_parallel: true` spreads the tokens of each page across partner ranks, so the page size must divide evenly by the number of partners. Under TP, the partners are the ranks that would otherwise hold the same KV head. Under SP, they are the node's SP ranks. Every resource that reads the pool has to support this placement. Configure every paged pool the node needs, and size the page count for the memory you mean to use. [Placement validation](https://github.com/mstar-project/mstar/blob/main/mstar/engine/resources/kv/config.py)

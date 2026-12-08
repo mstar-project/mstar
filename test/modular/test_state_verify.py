@@ -9,6 +9,7 @@ its table would leave the pages and the positions apart, and no kernel would not
 
 from __future__ import annotations
 
+import dataclasses
 import gc
 import re
 import sys
@@ -30,6 +31,7 @@ from test_resident_delta import _admits, _ingest, _pool_rank, _rebuilds_none
 from test_state_declaration_checks import _StubModel
 
 from mstar.engine.resources import Residency, Segment, StepContext
+from mstar.engine.resources.attn.config import AttentionConfig
 from mstar.engine.resources.base import EngineResourceInfo
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVStep, PagedKVConfig
@@ -47,6 +49,7 @@ from mstar.engine.state import (
     Bidirectional,
     Block,
     Causal,
+    DraftBlock,
     Entry,
     Fork,
     FrameWindow,
@@ -79,12 +82,16 @@ class _StubKV:
 
     tp_group = None
 
-    def __init__(self):
+    def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 2, HEADS, DIM)
         self.corrections = []
+        self.keyed = frozenset(keyed)
 
     def layer_view(self, i):
         return self.pages[i]
+
+    def keyed_walks(self, label):
+        return self.keyed
 
     def write_kv(self, k, v, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
@@ -148,7 +155,11 @@ def _array(span=SPAN, **overrides) -> Array:
 def _handle(array=None, kv=None, positions=None):
     array = array or _array()
     resources = {"kv": kv or _StubKV(), "attn": _StubAttn(), "rope": positions or _StubPositions()}
-    return build_handle(array, resources, _resolve([array], StateSetup()))
+    resolved = _resolve([array], StateSetup())
+    if adapters.storage_of(array) is adapters.PAGED_BY_WALK:
+        # as `node_handles` resolves them, on a model with no combined walks
+        resolved = resolved._replace(walk_reads={"kv": adapters._walk_reads(array, resolved.resource_of, {})})
+    return build_handle(array, resources, resolved)
 
 
 def _ctx(rows=(1, 2), lease=None, capture=False) -> StepContext:
@@ -200,15 +211,113 @@ def test_a_verify_span_refuses_a_bidirectional_read():
     # the label a kept window's read reaches has a layout, so the verify span is the one problem
     assert state_declaration_problems(_StubModel(array, kv_labels={"kv": {"main": KVLabel()}})) == [
         "Array 'kv'.verify_span: 4 beside reads['attn']. Bidirectional sees each step's adds as a whole, and a settle "
-        "keeps only part of a verify step's adds"
+        "keeps only part of a verify step's adds; a read of only the step's scratch adds declares scratch_only"
     ], "keeping some of a step's adds changes what a read that saw the step whole saw"
 
 
-def test_a_verify_span_refuses_prefix_keys():
+# a block drafter's layers: a scratch block read both ways, beside the target's causal layer
+_DRAFT = Read(mask=DraftBlock(hide_last=1), op=ATTEND, layers={1}, walks={"decode"}, scratch_only=True)
+
+
+def test_a_verify_span_takes_a_step_whole_read_of_scratch_adds_alone():
+    reads = {"attn": Read(mask=Causal(), op=ATTEND, layers={0}), "draft": _DRAFT}
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [], \
+        "what a scratch-only read sees is dropped with the step, and nothing kept is computed from it"
+    reads["draft"] = dataclasses.replace(_DRAFT, scratch_only=False)
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [
+        "Array 'kv'.verify_span: 4 beside reads['draft']. DraftBlock sees each step's adds as a whole, and a settle "
+        "keeps only part of a verify step's adds; a read of only the step's scratch adds declares scratch_only"
+    ]
+    with pytest.raises(ValueError, match="scratch_only must be a bool"):
+        Read(mask=Causal(), op=ATTEND, scratch_only=1)
+
+
+def test_a_drafter_s_verifying_pool_has_a_layout():
+    """Its block read runs on decode alone, so its reads differ by walk, and that pool rewinds as a paged one does."""
+    array = _array(reads={"attn": Read(mask=Causal(), op=ATTEND, layers={0}), "draft": _DRAFT})
+    assert adapters.storage_of(array) is adapters.PAGED_BY_WALK
+    assert build_specs([array])
+
+
+def test_a_layer_s_reads_are_scratch_only_on_every_walk_or_on_none():
+    reads = {"attn": Read(mask=Causal(), op=ATTEND, walks={"prefill"}), "draft": _DRAFT}
+    assert state_declaration_problems(_StubModel(_array(reads=reads))) == [
+        "Array 'kv'.reads['attn']: it reads layers [1] without scratch_only, and another read of them declares it; a "
+        "layer's reads are scratch-only on every walk or on none"
+    ], "the handle checks a read against its layer's adds by the layer alone"
+
+
+def _scratch_handle():
+    array = _array(reads={"attn": Read(mask=Causal(), op=ATTEND, layers={0}),
+                          "draft": Read(mask=Causal(), op=ATTEND, layers={1}, scratch_only=True)})
+    resources = {"kv": _StubKV(), "attn": _StubAttn(), "draft": _StubAttn(), "rope": _StubPositions()}
+    return build_handle(array, resources, _resolve([array], StateSetup()))
+
+
+def test_a_scratch_only_read_follows_a_scratch_add_of_its_layer():
+    k = torch.randn(2 * SPAN, HEADS, DIM)
+    h = _scratch_handle()
+    step = _step(h)
+    h.begin_step(step)
+    # a drafter's step: scratch adds read both ways, the target's kept adds, the settle, then the drafter's kept adds
+    h.add(1, k=k, v=k, keep=False)
+    h.read(1, k)
+    h.add(1, k=k, v=k, keep=False)
+    h.read(1, k)
+    h.add(0, k=k, v=k)
+    h.read(0, k)
+    settle(h, torch.tensor([1, 3]))
+    h.add(1, k=k, v=k)
+    h.check_step(step)
+    h.end_step(step)
+
+
+@pytest.mark.parametrize("calls, cause", [
+    ([], "no add"),
+    ([("add", None)], "a kept add"),
+    ([("add", False), ("add", None)], "a scratch add, then the kept one"),
+], ids=["no_add", "kept_add", "scratch_then_kept"])
+def test_a_scratch_only_read_after_anything_but_a_scratch_add_is_refused(calls, cause):
+    k = torch.randn(2 * SPAN, HEADS, DIM)
+    h = _scratch_handle()
+    h.begin_step(_step(h, verify=False))
+    for _, keep in calls:
+        h.add(1, k=k, v=k, keep=keep)
+    _refused("a read on layer 1 through reads\\['draft'\\], which declares scratch_only, and the layer's latest add "
+             "in the step isn't scratch", lambda: h.read(1, k))
+    h.add(0, k=k, v=k)
+    h.read(0, k)
+
+
+def test_a_verify_span_takes_prefix_keys_that_stop_at_the_prompt():
     labels = {"kv": {"main": KVLabel(keys=PrefixKeys("text_inputs", ("prefill",)))}}
+    assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [], "a prompt step never verifies"
+
+
+def test_a_verify_step_on_a_keyed_walk_is_refused():
+    """The keys would name the entries a settle drops: what lets a verifying array take keys holds at each step."""
+    _verify(_handle(kv=_StubKV(keyed={"prefill"})), [1, 2])
+    h = _handle(kv=_StubKV(keyed={"prefill", "decode"}))
+    _refused("a verify step on walk 'decode', whose adds under label 'main' the prefix cache keys, and a settle drops",
+             lambda: h.begin_step(_step(h)))
+    # a combined step verifies on each row's own walk, on a replay too, whose calls the host doesn't check
+    lease = SlotLease(slot=0, bucket=BucketKey("decode", 2, 2 * SPAN))
+    h = _handle(kv=_StubKV(keyed={"prefill"}))
+    _verify(h, [1, 1], _step(h, ctx=_ctx(lease=lease, capture=True)))
+    ctx = _ctx(lease=lease)
+    ctx.request_walks = {2: "prefill"}
+    _refused("a verify step on walk 'prefill'", lambda: h.begin_step(_step(h, ctx=ctx)))
+    # a holed array keeps the rejected entries as holes, under the same keys
+    h = _holed_handle(kv=_StubHoledKV(keyed={"decode"}))
+    _refused("a verify step on walk 'decode'", lambda: h.begin_step(_step(h, ctx=_ctx(lease=lease))))
+
+
+def test_a_verify_span_refuses_prefix_keys_that_grow_with_replies():
+    labels = {"kv": {"main": KVLabel(growth=(("decode", "decode_loop"),),
+                                     keys=PrefixKeys("text_inputs", ("prefill",), growth=True))}}
     assert state_declaration_problems(_StubModel(_array(), kv_labels=labels)) == [
-        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys for prefix reuse, which would key the entries "
-        "a settle drops"
+        "Array 'kv'.verify_span: 4, and kv_labels()['kv']['main'] keys grow with the label's replies, which would key "
+        "the entries a settle drops; keys with growth=False stop at the prompt"
     ]
 
 
@@ -217,7 +326,6 @@ def _host_value(**entry) -> Array:
 
 
 @pytest.mark.parametrize("arrays, storage", [
-    ([_array(span=2, reads={"attn": Read(mask=Causal(), op=ATTEND, walks={"decode"})})], "PagedByWalkStorage"),
     ([Array("q", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=HEADS, head_dim=DIM), max_len=SLOTS,
             reads={"self": Read(mask=Causal(), op=ATTEND)}),
       _array(span=2, positions=None, reads={"cross": Read(mask=Bidirectional(), op=ATTEND, queries="q")})],
@@ -239,6 +347,19 @@ def test_a_rewound_pool_with_kv_groups_has_no_verify_layout():
              lambda: build_specs([_array(reads=reads)]))
 
 
+@pytest.mark.parametrize("reads, cause", [
+    ({"attn": Read(mask=Causal(), op=ATTEND, layers={0}),
+      "window": Read(mask=Bidirectional(kept_window=True), op=ATTEND, layers={1}, scratch_only=True)},
+     "keeps a window, which only the rolling store holds"),
+    ({"window": Read(mask=Bidirectional(kept_window=True), op=ATTEND, scratch_only=True)},
+     "verify_span 4, which today's resources settle on no RollingStorage"),
+], ids=["beside_another_read", "alone"])
+def test_a_scratch_only_kept_window_read_has_no_verify_layout(reads, cause):
+    """A kept window frees the pages behind it as a step adds, so a settle that keeps part of the block couldn't move
+    the row back onto them. scratch_only lets the read past the analysis, and only the rolling store keeps windows."""
+    _refused(cause, lambda: build_specs([_array(reads=reads, positions=None)]))
+
+
 def test_a_verify_span_on_an_array_two_nodes_share_has_no_layout():
     _refused("verify_span 4 on nodes \\['LLM', 'draft'\\]: a step publishes its lengths",
              lambda: build_specs([_array(nodes={"LLM", "draft"})]))
@@ -248,8 +369,17 @@ class _Unbound(Op):
     reads = ("k",)
 
 
+def _without_verify_span(specs):
+    for spec in specs:
+        if isinstance(getattr(spec, "config", None), AttentionConfig):
+            spec.config.verify_span = 1
+    return specs
+
+
 def test_a_verify_entry_builds_no_spec_or_step_and_lists_no_op():
-    assert build_specs([_array(span=SPAN)]) == build_specs([_array(span=1)]), "a verify span builds no resource"
+    assert _without_verify_span(build_specs([_array(span=SPAN)])) == build_specs([_array(span=1)]), (
+        "a verify span builds no resource, and changes only the span its attention reads"
+    )
     steps = []
     for span in (SPAN, 1):
         h = _handle(_array(span=span))
@@ -259,6 +389,17 @@ def test_a_verify_entry_builds_no_spec_or_step_and_lists_no_op():
     with pytest.raises(ValueError, match="must be Attend, the reads") as refused:
         build_specs([_array(reads={"x": Read(mask=Causal(), op=_Unbound())})])
     assert "Verify" not in str(refused.value), "the verify entry is no op a read may name"
+
+
+def test_the_attention_reads_the_verify_span_and_marks_each_verify_step():
+    """The attention picks a kernel for verify steps (`AttentionConfig.verify_backend`): it reads the most queries a
+    row holds from its config and which steps verify from its step, both from the array's declaration."""
+    (attention,) = [spec for spec in build_specs([_array(span=SPAN)]) if spec.resource_key == "attn"]
+    assert attention.config.verify_span == SPAN
+    h = _handle()
+    for verify in (True, False):
+        step = SubmoduleStep(segments=[Segment(1, "main", SPAN)], state={"kv": ArrayStep(verify=verify)})
+        assert state_steps(step, {"kv": h}).steps["attn"].verify is verify
 
 
 # Step refusals
@@ -321,9 +462,13 @@ def test_a_verify_step_whose_capture_repeats_is_refused():
 # The counts
 
 
-def test_the_rewind_hands_each_real_row_its_settled_count():
+@pytest.mark.parametrize("walks", [None, {"decode"}], ids=["paged", "by_walk"])
+def test_the_rewind_hands_each_real_row_its_settled_count(walks):
+    """A drafter that reads its block only on decode, and adds its context on prefill, keeps a pool whose reads differ
+    by walk, which rewinds as any paged pool does."""
     kv, positions = _StubKV(), _StubPositions()
-    h = _handle(kv=kv, positions=positions)
+    h = _handle(_array(reads={"attn": Read(mask=Causal(), op=ATTEND, walks=walks)}), kv=kv, positions=positions)
+    assert type(h).__name__ == ("PagedByWalkHandle" if walks else "PagedArrayHandle")
     step = SubmoduleStep(segments=[Segment(1, "main", 4), Segment(2, "main", 3), Segment(-1, "main", 4)],
                          state={"kv": ArrayStep(verify=True)})
     step.set_ctx(_ctx(rows=(1, 2)))
@@ -769,10 +914,7 @@ class _KeepsBlocks(adapters.OpBinding):
 
 
 def _keeps_blocks(monkeypatch) -> _KeepsBlocks:
-    binding = _KeepsBlocks()
-    for kind in (_Recurrence, _OtherRecurrence):
-        monkeypatch.setitem(adapters.BINDINGS, (adapters.VALUE, kind), binding)
-    return binding
+    return _bind(monkeypatch, _KeepsBlocks())
 
 
 def _value(updates, span=2) -> Array:
@@ -797,13 +939,69 @@ def _value_step(h, verify=True) -> SubmoduleStep:
     return step
 
 
+class _SettlesInStep(_KeepsBlocks):
+    """Settles a verify step inside it, as GDN's rerun does: no verify blocks between steps."""
+
+    def verify_blocks(self, array):
+        return {}
+
+    def settles(self, array):
+        return array.verify_span > 1
+
+
+class _SettleRaises(_KeepsBlocks):
+    def settle(self, run, kept, label):
+        raise RuntimeError("the kernel failed")
+
+
+def _bind(monkeypatch, binding):
+    for kind in (_Recurrence, _OtherRecurrence):
+        monkeypatch.setitem(adapters.BINDINGS, (adapters.VALUE, kind), binding)
+    return binding
+
+
 @pytest.mark.parametrize("updates, found", [
     ({}, "[]"), ({"a": _Recurrence(), "b": _OtherRecurrence()}, "['a', 'b']"),
 ], ids=["none", "two"])
-def test_a_value_verifies_only_through_an_update_with_verify_blocks(monkeypatch, updates, found):
-    _keeps_blocks(monkeypatch)
-    _refused(re.escape(f"a Value verifies through one update that keeps verify blocks, and the array has {found}"),
+@pytest.mark.parametrize("binding", [_KeepsBlocks, _SettlesInStep], ids=["blocks", "in-step"])
+def test_a_value_verifies_only_through_one_update_that_settles_it(monkeypatch, updates, found, binding):
+    _bind(monkeypatch, binding())
+    _refused(re.escape(f"a Value verifies through one update that settles it, and the array has {found}"),
              lambda: build_specs([_array(span=1), _value(updates)]))
+
+
+def test_an_update_that_settles_in_the_step_keeps_no_blocks_and_its_value_reads_whole(monkeypatch):
+    """GDN's shape: the update settles without verify blocks, so the pool holds only the Value's fields, the entry is
+    whole between steps and a read before the layer's update reads it, and the settle reaches the update's binding."""
+    binding = _bind(monkeypatch, _SettlesInStep())
+    (config,) = (spec.config for spec in build_specs([_array(span=1), _value({"a": _Recurrence()})])
+                 if spec.resource_key == "v")
+    assert set(config.blocks) == {"x"}, "a settle inside the step keeps no block between steps"
+    h, run = _value_handle()
+    assert isinstance(h.verify, adapters.UpdateSettleRun)
+    step = _value_step(h)
+    h.begin_step(step)
+    h.verify.check_read()  # the refusal `test_a_value_that_verifies_is_not_read_whole` meets
+    h._update(_Recurrence, 0)
+    h._update(_Recurrence, 1)
+    kept = torch.tensor([1])
+    settle(h, kept)
+    h.check_step(step)
+    assert binding.settled == [(run, kept, "main")]
+
+
+def test_a_settle_that_raises_leaves_the_step_unsettled(monkeypatch):
+    """The step is marked settled once the binding returns: a settle that raises leaves it for the step's end to
+    refuse, not one that looks settled with rejected tokens still in the state."""
+    _bind(monkeypatch, _SettleRaises())
+    h, _ = _value_handle()
+    step = _value_step(h)
+    h.begin_step(step)
+    h._update(_Recurrence, 0)
+    h._update(_Recurrence, 1)
+    with pytest.raises(RuntimeError, match="the kernel failed"):
+        settle(h, torch.tensor([1]))
+    _refused("a verify step ends with no settle", lambda: h.check_step(step))
 
 
 def test_a_value_s_pool_holds_its_update_s_verify_blocks(monkeypatch):
@@ -852,13 +1050,17 @@ RANK, HOLE = 16, adapters.HOLE
 class _StubHoledKV:
     """MLA pages of one row each, written from the first, so a step's slots are its first rows; records counts."""
 
-    def __init__(self):
+    def __init__(self, keyed=()):
         self.pages = torch.zeros(LAYERS, SLOTS, 1, RANK + adapters.HOLE_SLOT)
         self.written = 0
         self.deferred = []
+        self.keyed = frozenset(keyed)
 
     def layer_view(self, i):
         return self.pages[i]
+
+    def keyed_walks(self, label):
+        return self.keyed
 
     def write_kv(self, k, v=None, layer_idx=None, label=None, tokens=None):
         self.pages[layer_idx, :k.shape[0], 0] = k
@@ -919,11 +1121,17 @@ def test_the_holed_storage_binds_its_read_and_verify_entries():
     _refused(r"reads\['attn'\]\.op must be Attend", lambda: build_specs([_holed(reads={"attn": Read(mask=Causal())})]))
 
 
-@pytest.mark.parametrize("mask", [Window(8), Selected(of="keys")], ids=["window", "selected"])
-def test_a_holed_array_reads_causally(mask):
-    reads = {"attn": Read(mask=mask, op=LatentAttend(HEADS, scale=0.125))}
+def test_a_holed_array_reads_causally():
+    reads = {"attn": Read(mask=Window(8), op=LatentAttend(HEADS, scale=0.125))}
     _refused("mask must be Causal, the one mask a holed array's marks are written for",
              lambda: build_specs([_holed(reads=reads)]))
+
+
+def test_a_latent_a_read_picks_through_is_rewound_not_holed():
+    """DSA plans each row by its position on the host, and its keys pool and pick positions, which holes would break:
+    a latent a `Selected` read picks through settles by rewind, whatever its rope dims."""
+    reads = {"attn": Read(mask=Selected(of="keys"), op=LatentAttend(HEADS, scale=0.125))}
+    assert adapters.storage_of(_holed(reads=reads)) is adapters.LATENT
 
 
 def test_a_holed_array_keeps_no_positions():

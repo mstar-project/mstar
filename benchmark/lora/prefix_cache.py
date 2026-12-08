@@ -11,7 +11,8 @@ One server, one long prompt, sent one request at a time in this order::
     base, a, b, a, base, b
 
 with greedy decoding. Each request's ``KV <cache>: <id>/<label> matched N of its M pages``
-line in the server log says how much it was served from the cache. Pass when:
+line in the server log, at DEBUG on ``mstar.requests``, which the run turns on with
+``MSTAR_LOG_REQUESTS=1``, says how much it was served from the cache. Pass when:
 
 * the first request in each namespace (``base``, ``a``, ``b``) matched 0 pages, so no
   namespace was served another's KV;
@@ -141,7 +142,7 @@ def run(args) -> int:
     rows = []
     with tempfile.TemporaryDirectory(prefix="lora-prefix-") as tmp:
         config = _serving_config(args, Path(tmp))
-        with ManagedServer(args.model, config=str(config), log_path=log) as server:
+        with ManagedServer(args.model, config=str(config), log_path=log, env={"MSTAR_LOG_REQUESTS": "1"}) as server:
             # uncached first: they leave nothing in the index (an opted-out request
             # neither reads nor files pages), so the cached sequence starts cold
             reference = {

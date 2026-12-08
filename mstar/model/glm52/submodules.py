@@ -27,19 +27,25 @@ from mstar.engine.state import (
     at_last_token,
     position,
     positions,
+    prefill_capture_key,
     sample,
     settle,
+    verify,
 )
+from mstar.model.components.mtp_prefill import next_ids
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.submodule_base import (
     ARNodeInputs,
     ARNodeSubmodule,
     BatchedModelOutput,
     HostRows,
+    InputMetadata,
+    InputSeqLenInfo,
     ModelInputsFromEngine,
     NodeInputs,
     TokenStop,
 )
+from mstar.model.utils import mtp_output_room
 
 logger = logging.getLogger(__name__)
 
@@ -48,6 +54,8 @@ _MAIN = "main"
 _VERDICT_DEADLINE_S = 300.0
 # the MTP seed's one layer
 _SEED = 0
+# a prefill chunk's input under MTP that isn't its prompt's last: the next chunk's first token
+MTP_NEXT = "mtp_next"
 
 
 class _Count(NamedTuple):
@@ -94,11 +102,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self._mailboxes: dict[Any, tuple[torch.Tensor, torch.Tensor]] = {}
         self._verdicts: tuple[Any, dict] | None = None
         self._one: torch.Tensor | None = None
-        # acceptance stats for the periodic log line, before the max_tokens and stop cuts
-        self._mtp_stat_emitted = 0
-        self._mtp_stat_steps = 0
-        self._mtp_stat_logged = 0
-        self._mtp_stat_acc_hist = [0] * (config.mtp_num_draft_tokens + 1)
 
     PREFILL_TOKEN_BUCKETS = [32, 64, 128, 256, 512, 1024]
     PREFILL_CAPTURE_BATCH_SIZES = [1, 2, 4, 8, 16]
@@ -122,6 +125,9 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self.kv = handles[KV]
         self.sampler = handles[SAMPLER]
         self.seed = handles.get(MTP_SEED)
+        # The seed's MTP state declares no dtype, so it takes its pool's, the node's; the head's may differ, as
+        # `fp32_modules: [lm_head]` keeps it in fp32, and the pool refuses a write in another dtype.
+        self._seed_dtype = self.seed.block("hidden", _SEED).dtype if self.seed is not None else None
 
     def declare_step(
         self,
@@ -130,29 +136,61 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         inputs: list[ARNodeInputs],
         slot_lease: SlotLease | None = None,
         piecewise_leases=None,
+        per_request_info: Mapping[int, CurrentForwardPassInfo] | None = None,
         **kwargs,
     ) -> SubmoduleStep | None:
-        # The verify and the drafts are argmaxes in the forward: no sampler.
-        verify = self.mtp_k > 0 and graph_walk == "decode"
-        state = {KV: ArrayStep(verify=verify)}
+        # under MTP a decode step verifies its drafts on the sampler, where a prefill samples
+        verifies = self.mtp_k > 0 and graph_walk == "decode"
+        state = {KV: ArrayStep(verify=verifies)}
         if self.config.dsa_long_context:
-            state[INDEX_KEYS] = ArrayStep()
+            # the keys sit on the latents' rows, whose settle takes a verify block's rejected ones back
+            state[INDEX_KEYS] = ArrayStep(verify=verifies)
         if self.mtp_k > 0:
             state[MTP_SEED] = ArrayStep()
-        if not verify:
-            prompts = (
-                {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
-                if graph_walk == "prefill" else {}
-            )
-            state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts)
+        prompts = (
+            {rid: inp.input_ids for rid, inp in zip(request_ids, inputs, strict=True)}
+            if graph_walk == "prefill" else {}
+        )
+        # a chunk before its prompt's last samples a token nothing takes, which leaves the sampler as it was
+        kept = None
+        if not all(inp.is_final_chunk for inp in inputs):
+            kept = frozenset(rid for rid, inp in zip(request_ids, inputs, strict=True) if inp.is_final_chunk)
+        state[SAMPLER] = SampleStep(apply_penalty=True, prompt_tokens=prompts, kept_rows=kept)
         return SubmoduleStep(
             segments=[
                 Segment(rid, _MAIN, inp.input_seq_len)
                 for rid, inp in zip(request_ids, inputs, strict=True)
             ],
             state=state,
+            cg_key_info=(
+                prefill_capture_key(inputs, mid_prompt_eager=self.mtp_k > 0)
+                if self.config.dsa_long_context and graph_walk == "prefill" else None
+            ),
         )
 
+    def get_input_sequence_len(
+        self, graph_walk: str, fwd_info: CurrentForwardPassInfo, inputs: NameToTensorList, **kwargs,
+    ) -> InputSeqLenInfo | None:
+        # dsa_long_context chunks a prompt's prefill by its length, which prepare_inputs keeps whole
+        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+            return None
+        return InputSeqLenInfo(inputs["text_inputs"][0].shape[0])
+
+    def split_inputs(self, graph_walk, fwd_info, inputs, start, end):
+        cut = super().split_inputs(graph_walk, fwd_info, inputs, start, end)
+        if self.mtp_k > 0 and graph_walk == "prefill" and end < inputs.input_seq_len:
+            # the MTP pass pairs a chunk's last row with the next chunk's first token, not the token it samples
+            cut.kwargs = {MTP_NEXT: inputs.input_ids[end:end + 1]}
+        return cut
+
+    def cg_key_info(
+        self, graph_walk: str, per_request_info: Mapping[int, CurrentForwardPassInfo],
+        per_request_input_metadata: Mapping[int, InputMetadata] | None = None, **kwargs,
+    ) -> str | None:
+        # the same key `declare_step` stamps, from the engine's metadata where it reads each row's inputs
+        if not (self.config.dsa_long_context and graph_walk == "prefill"):
+            return None
+        return prefill_capture_key((per_request_input_metadata or {}).values(), mid_prompt_eager=self.mtp_k > 0)
     def step_is_input_free(self, graph_walk: str) -> bool:
         # every decode row spans one block, as the capture's template row does, and declares nothing else
         return graph_walk == "decode"
@@ -203,8 +241,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     @property
     def disable_torch_compile(self) -> bool:
         # graph_compile covers the uncaptured steps too, which the engine compiles. An MTP
-        # decode step is one captured graph, and its uncaptured fallback runs eager.
-        return self.config.mtp_num_draft_tokens > 0 or not self.config.graph_compile
+        # decode step is one captured graph, and its uncaptured fallback runs eager; under
+        # dsa_long_context those run eager, and the frame would key on each prompt's length
+        return (self.config.mtp_num_draft_tokens > 0 or self.config.dsa_long_context
+                or not self.config.graph_compile)
 
     def to(self, *args, **kwargs):
         """Honor device moves; refuse post-load dtype casts (per-param dtypes
@@ -230,9 +270,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def get_accelerator_graph_configs(
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
-        if self.config.dsa_long_context:
-            # the DSA resource selects per request on the host, so long context runs eager
-            return []
         if self._moe_capture_blocked(tp_world_size):
             return []
         prefill_batch_sizes = (
@@ -274,16 +311,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         **kwargs,
     ) -> ARNodeInputs:
         if self.config.mtp_num_draft_tokens > 0:
-            sampling = fwd_info.resource_configs[SAMPLER]
-            # greedy only: the drafts and the verify bypass the sampler, so a temperature
-            # would be ignored, and a repetition penalty would move even the prefill's argmax
-            if sampling.temperature != 0 or sampling.repetition_penalty != 1:
-                raise RuntimeError(
-                    f"request {fwd_info.request_id}: MTP speculative decoding is greedy-only "
-                    f"but the request asks for temperature={sampling.temperature}, "
-                    f"repetition_penalty={sampling.repetition_penalty}. Send "
-                    "temperature=0 without a penalty, or serve a k=0 config."
-                )
             if graph_walk == "decode":
                 # the step verifies the last emitted token, which the step before it left in the seed, and k drafts
                 count = _Count(*inputs["count"][0].tolist())
@@ -315,10 +342,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         return self.config.max_seq_len if self.config.dsa_long_context else self.config.index_topk
 
     def _budget(self, info: CurrentForwardPassInfo) -> int:
-        """The most tokens a request emits under MTP: its max_tokens, held to what fits before the context limit with
-        two verify blocks to spare, since every verify step writes a whole block and the next may already be
-        running when the stop lands."""
-        room = self._context_limit() - info.step_metadata[PROMPT_LEN] - 2 * self.mtp_block
+        """The most tokens a request emits under MTP: its max_tokens, held to the room its prompt leaves."""
+        room = mtp_output_room(self._context_limit(), self.mtp_block, info.step_metadata[PROMPT_LEN])
         return min(info.max_tokens, room)
 
     def preprocess(
@@ -336,7 +361,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # it and this only fires on a bug.
         long_context = self.config.dsa_long_context
         limit = self._context_limit()
-        topk = self.config.index_topk
         for rid, sl in zip(request_ids, seq_lens, strict=True):
             start = position(self.kv, rid, _MAIN)  # where the step's first token lands
             if start + sl > limit:
@@ -349,18 +373,20 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
                         "DSA computation. Long context needs dsa_long_context=True."
                     )
                 )
-            if long_context and start + sl > topk and sl > 1:
-                raise RuntimeError(
-                    f"request {rid}: prefill context {start + sl} exceeds "
-                    f"index_topk={topk}; sparse attention beyond topk is "
-                    "decode-only."
-                )
         if self.mtp_k > 0 and graph_walk == "decode":
             self._open_mailbox(engine_inputs)
             return {}
-        return {
+        packed = {
             "input_ids": inputs[0].input_ids if len(inputs) == 1 else torch.cat([inp.input_ids for inp in inputs]),
         }
+        if any(MTP_NEXT in inp.kwargs for inp in inputs):
+            # each request's next chunk's first token, -1 where the chunk ends its prompt and pairs its sampled token
+            device = packed["input_ids"].device
+            packed[MTP_NEXT] = torch.cat([
+                inp.kwargs[MTP_NEXT].to(device) if MTP_NEXT in inp.kwargs else torch.full((1,), -1, device=device)
+                for inp in inputs
+            ]).long()
+        return packed
 
     def _hidden(
         self,
@@ -392,6 +418,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         graph_walk: str,
         engine_inputs: ModelInputsFromEngine,
         input_ids: torch.Tensor | None = None,
+        mtp_next: torch.Tensor | None = None,
         **kwargs,
     ) -> dict[str, NameToTensorList]:
         if self.mtp_k > 0 and graph_walk == "decode":
@@ -399,7 +426,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         # captured, a slice of the slot's buffer
         position_ids = positions(self.kv)[: input_ids.shape[0]]
         if self.mtp_k > 0 and graph_walk == "prefill":
-            return self._mtp_prefill(engine_inputs, input_ids, position_ids)
+            return self._mtp_prefill(engine_inputs, input_ids, position_ids, mtp_next)
         if graph_walk not in ("prefill", "decode"):
             raise ValueError(f"Batched forward not supported for graph walk: {graph_walk!r}")
         rows = None
@@ -426,18 +453,21 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     def _mtp_prefill(
         self, engine_inputs: ModelInputsFromEngine, input_ids: torch.Tensor, position_ids: torch.Tensor,
+        mtp_next: torch.Tensor | None = None,
     ) -> dict[str, NameToTensorList]:
         """The trunk over the prompt and its sampled token, then the MTP pass over every prompt
         row (each request's last row pairs with its sampled token): it fills the MTP plane and
-        seeds the first decode step."""
+        seeds the first decode step. ``mtp_next`` (`MTP_NEXT`): per request, the next chunk's first
+        token where its chunk doesn't end the prompt (-1 where it does), which that last row pairs
+        with; such a chunk's seed is written again by the chunk that ends the prompt."""
         lm = self.language_model
         hidden = self._hidden(input_ids, position_ids)
         last = self._last_row_index(input_ids.shape[0], input_ids.device)
         new_tokens = sample(self.sampler, self.lm_head(hidden.index_select(0, last)))
-        # roll, not a shifted copy into empty memory: a captured bucket's tail is padding,
-        # and every row must hold a valid id for the embedding
-        nxt = torch.roll(input_ids, -1)
-        nxt.index_copy_(0, last, new_tokens.to(nxt.dtype))
+        paired = new_tokens.to(input_ids.dtype)
+        if mtp_next is not None:
+            paired = torch.where(mtp_next >= 0, mtp_next.to(input_ids.dtype), paired)
+        nxt = next_ids(input_ids, last, paired)
         # the MTP plane pairs the trunk's post-final-norm state, as the reference does
         h_head, _ = lm.mtp(lm.model.embed_tokens(nxt), hidden, position_ids + 1)
         self._write_seed(h_head.index_select(0, last), new_tokens.long())
@@ -448,12 +478,12 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
 
     def _mtp_decode(self, engine_inputs: ModelInputsFromEngine) -> dict[str, NameToTensorList]:
         """One verify step. Drafts: d1 from the seed, each later one an MTP pass whose query
-        sits at its row of this step's block. Verify: the trunk over [last | drafts], the
-        verdict (the target's argmax per row, then the accepted count) settled on the latent array
-        and sent to the host's mailbox.
+        sits at its row of this step's block. Verify: the trunk over [last | drafts], and the
+        sampler's verdict on its logits (the accepted drafts and the token after them, then the
+        accepted count), settled on the latent array and sent to the host's mailbox.
         Seed: the next step's input, the token after the accepted drafts, and the MTP pass over
-        the block with the target's argmax as each row's next token (up to the accepted row it
-        equals the drafts), read at the last accepted row."""
+        the block with the verdict's tokens as each row's next token, read at the last accepted
+        row."""
         lm, k, block = self.language_model, self.mtp_k, self.mtp_block
         seed = self.seed.read(_SEED)
         last, h, d1 = seed.fields["token"], seed.fields["hidden"], seed.fields["draft"]
@@ -473,18 +503,14 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         drafts = torch.stack(drafts, 1)
         ids = torch.cat([last.view(n, 1), drafts], 1).view(-1)
         hidden = self._hidden(ids, position_ids)
-        target = self.lm_head(hidden).argmax(-1).view(n, block)
-        accepted = (drafts == target[:, :k]).long().cumprod(1).sum(1)
-        # every rank keeps rank 0's verdict: each trims its KV and seeds its next step by it, so
-        # an argmax near-tie read apart on two ranks would leave their streams apart
-        verdict = self._broadcast(torch.cat([target, accepted[:, None]], 1))
-        target, accepted = verdict[:, :block].contiguous(), verdict[:, block]
+        # rank 0's verdict on every rank, so each trims its KV and seeds its next step alike
+        tokens, accepted = verify(self.sampler, self.lm_head(hidden), drafts)
         # each row keeps its input token and the drafts it accepted
         settle(self.kv, accepted + 1)
-        self._stage_verdict(engine_inputs, verdict)
-        h_head, _ = lm.mtp(embed(target.view(-1)), hidden, position_ids + 1)
+        self._stage_verdict(engine_inputs, torch.cat([tokens, accepted[:, None]], 1))
+        h_head, _ = lm.mtp(embed(tokens.reshape(-1)), hidden, position_ids + 1)
         at = torch.arange(n, device=accepted.device) * block + accepted
-        self._write_seed(h_head.index_select(0, at), target.view(-1).index_select(0, at))
+        self._write_seed(h_head.index_select(0, at), tokens.reshape(-1).index_select(0, at))
         # the step's tokens reach the host through its mailbox
         return {}
 
@@ -492,7 +518,7 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         """The next verify step's seed in each row's slot: ``token``, the input it verifies, the MTP
         state, and d1, the draft for the token after ``token``. The head and the next draft pass's
         hnorm both read the shared_head-normed rows."""
-        self.seed.write(_SEED, token=token, hidden=h_head.to(self.lm_head.weight.dtype),
+        self.seed.write(_SEED, token=token, hidden=h_head.to(self._seed_dtype),
                         draft=self._draft_tokens(h_head, token))
 
     def _draft_tokens(self, h_head: torch.Tensor, prev: torch.Tensor) -> torch.Tensor:
@@ -507,12 +533,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         verdicts, ready = self._mailboxes[self._mailbox_key(engine_inputs)]
         verdicts[: verdict.shape[0]].copy_(verdict, non_blocking=True)
         ready.copy_(self._one, non_blocking=True)
-
-    # dynamo traces no in-place broadcast
-    @torch.compiler.disable
-    def _broadcast(self, t: torch.Tensor) -> torch.Tensor:
-        """Rank 0's copy: every rank must keep the same tail."""
-        return self.lm_head.comm_group.broadcast(t, src=0)
 
     # ── MTP host side: the verdict mailbox ──
 
@@ -582,10 +602,10 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             return {rid: {"count": [count]} for rid, count in zip(request_ids, self._count_rows(counts), strict=True)}
         eos_ids = self.config.eos_token_ids
         tokens, lengths = [], []
-        for inp, (target, accepted) in zip(inputs, self._read_verdicts(request_ids), strict=True):
-            self._mtp_stat_steps += 1
-            self._mtp_stat_emitted += accepted + 1
-            self._mtp_stat_acc_hist[accepted] += 1
+        verdicts = self._read_verdicts(request_ids)
+        # the sampler's acceptance counts, before the budget and stop cuts, as the engine's token cut counts its rows
+        self.sampler.spec.count([accepted for _, accepted in verdicts])
+        for inp, (target, accepted) in zip(inputs, verdicts, strict=True):
             row = inp.kwargs
             emitted = target[: min(accepted + 1, max(row["budget"] - row["emitted"], 1))]
             if not row["ignore_eos"]:
@@ -596,7 +616,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
             tokens += emitted
             lengths.append(len(emitted))
             counts += _Count(row["emitted"] + len(emitted), emitted[-1], row["budget"], row["ignore_eos"])
-        self._maybe_log_mtp_acceptance()
         # one tensor a step for the tokens and one for the counts, and a view of each per row
         tokens = torch.tensor(tokens, dtype=torch.long).split(lengths)
         return {
@@ -608,33 +627,6 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
     def _count_rows(counts: list[int]) -> tuple[torch.Tensor, ...]:
         """The requests' `_Count` rows, flat in ``counts``, as the rows of one tensor."""
         return torch.tensor(counts, dtype=torch.long).view(-1, len(_Count._fields)).unbind(0)
-
-    _MTP_STAT_LOG_EVERY = 512  # request-steps between acceptance log lines
-
-    def _maybe_log_mtp_acceptance(self) -> None:
-        if self._mtp_stat_steps - self._mtp_stat_logged < self._MTP_STAT_LOG_EVERY:
-            return
-        self._mtp_stat_logged = self._mtp_stat_steps
-        k = self.config.mtp_num_draft_tokens
-        mean_emitted = self._mtp_stat_emitted / self._mtp_stat_steps
-        logger.info(
-            "MTP acceptance: %.2f emitted/step (ceiling %d, plain decode would be "
-            "1.00) — draft acceptance rate %.2f over %d request-steps.",
-            mean_emitted, k + 1, (mean_emitted - 1.0) / k if k else 0.0,
-            self._mtp_stat_steps,
-        )
-        # conditional per-position profile: p_i = P(draft i accepted |
-        # drafts 1..i-1 accepted); a falling profile means the chain degrades
-        reached = [sum(self._mtp_stat_acc_hist[i:]) for i in range(k + 1)]
-        cond = [
-            f"{reached[i] / reached[i - 1]:.2f}" if reached[i - 1] else "-"
-            for i in range(1, k + 1)
-        ]
-        logger.info(
-            "MTP acceptance by position: n_acc histogram %s, conditional accept "
-            "per position %s",
-            self._mtp_stat_acc_hist, " ".join(cond),
-        )
 
     def postprocess(
         self, request_id: str,

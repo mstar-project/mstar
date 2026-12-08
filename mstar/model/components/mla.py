@@ -43,7 +43,7 @@ from mstar.utils import mla_prep
 from mstar.utils.mla_latent_norm import mla_latent_norm, mla_latent_norm_available
 
 
-def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids):
+def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, keep=None):
     rank, rope_dim = kv_norm_weight.shape[0], kv.array.entry.tensors["kpe"].shape[0]
     kv_a, k_pe = fused[:, fused.shape[1] - rank - rope_dim:].split([rank, rope_dim], dim=-1)
     # Clones, as in `MLAAttention._prep_and_attend`: FlashInfer's RMSNorm needs aligned input, and RoPE rotates in place
@@ -52,7 +52,7 @@ def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids):
         kv, q[..., -rope_dim:].clone(memory_format=torch.contiguous_format),
         k_pe.reshape(-1, 1, rope_dim).clone(memory_format=torch.contiguous_format), at=pos_ids,
     )
-    kv.add(layer, ckv=kv_c, kpe=k_pe.squeeze(1))
+    kv.add(layer, ckv=kv_c, kpe=k_pe.squeeze(1), keep=keep)
     return kv.read(layer, q_nope, q_pe=q_pe)
 
 
@@ -181,7 +181,9 @@ class MLAAttention(nn.Module):
         if v is not None:
             return add_read(self.state, self.layer, q, keep=keep, k=k, v=v)
         if q_pe is None:
-            return add_read(self.state, self.layer, q, keep=keep, ckv=k)
+            # a holed array's read takes no picks, so a layer that picks none passes none
+            picks = {} if selected is None else {"selected": selected}
+            return add_read(self.state, self.layer, q, keep=keep, ckv=k, **picks)
         ckv, kpe = k[:, :self.kv_lora_rank], k[:, self.kv_lora_rank:]
         return add_read(self.state, self.layer, q, keep=keep, ckv=ckv, kpe=kpe, q_pe=q_pe, selected=selected)
 

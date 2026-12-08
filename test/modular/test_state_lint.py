@@ -38,7 +38,7 @@ PORTED = (
     "mstar/model/waypoint", "mstar/model/lingbot_world", "mstar/model/minicpm_o", "mstar/model/ripple",
     "mstar/model/muse", "mstar/model/cosyvoice3", "mstar/model/cosmos3", "mstar/model/glm52",
     "mstar/model/glm5_next", "mstar/model/components/kda.py", "mstar/model/components/distributed/kda.py",
-    "mstar/model/components/mla.py",
+    "mstar/model/components/mla.py", "mstar/model/qwen3",
 )
 # shared code under mstar/model/ that holds no model
 SHARED = ("mstar/model/components", "mstar/model/loader")
@@ -120,8 +120,6 @@ ALLOWED_IN_FUNCTION = {
         "the ViT region's replay, which runs its captured graph; no state call sits behind it",
     ("mstar/model/minicpm_o/submodules.py", "AudioEncoderSubmodule._replay_block_loop", "disable"):
         "the audio block loop's replay, which runs its captured graph; no state call sits behind it",
-    ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._broadcast", "disable"):
-        "the TP broadcast of the verdict, which dynamo can't trace in place; no state call sits behind it",
     ("mstar/model/glm52/submodules.py", "Glm52LLMSubmodule._stage_verdict", "disable"):
         "the model's own verdict mailbox, whose pinned table a captured replay keeps; no state call sits behind it",
     ("mstar/model/glm52/components/moe.py", "Glm52SparseMoeBlock._forward_decode", "disable"):
@@ -494,8 +492,8 @@ def test_the_lint_reads_all_five_reference_packages():
 def test_every_model_package_is_ported(package):
     assert package in PORTED, (
         f"{package} is a new model package that is not on the state contract. Declare its state in `declare_state`, "
-        "reach the engine only through `mstar.engine.state`, and add it to PORTED. Step 2a of docs/adding_models.rst "
-        "shows how."
+        "reach the engine only through `mstar.engine.state`, and add it to PORTED. "
+        "See docs/mintlify/adding_models.mdx#step-2a-declare-your-state."
     )
 
 
