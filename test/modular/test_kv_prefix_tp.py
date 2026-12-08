@@ -27,6 +27,7 @@ from mstar.engine.resources import Rebuild, StepRunner, apply_yaml_overrides
 from mstar.engine.resources.base import KeyedWalks
 from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, KVStep, PagedKVConfig, opening_prefix_caches
+from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
 from mstar.engine.resources.step import Segment, StepContext, SubmoduleStep
 from mstar.model.submodule_base import ARNodeInputs, ARNodeSubmodule
@@ -745,6 +746,223 @@ def test_no_rank_above_one_marks_a_request_undroppable_after_admission_on_its_ow
 
     with pytest.raises(AssertionError, match="above one rank"):
         kv.refuse_drops("r")
+
+
+def test_window_page_on_colliding_full_page_keeps_tp_ranks_in_lockstep_and_reusable():
+    """When b refills an evicted middle window page whose full page a already filed, rank 0 may lease c before
+    committing b while the follower commits b first. Filing at the root keeps both ranks' trees and eviction
+    orders identical, prevents follower divergence, and recovers the full 48-token hit on repeat."""
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    shared = _tokens(6 * PAGE_SIZE + 4, seed=0)  # 100 tokens: full pages 0-5, window pages (8 tokens) 0-11
+    for kv in ranks:
+        _ingest(kv, "a", shared)
+        if kv is leader:
+            assert _follow(follower, _send(leader, "a"))
+        _run(kv, "a", shared)
+    rooted = [fingerprint(ROOT, key) for key in leader._streams["a"]["main"].chain.keys]
+    for kv in ranks:
+        kv.remove_request("a")
+    # Drop middle window page 5 (tokens 40-48, ends on full page 2) on both ranks, as LRU eviction does.
+    w5 = leader._window_key(rooted[leader._ends_on(1, 5)], 1, 5)
+    for kv in ranks:
+        kv._index._remove(kv._index.page_for(w5))
+
+    # b shares tokens 0-48: its hit walks back to 32, so it rewrites full page 2 (collision) and window page 5.
+    b = shared[:48] + _tokens(52, seed=9)
+    for kv in ranks:
+        _ingest(kv, "b", b)
+    assert _follow(follower, _send(leader, "b"))
+    steps = {kv: _step(kv, "b", len(b)) for kv in ranks}
+    assert leader._streams["b"]["main"].stored_len == 32
+
+    # LR/RL race: rank 0 leases c (retaining full page 2) before committing b; follower commits b before adopting c.
+    for kv in ranks:
+        _ingest(kv, "c", shared)
+    head = _send(leader, "c")
+    leader.commit(steps[leader], _ctx("b"))
+    follower.commit(steps[follower], _ctx("b"))
+    assert _follow(follower, head)
+
+    # w5 is refilled at the root on both ranks, recovering the full 48-token hit on a repeat of b's prefix.
+    assert [kv._index.parent_key(kv._index.page_for(w5)) for kv in ranks] == [None, None]
+    for kv in ranks:
+        kv.remove_request("b")
+        kv.remove_request("c")
+    rep = shared[:48] + _tokens(20, seed=11)
+    for kv in ranks:
+        _ingest(kv, "rep", rep)
+    assert _send(leader, "rep").prefix_hits["wire-rep"]["kv"].end == 48
+    for kv in ranks:
+        kv.remove_request("rep")
+
+    # Both ranks evict 12 pages in lockstep; later requests refilling and hitting stay identical.
+    evicted = [kv._evict(12) for kv in ranks]
+    assert evicted == [12, 12]
+    d = shared[:32] + _tokens(20, seed=13)
+    for kv in ranks:
+        _ingest(kv, "d", d)
+    assert _follow(follower, _send(leader, "d"))
+    for kv in ranks:
+        _run(kv, "d", d)
+        kv.remove_request("d")
+    e = shared[:32] + _tokens(20, seed=17)
+    for kv in ranks:
+        _ingest(kv, "e", e)
+    assert _follow(follower, _send(leader, "e"))
+    for kv in ranks:
+        kv.remove_request("e")
+        kv.assert_pages_conserved()
+
+
+def test_follower_exits_when_window_group_or_walk_start_pages_diverge():
+    """adopt_cached_prefix raises (and lockstep exits) when a follower's window-group pages differ from rank 0's
+    or when it lacks a walk-start window page rank 0 sent, even if full-layer pages match."""
+    # Case 1: group 0 matches, group 1 holds a different page under window page 11.
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    tokens = _tokens(6 * PAGE_SIZE + 4, seed=41)
+    _cache(ranks, "a", tokens)
+    rooted = [fingerprint(ROOT, key) for key in leader._streams["a"]["main"].chain.keys]
+    for kv in ranks:
+        kv.remove_request("a")
+    w11 = follower._window_key(rooted[5], 1, 11)
+    follower._index._remove(follower._index.page_for(w11))
+    other = follower._arena.acquire(1)[0]
+    follower._index.insert(w11, other, None)
+    follower._arena.release([other])
+    for kv in ranks:
+        _ingest(kv, "b", tokens)
+    with pytest.raises(SystemExit, match="group 1's pages"):
+        _follow(follower, replace(_send(leader, "b"), page_trails={}))
+
+    # Case 2: group 0 and group 1 at end (96) match, but follower lacks a walk-start window page at 48.
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    parts = (_tokens(3 * PAGE_SIZE, seed=42), _tokens(3 * PAGE_SIZE, seed=43), _tokens(PAGE_SIZE, seed=44))
+    for kv in ranks:
+        _ingest(kv, "a", *parts)
+        _run(kv, "a", *parts)
+    rooted = [fingerprint(ROOT, key) for key in leader._streams["a"]["main"].chain.keys]
+    for kv in ranks:
+        kv.remove_request("a")
+    w5 = follower._window_key(rooted[follower._ends_on(1, 5)], 1, 5)
+    follower._index._remove(follower._index.page_for(w5))
+    for kv in ranks:
+        _ingest(kv, "b", *parts)
+    with pytest.raises(SystemExit, match="lacks the window"):
+        _follow(follower, replace(_send(leader, "b"), page_trails={}))
+
+
+def test_dropped_window_rebuild_under_tp_preserves_hit_when_dropped_held_is_below_cached_prefix():
+    """When a request is dropped partway through its prompt (dropped.held < cached prefix) on a window pool,
+    rank 0 caps its lease at dropped.held - 1 so followers receive the window at that boundary instead of
+    leasing past it and recutting to 0."""
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    prompt = _tokens(6 * PAGE_SIZE + 4, seed=21)  # 100 tokens (_takeable = 6 pages = 96)
+    held_before_drop = 4 * PAGE_SIZE  # 64 tokens, below the 96-token cached prefix
+    for kv in ranks:
+        kv.ingest_request("v", replace(_config([prompt], decode=4), rebuildable=True))
+        step = KVStep(segments=(Segment("v", "main", held_before_drop),))
+        assert kv.admit(step, _ctx("v")).ok
+        kv.plan(step, _ctx("v"))
+        kv.commit(step, _ctx("v"))
+        kv.drop("v", held_before_drop)
+    _cache(ranks, "a", prompt)
+    for kv in ranks:
+        kv.remove_request("a")
+    assert StepRunner({"kv": leader}, node_resources={NODE: ["kv"]}).admit_retrieve("v", NODE, WALK).ready
+    follower.replay(MoveKind.RESERVE, "v", leader._allotments["v"].pages, [])
+
+    head = _send(leader, "v")
+    assert _follow(follower, head)
+    answers = [
+        StepRunner({"kv": kv}, node_resources={NODE: ["kv"]})
+        .resolve_cached_prefix("v", NODE, WALK, ARNodeInputs(input_seq_len=len(prompt)))
+        for kv in ranks
+    ]
+
+    # Capped below dropped.held (64) to 48 (3 full pages, window 24-48), never leased at 96 and recut to 0.
+    assert answers[0].tokens == 3 * PAGE_SIZE and answers[0] == answers[1]
+    assert leader._streams["v"]["main"].lease.end == 3 * PAGE_SIZE
+    assert leader._streams["v"]["main"].lease == follower._streams["v"]["main"].lease
+    assert leader.prefix_tokens[NODE] == (len(prompt), 3 * PAGE_SIZE)
+    assert leader.rebuild_pages[NODE] == 3
+    for kv in ranks:
+        kv.assert_pages_conserved()
+
+
+def test_tp_measure_time_window_lease_give_back_and_re_lease_conserves_pages():
+    """Above one rank, rank 0 may lease a window prompt at measure time and give it back when the row is left
+    out of the step; giving it back clears the lease and _shared, and a later lease adopts cleanly."""
+    ranks = leader, follower = _manager(0, window=24, max_num_pages=64), _manager(1, window=24, max_num_pages=64)
+    shared = _tokens(6 * PAGE_SIZE + 4, seed=51)
+    _cache(ranks, "a", shared)
+    prompt = shared[:6 * PAGE_SIZE] + _tokens(20, seed=52)
+    for kv in ranks:
+        _ingest(kv, "b", prompt)
+
+    lease = leader.lease_cached_prefix("b", NODE, WALK)
+    assert lease is not None and lease.end == 6 * PAGE_SIZE and leader._shared > 0
+    leader.release_cached_prefix("b", NODE, WALK)
+    assert leader._streams["b"]["main"].lease is None and leader._shared == 0
+    leader.assert_pages_conserved()
+
+    assert _follow(follower, _send(leader, "b"))
+    for kv in ranks:
+        _run(kv, "b", prompt)
+        kv.remove_request("a")
+        kv.remove_request("b")
+        kv.assert_pages_conserved()
+
+
+@pytest.mark.parametrize("mode", ["tp", "sp"])
+def test_context_parallel_window_pool_prefix_caches_end_to_end(mode):
+    """A window pool placed over 2 TP or SP partners (`context_parallel=True`) stripes full layers and keeps
+    window layers whole in half-sized pages (`placed_groups`); both ranks prefix-cache and reuse both groups."""
+    from mstar.distributed.communication import CommGroup, JointGroups
+    from mstar.engine.resources.kv.plan import SINK_PAGE
+
+    cfg = PagedKVConfig(
+        num_layers=2, num_kv_heads=1, head_dim=8, max_seq_len=256, num_qo_heads=2,
+        max_num_pages=48, page_size=PAGE_SIZE, prefix_cache_tp=True, context_parallel=True,
+    )
+    cfg.keep_window(32, (1,))
+    ranks = []
+    for rank in range(2):
+        cfg.shard(2 if mode == "tp" else 1)
+        group = CommGroup(my_global_rank=rank, my_group_rank=rank, group_members=[0, 1])
+        joint = (
+            JointGroups(tp_group=group, sp_group=CommGroup.trivial(), instance=group)
+            if mode == "tp" else JointGroups(tp_group=CommGroup.trivial(), sp_group=group, instance=group)
+        )
+        kv = KVManager(
+            cfg=cfg, name="kv", joint_comm_group=joint, transfer_engine_info=None,
+            device=torch.device("cpu"), dtype=torch.float32,
+        )
+        kv.enable_prefix_cache(ROOT, WALKS)
+        ranks.append(kv)
+    leader, follower = ranks
+    assert leader._groups[0].page_size == PAGE_SIZE and leader._groups[1].page_size == PAGE_SIZE // 2
+
+    shared = _tokens(6 * PAGE_SIZE + 4, seed=31)
+    _cache(ranks, "a", shared)
+    prompt = shared[:6 * PAGE_SIZE] + _tokens(20, seed=32)
+    for kv in ranks:
+        _ingest(kv, "b", prompt)
+    assert _follow(follower, _send(leader, "b"))
+    steps = [_step(kv, "b", len(prompt)) for kv in ranks]
+    assert steps[0].segments[0].span == 20, "context-parallel window repeat missed the 96-token cached prefix"
+    # Full layer writes stripe 1-of-2 across partners; window layer writes land whole on every partner.
+    written = [[(kv._current_plan_states["main", g].token_to_page != SINK_PAGE).tolist() for kv in ranks]
+               for g in (0, 1)]
+    assert all(sum(owners) == 1 for owners in zip(*written[0], strict=True))
+    assert all(all(rank) for rank in written[1])
+    for kv, step in zip(ranks, steps, strict=True):
+        kv.commit(step, _ctx("b"))
+        kv.assert_pages_conserved()
+    assert leader._streams["b"]["main"].pages() == follower._streams["b"]["main"].pages()
+    assert leader._streams["b"]["main"].page_indices[:6] == leader._streams["a"]["main"].page_indices[:6]
+    # a holds window pages covering 64-100 (pages 8-12); b at 116 tokens holds 80-116, sharing pages 10-11 (80-96).
+    a_win, b_win = (leader._streams[rid]["main"].later[0].page_indices for rid in "ab")
+    assert b_win[:2] == a_win[2:4]
 
 def _write(kv: KVManager, rid: str, length: int, walk: str) -> None:
     step, ctx = KVStep(segments=(Segment(rid, "main", length),)), _ctx(rid, walk)

@@ -1091,7 +1091,12 @@ class KVManager(AttentionResource):
             total = sum(span.length for span in chain.spans)
             # The lock was dropped to hash, so another thread's probe may have taken the lease already.
             if stream.lease is None:
-                held, matched = self._match(rooted, self._takeable(rooted))
+                limit = self._takeable(rooted)
+                dropped = self._dropped.get(rid)
+                if dropped is not None:
+                    # a rebuild writes only what the dropped stream held, and runs at least one token (`_leased`)
+                    limit = min(limit, max(dropped.held - 1, 0) // self.config.tokens_per_page)
+                held, matched = self._match(rooted, limit)
                 if self._world_size == 1:
                     self._index.touch([page for group in matched for page in group])
                 if self._windows:
@@ -1101,7 +1106,8 @@ class KVManager(AttentionResource):
                     held = len(matched[0]) * self.config.tokens_per_page
                 # If an image ends inside the next page, look up its cached partial page. Not with windows: the
                 # hit would end inside a page of each window group too.
-                image_end = None if self._windows else self._image_end(ends, held, total)
+                bound = total if dropped is None else min(total, limit * self.config.tokens_per_page)
+                image_end = None if self._windows else self._image_end(ends, held, bound)
                 image_page = copy_page = None
                 if image_end is not None:
                     end, key = image_end
@@ -1199,17 +1205,14 @@ class KVManager(AttentionResource):
         released = group.retention.released_pages(end, group.page_size)
         return [*range(released.start), *range(released.stop, end // group.page_size)]
 
-    def _indexed(self, rooted: list[bytes], g: int, kept: list[int]) -> list[int | None]:
-        """The index's page for each of group ``g``'s pages ``kept``, None where it holds none."""
-        return [self._index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i)) for i in kept]
-
     def _match(
         self, rooted: list[bytes], limit: int, among: Collection[int] | None = None,
     ) -> tuple[int, list[list[int]]]:
         """The longest boundary within the first ``limit`` of ``rooted``'s pages at which the index holds every
         page each group keeps (`_held_at`), with those pages, group by group. Walks back from the first group's
-        run: a window page missing at ``i`` puts the boundary at or below that page's start. With ``among``,
-        a window page outside it counts as missing. Doesn't stamp."""
+        run: a window page missing at ``i`` puts the boundary at or below that page's start, scanning backward so
+        each window page is probed at most once. With ``among``, a window page outside it counts as missing.
+        Doesn't stamp."""
         index, page_size, unit = self._index, self.config.tokens_per_page, self._hit_unit
         run = index.pages_for(rooted[:limit])
         end = len(run) * page_size // unit * unit
@@ -1217,17 +1220,34 @@ class KVManager(AttentionResource):
             groups, lower = [run[:end // page_size]], end
             for g, group in self._windows:
                 kept = self._held_at(g, end)
-                held = self._indexed(rooted, g, kept)
-                if among is not None:
-                    held = [page if page in among else None for page in held]
-                missing = [i for i, page in zip(kept, held, strict=True) if page is None]
-                if missing:
-                    lower = min(lower, missing[-1] * group.page_size // unit * unit)
-                groups.append(held)
+                held: list[int] = []
+                for i in reversed(kept):
+                    page = index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i))
+                    if page is None or (among is not None and page not in among):
+                        lower = min(lower, i * group.page_size // unit * unit)
+                        break
+                    held.append(page)
+                else:
+                    held.reverse()
+                    groups.append(held)
+                    continue
+                break
             if lower == end:
                 return end, groups
             end = lower
         return 0, [[] for _ in self._groups]
+
+    def _match_capped(self, rooted: list[bytes], limit: int) -> tuple[int, list[list[int]]]:
+        """The longest boundary within the first ``limit`` of ``rooted``'s pages that both the KV index
+        (including every window group) and every bound snapshot pool can serve."""
+        end, groups = self._match(rooted, limit)
+        while end and self._snapshots:
+            pages = len(groups[0])
+            cap = min(pool.restorable(rooted[:pages]) for pool in self._snapshots)
+            if cap >= pages:
+                break
+            end, groups = self._match(rooted, cap)
+        return end, groups
 
     def _window_at(self, rooted: list[bytes], at: int, among: Collection[int] | None = None) -> list[int] | None:
         """Every window group's pages a stream holds once it has written ``at`` tokens, when ``at`` is a hit boundary
@@ -1235,9 +1255,13 @@ class KVManager(AttentionResource):
         past ``at`` serves a cut there only then."""
         if at % self._hit_unit:
             return None
-        pages = [page for g, _ in self._windows for page in self._indexed(rooted, g, self._held_at(g, at))]
-        if None in pages or (among is not None and not all(page in among for page in pages)):
-            return None
+        pages: list[int] = []
+        for g, _ in self._windows:
+            for i in self._held_at(g, at):
+                page = self._index.page_for(self._window_key(rooted[self._ends_on(g, i)], g, i))
+                if page is None or (among is not None and page not in among):
+                    return None
+                pages.append(page)
         return pages
 
     def _start_pages(
@@ -1473,13 +1497,13 @@ class KVManager(AttentionResource):
         )
 
     def _leased(self, rid: str, stream: CacheStream) -> int:
-        """The tokens ``stream``'s lease holds, or for a dropped request at most a page under the tokens its KV
-        held: its rebuild writes only those, and runs at least one."""
+        """The tokens ``stream``'s lease holds, or for a dropped request at most a hit boundary under the tokens its
+        KV held: its rebuild writes only those, and runs at least one."""
         dropped = self._dropped.get(rid)
         if dropped is None:
             return stream.lease.end
-        page = self.config.tokens_per_page
-        return min(stream.lease.end, max(dropped.held - 1, 0) // page * page)
+        unit = self._hit_unit
+        return min(stream.lease.end, max(dropped.held - 1, 0) // unit * unit)
 
     @staticmethod
     def _answer(
@@ -1642,11 +1666,12 @@ class KVManager(AttentionResource):
             # The index files a page under a parent only something else holds. Above one rank the owner counts can
             # differ between ranks, so only a parent this stream holds is offered there.
             held = chain.cursor > 0 and stream.page_indices[chain.cursor - 1] == parent
-            if not self._index.insert(key, page, parent if self._world_size == 1 or held else None):
+            inserted = self._index.insert(key, page, parent if self._world_size == 1 or held else None)
+            if not inserted:
                 # another request filled this page first and its copy is the
                 # one the index names; ours stays private to this stream
                 page = self._index.page_for(key)
-            filed.append((key, page))
+            filed.append((key, page if inserted else None))
             parent = page
             chain.cursor += 1
         if filed and self._windows:
@@ -1654,11 +1679,12 @@ class KVManager(AttentionResource):
         if ended is not None and not self._windows:
             self._cache_image_end(stream, chain, *ended)
 
-    def _index_window_pages(self, stream: CacheStream, start: int, filed: list[tuple[bytes, int]]) -> None:
+    def _index_window_pages(self, stream: CacheStream, start: int, filed: list[tuple[bytes, int | None]]) -> None:
         """Offer the index each window page that ends on the first group's pages from ``start`` just filed, as
-        ``(rooted key, indexed page)``, while the stream still holds it. Before the window's release this commit,
-        which then leaves the index its owner. Each goes under the first-group page its last token is on, so the
-        tree keeps that page until its window pages are gone, and a window page outlives no chain that reaches it."""
+        ``(rooted key, indexed page or None)``, while the stream still holds it. Before the window's release this
+        commit, which then leaves the index its owner. Each goes under the first-group page its last token is on
+        when this stream filed it, else at the root so every TP rank builds the same tree regardless of that page's
+        owner count."""
         page_size = self.config.tokens_per_page
         stop = start + len(filed)
         for g, group in self._windows:
@@ -5303,17 +5329,18 @@ class KVManager(AttentionResource):
         return self._cpu_pool is not None and self._cpu_pool.is_offloaded(rid)
 
     def _lent_hits(self, rid: str, dropped: Dropped) -> int:
-        """The pages of dropped ``rid``'s prompt that another request holds, up to the lease its rebuild's
-        probe can take (`_leased`). They can't be evicted, so the probe takes them for nothing, as a
-        prompt's does (`_hit`)."""
+        """The first group's pages of dropped ``rid``'s prompt that another request holds, up to the lease its
+        rebuild's probe can take (`_lease`, `_leased`). They can't be evicted, so the probe takes them for nothing,
+        as a prompt's does (`_hit`)."""
         if self._index is None:
             return 0
         pages = max(dropped.held - 1, 0) // self.config.tokens_per_page
         evictable = self._index.evictable()
         return sum(
             page not in evictable
-            for stream in self._streams[rid].values() if stream.chain is not None
-            for page in self._index.pages_for(stream.chain.rooted[:min(stream.chain.keyed_pages, pages)])
+            for stream in self._streams[rid].values()
+            if stream.chain is not None and stream.chain.rooted is not None
+            for page in self._match_capped(stream.chain.rooted, min(stream.chain.keyed_pages, pages))[1][0]
         )
 
     def _index_counts(self) -> tuple[int, int]:
@@ -5792,9 +5819,7 @@ class KVManager(AttentionResource):
             ):
                 # The allotment counts a window's pages as the stream's own (`_retain_window_match`), so only the
                 # first group's count.
-                pages = self._match(chain.rooted, self._takeable(chain.rooted))[1][0]
-                for pool in self._snapshots:
-                    pages = pages[:pool.restorable(chain.rooted[:len(pages)])]
+                pages = self._match_capped(chain.rooted, self._takeable(chain.rooted))[1][0]
                 whole += len(pages)
                 total = sum(span.length for span in chain.spans)
                 image_end = None if self._windows else self._image_end(chain.rooted_ends, len(pages) * page_size, total)

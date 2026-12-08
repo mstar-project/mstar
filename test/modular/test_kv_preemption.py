@@ -1004,6 +1004,57 @@ def test_a_drop_of_a_request_sharing_cached_window_pages_keeps_the_count_and_its
     kv.assert_pages_conserved()
 
 
+def test_lent_hits_on_a_window_pool_respects_missing_window_pages_and_hit_unit():
+    """A dropped request's `_lent_hits` counts only first-group pages up to the longest hit boundary whose window
+    pages exist and that aligns with `_hit_unit`, so returning requests are never under-reserved."""
+    # Case 1: missing window page caps lent hits below the held full pages.
+    kv = _cached_window_manager()
+    tokens = list(range(100))
+    _cache(kv, "a", tokens)
+    kv.ingest_request("v", KVReqConfig(
+        prefix_keys={"main": _keys(tokens)},
+        kv_layout={"main": StreamLayout(spans=(PrefixSpan(100, 100, WALK),), keyed_spans=1)},
+    ))
+    kv._root_chain(kv._streams["v"]["main"].chain)
+    # a holds all 6 full pages (tokens 0-96) and window pages 9-12 (72-100); remove window page 10 (80-88) from index.
+    rooted = kv._streams["v"]["main"].chain.rooted
+    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 10)], 1, 10)))
+    assert kv._lent_hits("v", manager_mod.Dropped(returns=10, held=100)) == 5, (
+        "lent_hits counted full page 5 whose window page 10 was missing"
+    )
+
+    # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8) floors lent hits to 2 full pages (24), not 3.
+    import torch
+
+    from mstar.engine.resources.kv.config import PagedKVConfig
+
+    cfg = PagedKVConfig(
+        num_layers=5, num_kv_heads=1, head_dim=4, max_seq_len=512, max_num_pages=64, page_size=12,
+    )
+    cfg.keep_window(16, (2, 3, 4))
+    kv2 = KVManager(
+        cfg=cfg, name="kv2", joint_comm_group=None, transfer_engine_info=None,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    kv2.enable_prefix_cache(b"root")
+    t2 = list(range(40))
+    from mstar.engine.resources.kv.keys import page_key as _pk
+
+    k2 = []
+    prev = b""
+    for at in range(0, len(t2), 12):
+        prev = _pk(prev, t2[at:at + 12])
+        k2.append(prev)
+    layout2 = {"main": StreamLayout(spans=(PrefixSpan(40, 40, WALK),), keyed_spans=1)}
+    kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
+    _grow_kv(kv2, "a", 40)
+    kv2.ingest_request("v", KVReqConfig(prefix_keys={"main": k2}, kv_layout=layout2))
+    kv2._root_chain(kv2._streams["v"]["main"].chain)
+    assert kv2._lent_hits("v", manager_mod.Dropped(returns=6, held=40)) == 2, (
+        "lent_hits counted 3 full pages (36 tokens) instead of flooring to _hit_unit=24 (2 full pages)"
+    )
+
+
 @pytest.mark.usefixtures("backend")
 def test_a_dropped_request_is_charged_nothing_for_hits_another_request_holds():
     """v reads 3 of its 4 pages from a's prefix. Dropped, it asked to return with its whole history and a page, though

@@ -620,6 +620,139 @@ def test_a_window_lease_cut_below_its_end_serves_what_the_index_holds_there(othe
     kv.assert_pages_conserved()
 
 
+def test_a_window_page_whose_full_page_collided_is_filed_at_the_root_and_reused():
+    """If another request already filed full page p_A and its window page was evicted, a later request writing
+    the same prefix files its window page at the root (parent=None) so repeats keep the full hit without
+    depending on p_A's owner count."""
+    kv = _window_manager()
+    tokens = list(range(100))
+    _write(kv, "a", tokens)
+    kv.remove_request("a")
+    rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
+    # Drop window page 11 (tokens 88-96, ending on full page 5), leaving full page 5 indexed alone.
+    wkey = kv._window_key(rooted[5], 1, 11)
+    kv._index._remove(kv._index.page_for(wkey))
+    full_5 = kv._index.page_for(rooted[5])
+    assert full_5 is not None and kv._arena.owners(full_5) == 1
+
+    # b hits up to 80 (below the missing window page) and recomputes tokens 80-100, colliding on full page 5.
+    _write(kv, "b", tokens)
+    kv.remove_request("b")
+
+    wpage = kv._index.page_for(wkey)
+    assert wpage is not None and kv._index.parent_key(wpage) is None
+    # A repeat recovers the full 96-token hit rather than walking back below the refilled window page.
+    kv.ingest_request("c", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(len(tokens))))
+    assert kv.resolve_cached_prefix("c", NODE, WALK, ARNodeInputs(input_seq_len=len(tokens))).tokens == 96
+    kv.remove_request("c")
+    kv.assert_pages_conserved()
+
+
+def test_a_window_pool_with_non_divisible_group_pages_hits_on_their_lcm():
+    """8 full and 23 sliding layers at page_size=184 give 64-token window pages and _hit_unit=1472 (8 full = 23 window
+    pages): hits align to 1472, not to 184."""
+    page_size = 184
+    cfg = PagedKVConfig(
+        num_layers=31, num_kv_heads=1, head_dim=2, max_seq_len=4096, max_num_pages=64, page_size=page_size,
+    )
+    cfg.keep_window(256, tuple(range(8, 31)))
+    kv = KVManager(
+        cfg=cfg, name="kv", joint_comm_group=None, transfer_engine_info=None,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    kv.enable_prefix_cache(ROOT)
+    assert kv._groups[1].page_size == 64 and kv._hit_unit == 1472
+
+    def keys(tokens: list[int]) -> list[bytes]:
+        return chain([tokens[at:at + page_size] for at in range(0, len(tokens), page_size)])
+
+    tokens = list(range(1800))
+    for rid in ("a", "b"):
+        kv.ingest_request(rid, KVReqConfig(prefix_keys={"main": keys(tokens)}, kv_layout=_layout(len(tokens))))
+        inputs = ARNodeInputs(input_seq_len=len(tokens))
+        prefix = kv.resolve_cached_prefix(rid, NODE, WALK, inputs)
+        kv.apply_cached_prefix(rid, NODE, WALK, inputs, prefix)
+        hit = prefix.tokens if prefix is not None else 0
+        if rid == "b":
+            assert hit == 1472, f"expected LCM boundary 1472, got {hit}"
+        _grow(kv, rid, len(tokens) - hit)
+        if rid == "a":
+            a_full = list(kv._streams["a"]["main"].page_indices[:8])
+            kv.remove_request("a")
+
+    b = kv._streams["b"]["main"]
+    assert b.page_indices[:8] == a_full
+    assert b.later[0].stored_len + b.later[0].released == len(tokens)
+    kv.assert_pages_conserved()
+
+
+def test_match_scans_window_pages_backward_so_missing_windows_probe_once_per_step():
+    """When all window pages have evicted while many full pages remain, _match breaks on the latest missing page
+    instead of checking all W pages at every full-page step."""
+    kv = _window_manager(max_num_pages=128)
+    tokens = list(range(20 * PAGE_SIZE + 4))
+    _write(kv, "a", tokens)
+    kv.remove_request("a")
+    # Evict every window leaf while keeping all 20 full pages.
+    kv._evict(kv._index.num_pages() - 20)
+    rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
+
+    probes = 0
+    real_page_for = kv._index.page_for
+
+    def counting(key: bytes):
+        nonlocal probes
+        probes += 1
+        return real_page_for(key)
+
+    kv._index.page_for = counting
+    end, _ = kv._match(rooted, 19)
+
+    assert end == 0
+    # 19 boundaries, 1 probe at the last kept window page each (NOT 19 * 3 = 57).
+    assert probes <= 19, f"_match probed {probes} window keys across 19 boundaries"
+
+
+def test_hit_realigns_and_rechecks_windows_after_snapshot_truncation():
+    """When a bound snapshot pool truncates a match, _hit re-aligns to _hit_unit and verifies the window pages at
+    the shorter boundary."""
+    from types import SimpleNamespace
+
+    # Case 1: snapshot truncates from 96 (6 pages) to 80 (5 pages), where a window page is missing -> falls to 64.
+    kv = _window_manager()
+    tokens = list(range(100))
+    _write(kv, "a", tokens)
+    kv.remove_request("a")
+    rooted = [fingerprint(ROOT, key) for key in _keys(tokens)]
+    # Drop window page 8 (tokens 64-72), needed at 80 tokens but NOT at 96 tokens (window 72-96).
+    kv._index._remove(kv._index.page_for(kv._window_key(rooted[kv._ends_on(1, 8)], 1, 8)))
+    kv.bind_snapshots(SimpleNamespace(restorable=lambda keys: min(len(keys), 5), filed=0))
+    kv.ingest_request("b", KVReqConfig(prefix_keys={"main": _keys(tokens)}, kv_layout=_layout(100)))
+    kv._root_chain(kv._streams["b"]["main"].chain)
+    assert kv._hit("b", NODE, WALK, None)[0] == 4, "snapshot truncation skipped checking window pages at 80"
+
+    # Case 2: non-divisible _hit_unit=24 (page_size=12, window_page=8); snapshot cap of 3 pages (36) realigns to 24.
+    cfg = PagedKVConfig(
+        num_layers=5, num_kv_heads=1, head_dim=4, max_seq_len=512, max_num_pages=64, page_size=12,
+    )
+    cfg.keep_window(16, (2, 3, 4))  # 2 full, 3 sliding -> 12 * 2 / 3 = 8, lcm(12, 8) = 24
+    kv2 = KVManager(
+        cfg=cfg, name="kv2", joint_comm_group=None, transfer_engine_info=None,
+        device=torch.device("cpu"), dtype=torch.float32,
+    )
+    kv2.enable_prefix_cache(ROOT)
+    assert kv2._hit_unit == 24
+    t2 = list(range(52))
+    k2 = chain([t2[at:at + 12] for at in range(0, len(t2), 12)])
+    kv2.ingest_request("a", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
+    _grow(kv2, "a", len(t2))
+    kv2.remove_request("a")
+    kv2.bind_snapshots(SimpleNamespace(restorable=lambda keys: min(len(keys), 3), filed=0))
+    kv2.ingest_request("b", KVReqConfig(prefix_keys={"main": k2}, kv_layout=_layout(len(t2))))
+    kv2._root_chain(kv2._streams["b"]["main"].chain)
+    assert kv2._hit("b", NODE, WALK, None)[0] == 2, "snapshot truncation did not realign to _hit_unit"
+
+
 # ── what is done with the lock down ─────────────────────────────────────
 
 

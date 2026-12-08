@@ -928,6 +928,109 @@ def test_a_lease_takes_the_window_at_its_walk_starts_only_while_the_room_lasts()
     kv.assert_pages_conserved()
 
 
+def test_guaranteed_window_hit_survives_active_borrowers_and_conserves_shared_pages():
+    """With borrowers taking pages a guaranteed request lent (`_room() < 0` while `_borrowable > 0`), a guaranteed
+    request on a window pool still gets its prefix hit through `_hit_allowance`/`_window_allowance`, keeps `_shared`
+    and `_borrowable` conserved, and never over-promises walk-start pages."""
+    kv = _window_manager(max_num_pages=24)
+    shared = list(range(96))
+    # Two walks of 48 tokens (32-token hit + 16, or 48 + 48) so walk-start windows exist too.
+    spans = (PrefixSpan(48, 48, WALK), PrefixSpan(48, 48, WALK), PrefixSpan(16, 16, WALK))
+    layout = {"main": StreamLayout(spans=spans, keyed_spans=3, growth=(("decode", 1),))}
+    seed_tokens = shared + list(range(500, 516))
+    kv.ingest_request("seed", KVReqConfig(
+        prefix_keys={"main": _keys(seed_tokens)}, kv_layout=layout, loop_caps={"decode": 4},
+    ))
+    for length in (48, 48, 16):
+        _probe(kv, "seed", length)
+        _grow(kv, "seed", length)
+    # Keep another live holder h on the cached window pages so `_shared > 0` when g leases them.
+    h_tokens = shared + list(range(600, 616))
+    kv.ingest_request("h", KVReqConfig(
+        prefix_keys={"main": _keys(h_tokens)}, kv_layout=layout, loop_caps={"decode": 4}, rebuildable=True,
+    ))
+    assert _ready(kv, "h")
+    assert _probe(kv, "h", 48).tokens == 48
+    kv.complete_cached_walk("h", NODE, WALK)
+    assert _probe(kv, "h", 48).tokens == 48
+    kv.complete_cached_walk("h", NODE, WALK)
+    assert _probe(kv, "h", 16).tokens == 0
+    _grow(kv, "h", 16)
+    _remove(kv, "seed")
+
+    # Guaranteed request g reserves a large decode footprint, lending unused pages (`_borrowable > 0`).
+    g_tokens = shared + list(range(700, 716))
+    kv.ingest_request("g", KVReqConfig(
+        prefix_keys={"main": _keys(g_tokens)}, kv_layout=layout, loop_caps={"decode": 128}, unpausable=True,
+    ))
+    assert _ready(kv, "g") and kv._borrowable > 0
+
+    # Preemptible rebuildable borrowers take pages g lent until `_room() < 0`, leaving spare room for g's hit.
+    i = 0
+    while kv._room() >= 0 and kv._room() + kv._borrowable > 10:
+        rid = f"borrower-{i}"
+        i += 1
+        kv.ingest_request(rid, KVReqConfig(kv_layout=_layout(32), rebuildable=True))
+        if not _ready(kv, rid):
+            _remove(kv, rid)
+            break
+        _grow(kv, rid, 32)
+    assert kv._room() < 0 and kv._room() + kv._borrowable > 0, "borrowers did not push _room() negative"
+
+    # Guaranteed g must STILL hit the cached prefix even though `_room() < 0`!
+    assert _probe(kv, "g", 48).tokens == 48
+    assert kv._streams["g"]["main"].lease.end == 96
+    assert kv._shared > 0
+    kv.assert_pages_conserved()
+
+    # Complete g's walks and adopt its lease; conservation holds throughout.
+    kv.complete_cached_walk("g", NODE, WALK)
+    assert _probe(kv, "g", 48).tokens == 48
+    kv.complete_cached_walk("g", NODE, WALK)
+    assert _probe(kv, "g", 16).tokens == 0
+    _grow(kv, "g", 16)
+    kv.assert_pages_conserved()
+    _remove(kv, "g")
+    _remove(kv, "h")
+    kv.assert_pages_conserved()
+
+
+def test_guaranteed_window_lease_before_admission_ignores_reclaimable_preemptible_pages():
+    """`_window_allowance` excludes pages moves could free (`reclaim=False`), so an unadmitted guaranteed request
+    probing a window pool filled by preemptible requests cannot overcommit `_shared` past live room."""
+    kv = _window_manager(max_num_pages=8)
+    shared = list(range(64))
+    seed_tokens = shared + list(range(200, 216))
+    layout = _layout(len(seed_tokens))
+    kv.ingest_request("seed", KVReqConfig(prefix_keys={"main": _keys(seed_tokens)}, kv_layout=layout, rebuildable=True))
+    assert _ready(kv, "seed")
+    _probe(kv, "seed", len(seed_tokens))
+    _grow(kv, "seed", len(seed_tokens))
+    # Fill the remaining 15 pages with guaranteed 16-token anchors (3 pages each) so _room() == 0.
+    anchors = [f"anchor-{i}" for i in range(5)]
+    for rid in anchors:
+        kv.ingest_request(rid, KVReqConfig(kv_layout=_layout(16), unpausable=True))
+        assert _ready(kv, rid)
+        _grow(kv, rid, 16)
+    assert kv._room() == 0 and kv._moves
+
+    # Unadmitted guaranteed request g (`allotment is None`): _allowance > 0 via reclaim, _window_allowance == 0.
+    g_tokens = shared + list(range(300, 316))
+    g_layout = {"main": StreamLayout(spans=(PrefixSpan(len(g_tokens), len(g_tokens), WALK),), keyed_spans=1,
+                                     growth=(("decode", 1),))}
+    kv.ingest_request("g", KVReqConfig(
+        prefix_keys={"main": _keys(g_tokens)}, kv_layout=g_layout, loop_caps={"decode": 96}, unpausable=True,
+    ))
+    assert not _ready(kv, "g")
+    assert kv._allowance("g") > 0 and kv._window_allowance("g") == 0
+    prefix = _probe(kv, "g", len(g_tokens))
+    assert prefix is None or prefix.tokens == 0
+    kv.assert_pages_conserved()
+    _remove(kv, "g")
+    for rid in anchors:
+        _remove(kv, rid)
+
+
 def test_a_request_one_pool_holds_back_keeps_no_allotment_in_another_on_its_node():
     # Whisper's decoder asks a self-attention pool and a cross-attention pool in one readiness check
     self_kv, cross_kv = _manager(max_num_pages=4), _manager(max_num_pages=3)
