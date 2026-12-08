@@ -11,17 +11,6 @@ import torch
 from mstar.platforms import host_memory
 from mstar.platforms.ptxas import blackwell_ptxas_env
 
-BF16_HEADER_FLAG = "-include hip/hip_bf16.h"
-
-
-def _with_bf16_header(flags: str | None) -> str:
-    """``FLASHINFER_EXTRA_CUDAFLAGS`` with the header amd-flashinfer 0.6.18+amd.1's
-    AITER prefill sources need: their generated config names ``__hip_bfloat16``
-    before anything declares it, since FlashInfer's ``-DUSE_ROCM=1`` turns off
-    the include in torch's ``BFloat16.h``. Later releases include it themselves."""
-    if flags is None:
-        return BF16_HEADER_FLAG
-    return flags if BF16_HEADER_FLAG in flags else f"{flags} {BF16_HEADER_FLAG}"
 
 class Platform:
     """One accelerator stack; ``current_platform`` is the one this process runs.
@@ -217,11 +206,6 @@ class RocmPlatform(Platform):
         # inherits the old pool's shutdown lock held by a thread it doesn't
         # have, and hangs at its first full GC with the first job it took.
         return {"quiesce_async_compile_pool": False}
-
-    def process_env_defaults(self) -> dict[str, str | Callable[[str | None], str]]:
-        return {
-            "FLASHINFER_EXTRA_CUDAFLAGS": _with_bf16_header,
-        }
 
     def pci_address(self, device_index: int) -> str | None:
         return _torch_pci_address(device_index)
