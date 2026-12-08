@@ -440,8 +440,8 @@ class PagedKVConfig(KVConfig):
         return frozenset(PLAIN_FORMATS)
 
     def unstorable(self, sp: int, device: torch.device | None) -> str | None:
-        """Why this pool can't store its ``quant`` format on a node of ``sp`` SP ranks on ``device``, None for this
-        host's accelerator, or None when it can. Validation and the build both ask it."""
+        """Why this pool can't store its ``quant`` format on a node of ``sp`` SP ranks with its pages on ``device``
+        (None: this host's accelerator), or None when it can. Validation and the build both ask it."""
         if self.quant is None:
             return None
         if self.quant.format not in (storable := self.storable_formats(sp)):
