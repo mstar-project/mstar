@@ -28,7 +28,6 @@ import torch
 
 from mstar.platforms import current_platform, resolve_platform
 from mstar.platforms.dispatch import PlatformDispatch
-from mstar.testing_utils.model import add_node_specs
 
 # --- torch._dynamo.config stub --------------------------------------------
 
@@ -150,6 +149,10 @@ def _reset_platform_state():
 @pytest.fixture(autouse=True)
 def _node_specs(monkeypatch):
     """A `StubModel`'s hand-written specs reach the engine (`add_node_specs`)."""
+    try:
+        from mstar.testing_utils.model import add_node_specs
+    except ImportError:  # a job without the engine's dependencies, such as dynamo-smoke, builds no stub
+        return
     add_node_specs(monkeypatch)
 
 
