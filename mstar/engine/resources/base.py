@@ -44,6 +44,21 @@ class CGSlotSpec:
     def num_tokens(self):
         return self.bucket.num_tokens
 
+    @property
+    def max_row_tokens(self) -> int:
+        """The most tokens one row of this bucket can carry: a batched capture
+        gives every row the same share, a packed one may give one row all."""
+        # deferred: the config module reaches back here through the submodule base
+        from mstar.engine.accelerator_graph_config import (
+            AcceleratorGraphConfigType,
+            PiecewiseConfigType,
+        )
+
+        kind = self.config.get_config_type()
+        if kind in (AcceleratorGraphConfigType.BASIC_BATCHED, PiecewiseConfigType.BATCHED):
+            return self.bucket.num_tokens // max(self.bucket.bs, 1)
+        return self.bucket.num_tokens
+
     def __str__(self) -> str:
         return f"{self.bucket} slot={self.slot}"
 
@@ -249,9 +264,17 @@ class Resource(ResidentHooks, ABC):
     def can_capture(self) -> bool:
         return True
 
-    def can_capture_step(self, step) -> bool:
+    def can_capture_step(self, step, spec: CGSlotSpec | None = None) -> bool:
         """Whether a graph captured over ``step``, this resource's part of a declared step, replays as it ran:
-        `can_capture`, unless the answer depends on the step."""
+        `can_capture`, unless the answer depends on the step.
+
+        The graph runners ask once per capture bucket, ``spec``, over one step of the bucket's config (its widest
+        bucket's in `AcceleratorGraphRunner`, its region's first shape's in `PiecewiseAcceleratorGraphRunner`),
+        so an answer read off ``step`` holds for the whole config, and one that depends on the bucket reads ``spec``
+        (`CGSlotSpec.max_row_tokens` bounds the rows a replay of it carries). A bucket some resource refuses is
+        warmed up and runs eagerly; a config whose every bucket is refused captures nothing. Answer from these and
+        the resource's configuration alone, never per-rank state, so every rank refuses the same buckets.
+        ``spec`` is None when the caller asks about the step alone."""
         return self.can_capture()
 
     @property

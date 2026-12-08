@@ -1042,7 +1042,11 @@ def test_qwen3_5s_prefix_caches_open_beside_its_sequence_shard(tmp_path, monkeyp
     from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LINEAR_ATTN, LLM_SHARD
 
     specs = enabled_resources(_qwen3_5("qwen3_5_9b", {}, tmp_path, monkeypatch), {}, StateSetup())
-    apply_yaml_overrides(specs, {"resources": {GDN_STATE: {"prefix_slots": 8}}})
+    # FlashInfer's GDN kernels keep the state checkpoints these caches open over. AITER's (AUTO on
+    # a ROCm torch build) refuse them, so the node's caches stay shut there
+    apply_yaml_overrides(specs, {"resources": {
+        GDN_STATE: {"prefix_slots": 8}, LINEAR_ATTN: {"backend": "flashinfer"},
+    }})
     assert LLM_SHARD in resolve_spec_dependencies(specs)[LINEAR_ATTN].depends_on()
     assert {KV_CACHE, GDN_STATE} <= opening_prefix_caches(specs, {"LLM": 1}, checkpoint_named=True)
 

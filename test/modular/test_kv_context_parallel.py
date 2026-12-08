@@ -72,7 +72,7 @@ from mstar.engine.resources.sequence_shard import SeqShardSpec, SequenceShard
 from mstar.engine.resources.spec import NodeResourceSpec, apply_yaml_overrides, resolve_spec_dependencies
 from mstar.engine.resources.step import BucketKey, ResourceStep, Segment, SlotLease, StepContext
 from mstar.model.base import declared_resources, deployment_setup, serving_resources
-from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LLM_SHARD
+from mstar.model.qwen3_5.config import GDN_STATE, KV_CACHE, LINEAR_ATTN, LLM_SHARD
 from mstar.model.submodule_base import NodeInputs, engine_step, with_segment_steps
 from mstar.testing_utils.engine import make_engine, make_mgmt
 from mstar.testing_utils.model import make_model
@@ -350,9 +350,11 @@ def test_a_node_that_splits_its_steps_owns_its_recurrent_layers_and_refuses_what
     groups = _sp_groups(NODE)
     # what a deployment without a `lora:` block builds
     specs = enabled_resources(_qwen3_5(NODE, {}, tmp_path, monkeypatch), {}, StateSetup())
-    # by-head Ulysses is the deployment's opt-in on Qwen3.5
+    # by-head Ulysses is the deployment's opt-in on Qwen3.5; its split steps run FlashInfer's GDN
+    # kernels, since AITER's (AUTO on a ROCm torch build) refuse them
     apply_yaml_overrides(specs, {"resources": {
         KV_CACHE: {"max_num_pages": 8}, GDN_STATE: {"max_slots": 4}, LLM_SHARD: {"exchange": "ulysses"},
+        LINEAR_ATTN: {"backend": "flashinfer"},
     }})
     pool, = (spec for spec in specs if spec.resource_key == GDN_STATE)
     heads = pool.config.blocks["state"].shape[0]
@@ -1734,9 +1736,11 @@ def test_a_capture_combining_labels_over_a_placed_pool_is_refused_at_load_if_it_
         capture_batch_sizes=batch_sizes, total_tokens_multiplier=multiplier,
     )
     joint = JointGroups(tp_group=_group(0, P), sp_group=CommGroup.trivial(), instance=_group(0, P))
-    kv = types.SimpleNamespace(can_capture_step=lambda step: True, lean_capture=False, placement=PagedKVConfig(
-        num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, page_size=8, context_parallel=True,
-    ).place(joint, "kv"))
+    kv = types.SimpleNamespace(
+        can_capture_step=lambda step, spec=None: True, lean_capture=False, placement=PagedKVConfig(
+            num_layers=1, num_kv_heads=1, head_dim=8, max_seq_len=64, page_size=8, context_parallel=True,
+        ).place(joint, "kv"),
+    )
     step = types.SimpleNamespace(steps={"kv": KVStep(combined_labels={("cond", "uncond"): "cfg"})}, state={})
     runner = AcceleratorGraphRunner(
         submodule_name="t3", resources={"kv": kv}, step_runner=mock.Mock(), device=CPU, autocast_dtype=None,
