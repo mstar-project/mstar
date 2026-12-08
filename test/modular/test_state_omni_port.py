@@ -476,7 +476,7 @@ def test_the_reference_equals_the_unfused_norm_and_rotation():
         calls.append(("read", layer, q.clone()))
         return q * 2
 
-    kv = SimpleNamespace(add=lambda layer, k, v: calls.append(("add", layer, k, v)), read=read)
+    kv = SimpleNamespace(add=lambda layer, k, v, keep: calls.append(("add", layer, k, v, keep)), read=read)
 
     def rotate(x):
         half = x.shape[-1] // 2
@@ -486,12 +486,13 @@ def test_the_reference_equals_the_unfused_norm_and_rotation():
     want_q, want_k = rotate(q), rotate(k)
     k_before, v_before = k.clone(), v
     out = _norm_rotate_attend(
-        kv, 2, q, k, v, norm.weight, norm.weight, cos, sin, norm.variance_epsilon, norm.variance_epsilon,
+        kv, 2, q, k, v, norm.weight, norm.weight, cos, sin, norm.variance_epsilon, norm.variance_epsilon, keep=False,
     )
     assert [call[0] for call in calls] == ["add", "read"], "the read comes after the add"
-    (_, layer, added_k, added_v), (_, read_layer, read_q) = calls
+    (_, layer, added_k, added_v, keep), (_, read_layer, read_q) = calls
     assert torch.equal(q, want_q), "the fused op mutates q, so its reference does too"
     assert torch.equal(added_k, want_k) and added_v is v_before and layer == 2
+    assert keep is False, "the add takes the call's keep"
     assert torch.equal(k, k_before), "the fused op leaves k as it was"
     assert read_layer == 2 and torch.equal(read_q, want_q), "the read takes the rotated q"
     assert torch.equal(out, want_q * 2), "the reference returns what the read returns"

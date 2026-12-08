@@ -1,5 +1,6 @@
 """GLM-5.3-Flash (glm5_next) architecture + generation config."""
 
+import dataclasses
 from dataclasses import dataclass, field
 
 from mstar.utils.fp8_block import Fp8BlockQuantConfig
@@ -9,19 +10,24 @@ FULL_ATTENTION = "deepseek_sparse_attention"
 DENSE_MLP = "dense"
 SPARSE_MLP = "sparse"
 
-# Resource keys the model declares in get_node_resources and the layers
-# bind by (bind_resources); the serving YAML tunes them under `resources:`.
-KV_CACHE = "kv_cache"      # MLA latent pages of the full-attention layers and the MTP layer
-ATTN = "attn"              # the absorbed-MLA attention backend over KV_CACHE
+# The arrays the model declares and the layers bind by; the serving YAML sizes their pools under `resources:`.
+KV_CACHE = "kv_cache"      # MLA latents of the full-attention layers and the MTP layer
+ATTN = "attn"              # KV_CACHE's absorbed-MLA read
 SAMPLER = "sampler"
-KDA_STATE = "kda_state"    # recurrent pool: the conv and delta-rule state of the 34 KDA layers
-KDA = "kda"                # the KDA linear attention run against KDA_STATE
-# KDA_STATE blocks held per request with MTP: the MTP state that drafts the next
-# step's first token, and that draft
-MTP_HIDDEN = "mtp_hidden"
-MTP_DRAFT = "mtp_draft"
+KDA_STATE = "kda_state"    # the conv and delta-rule state of the 34 KDA layers
+KDA = "kda"                # KDA_STATE's Kimi delta update
+# dsa_long_context: the k-pool indexer's keys, on KV_CACHE's pages, and their pick read
+INDEX_KEYS = "index_keys"
+TOPK = "topk"
+# With MTP, the MTP state that drafts the next step's first token, and that draft
+MTP_SEED = "mtp_seed"
 # The one cache stream label glm5_next uses (single-label model).
 LABEL = "main"
+# the prompt's length, which `process_prompt` hands to the walk's step metadata
+PROMPT_LEN = "prompt_len"
+# With MTP, the decode loop's loop-back edge: the reply's budget after each step (the tokens it may still send, and
+# whether a stop token ends it), which the stop check reads
+COUNT = "count"
 
 # Full attention at idx % 4 == 3, KDA elsewhere; _validate holds every config,
 # reduced ones included, to it.
@@ -126,7 +132,9 @@ class Glm5NextModelConfig:
     # Engine half of DSA. Off: serving holds every context to index_topk,
     # where dense MLA computes exactly what DSA would (selecting
     # <= topk/kpool pools out of <= topk/kpool is the identity, tail
-    # included).
+    # included). On: contexts up to max_seq_len, every MLA layer through
+    # the k-pool indexer (INDEX_KEYS, mstar/engine/resources/dsa) and sparse MLA,
+    # and a long prompt prefills in chunks of the node's max_batch_tokens.
     dsa_long_context: bool = False
 
     # --- MLP / MoE ---
@@ -159,9 +167,6 @@ class Glm5NextModelConfig:
     # --- tokens / generation defaults ---
     eos_token_ids: tuple[int, ...] = (154820, 154827, 154829)
     pad_token_id: int = 154820
-    # None: a request that names no max_tokens may run to the end of the window,
-    # as in vLLM; check_stop ends each request where its prompt leaves no room.
-    max_output_tokens: int | None = None
 
     # --- quantization / serving knobs ---
     # the checkpoint's fp8 e4m3 [128, 128] block scales (``weight_scale_inv``), from config.json
@@ -291,19 +296,22 @@ class Glm5NextModelConfig:
         return self.qk_head_dim ** -0.5
 
     @property
-    def mla_cache_kpe(self) -> int:
-        """Rope-slot width of the MLA latent cache. NoPE needs none; MTP keeps
-        a 64-wide slot to mask rejected draft rows."""
-        return 64 if self.mtp_num_draft_tokens > 0 else 0
+    def context_limit(self) -> int:
+        """The longest context served: max_seq_len under dsa_long_context, else index_topk at
+        most, the only contexts where dense MLA computes exactly what DSA would."""
+        return self.max_seq_len if self.dsa_long_context else min(self.index_topk, self.max_seq_len)
 
-    @property
-    def kv_rows(self) -> int:
-        """Cache rows a request may hold. Its real context is held to
-        max_seq_len; under MTP each verify step also leaves its rejected drafts
-        as holes. Admission books every step's whole block (no draft accepted),
-        so k + 1 rows a token keep the rows from refusing a request its context
-        holds. Pages are taken as the rows fill, so the bound allocates nothing."""
-        return self.max_seq_len * (self.mtp_num_draft_tokens + 1)
+    def check_long_context(self) -> None:
+        """Refuse a dsa_long_context setup the model cannot serve."""
+        if not self.dsa_long_context:
+            return
+        # with MTP, the latents a DSA read picks through are rewound, not held with holes the k-pool indexer would
+        # pool as tokens (`storage_of`)
+        if self.max_seq_len <= self.index_topk:
+            # dense MLA already serves index_topk: the window is model_kwargs.max_seq_len
+            raise ValueError(
+                f"dsa_long_context serves contexts past index_topk={self.index_topk}; "
+                f"model_kwargs.max_seq_len is {self.max_seq_len}")
 
     @property
     def padded_head_dim(self) -> int:
@@ -522,6 +530,13 @@ class Glm5NextModelConfig:
             pad_token_id=250,
             prefill_capture_batch_sizes=[1],
         )
+
+    @classmethod
+    def reduced_long_context(cls, max_seq_len: int = 512) -> "Glm5NextModelConfig":
+        """``reduced`` with dsa_long_context and a window past its index_topk."""
+        cfg = cls.reduced()
+        return dataclasses.replace(cfg, kv_lora_rank=3 * cfg.index_head_dim,
+                                   dsa_long_context=True, max_seq_len=max_seq_len)
 
     @classmethod
     def reduced_fp8(

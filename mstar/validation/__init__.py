@@ -14,7 +14,7 @@ from mstar.distributed.base import ShardingConfig
 from mstar.engine.precision import deployment_precisions
 from mstar.engine.resources.lora.serving import refuse_unresolved_lora_adapters
 from mstar.engine.resources.sequence_shard import SeqShardSpec
-from mstar.engine.state.adapters import StateSetup, spec_overrides, state_setup
+from mstar.engine.state.adapters import spec_overrides, state_setup
 from mstar.engine.state.analysis import deployment_problems, split_read_problems, state_declaration_problems
 from mstar.model.base import (
     Model,
@@ -168,14 +168,20 @@ def validate_deployment(
         if declaration_problems:
             problems.append("the `resources:` checks, which need the declarations, were skipped")
         else:
-            setup = StateSetup()
-            if not malformed and resources_readable:
-                setup, setup_problems = state_setup(config, model.declare_state())
-                problems += setup_problems
+            # a malformed config still takes the model's kernel settings, which bind its eager reads
+            setup, setup_problems = state_setup(
+                config if not malformed and resources_readable else {}, model.declare_state(), model.kernel_settings(),
+            )
+            problems += setup_problems
             # a `resources:` block check_resources refuses turns no resource on
             specs = enabled_resources(model, config if resources_readable else {**config, "resources": None}, setup)
             if resources_readable:
-                problems += deployment_problems(model, config.get("resources") or {})
+                # each placed node's lockstep instance, as the engine sizes it (`Engine.load_model`)
+                instance = {} if deployment is None else {
+                    node: graph.instance_size
+                    for graph in deployment.worker_graphs for node in graph.section.get_nodes()
+                }
+                problems += deployment_problems(model, config.get("resources") or {}, instance)
     except (ValueError, OSError) as e:
         problems.append(
             f"declaring the node resources failed: {type(e).__name__}: {e}; "

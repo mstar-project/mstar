@@ -1,0 +1,131 @@
+---
+title: "WebSocket protocols"
+description: "The /generate/ws streaming socket, live input, and the openpi policy socket."
+---
+
+These are the two WebSocket routes M\* serves besides OpenAI's Realtime API, which [Clients](/clients#realtime) covers. Use `/generate/ws` when a control loop can't afford an HTTP round trip per step, or when a model needs to keep listening while it replies. Use `/` when you have a robot client written for openpi.
+
+## `/generate/ws` {#websocket-generatews}
+
+`/generate/ws` takes the same requests as `/generate` over one persistent WebSocket and streams every reply, as robot policies and streaming world models need. The opening message takes `text`, `files` as `[{"name": ..., "data": ...}]`, `input_modalities`, `output_modalities`, `model_kwargs`, and `request_id`. Send the modality lists as arrays and `model_kwargs` as an object. There is no `streaming` field. Send a JSON text frame (`data` base64) or a msgpack binary frame (`data` raw bytes). A field sent as `null` counts as absent.
+
+Replies use the same encoding as the message: one frame per result chunk, `{"request_id", "modality", "data", "metadata"}`, then `{"request_id", "finish": true}`. A rejected message answers `{"request_id", "error": ..., "status": ...}` with the HTTP status `/generate` would have returned (`409` for a `request_id` still in flight), and the socket stays open. A request that fails after it was accepted ends the same way, and no `finish` follows.
+
+Messages may be pipelined: send the next observation before the current action chunk has returned, and the `request_id` tells the replies apart. Pipelined messages are submitted in order, so of two under one `request_id` the later one gets the `409`. Replies may interleave. Closing the socket aborts whatever is still in flight. A message larger than `ws_max_message_mb` (by default `MSTAR_MAX_BODY_MB`) closes the socket with `1009`.
+
+`mstar-server` does not compress WebSocket frames.
+
+<Accordion title="Compression and parsing on the Python frontend">
+
+The deprecated Python frontend (`--python-frontend`) negotiates per-message deflate unless the config sets `ws_per_message_deflate: false`, as the Nemotron VoiceChat configs do. It parses a message on its event loop, or in a helper process past 1 MiB of JSON or 32 MiB of msgpack, and a large message holds up its other requests, so keep bulk data in `files` there.
+
+</Accordion>
+
+A robot policy sends one observation per message and reads back an action chunk. The example below does this for `mstar serve cosmos3_droid`.
+
+<Accordion title="Example: a Cosmos3 DROID action loop">
+
+```python
+import msgpack, numpy as np, websockets.sync.client
+
+with websockets.sync.client.connect("ws://localhost:8000/generate/ws", max_size=None) as ws:
+    ws.send(msgpack.packb({
+        "text": prompt,  # task + view, duration and resolution text
+        "files": [{"name": "obs.png", "data": open("obs.png", "rb").read()}],  # 736x544 composite
+        "output_modalities": ["action"],
+        "model_kwargs": {"size": "736x544",
+                         "robot_state": joints + [gripper]},  # current state, as DROID records it
+        "request_id": "step-0",
+    }, use_bin_type=True))
+    while True:
+        reply = msgpack.unpackb(ws.recv(), raw=False)
+        if reply.get("modality") == "action":
+            actions = np.frombuffer(reply["data"], dtype=np.float32).reshape(32, -1)[:, :8]
+        if reply.get("finish") or reply.get("error"):
+            break
+```
+
+The chunk (32 rows), the fps and the domain come from the checkpoint, and the reply holds the predicted rows after the state, in the robot's values. `examples/cosmos3_action_ws_client.py` is a complete openpi-style client for `mstar serve cosmos3_droid`: it builds the observation the way NVIDIA's RoboLab server does for the DROID policies and reports the loop rate and latency.
+
+</Accordion>
+
+### Live input {#live-input}
+
+A model that listens while it runs (a full-duplex speech model, or a TTS model fed text as it is written) can keep a request's input open after the opening message. An opening with `"end_input": false` opens a live call, and may then carry no media at all. An append feeds the running request more input, in order, while its output keeps streaming back:
+
+```python
+ws.send(msgpack.packb({"request_id": "call", "output_modalities": ["text", "audio"],
+                       "end_input": False}))
+for chunk in microphone_chunks():  # e.g. 80 ms WAV files
+    ws.send(msgpack.packb({"request_id": "call",
+                           "append": [{"name": "chunk.wav", "data": chunk}]}))
+# the record form: text, files aimed at a stream, and this append's own settings
+ws.send(msgpack.packb({"request_id": "call", "append": {
+    "text": "and now in French",
+    "files": [{"name": "chunk.wav", "data": chunk, "stream": "audio_in"}],
+    "model_kwargs": {"gain": 2.0},  # what this model's hook reads, not a sampling setting
+}}))
+ws.send(msgpack.packb({"request_id": "call", "end_input": True}))
+```
+
+An append carries a record. `"append": [files]` is short for `"append": {"files": [files]}`.
+
+```text
+{"request_id": ..., "append": {"text": ..., "files": [{"name": ..., "data": ..., "stream": ...}],
+                               "model_kwargs": {...}}}
+```
+
+- A message is an append if it carries `append` at its top level, or `end_input` (true or a list) and no `text` or `files`.
+- Every field of the record is optional, but an append needs text, files, `model_kwargs` or `end_input`.
+- `stream` names the client stream a file is for. Without it the model decides, and a name the model doesn't have is rejected.
+- An append's `model_kwargs` reach only the model's `process_stream_chunk`, so they mean what that model reads from them. The opening message's `model_kwargs`, such as its sampling settings, still hold for the request. An append's `model_kwargs` count toward the call's `max_call_input_mb`, as JSON.
+- Text, files and `model_kwargs` go inside the record. Beside it they are rejected.
+
+`{"request_id", "end_input": true}` ends the input, alone or on an append, and the request then finishes as usual. An opening without `end_input` is one-shot, as a request over `/generate` is. A model may take several client streams, such as audio and video. `end_input` may then name the ones it ends as a list (`"end_input": ["video_in"]`, on the opening too), and the call's input has ended once every stream has. The opening message's files may name a `stream` too (an unknown name gets a 400), but the model routes them itself.
+
+| Message | What happens |
+| --- | --- |
+| An append with a file type the model can't take | The call ends with its error (`status` 400), and no finish follows. |
+| An append of only text or `model_kwargs`, such as a game controller's actions, that the model ignores and that ends no stream | The call ends with its error (`status` 400), and no finish follows. |
+| An append the server fails to load or process, such as a corrupt file | The call ends with that failure's status. |
+| Input past a limit on how much a stream may carry over a call (`client_streams` in [Deployment YAML](/reference/config#api-server)) | The call ends with a 400 that names the limit. |
+| An append after `end_input`, after the model has ended the call, or to a request this socket has no live call under | A reply to that append, `{"request_id", "append": true, "error"}`, and the call goes on. |
+| An append aimed at a stream already ended, by a file's `stream`, in `end_input` or by the model's routing | Answered as late, as above. What it carried for that stream is dropped and the rest goes on. |
+| Text sent with files | Reaches the model. If the model ignores it, the text is dropped without an error. |
+| A message that opens a request under the call's id | A 409, and the call goes on. |
+| A live call that opens while the server is at `max_concurrent_requests` | The call ends at once with `status` 503. A one-shot request waits in the queue instead. |
+
+A live call needs a `request_id`. Only the socket that opened it can append to it, and closing the socket aborts it. Input resets the request timeout. Models without live input ignore `end_input` and reject an append. A model that declares its audio frame (Nemotron VoiceChat: 80 ms, 1280 samples at 16 kHz) takes a live call's audio in whole frames: each whole frame of an append is a step of its own, and the rest waits for the next append or the stream's end, so appends of whole frames add no wait.
+
+## openpi WebSocket `/` {#openpi-websocket}
+
+A deployment whose config has an `openpi:` block (`configs/pi05_droid.yaml`, served with `mstar serve pi05 --config configs/pi05_droid.yaml`) also serves openpi's policy protocol at the server's root, so robot clients written against openpi's `openpi_client.WebsocketClientPolicy` connect unchanged. Those include openpi's DROID example and its `examples/simple_client --env DROID`. The protocol:
+
+- On connect the server sends one msgpack frame, the block's `metadata` (`{}` by default).
+- The client then sends one observation and waits for one reply, and repeats. Arrays travel as `openpi_client.msgpack_numpy` encodes them, so camera frames arrive as raw pixels and reach the model with no PNG and no file in between.
+- The reply is `{"actions": float32 [H, action_dims], "server_timing": {"infer_ms", "prev_total_ms"}}`. For `pi05_droid` that is `(15, 8)`, as openpi's own `pi05_droid` server returns.
+- A call that fails is answered with a text frame holding the error, which the client raises, and the socket closes with `1011`.
+- An observation may carry `seed` (an int), which openpi does not have. It pins the call's noise, as `seed` in `/generate`'s `model_kwargs` does. Without it each call gets a fresh seed.
+
+<Warning>
+openpi's DROID example [asserts `shape == (10, 8)`](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/examples/droid/main.py#L134), the action horizon of `pi0_fast_droid`. `pi05_droid` [has a horizon of 15](https://github.com/Physical-Intelligence/openpi/blob/215abfb217dbac7d5f1273282331b9b1866c0479/src/openpi/training/config.py#L631), so the reply is `(15, 8)`. Change that assertion first.
+</Warning>
+
+On a server with the block, `GET /healthz` answers `OK` without a key, as openpi's server does, and with `--api-key` the handshake takes `Authorization: Api-Key <key>` (what the client sends for `api_key`) as well as `Bearer`. Every other route still takes only `Bearer`. A server without the block has none of this: it refuses the handshake and answers 404 on `/healthz`. Both frontends serve this route. The Dynamo worker doesn't.
+
+<Warning>
+The server caps a message at `ws_max_message_mb` (by default `MSTAR_MAX_BODY_MB`), which `openpi_client` does not. A larger observation closes the socket with `1009` and no error frame, so raise the cap for robots that send several raw high-resolution cameras.
+</Warning>
+
+```python
+from openpi_client import websocket_client_policy
+
+policy = websocket_client_policy.WebsocketClientPolicy("localhost", 8000)
+actions = policy.infer({
+    "observation/exterior_image_1_left": exterior,  # uint8 [224, 224, 3]
+    "observation/wrist_image_left": wrist,
+    "observation/joint_position": joints,           # 7 floats
+    "observation/gripper_position": gripper,        # 1 float
+    "prompt": "put the marker in the cup",
+})["actions"]                                       # float32 (15, 8)
+```

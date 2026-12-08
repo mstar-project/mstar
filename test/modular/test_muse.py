@@ -227,7 +227,10 @@ class _Attn:
 
 
 class _KV:
-    """Holds no pages: the reads take k and v at the read."""
+    """Holds no pages: a kept add's write lands nowhere, and the reads take k and v at the read."""
+
+    def write_kv(self, k, v, layer_idx=None, label=None, tokens=None):
+        pass
 
     def layer_view(self, i):
         return None

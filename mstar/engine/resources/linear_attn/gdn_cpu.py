@@ -1,4 +1,4 @@
-"""Torch stand-ins for FlashInfer's two GDN kernels on a CPU tensor, with their signatures
+"""Torch stand-ins for FlashInfer's three GDN kernels on a CPU tensor, with their signatures
 and results (the pool's K-last ``[HV, V, K]`` state), so the GDN resource's paths run in a
 test without a GPU. Token by token in fp32: a reference, not a fast path."""
 
@@ -71,4 +71,32 @@ def gated_delta_rule_decode_pretranspose(
         y, new = _step(initial_state[slot].float(), qf[row], kf[row], v[row, 0].float(), alpha[row], rate[row], scale)
         out[row, 0] = y.to(out.dtype)
         initial_state[slot] = new.to(initial_state.dtype)
+    return out, initial_state
+
+
+def gated_delta_rule_mtp(
+    q, k, v, initial_state, initial_state_indices, A_log, a, dt_bias, b, scale=None, output=None,
+    disable_state_update=False, use_qk_l2norm=True,
+):
+    """FlashInfer's multi-token step over the pool: ``q``/``k`` ``[B, T, H, K]``, ``v`` ``[B, T, HV, V]``, the
+    gates raw ``[B, T, HV]``, row ``i``'s ``T`` tokens from slot ``initial_state_indices[i]`` of ``initial_state``,
+    whose final state is written back unless ``disable_state_update``; a negative slot is left as found and its
+    output unwritten."""
+    heads, dim_k = v.shape[2], q.shape[-1]
+    scale = dim_k ** -0.5 if scale is None else scale
+    qf, kf = (_at_value_heads(t.float(), heads) for t in (q, k))
+    if use_qk_l2norm:
+        qf, kf = F.normalize(qf, dim=-1), F.normalize(kf, dim=-1)
+    alpha = torch.exp(-torch.exp(A_log.float()) * F.softplus(a.float() + dt_bias.float()))
+    rate = torch.sigmoid(b.float())
+    out = output if output is not None else torch.zeros(v.shape, dtype=q.dtype)
+    for row, slot in enumerate(initial_state_indices.tolist()):
+        if slot < 0:
+            continue
+        state = initial_state[slot].float()
+        for t in range(v.shape[1]):
+            y, state = _step(state, qf[row, t], kf[row, t], v[row, t].float(), alpha[row, t], rate[row, t], scale)
+            out[row, t] = y.to(out.dtype)
+        if not disable_state_update:
+            initial_state[slot] = state.to(initial_state.dtype)
     return out, initial_state

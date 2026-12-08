@@ -10,6 +10,8 @@ from dataclasses import dataclass, field
 from enum import Enum
 from typing import TYPE_CHECKING, Literal
 
+import torch
+
 from mstar.engine.resources.spec import CombinedSplit, NodeResourceSpec
 from mstar.engine.resources.step import ResourceStep
 
@@ -22,6 +24,19 @@ if TYPE_CHECKING:
 def bf16_gdn_state_fits(head_k_dim: int, head_v_dim: int) -> bool:
     """Whether FlashInfer's bf16 GDN decode kernel takes a state of these head dims: K = V = 128 only."""
     return head_k_dim == head_v_dim == 128
+
+
+def gdn_verify_refusal(state_dtype: torch.dtype, world_size: int) -> str | None:
+    """Why a GDN Value can't take verify steps on a pool that stores its state in ``state_dtype``, on a node whose
+    lockstep instance has ``world_size`` ranks, or None. Both follow from the deployment, so validation
+    (`deployment_problems`) refuses them before a worker spawns, and the resource's bind (`GDNManager.bind_verify`)
+    again for a caller that skips validation."""
+    if state_dtype is not torch.float32:
+        return (f"the pool stores the state in {state_dtype}, where the multi-token kernel (FlashInfer's "
+                "gated_delta_rule_mtp) reads float32")
+    if world_size > 1:
+        return f"the node runs on {world_size} ranks, and no test covers the verify rerun on more than one"
+    return None
 
 
 class LinearAttnVariant(Enum):
@@ -122,27 +137,46 @@ class LinearAttnSpec(NodeResourceSpec):
                 "run it on TP ranks alone, or store its KV by position (context_parallel) with its sequence "
                 "shard's exchange at auto, so its steps run copied"
             ]
+        refusals = []
+        # A split step writes no prefix snapshots (`LinearAttnManager._plan_split`), so a pool that keeps them
+        # where its KV cache opens over the node's ranks is refused here, before any worker starts, not at the
+        # first keyed prompt long enough to split. Whether the model names its checkpoint isn't known here:
+        # counted as named, as the cache opens for any model that does
+        size, kv = tp * sp, specs.get(pool.kv_cache)
+        snapshots = specs[self.config.recurrent_state].keeps_prefix_cache(size, checkpoint_named=True)
+        if snapshots and kv is not None and kv.keeps_prefix_cache(size, checkpoint_named=True):
+            refusals.append(
+                f"{name}'s pool {self.config.recurrent_state!r} keeps prefix snapshots (prefix_slots) under KV "
+                f"{pool.kv_cache!r}'s prefix cache (prefix_cache_tp), and node {node!r} splits its steps over {sp} "
+                "SP ranks, which write none: set prefix_slots to 0, turn prefix_cache_tp off, or store its KV by "
+                "position (context_parallel) with its sequence shard's exchange at auto, so its steps run copied"
+            )
         if shard.axis == 1 or shard.stripe_pool is not None:
             how = "each row (axis 1)" if shard.axis == 1 else f"by KV {shard.stripe_pool!r}'s stored positions"
-            return [f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"]
-        hands_state = self.split_exchange(pool, tp, sp) == "state_passing"
-        if hands_state and sp >= 3 and self.config.variant is not LinearAttnVariant.MAMBA2:
+            refusals.append(
+                f"{name} splits a step's rows into contiguous pieces, and node {node!r}'s shard splits {how}"
+            )
+        elif (
+            self.split_exchange(pool, tp, sp) == "state_passing" and sp >= 3
+            and self.config.variant is not LinearAttnVariant.MAMBA2
+        ):
             dk, dv = _unsharded_head_dims(pool)
             if dk != dv:
-                return [
+                refusals.append(
                     f"{name}'s heads don't split {sp} ways per TP rank, so it hands state on over {sp} SP ranks "
                     f"(state_passing), whose middle pieces' transition needs equal key and value head dims; "
                     f"they are {dk} and {dv}"
-                ]
-        return []
+                )
+        return refusals
 
     def combined_splits(self) -> tuple[CombinedSplit, ...]:
         return self.config.splits
 
     @property
     def writes_prefix_snapshots(self) -> bool:
-        # only the GDN wrapper writes state checkpoints into the pool's snapshot slots
-        return self.config.variant is LinearAttnVariant.GDN
+        # GDN's wrapper and KDA's kernels write the state at page boundaries into the pool's
+        # snapshot slots; Mamba-2 doesn't yet
+        return self.config.variant in (LinearAttnVariant.GDN, LinearAttnVariant.KDA)
 
     @property
     def restores_prefix(self) -> bool:

@@ -74,7 +74,9 @@ MOE_DECODE = register(KernelOp(
     doc="the small-batch MoE's launch tiles (fused_moe.decode): fp8 experts with a shared expert, or "
         "bf16 / fp16 ones (routed_experts); hidden H, E experts of per-rank intermediate I, top-K; "
         "per-pair rows by token count, then the grouped '*' row",
-    # the sweep times the fp8 kernels; a bf16 / fp16 entry is measured end to end
+    # the sweep times the fp8 kernels; a bf16 / fp16 entry is measured end to end. Rows aren't keyed
+    # by the SwiGLU clamp: an fp8 entry holds for the one its provenance records (swiglu_limit), the
+    # clamp of every model with its shape (benchmark/kernels/moe_decode.py, test_kernel_registry.py)
     sweep_dtypes=("float8_e4m3fn",),
 ))
 
@@ -208,8 +210,12 @@ def _shared_gate_up(x, sw13, act, limit, T, q,
                     NTB: tl.constexpr, BJ: tl.constexpr, BK: tl.constexpr, CLAMP: tl.constexpr):
     """Program ``q``: BJ columns of the bf16 shared expert for token block ``q % NTB`` (TB
     tokens). The programs of one column block are adjacent, so its weights come from HBM
-    about once."""
-    t = (q % NTB) * TB + tl.arange(0, TB)
+    about once. A block past T (the grouped launch's blocks cover T's power of two) does
+    nothing."""
+    t0 = (q % NTB) * TB
+    if t0 >= T:
+        return
+    t = t0 + tl.arange(0, TB)
     j = (q // NTB) * BJ + tl.arange(0, BJ)
     kk = tl.arange(0, BK)
     live = t[:, None] < T
@@ -294,12 +300,14 @@ def _down_kernel(
         tl.store(out + t * H + n, tl.sum(acc, 1).to(out.dtype.element_ty))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _router_logits_kernel(x, w, part, T, E: tl.constexpr, H: tl.constexpr, TB: tl.constexpr,
                           BE: tl.constexpr, S: tl.constexpr, BK: tl.constexpr,
                           IEEE: tl.constexpr, PDL: tl.constexpr):
     """Program (expert block, K split): fp32 partial router logits ``x @ w.T`` for all
-    tokens. IEEE: an fp32 operand, so the dot runs in fp32 instead of bf16."""
+    tokens. IEEE: an fp32 operand, so the dot runs in fp32 instead of bf16. T isn't
+    specialized on, so TB (T's power of two) is the compile key, as the grouped kernels'
+    is: 33 tokens reuse 64's kernel instead of compiling mid-request."""
     if PDL:
         gdc_launch_dependents()
     pid = tl.program_id(0)
@@ -320,7 +328,7 @@ def _router_logits_kernel(x, w, part, T, E: tl.constexpr, H: tl.constexpr, TB: t
              mask=(t[:, None] < T) & (e[None, :] < E))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _router_topk_kernel(part, bias, w_out, id_out, T, scale,
                         E: tl.constexpr, EP: tl.constexpr, K: tl.constexpr, KP: tl.constexpr,
                         S: tl.constexpr, NORM: tl.constexpr, SOFTMAX: tl.constexpr,
@@ -404,7 +412,7 @@ def _plan(ids, pairs, tiles, TK, E: tl.constexpr, EP: tl.constexpr, NP: tl.const
     tl.store(tiles + 2 * NT + i, 0, mask=(i >= tl.sum(te, 0)) & (i < NT))
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T", "TK"])
 def _plan_kernel(ids, pairs, tiles, x, xq, xs, T, TK, E: tl.constexpr, EP: tl.constexpr,
                  NP: tl.constexpr, BM: tl.constexpr, MT: tl.constexpr, NT: tl.constexpr,
                  NTP: tl.constexpr, H: tl.constexpr, HP: tl.constexpr, PDL: tl.constexpr):
@@ -460,7 +468,7 @@ def _grouped_gate_up(xq, xs, pairs, tiles, w13, s13, act, limit, q, T, stride_we
                  mask=live[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _grouped_gate_up_kernel(
     x, xq, xs, pairs, tiles, w13, s13, sw13, act, limit, T, stride_we, stride_se,
     K: tl.constexpr, I: tl.constexpr, H: tl.constexpr, BO: tl.constexpr, BI: tl.constexpr,
@@ -529,10 +537,14 @@ def _shared_down(act, sw2, part, T, q, K: tl.constexpr, I: tl.constexpr, H: tl.c
     """BN hidden rows of the shared expert's down for BM tokens. Its weights are x.dtype, so
     act enters as bf16 hi + lo (about 16 mantissa bits). The weight rows sit on the dot's M
     side, so both operands stay in shared memory and the program holds little more than its
-    accumulator: the routed down programs in the same kernel keep their occupancy."""
+    accumulator: the routed down programs in the same kernel keep their occupancy. A block
+    of tokens past T (the launch's blocks cover T's power of two) does nothing."""
+    t0 = (q // (H // BN)) * BM
+    if t0 >= T:
+        return
     c = tl.arange(0, BI)
     n = (q % (H // BN)) * BN + tl.arange(0, BN)
-    t = (q // (H // BN)) * BM + tl.arange(0, BM)
+    t = t0 + tl.arange(0, BM)
     live = t < T
     acc = tl.zeros([BN, BM], tl.float32)
     for c0 in tl.static_range(0, I, BI):
@@ -545,7 +557,7 @@ def _shared_down(act, sw2, part, T, q, K: tl.constexpr, I: tl.constexpr, H: tl.c
     tl.store(part + (T * K + t[None, :]) * H + n[:, None], acc, mask=live[None, :])
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _grouped_down_kernel(
     act, pairs, tiles, topk_w, w2, s2, sw2, part, T, stride_we, stride_se,
     K: tl.constexpr, I: tl.constexpr, H: tl.constexpr, BO: tl.constexpr, BI: tl.constexpr,
@@ -565,7 +577,7 @@ def _grouped_down_kernel(
                       stride_se, I, H, BO, BI, BN, NG, BM, NT, CLAMP)
 
 
-@triton.jit
+@triton.jit(do_not_specialize=["T"])
 def _sum_kernel(part, out, T, K: tl.constexpr, H: tl.constexpr, BN: tl.constexpr,
                 PDL: tl.constexpr):
     """Program (token, BN hidden rows): the K routed partials in slot order plus the shared
@@ -673,6 +685,15 @@ def _grouped_tiles(T):
                 tbs=tbs, bjs=16, bks=128, bns=64, sum_bn=1024)
 
 
+def _grouped_rows(T: int) -> int:
+    """The token count the grouped kernels are compiled for: T rounded up to a power of two.
+    Their tile, program and pair counts are compile-time constants, and T itself isn't
+    specialized on (``do_not_specialize``), so a decode capture compiles every shape: a step
+    of another count (an eager prefill past a cached prefix) reuses its power of two instead
+    of compiling. Rows past T are masked and tiles past the last are empty."""
+    return triton.next_power_of_2(T)
+
+
 def _launch_grouped(x, ids, tw, w13, s13, w2, s2, sw13, sw2, buf, block_size, limit, pdl):
     """Experts grouped by expert: a one-program plan sorts the pairs into tiles of up to BM
     pairs of one expert, each gate/up and down program takes one tile's pairs as the rows of
@@ -683,7 +704,8 @@ def _launch_grouped(x, ids, tw, w13, s13, w2, s2, sw13, sw2, buf, block_size, li
     K = ids.shape[1]
     E, I = w13.shape[0], w13.shape[1] // 2
     bo, bi = block_size
-    t = _grouped_tiles(T)
+    tb = _grouped_rows(T)
+    t = _grouped_tiles(tb)
     bj, bn, bns = min(t["bj"], bo), min(t["bn"], bo), min(t["bns"], H)
     ng, sum_bn = min(t["ng"], H // bn), min(t["sum_bn"], H)
     clamp = limit is not None
@@ -698,10 +720,10 @@ def _launch_grouped(x, ids, tw, w13, s13, w2, s2, sw13, sw2, buf, block_size, li
     plan = buf["pairs"], buf["tiles"]
     _plan_kernel[(1 + T,)](
         ids, *plan, x, buf["xq"], buf["xs"], T, T * K, E=E, EP=triton.next_power_of_2(E + 1),
-        NP=buf["pairs"].numel(), BM=bm, MT=triton.cdiv(T, bm), NT=nt,
+        NP=buf["pairs"].numel(), BM=bm, MT=triton.cdiv(tb, bm), NT=nt,
         NTP=triton.next_power_of_2(nt), H=H, HP=triton.next_power_of_2(H), PDL=pdl,
         num_warps=4, launch_pdl=pdl)
-    ntb = triton.cdiv(T, t["tbs"])
+    ntb = triton.cdiv(tb, t["tbs"])
     ns = ntb * (I // t["bjs"])
     w13 = w13.view(torch.float8_e4m3fn)
     _grouped_gate_up_kernel[(ns + nt * (I // bj),)](
@@ -710,7 +732,7 @@ def _launch_grouped(x, ids, tw, w13, s13, w2, s2, sw13, sw2, buf, block_size, li
         K=K, I=I, H=H, BO=bo, BI=bi, BJ=bj, BM=bm, NT=nt, NS=ns, TB=t["tbs"], NTB=ntb,
         BJS=t["bjs"], BKS=min(t["bks"], H), CLAMP=clamp, PDL=pdl, num_warps=t["gu_warps"],
         num_stages=t["gu_stages"], launch_pdl=pdl)
-    nsd = triton.cdiv(T, bm) * (H // bns)
+    nsd = triton.cdiv(tb, bm) * (H // bns)
     _grouped_down_kernel[(nsd + nt * (H // (bn * ng)),)](
         buf["act"], *plan, tw, w2, s2, sw2, buf["part"], T, w2.stride(0), s2.stride(0),
         K=K, I=I, H=H, BO=bo, BI=bi, BN=bn, NG=ng, BM=bm, NT=nt, NSD=nsd, BNS=bns,
@@ -745,10 +767,12 @@ def _expert_buffers(x, K, E, I, pair_max_tokens, out=None):
     buf = dict(act=torch.empty(T * K + T, I, dtype=torch.float32, device=dev), out=out)
     if T > pair_max_tokens:
         # Tiles: each hit expert's pairs in chunks of bm; at most one partial tile per expert.
-        bm = _grouped_tiles(T)["bm"]
+        # Counted for `_grouped_rows(T)`, which the kernels' compile keys follow.
+        tb = _grouped_rows(T)
+        bm = _grouped_tiles(tb)["bm"]
         i32 = dict(dtype=torch.int32, device=dev)
-        buf.update(pairs=torch.empty(triton.next_power_of_2(T * K), **i32),
-                   tiles=torch.empty(3, min(E, T * K) + T * K // bm, **i32),
+        buf.update(pairs=torch.empty(triton.next_power_of_2(tb * K), **i32),
+                   tiles=torch.empty(3, min(E, tb * K) + tb * K // bm, **i32),
                    xq=torch.empty(2, T, H, dtype=torch.float8_e4m3fn, device=dev),
                    xs=torch.empty(T, dtype=torch.float32, device=dev),
                    part=torch.empty(T * K + T, H, dtype=torch.float32, device=dev))

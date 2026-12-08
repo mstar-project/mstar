@@ -1,0 +1,23 @@
+model: "qwen3_8b"
+# configs/qwen3_8b_dspark.yaml on two GPUs (TP2): Qwen3-8B with DeepSeek's DSpark drafter
+# (deepseek-ai/dspark_qwen3_8b_block7), 7 drafts verified each decode step, synchronously.
+# Off: drop `draft`. Docs: docs/mintlify/models/qwen.mdx#options.
+max_seq_len: 40960
+model_kwargs:
+  draft:
+    method: dspark
+    model: deepseek-ai/dspark_qwen3_8b_block7
+    num_draft_tokens: 7
+resources:
+  kv_cache:
+    # target and drafter KV in one pool, 164 KiB a token over both ranks (each holds half the
+    # KV heads); 32-token pages, as the one-GPU config
+    page_size: 32
+    max_num_pages: 4096
+    # ~5.1 GiB of pinned host memory a rank: a drafting node never drops a request, so with
+    # none every request reserves its whole footprint at admission
+    cpu_offload_pages: 2048
+node_groups:
+  - node_names: [LLM]
+    ranks: [0, 1]
+    tp_size: 2

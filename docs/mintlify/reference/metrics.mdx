@@ -1,0 +1,196 @@
+---
+title: "Metrics"
+description: "Every Prometheus metric family the server exports, with its type, labels and what it counts."
+---
+
+Turn metrics on and query them as [Monitor a deployment](/metrics) shows. Open a group to see each family's labels, its type and what it counts.
+
+<AccordionGroup>
+<a id="requests"></a>
+<Accordion title="Requests">
+`mstar_requests_total{model_name, output_modalities, outcome}` <br />
+Counter. Requests that left the API server. Outcomes are `success`, `error`, `abort` and `timeout`. An unread result discarded after its client disconnects is an abort. So is a request that runs past `--timeout` under `mstar-server`, the default frontend, because the frontend cancels it. `timeout` counts the requests the API server times out itself: a live call that gets no input for `--timeout` seconds, and any request under `--python-frontend`.
+
+`mstar_requests_in_flight{model_name}` <br />
+Gauge. Requests submitted and still held by the API server at scrape time.
+
+`mstar_e2e_request_latency_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from submission after body read to the result leaving the API server. Excludes client network time.
+
+`mstar_time_to_first_output_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from submission to the first result chunk of any modality.
+</Accordion>
+
+<a id="request-stages"></a>
+<Accordion title="Request stages">
+These successful-request stages use clocks on the same host.
+
+`mstar_request_preprocess_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from submission to handoff to the conductor. Includes time queued at the data worker.
+
+`mstar_request_queue_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from conductor intake to admission for dispatch. Zero when no admission wait occurred.
+
+`mstar_request_engine_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from conductor dispatch to completion on the conductor. Excludes admission wait.
+
+`mstar_request_delivery_seconds{model_name, output_modalities}` <br />
+Histogram. Successful requests, from conductor completion to the result leaving the API server. Includes postprocessing and pickup of the last result.
+</Accordion>
+
+<a id="output"></a>
+<Accordion title="Output">
+`mstar_output_chunks_total{model_name, modality}` <br />
+Counter. Result chunks across outcomes. Error chunks are excluded.
+
+`mstar_output_bytes_total{model_name, modality}` <br />
+Counter. Result payload bytes across outcomes.
+
+`mstar_output_audio_seconds_total{model_name}` <br />
+Counter. PCM16 audio duration using each chunk’s sample rate and channel count. Chunks missing a sample rate are excluded.
+
+`mstar_time_to_first_chunk_seconds{model_name, modality}` <br />
+Histogram. Successful requests, from submission to first chunk for each modality. Select `modality="audio"` for time to first audio.
+</Accordion>
+
+<a id="data-worker"></a>
+<Accordion title="Preprocessing">
+Compare queue depth with active preprocess time to distinguish backlog from slow media decoding.
+
+`mstar_data_worker_preprocess_seconds{model_name, input_modalities}` <br />
+Histogram. Time from dequeue to handoff to the conductor for requests that finish preprocessing. Excludes queue wait.
+
+`mstar_data_worker_preprocess_failures_total{model_name, input_modalities}` <br />
+Counter. Requests whose media loading, preprocessing or input handoff failed.
+
+`mstar_upload_size_bytes{model_name, modality}` <br />
+Histogram. Bytes per media file presented to preprocessing, after decoding inline uploads. Includes files from failed requests.
+
+`mstar_data_worker_queue_depth{model_name}` <br />
+Gauge. Submitted requests still waiting for the data worker. Excludes requests already being processed.
+</Accordion>
+
+<a id="http-refusals"></a>
+<Accordion title="HTTP refusals">
+Exported by the API server, counted by whichever frontend serves the deployment.
+
+`mstar_http_refusals_total{model_name, route, status}` <br />
+Counter. HTTP requests the frontend answered with an error without submitting them to the API server: `401` (missing or wrong API key), `413` (body over `MSTAR_MAX_BODY_MB`), `422` (body that fails validation), `400` (a bad form field or request), `409` (a `request_id` in flight), `404` (unknown route, or a model without the endpoint), `405` (wrong method), and `503` when the Rust frontend's `MSTAR_MAX_CONCURRENT_REQUESTS` cap turns a request away. WebSocket handshakes are not counted. Unless `--python-frontend` is set, the values are the totals `mstar-server` sent with the latest `/metrics` request.
+</Accordion>
+
+<a id="conductor"></a>
+<Accordion title="Conductor">
+`mstar_conductor_requests{model_name, state}` <br />
+Gauge. Requests held by the conductor. `waiting` counts queued requests, `running` counts dispatched requests and `draining` counts finished requests waiting for readers to release outputs. Draining requests still occupy a slot.
+
+`mstar_component_in_flight{model_name, component}` <br />
+Gauge. Running requests with an outstanding graph pass on this node. A decode loop counts once for the pass.
+
+`mstar_routing_predicted_saving_total{model_name, term}` <br />
+Counter. The saving the router predicted on the replica it chose, in requests, before weighting. For `term="prefix"`, each request adds the share of its prompt predicted to be cached there, so this is not a token-weighted hit rate.
+
+`mstar_conductor_status_age_seconds{model_name}` <br />
+Gauge. Time since the latest conductor status message, or since enabling metrics if none has arrived. Read this before relying on worker and conductor gauges.
+</Accordion>
+
+<a id="engine-workers"></a>
+<Accordion title="Engine workers">
+Workers report per graph node, and a node's replicas on different workers add into one series. TP, SP and CFG groups report once per instance. A cache that several nodes share appears under each of them, so look at individual resources before you sum over `component`. Guaranteed requests, preemption and rebuilds are explained under [Limit concurrent requests](/serving#kv-admission).
+
+`mstar_kv_pages_used{model_name, component, resource}` <br />
+Gauge. Pages held by requests or the prefix cache. Query by `component` and `resource`.
+
+`mstar_kv_pages_total{model_name, component, resource}` <br />
+Gauge. Device KV pages available to requests in this cache.
+
+`mstar_kv_pages_cached{model_name, component, resource}` <br />
+Gauge. Pages referenced by the prefix cache, including some also held by active requests. Pages held solely by the cache can be evicted.
+
+`mstar_kv_pages_lent{model_name, component, resource}` <br />
+Gauge. Pages that guaranteed requests reserved and lent to other requests, and that are in use.
+
+`mstar_rebuild_host_bytes_used{model_name, component}` <br />
+Gauge. Bytes of a worker's rebuild host pool that hold kept prompt ids and host copies, which a request dropped from the KV cache is rebuilt from.
+
+`mstar_rebuild_host_bytes_total{model_name, component}` <br />
+Gauge. Bytes of a worker's rebuild host pool (the serving config's `rebuild_host_mb`).
+
+`mstar_spec_draft_tokens_total{model_name, component}` <br />
+Counter. Draft tokens that the verify steps of a speculative decoding node checked, `k` per row.
+
+`mstar_spec_accepted_tokens_total{model_name, component}` <br />
+Counter. Draft tokens those verify steps accepted, counted before a stop ID or the token budget cuts a row's run. The acceptance length, the mean run a verify row keeps before that cut, is `(accepted + verify_rows) / verify_rows`.
+
+`mstar_spec_verify_rows_total{model_name, component}` <br />
+Counter. Rows of those verify steps, one per request per step.
+
+`mstar_step_seconds{model_name, component, graph_walk}` <br />
+Histogram. Worker time per completed step, from handoff to the GPU thread or the previous completion, whichever is later, through postprocess. Overlapped work counts once.
+
+`mstar_batch_size{model_name, component, graph_walk}` <br />
+Histogram. Engine steps: rows the step's forward ran.
+
+`mstar_prefix_cache_query_tokens_total{model_name, component}` <br />
+Counter. Tokens looked up in the prefix cache, once per eligible request. In a tensor-parallel instance only the lead rank counts.
+
+`mstar_prefix_cache_hit_tokens_total{model_name, component}` <br />
+Counter. Tokens found in the KV prefix cache at lookup time. A recurrent-state snapshot can shorten the usable prefix afterwards.
+
+`mstar_kv_preemptions_total{model_name, component}` <br />
+Counter. Requests selected for host offload or drop when pages are needed.
+
+`mstar_kv_drops_total{model_name, component}` <br />
+Counter. Preempted requests whose KV was discarded for later reconstruction.
+
+`mstar_kv_rebuild_tokens_total{model_name, component}` <br />
+Counter. Tokens of kept history the rebuild rows prefilled, cache hits included.
+
+`mstar_kv_rebuild_cached_pages_total{model_name, component}` <br />
+Counter. Pages a rebuild row found in the prefix cache.
+
+`mstar_kv_preempted_again_total{model_name, component}` <br />
+Counter. Requests preempted a second time, counted once each, whatever they did in between. Sustained growth suggests pressure on the KV pool.
+
+`mstar_kv_returns_preempted_total{model_name, component}` <br />
+Counter. Preemptions of a request that hadn't sampled a token since its last preemption, so it made no progress in between. Only requests whose token ids M\* keeps for a rebuild count.
+
+`mstar_kv_take_backs_total{model_name, component}` <br />
+Counter. Preemptions to reclaim lent pages. Also included in `mstar_kv_preemptions_total`.
+
+`mstar_kv_take_back_waits_total{model_name, component}` <br />
+Counter. Times a guaranteed request waited to reclaim lent pages because no borrower could move.
+
+`mstar_component_pending_steps{model_name, component}` <br />
+Gauge. Requests with inputs ready for this node, waiting for room in a batch or for the scheduler to select the node.
+
+For a token-weighted prefix hit rate over five minutes, divide `sum(rate(mstar_prefix_cache_hit_tokens_total[5m]))` by `sum(rate(mstar_prefix_cache_query_tokens_total[5m]))`. Use matching selectors for model and component.
+</Accordion>
+
+<a id="tensor-transport"></a>
+<Accordion title="Tensor transport">
+The consumer records each edge read. `src` and `dst` are nodes or `api_server`. A tensor already at its destination requires no transfer. Multiple ranks reading the same edge each count their own read.
+
+`mstar_transfer_bytes_total{model_name, src, dst, transport}` <br />
+Counter. Tensor bytes the consumer read from the producer over this edge.
+
+`mstar_transfers_total{model_name, src, dst, transport}` <br />
+Counter. Tensors read over this edge by the consumer.
+
+`mstar_transfer_seconds{model_name, src, dst, transport}` <br />
+Histogram. Consumer-side duration per edge read. The producer’s write or registration is measured separately in request profiles. A GPU consumer may only have enqueued its H2D copy when the timing ends.
+</Accordion>
+
+<a id="metrics-buckets"></a>
+<Accordion title="Histogram buckets">
+Upper bounds, without `+Inf`:
+
+- **E2E** (`mstar_e2e_request_latency_seconds`, `mstar_request_engine_seconds`): 0.05, 0.1, 0.25, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 15, 20, 30, 60, 120, 300, 600, 1200 s.
+- **First output** (`mstar_time_to_first_output_seconds`, `mstar_time_to_first_chunk_seconds`): 0.01, 0.025, 0.05, 0.075, 0.1, 0.15, 0.2, 0.3, 0.5, 0.75, 1, 1.5, 2, 3, 5, 7.5, 10, 20, 30, 60, 120, 300, 600 s.
+- **Stage** (`mstar_request_preprocess_seconds`, `mstar_request_delivery_seconds`, `mstar_data_worker_preprocess_seconds`): 0.0005, 0.001, 0.0025, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600 s.
+- **Queue** (`mstar_request_queue_seconds`): 0.001, 0.005, 0.01, 0.025, 0.05, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30, 60, 120, 300, 600 s.
+- **Upload size** (`mstar_upload_size_bytes`): 1, 4, 16, 32, 64, 128, 256, 512 KiB, then 1, 2, 4, 8, 16, 32, 64, 128, 256, 1024 MiB.
+- **Step** (`mstar_step_seconds`): 0.0005, 0.001, 0.002, 0.003, 0.005, 0.0075, 0.01, 0.015, 0.02, 0.03, 0.05, 0.075, 0.1, 0.25, 0.5, 1, 2.5, 5, 10, 30 s.
+- **Batch** (`mstar_batch_size`): 1, 2, 4, 8, 16, 32, 64, 128, 256, 512, 1024 rows.
+- **Transfer** (`mstar_transfer_seconds`): 10, 25, 50, 100, 250, 500 µs, then 1, 2.5, 5, 10, 25, 50, 100, 250, 500 ms, then 1, 2.5, 5, 10 s.
+</Accordion>
+</AccordionGroup>
