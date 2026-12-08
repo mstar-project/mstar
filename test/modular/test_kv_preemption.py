@@ -2319,3 +2319,67 @@ def test_a_request_short_of_its_guarantee_asks_for_every_page_it_grows_into():
     victims = _preempt(kv, "r", outcome.reason.pages_short, droppable=lambda rid: False)
 
     assert victims == Victims([], [], [], waits=4), "r asked for its grant's page, not the 4 pages it grows into"
+
+
+def test_refuse_drops_without_host_pool_flips_waiting_request_instead_of_crashing():
+    """#1583: a request made non-rebuildable by ``refuse_drops`` on a no-host pool must not
+    dereference ``_cpu_pool`` when it asks again without an allotment; ``_sets_aside`` returns
+    False so ``_admit`` flips it to guaranteed."""
+    kv = _pool()
+    assert kv._cpu_pool is None
+    _request(kv, "r", 2, arrival=0, rebuildable=True, decodes=2 * PAGE_SIZE)
+    kv.refuse_drops("r")
+    assert not kv._overrides["r"].rebuildable
+    assert _ready(kv, "r")
+    assert "r" in kv._guaranteed
+
+
+def test_refuse_drops_is_a_noop_when_request_is_already_non_rebuildable():
+    """#1586: calling ``refuse_drops`` on a request already non-rebuildable must return early
+    without re-running ``_cover_move``."""
+    kv = _pool()
+    kv._cpu_pool = host._HostPool(4)
+    _running(kv, "p", 2, arrival=0, rebuildable=False)
+
+    covers: list[tuple[str, int]] = []
+    orig_cover_move = kv._cover_move
+    kv._cover_move = lambda rid, n, undoable=True: covers.append((rid, n)) or orig_cover_move(rid, n, undoable=undoable)
+
+    kv.refuse_drops("p")
+    kv.refuse_drops("p")
+    assert covers == []
+
+    # A rebuildable request runs _cover_move once on transition, then ignores repeat calls.
+    _running(kv, "q", 1, arrival=1, rebuildable=True)
+    covers.clear()
+    kv.refuse_drops("q")
+    kv.refuse_drops("q")
+    assert covers == [("q", 0)]
+
+
+def test_rollback_admit_restores_device_pages_and_leaves_cover_move_reservation():
+    """#1585: ``rollback_admit`` returns freshly acquired device pages while leaving
+    ``_cover_move``'s host reservation in place."""
+    kv = _manager(max_num_pages=4)
+    kv.local_loops = {"decode"}
+    kv._cpu_pool = host._HostPool(6)
+    _request(kv, "p0", 1, arrival=0, rebuildable=False, decodes=2 * PAGE_SIZE)
+    assert _ready(kv, "p0") and _step(kv, "p0", PAGE_SIZE).ok
+    _request(kv, "p1", 1, arrival=1, rebuildable=False, decodes=1 * PAGE_SIZE)
+    assert _ready(kv, "p0") and _ready(kv, "p1")
+
+    step1 = KVStep(segments=(Segment("p0", "main", 4), Segment("p1", "main", PAGE_SIZE)))
+    ctx1 = replace(_ctx("p0", "p1"), graph_walk=WALK)
+    assert kv.admit(step1, ctx1).ok
+    kv.plan(step1, ctx1)
+    kv.commit(step1, ctx1)
+    assert kv._cpu_pool.reserved.get("p1") == 1
+
+    step2 = KVStep(segments=(Segment("p0", "main", 4), Segment("p1", "main", 4)))
+    ctx2 = replace(_ctx("p0", "p1"), graph_walk=WALK)
+    out = kv.admit(step2, ctx2)
+    assert not out.ok and out.reason.request_id == "p1"
+    kv.rollback_admit(step2, ctx2)
+
+    assert kv._held("p1") == 1
+    assert kv._cpu_pool.reserved.get("p1") == 2
