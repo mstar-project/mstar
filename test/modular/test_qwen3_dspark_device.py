@@ -157,7 +157,7 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
     """``model``'s replies, driven a step at a time. An asynchronous node's captured steps read each anchor on the
     device and settle two commits late, as when planned ahead; `Driver` plans each once the last is cut, which the
     lag allows. ``ahead``: whether the engine plans the node ahead, if not every captured asynchronous node."""
-    probe = _Probe() if model.dspark is not None else None
+    probe = _Probe() if model.drafter is not None else None
     # the rows of each step whose anchors were read off the sampler's slot masters
     device_reads: list[int] = []
 
@@ -184,7 +184,7 @@ def _run(model, prompts, captured: bool, prepare=None, batched: bool = True, for
         fa3 = fa3_paged_unavailable_reason(torch.device("cuda"), SHAPES["head_dim"], torch.bfloat16) is None
         ahead = captured and getattr(model, "asynchronous", False) and (fa3 or not getattr(model, "auto", False))
     cut = eng._verify_cuts.get("LLM")
-    assert [run.lag for run in (cut.runs if cut else ())] == ([2] if ahead else [1] if model.dspark else [])
+    assert [run.lag for run in (cut.runs if cut else ())] == ([2] if ahead else [1] if model.drafter else [])
     if captured:
         assert (cut.ahead if cut else False) == ahead
     driver = _ProbedDriver(eng, model, probe, force)

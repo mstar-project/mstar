@@ -169,6 +169,8 @@ node_groups:
 
 The encoders and the VAE stay on GPU 0, as in the single-GPU config.
 
+Only the KV cache moves from the prefill GPU to the decode GPU. A node that keeps a `Value`, such as a draft seed or a recurrent state, has to run all its walks on the same GPUs, and startup refuses a config that splits them.
+
 ### Split tokens or guidance branches {#sequence-parallelism}
 
 `sp_size` spreads a node's tokens over GPUs, and `cfg_size` gives each classifier-free guidance branch its own GPUs. Each copy of the node needs `cfg_size × sp_size × tp_size` GPUs, with the tensor-parallel ones next to each other. [Wan2.2's four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) runs two token shards for each guidance branch.

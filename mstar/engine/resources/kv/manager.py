@@ -41,7 +41,7 @@ from mstar.engine.resources.kv.config import (
 )
 from mstar.engine.resources.kv.cpu_page_pool import CPUPagePool, PageCopies
 from mstar.engine.resources.kv.host_writes import HostWrites
-from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key
+from mstar.engine.resources.kv.keys import PageItem, fingerprint, page_items, page_key, page_names
 from mstar.engine.resources.kv.plan import (
     SINK_PAGE,
     HostLens,
@@ -164,8 +164,9 @@ class PrefixChain:
         total = sum(span.length for span in spans)
         whole = total // page_size
         items = page_items(((span.length, span.digest) for span in spans), page_size)
+        # a pool whose entries read past their position names fewer pages than the prompt fills (`page_names`)
         return cls(
-            keys=list(keys), unkeyed=tail, keyed_pages=whole, covered_len=total,
+            keys=list(keys), unkeyed=tail, keyed_pages=min(whole, len(keys)), covered_len=total,
             spans=list(spans), unkeyed_items=items.get(whole, []), root=root,
         )
 
@@ -1058,9 +1059,8 @@ class KVManager(AttentionResource):
             total = sum(span.length for span in chain.spans)
             # The lock was dropped to hash, so another thread's probe may have taken the lease already.
             if stream.lease is None:
-                # Matching the whole prompt would leave the walk an empty input, since it skips every matched page.
                 walk = self._index.lookup if self._world_size == 1 else self._index.pages_for
-                matched = self._retain_cached(rid, stream, walk(rooted)[:len(rooted) - 1])
+                matched = self._retain_cached(rid, stream, walk(rooted)[:self._takeable(rooted)])
                 held = len(matched) * self.config.tokens_per_page
                 # If an image ends inside the next page, look up its cached partial page.
                 image_end = self._image_end(ends, held, total)
@@ -1086,6 +1086,18 @@ class KVManager(AttentionResource):
                     stream.lease, stream.lease_len = matched, held
                     self._recount(rid)
             return True
+
+    def _takeable(self, rooted: list[bytes]) -> int:
+        """How many of a prompt's page names a hit may take. Matching the whole prompt would leave the walk an empty
+        input, since it skips every matched page, so all but the last; where entries read past their position the
+        names already stop short of the prompt's end (`page_names`), so all."""
+        return len(rooted) if self.config.lookahead else len(rooted) - 1
+
+    def _page_names(self, rid: str, label: str, keys: list[bytes]) -> list[bytes]:
+        """`page_names` of ``rid``'s prompt keys for ``label``."""
+        layout = self._held_layout(rid, label)
+        total = 0 if layout is None else sum(span.length for span in layout.spans[:layout.keyed_spans])
+        return page_names(keys, total, self.config.tokens_per_page, self.config.lookahead)
 
     def _image_end(self, ends: list[tuple[int, bytes]], held: int, total: int) -> tuple[int, bytes] | None:
         """The last image in ``ends`` that finishes inside the page after ``held`` slots, if any."""
@@ -1420,8 +1432,9 @@ class KVManager(AttentionResource):
     def _cache_image_end(self, stream: CacheStream, chain: PrefixChain, end: int, key: bytes) -> None:
         """Cache the page up to the image's end. When the text after the image changes,
         a repeat can still reuse it instead of running the walk again."""
-        if self._world_size > 1:
-            # Serving a cached image end takes a page on rank 0 alone, so the ranks' pages would differ.
+        if self._world_size > 1 or self.config.lookahead:
+            # Serving a cached image end takes a page on rank 0 alone, so the ranks' pages would differ. Where
+            # entries read past their position the end's last entries read a token its key doesn't name.
             return
         page = end // self.config.tokens_per_page
         rooted = fingerprint(self._prefix_root, key)
@@ -1606,7 +1619,7 @@ class KVManager(AttentionResource):
             return
         tail = list((overrides.prefix_tail or {}).get(label) or ())
         stream.chain = PrefixChain.seed(
-            keys, tail, layout.spans[:layout.keyed_spans], self.config.tokens_per_page,
+            self._page_names(rid, label, keys), tail, layout.spans[:layout.keyed_spans], self.config.tokens_per_page,
             root=overrides.prefix_root,
         )
         self._looked_up.discard(rid)
@@ -1980,7 +1993,7 @@ class KVManager(AttentionResource):
             for label, keys in (overrides.prefix_keys or {}).items():
                 if label in needed_labels and keys:
                     rooted[label] = [
-                        fingerprint(self._prefix_root, key) for key in keys
+                        fingerprint(self._prefix_root, key) for key in self._page_names(rid, label, keys)
                     ]
         # one critical section: reading stored_len, comparing to published, and
         # firing the retrieve must be atomic against a concurrent commit/reset
@@ -2124,8 +2137,8 @@ class KVManager(AttentionResource):
                 return None
             rooted = chain.rooted
             chain.looked_up = True
-            # one page short of the whole prompt, as the probe matches
-            cap = len(rooted) - 1
+            # as far as the probe would match
+            cap = self._takeable(rooted)
             run = self._index.pages_for(rooted[:cap])
             at = len(run)
             if at < cap and rooted[at] in self._arriving:
@@ -5474,7 +5487,7 @@ class KVManager(AttentionResource):
                 and overrides.get_labels(node_name, chain.spans[cursor.done].walk) == [label]
                 and self._keyed_label(rid, node_name, chain.spans[cursor.done].walk) == label
             ):
-                pages = self._index.pages_for(chain.rooted)[:len(chain.rooted) - 1]
+                pages = self._index.pages_for(chain.rooted)[:self._takeable(chain.rooted)]
                 for pool in self._snapshots:
                     pages = pages[:pool.restorable(chain.rooted[:len(pages)])]
                 whole += len(pages)
