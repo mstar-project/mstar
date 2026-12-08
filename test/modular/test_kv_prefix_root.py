@@ -94,12 +94,16 @@ def _stub_transfer(monkeypatch):
 class _Model(StubModel):
     """Names a checkpoint and a preprocessing identity, nothing else."""
 
-    def __init__(self, checkpoint=None, name="_Model"):
+    def __init__(self, checkpoint=None, name="_Model", extra=()):
         self._checkpoint = checkpoint
         self._name = name
+        self._extra = tuple(extra)
 
     def checkpoint_path(self):
         return self._checkpoint
+
+    def extra_checkpoints(self):
+        return self._extra
 
     def preprocess_fingerprint(self):
         return self._name
@@ -224,6 +228,20 @@ def test_the_root_changes_with_the_checkpoint(tmp_path):
     assert _root(model=_Model(checkpoint=str(tmp_path))) != before, (
         "the weights are not in the root"
     )
+
+
+def test_the_root_changes_with_a_drafter_s_checkpoint(tmp_path):
+    target = _checkpoint(tmp_path / "target", b'{"hidden_size": 8}')
+    drafter = _checkpoint(tmp_path / "drafter", b'{"hidden_size": 4}')
+    other = _checkpoint(tmp_path / "other", b'{"hidden_size": 2}')
+    alone = _root(model=_Model(checkpoint=target))
+    drafted = _root(model=_Model(checkpoint=target, extra=(drafter,)))
+    assert drafted != alone, "a drafter's weights are not in the root, so the target alone would match its pages"
+    assert _root(model=_Model(checkpoint=target, extra=(other,))) != drafted, (
+        "two drafters rooted the cache alike, so each would match the drafter layers the other wrote"
+    )
+    with pytest.raises(ValueError, match="extra_checkpoints\\(\\) names .*, which are no directories"):
+        _root(model=_Model(checkpoint=target, extra=(str(tmp_path / "absent"),)))
 
 
 # ── where the cache stays shut ──────────────────────────────────────────

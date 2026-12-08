@@ -20,7 +20,7 @@ from mstar.model.submodule_base import InputMetadata
 _LOOP_COUNTS = attrgetter("dynamic_loop_iter_counts")
 _NO_STREAM_CHUNKS = MappingProxyType({})
 # loop_counter_snapshots builds InputMetadata positionally, from C
-assert InputMetadata._fields == ("stream_chunks", "dynamic_loop_iter_counts")
+assert InputMetadata._fields == ("stream_chunks", "dynamic_loop_iter_counts", "chunk_start", "is_final_chunk")
 
 
 class DeferredRowInputs(MutableMapping):
@@ -93,12 +93,14 @@ def loop_counter_snapshots(
     The first ``n_next_iter`` rows run one iteration past the shared
     counters in ``loop_name``; the rest run at them. A copy, not a view: the
     shared counters move when the in-flight step is routed, which can happen
-    while this step is being prepared.
+    while this step is being prepared. Each row runs whole; a row the engine
+    cuts gets its chunk from the step's chunk ranges (`ExecutingBatch`).
     """
     counts = list(map(dict.copy, map(_LOOP_COUNTS, infos)))
     if loop_name is not None:
         for c in counts[:n_next_iter]:
             c[loop_name] = c.get(loop_name, 0) + 1
     return list(map(
-        tuple.__new__, repeat(InputMetadata), zip(repeat(_NO_STREAM_CHUNKS), counts),
+        tuple.__new__, repeat(InputMetadata),
+        zip(repeat(_NO_STREAM_CHUNKS), counts, repeat(0), repeat(True)),
     ))

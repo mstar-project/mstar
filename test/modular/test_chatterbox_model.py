@@ -6,6 +6,7 @@ the checkpoint lookup and the tokenizer stubbed (``_no_checkpoint``)."""
 import base64
 import importlib.util
 import json
+import logging
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -576,12 +577,14 @@ def test_shipped_yaml_fits_its_request_cap_in_the_kv_pool(name, caplog):
     cfg = yaml.safe_load(path.read_text())
     model = _make_model(name)
     model.config.max_new_tokens_limit = cfg["model_kwargs"]["max_new_tokens_limit"]
+    caplog.set_level(logging.INFO)
     model.validate_config_yaml(cfg, str(path))
-    # every request at the T3 table's 4096 tokens would not fit
+    assert "wait there for pages" not in caplog.text, "the cap's requests at max_new_tokens_limit should all fit"
+    # At the T3 table's 4096 tokens fewer requests fit. T3 has no rebuild and its pool no host pages, so each request
+    # reserves its footprint at admission and the rest wait there: started, with a line that says so.
     model.config.max_new_tokens_limit = None
-    with pytest.raises(ValueError, match="raise max_num_pages, or lower max_concurrent_requests or the tokens a "
-                                         "request may hold"):
-        model.validate_config_yaml(cfg, str(path))
+    model.validate_config_yaml(cfg, str(path))
+    assert "wait there for pages" in caplog.text
     # without a cap nothing bounds the pool: started, with a warning
     model.validate_config_yaml({k: v for k, v in cfg.items() if k != "max_concurrent_requests"}, str(path))
     assert "sets no max_concurrent_requests" in caplog.text
@@ -612,18 +615,19 @@ def _fits(model, cap: int, max_num_pages: int) -> bool:
     return True
 
 
-def test_kv_fit_counts_the_requests_and_the_sink_page():
-    # 25 pages for each of the two CFG streams of 30 requests, and the sink page
+def test_kv_fit_counts_a_request_and_the_sink_page():
+    # T3 has no rebuild and its pool no host pages, so each request reserves its footprint at admission and the pool
+    # holds one under any cap: 25 pages for each of its two CFG streams, and the sink page
     model = _make_model()
     model.config.max_new_tokens_limit = 1000
-    assert _fits(model, 30, 1501) and not _fits(model, 30, 1500)
-    # one stream of 30 pages for each of 50 requests
+    assert _fits(model, 30, 51) and not _fits(model, 30, 50)
+    # one stream of 30 pages
     turbo = _make_model("turbo")
     turbo.config.max_new_tokens_limit = 1000
-    assert _fits(turbo, 50, 1501) and not _fits(turbo, 50, 1500)
+    assert _fits(turbo, 50, 31) and not _fits(turbo, 50, 30)
     # T3 repeats the speech BOS, so 34 + 512 + 2 + 989 tokens take a 25th page
     model.config.max_new_tokens_limit = 989
-    assert not _fits(model, 30, 1500)
+    assert not _fits(model, 30, 50)
 
 
 # ---------------------------------------------------------------------------

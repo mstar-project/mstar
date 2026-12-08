@@ -27,9 +27,8 @@ from mstar.model.audio_watermark import (
     WatermarkStream,
     _watermark_precision,
     import_audioseal,
+    watermark_geometry,
 )
-from mstar.model.submodule_base import NodeSubmodule
-from mstar.testing_utils.engine import make_engine, make_mgmt
 
 # -- config -------------------------------------------------------------------
 
@@ -84,67 +83,6 @@ def test_qwen3_tts_checks_the_watermark_before_loading_anything(monkeypatch):
         Qwen3TTSModel("does/not-exist", audio_watermark={"enabled": True})
     with pytest.raises(ValueError, match="audio_watermark.message"):
         Qwen3TTSModel("does/not-exist", audio_watermark={"enabled": True, "message": "nope"})
-
-
-# -- engine hook --------------------------------------------------------------
-
-
-class _Tail(NodeSubmodule):
-    def __init__(self, fail: bool = False):
-        super().__init__()
-        self.fail = fail
-        self.calls = []
-
-    def prepare_inputs(self, *args, **kwargs):
-        raise NotImplementedError
-
-    def preprocess(self, *args, **kwargs):
-        raise NotImplementedError
-
-    def forward(self, *args, **kwargs):
-        raise NotImplementedError
-
-    def postprocess(self, request_id, request_info, outputs, inputs=None, **kwargs):
-        if request_id == "bad":
-            raise ValueError("bad request")
-
-    def batch_postprocess(self, outputs, request_infos, inputs, piecewise_runners=None):
-        self.calls.append((list(request_infos), list(inputs), piecewise_runners))
-        if self.fail:
-            raise RuntimeError("tail failed")
-
-
-def _batch(rids):
-    failures = {}
-    return SimpleNamespace(
-        node_name="Codec",
-        request_ids=rids,
-        inputs=[f"in-{rid}" for rid in rids],
-        per_request_info_wrapped={rid: None for rid in rids},
-        failed_requests=failures,
-        register_failure=lambda rid, error: failures.__setitem__(rid, str(error)),
-        step_context=SimpleNamespace(graph_walk="codec_chunk"),
-    )
-
-
-def test_batch_tail_runs_once_on_the_requests_postprocess_kept():
-    tail = _Tail()
-    runners = {"watermark_1920": object()}
-    engine = make_engine(_submodules={"Codec": make_mgmt(submodule=tail, piecewise_runners=runners)})
-    batch = _batch(["a", "bad", "c"])
-    engine._postprocess_batch(batch, {"a": {}, "bad": {}, "c": {}})
-    # the node's captured regions come along, as the forward gets them
-    assert tail.calls == [(["a", "c"], ["in-a", "in-c"], runners)]
-    assert set(batch.failed_requests) == {"bad"}
-
-
-def test_batch_tail_failure_fails_its_requests_only():
-    tail = _Tail(fail=True)
-    engine = make_engine(_submodules={"Codec": make_mgmt(tail)})
-    batch = _batch(["a", "bad", "c"])
-    engine._postprocess_batch(batch, {})
-    assert set(batch.failed_requests) == {"a", "bad", "c"}
-    assert "tail failed" in batch.failed_requests["a"]
 
 
 # -- streaming (random weights) ----------------------------------------------
@@ -438,7 +376,7 @@ def test_engine_captures_replay_the_eager_watermark_bit_for_bit():
             label=label, config=config, resources={}, step_runner=NoResources(), device=wmk.device,
             autocast_dtype=None, num_slots=1, memory_pool=pool,
         )
-        runner.warmup_and_capture()
+        runner.warmup_and_capture(None)  # no plan: every bucket
         assert runner.any_graphs and not runner.dropped_shapes
         runners[label] = runner
     pcm = [(_speechlike(7 * frame, seed=s).clamp(-1, 1) * 32767).to(torch.int16).cuda() for s in range(30, 34)]
@@ -469,6 +407,37 @@ def test_capture_lengths_must_be_whole_frames():
     wmk = _watermarker()
     with pytest.raises(ValueError, match="whole"):
         wmk.piecewise_configs([wmk.hop + 1], [1])
+
+
+def test_marking_rows_of_caches_refuses_a_partial_frame():
+    """Rows of caches carry no partial frame between chunks, which only ``apply``'s streams hold."""
+    wmk = _watermarker()
+    with pytest.raises(ValueError, match="not whole 320-sample frames"):
+        wmk.mark_pcm16([torch.zeros(wmk.hop + 1, dtype=torch.int16)], wmk.fresh_caches[None], [False])
+
+
+@pytest.mark.parametrize("n_streams, finals", [(2, [True]), (2, []), (3, [True, True])],
+                         ids=["short_finals", "empty_finals", "extra_stream"])
+@pytest.mark.parametrize("pcm16", [True, False], ids=["apply_pcm16", "apply"])
+def test_a_batch_of_mismatched_lengths_marks_no_stream(pcm16, n_streams, finals):
+    wmk = _watermarker()
+    streams = [WatermarkStream() for _ in range(n_streams)]
+    chunks = [torch.zeros(wmk.hop, dtype=torch.int16), torch.zeros(1, dtype=torch.int16)]
+    apply = wmk.apply_pcm16 if pcm16 else wmk.apply
+    with pytest.raises(ValueError, match=f"2 chunks for {n_streams} streams and {len(finals)} finals"):
+        apply(chunks if pcm16 else [chunk.float() for chunk in chunks], streams, finals)
+    first = streams[0]
+    assert not first.finished and first.caches is None and first.pending is None, "a retry would find it marked"
+
+
+def test_the_geometry_is_read_off_the_card_without_its_weights():
+    """Every process that declares the watermark's state sizes it from the card, the generator built on ``meta``, and
+    reads the frame it checks a codec against there too."""
+    pytest.importorskip("audioseal")
+    built = _watermarker()
+    assert watermark_geometry(AudioWatermarkConfig(enabled=True)) == (built.cache_size, built.hop)
+    with pytest.raises(ValueError, match="must name an AudioSeal card the package bundles"):
+        watermark_geometry(AudioWatermarkConfig(enabled=True, generator="/checkpoints/generator.pth"))
 
 
 def test_pcm16_round_trip_matches_offline_within_one_step():

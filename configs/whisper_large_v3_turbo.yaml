@@ -13,7 +13,8 @@ knobs:
   pre_plan: false
   # A schedutil host keeps split work near its lowest clock. Turbo's threads
   # give no real overlap, so one thread loses at most 5% at a held clock and
-  # gains about 60% at the default one (docs/asr.rst).
+  # gains about 60% at the default one (measured in #1249; see
+  # docs/mintlify/asr.mdx#tuning).
   step_threads: serial
 resources:
   kv_cache:

@@ -3,7 +3,8 @@ model: "cosyvoice3"
 # + speech tokens (<= 2048) per request
 max_seq_len: 3312
 # 32 requests at the full length hold 32 x 52 pages; with the sink page that
-# fits in 1792 (checked at startup). A full pool would stall decode.
+# fits in 1792. A request reserves its pages at admission, so one past what
+# fits would wait there.
 max_concurrent_requests: 32
 resources:
   lm_kv:

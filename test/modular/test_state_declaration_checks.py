@@ -20,15 +20,18 @@ sys.path.insert(0, ".")
 import pytest
 import torch
 
+from mstar.engine.resources.attn.ragged.config import RaggedAttnBackend
 from mstar.engine.state import (
     Array,
     Attend,
     Bidirectional,
     Block,
+    BlockCausal,
     Causal,
     CausalConv,
     Entry,
     GatedDeltaNet,
+    KeptWindow,
     KVEntry,
     LongRoPE,
     Positions,
@@ -246,10 +249,11 @@ def test_an_independent_sequence_shard_takes_auto_or_none_since_it_exchanges_not
         SeqShard("shard", nodes={"LLM"}, labels={"clips"}, independent=True, exchange="ulysses")
 
 
-def test_a_sequence_shard_lists_one_label_since_its_handle_brackets_one():
-    declared = SeqShard("shard", nodes={"LLM"}, labels={"main", "cfg"})
-    problem = _one_problem(_array(labels={"main", "cfg"}), declared)
-    assert problem.startswith("SeqShard 'shard'.labels: ['cfg', 'main'] are several")
+def test_an_independent_sequence_shard_lists_one_label():
+    # a shard of several labels brackets the one combined label an array plans them as, and no array opens these
+    with pytest.raises(ValueError, match=r"SeqShard 'shard'.labels: \['a', 'b'\] are several, and an independent"):
+        SeqShard("shard", nodes={"LLM"}, labels={"a", "b"}, independent=True)
+
 
 
 def test_a_sequence_shard_cuts_its_label_on_one_axis():
@@ -274,9 +278,15 @@ def test_a_block_read_on_max_len_zero_has_no_problem():
     assert state_declaration_problems(_StubModel(_array(max_len=0, reads={"r": _read(mask=Block())}))) == []
 
 
+def test_a_block_causal_read_on_max_len_zero_has_no_problem():
+    array = _array(max_len=0, reads={"r": _read(mask=BlockCausal(4))})
+    assert state_declaration_problems(_StubModel(array)) == []
+
+
 @pytest.mark.parametrize("array", [
     Value("kv", nodes={"LLM"}, layers={0}, entry=_gdn_entry()),
-    Array("kv", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0),
+    Array("kv", nodes={"LLM"}, layers={0}, entry=KVEntry(heads=4, head_dim=8), max_len=0,
+          reads={"r": _read(mask=Block())}),
 ])
 def test_positions_sit_only_on_an_append_only_array_that_keeps_entries(array):
     with_positions = replace(array, positions=Positions())
@@ -323,6 +333,40 @@ def test_kv_labels_may_name_only_declared_arrays():
     assert problem.startswith("kv_labels()['other']") and "no declared array" in problem
 
 
+def _kept(**overrides) -> Array:
+    return _array(reads={"gen": _read(mask=Bidirectional(kept_window=True))}, **overrides)
+
+
+@pytest.mark.parametrize("labels, kv_labels, missing", [
+    ({"main", "cfg"}, {}, "['cfg', 'main']"),
+    ({"main", "cfg"}, {"kv": {"main": KVLabel()}}, "['cfg']"),
+], ids=["no pool", "a label left out"])
+def test_every_label_of_a_kept_window_array_must_be_in_kv_labels(labels, kv_labels, missing):
+    """Only a request's layout sizes a kept window, and the conductor refuses a request that opens a label with no
+    layout only on the pools ``kv_labels`` names. A label left out could open with no window, and the read would
+    reach every entry the request ever wrote, with no error."""
+    problem = _one_problem(_kept(labels=labels), kv_labels=kv_labels)
+    assert problem == (
+        f"Array 'kv'.reads['gen'] keeps a window, and labels {missing} aren't in kv_labels()['kv'], so a request "
+        "could open them with no layout and reads['gen'] would reach every entry; add them to kv_labels()['kv']"
+    )
+
+
+def test_a_kept_window_array_with_every_label_in_kv_labels_has_no_problem():
+    labels = {"main": KVLabel(), "cfg": KVLabel()}
+    assert state_declaration_problems(_StubModel(_kept(labels={"main", "cfg"}), kv_labels={"kv": labels})) == []
+
+
+def test_a_kept_window_array_in_the_rolling_store_may_stay_out_of_kv_labels():
+    """Its one read is its one label's kept window, so the rolling store holds it, and its handle refuses a request
+    that opens with no layout."""
+    assert state_declaration_problems(_StubModel(_kept())) == []
+
+
+def test_an_array_that_keeps_no_window_may_stay_out_of_kv_labels():
+    assert state_declaration_problems(_StubModel(_array(reads={"gen": _read(mask=Bidirectional())}))) == []
+
+
 def test_a_sampler_node_must_be_in_the_model():
     problem = _one_problem(Sampler("s", nodes={"talker"}, vocab_size=8))
     assert problem.startswith("Sampler 's'.nodes") and "'talker' is not a node" in problem
@@ -332,6 +376,19 @@ def test_a_sampler_node_must_be_in_the_model():
 def test_a_sampler_field_must_be_at_least_one(field, value):
     problem = _one_problem(Sampler("s", **{"nodes": {"LLM"}, "vocab_size": 8, field: value}))
     assert problem.startswith(f"Sampler 's'.{field}") and "at least 1" in problem
+
+
+def test_a_node_whose_sampler_verifies_drafts_declares_no_rebuild_policy():
+    """`Rebuilds.keep_samples` logs one sampled id a step, and a verify step emits a run of tokens a row, so a rebuilt
+    request would reprefill a history missing them. The declarations say so, so it fails before any weights load."""
+    kv = _array(reads={"r": _read()}, verify_span=4)
+    verifying = Sampler("s", nodes={"LLM"}, vocab_size=8, penalty=False, verify=3)
+    assert state_declaration_problems(_StubModel(kv, verifying)) == []
+    assert state_declaration_problems(_StubModel(kv, _sampler(), rebuild=_REBUILD)) == []
+    assert _one_problem(kv, verifying, rebuild=_REBUILD) == (
+        "Sampler 's'.verify: 3, and 'LLM' declares a rebuild policy, whose log of one sampled id a step doesn't keep "
+        "the runs of tokens a verify step emits"
+    )
 
 
 def test_every_problem_is_reported():
@@ -381,7 +438,9 @@ def test_a_kept_cross_read_over_an_array_that_keeps_entries_has_no_problems():
 
 def test_a_bidirectional_read_needs_an_array_that_keeps_entries():
     problem = _one_problem(_within("vision", reads={"r": _read(mask=Bidirectional())}))
-    assert "every read of an array with max_len 0 is a Block read, and this one is Bidirectional" in problem
+    assert "every read of an array with max_len 0 is a Block or BlockCausal read, and this one is Bidirectional" in (
+        problem
+    )
 
 
 def _chunked(*arrays, chunkable=True) -> _StubModel:
@@ -527,6 +586,21 @@ def test_a_cross_read_is_refused_naming_its_array_and_the_cause(arrays, where, c
     assert problem.startswith("Array 'text'.") and where in problem and cause in problem
 
 
+def _queries() -> Array:
+    return Array("video", nodes={"LLM"}, layers={0}, entry=Entry({}), max_len=0)
+
+
+def test_an_array_with_no_reads_that_lays_out_a_cross_reads_queries_has_no_problems():
+    assert state_declaration_problems(_StubModel(_cross(), _queries())) == []
+
+
+def test_an_array_with_no_reads_must_lay_out_a_reads_queries():
+    assert _one_problem(_queries()) == (
+        "Array 'video'.reads: with max_len 0 and no reads, the array only lays out another read's queries, and no "
+        "read's queries names 'video'"
+    )
+
+
 def _flag() -> Array:
     return Value("flags", nodes={"LLM"}, layers={0}, entry=Entry({}, host={"sent": bool}))
 
@@ -612,6 +686,13 @@ def test_the_digests_cover_the_kernel_settings_since_a_pool_size_can_follow_the_
     theirs = declaration_digests([a, b], {"kv": {"max_num_pages": 128}})
     message = digest_mismatch(ours, theirs, here="API server", there="conductor")
     assert message is not None and "declare different state: kernel_settings()." in message, message
+
+
+def test_the_digests_take_a_ragged_backend_among_the_kernel_settings():
+    a, b = _declarations()
+    dense = declaration_digests([a, b], {"attn": {"backend": RaggedAttnBackend.DENSE}})
+    auto = declaration_digests([a, b], {"attn": {"backend": RaggedAttnBackend.AUTO}})
+    assert dense != auto, "a worker running another attention kernel would match the conductor"
 
 
 def test_a_worker_whose_declarations_differ_from_the_conductors_fails_before_it_builds(monkeypatch):
@@ -816,3 +897,17 @@ def test_an_unbounded_array_digests_alike_in_two_processes():
 
 def _unbounded_digests() -> dict[str, str]:
     return declaration_digests([_array(max_len=None, reads={"r": _read(mask=Window(4), packed=False)})])
+
+
+def test_the_digest_takes_an_unbounded_array_s_start_lengths():
+    """Two processes that take their voices' lengths apart would size their bounded KVs apart."""
+    def started(lengths: range) -> Array:
+        return Array(
+            "enc_kv", nodes={"LLM"}, layers={0}, max_len=None, entry=KVEntry(heads=2, head_dim=4),
+            reads={"enc": Read(mask=Bidirectional(kept_window=True), op=Attend(q_heads=2), packed=False)},
+            start_lengths=lengths, kept_windows={"enc": KeptWindow(1, window=2, grows="sink")},
+        )
+
+    assert declaration_digests([started(range(2, 5))]) != declaration_digests([started(range(2, 6))]), (
+        "the conductor would take a worker with other start lengths for its own"
+    )

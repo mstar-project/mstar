@@ -2139,7 +2139,7 @@ def test_flashinfer_refuses_a_sliding_window():
     from mstar.engine.resources.attn.flashinfer import FlashInferManager
 
     manager = FlashInferManager.__new__(FlashInferManager)
-    manager._window_left = 5
+    manager._window_left, manager._hide_last = 5, 0
     assert "sliding window" in manager.resident_refusal()
     manager._window_left = -1
     assert manager.resident_refusal() is None
@@ -2154,6 +2154,15 @@ def test_a_resident_walk_can_not_declare_forks_or_a_sink(field, value):
     kv = KVStep(segments=tuple(segments), **{field: value})
     with pytest.raises(ValueError, match=field):
         planner.capture_step(BucketKey(WALK, 1, 1), 0, SubmoduleStep(steps={"kv": kv}, segments=segments))
+
+
+def test_a_resident_walk_can_not_declare_an_eager_add():
+    """Calls outside the graph address the pool by its last host plan, which on a resident walk is another step's."""
+    _, _, planner = _setup({})
+    segments = [Segment(1, "main", 1)]
+    step = SubmoduleStep(steps={}, segments=segments, state={"caches": SimpleNamespace(eager_add=True)})
+    with pytest.raises(ValueError, match="the step sets eager_add on caches, whose calls outside the graph"):
+        planner.capture_step(BucketKey(WALK, 1, 1), 0, step)
 
 
 def test_a_resident_walk_is_one_token_a_row_in_one_stream():

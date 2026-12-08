@@ -158,7 +158,8 @@ class LTX25Model(Model):
         **kwargs,
     ):
         refuse_attention_backend_kwarg(kwargs)
-        # the DiT blocks' attention and feed-forward linears in block FP8, off by default (see docs/models.rst)
+        # the DiT blocks' attention and feed-forward linears in block FP8, off by default
+        # (see docs/mintlify/models/ltx2-5.mdx#options)
         self.linear_settings = check_linear_kwargs(
             QUANTIZABLE_LINEARS, linear_dtype, linear_keep_bf16, linear_dtype_steps, "LTX-2.5 DiT",
         )

@@ -21,6 +21,7 @@ from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from functools import cached_property
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any, NamedTuple, Optional, Protocol
 
 import msgpack
@@ -35,7 +36,6 @@ from starlette.concurrency import run_in_threadpool
 
 from mstar.api_server import media_io, ws_frames
 from mstar.api_server.auth import (
-    API_KEY_ENV,
     APIKeyGuard,
     APIKeyMiddleware,
     keep_api_key_from_children,
@@ -56,6 +56,7 @@ from mstar.api_server.request_types import (
 )
 from mstar.api_server.served_models import Selected, ServedModels
 from mstar.api_server.streaming_response import ReleasingStreamingResponse, errors_in_band
+from mstar.cli import serve_args
 from mstar.communication.communicator import CommProtocol, make_communicator
 from mstar.communication.tensors import ensure_deployment_token
 from mstar.conductor.workers import accelerator_type, deployment_workers
@@ -83,7 +84,6 @@ from mstar.utils.gc_freeze import freeze_after_setup
 from mstar.utils.generation_kwargs import normalize_generation_kwargs
 from mstar.utils.logging_config import REQUEST_LOGGER, configure_request_log, log_off_thread, quiet_noisy_loggers
 from mstar.utils.orphan import watch_parent
-from mstar.utils.socket_prefix import per_port_socket_prefix
 from mstar.utils.threads import Thread, pin_thread
 from mstar.validation import positive_int
 
@@ -220,13 +220,11 @@ def _conductor_process_target(
     # Pi05's action_horizon for the DROID benchmark variant) without code
     # changes per model. Backward compatible: missing section → empty dict,
     # so existing configs see identical behavior.
-    import yaml as _yaml
-
     from mstar.conductor.conductor import Conductor
     from mstar.model.registry import get_model_class
+    from mstar.utils.config_yaml import load_config
     if model_config is None:
-        with open(config_path, "r") as _f:
-            model_config = _yaml.safe_load(_f) or {}
+        model_config = load_config(config_path)
     yaml_model_kwargs = model_config.get("model_kwargs", {}) or {}
     if yaml_model_kwargs:
         logging.getLogger(__name__).info(
@@ -539,6 +537,9 @@ class APIServer:
     _process_cpus: frozenset[int] = frozenset()
     # set in __init__; None until then, which a server built without it (a test's) keeps
     lora_admin: LoraAdmin | None = None
+    # each node's data-parallel replicas, which the native and Dynamo serve paths count at start; a server without them
+    # refuses no session (`Model.session_node`)
+    node_replicas: Mapping[str, int] = MappingProxyType({})
 
     def __init__(
         self,
@@ -907,6 +908,13 @@ class APIServer:
         model_kwargs = normalize_generation_kwargs(model_kwargs)
         model_kwargs, prefix_root = self.lora_kwargs(model, model_kwargs)
         self._report_ignored_params(model_kwargs)
+        session = self.model.session_node(model_kwargs) if self.node_replicas else None
+        if session is not None and self.node_replicas.get(session, 1) > 1:
+            raise HTTPException(status_code=400, detail=(
+                f"this request names a session, and node {session!r}, which keeps sessions in its own process, runs on "
+                f"{self.node_replicas[session]} replicas here; no request is routed to a replica by its session, so "
+                "serve that node on one replica"
+            ))
 
         if file_streams:
             try:
@@ -2103,7 +2111,8 @@ class WarmupRequest:
             output_modalities=self.output_modalities,
             model_kwargs=self.model_kwargs,
             prompt_parts=parts or None,
-            streaming=False,
+            # collect_results waits for the end either way
+            streaming=bool(STREAMING_ONLY_MODALITIES.intersection(self.output_modalities)),
             request_id=request_id,
         )
 
@@ -2126,6 +2135,16 @@ def _data_parallel_replicas(model, config_path: str) -> DataParallelReplicas:
     except Exception as exc:  # noqa: BLE001
         logger.warning("warmup: could not count data-parallel replicas (%s); sending one copy", exc)
         return DataParallelReplicas(1, 1)
+
+
+def _node_replicas(model, config_path: str) -> dict[str, int]:
+    """Each node's data-parallel replicas, the most any worker graph that runs it has. A deployment it can't count
+    fails here, unlike `_data_parallel_replicas`, since a count of one would turn the session refusal off."""
+    replicas: dict[str, int] = {}
+    for wg in model.get_worker_graphs(config_path):
+        for node in wg.section.get_nodes():
+            replicas[node] = max(replicas.get(node, 1), len(wg.replica_ranks))
+    return replicas
 
 
 def _run_warmup_requests(
@@ -3096,7 +3115,7 @@ def _ws_max_size(config: dict) -> int:
 def _uvicorn_config(app, host: str, port: int, config: dict) -> uvicorn.Config:
     # Per-message deflate is negotiated server-wide, for every WebSocket route,
     # so it is the deployment's to turn off (see ws_per_message_deflate in
-    # docs/serving.rst); on by default, as uvicorn's. With no log config of its
+    # docs/mintlify/reference/config.mdx#api-server); on by default, as uvicorn's. With no log config of its
     # own, uvicorn's records reach the root logger and its writer thread.
     return uvicorn.Config(
         app, host=host, port=port, access_log=False, log_config=None,
@@ -3123,91 +3142,12 @@ def _set_preprocess_threads(model, config: dict) -> None:
 
 
 def main(argv: list[str] | None = None):
-    import argparse
+    from mstar.utils.config_yaml import load_config
 
-    import yaml
-
-    parser = argparse.ArgumentParser(
-        description="mstar — launch API server and conductor from a config file"
-    )
-    parser.add_argument("--config", type=str, required=True, help="Path to YAML config file")
-    parser.add_argument("--host", type=str, default="0.0.0.0")
-    parser.add_argument("--port", type=int, default=8000)
-    parser.add_argument(
-        "--api-key", type=str, default=None,
-        help=f"Require 'Authorization: Bearer <key>' on every route except /health and "
-             f"/metrics (default: {API_KEY_ENV}; unset means no check). Prefer the environment "
-             f"variable: a flag shows in the process list",
-    )
-    parser.add_argument("--mooncake-port", type=int, default=8080)
-    parser.add_argument(
-        "--socket-path-prefix", type=str, default=None,
-        help="ZMQ IPC socket path prefix (shared with conductor/workers); "
-             "default /tmp/mstar_<user>_<port>/",
-    )
-    parser.add_argument(
-        "--upload-dir", type=str, default="/tmp/mstar_uploads",
-        help="Directory for temporary uploaded files",
-    )
-    parser.add_argument(
-        "--timeout", type=float, default=600.0,
-        help="Per-request timeout in seconds",
-    )
-    parser.add_argument(
-        "--enable-nvtx",
-        action="store_true",
-        help="Enable NVTX markers during CUDA execution (disabled on XPU and CPU)",
-    )
-    parser.add_argument(
-        "--tensor-comm-protocol",
-        type=str, default="RDMA",
-        help="Tensor transfer protocol: RDMA, TCP, or SHM (shared memory)"
-    )
-    parser.add_argument(
-        "--tcp-transfer-device",
-        type=str, default="",
-    )
-    parser.add_argument(
-        "--cache-dir", type=str, default=None,
-        help="Directory for caching downloaded HuggingFace model files",
-    )
-    parser.add_argument(
-        "--log-level", type=str, default="INFO",
-        choices=["DEBUG", "INFO", "WARNING", "ERROR"],
-    )
-    parser.add_argument(
-        "--log-stats",
-        action="store_true",
-        help="Print per-request profiling stats when each request finishes",
-    )
-    parser.add_argument(
-        "--log-stats-file", type=str, default=None,
-        help="Append per-request profiling stats to this file (implies --log-stats)",
-    )
-    parser.add_argument(
-        "--enable-metrics", action="store_true",
-        help="Serve Prometheus metrics at /metrics (needs mstar-ai[metrics])",
-    )
-    parser.add_argument(
-        "--python-frontend", action="store_true",
-        help="Serve HTTP from the deprecated uvicorn/FastAPI frontend instead "
-             "of mstar-server, the default",
-    )
-    # the default since mstar-server became it; kept so existing commands run
-    parser.add_argument("--rust-frontend", action="store_true", help=argparse.SUPPRESS)
-    parser.add_argument(
-        "--rust-frontend-bin", type=str, default=None,
-        help="Path to the mstar-server binary (default: MSTAR_SERVER_BIN, "
-             "the environment's scripts dir, $PATH, then "
-             "rust/server/target/release)",
-    )
-    args = parser.parse_args(argv)
-    if args.python_frontend and (args.rust_frontend or args.rust_frontend_bin):
-        parser.error("--python-frontend serves without mstar-server, so it takes no --rust-frontend(-bin)")
+    parser = serve_args.build_parser()
+    args = serve_args.parse_args(parser, argv)
     if args.enable_metrics and MISSING_DEPENDENCY is not None:
         parser.error(INSTALL_HINT)
-    if args.socket_path_prefix is None:
-        args.socket_path_prefix = per_port_socket_prefix(args.port)
 
     logging.basicConfig(
         level=getattr(logging, args.log_level),
@@ -3221,8 +3161,7 @@ def main(argv: list[str] | None = None):
     # The Rust frontend gets the key explicitly.
     keep_api_key_from_children(api_key)
 
-    with open(args.config) as f:
-        config = yaml.safe_load(f)
+    config = load_config(args.config)
 
     try:
         _ws_max_size(config)  # here, not at the bind after the workers' compile
@@ -3308,7 +3247,7 @@ def main(argv: list[str] | None = None):
         ready = api_server.finalize_setup()
         # A declaration may follow the placement, which only get_worker_graphs reads. The data worker declares at its
         # first prompt, after this.
-        model.get_worker_graphs(args.config)
+        api_server.node_replicas = _node_replicas(model, args.config)
         mismatch = digest_mismatch(
             declaration_digests(model.declare_state(), model.kernel_settings()), ready.declaration_digests,
             here="API server", there="conductor",

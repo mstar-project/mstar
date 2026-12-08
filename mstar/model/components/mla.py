@@ -1,4 +1,4 @@
-"""Multi-head latent attention (DeepSeek-V2/V3's MLA) over the engine's paged KV cache.
+"""Multi-head latent attention (DeepSeek-V2/V3's MLA) through a handle on the model's latent or KV array.
 
 ``config`` carries the MLA dims: ``hidden_size``, ``num_attention_heads``, ``q_lora_rank``,
 ``kv_lora_rank``, ``qk_nope_head_dim``, ``qk_rope_head_dim``, ``qk_head_dim``, ``v_head_dim``,
@@ -7,20 +7,17 @@ optionally the fp8 fields ``dense_fp8_block`` reads and ``kernels`` (``reference
 linears dequantized and the latent prep op by op). The backends:
 
 * absorbed: once the weights load, ``kv_b_proj`` folds into the query (``w_kc``) and the output
-  (``w_vc``), and the two down projections into one GEMM. Attention runs over the cache's compressed
-  rows (the ``kv_lora_rank`` latent and the decoupled RoPE key) through the MLA attention resource.
+  (``w_vc``), and the two down projections into one GEMM. Attention reads the array's compressed
+  entries, the ``kv_lora_rank`` latent and the decoupled RoPE key.
 * naive: per-head K/V padded to the attention backend's head size, the reduced-dims parity path.
 
-The decoupled RoPE is the position resource's (``pos_key``; the model's ``PositionConfig`` sets
-its layout and table), at the positions the caller passes. ``mla_use_nope`` (optional) drops the
-decoupled dims (``qk_rope_head_dim`` 0) and with them the position resource (``pos_key=None``);
-the cache row's rope slot, ``mla_cache_kpe`` wide (0, or the 64 FlashInfer's MLA kernel may
-need), is zeros, and its query part ``kpe_query_fill``.
-
-``kv_label`` names the cache stream this layer writes and attends under, and ``cache_layer`` its
-KV layer, where a model packs its attention planes. A model's sparse
-attention plugs in by overriding ``_select`` and ``_attend_selected`` (absorbed) or ``_attend_naive``
-(naive); the keyword arguments ``forward`` takes beyond its own reach them unchanged.
+The model hands the layer the handle on the array ``kv_key`` names (``bind_state``), and the layer
+adds, reads and rotates through it at its own layer id. The decoupled RoPE is the array's, at the
+positions the caller passes. ``mla_use_nope`` (optional) drops the decoupled dims
+(``qk_rope_head_dim`` 0), and an entry is then the latent alone. The absorbed path's fused prep is
+the state op `mla_prep_attend`. A model's sparse attention plugs in by overriding ``_select``
+(absorbed), whose picks go to the read as ``selected``, or ``_attend_naive`` (naive); the keyword
+arguments ``forward`` takes beyond its own reach them unchanged.
 """
 from __future__ import annotations
 
@@ -31,6 +28,7 @@ import torch.nn.functional as F
 from torch import nn
 
 from mstar.distributed.communication import CommGroup
+from mstar.engine.state import PagedLatent, add_read, rope, state_op
 from mstar.model.components.distributed import ColumnParallelLinear, RowParallelLinear
 from mstar.model.components.fp8_linear import (
     COLUMN,
@@ -40,9 +38,37 @@ from mstar.model.components.fp8_linear import (
     fp8_block_linear,
     fp8_reference,
 )
-from mstar.model.components.norm import RMSNorm
+from mstar.model.components.norm import RMSNorm, rms_norm
 from mstar.utils import mla_prep
 from mstar.utils.mla_latent_norm import mla_latent_norm, mla_latent_norm_available
+
+
+def _prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, keep=None):
+    rank, rope_dim = kv_norm_weight.shape[0], kv.array.entry.tensors["kpe"].shape[0]
+    kv_a, k_pe = fused[:, fused.shape[1] - rank - rope_dim:].split([rank, rope_dim], dim=-1)
+    # Clones, as in `MLAAttention._prep_and_attend`: FlashInfer's RMSNorm needs aligned input, and RoPE rotates in place
+    kv_c = rms_norm(kv_a.clone(memory_format=torch.contiguous_format), kv_norm_weight, eps)
+    q_pe, k_pe = rope(
+        kv, q[..., -rope_dim:].clone(memory_format=torch.contiguous_format),
+        k_pe.reshape(-1, 1, rope_dim).clone(memory_format=torch.contiguous_format), at=pos_ids,
+    )
+    kv.add(layer, ckv=kv_c, kpe=k_pe.squeeze(1), keep=keep)
+    return kv.read(layer, q_nope, q_pe=q_pe)
+
+
+@state_op(
+    adds=("kv",), reads=("kv",), formats=(PagedLatent(dtypes={torch.bfloat16}, devices={"cuda"}, rope_table=True),),
+    reference=_prep_attend,
+)
+def mla_prep_attend(kv, layer, fused, q, q_nope, kv_norm_weight, eps, pos_ids, *, target):
+    """kv_a's RMSNorm, both RoPEs and this layer's latent write in one launch, then the layer's read. ``fused`` is
+    ``(T, q_lora + rank + rope_dim)`` rows of ``[q_a | kv_a | k_pe]``, ``q`` q_b's ``(T, H, nope + rope_dim)`` and
+    ``q_nope`` its absorbed ``(T, H, rank)``."""
+    q_pe = mla_prep.kv_write_q_rope(
+        fused, kv_norm_weight, eps, target.rope_table, pos_ids, q, target.cache, target.page_of_token,
+        target.slot_of_token,
+    )
+    return kv.read(layer, q_nope, q_pe=q_pe)
 
 
 class MLAAttention(nn.Module):
@@ -53,10 +79,6 @@ class MLAAttention(nn.Module):
         layer_idx: int | None = None,
         *,
         kv_key: str,
-        attn_key: str,
-        pos_key: str | None,
-        kv_label: str | None = None,
-        cache_layer: int | None = None,
     ) -> None:
         super().__init__()
         if comm_group is None:
@@ -78,15 +100,8 @@ class MLAAttention(nn.Module):
         self.padded_head_dim = config.padded_head_dim
         h = self.total_num_heads
         self.use_rope = not getattr(config, "mla_use_nope", False)
-        if self.use_rope and (pos_key is None or self.qk_rope_head_dim == 0):
-            raise ValueError("MLAAttention rotates its decoupled dims through a position "
-                             "resource: pass pos_key and qk_rope_head_dim, or set mla_use_nope")
         if not self.use_rope and self.qk_rope_head_dim:
             raise ValueError("mla_use_nope means no decoupled dims: qk_rope_head_dim must be 0")
-        # the rope slot of a cache row: the decoupled key, or zeros without one
-        self.mla_cache_kpe = getattr(config, "mla_cache_kpe", self.qk_rope_head_dim)
-        # the query's rope part against a zero slot; a model may mark rows with that slot
-        self.kpe_query_fill = 0.0
 
         # dense_fp8: the checkpoint's fp8 weights and block scales, except kv_b_proj, which
         # the absorbed path folds into bf16 w_kc / w_vc.
@@ -139,58 +154,38 @@ class MLAAttention(nn.Module):
             self.register_buffer("fused_qkv_a_proj_scale_inv", None, persistent=False)  # dense_fp8
             self.lora_unservable = dict.fromkeys(
                 self._ABSORBED_SOURCE_PROJS, "folded into the absorbed MLA weights at load (mla_absorb)")
-        # engine-built, bound once at load (bind_resources)
-        self._kv_key, self._attn_key, self._pos_key = kv_key, attn_key, pos_key
-        self._kv_label, self._cache_layer = kv_label, cache_layer
-        self._kv = None
-        self._attn = None
-        self._pos = None
+        self._kv_key = kv_key
+        # the model's id for this layer, a plain attribute that `.to(device)` leaves on the CPU
+        self.layer = None if layer_idx is None else torch.tensor(layer_idx, device="cpu")
+        self.state = None
 
-    def bind_resources(self, resources: dict) -> None:
-        self._kv = resources[self._kv_key]
-        self._attn = resources[self._attn_key]
-        self._pos = resources[self._pos_key] if self.use_rope else None
-        if self.mla_fused_prep and (self._pos.cos_sin_table is None or not self._pos.interleave):
-            # the fused prep turns interleaved pairs from the position resource's cos/sin
-            # table (PositionConfig.rope_table_dtype); otherwise the op-by-op path serves
-            self.mla_fused_prep = False
+    def bind_state(self, handles: dict) -> None:
+        self.state = handles.get(self._kv_key)
 
     def _rope(
         self, position_ids: torch.Tensor, q_pe: torch.Tensor, k_pe: torch.Tensor,
     ) -> tuple[torch.Tensor, torch.Tensor]:
-        """Rotate ``q_pe`` / ``k_pe`` at ``position_ids`` through the position resource. Its
-        kernel rotates whole rows in place, so the slices split off q and the latent are
-        copied out first. Without decoupled dims (``mla_use_nope``), they pass through."""
+        """Rotate ``q_pe`` / ``k_pe`` at ``position_ids`` through the handle. Its kernel rotates
+        whole rows in place, so the slices split off q and the latent are copied out first.
+        Without decoupled dims (``mla_use_nope``), they pass through."""
         if not self.use_rope:
             return q_pe, k_pe
-        return self._pos.apply_qk(
-            q_pe.clone(memory_format=torch.contiguous_format),
-            k_pe.clone(memory_format=torch.contiguous_format), pos_ids=position_ids)
+        return rope(
+            self.state, q_pe.clone(memory_format=torch.contiguous_format),
+            k_pe.clone(memory_format=torch.contiguous_format), at=position_ids,
+        )
 
-    @property
-    def _label(self) -> dict:
-        """``label=kv_label`` for every KV and attention call, nothing for the default stream."""
-        return {} if self._kv_label is None else {"label": self._kv_label}
-
-    @property
-    def cache_layer_idx(self) -> int:
-        """The KV layer this attention writes and reads: ``cache_layer``, else its own index."""
-        if self._cache_layer is not None:
-            return self._cache_layer
-        return 0 if self.layer_idx is None else self.layer_idx
-
-    # The layer index is read only here, outside dynamo: a traced frame that
-    # reads it guards on it and compiles once per layer.
-    @torch.compiler.disable
-    def _write_and_attend(self, q, k, v, q_pe=None):
-        layer_idx = self.cache_layer_idx
-        label = self._label
-        self._kv.write_kv(k, v, layer_idx=layer_idx, **label)
-        layer = self._kv.layer_view(layer_idx)
+    def _write_and_attend(self, q, k, v, q_pe=None, *, keep=None, selected=None):
+        """``keep`` and ``selected`` reach the handle's add and read, which share one graph break. ``v`` None: ``k`` is
+        the absorbed path's latent rows, with no rope query ``q_pe`` where there are no decoupled dims."""
+        if v is not None:
+            return add_read(self.state, self.layer, q, keep=keep, k=k, v=v)
         if q_pe is None:
-            # k and v too: over a context-parallel pool a step's own tokens attend each other from them
-            return self._attn.run(q, kv_cache_layer=layer, k=k, v=v, **label)
-        return self._attn.run(q, kv_cache_layer=layer, q_pe=q_pe, **label)
+            # a holed array's read takes no picks, so a layer that picks none passes none
+            picks = {} if selected is None else {"selected": selected}
+            return add_read(self.state, self.layer, q, keep=keep, ckv=k, **picks)
+        ckv, kpe = k[:, :self.kv_lora_rank], k[:, self.kv_lora_rank:]
+        return add_read(self.state, self.layer, q, keep=keep, ckv=ckv, kpe=kpe, q_pe=q_pe, selected=selected)
 
     def forward(
         self,
@@ -262,12 +257,21 @@ class MLAAttention(nn.Module):
             fused = fp8_block_linear(hidden_states, self.fused_qkv_a_proj_weight,
                                      self.fused_qkv_a_proj_scale_inv, self.fp8_block,
                                      use_reference=self.fp8_reference)
-        if (self.mla_fused_prep and (self._attends_written or not self._selects(**sparse))
-                and fused.is_cuda and fused.dtype == torch.bfloat16):
-            attn_latent = self._fused_prep_and_attend(fused, hidden_states, position_ids, **sparse)
-        else:
-            attn_latent = self._prep_and_attend(fused, hidden_states, position_ids, **sparse)
+        attn_latent = self._attend_state(fused, hidden_states, position_ids, **sparse)
         return self.o_proj(self._out(attn_latent))
+
+    def _attend_state(self, fused, hidden_states, position_ids, **sparse) -> torch.Tensor:
+        """The absorbed path on the latent array's handle: `mla_prep_attend` on a layer that picks no positions, whose
+        fused kernel the handle takes or leaves, and the calls op by op otherwise."""
+        if not (self.mla_fused_prep and fused.is_cuda and fused.dtype == torch.bfloat16) or self._selects(**sparse):
+            return self._prep_and_attend(fused, hidden_states, position_ids, **sparse)
+        q_c = mla_prep.q_norm(fused, self.q_a_layernorm.weight, self.q_a_layernorm.variance_epsilon)
+        q = self.q_b_proj(q_c).view(fused.shape[0], self.num_heads, self.qk_head_dim)
+        q_nope = torch.einsum("thd,hdl->thl", q[..., : self.qk_nope_head_dim], self.w_kc)
+        return mla_prep_attend(
+            self.state, self.layer, fused, q, q_nope, self.kv_a_layernorm.weight,
+            self.kv_a_layernorm.variance_epsilon, position_ids,
+        )
 
     def _out(self, attn_latent: torch.Tensor) -> torch.Tensor:
         """``attn_latent (T, H_local, L)`` through ``w_vc``: ``(T, H_local * Dv)``. Eager, bmm
@@ -302,7 +306,7 @@ class MLAAttention(nn.Module):
         if self.qk_rope_head_dim == 0:
             q_c, latent = self._latent_rows(fused)
             q_nope = self.q_b_proj(q_c).view(n, h, self.qk_head_dim)
-            q_pe_all = q_nope.new_full((n, block, h, self.mla_cache_kpe), self.kpe_query_fill)
+            q_pe_all = None
         else:
             q_c, kv_a, k_pe = fused.split(
                 [self.q_a_proj.out_features, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
@@ -319,7 +323,7 @@ class MLAAttention(nn.Module):
         q_nope_all[:, row] = torch.einsum("thd,hdl->thl", q_nope, self.w_kc)
         attn = self._write_and_attend(
             q_nope_all.view(n * block, h, -1), latents.view(n * block, -1), None,
-            q_pe=q_pe_all.view(n * block, h, -1))
+            q_pe=None if q_pe_all is None else q_pe_all.view(n * block, h, -1), keep=False)
         out = self._out(attn.view(n, block, h, -1)[:, row])
         return self.o_proj(out)
 
@@ -343,7 +347,7 @@ class MLAAttention(nn.Module):
         q_all = q.new_zeros(n, block, h, pad)
         q_all[:, row] = q * self.softmax_scale_boost
         attn = self._write_and_attend(
-            q_all.view(n * block, h, pad), k_rows.view(n * block, h, pad), v_rows.view(n * block, h, pad))
+            q_all.view(n * block, h, pad), k_rows.view(n * block, h, pad), v_rows.view(n * block, h, pad), keep=False)
         attn = attn.view(n, block, h, pad)[:, row, :, : self.v_head_dim]
         return self.o_proj(attn.reshape(n, h * self.v_head_dim))
 
@@ -361,7 +365,7 @@ class MLAAttention(nn.Module):
         if self.qk_rope_head_dim == 0:
             q_c, latent = self._latent_rows(fused)
             q_nope = self.q_b_proj(q_c).view(num_tokens, h, self.qk_head_dim)
-            q_pe = q_nope.new_full((num_tokens, h, self.mla_cache_kpe), self.kpe_query_fill)
+            q_pe = None
         else:
             q_c, kv_a, k_pe = fused.split(
                 [self.q_a_proj.out_features, self.kv_lora_rank, self.qk_rope_head_dim], dim=-1)
@@ -387,79 +391,31 @@ class MLAAttention(nn.Module):
 
         if latent is None:
             latent = torch.cat([kv_c, k_pe], dim=-1).squeeze(1)  # the cache rows (T, L + Drope)
-        if selection is None:
-            # dense: the paged kernel path over every cached row
-            return self._write_and_attend(q_nope, latent, None, q_pe=q_pe)
-        return self._attend_selected(selection, q_nope, q_pe, latent, **sparse)
+        return self._write_and_attend(q_nope, latent, None, q_pe=q_pe, selected=selection)
 
     def _latent_rows(self, fused: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """No decoupled dims: ``fused (T, q_lora + L)`` -> ``q_a_layernorm`` of the q half
-        ``(T, q_lora)`` and the cache rows ``kv_a_layernorm(kv half) || zeros(mla_cache_kpe)``
-        ``(T, L + kpe)``. One kernel on CUDA (``mla_latent_norm``)."""
+        ``(T, q_lora)`` and the entries, ``kv_a_layernorm`` of the kv half ``(T, L)``. One kernel
+        on CUDA (``mla_latent_norm``)."""
         q_norm, kv_norm = self.q_a_layernorm, self.kv_a_layernorm
         if mla_latent_norm_available(fused, q_norm.weight, kv_norm.weight):
             return mla_latent_norm(
-                fused, q_norm.weight, q_norm.variance_epsilon,
-                kv_norm.weight, kv_norm.variance_epsilon, self.mla_cache_kpe,
+                fused, q_norm.weight, q_norm.variance_epsilon, kv_norm.weight, kv_norm.variance_epsilon, 0,
             )
         q_c, kv_a = fused.split([self.q_a_proj.out_features, self.kv_lora_rank], dim=-1)
         # FlashInfer RMSNorm's alignment, as in _prep_and_attend
-        q_c = q_c.contiguous()
-        kv_a = kv_a.clone(memory_format=torch.contiguous_format)
-        kv_c = kv_norm(kv_a)
-        latent = torch.cat([kv_c, kv_c.new_zeros(kv_c.shape[0], self.mla_cache_kpe)], dim=-1)
-        return q_norm(q_c), latent
-
-    def _fused_prep_and_attend(
-        self, fused: torch.Tensor, hidden_states: torch.Tensor, position_ids: torch.Tensor,
-        **sparse,
-    ) -> torch.Tensor:
-        """``_prep_and_attend`` in two kernels: q_a's norm before q_b, then kv_a's norm, both
-        RoPEs (from the position resource's cos/sin table) and the latent's cache write inside
-        the attention call. A selecting subclass selects from the normed ``q_c`` in between."""
-        q_c = mla_prep.q_norm(
-            fused, self.q_a_layernorm.weight, self.q_a_layernorm.variance_epsilon)
-        selection = (self._select(hidden_states, q_c, position_ids, **sparse)
-                     if self._attends_written else None)
-        q = self.q_b_proj(q_c).view(fused.shape[0], self.num_heads, self.qk_head_dim)
-        q_nope = torch.einsum("thd,hdl->thl", q[..., : self.qk_nope_head_dim], self.w_kc)
-        return self._write_fused_and_attend(q_nope, q, fused, position_ids, selection, **sparse)
-
-    # outside dynamo for the layer index, as _write_and_attend
-    @torch.compiler.disable
-    def _write_fused_and_attend(self, q_nope, q, fused, position_ids, selection=None, **sparse):
-        layer = self._kv.layer_view(self.cache_layer_idx)
-        label = self._label
-        pages, offsets = self._kv.write_slots(**label)
-        q_pe = mla_prep.kv_write_q_rope(
-            fused, self.kv_a_layernorm.weight, self.kv_a_layernorm.variance_epsilon,
-            self._pos.cos_sin_table, position_ids, q, layer, pages, offsets)
-        if selection is None:
-            return self._attn.run(q_nope, kv_cache_layer=layer, q_pe=q_pe, **label)
-        return self._attend_written(selection, q_nope, q_pe, **sparse)
-
-    # A selecting subclass that implements ``_attend_written`` takes the fused prep too.
-    _attends_written = False
+        return q_norm(q_c.contiguous()), kv_norm(kv_a.clone(memory_format=torch.contiguous_format))
 
     def _selects(self, **sparse) -> bool:
-        """Whether this forward may select rows: the fused prep serves only one that doesn't,
-        unless the class sets ``_attends_written``."""
+        """Whether this forward may pick rows, which the fused prep doesn't serve."""
         del sparse
         return False
 
     def _select(self, hidden_states, q_c, position_ids, **sparse) -> torch.Tensor | None:
-        """The rows each query attends, or None for every cached row (the default)."""
+        """The rows each query attends, which the handle's read takes as ``selected``, or None
+        for every cached row (the default)."""
         del hidden_states, q_c, position_ids, sparse
         return None
-
-    def _attend_selected(self, selection, q_nope, q_pe, latent, **sparse) -> torch.Tensor:
-        """Write the step's cache rows ``latent (T, L + kpe)``, then absorbed attention over
-        ``_select``'s rows: ``(T, H_local, kv_lora_rank)``."""
-        raise NotImplementedError(f"{type(self).__name__} selects rows but attends none")
-
-    def _attend_written(self, selection, q_nope, q_pe, **sparse) -> torch.Tensor:
-        """``_attend_selected`` over cache rows the fused prep already wrote."""
-        raise NotImplementedError(f"{type(self).__name__} selects rows but attends none")
 
     # The absorbed forward reads only w_kc / w_vc / fused_qkv_a_proj_weight;
     # these source projections would otherwise stay resident for the process

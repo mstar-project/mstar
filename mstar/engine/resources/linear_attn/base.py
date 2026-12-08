@@ -133,6 +133,8 @@ class LinearAttnManager(AttentionResource):
     _split_exchange: LinearSpExchange = "ulysses"
     # label -> this rank's share of it, for each label this step splits (the managers' `plan`)
     _split_rows: dict[str, SplitRows]
+    # ranks in the node's lockstep instance, set by `build`
+    _world_size: int = 1
 
     @classmethod
     def build(cls, spec: LinearAttnSpec, info: EngineResourceInfo):
@@ -143,6 +145,7 @@ class LinearAttnManager(AttentionResource):
         manager = cls._build_variant(spec, info)
         manager._shard_key = spec.shard_key
         manager._split_exchange = exchange
+        manager._world_size = 1 if group is None else group.world_size
         return manager
 
     @classmethod
@@ -243,7 +246,7 @@ class LinearAttnManager(AttentionResource):
         # the node never splits a captured step (`SeqShardSpec.eager`)
         assert ctx.slot_lease is None, "a leased step split for a linear attention"
         if addressing.snapshots:
-            # the pool keeps snapshots at one rank only (`RecurrentStateSpec.keeps_prefix_cache`)
+            # a node whose steps split refuses snapshots at startup (`LinearAttnSpec.split_step_refusals`)
             raise ValueError(f"a split step of {label!r} keeps prefix snapshots, which split steps don't write")
         pieces = r.row_pieces(spans)
         taps = self.conv_taps

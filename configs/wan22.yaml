@@ -16,7 +16,7 @@ max_seq_len: 512
 # (height x width x num_frames, default 268435456) get a 400.
 #
 # Uncomment the lines you need to list DiT shapes, restore stock vae.decode
-# everywhere, raise the ceiling, or run the DiT blocks in block FP8 (docs/models.rst):
+# everywhere, raise the ceiling, or run the DiT blocks in block FP8 (docs/mintlify/models/wan22.mdx#options):
 model_kwargs:
   vae_decode_fast_sizes: ["1280x704", "832x480"]
 #   vae_decode_fast: false

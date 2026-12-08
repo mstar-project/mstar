@@ -3,38 +3,47 @@ title: "Configure a deployment"
 description: "Choose a model configuration, place workers on GPUs, and set limits for concurrent requests."
 ---
 
-Start with a shipped configuration that fits your hardware. Each entry in the [model catalog](/models#matrix) gives the launch key, default YAML and GPU count. Use a copy of that YAML to change placement or memory limits.
+import { PlacementFigure } from "/snippets/fig-placement.jsx";
+
+Every model ships with a default config. The [model table](/models#matrix) lists each model's key, its default YAML and its GPU count. To change where the model runs or how much memory it gets, copy that YAML and edit the copy.
 
 <a id="mstar-serve-1"></a>
 
 ## Start a server {#mstar-serve}
 
-For Qwen3-Omni’s default two-GPU configuration, run:
+To start Qwen3-Omni on its default two GPUs, reachable only from this machine:
 
 ```bash
 mstar serve qwen3_omni --gpus 0,1 --host 127.0.0.1
 ```
 
-In another terminal, wait for `curl -fsS http://127.0.0.1:8000/health` to return `{"status":"healthy"}`. The launcher prints its banner before loading weights. See [cold start](/cold-start) for typical timings and startup errors.
+The banner prints before the weights load, so wait until `curl -fsS http://127.0.0.1:8000/health` returns `{"status":"healthy"}` before sending requests. [Server startup](/cold-start) has typical timings and what to do when startup fails.
 
-To run a second deployment, give it its own GPUs and port. The launcher derives a separate socket directory from the port.
+A second deployment can run on the same machine with its own GPUs and its own port. M\* derives a separate socket directory from the port, so the two don't collide.
 
-[Launch from a YAML file with `mstar-serve`](/reference/cli#mstar-serve).
+## Use your own config {#custom-configs}
 
-## Use a custom YAML {#custom-configs}
-
-Copy the default for your model from `configs/` in a checkout. For a wheel install, copy it from the installed package. For example, with Qwen3.5 9B installed:
+In a checkout, the defaults are in `configs/`. With a wheel install, copy the default out of the installed package. For Qwen3.5 9B:
 
 ```bash
 python -c 'from importlib.resources import files; from pathlib import Path; Path("my_qwen.yaml").write_bytes(files("mstar.default_configs").joinpath("qwen3_5_9b.yaml").read_bytes())'
 mstar serve qwen3_5_9b --config my_qwen.yaml --host 127.0.0.1
 ```
 
-The `model:` field in your YAML selects the model. Keep the positional launch key consistent with it so the startup examples match. To launch a YAML directly on one machine, use `mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM`. This lower-level command defaults to RDMA. [CLI reference](/reference/cli)
+The YAML's `model:` field selects the model. Keep the key you pass to `mstar serve` the same, or the startup messages name the wrong model.
 
-## Read a deployment config {#config-files}
+M\* has two launchers. They start the same server but take different arguments and use different [tensor transports](#tensor-transport) by default:
 
-`model` selects the implementation, `node_groups` assigns the model’s named components to workers, and `max_seq_len` is a required top-level key. Each KV cache has its own sequence limit. This [single-GPU BAGEL config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) places all four components on rank 0:
+| Launcher | Starts from | Default transport |
+| --- | --- | --- |
+| `mstar serve` | A model key, with an optional `--config` | `SHM` |
+| [`mstar-serve`](/reference/cli#mstar-serve) | `--config` only | `RDMA` |
+
+`mstar-serve --config my_qwen.yaml --tensor-comm-protocol SHM` runs the same deployment as `mstar serve` without Mooncake. The [CLI reference](/reference/cli) has every option.
+
+## What's in a config {#config-files}
+
+Three keys are required. `model` picks the model. `node_groups` places the model's nodes. A node is one part of the model's graph, such as a vision encoder or the language model. Each `node_groups` entry runs its nodes on the listed `ranks`, and each rank is one worker process on one GPU ([Choose a layout](#placement)). `max_seq_len` is required but not used. Each KV cache's own `max_seq_len` under `resources` sets the length limit. This [single-GPU BAGEL config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_single_gpu.yaml) puts BAGEL's four nodes on GPU 0:
 
 ```yaml
 model: bagel
@@ -45,9 +54,9 @@ node_groups:
   - {node_names: [LLM], ranks: [0]}
 ```
 
-### Size a resource {#resources}
+### Size a cache {#resources}
 
-Use the resource name the model declares. For example, Qwen3-Omni calls its Thinker cache `thinker_kv`. The following override sets its device and host page pools. An unknown resource name or field fails deployment validation. [Qwen3-Omni config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_2gpu.yaml)
+Caches are set under `resources:`, by the name the model gives them. A resource is memory the engine allocates for a model's nodes, such as a KV cache, attention plans, LoRA slots or recurrent state. A KV cache is split into pages, which are fixed-size blocks of tokens. Qwen3-Omni calls its Thinker's KV cache `thinker_kv`, so this override sets how many pages it gets on the GPU and in host memory. A name or field the model doesn't have fails validation at startup, and the error lists the names the model declares. The [Qwen3-Omni config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_2gpu.yaml) is a full example.
 
 ```yaml
 resources:
@@ -56,15 +65,21 @@ resources:
     cpu_offload_pages: 1024
 ```
 
-A single-rank replica can reuse prefixes cached on that replica. To share prefix decisions across ranks in a TP group, set `prefix_cache_tp: true` and `cpu_offload_pages: 0`. All nodes and walks that use that pool must run in that one group. [Replica routing](#data-parallelism)
+A pool of slots, such as a recurrent state's `max_slots`, keeps one slot spare for the padding rows that fill out a [captured batch](/contributing/batching-and-placement#capture).
 
-Set `prefix_cache: false` on a cache to disable reuse, or send it in an individual request’s `model_kwargs`. Sliding-window caches cannot reuse prefixes. A model without a checkpoint identity needs a `prefix_cache_salt` to enable reuse. [Resource declarations](/contributing/state-contract)
+A replica on one GPU reuses prompt prefixes it has already cached. Under tensor parallelism, prefix reuse works only if you set `prefix_cache_tp: true` and `cpu_offload_pages: 0`, and every node that uses the cache runs in the same group. A recurrent model's state snapshots (`prefix_slots`) follow the KV cache there: rank 0 leases a request's snapshot with its pages, and the other ranks restore the same slot. With [replicas](#data-parallelism), each one keeps its own cache.
 
-`dtype`, for example `dtype: bfloat16`, sets the dtype a resource stores in, or the dtype an attention plans its kernel in. Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. The value is a torch dtype name such as `bfloat16` or `torch.bfloat16`, and must be a float of 16 bits or more. fp8 and fp4 fail at load, since a quantized cache needs scales rather than a cast. FlashInfer and dense attention take float16 and bfloat16 only, so a float32 paged cache read through them fails at load. Without `dtype`, a resource takes the dtype the model declares for it, then, for an attention, its KV cache’s dtype, then the dtype its nodes compute in. A recurrent pool sets its state’s dtype with `state_dtype` instead. [Resource dtypes](/contributing/state-contract#resource-dtype)
+To turn prefix reuse off, set `prefix_cache: false` on the cache, or send `prefix_cache: false` in one request's `model_kwargs`. Sliding-window caches can't reuse prefixes, and a model without a checkpoint identity reuses prefixes only once you give it a `prefix_cache_salt`. [Reuse a prefix](/contributing/state-contract#prefix-cache) explains why.
 
-### Set a node’s precision {#node-precision}
+<Accordion title="Store a cache in another dtype">
+A resource's `dtype` sets the dtype it stores in, or for attention, the dtype its kernels plan in, for example `dtype: bfloat16` (`torch.bfloat16` works too). Paged and ring KV caches, attention, cross-attention, ragged attention and `lora` accept it. It has to be a float type of at least 16 bits, so fp8 and fp4 fail at load, since a quantized cache needs scales, not a cast. FlashInfer and dense attention only take float16 and bfloat16, so a float32 paged cache read through them fails at load too.
 
-The model gives each node a precision policy: the dtype its parameters are cast to, the modules kept in fp32, and whether its forward runs under autocast. Autocast is off unless the model turns it on. A `nodes:` block tightens the policy for one deployment:
+Without `dtype`, a resource uses what the model declares for it, then, for an attention, its KV cache's dtype, then the dtype its nodes compute in. Recurrent state uses `state_dtype` instead. [Resource dtypes](/reference/config#resource-dtype) has the details.
+</Accordion>
+
+### Set a node's precision {#node-precision}
+
+Each node comes with a precision policy from the model: the dtype its parameters are cast to, which modules stay in fp32, and whether its forward runs under autocast, which is off unless the model turns it on. A `nodes:` block can tighten that for one deployment:
 
 ```yaml
 nodes:
@@ -73,36 +88,64 @@ nodes:
       param_dtype: float32     # also: fp32_modules: [...], autocast: false
 ```
 
-The block can turn autocast off but not on, and add fp32 modules but not remove the model’s. It cannot set `param_dtype` on a node that keeps its build dtypes. Widening a tensor that the model allocates in a narrower dtype fails at load, because its weights would already be rounded. For example, `param_dtype: float32` or an added fp32 module fails on a node whose model builds it in bfloat16 regardless of the policy. An unplaced node or an unknown key also fails at startup. The top-level `autocast_dtype` key is no longer read, and setting it fails at startup. [Node precision](/adding_models#node-precision)
+You can only tighten the model's policy, not loosen it. The example works only on a node that builds its weights in the dtype the policy gives it. On a node the model builds in bfloat16, `param_dtype: float32` or an added fp32 module fails at load, because the weights would already be rounded.
 
-### Bound concurrency and KV pressure {#kv-admission}
+<Accordion title="What you can and can't change">
+You can turn autocast off but not on, and add fp32 modules but not remove the model's. You can't set `param_dtype` on a node that keeps its build dtypes, and you can't widen a tensor the model builds narrower. Naming a node that isn't placed, or an unknown key, also fails at startup. The old top-level `autocast_dtype` key is gone, and setting it fails at startup. [Node precision](/adding_models#node-precision) covers the model side.
+</Accordion>
 
-`max_concurrent_requests` limits admitted requests. At capacity, ordinary requests queue and an incoming live-input call receives 503. Set a positive cap appropriate to your prompt and output lengths. Separately, `MSTAR_MAX_CONCURRENT_REQUESTS` limits HTTP requests at the Rust frontend. [Configuration](/reference/config#admission) · [HTTP limits](/reference/http-api#routes)
+### Limit concurrent requests {#kv-admission}
 
-While a request is running, its KV pool may need pages that other requests hold. `cpu_offload_pages` gives the pool host space for preempted requests. Rebuildable requests can also release pages and recompute from saved input. Streaming output modalities listed in `unpausable_outputs` (default `[audio]`) reserve their footprint before starting. Watch queue time, page use and preemptions together. [Metrics](/metrics#engine-workers)
+`max_concurrent_requests` caps how many requests the server works on at once. Without it there is no cap. Past the cap, ordinary requests wait in a queue, while a request with open input, such as a live voice call, gets a 503 right away. Pick a positive cap that fits your prompt and output lengths. `MSTAR_MAX_CONCURRENT_REQUESTS` is a separate limit on HTTP requests at the Rust frontend. See [admission settings](/reference/config#admission) and [HTTP limits](/reference/http-api#routes).
 
-### Set the prefill token budget {#chunked-prefill}
+When a running request needs KV pages that other requests hold, M\* can preempt one of them. A preempted request either moves to host memory, which `cpu_offload_pages` sizes, or gives up its pages and is rebuilt later from its token ids, which a host pool sized by `rebuild_host_mb` keeps. A streamed output listed in `unpausable_outputs` (`[audio]` by default) can't pause, so its request reserves every page it will grow into before it starts and is never preempted. A request that M\* can neither move nor rebuild is reserved the same way. The metrics call both kinds guaranteed requests. They lend reserved pages they aren't using yet and take them back when they need them. When tuning this, compare queue time, page use and preemptions on the [metrics](/reference/metrics#engine-workers) page.
 
-`max_batch_tokens` limits the prompt tokens processed in one step on a node that supports chunking. This Qwen3.5 example applies one budget to all budgeted walks on `LLM`:
+### Set the prefill budget {#chunked-prefill}
+
+`max_batch_tokens` caps how many prompt tokens a node processes in one step, for nodes that can split a prompt into chunks. A lower budget keeps long prompts from stalling generation for other requests. This Qwen3.5 example sets one budget for the language model:
 
 ```yaml
 max_batch_tokens:
   LLM: 512
 ```
 
-For a mixed prefill/decode walk, the combined walk’s budget caps the step. For example, Qwen3-Omni accepts `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Sequence-parallel nodes with `sp_size` above one run whole prefills. [Scheduling keys](/reference/config#scheduling)
+A node can also take a budget per [walk](/architecture), such as prefill or decode. A model that runs prompt chunks and generation in one step has a walk for that step, and that walk's budget caps the mixed step. Qwen3-Omni's is `thinker_mixed`, so it takes `Thinker: {thinker_mixed: 512}` under `max_batch_tokens`. Nodes split with sequence parallelism (`sp_size` above one) always process whole prompts. The [scheduling keys](/reference/config#scheduling) list the rest.
 
-## Place workers {#placement}
+### Set model defaults {#model-kwargs}
 
-Each rank identifies a worker process. Unless `rank_devices` maps it elsewhere, rank *n* uses visible device *n*. Use the default topology first. Choose a different shipped config according to the resource you need to distribute.
+`model_kwargs` in the YAML go to the model when it's built. Use them for choices that hold for the whole deployment, like the checkpoint or the number of cameras. Sampling settings, output length and voice usually belong in each request instead. Each [recipe](/models) lists what its model accepts, and [generation parameters](/reference/generation-parameters) covers the shared ones.
 
-### Separate prefill and decode {#disaggregation}
+## Choose a layout {#placement}
 
-Use `graph_walks` to assign a node’s prefill and decode work to different ranks. [BAGEL’s disaggregated config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_pd_disaggregated.yaml) places its prefill walks on rank 0 and its decoding and image generation on rank 1.
+Each worker process has a rank, and rank *n* runs on the *n*th visible GPU unless `rank_devices` says otherwise, so with `--gpus 2,3`, rank 0 runs on GPU 2.
+
+<PlacementFigure caption="Four BAGEL configs from the configs directory, with every GPU visible." />
+
+Start with the default layout. Change it in these cases:
+
+| If | Try | Example |
+| --- | --- | --- |
+| The model fits on one GPU and you want more throughput | [A replica per GPU](#data-parallelism) | `qwen3_5_9b_dp2.yaml` |
+| The model doesn't fit on one GPU | [Split its weights](#tensor-parallelism) | `qwen3_5_9b_tp2.yaml` |
+| Long prompts hold up generation for other requests | [Separate prefill and decode](#disaggregation) | `bagel_pd_disaggregated.yaml` |
+| An image or video request takes too long | [Split its guidance branches or tokens](#sequence-parallelism) | `wan22_cfg2_sp2_4gpu.yaml` |
+| A mixture-of-experts model | [Spread the experts](#expert-parallelism) | `qwen3omni_thinker_ep2.yaml` |
+| Two nodes should run as separate workers but don't each need a GPU | [Share a GPU](#shared-gpu) | `qwen3tts_split.yaml` |
+
+### Run replicas {#data-parallelism}
+
+Give the config enough GPUs for several full copies of the model. Without `tp_size`, a `node_groups` entry with several ranks runs a full replica on each rank. In [Qwen3.5 9B DP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_dp2.yaml) each GPU holds the whole model:
+
+```yaml
+node_groups:
+  - {node_names: [LLM, vision_encoder], ranks: [0, 1]}
+```
+
+M\* sends each request to the replica with the least load and the best chance of a cached prefix. Set `routing_weights.prefix: 0` to route by load alone.
 
 ### Split weights across GPUs {#tensor-parallelism}
 
-For a tensor-parallel node, list the distinct ranks in ascending order and set `tp_size`. The model must support TP for that node. In [Qwen3.5 9B TP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_tp2.yaml), only the language model is sharded:
+List the GPUs in ascending order and set `tp_size`. Without `tp_size`, the same `ranks: [0, 1]` would make two replicas instead. The model has to support tensor parallelism for that node. In [Qwen3.5 9B TP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_tp2.yaml) only the language model is split, and the vision encoder stays on one GPU:
 
 ```yaml
 node_groups:
@@ -110,63 +153,71 @@ node_groups:
   - {node_names: [LLM], ranks: [0, 1], tp_size: 2}
 ```
 
+### Separate prefill and decode {#disaggregation}
+
+`graph_walks` limits a `node_groups` entry to some of its nodes' walks, so a node's prompt processing can run on one GPU and its generation on another. [BAGEL's disaggregated config](https://github.com/mstar-project/mstar/blob/main/configs/bagel_pd_disaggregated.yaml) places the LLM twice. Its prefill walks run on GPU 0, and decode and image generation on GPU 1:
+
+```yaml
+node_groups:
+  - node_names: [LLM]
+    ranks: [0]
+    graph_walks: [prefill_text, prefill_vit, prefill_vae]
+  - node_names: [LLM]
+    ranks: [1]
+    graph_walks: [decode, image_gen, image_gen_head, image_gen_guided2, image_gen_guided3]
+```
+
+The encoders and the VAE stay on GPU 0, as in the single-GPU config.
+
 ### Split tokens or guidance branches {#sequence-parallelism}
 
-`sp_size` distributes tokens for a compatible node. `cfg_size` distributes classifier-free guidance branches. Each instance needs `cfg_size × sp_size × tp_size` ranks, with adjacent TP ranks. [Wan2.2’s four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) uses two sequence shards per guidance branch.
+`sp_size` spreads a node's tokens over GPUs, and `cfg_size` gives each classifier-free guidance branch its own GPUs. Each copy of the node needs `cfg_size × sp_size × tp_size` GPUs, with the tensor-parallel ones next to each other. [Wan2.2's four-GPU config](https://github.com/mstar-project/mstar/blob/main/configs/wan22_cfg2_sp2_4gpu.yaml) runs two token shards for each guidance branch.
 
-### Replicate for concurrent requests {#data-parallelism}
+### Spread experts {#expert-parallelism}
 
-Supply enough ranks for several complete instances. In [Qwen3.5 9B DP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3_5_9b_dp2.yaml), each GPU holds the entire model. The conductor chooses a replica using its current load and expected prefix-cache hit. Set `routing_weights.prefix: 0` to route by load alone.
-
-### Distribute experts {#expert-parallelism}
-
-On an EP-enabled node, `ep_config: {parallel: ep}` assigns whole experts to TP ranks while attention and dense layers stay tensor-parallel. The number of experts must be divisible by the group size. [Qwen3-Omni Thinker EP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_thinker_ep2.yaml)
+On a node that supports it, `ep_config: {parallel: ep}` puts whole experts on different tensor-parallel GPUs, while attention and the dense layers stay split as before. The number of experts has to divide evenly by the group size. [Qwen3-Omni Thinker EP2](https://github.com/mstar-project/mstar/blob/main/configs/qwen3omni_thinker_ep2.yaml) is an example.
 
 ### Share a GPU between workers {#shared-gpu}
 
-Use `rank_devices` to place separate worker processes on one device. On NVIDIA, `mps: true` lets their kernels overlap and requires `nvidia-cuda-mps-control` on `PATH`. Give each worker a `gpu_memory_fraction` that leaves room for other workers, CUDA contexts and communication buffers. [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml)
+`rank_devices` can put several worker processes on one GPU. On NVIDIA, `mps: true` lets their kernels run at the same time, and needs `nvidia-cuda-mps-control` on your `PATH`. Give each worker a `gpu_memory_fraction` that leaves room for the others, their CUDA contexts and communication buffers. The [Qwen3-TTS split-worker config](https://github.com/mstar-project/mstar/blob/main/configs/qwen3tts_split.yaml) does this.
 
-## Set model defaults {#model-kwargs}
+## Require an API key {#api-key}
 
-The YAML’s `model_kwargs` go to the model constructor. Use them for deployment-wide choices such as a checkpoint or camera count. Sampling options, output length and voice usually belong to the individual request. [Model guides](/models) · [Generation parameters](/clients#generation-parameters)
+Both launchers listen on `0.0.0.0` by default, which means anyone who can reach the machine can send requests. For local use, pass `--host 127.0.0.1`. To require a key, set `MSTAR_API_KEY` in the server's environment and send the same key from your client as a bearer token. Requests with a missing or wrong key get a 401, and WebSocket connections need the key too.
 
-## Authenticate clients {#api-key}
+<Warning>
+`--api-key` on the command line overrides the environment, even when it's empty. An `--api-key` that expands to nothing in the shell turns authentication off. The server warns at startup whenever authentication is off.
+</Warning>
 
-Both launchers bind `0.0.0.0` by default. For local use, pass `--host 127.0.0.1`. For bearer authentication, provide `MSTAR_API_KEY` in the server’s environment and send the same key with the client. An explicit `--api-key` overrides the environment, including an empty value. A missing or incorrect credential returns 401 on protected HTTP routes.
+The health, metrics and openpi health endpoints stay public. The openpi socket also accepts `Authorization: Api-Key <key>`. Behind Dynamo, authentication happens at the Dynamo frontend or its gateway. See the [HTTP and WebSocket routes](/reference/http-api#routes) for which routes are protected.
 
-The server warns at startup if authentication is disabled. Passing an empty `--api-key` after shell expansion turns it off even if the environment contains a key. With authentication enabled, protected WebSocket handshakes also require the key.
+## Move tensors between workers {#tensor-transport}
 
-The health, metrics and openpi health probes are public. The openpi socket also accepts `Authorization: Api-Key <key>`. A Dynamo deployment handles authentication at the Dynamo frontend or its gateway. [HTTP routes](/reference/http-api#routes)
+A deployment's workers all run on one machine, as processes the conductor starts. The transport decides how a tensor gets from the worker that made it to the worker that reads it.
 
-## Choose tensor transport {#tensor-transport}
-
-| Transport | Use | Requirements |
+| Transport | How a tensor moves | Needs |
 | --- | --- | --- |
-| `SHM` | Workers on one host. Default for `mstar serve`. | Shared memory visible to the workers. |
-| `TCP` | Transfer over a TCP interface. Set `--tcp-transfer-device` to select one. | Mooncake transfer engine. |
-| `RDMA` | Transfer over an RDMA fabric. Default for `mstar-serve`. | Mooncake and RDMA-capable NICs. |
+| `SHM` | Copied into shared memory under `/dev/shm`, then onto the reader's GPU. The default for `mstar serve`. | Shared memory the workers can all see. |
+| `TCP` | Read from the producer's GPU memory by the Mooncake transfer engine over TCP. Choose the interface with `--tcp-transfer-device`. | The Mooncake transfer engine. |
+| `RDMA` | Read from the producer's GPU memory by Mooncake over an RDMA network card. The default for `mstar-serve`. | Mooncake and an RDMA-capable network card. |
 
-For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`. Mooncake does not authenticate peers. Each worker chooses its handshake and data ports at startup, so restrict network access to the worker hosts themselves. Only hosts in the deployment should be able to reach them.
+For TCP or RDMA, install `mooncake-transfer-engine>=0.3.13.post1`.
 
-Before 0.3.12.post1, a host that could reach the TCP data port could read or write worker memory (CVE-2026-103764). Two denial-of-service issues on the handshake port remain open at the minimum version, 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761).
+<Warning>
+Mooncake doesn't authenticate its peers, and each worker picks its ports at startup. Firewall the machine so that no other host can reach those ports. Two denial-of-service issues on the handshake port are still open in 0.3.13.post1 (CVE-2026-103760 and CVE-2026-103761). Versions before 0.3.12.post1 also let anyone who could reach the TCP data port read or write worker memory (CVE-2026-103764).
+</Warning>
 
 <a id="restarts-and-the-compile-cache"></a>
 
-## Select the HTTP frontend {#frontends}
+## Choose the HTTP frontend {#frontends}
 
-The launcher normally starts `mstar-server` after worker setup and warmup. If a source checkout reports a missing or stale binary, follow the build command in the error. The Linux wheel installs the binary into the environment’s scripts directory. `--rust-frontend-bin` selects an explicit build. `--python-frontend` selects the deprecated FastAPI frontend. [CLI options](/reference/cli#serve)
-
-[Reuse compiled kernels](/cold-start#compile-cache).
+M\* starts its Rust HTTP server, `mstar-server`, once the workers are set up and warmed up. The Linux wheel installs it into your environment's scripts directory. In a source checkout, if the binary is missing or out of date, the error prints the command to build it. `--rust-frontend-bin` points at a build of your own, and `--python-frontend` starts the old FastAPI frontend, which is deprecated. Restarts are faster if you [keep compiled kernels](/cold-start#compile-cache) between runs. See the [CLI options](/reference/cli#serve) for the rest.
 
 <a id="serving-metrics"></a>
 
 ## Profile one request {#request-profiling}
 
-Start with `--log-stats` for a per-request timeline or `--log-stats-file stats.txt` to save it. The timeline measures wall time from input to delivery. Graph timings measure CPU work and launch time. Postprocessing may overlap the next step. For GPU waits and batch-wide costs, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). For continuous monitoring, [enable metrics](/metrics#enable).
-
-[Scrape serving metrics](/metrics#enable).
-
-For example, this excerpt from a `--log-stats` timeline shows when the first output arrived and how long streaming continued.
+Start the server with `--log-stats` to print a timeline for each request, or `--log-stats-file stats.txt` to save them. An excerpt:
 
 ```text
 Timeline:
@@ -179,8 +230,14 @@ Timeline:
   total                                 886.5 ms
 ```
 
-The first chunk arrived 198.6 ms after receipt (62.6 + 2.3 + 133.7). Another 683.3 ms elapsed before the last chunk. The transfer section reports time spent reading or registering tensors on each edge. Those intervals can overlap the graph timings.
+The first chunk went out 198.6 ms after the request arrived (62.6 + 2.3 + 133.7), and the stream ran another 683.3 ms after that. The timeline is wall time.
+
+The same spans appear as histograms on the [metrics](/reference/metrics#request-stages) page. `recv → preprocess done` is `mstar_request_preprocess_seconds`, the span from `conductor ingest` to `conductor done` is `mstar_request_engine_seconds`, and `conductor done → finish` is `mstar_request_delivery_seconds`. `preprocess done → conductor ingest` includes the admission wait that `mstar_request_queue_seconds` counts.
+
+Below the timeline, the full output has two more sections. Graph timings, per node and walk, count CPU work and kernel launches. Tensor transfer shows the time spent reading or registering tensors on each edge between nodes. Postprocessing can overlap the next step, and transfers can overlap the graph timings, so neither section adds up to the timeline.
+
+For GPU waits and costs shared across a batch, use the [worker phase harness](https://github.com/mstar-project/mstar/tree/main/benchmark/worker_phases). To watch a running server over time, [turn on metrics](/metrics#enable).
 
 ## Tune CPU wakeup latency {#host-idle}
 
-If a profile shows gaps between short decode steps on an otherwise idle host, measure a representative workload before changing CPU affinity. `step_thread_core` controls thread placement. `idle_hold: qos` asks Linux to limit deep idle states and requires access to `/dev/cpu_dma_latency`. [Engine knobs](/reference/config#knobs)
+If a profile shows gaps between short generation steps on an otherwise idle machine, the CPU may be waking slowly from deep idle. Measure a representative workload before you change anything. Two keys under `knobs:` help. `step_thread_core: always` pins each worker's main, GPU and plan threads, and the API server's message threads, to cores of their own. Its default, `auto`, pins nothing and logs why. `idle_hold: qos` asks Linux to avoid deep idle states, which needs access to `/dev/cpu_dma_latency`. See the [engine knobs](/reference/config#knobs).
