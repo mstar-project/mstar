@@ -214,8 +214,8 @@ class AttentionSpec(NodeResourceSpec):
     def kv_formats(self, pool: PagedKVConfig) -> frozenset[str]:
         return super().kv_formats(pool) if self._fp8_blockers(pool) else _FA2_FORMATS
 
-    def kv_format_refusal(self, pool: PagedKVConfig) -> str:
-        return "; ".join(self._fp8_blockers(pool))
+    def kv_format_refusals(self, pool: PagedKVConfig) -> list[str]:
+        return self._fp8_blockers(pool)
 
     def _fp8_blockers(self, pool: PagedKVConfig) -> list[str]:
         """The settings that keep this attention from reading ``pool`` in fp8, each as the refusal words it. A worker

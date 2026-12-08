@@ -213,7 +213,7 @@ def kv_format_problems(
 ) -> list[str]:
     """Why each quantized pool in ``specs`` can't take its format: no Array declares it (``declared``, from
     `paged_pools`), its pages can't store the format on its nodes' SP ranks (``sp_sizes``, by node), or a resource
-    over it doesn't read the format (`NodeResourceSpec.kv_formats`, with `kv_format_refusal`'s reason)."""
+    over it doesn't read the format (`NodeResourceSpec.kv_formats`, once per `kv_format_refusals` reason)."""
     problems = []
     for pool in quantized_pools(specs):
         key, cfg = pool.resource_key, pool.config
@@ -226,9 +226,9 @@ def kv_format_problems(
         for spec in specs:
             if key in spec.depends_on() and (formats := spec.kv_formats(cfg)) is not None:
                 if cfg.quant.format not in formats:
-                    why = spec.kv_format_refusal(cfg)
-                    problems.append(f"{asks}, and resource {spec.resource_key!r} ({type(spec).__name__}) reads it "
-                                    f"in {', '.join(sorted(formats))} only" + (f" ({why})" if why else ""))
+                    reads = (f"{asks}, and resource {spec.resource_key!r} ({type(spec).__name__}) reads it in "
+                             f"{', '.join(sorted(formats))} only")
+                    problems += [f"{reads} ({why})" for why in spec.kv_format_refusals(cfg)] or [reads]
     return problems
 
 

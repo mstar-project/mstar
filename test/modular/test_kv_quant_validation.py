@@ -187,7 +187,7 @@ def test_verify_steps_named_on_fa3_are_refused_over_an_fp8_pool(span, refused):
     """FA3's paged kernel reads 16-bit pages. ``auto`` verifies an fp8 pool on FlashInfer instead."""
     spec = AttentionSpec("attn", {"llm"}, AttentionConfig("kv", verify_span=span, verify_backend="fa3"))
     pool = PagedKVConfig(num_layers=1, num_kv_heads=4, head_dim=16, max_seq_len=64, max_num_pages=8, page_size=16)
-    assert ("verify_backend: fa3" in spec.kv_format_refusal(pool)) is refused
+    assert any("verify_backend: fa3" in why for why in spec.kv_format_refusals(pool)) is refused
 
 
 def test_flashinfer_over_a_context_parallel_pool_is_refused_saying_so(tmp_path, gpu):
@@ -209,9 +209,10 @@ def test_a_gpu_that_doesnt_write_e4m3_is_refused_by_the_pool_saying_which(platfo
 
 def test_every_setting_that_blocks_fp8_is_named(tmp_path, gpu):
     attn = {"backend": "dense", "flashinfer_backend": "fa3", "decode_fmha": True}
-    _refused(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}),
-             rf"{READS_PLAIN} \(backend: dense, needs flashinfer or auto; flashinfer_backend: fa3, needs fa2 or auto; "
-             r"decode_fmha: true, whose wrapper is built for bf16 pages only\)$")
+    problems = _problems(_Declaring(_kv()), _cfg(tmp_path, resources={**FP8, "attn": attn}))
+    for why in ("backend: dense, needs flashinfer or auto", "flashinfer_backend: fa3, needs fa2 or auto",
+                "decode_fmha: true, whose wrapper is built for bf16 pages only"):
+        assert any(re.search(rf"{READS_PLAIN} \({why}\)$", problem) for problem in problems), (why, problems)
 
 
 def test_a_block_causal_attention_is_refused_even_on_flashinfer_fa2(tmp_path, gpu):

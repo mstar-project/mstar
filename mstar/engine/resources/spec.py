@@ -189,10 +189,10 @@ class NodeResourceSpec(ABC):
 
         return frozenset(PLAIN_FORMATS)
 
-    def kv_format_refusal(self, pool: "PagedKVConfig") -> str:
-        """Why `kv_formats` leaves out a quantized format, which validation adds to its refusal. Empty when there is
+    def kv_format_refusals(self, pool: "PagedKVConfig") -> list[str]:
+        """Why `kv_formats` leaves out a quantized format, each reason one refusal at validation. Empty when there is
         none to give."""
-        return ""
+        return []
 
     def split_step_refusals(
         self, node: str, shard: "SeqShardSpec", tp: int, sp: int, specs: Mapping[str, "NodeResourceSpec"],
