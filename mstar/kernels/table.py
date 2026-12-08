@@ -106,8 +106,12 @@ _AMD_PCI_NAMES = {
 
 def _amd_pci_device_id(device: int | None) -> int | None:
     """The PCI device id of ROCm device ``device`` from sysfs, or None if it can't be read."""
-    props = torch.cuda.get_device_properties(torch.cuda.current_device() if device is None else device)
-    bdf = f"{props.pci_domain_id:04x}:{props.pci_bus_id:02x}:{props.pci_device_id:02x}.0"
+    from mstar.platforms import current_platform
+
+    index = torch.cuda.current_device() if device is None else device
+    bdf = current_platform.pci_address(index)
+    if bdf is None:
+        return None
     try:
         return int(Path(f"/sys/bus/pci/devices/{bdf}/device").read_text().strip(), 16)
     except (OSError, ValueError):

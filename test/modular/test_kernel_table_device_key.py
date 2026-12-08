@@ -54,8 +54,11 @@ def test_an_unnamed_amd_gpu_reads_its_table_by_pci_id(monkeypatch, pci_id, expec
 
 
 def test_the_pci_id_comes_from_sysfs_at_the_devices_address(monkeypatch, tmp_path):
-    props = SimpleNamespace(pci_domain_id=0, pci_bus_id=0x83, pci_device_id=0)
-    monkeypatch.setattr(torch.cuda, "get_device_properties", lambda device: props)
+    from mstar import platforms
+
+    monkeypatch.setattr(platforms, "resolve_platform", lambda: SimpleNamespace(
+        pci_address=lambda device: "0000:83:00.0",
+    ))
     opened = []
     real_path = table.Path
 
