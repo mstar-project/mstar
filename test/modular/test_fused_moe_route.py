@@ -158,7 +158,10 @@ def test_with_nothing_to_align_against_it_takes_router_topk():
 @cuda
 def test_a_batch_fused_experts_runs_per_pair_takes_router_topk():
     """Up to the routed path's crossover, on a shape the per-pair GEMVs fit, ``fused_experts`` reads
-    no alignment, so the router doesn't build one; past that the batch takes the one-kernel route."""
+    no alignment, so the router doesn't build one; past that the batch takes the one-kernel route.
+    On ROCm ``fused_experts`` keeps the grouped path at every size (the per-pair GEMVs target
+    NVIDIA GPUs), so the router builds the alignment for the small batch too."""
+    from mstar.platforms import current_platform
     from mstar.utils.fused_moe import decode
 
     router = _router(hidden=1024, device="cuda")
@@ -166,6 +169,9 @@ def test_a_batch_fused_experts_runs_per_pair_takes_router_topk():
     crossover = decode.routed_tuning(w1, w1, router.top_k).pair_max_tokens
     assert crossover and decode.routed_fits(1024, 128, decode.routed_tuning(w1, w1, router.top_k))
     small = torch.randn(crossover, 1024, device="cuda", dtype=torch.bfloat16)
-    assert _takes_router_topk(router, small, w1)
+    if current_platform.is_cuda():
+        assert _takes_router_topk(router, small, w1)
+    else:
+        assert router.route(small, w1)[2] is not None
     larger = torch.randn(crossover + 1, 1024, device="cuda", dtype=torch.bfloat16)
     assert router.route(larger, w1)[2] is not None
