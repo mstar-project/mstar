@@ -92,8 +92,8 @@ class ReferenceTests(unittest.TestCase):
         # --config, --timeout, --upload-dir and transport without starting a server.
         entrypoint = Mock()
         args = launcher.parse_args(["serve", "kokoro"])
-        # The launch banner asks the OpenAI adapters whether the model chats, which imports torch.
-        with patch.dict(sys.modules, {"mstar.api_server.entrypoint": entrypoint}), \
+        # The launch banner and --gpus platform check import torch, which test/ci runs without.
+        with patch.dict(sys.modules, {"mstar.api_server.entrypoint": entrypoint, "mstar.platforms": Mock()}), \
                 patch("mstar.cli.main._adapter_supports_chat", return_value=False), \
                 patch("getpass.getuser", return_value="docuser"), redirect_stderr(StringIO()):
             args.func(args)
