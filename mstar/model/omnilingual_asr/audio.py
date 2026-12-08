@@ -25,7 +25,7 @@ from mstar.api_server.media_io import (
     AudioRefusedError,
     AudioTooLongError,
     check_resample_rate,
-    torchcodec_samples_capped,
+    media_samples_capped,
 )
 from mstar.model.media_limits import decoding_upload
 from mstar.model.omnilingual_asr.config import MAX_AUDIO_SECONDS, MIN_AUDIO_SAMPLES, SAMPLE_RATE
@@ -39,11 +39,12 @@ def decode_file(path: str) -> tuple[torch.Tensor, int]:
 
     libsndfile through ``soundfile`` first; then, for a WAV file, a reader here
     that scales samples as libsndfile does, so a server without soundfile still
-    decodes WAV exactly; then FFmpeg through ``torchcodec`` for the containers
+    decodes WAV exactly; then FFmpeg through :func:`media_samples_capped`
+    (torchcodec where its audio decoder works, else PyAV) for the containers
     neither reads. Only FFmpeg refusing the file blames the upload (a 400, see
-    :func:`decoding_upload`); no torchcodec, no FFmpeg or a failed allocation
-    is the server's error. The two library decoders stop just past
-    ``MAX_AUDIO_SECONDS`` and refuse a longer file with
+    :func:`decoding_upload`); no FFmpeg decoder or a failed allocation is the
+    server's error. The library decoders stop just past ``MAX_AUDIO_SECONDS``
+    and refuse a longer file with
     :class:`~mstar.api_server.media_io.AudioTooLongError`, whatever its header
     declares."""
     try:
@@ -72,9 +73,9 @@ def decode_file(path: str) -> tuple[torch.Tensor, int]:
         try:
             return _decode_pcm_wav(path)
         except ValueError as exc:
-            logger.debug("the WAV reader could not decode %s (%s); trying torchcodec", path, exc)
+            logger.debug("the WAV reader could not decode %s (%s); trying FFmpeg", path, exc)
     with decoding_upload(path, "the audio", ffmpeg=True):
-        samples = torchcodec_samples_capped(path, MAX_AUDIO_SECONDS)
+        samples = media_samples_capped(path, MAX_AUDIO_SECONDS)
     data = samples.data  # (channels, time)
     data = data[0] if data.shape[0] == 1 else data.transpose(0, 1).contiguous()
     return data.float(), int(samples.sample_rate)

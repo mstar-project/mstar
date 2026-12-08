@@ -217,26 +217,42 @@ def _allocate(*args, **kwargs):
 def _torchcodec(monkeypatch, decoder, ffmpeg_major_version=7):
     """A torchcodec that imports and decodes with ``decoder``. One whose
     ``ffmpeg_major_version`` is None found no FFmpeg (0.16 imports without it)."""
+    from mstar.model.components import media_io
+
+    def audio_decoder(source, *args, **kwargs):
+        # Pass media_io's tiny-WAV startup probe when torchcodec has FFmpeg, so
+        # _decoders() selects _TorchcodecAudio and uploads reach ``decoder``.
+        if ffmpeg_major_version is not None and isinstance(source, bytes):
+            return SimpleNamespace(get_all_samples=lambda: SimpleNamespace(data=torch.zeros(1, 1), sample_rate=16000))
+        return decoder(source, *args, **kwargs)
+
     decoders = types.ModuleType("torchcodec.decoders")
-    decoders.AudioDecoder = decoders.VideoDecoder = decoder
+    decoders.AudioDecoder = audio_decoder
+    decoders.VideoDecoder = decoder
     package = types.ModuleType("torchcodec")
     package.decoders, package.ffmpeg_major_version = decoders, ffmpeg_major_version
     monkeypatch.setitem(sys.modules, "torchcodec", package)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", decoders)
+    media_io._decoders.cache_clear()
 
 
 def _no_ffmpeg_at_import(monkeypatch, tmp_path):
-    """torchcodec 0.10 and earlier without FFmpeg: every import raises."""
+    """torchcodec 0.10 and earlier without FFmpeg (and no PyAV fallback): every import raises."""
+    from mstar.model.components import media_io
+
     package = tmp_path / "site" / "torchcodec"
     package.mkdir(parents=True)
     (package / "__init__.py").write_text('raise RuntimeError("Could not load libtorchcodec")\n')
     monkeypatch.syspath_prepend(str(tmp_path / "site"))
     for name in ("torchcodec", "torchcodec.decoders"):
         monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, "av", None)
+    media_io._decoders.cache_clear()
 
 
 def _no_ffmpeg_at_decode(monkeypatch, tmp_path):
     _torchcodec(monkeypatch, _refuse, ffmpeg_major_version=None)
+    monkeypatch.setitem(sys.modules, "av", None)
 
 
 def _allocation_fails(monkeypatch, tmp_path):

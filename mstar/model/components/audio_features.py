@@ -451,14 +451,14 @@ def check_nemo_preprocessor(preprocessor: dict[str, Any], **model_settings: Any)
 def _decode(path: str, sample_rate: int, max_seconds: float) -> tuple[torch.Tensor, int]:
     """The waveform and its rate: libsndfile at the file's own rate, else
     FFmpeg, which decodes straight to ``sample_rate``."""
-    from mstar.api_server.media_io import AudioRefusedError, decode_torchcodec_capped, read_soundfile_capped
+    from mstar.api_server.media_io import AudioRefusedError, decode_media_capped, read_soundfile_capped
 
     try:
         audio, sr = read_soundfile_capped(path, max_seconds)
     except AudioRefusedError:
         raise
     except Exception:  # noqa: BLE001 — not a libsndfile container; try FFmpeg
-        return decode_torchcodec_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
+        return decode_media_capped(path, sample_rate, max_seconds).to(torch.float32), sample_rate
     return torch.from_numpy(audio), sr
 
 
@@ -497,9 +497,9 @@ def speech_file_rate(path: str) -> int | None:
     except Exception:  # noqa: BLE001 — not a libsndfile container; ask FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.model.components.media_io import audio_header
 
-        rate = AudioDecoder(path).metadata.sample_rate
+        rate = audio_header(path).sample_rate
     except Exception:  # noqa: BLE001 — undecodable: the decode reports it
         return None
     return None if rate is None else int(rate)

@@ -157,6 +157,7 @@ dynamo = [
 # MiniCPM-o 4.5: the voice-prompt tokenizer and speaker encoder load from the
 # checkpoint's ONNX files without onnxruntime, as CosyVoice3's do.
 minicpm_o = [
+    "av>=19",
     "flashinfer-python>=0.6.14",
     "huggingface-hub",
     "Pillow>=12.3.0",
@@ -168,6 +169,7 @@ minicpm_o = [
 ]
 
 bagel = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
@@ -182,6 +184,7 @@ bagel = [
 ]
 
 bagel_xpu = [
+    "av>=19",
     "einops",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
@@ -218,6 +221,7 @@ cosmos3 = [
 ]
 
 qwen3_omni = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
@@ -282,6 +286,7 @@ kokoro = [
 # resemble-perth 1.0.1 (the latest) imports pkg_resources, which setuptools 82
 # removed; without it the package hides its watermarker.
 chatterbox = [
+    "av>=19",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "librosa",
@@ -304,6 +309,7 @@ chatterbox_multilingual = [
 # torchcodec as the fallback); the speech tokenizer and speaker encoder load from
 # the checkpoint's ONNX files without onnxruntime.
 cosyvoice3 = [
+    "av>=19",
     "flashinfer-python>=0.6.14",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
@@ -343,6 +349,7 @@ pi05 = [
 ]
 
 vjepa2 = [
+    "av>=19",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
     "safetensors",
@@ -416,6 +423,7 @@ flux2_klein = [
 ]
 
 vjepa2_ac = [
+    "av>=19",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",
@@ -425,6 +433,7 @@ vjepa2_ac = [
 
 # ASR models: Whisper-large-v3, Higgs Audio
 asr = [
+    "av>=19",
     "einops",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
@@ -446,6 +455,7 @@ asr = [
 
 # GLM-5.x
 glm = [
+    "av>=19",
     "flashinfer-python==0.7.2",
     "huggingface-hub",
     "mooncake-transfer-engine>=0.3.13.post1",

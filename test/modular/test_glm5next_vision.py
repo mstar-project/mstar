@@ -454,7 +454,7 @@ def test_a_video_too_short_for_a_frame_is_refused(tmp_path, monkeypatch):
         raise AssertionError("decoded a video with no frame to sample")
 
     monkeypatch.setattr(transformers.video_utils, "load_video", load_video)
-    monkeypatch.setattr(video_mod, "ffmpeg_unavailable", lambda: None)
+    monkeypatch.setattr(video_mod, "torchcodec_unavailable", lambda: None)
     clip = tmp_path / "clip.mp4"
     clip.write_bytes(b"\0")
     model = _model()

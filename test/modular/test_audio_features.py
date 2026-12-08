@@ -281,6 +281,8 @@ def test_a_decode_failure_blames_the_upload_only_where_ffmpeg_loads(monkeypatch,
         torchcodec.ffmpeg_major_version = None if ffmpeg == "no libraries" else 7
     monkeypatch.setitem(sys.modules, "torchcodec", torchcodec)
     monkeypatch.setitem(sys.modules, "torchcodec.decoders", None if ffmpeg == "import fails" else decoders)
+    # without torchcodec's FFmpeg the decoder falls back to PyAV: no fallback here either
+    monkeypatch.setitem(sys.modules, "av", None)
     monkeypatch.setattr(audio_features, "_decode", refuse)
     upload = tmp_path / "x.m4a"
     upload.write_bytes(b"")

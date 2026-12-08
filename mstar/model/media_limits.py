@@ -188,7 +188,7 @@ def check_file_counts(counts: dict[str, int], model_limits: dict[str, int]) -> N
             )
 
 
-def ffmpeg_unavailable() -> str | None:
+def torchcodec_unavailable() -> str | None:
     """Why torchcodec can't decode in this process, or None if it can."""
     try:
         import torchcodec
@@ -200,6 +200,19 @@ def ffmpeg_unavailable() -> str | None:
     # ffmpeg_major_version, and has already raised above)
     if getattr(torchcodec, "ffmpeg_major_version", 0) is None:
         return "it found no FFmpeg shared libraries"
+    return None
+
+
+def ffmpeg_unavailable() -> str | None:
+    """Why no FFmpeg-backed decoder (torchcodec or PyAV) can decode in this
+    process, or None if one can."""
+    reason = torchcodec_unavailable()
+    if reason is None:
+        return None
+    try:
+        import av  # noqa: F401
+    except (ImportError, RuntimeError, OSError):
+        return reason
     return None
 
 
@@ -258,19 +271,20 @@ _MIN_SAMPLE_BITS = 4
 def probe_audio_seconds(filepath: str) -> float | None:
     """The duration an audio file's header declares, or None when it declares
     none (a sample count of 0 or libsndfile's "unknown" value) or neither
-    soundfile nor torchcodec can read it."""
+    soundfile nor the loaders' FFmpeg decoders (torchcodec, else PyAV) can
+    read it."""
     try:
         import soundfile
 
         info = soundfile.info(filepath)
         if 0 < info.frames < UNKNOWN_FRAMES and info.samplerate:
             return info.frames / info.samplerate
-    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try torchcodec
+    except Exception:  # noqa: BLE001, S110 -- not a libsndfile container: try FFmpeg
         pass
     try:
-        from torchcodec.decoders import AudioDecoder
+        from mstar.model.components import media_io
 
-        seconds = AudioDecoder(filepath).metadata.duration_seconds_from_header
+        seconds = media_io.audio_header(filepath).duration
         if seconds:
             return float(seconds)
     except Exception:  # noqa: BLE001, S110 -- unreadable: the model's loader reports it

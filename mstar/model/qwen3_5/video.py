@@ -18,7 +18,7 @@ from typing import NamedTuple
 
 import torch
 
-from mstar.model.media_limits import VideoBudget, decoding_upload, ffmpeg_unavailable
+from mstar.model.media_limits import VideoBudget, decoding_upload, torchcodec_unavailable
 
 
 class SampledVideo(NamedTuple):
@@ -60,13 +60,13 @@ def sample_video(path: str, video_processor, name: str = "Qwen3.5") -> SampledVi
         from transformers.video_utils import load_video
     except ImportError as exc:
         raise RuntimeError(f"{name} video input needs transformers: {exc}") from exc
-    if reason := ffmpeg_unavailable():
+    if reason := torchcodec_unavailable():
         raise RuntimeError(
             f"{name} video input needs torchcodec with FFmpeg, the decoder "
             f"transformers uses; {reason}"
         )
 
-    from mstar.model.base import video_metadata_dict
+    from mstar.model.components.media_io import video_metadata_dict
 
     budget = VideoBudget()
 

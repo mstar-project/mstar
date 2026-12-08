@@ -35,8 +35,8 @@ from mstar.model.multimodal import (
 )
 from mstar.model.qwen3_5.video import (
     expand_video_pads,
-    ffmpeg_unavailable,
     group_timestamps,
+    torchcodec_unavailable,
 )
 
 transformers = pytest.importorskip("transformers")
@@ -213,7 +213,7 @@ def sampled(video: torch.Tensor, fps: float, video_processor) -> tuple[torch.Ten
     (`test_mp4_matches_processor` checks the decode itself)."""
     from transformers.video_utils import VideoMetadata
 
-    from mstar.model.base import video_metadata_dict
+    from mstar.model.components.media_io import video_metadata_dict
 
     metadata = VideoMetadata(total_num_frames=video.shape[0], fps=fps)
     indices = video_processor.sample_frames(
@@ -452,7 +452,7 @@ def test_vision_walk_matches_get_rope_index(model, processor, rope_model, layout
 def test_mp4_matches_processor(model, processor, tmp_path):
     """The decode itself: an mp4 through `load_video`, against the processor
     reading the same file."""
-    if reason := ffmpeg_unavailable():
+    if reason := torchcodec_unavailable():
         pytest.skip(f"torchcodec with FFmpeg is the decoder under test; {reason}")
     av = pytest.importorskip("av")
 
@@ -696,7 +696,7 @@ def test_a_bad_layout_is_refused_before_the_video_is_preprocessed(model, monkeyp
 def test_an_undecodable_video_is_a_client_error(model, tmp_path):
     """A corrupt upload is the client's input: ValueError (a 400), not the
     decoder's RuntimeError (a 500)."""
-    if reason := ffmpeg_unavailable():
+    if reason := torchcodec_unavailable():
         pytest.skip(f"torchcodec with FFmpeg is the decoder under test; {reason}")
     from mstar.model.qwen3_5.video import sample_video
 
@@ -724,7 +724,7 @@ def _header_only_loader(monkeypatch, height, width, total=600, fps=30.0) -> list
         return torch.zeros(len(indices), 3, 1, 1, dtype=torch.uint8), metadata
 
     monkeypatch.setattr(video_utils, "load_video", load_video)
-    monkeypatch.setattr(video_module, "ffmpeg_unavailable", lambda: None)
+    monkeypatch.setattr(video_module, "torchcodec_unavailable", lambda: None)
     return decoded
 
 
