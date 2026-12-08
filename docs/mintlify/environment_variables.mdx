@@ -180,6 +180,7 @@ These values describe one launch. The launcher supplies them to its child proces
 | `MSTAR_WS_MAX_BYTES` | the body limit | The largest WebSocket message `mstar-server` reads, in bytes: the config's `ws_max_message_mb`. |
 | `MSTAR_CLIENT_STREAMS` | `[]` | The model's client streams, as JSON: on `/generate/ws` a request to a model with any is a live call. |
 | `MSTAR_REALTIME` | unset | What `mstar-server`'s `/v1/realtime` runs with, as JSON. |
+| `MSTAR_CHAT_TEMPLATE` | unset | What `mstar-server`'s GLM chat needs of the model's chat template, as JSON: whether the model always reasons, the `chat_template_kwargs` keys the template reads, and the prompt limit that caps a chat. The launcher sets it from `chat_template_facts` for `glm52` and `glm5_next`, and `mstar-server` exits at startup without it. |
 
 </Accordion>
 
