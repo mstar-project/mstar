@@ -24,8 +24,14 @@ from mstar.engine.resources.kv import manager as manager_mod
 from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, opening_prefix_caches
 from mstar.engine.resources.kv.keys import chain
 from mstar.engine.resources.kv.manager import KVManager
-from mstar.engine.resources.linear_attn.config import LinearAttnConfig, LinearAttnSpec, LinearAttnVariant
+from mstar.engine.resources.linear_attn.config import (
+    LinearAttnBackend,
+    LinearAttnConfig,
+    LinearAttnSpec,
+    LinearAttnVariant,
+)
 from mstar.engine.resources.linear_attn.gdn import GDNManager
+from mstar.engine.resources.linear_attn.gdn_kernels import FlashInferGDNKernels
 from mstar.engine.resources.recurrent.config import (
     DeltaNetGeometry,
     RecurrentBlockConfig,
@@ -380,8 +386,11 @@ def _specs(prefix_slots: int) -> dict[str, NodeResourceSpec]:
             page_size=PAGE, prefix_cache_salt="a salt", prefix_cache_tp=True,
         )),
         "state": RecurrentStateSpec(resource_key="state", nodes={"LLM"}, config=state),
+        # FlashInfer's kernels keep the state checkpoints these cases open caches over.
+        # Under AUTO an AMD GPU picks AITER's, which refuse them, so the node stays shut
+        # (test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore).
         "gdn": LinearAttnSpec(resource_key="gdn", nodes={"LLM"}, config=LinearAttnConfig(
-            recurrent_state="state", variant=LinearAttnVariant.GDN,
+            recurrent_state="state", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     }
 
@@ -435,8 +444,9 @@ def _pool_specs(
             num_layers=1, blocks={"state": RecurrentBlockConfig(shape=(3,), dtype=torch.float32)},
             max_slots=4, prefix_slots=prefix_slots, kv_cache=kv_cache,
         )),
+        # pinned as in _specs: AUTO on an AMD GPU refuses the checkpoints
         LinearAttnSpec(resource_key=f"gdn{suffix}", nodes=nodes, config=LinearAttnConfig(
-            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN,
+            recurrent_state=f"state{suffix}", variant=LinearAttnVariant.GDN, backend=LinearAttnBackend.FLASHINFER,
         )),
     ]
 
@@ -1046,6 +1056,7 @@ def _gdn() -> tuple[GDNManager, list[tuple]]:
         ),
         geometry=DeltaNetGeometry(num_k_heads=1, num_v_heads=1, head_k_dim=2, head_v_dim=2, conv_kernel_size=2),
         num_layers=1, state_dtype=torch.float32, has_sink=True, device=torch.device("cpu"),
+        kernels=FlashInferGDNKernels(sm_scale=None, qk_l2norm=True, has_sink=True),
     )
     gdn.bind_dependencies({"state": _StubKeyedWalks({WALK})})
     gdn.build_accelerator_graph_buffers([], max_bs=1, max_seq_len=8 * PAGE)
@@ -1087,3 +1098,13 @@ def test_an_eager_prefill_writes_the_checkpoint_buffer_the_graphs_share():
     _plan_gdn(gdn, WALK, 2 * PAGE, captured=True)
     _plan_gdn(gdn, WALK, 6 * PAGE, snapshots=(SnapshotTarget(0, 5 * PAGE, 1),))
     assert plans[1][5] is plans[0][5], "the eager step allocated checkpoints of its own"
+
+
+@pytest.mark.parametrize("refusal", [None, "the kernels keep no state checkpoints"])
+def test_the_engine_keeps_a_node_shut_over_a_resource_that_refuses_to_restore(monkeypatch, refusal):
+    """The same refusal from the spec, before any resource is built: the GDN layer over the pool
+    can't restore a hit, so the pool and the KV cache on its node both stay shut."""
+    specs = _specs(2)
+    monkeypatch.setattr(LinearAttnSpec, "restore_refusal", lambda self: refusal)
+    opened = opening_prefix_caches(specs.values(), {"LLM": 1}, checkpoint_named=True)
+    assert opened == (set() if refusal else {"kv", "state"})
