@@ -123,6 +123,21 @@ def test_the_triton_scatter_stores_exactly_the_bytes_fp8kv_quantize_gives(heads,
     assert torch.equal(stored_v, expected_v), f"{int((stored_v != expected_v).sum())} V bytes differ from the rule"
 
 
+def test_a_pool_of_full_and_sliding_layers_stores_each_layer_with_its_own_scales():
+    cfg = PagedKVConfig(num_layers=LAYERS, num_kv_heads=2, head_dim=16, max_seq_len=64, max_num_pages=PAGES,
+                        page_size=PAGE)
+    cfg.keep_window(PAGE, (1,))
+    assert len(cfg.groups) == 2
+    fmt = _fp8(2)
+    cache = KVCache(cfg, torch.device("cpu"), format=fmt)
+    k, v = _edges(5, 2, 16), _edges(5, 2, 16).flip(0)
+    page, slot = torch.tensor([1, 1, 1, 2, 2]), torch.tensor([0, 1, 3, 0, 2])
+    for layer in range(LAYERS):
+        cache.write_tokens(layer, k, v, page, slot)
+        stored = _stored_bytes(cache, layer, page, slot)
+        assert all(map(torch.equal, stored, _quantized_bytes(fmt, k, v, layer))), f"layer {layer} took other scales"
+
+
 # Qwen3's fused norm, RoPE and KV write
 
 HEADS, DIM, TOKENS = 2, 8, 3

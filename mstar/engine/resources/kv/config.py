@@ -424,19 +424,33 @@ class PagedKVConfig(KVConfig):
                 pass
         return placed
 
-    # the formats an NHD pool of one group stores, checked at import like every list of formats
+    # the formats NHD pages store, checked at import like every list of formats
     _NHD_FORMATS = require_format_names({*PLAIN_FORMATS, "fp8_e4m3"}, "PagedKVConfig.storable_formats")
 
     def storable_formats(self, sp: int) -> frozenset[str]:
-        """The formats this pool's pages can store on a node of ``sp`` SP ranks, once `derive` has set its groups.
+        """The formats this pool's pages can store on a node of ``sp`` SP ranks.
 
-        A quantized format needs NHD pages of one group whose KV heads split over TP alone, since each rank takes its
-        TP rank's scale rows: a node of one SP rank, or a pool that places positions over the SP ranks
-        (``context_parallel``).
+        A quantized format needs NHD pages whose KV heads split over TP alone, since each rank takes its TP rank's
+        scale rows. They do on a node of one SP rank, or on a pool that places positions over the SP ranks
+        (``context_parallel``). Aux planes are written in the stored dtype with no scale, so a pool with them stores
+        plain formats only.
         """
-        if self.layout == KVLayout.NHD and len(self.groups) == 1 and (sp == 1 or self.context_parallel):
+        if self.layout == KVLayout.NHD and not self.aux_planes and (sp == 1 or self.context_parallel):
             return self._NHD_FORMATS
         return frozenset(PLAIN_FORMATS)
+
+    def unstorable(self, sp: int) -> str | None:
+        """Why this pool's pages can't store its ``quant`` format on a node of ``sp`` SP ranks, or None when they
+        can. Validation and the build both ask it."""
+        if self.quant is None or self.quant.format in (storable := self.storable_formats(sp)):
+            return None
+        pages = f"{self.layout.value} pages" + (" with aux planes" if self.aux_planes else "")
+        if sp > 1:
+            pages += f" stored {'by position' if self.context_parallel else 'by head'} over {sp} SP ranks"
+        return (
+            f"quant stores the pool in {self.quant.format}, which its {pages} don't store. They store "
+            f"{', '.join(sorted(storable))}"
+        )
 
     def _set_dtype(self, dtype: str | torch.dtype) -> None:
         dtype = parse_yaml_dtype(dtype)

@@ -663,12 +663,10 @@ class KVManager(AttentionResource):
         if cfg.quant is None:
             fmt = PlainKV(dtype)
         else:
+            if refusal := cfg.unstorable(1 if joint_comm_group is None else joint_comm_group.sp_group.world_size):
+                raise ValueError(f"KV {name}: {refusal}")
             tp_size, rank = (1, 0) if joint_comm_group is None else (
                 joint_comm_group.tp_group.world_size, joint_comm_group.tp_group.rank,
-            )
-            assert cfg._head_shards in (None, tp_size), (
-                f"KV {name}: each rank of a quantized pool takes its TP rank's scale rows, so the pool's heads must "
-                f"split over TP alone, and they split {cfg._head_shards} ways over {tp_size} TP ranks"
             )
             fmt = KV_FORMATS[cfg.quant.format](cfg.quant, tp_size, rank, device)
         self.kv_cache = KVCache(cfg, device, format=fmt, placement=placement)

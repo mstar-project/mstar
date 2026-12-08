@@ -211,22 +211,18 @@ def _unknown_prefix_walks(model: Model) -> Iterator[str]:
 def kv_format_problems(
     specs: Sequence[NodeResourceSpec], declared: Collection[str], sp_sizes: Mapping[str, int],
 ) -> list[str]:
-    """Why each quantized pool in ``specs`` can't take its format. Each owner answers: `paged_pools` whether an Array
-    declares the pool (``declared``), the pool's layout whether its pages store the format on the SP ranks of its
-    nodes (``sp_sizes``, by node), and `kv_formats` each resource over it."""
+    """Why each quantized pool in ``specs`` can't take its format: no Array declares it (``declared``, from
+    `paged_pools`), its pages can't store the format on its nodes' SP ranks (``sp_sizes``, by node), or a resource
+    over it doesn't read the format (`NodeResourceSpec.kv_formats`)."""
     problems = []
     for pool in quantized_pools(specs):
         key, cfg = pool.resource_key, pool.config
         asks = f"resources.{key}: quant stores the pool in {cfg.quant.format}"
         if key not in declared:
             problems.append(f"{asks}, and only a pool a state-contract Array declares can be quantized, so that "
-                            "every write and read goes through its format; this one is declared by hand")
-        sp = max((sp_sizes.get(node, 1) for node in pool.nodes), default=1)
-        if cfg.quant.format not in (storable := cfg.storable_formats(sp)):
-            pages = f"{cfg.layout.value} pages" + (f" in {len(cfg.groups)} groups" if len(cfg.groups) > 1 else "")
-            if sp > 1:
-                pages += f" stored {pool.storage.replace('_', ' ')} over {sp} SP ranks"
-            problems.append(f"{asks}, which its {pages} don't store; they store {', '.join(sorted(storable))}")
+                            "every write and read goes through its format. This one is declared by hand")
+        if refusal := cfg.unstorable(max((sp_sizes.get(node, 1) for node in pool.nodes), default=1)):
+            problems.append(f"resources.{key}: {refusal}")
         for spec in specs:
             if key in spec.depends_on() and (formats := spec.kv_formats(cfg)) is not None:
                 if cfg.quant.format not in formats:

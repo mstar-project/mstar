@@ -14,7 +14,7 @@ from safetensors.torch import save_file
 from test_validate_deployment import _cfg, _paged_llm, _refused
 
 from mstar.engine.resources.kv import manager as manager_mod
-from mstar.engine.resources.kv.config import KVSpec, PagedKVConfig, quant_digests
+from mstar.engine.resources.kv.config import KVLayout, KVSpec, PagedKVConfig, quant_digests
 from mstar.engine.resources.kv.format import Fp8KV, PlainKV
 from mstar.engine.resources.kv.keys import fingerprint
 from mstar.engine.resources.kv.manager import KVManager
@@ -126,6 +126,16 @@ def test_a_quantized_pool_stores_fp8_under_its_digest_and_a_plain_one_stores_its
     assert static.kv_cache.format.k_scale.tolist() == [[0.5] * HEADS] * LAYERS
     roots = {plain.fingerprint(), unit.fingerprint(), static.fingerprint()}
     assert len(roots) == 3, "pools that store different bytes would share prefix pages"
+
+
+def test_a_pool_whose_pages_cant_store_its_format_is_refused_where_it_is_built(monkeypatch):
+    """The build asks what validation asks, so an MLA pool never writes e4m3 with no scale, which stores NaN past
+    448."""
+    cfg = PagedKVConfig(num_layers=LAYERS, num_kv_heads=1, head_dim=12, max_seq_len=64, max_num_pages=4, page_size=16,
+                        layout=KVLayout.MLA, kv_lora_rank=8, qk_rope_head_dim=4)
+    cfg.apply_yaml_overrides(quant={"format": "fp8_e4m3"})
+    with pytest.raises(ValueError, match=r"KV kv: quant stores the pool in fp8_e4m3, which its MLA pages don't store"):
+        _kv(cfg, monkeypatch)
 
 
 def test_a_worker_whose_scales_file_changed_since_the_conductor_read_it_refuses_before_it_builds(tmp_path, monkeypatch):
