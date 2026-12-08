@@ -553,7 +553,7 @@ class LTX25Model(Model):
                 compile_transformer=self.compile_transformer, compile_eager_rounding=self.compile_eager_rounding,
                 max_batch_size=self.max_batch_size, capture_buckets=self.capture_buckets(),
                 capture_batch_sizes=self.capture_batch_sizes,
-                linears=quantize_at_load(transformer, self.linear_settings, groups=(tp_group,)),
+                linears=quantize_at_load(transformer, self.linear_settings),
                 # one capture serves every walk: the dit's step is the same in each, and the
                 # refine walks read their extra inputs only when seeding
                 replay_walks={

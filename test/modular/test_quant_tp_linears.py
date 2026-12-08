@@ -193,7 +193,7 @@ def test_the_node_policy_leaves_a_twins_scales_fp32():
     assert root.proj.weight_scale_inv.dtype is torch.float32 and root.proj.bias.dtype is torch.bfloat16
 
 
-def test_a_step_schedules_bf16_copy_shares_the_ranks_group(monkeypatch):
+def test_a_step_schedules_bf16_copy_shares_the_ranks_group_without_being_told_it(monkeypatch):
     monkeypatch.setattr(Fp8BlockFormat, "unavailable_reason", lambda self, device: None)
     declaration = QuantizableLinears(candidates=("proj",), keep_bf16=(), formats=frozenset({"fp8_block"}))
     settings = check_linear_kwargs(declaration, "fp8_block", None, 1, "test")
@@ -202,7 +202,7 @@ def test_a_step_schedules_bf16_copy_shares_the_ranks_group(monkeypatch):
         root = _loaded("row", group)
         with pytest.raises(TypeError):
             copy.deepcopy(root)  # the group's barrier holds a lock
-        applied = quantize_at_load(root, settings, groups=(group,))
+        applied = quantize_at_load(root, settings)
         return applied.bf16_twin.proj.comm_group is group and type(applied.bf16_twin.proj) is RowParallelLinear
 
     assert run_ranks(2, at_rank) == [True, True], "the bf16 twin needs the rank's own group for its all-reduce"
