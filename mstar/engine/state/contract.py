@@ -249,9 +249,11 @@ class BlockCausal(Mask):
 
 @dataclass(frozen=True)
 class Selected(Mask):
-    """Sees the positions ``selected`` names for q's row that are at most q. ``selected`` is (tokens, n) int32, -1 where
-    a row names fewer than n, and no position twice in a row. With ``selected`` None it sees what `Causal` sees. ``of``
-    names the array whose `TopK` read picks the positions, which holds an entry at each of this array's positions."""
+    """Sees the positions ``selected`` picks for q's row that are at most q. ``selected`` is what the `TopK` or
+    `KPoolTopK` read of the array ``of`` names returned, (tokens, n) int32, -1 where a row picks fewer than n, and no
+    position twice in a row; with ``selected`` None it sees what `Causal` sees. The picks are opaque: only this read
+    interprets them, so the model passes them through unchanged. The array ``of`` names holds an entry at each of this
+    array's positions."""
 
     uses_query_position = True
     sees_step_whole = False
@@ -356,9 +358,9 @@ class LatentAttend(Op):
 @dataclass(frozen=True)
 class TopK(Op):
     """DSA's indexer. Query row t scores each reached entry by the sum over heads h of ``weights[t, h] * relu(q[t, h] .
-    k)``, in fp32, and returns the positions of its ``count`` best, (tokens, count) int32, best first, ties to the
-    earlier position, -1 past the entries it reaches. ``q`` is (tokens, heads, head_dim), ``weights`` (tokens, heads).
-    Another score is another op."""
+    k)``, in fp32, and picks its ``count`` best, (tokens, count) int32, ties to the earlier position, -1 past the
+    entries it reaches. The picks are opaque, the input of the `Selected` read that names this array. ``q`` is (tokens,
+    heads, head_dim), ``weights`` (tokens, heads). Another score is another op."""
 
     reads = ("k",)
     count: int
@@ -373,6 +375,46 @@ class TopK(Op):
         if len(k.shape) != 1 or k.shard is not None:
             raise ValueError(f"{where}: TopK needs entry field k 1-D and unsharded, since every head scores it, and it "
                              f"is {k.shape} with shard {k.shard}")
+
+
+@dataclass(frozen=True)
+class KPoolTopK(Op):
+    """GLM-5.3's k-pool indexer, which scores pools of ``pool`` consecutive entries from position 0. A complete pool's
+    key is the sum of its members' ``k`` weighted, per channel, by the softmax over the members of their ``gate`` plus
+    the layer's ``prior``, a learned (pool, head_dim) tensor `add` takes beside the entry's fields, as `read` takes
+    ``weights``, the softmax in fp32. Query row t scores each complete pool it reaches by the sum over heads h of
+    ``weights[t, h] * relu(q[t, h] . key)``, in fp32, keeps its ``count // pool`` best, ties to the earlier pool, and
+    picks their members, then the entries of the incomplete pool it ends in, which it always picks. A row that reaches
+    no more than ``count // pool`` complete pools picks every entry it reaches. ``q`` is (tokens, heads, head_dim),
+    ``weights`` (tokens, heads).
+
+    The read returns (tokens, count + pool - 1) int32 picks, -1 past each row's, opaque like `TopK`'s: the input of the
+    `Selected` read that names this array."""
+
+    reads = ("k", "gate")
+    count: int
+    _: KW_ONLY
+    heads: int
+    pool: int
+
+    def check(self, where: str, entry: Entry) -> None:
+        for name in ("count", "heads"):
+            if not _is_positive(getattr(self, name)):
+                raise ValueError(f"{where}.{name} must be a positive int, got {getattr(self, name)!r}")
+        if not _is_positive(self.pool) or self.pool < 2:
+            raise ValueError(f"{where}.pool must be an int of at least 2, since a pool of 1 scores each entry's own "
+                             f"key, which is TopK; got {self.pool!r}")
+        if self.count % self.pool:
+            raise ValueError(f"{where}.count {self.count} must be a multiple of pool {self.pool}, since it picks whole "
+                             "pools")
+        k, gate = entry.tensors["k"], entry.tensors["gate"]
+        for name, tensor in (("k", k), ("gate", gate)):
+            if len(tensor.shape) != 1 or tensor.shard is not None:
+                raise ValueError(f"{where}: KPoolTopK needs entry field {name} 1-D and unsharded, since every head "
+                                 f"scores the pools, and it is {tensor.shape} with shard {tensor.shard}")
+        if gate.shape != k.shape or gate.dtype != k.dtype:
+            raise ValueError(f"{where}: KPoolTopK needs gate of k's shape and dtype, one weight per channel, and they "
+                             f"are {gate.shape} {gate.dtype} and {k.shape} {k.dtype}")
 
 
 @dataclass(frozen=True, kw_only=True)

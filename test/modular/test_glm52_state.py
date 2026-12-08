@@ -1,5 +1,6 @@
 """GLM-5.2 on the state contract, against ``main``'s hand-written resources: the specs its declarations
-build are ``main``'s but for three named differences, ``process_prompt`` lays out the latent array and the
+build are ``main``'s but for three named differences (and #392's paged DSA under ``dsa_long_context``),
+``process_prompt`` lays out the latent array and the
 seed, the prompt length rides the walk's step metadata, and a verify step's count edge cuts the verdict as
 ``main``'s per-request counters did and reaches the step speculated after it."""
 from __future__ import annotations
@@ -24,12 +25,15 @@ from mstar.engine.resources import (
     PositionSpec,
     SamplerSpec,
 )
+from mstar.engine.resources.dsa.config import INDEX_PLANES
+from mstar.engine.resources.kv.config import AuxPlanes
 from mstar.engine.resources.position.config import PositionConfig
 from mstar.engine.resources.step import StepContext
 from mstar.engine.state.adapters import node_resources
 from mstar.engine.state.calls import SamplerHandle
 from mstar.engine.state.contract import Sampler
 from mstar.model.base import serving_resources
+from mstar.model.glm52.components.indexer import is_full_indexer_layer
 from mstar.model.glm52.config import INDEX_KEYS, KV, MTP_SEED, PROMPT_LEN, SAMPLER, Glm52ModelConfig
 from mstar.model.glm52.glm52_model import Glm52Model
 from mstar.model.glm52.submodules import Glm52LLMSubmodule
@@ -83,7 +87,13 @@ def _main_specs(model: Glm52Model) -> list:
                     enable_min_p=bool(model.sampling_defaults.get("min_p"))),
     ]
     if cfg.dsa_long_context:
-        specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(kv_cache="kv", topk=cfg.index_topk)))
+        # #392's paged DSA, where main kept the keys in per-request buffers: they sit on the latent pool's pages, a
+        # plane per FULL layer, and the resource attends at the MLA's scale, densely while no row reaches index_topk
+        full = [i for i in range(cfg.num_hidden_layers) if is_full_indexer_layer(cfg, i)]
+        kv.aux_planes = {INDEX_PLANES: AuxPlanes(num_layers=len(full), width=cfg.index_head_dim)}
+        specs.append(DSASpec(resource_key="dsa", nodes=nodes, config=DSAConfig(
+            kv_cache="kv", topk=cfg.index_topk, sm_scale=cfg.softmax_scale, dense_below_topk=True,
+            index_head_dim=cfg.index_head_dim, index_heads=cfg.index_n_heads)))
     return specs
 
 

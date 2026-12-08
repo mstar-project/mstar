@@ -619,12 +619,23 @@ class KVManager(AttentionResource):
         host_allowance: StepAllowance | None = None,
     ):
         self.config = cfg
+        if cfg.aux_planes and cfg.cpu_offload_pages > 0:
+            # offload moves the KV tensor's pages alone (a KV retrieve refuses them too)
+            raise ValueError(f"KV {name}: aux_planes need cpu_offload_pages: 0")
+        if cfg.aux_planes and needs_remote_transfer:
+            # a retrieve from another instance moves the KV tensor's pages alone, so refuse here
+            # rather than on the first request's retrieve
+            raise ValueError(
+                f"KV {name}: a request's walks can read this pool from another instance (its nodes "
+                f"are placed apart, as prefill and decode), and a retrieve can't move its aux_planes "
+                f"{sorted(cfg.aux_planes)}; serve its walks from the same ranks (replicas are fine)"
+            )
         self._host_allowance = host_allowance
         if len(cfg.groups) > 1 and needs_remote_transfer:
             raise ValueError(
-                f"KV {name}: a node on another instance reads this pool (replicas, or walks "
-                "placed on other ranks), and this pool keeps only a window of some layers; serve "
-                "its nodes from one TP group"
+                f"KV {name}: a request's walks can read this pool from another instance (its nodes "
+                "are placed apart, as prefill and decode), and this pool keeps only a window of some "
+                "layers; serve its walks from the same ranks (replicas are fine)"
             )
         tp_cache = False
         # the cache is sized off the placement, and off the head counts `build` sharded
@@ -640,10 +651,10 @@ class KVManager(AttentionResource):
                 )
             if tp_cache and needs_remote_transfer:
                 raise ValueError(
-                    f"KV {name}: prefix_cache_tp needs this pool's nodes on one TP group. With more "
-                    "than one (replicas, or walks placed on other ranks) the pool counts as shared, "
-                    "and a read from another group would take pages outside rank 0's order. Serve "
-                    "the nodes from one group or set prefix_cache_tp to false."
+                    f"KV {name}: prefix_cache_tp needs a request's walks on one instance. With this "
+                    "pool's nodes placed apart (as prefill and decode) a read from another instance "
+                    "would take pages outside rank 0's order. Serve its walks from the same ranks "
+                    "(replicas are fine) or set prefix_cache_tp to false."
                 )
         self.kv_cache = KVCache(cfg, device, dtype, placement)
         self.name = name
@@ -5916,6 +5927,29 @@ class KVManager(AttentionResource):
         if layer_idx is None:
             layer_idx = self._default_layer_idx
         return self.kv_cache.layer_view(layer_idx)
+
+    @torch.compiler.disable
+    def aux_view(self, name: str, layer_idx: int) -> torch.Tensor:
+        """One layer of the aux planes ``name`` (``PagedKVConfig.aux_planes``):
+        [max_num_pages, page_size, width], addressed by the same pages as ``layer_view``."""
+        return self.kv_cache.aux_view(name, layer_idx)
+
+    @torch.compiler.disable
+    def write_aux(
+        self, name: str, rows: torch.Tensor, layer_idx: int, label: str=None,
+    ) -> None:
+        """Write per-token ``rows`` ([num_tokens, width]) into the aux planes ``name`` at
+        this step's planned slots, the ones ``write_kv`` writes."""
+        if label is None:
+            label = self._default_label
+        # a cache with aux planes has one group (KVCache refuses them beside sliding layers)
+        plan_state = self._current_plan_states[label, 0]
+        n = plan_state.total_tokens
+        self.kv_cache.write_aux(
+            name, layer_idx, rows[:n],
+            page_idx=plan_state.token_to_page[:n],
+            cache_idx=plan_state.token_to_cache[:n],
+        )
 
     @torch.compiler.disable
     def write_slots(self, label: str=None) -> tuple[torch.Tensor, torch.Tensor]:

@@ -712,8 +712,10 @@ def rope(
 
 
 def selects(h: ArrayHandle) -> bool:
-    """Whether some row of this step reaches more entries than ``h``'s `TopK` read picks, on the host. When none does,
-    each row's pick is its `Causal` reach, and the read can be skipped."""
+    """Whether this step picks through ``h``'s `TopK` read, on the host. An eager step does where some row reaches more
+    entries than the read picks; where none does, each row's pick is its `Causal` reach, and the read can be skipped. A
+    captured decode always picks, and a captured prefill does where its bucket holds more tokens than the read picks,
+    since a replay can't skip a read its capture ran."""
     h._check_open("selects")
     return h._selects()
 

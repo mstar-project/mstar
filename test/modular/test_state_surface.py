@@ -104,6 +104,11 @@ SNAPSHOT = {
         ["qk_l2norm", "KEYWORD_ONLY", 'True'],
         ["scale", "KEYWORD_ONLY", 'None'],
     ],
+    "KPoolTopK": [
+        ["count", "POSITIONAL_OR_KEYWORD", None],
+        ["heads", "KEYWORD_ONLY", None],
+        ["pool", "KEYWORD_ONLY", None],
+    ],
     "KVEntry": [
         ["heads", "KEYWORD_ONLY", None],
         ["head_dim", "KEYWORD_ONLY", None],

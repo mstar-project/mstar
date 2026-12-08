@@ -2,7 +2,6 @@
 decode across ``index_topk`` — over the real ``KVManager`` (MLA latent layout), MLA attention
 resource and DSA resource on CPU. The resource's own math is test_dsa_resource.py's.
 """
-import logging
 import sys
 import types
 from pathlib import Path
@@ -34,6 +33,7 @@ def _force_cpu_flashinfer(monkeypatch):
 
 from mstar.engine.resources import StepContext  # noqa: E402
 from mstar.engine.resources.attn.flashinfer_mla import flashinfer_mla_supports  # noqa: E402
+from mstar.engine.resources.dsa.config import INDEX_PLANES  # noqa: E402
 from mstar.engine.resources.dsa.manager import DSAManager  # noqa: E402
 from mstar.engine.state import sample  # noqa: E402
 from mstar.engine.state.analysis import state_declaration_problems  # noqa: E402
@@ -172,39 +172,14 @@ def test_reduced_variant_grows_trunk_for_mtp():
         Glm52MTPModule(m.config)  # the SHARED-slot guard no longer fires
 
 
-def test_long_context_offers_no_capture_and_the_runner_drops_one_offered(monkeypatch, caplog):
-    """Long context offers no capture config. One offered anyway is dropped, since every step holds the index
-    keys, which the DSA resource can't capture."""
-    import copy
-    from unittest.mock import Mock
-
-    from mstar.engine.accelerator_graph_runner import AcceleratorGraphRunner
-
+def test_long_context_offers_no_capture_though_the_dsa_resource_can_capture():
+    """Long context offers no capture config, which the model decides. The DSA resource itself can capture: it keeps
+    the index keys on the latents' pages and plans a captured step into its slot's buffers."""
     cfg = _longctx_reduced_cfg(topk=4)
     sub = Glm52LLMSubmodule(language_model=_build_absorbed_model(cfg, seed=0), config=cfg)
     assert sub.get_accelerator_graph_configs(torch.device("cpu")) == []
-    # the configs a capturing deployment offers, at long context's row limit
-    capturing = copy.copy(cfg)
-    capturing.dsa_long_context = False
-    capturing.index_topk = cfg.max_seq_len
-    offered = Glm52LLMSubmodule(language_model=sub.language_model, config=capturing).get_accelerator_graph_configs(
-        torch.device("cpu"))
-    assert offered
-    monkeypatch.setattr(sub, "get_accelerator_graph_configs", lambda *args, **kwargs: offered)
     resources, _ = build_cpu_resources(cfg)
-    bind_cpu_state(sub, cfg, resources)
-    for key, resource in resources.items():
-        if key != INDEX_KEYS:
-            monkeypatch.setattr(resource, "can_capture", lambda: True)
-    runner = AcceleratorGraphRunner(
-        submodule_name="LLM", submodule=sub, resources=resources, step_runner=Mock(),
-        device=torch.device("cpu"), autocast_dtype=None, joint_comm_group=SimpleNamespace(world_size=1),
-        num_slots=1, head_shards=1,
-    )
-    assert {spec.bucket.graph_walk for spec in runner._get_slot_specs()} == {"prefill", "decode"}
-    with caplog.at_level(logging.ERROR):
-        assert runner.prepare_for_capture() == []
-    assert f"resources cannot capture: ['{INDEX_KEYS}']" in caplog.text
+    assert resources[INDEX_KEYS].can_capture()
 
 
 # ---------------------------------------------------------------------------
@@ -350,13 +325,14 @@ def test_full_to_shared_threading_order(monkeypatch):
     assert trace[0][1] is picks[0]
     assert trace[1][1] is picks[0]
 
-    # FULL layer stored prompt + decode token; SHARED layer stored nothing.
-    assert dsa.keys.tokens("r0", 0) == 5
-    assert dsa.keys.tokens("r0", 1) == 0
-    assert driver.resources[KV]._streams["r0"]["main"].stored_len == 5
+    # the FULL layer's keys sit on the latents' pages, in a plane of its own; the SHARED layer has none
+    kv = driver.resources[KV]
+    assert kv.kv_cache.aux[INDEX_PLANES].shape[0] == 1
+    assert dsa.current().host.pos == [4]
+    assert kv._streams["r0"]["main"].stored_len == 5
 
     driver.runner.remove_request("r0")
-    assert dsa.keys.tracked_requests() == set()
+    assert "r0" not in kv._streams, "the keys free with the request's pages"
 
 
 # ---------------------------------------------------------------------------
@@ -381,11 +357,9 @@ def test_decode_across_topk_prefix_property_and_divergence():
     driver = _Driver(sub, cfg, page_size=4)  # the sparse steps span 3 pages
     assert not flashinfer_mla_supports(cfg.kv_lora_rank, cfg.qk_rope_head_dim)
     sparse_logits = _serve_steps(driver, prompt, decode)
-    dsa = driver.resources[INDEX_KEYS]
-    assert dsa.keys.tokens("r0", 0) == 3 + len(decode)
     assert driver.resources[KV]._streams["r0"]["main"].stored_len == 3 + len(decode)
     driver.runner.remove_request("r0")
-    assert dsa.keys.tracked_requests() == set()
+    assert "r0" not in driver.resources[KV]._streams
 
     cfg.index_topk = 512  # dense comparator: identity regime end to end
     driver2 = _Driver(sub, cfg, page_size=4)  # fresh cache, same weights

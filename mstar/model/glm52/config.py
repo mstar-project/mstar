@@ -81,7 +81,7 @@ class Glm52ModelConfig:
     # (mstar/engine/resources/dsa), which picks each query's top index_topk,
     # and decode beyond index_topk attends just those latents. Decode-only
     # beyond topk (prefill prompts must still fit index_topk) and eager-only
-    # (the resource selects per request on the host).
+    # (get_accelerator_graph_configs in submodules.py says why).
     dsa_long_context: bool = False
 
     # --- MoE ---
@@ -271,7 +271,8 @@ class Glm52ModelConfig:
             v_head_dim=16,
             # Indexer at test scale. offset=1 anchors the every-freq series
             # at layer 0, so the 2-layer model is layer 0 FULL / 1 SHARED.
-            index_n_heads=4,
+            # 16 heads, the fewest the paged DSA's score kernels take on CUDA
+            index_n_heads=16,
             index_head_dim=32,
             index_topk=64,
             index_topk_freq=4,

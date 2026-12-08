@@ -225,7 +225,8 @@ class Glm52LLMSubmodule(ARNodeSubmodule):
         self, device: torch.device, tp_world_size: int = 1,
     ) -> list[AcceleratorGraphConfig]:
         if self.config.dsa_long_context:
-            # the DSA resource selects per request on the host, so long context runs eager
+            # a captured DSA prefill holds whole prompts (DSAManager.plan), and no key here sends
+            # a prompt's later chunk eager, so long context runs eager, decode included
             return []
         if self._moe_capture_blocked(tp_world_size):
             return []

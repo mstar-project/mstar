@@ -533,8 +533,11 @@ class WorkerParallelGroups:
     node_to_parallel_shapes: dict[
         str, frozenset[tuple[int, ...]]
     ] = field(default_factory=dict)
-    node_to_instance_groups: dict[
-        str, frozenset[tuple[int, ...]]
+    # The routing units (``WorkerGraph.routing_unit``) of the worker graphs
+    # holding each node: one per node group that places it, so more than one
+    # where its walks are placed apart (prefill and decode on other ranks).
+    node_to_routing_units: dict[
+        str, frozenset[tuple[tuple[int, ...], ...]]
     ] = field(default_factory=dict)
     _device: torch.device | None = field(default=None, init=False, repr=False)
 
@@ -613,7 +616,8 @@ class WorkerParallelGroups:
         # every rank.
         axis_tuples = set(self.world_parallel_groups)
         instance_tuples = {
-            block for blocks in self.node_to_instance_groups.values() for block in blocks if len(block) > 1
+            block for units in self.node_to_routing_units.values() for unit in units for block in unit
+            if len(block) > 1
         }
         rank_tuple_to_cpu_pg: dict[tuple[int, ...], "dist.ProcessGroup"] = {}
         for rank_tuple in sorted(axis_tuples | instance_tuples):
@@ -666,7 +670,7 @@ class WorkerParallelGroups:
                     raise ValueError(
                         f"node {node!r}: instance ranks {comm_group.group_members} are not "
                         f"among its instance groups "
-                        f"{sorted(self.node_to_instance_groups.get(node, ()))}"
+                        f"{sorted({b for unit in self.node_to_routing_units.get(node, ()) for b in unit})}"
                     )
                 comm_group.cpu_group = cpu_pg
             comm_group.initialized = True
@@ -735,17 +739,20 @@ class WorkerParallelGroups:
     def resource_needs_remote_transfer(
         self, nodes: set[str], local_nodes: set[str],
     ) -> bool:
-        """Whether a logical resource spans more than one worker instance."""
-        instance_groups: set[tuple[int, ...]] = set()
+        """Whether one request's walks can touch this resource on more than one
+        instance, so a walk can read what another wrote there: its nodes sit in
+        more than one routing unit (P/D, CFG branches on other ranks). Data-parallel
+        replicas of one unit don't count: a request runs on one of them."""
+        units: set[tuple[tuple[int, ...], ...]] = set()
         topology_known = True
         for node in nodes:
-            groups = self.node_to_instance_groups.get(node)
-            if not groups:
+            node_units = self.node_to_routing_units.get(node)
+            if not node_units:
                 topology_known = False
                 break
-            instance_groups.update(groups)
+            units.update(node_units)
         if topology_known:
-            return len(instance_groups) > 1
+            return len(units) > 1
         # Preserve sensible behavior for hand-built/test configs that lack the
         # global maps: another named consumer necessarily needs a transfer.
         return bool(nodes - local_nodes)
@@ -792,21 +799,19 @@ class GlobalParallelConfig:
         self.num_workers = len(worker_ids)
         any_parallelism = any(wg.instance_size > 1 for wg in worker_graphs.values())
         node_to_parallel_shapes: dict[str, set[tuple[int, ...]]] = {}
-        node_to_instance_groups: dict[str, set[tuple[int, ...]]] = {}
+        node_to_routing_units: dict[str, set[tuple[tuple[int, ...], ...]]] = {}
         for wg in worker_graphs.values():
             shape = tuple(wg.axis_sizes[axis] for axis in PARALLEL_AXES)
             for node in wg.section.get_nodes():
                 node_to_parallel_shapes.setdefault(node, set()).add(shape)
-                node_to_instance_groups.setdefault(node, set()).update(
-                    tuple(group) for group in wg.replica_ranks
-                )
+                node_to_routing_units.setdefault(node, set()).add(wg.routing_unit)
         frozen_parallel_shapes = {
             node: frozenset(shapes)
             for node, shapes in node_to_parallel_shapes.items()
         }
-        frozen_instance_groups = {
-            node: frozenset(groups)
-            for node, groups in node_to_instance_groups.items()
+        frozen_routing_units = {
+            node: frozenset(units)
+            for node, units in node_to_routing_units.items()
         }
         # The union over every axis, sorted — the per-rank ``new_group``
         # schedule (see the ``world_parallel_groups`` field comment).
@@ -826,7 +831,7 @@ class GlobalParallelConfig:
                 tp_allreduce=tp_allreduce,
                 tp_allreduce_max_kb=tp_allreduce_max_kb,
                 node_to_parallel_shapes=frozen_parallel_shapes,
-                node_to_instance_groups=frozen_instance_groups,
+                node_to_routing_units=frozen_routing_units,
             ) for i, wid in enumerate(worker_ids)
         }
 

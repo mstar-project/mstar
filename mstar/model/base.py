@@ -412,6 +412,14 @@ class WorkerGraph:
         one rank apiece without a parallel axis. The conductor routes a request to one."""
         return self._instance_ranks or [[r] for r in self.ranks]
 
+    @property
+    def routing_unit(self) -> tuple[tuple[int, ...], ...]:
+        """The replicas as one key. The conductor picks one replica index per
+        request for every worker graph with the same key (``ReplicaRouter``),
+        so a request runs all of them on one instance; graphs under two keys
+        can put it on two."""
+        return tuple(map(tuple, self.replica_ranks))
+
 
 def _combine_sections_sequential_or_parallel(
     section: GraphSection, other: GraphSection, comb_type: Type[Sequential] | Type[Parallel]
