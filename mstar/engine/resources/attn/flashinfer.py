@@ -245,14 +245,28 @@ class FlashInferManager(PlacedAttention):
     def resident_refusal(self) -> str | None:
         if self._window_left >= 0:
             return "a sliding window reads pages a resident row no longer holds"
-        if self._hide_last:
+        if self._verify_span > 1 and not self._verify_fa3:
+            return (f"its verify steps of {self._verify_span} entries a row read their pages on FlashInfer's host "
+                    "plan; only FA3's verify kernel takes them off the tables")
+        if self._hide_last and not self._verify_fa3:
             return "hide_last cuts each row's keys on the host plan, which a resident step's graph builds itself"
         return None
+
+    def resident_span(self) -> int:
+        # FA3's verify kernel reads a whole block a row off the tables (`resident_refusal`)
+        return self._verify_span
 
     def resident_gather(self, step: "CapturedResidentStep") -> None:
         # planned per label of its KV cache's plan, so its wrapper is under that stream's label
         pool, stream = self._kv_cache_name, step.streams[self._kv_cache_name]
         wrapper = self._cg_plan_states.get(CGSlotKey(bucket=step.bucket, slot=step.slot, label=stream.label))
+        if stream.span > 1 or self._hide_last:
+            from mstar.engine.resources.attn.fa3_paged import FA3PagedWrapper
+
+            if not isinstance(wrapper, FA3PagedWrapper) or stream.reads or wrapper.span != stream.span:
+                # a host plan of a resident step plans one query a row, and none cuts hidden keys
+                raise ValueError(f"attention over KV {pool!r}: a resident step of {stream.span} entries a row on walk "
+                                 f"{step.bucket.graph_walk!r}, which only FA3's verify kernel of that span reads")
         if wrapper is not None and wrapper.plans_in_graph and not stream.reads:
             table = step.block_tables[pool]
             wrapper.gather_resident(step.store, step.slots, step.buffers.kv_len[pool], table.stride, table.col)
@@ -303,7 +317,7 @@ class FlashInferManager(PlacedAttention):
             wrapper = FA3PagedWrapper(
                 page_size=page_size, table_width=self._kv_config.block_table_width(page_size), device=self._device,
                 span=self._verify_span, causal=not self._hide_last, batch_size=num_rows, accelerator_graph=captured,
-                dtype=self._dtype,
+                dtype=self._dtype, hidden=self._hide_last,
             )
             (self._cg_plan_states if captured else self._verify_wrappers)[key] = wrapper
         if not isinstance(wrapper, FA3PagedWrapper):

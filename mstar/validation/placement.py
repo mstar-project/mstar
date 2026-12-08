@@ -135,7 +135,33 @@ def check_worker_graphs(
         *_worker_parallelism(worker_graphs, specs or ()),
         *_sequence_parallel(worker_graphs, specs, moe_parallel or {}),
         *_paged_kv_on_cfg_ranks(worker_graphs, specs or ()),
+        *(_rewound_walks_apart(model, worker_graphs) if specs is not None else ()),
     ]
+
+
+def _rewound_walks_apart(model: Model, worker_graphs: Sequence[WorkerGraph]) -> Iterator[str]:
+    """A node whose verify steps rewind its pool (`rewinds`) with its walks on different ranks. Its pool publishes a
+    row's length as the step wrote it until the next admit takes back what the row didn't keep, so a worker running
+    another of its walks could read the rejected entries."""
+    from mstar.engine.state.adapters import rewinds
+    from mstar.engine.state.contract import Array
+
+    for array in model.declare_state():
+        if not isinstance(array, Array) or not rewinds(array):
+            continue
+        for node in sorted(array.nodes):
+            placed: dict[tuple[int, ...], set[str]] = {}
+            for wg in worker_graphs:
+                if node in wg.section.get_nodes():
+                    placed.setdefault(tuple(wg.ranks), set()).update(wg.graph_walks)
+            if len(placed) > 1:
+                where = "; ".join(f"walks {sorted(walks)} on ranks {list(ranks)}"
+                                  for ranks, walks in sorted(placed.items()))
+                yield (
+                    f"Array {array.name!r}.verify_span: {array.verify_span} on node {node!r}, whose {where}: its pool "
+                    "publishes a verify row's length before the next admit takes back what the row didn't keep, so "
+                    "the other ranks would read the rejected entries; place the node's walks on one set of ranks"
+                )
 
 
 def _chunked_streams(

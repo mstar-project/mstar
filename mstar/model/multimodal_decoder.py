@@ -506,7 +506,12 @@ class DeclaredDecoderModel(MultimodalDecoderModel):
     resources.
 
     An LLM whose sampler verifies drafts (`Sampler.verify`) takes the walks, rebuild policy and loop caps a verify
-    step needs from that declaration (`verify_draft_tokens`), so a drafting model doesn't restate them."""
+    step needs from that declaration (`verify_draft_tokens`) and from when its steps are planned (`asynchronous`),
+    so a drafting model doesn't restate them."""
+
+    # a drafting LLM built to have each verify step planned while the last one runs, from the anchor and the lengths it
+    # leaves on the device (`Engine._plan_verify_ahead`); a model whose draft block asks for it sets it
+    asynchronous: bool = False
 
     @functools.cached_property
     def verify_draft_tokens(self) -> int:
@@ -523,9 +528,12 @@ class DeclaredDecoderModel(MultimodalDecoderModel):
     def get_graph_walk_graphs(self) -> dict[str, GraphSection]:
         if not self.verify_draft_tokens:
             return super().get_graph_walk_graphs()
-        # verifying synchronously: each step is planned once the last one's runs are cut and routed
-        return media_walks(self.config.max_position_embeddings, self.encoders, text=self.TEXT_PROMPTS,
-                           async_scheduling=False)
+        # synchronous: each step is planned once the last one's runs are cut and routed; asynchronous: while it runs,
+        # from the anchor and the lengths it leaves on the device (`Engine._plan_verify_ahead`). The loop's bound
+        # takes the scratch room a request's cap adds (`get_loop_caps`): the KV pool's room, not this bound, is what
+        # fits a reply under the context.
+        return media_walks(self.config.max_position_embeddings + self._verify_scratch, self.encoders,
+                           text=self.TEXT_PROMPTS, async_scheduling=self.asynchronous)
 
     def rebuild_policies(self) -> dict[str, RebuildPolicy]:
         # a rebuild row reprefills one sampled id a decode step, and a verify step emits a run: a drafting LLM never
@@ -535,12 +543,20 @@ class DeclaredDecoderModel(MultimodalDecoderModel):
     def get_loop_caps(self, **model_kwargs) -> dict[str, int]:
         """A verify step adds ``k + 1`` entries at positions past what the reply keeps, so a drafting LLM's loop
         leaves ``k`` past the budget: a request near the context gets ``k`` fewer tokens, and no step reaches past it.
-        A one-token reply ends at its prompt step and runs no verify step."""
+        A one-token reply ends at its prompt step and runs no verify step. Asynchronous, a step planned before the last
+        one's run is cut can run past the reply's end, ``k + 1`` entries further."""
         caps = super().get_loop_caps(**model_kwargs)
-        k = self.verify_draft_tokens
-        if not k or self.get_max_output_tokens(**model_kwargs) <= 1:
+        if not self.verify_draft_tokens or self.get_max_output_tokens(**model_kwargs) <= 1:
             return caps
-        return {loop: cap + k for loop, cap in caps.items()}
+        return {loop: cap + self._verify_scratch for loop, cap in caps.items()}
+
+    @property
+    def _verify_scratch(self) -> int:
+        """Positions a drafting request's verify steps may write past its reply (`get_loop_caps`)."""
+        k = self.verify_draft_tokens
+        if not k:
+            return 0
+        return 2 * k + 1 if self.asynchronous else k
 
     def process_prompt(self, *args: Any, **kwargs: Any) -> ProcessPromptOutput:
         out = super().process_prompt(*args, **kwargs)

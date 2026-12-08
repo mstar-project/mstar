@@ -1,8 +1,9 @@
 import ctypes
+import gc
 import logging
 import os
 import threading
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field, is_dataclass, replace
 from functools import cache, partial
 from typing import Any, Callable, Collection, Iterator, Mapping, NamedTuple, Sequence
@@ -198,6 +199,12 @@ def capture_into_graph(
     failed up front with the guard that broke: dynamo saves the CUDA RNG state
     before it compiles, which CUDA refuses during capture, so such a capture
     cannot succeed and would otherwise die with an unrelated error.
+
+    No cyclic garbage collection runs while the stream captures. A collection
+    frees every unreachable cycle there is, whoever made it, and a free that
+    touches CUDA (an event's, or a workspace's) is illegal mid-capture and
+    aborts the process. Reference counting still frees what the capture drops;
+    the cycles wait for the first collection after it.
     """
     backend = DeviceCapability.of(device).graph_backend
     if backend is None:
@@ -209,6 +216,8 @@ def capture_into_graph(
     # candidates and emptying the allocator's cache, which fails the capture
     benchmark = torch.backends.cudnn.benchmark
     torch.backends.cudnn.benchmark = False
+    collecting = gc.isenabled()
+    gc.disable()
     try:
         with torch.compiler.set_stance("fail_on_recompile"), \
                 autocast_scope(autocast_dtype, backend.device_type):
@@ -220,6 +229,8 @@ def capture_into_graph(
         raise
     finally:
         torch.backends.cudnn.benchmark = benchmark
+        if collecting:
+            gc.enable()
     backend.synchronize()
     pool.on_success()
     return graph, output
@@ -1351,23 +1362,20 @@ class AcceleratorGraphRunner:
             )
 
             def run_forward():
-                if resident is not None:
-                    planner.gather(resident)
-                try:
-                    if step is not None:
-                        step.begin_calls()
-                    out = forward(
-                        graph_walk=walk,
-                        engine_inputs=engine_inputs,
-                        **static_inputs,
-                    )
-                    if step is not None:
-                        step.check_calls()
-                finally:
-                    if step is not None:
-                        step.end_calls()
-                if resident is not None:
-                    planner.commit_in_graph(resident)
+                with planner.recording(resident) if resident is not None else nullcontext():
+                    try:
+                        if step is not None:
+                            step.begin_calls()
+                        out = forward(
+                            graph_walk=walk,
+                            engine_inputs=engine_inputs,
+                            **static_inputs,
+                        )
+                        if step is not None:
+                            step.check_calls()
+                    finally:
+                        if step is not None:
+                            step.end_calls()
                 return out
 
             self._graph_backend.set_device()
@@ -2717,8 +2725,9 @@ class PiecewiseAcceleratorGraphRunner:
             self._plan(step, data.shape)
             data.graph.replay()
             if step is not None:
-                self._step_runner.commit(step)
+                # the handles first, as `Engine._drive_step` commits them
                 step.commit_calls()
+                self._step_runner.commit(step)
         finally:
             self._dummy_rows.reset(data.dummy_rids[real_bs:data.shape.bs])
 
