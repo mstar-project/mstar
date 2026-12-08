@@ -11,7 +11,6 @@ import torch
 
 from mstar.model.components.fp8_linear import fp8_block_linear
 from mstar.model.components.quant_linear import LinearFormat, register_format
-from mstar.platforms import current_platform
 from mstar.utils.fp8_block import quantize_fp8_block_weight
 
 
@@ -24,11 +23,10 @@ class Fp8BlockFormat(LinearFormat):
     block = (128, 128)
 
     def unavailable_reason(self, device: torch.device) -> str | None:
-        # Off 9.x the op has only its w8a16 kernel, which runs a GEMM of many tokens slower than bf16.
-        capability = current_platform.cuda_capability(device)
-        if capability is not None and capability[0] == 9:
-            return None
-        return "its block-scaled GEMMs, FlashInfer's and cuBLAS's, need CUDA compute capability 9.x"
+        # Without cuBLAS's GEMM the op runs a GEMM of many tokens in its w8a16 kernel, slower than bf16.
+        from mstar.utils import dense_fp8
+
+        return dense_fp8.cublas_unavailable(device)
 
     def check(self, out_features: int, in_features: int, dtype: torch.dtype) -> None:
         if dtype != torch.bfloat16:

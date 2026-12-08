@@ -9,11 +9,10 @@ import torch
 import torch.nn.functional as F
 from torch import nn
 
-from mstar import platforms
 from mstar.model.components import fp8_formats, fp8_linear
 from mstar.model.components.fp8_formats import FP8_BLOCK
 from mstar.model.components.quant_linear import QuantLinear
-from mstar.platforms.interface import CudaPlatform
+from mstar.utils import dense_fp8
 from mstar.utils.fp8_block import FP8_DTYPE, dequantize_fp8_block_weight, quantize_fp8_block_weight
 
 
@@ -73,11 +72,17 @@ def test_quant_linear_wires_its_buffers_block_and_bias_into_the_op():
     assert torch.equal(quantized(x), expected), "the op got the buffers in another order, or another block"
 
 
-@pytest.mark.parametrize(("capability", "runs"), [((8, 9), False), ((9, 0), True), ((10, 3), False), ((12, 0), False)])
-def test_fp8_block_runs_on_compute_capability_9_only(monkeypatch, capability, runs):
-    monkeypatch.setattr(platforms, "resolve_platform", CudaPlatform)
-    monkeypatch.setattr(CudaPlatform, "cuda_capability", lambda self, device=None: capability)
-    assert (FP8_BLOCK.unavailable_reason(torch.device("cuda", 0)) is None) is runs
+@pytest.mark.parametrize("probed", [True, False])
+def test_fp8_block_runs_only_where_the_cublas_probe_ran(monkeypatch, probed):
+    """A 9.x GPU whose cuBLAS has no block-scaled GEMM (a cu128 torch) would run every large GEMM in w8a16."""
+    device = torch.device("cuda", 0)
+    monkeypatch.setattr(dense_fp8, "reserve", lambda device: None)
+    monkeypatch.setitem(dense_fp8._W8A8_OK, device, probed)
+    assert (FP8_BLOCK.unavailable_reason(device) is None) is probed
+
+
+def test_fp8_block_is_refused_on_the_host():
+    assert FP8_BLOCK.unavailable_reason(torch.device("cpu")) is not None, "the host has no block-scaled GEMM"
 
 
 def test_the_op_gets_the_weight_in_the_uint8_container_its_kernels_read(monkeypatch):
