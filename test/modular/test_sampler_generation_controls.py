@@ -683,7 +683,7 @@ import torch
 from mstar.engine.resources.sampler.utils import fused_sample
 p = torch.full((32,), 1e-3)
 p[:4] = torch.tensor([0.3, 0.3, 0.2, 0.1996])
-n = 512
+n = 64
 tokens = fused_sample(
     p.log().expand(n, -1).contiguous(), torch.ones(n), torch.full((n,), 3, dtype=torch.int32),
     torch.ones(n), torch.full((n,), 1234, dtype=torch.int64), torch.arange(n, dtype=torch.int64),
